@@ -42,26 +42,38 @@ fn text(spec: &ViewSpec, node: NodeId) -> Result<String, CoreError> {
     view_words::value_text(&spec.document, node).map_err(too_large)
 }
 
-/// Snowflake's YAML preserves SQL identifier quoting in base-table parts.
-fn base_table_part(spec: &ViewSpec, node: NodeId) -> Result<String, CoreError> {
+/// Snowflake's YAML preserves SQL identifier quoting in base-table parts:
+/// the part's name, and whether it was quoted and so keeps its case.
+fn base_table_part(spec: &ViewSpec, node: NodeId) -> Result<(String, bool), CoreError> {
     let name = text(spec, node)?;
     if let Some(inner) = name
         .strip_prefix('"')
         .and_then(|rest| rest.strip_suffix('"'))
     {
-        return Ok(inner.replace("\"\"", "\""));
+        return Ok((inner.replace("\"\"", "\""), true));
     }
-    Ok(name)
+    Ok((name, false))
 }
 
 /// The base table's catalog, read once, its name tried in each spelling the
 /// data layer gives until one resolves (Snowflake's as written,
-/// then upper-cased), that spelling kept for the run.
+/// then upper-cased), that spelling kept for the run. A quoted part is
+/// asked as written in every spelling.
 async fn base_catalog(
     reading: &Reading<'_>,
     written: &Relation,
+    quoted: &[bool],
 ) -> Result<(Relation, Catalog), CoreError> {
-    let spellings = reading.data.spellings(written);
+    let mut spellings = reading.data.spellings(written);
+    for spelling in &mut spellings {
+        let parts = spelling.source.iter_mut().zip(&written.source);
+        for ((part, exact), quoted) in parts.zip(quoted) {
+            if *quoted {
+                part.clone_from(exact);
+            }
+        }
+    }
+    spellings.dedup();
     let last = spellings.len().saturating_sub(1);
     for (at, spelling) in spellings.into_iter().enumerate() {
         match discover::columns(reading.asker, &spelling).await? {
@@ -81,13 +93,14 @@ async fn base_catalog(
 struct Pending {
     name: String,
     written: Relation,
+    quoted: Vec<bool>,
     table: Option<ViewTable>,
 }
 
 impl Pending {
     async fn read(&mut self, reading: &Reading<'_>) -> Result<&mut ViewTable, CoreError> {
         if self.table.is_none() {
-            let (base, catalog) = base_catalog(reading, &self.written).await?;
+            let (base, catalog) = base_catalog(reading, &self.written, &self.quoted).await?;
             self.table = Some(ViewTable::new(self.name.clone(), base, catalog));
         }
         self.table
@@ -243,11 +256,14 @@ pub(super) async fn convert(
         else {
             return Err(internal("a semantic view's table has no base table"));
         };
-        let written = Relation::of(vec![
+        let (parts, quoted): (Vec<String>, Vec<bool>) = [
             base_table_part(&spec, database)?,
             base_table_part(&spec, schema)?,
             base_table_part(&spec, table)?,
-        ]);
+        ]
+        .into_iter()
+        .unzip();
+        let written = Relation::of(parts);
         let primary_key = match declared.primary_key {
             PrimaryKey::None => None,
             PrimaryKey::One(node) => Some(text(&spec, node)?),
@@ -269,6 +285,7 @@ pub(super) async fn convert(
         let mut pending = Pending {
             name: name.clone(),
             written,
+            quoted,
             table: None,
         };
 
