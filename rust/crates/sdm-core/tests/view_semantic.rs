@@ -359,6 +359,94 @@ fn each_table_is_finished_before_the_next_is_read() {
 }
 
 #[test]
+fn a_semantic_view_unquotes_its_base_table_name() {
+    let definition = VIEW.replace("SHOP, table: USERS}", r#"SHOP, table: '"USERS"'}"#);
+    let (description, read) = describe_view(&definition, source_spec());
+    assert!(read.iter().any(|(table, _)| table == "USERS"), "{read:?}");
+    assert_eq!(description.links.len(), 1);
+}
+
+/// Drives the view's description over a source that holds only the base
+/// tables `held` accepts, any other name being one it does not hold: the
+/// run's end and every name whose catalog was read.
+fn describe_holding(
+    definition: &str,
+    held: impl Fn(&[String]) -> bool,
+) -> (Result<(), CoreError>, Vec<Vec<String>>) {
+    let mut run = semantic_run(definition, source_spec());
+    let mut asked_names = Vec::new();
+    loop {
+        match run.next() {
+            Ok(Step::Done { .. }) => return (Ok(()), asked_names),
+            Ok(Step::Fetch { requests }) => {
+                for asked in requests {
+                    let mut missing = false;
+                    if let DataRequest::Describe { tables, part } = &asked.request
+                        && matches!(part, DescribePart::Columns | DescribePart::Keys)
+                    {
+                        asked_names.push(tables[0].source.clone());
+                        missing = !held(&tables[0].source);
+                    }
+                    let result = if missing {
+                        FetchResult::Error(
+                            serde_json::from_value(json!({
+                                "kind": "data_source",
+                                "retryable": false,
+                                "driver_message": "Object does not exist or not authorized.",
+                                "facts": {"not_found": true},
+                            }))
+                            .unwrap(),
+                        )
+                    } else {
+                        FetchResult::Data(match &asked.request {
+                            DataRequest::Preview { table, columns, .. } => rows(table, columns),
+                            DataRequest::Describe { .. } => catalog(&asked.request),
+                            _ => ArrowData::new(Arc::new(Schema::empty()), vec![]),
+                        })
+                    };
+                    run.submit_fetch(asked.id, result).unwrap();
+                }
+            }
+            Ok(other) => panic!("an unexpected step: {other:?}"),
+            Err(error) => return (Err(error), asked_names),
+        }
+    }
+}
+
+#[test]
+fn a_quoted_semantic_view_base_table_is_not_read_in_another_case() {
+    let definition = VIEW.replace("SHOP, table: USERS}", r#"SHOP, table: '"users"'}"#);
+    // Only the upper-case table exists, which is another table.
+    let (end, asked) = describe_holding(&definition, |name| {
+        name.last().is_some_and(|table| table != "users")
+    });
+    assert!(end.is_err(), "{asked:?}");
+    assert!(
+        !asked.contains(&vec!["DB".into(), "SHOP".into(), "USERS".into()]),
+        "{asked:?}"
+    );
+}
+
+#[test]
+fn only_the_unquoted_parts_of_a_base_table_name_are_upper_cased() {
+    let definition = VIEW.replace(
+        "{database: DB, schema: SHOP, table: USERS}",
+        r#"{database: '"db"', schema: shop, table: users}"#,
+    );
+    let wanted: Vec<String> = vec!["db".into(), "SHOP".into(), "USERS".into()];
+    let (end, asked) = describe_holding(&definition, |name| {
+        name == wanted || name.last().is_some_and(|table| table == "ORDERS")
+    });
+    assert!(end.is_ok(), "{end:?} {asked:?}");
+    assert!(
+        asked
+            .iter()
+            .all(|name| name[0] != "DB" || name[2] == "ORDERS"),
+        "{asked:?}"
+    );
+}
+
+#[test]
 fn a_semantic_table_with_no_columns_or_key_does_not_read_or_break_other_tables() {
     let definition = VIEW.replace("tables:\n", "tables:\n  - name: UNUSED\n    base_table: {database: DB, schema: SHOP, table: NEVER_READ}\n");
     let (description, read) = describe_view(
