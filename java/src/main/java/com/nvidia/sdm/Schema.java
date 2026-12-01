@@ -633,8 +633,15 @@ public final class Schema {
     }
     // Each key of several columns and each link between such keys, which the core folds
     // (composite-keys.md).
+    // And the columns describing the source left out, so a query naming one is told why.
     return Map.of("tables", named, "links", links(relationships), "composite_keys", compositeKeys,
-        "composite_links", compositeLinks());
+        "composite_links", compositeLinks(), "left_out", leftOut());
+  }
+
+  /** The columns describing the source left out, as the core recorded them; none on older schemas. */
+  private List<Object> leftOut() {
+    if (inference == null || !(inference.get("left_out") instanceof List<?> columns)) return List.of();
+    return List.copyOf(columns);
   }
 
   /** Relationships as the contract writes links, each {@code [foreign key, referenced key]}. */

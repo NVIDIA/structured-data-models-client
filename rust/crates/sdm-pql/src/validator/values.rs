@@ -56,6 +56,63 @@ pub fn table_name(table: &str, column: &str) -> String {
     format!("{PREFIX}{}_{}", hex(table), hex(column))
 }
 
+/// The table and column whose values the table of values `name` holds,
+/// read back from its name ([`table_name`]); `None` for any other table.
+pub fn decoded(name: &str) -> Option<(String, String)> {
+    let hex = name.strip_prefix(PREFIX)?;
+    let (table, column) = hex.split_once('_')?;
+    let text = |hex: &str| -> Option<String> {
+        let bytes: Option<Vec<u8>> = (0..hex.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok())
+            .collect();
+        String::from_utf8(bytes?).ok()
+    };
+    Some((text(table)?, text(column)?))
+}
+
+/// A table as a message names it: a table of values as the values of the
+/// column it holds, never by its internal name; any other as itself.
+pub fn shown(name: &str) -> String {
+    match decoded(name) {
+        Some((table, column)) => format!("values of {table}.{column}"),
+        None => name.to_owned(),
+    }
+}
+
+/// `text` with every table of values it names written as [`shown`] writes
+/// it, and its key column (`<table of values>.<column>`) as the column it
+/// holds the values of: the one place an internal name is turned back into
+/// the caller's, for every message that leaves the validator.
+pub fn spoken(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(PREFIX) {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        let end = PREFIX.len()
+            + tail[PREFIX.len()..]
+                .find(|c: char| !(c.is_ascii_hexdigit() || c == '_'))
+                .unwrap_or(tail.len() - PREFIX.len());
+        let name = &tail[..end];
+        rest = &tail[end..];
+        match decoded(name) {
+            Some((table, column)) => {
+                let key = format!(".{column}");
+                if let Some(after) = rest.strip_prefix(&key) {
+                    out.push_str(&format!("{table}.{column}"));
+                    rest = after;
+                } else {
+                    out.push_str(&format!("values of {table}.{column}"));
+                }
+            }
+            None => out.push_str(name),
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Whether `name` names a table of values.
 pub fn is_value_table(name: &str) -> bool {
     name.starts_with(PREFIX)
@@ -220,6 +277,7 @@ pub fn augment(
     let mut augmented = SchemaDefinition {
         tables: schema.tables.clone(),
         col_groups: groups,
+        left_out: schema.left_out.clone(),
     };
     for table in &tables {
         let holding = table.columns.last().and_then(|c| {
@@ -528,11 +586,7 @@ pub fn split(
             if !holding.is_some_and(|t| t.cols.iter().any(|c| c.name == column.col_name)) {
                 return Err(ValidationResponse::error(ValidationError::new(
                     "Unknown column name",
-                    format!(
-                        "Column '{}' does not exist in table '{}'. Please be mindful of case \
-                         sensitivity and ensure that the name is spelled correctly.",
-                        column.col_name, column.table_name
-                    ),
+                    schema.absent_column(&column.table_name, &column.col_name),
                     codes::SCHEMA_UNKNOWN_COLUMN,
                     None,
                 )));
@@ -622,7 +676,20 @@ mod tests {
                     ColumnKey::new("customers", "cid"),
                 ],
             }],
+            left_out: vec![],
         }
+    }
+
+    #[test]
+    fn a_message_names_a_table_of_values_by_the_callers_column() {
+        let name = table_name("customers", "city");
+        assert_eq!(
+            spoken(&format!(
+                "Entity '{name}.city' cannot reach '{name}' from 'orders'."
+            )),
+            "Entity 'customers.city' cannot reach 'values of customers.city' from 'orders'."
+        );
+        assert_eq!(spoken("nothing hidden here"), "nothing hidden here");
     }
 
     #[test]

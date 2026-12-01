@@ -42,29 +42,8 @@ pub(super) const ROWS: &str = "__kumo_rows";
 /// A table of values' time column.
 pub(super) const FIRST: &str = "__kumo_first";
 
-/// The table and column whose values the table of values `name` holds,
-/// read back from its name; `None` for any other table.
-fn decoded(name: &str) -> Option<(String, String)> {
-    let hex = name.strip_prefix(crate::pql::VALUES_PREFIX)?;
-    let (table, column) = hex.split_once('_')?;
-    let text = |hex: &str| -> Option<String> {
-        let bytes: Option<Vec<u8>> = (0..hex.len())
-            .step_by(2)
-            .map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok())
-            .collect();
-        String::from_utf8(bytes?).ok()
-    };
-    Some((text(table)?, text(column)?))
-}
-
-/// A table as a message names it: a table of values as the values of the
-/// column it holds, never by its internal name; any other as itself.
-pub(super) fn shown(name: &str) -> String {
-    match decoded(name) {
-        Some((table, column)) => format!("values of {table}.{column}"),
-        None => name.to_owned(),
-    }
-}
+use sdm_pql::validator::values::decoded;
+pub(super) use sdm_pql::validator::values::shown;
 
 /// `error`, about the entity table `name`, naming the table whose rows are
 /// the members of a table of values, and their time column, in place of

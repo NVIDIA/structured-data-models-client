@@ -1,6 +1,6 @@
 # Per-value entities
 
-Status: approved; implemented (stage 4) but for list columns, which the schema leaves out.
+Status: approved; implemented. List columns are refused (owner decision, 1 Dec).
 The built-in SQL kit's capability and the grouped and masked relations are carried in the contract (80), not `serde(skip)`: every built-in source reaches the core through its host's source bridge, which passes them to the kit privately; a host's public `Capabilities` and `Relation` hold neither.
 
 Principle (owner, 1 Dec): when the graph allows several answers, pick the best by fixed rules and warn, naming the choice, the alternatives and how to choose another.
@@ -89,7 +89,9 @@ A condition that mixes both kinds in one `OR` or `NOT` (`segment = 'retail' OR C
 - **Near-unique column, float, timestamp or boolean:** allowed; when the median group holds one row, the warning names `T`'s primary key as the alternative.
 - **Column that is a link:** the referenced rows are the entity (`ambiguous-links.md`), never a value table.
 - **Precedence:** `sdm-pql` resolves `FOR EACH T.c` once, before route enumeration: primary key first, then a single-column foreign key, then a value table, which also covers a link to a non-unique column (`ambiguous-links.md`, Decision 1).
-- **List column (owner preference, pending final confirmation):** a row counts toward each of its elements, with a warning; an answer exists and is the usual meaning of a tag list, so refusing would break the principle.
+- **List column (owner decision, 1 Dec):** refused. The schema leaves list columns out, and keeping them would change every schema.
+  The refusal says the column holds a list and was left out, and suggests a table of its elements, one row each, linked to the table.
+  Any query naming a left-out column gets this reason, not "does not exist".
 - **Explicit `indices` naming absent values (owner preference, pending final confirmation):** refused, as an absent primary key is today (`NotInTable`), naming each value and any present value it matches after case and space folding; a value with no rows has no node and no context, so there is no answer to give.
 - **Internal columns:** `__kumo_values_*`, `__kumo_rows` and `__kumo_first` never appear in outputs or explanations; results and explanations show the value under the column's own name and `V` as "values of `T.c`".
 - **`Scan` fallback cost:** it reads the needed columns of every row of `T`; the explanation says so, and names the built-in SQL source as the way to push the grouping down.
@@ -106,7 +108,7 @@ A condition that mixes both kinds in one `OR` or `NOT` (`segment = 'retail' OR C
 Python `test_per_value_entities.py` and Java `PerValueEntitiesTest.java`, the same cases:
 - sales per `customers.city` through `transactions`: one prediction per non-null city, labels equal a direct `groupby`;
 - `COUNT(orders.*)` per `orders.status` and per `orders.city`; a link column as the entity gives the referenced table;
-- nulls counted, the empty string a value, case variants warned, `-0.0`, `0.0` and `NaN` grouped; float, timestamp, boolean and list columns; absent `indices` refused with the near match;
+- nulls counted, the empty string a value, case variants warned, `-0.0`, `0.0` and `NaN` grouped; float, timestamp and boolean columns; a list column refused with its reason; absent `indices` refused with the near match;
 - a member `WHERE` with `OR` and `NOT`, an entity `WHERE`, and a mixed condition lifted with a warning; labels equal a direct computation;
 - `__kumo_rows` leaves out rows after the earliest anchor; internal columns absent from outputs and explanations;
 - issue 5: a value only in `A` labelled 0, a keyless `B`, early `A` rows linked, and the warning;

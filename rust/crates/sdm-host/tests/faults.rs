@@ -449,6 +449,7 @@ fn an_unreadable_attachment_s_message_is_checked_before_the_run_changes() {
                 links: vec![],
                 composite_keys: Vec::new(),
                 composite_links: Vec::new(),
+                left_out: vec![],
             }),
         ),
     ]);
@@ -553,6 +554,7 @@ fn canaries_reach_no_error() {
         links: vec![],
         composite_keys: Vec::new(),
         composite_links: Vec::new(),
+        left_out: vec![],
     });
     let attachments = || {
         Attachments::from([

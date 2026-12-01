@@ -102,6 +102,7 @@ fn schema() -> SchemaDefinition {
                 ],
             },
         ],
+        left_out: vec![],
     }
 }
 

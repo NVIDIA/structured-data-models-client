@@ -171,9 +171,9 @@ impl<'a> PredictiveQueryValidator<'a> {
             response.errors.push(ValidationError::new(
                 "Unknown column name",
                 format!(
-                    "{}: Column '{column}' does not exist in table '{table}'. Please be mindful \
-                     of case sensitivity and ensure that the name is spelled correctly.",
-                    location.message_start()
+                    "{}: {}",
+                    location.message_start(),
+                    self.schema.absent_column(&table, &column)
                 ),
                 codes::SCHEMA_UNKNOWN_COLUMN,
                 Span::at(location),

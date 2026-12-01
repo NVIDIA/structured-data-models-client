@@ -57,6 +57,19 @@ these packages. The three Python distributions share one version.
   `VALUE_ENTITY` warnings say so, and name rows holding null, values that differ only by case or spaces, and values held by one row each; indices naming no value are refused, naming any value that differs only by case or spaces.
   The model is shown one hop more, so the members' neighborhood is as deep as for a prediction per row, within the limit of six.
   The built-in SQL sources build the table of values in one `GROUP BY` statement and draw from it in SQL, a member filter written as a masked column, so they read no whole table into memory; any other source's rows are read and grouped by the client, with the same values, labels and draw.
+- **Keys a catalog declares only as constraints.**
+  Databricks and Snowflake list a primary key as a constraint and flag no column, so a key of several columns read from them was lost and its links dropped.
+  Inference now reads a table's primary key from one place, the catalog's primary-key constraint or else the columns it flags, whole and in its declared order.
+  A column inside a link of several columns is never also given a link of its own guessed from its name, whether the schema is built or the key is set by an edit; a declared link stays.
+  Relationships given to `from_source` name one column a side, so a link of several columns the source declares is kept beside them.
+- **A column the schema left out is named as such.**
+  A query naming a column the schema left out, such as a list, is refused saying the column holds a list and was left out, with what to do instead, rather than that it does not exist.
+  `FOR EACH` on a list column is refused this way: put its elements in a table of their own, one row per element, linked to the table.
+- **Messages name a table of values by its column.**
+  Every validation message names a table of values as the column it holds the values of, never by its internal name.
+- **A draw of values on Databricks.**
+  The seeded draw of a table of values hashed `ROW_NUMBER()` at the width the database gives it; Databricks gives 32 bits and refused the hash's first overflow.
+  The hash now widens its input to 64 bits on every database, which changes no draw.
 - **A relationship to a column that is not a key.**
   A relationship pointing at a column that is not its table's primary key is now accepted, where 1.0 refused it, and goes through a table of the values the two columns hold: each row reaches every row of the other table holding its value, once.
   A value only one side holds still has a row of its own, so an aggregate over the other side gives it 0 rather than no label; a row holding null reaches none.

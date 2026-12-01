@@ -165,6 +165,7 @@ pub(crate) fn run(
                     links: vec![],
                     composite_keys: vec![],
                     composite_links: vec![],
+                    left_out: vec![],
                 };
                 crate::pql::validate(
                     "PREDICT t.c FOR EACH t.id",

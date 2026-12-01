@@ -45,7 +45,7 @@ use sdm_pql::validator::join::Followed;
 /// The prefix a request's table of values is named with, and whether a
 /// table is one (`per-value-entities.md`): the parser's, read through this
 /// adapter, the one module of the core that names the parser.
-pub(crate) use sdm_pql::validator::values::{PREFIX as VALUES_PREFIX, is_value_table};
+pub(crate) use sdm_pql::validator::values::is_value_table;
 
 use crate::profiles::{
     Mode, Profile, QueryFeatures, check_capabilities, check_parsed_capabilities,
@@ -715,6 +715,15 @@ fn schema_definition(schema: &QuerySchema) -> parser::SchemaDefinition {
                     .collect(),
             })
             .collect(),
+        left_out: schema
+            .left_out
+            .iter()
+            .map(|l| parser::schema::LeftOut {
+                table: l.table.clone(),
+                column: l.column.clone(),
+                dtype: l.dtype.clone(),
+            })
+            .collect(),
     }
 }
 
@@ -901,15 +910,17 @@ fn link_warning(sentence: Sentence, named: &NamedLink) -> CoreWarning {
 
 /// A response's errors, then its warnings.
 fn diagnostics(response: &parser::ValidationResponse) -> Vec<PqlDiagnostic> {
+    // Messages name tables of values as the caller's columns, never by
+    // their internal names.
     let errors = response.errors.iter().map(|e| PqlDiagnostic {
         code: e.code.to_owned(),
-        message: e.message.clone(),
+        message: sdm_pql::validator::values::spoken(&e.message),
         severity: Severity::Error,
         span: span(e.span),
     });
     let warnings = response.warnings.iter().map(|w| PqlDiagnostic {
         code: w.code.to_owned(),
-        message: w.message.clone(),
+        message: sdm_pql::validator::values::spoken(&w.message),
         severity: Severity::Warning,
         span: span(w.span),
     });

@@ -375,6 +375,11 @@ fn query_schema(description: &SourceDescription) -> QuerySchema {
         // ([`sdm_schema::fold::operational`]).
         composite_keys: Vec::new(),
         composite_links: Vec::new(),
+        left_out: description
+            .inference
+            .as_ref()
+            .map(|state| state.left_out.clone())
+            .unwrap_or_default(),
     }
 }
 

@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/82",
+  "$id": "sdm-contract/83",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -1753,6 +1753,13 @@
               "$ref": "#/$defs/ColumnRef"
             }
           }
+        },
+        "left_out": {
+          "description": "The columns describing the source left out, in table order; absent\non older saved schemas and where none was left out.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LeftOutColumn"
+          }
         }
       },
       "additionalProperties": false,
@@ -1823,6 +1830,28 @@
         "declared",
         "inferred",
         "unknown"
+      ]
+    },
+    "LeftOutColumn": {
+      "description": "A column a schema left out of its table, whose values have no scalar\nform (a list, binary or a duration).",
+      "type": "object",
+      "properties": {
+        "table": {
+          "type": "string"
+        },
+        "column": {
+          "type": "string"
+        },
+        "dtype": {
+          "description": "The column's data type, as the contract names it.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "table",
+        "column",
+        "dtype"
       ]
     },
     "HeldTable": {
@@ -11270,6 +11299,13 @@
             "items": {
               "$ref": "#/$defs/ColumnRef"
             }
+          }
+        },
+        "left_out": {
+          "description": "The columns the schema left out, as [`SchemaInference::left_out`]\nholds them, so a query naming one is told why it is absent.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LeftOutColumn"
           }
         }
       },

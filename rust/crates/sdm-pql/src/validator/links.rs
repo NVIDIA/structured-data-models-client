@@ -127,6 +127,7 @@ mod tests {
                     ],
                 },
             ],
+            left_out: vec![],
         };
         let ship = ColumnKey::new("orders", "ship");
         assert_eq!(

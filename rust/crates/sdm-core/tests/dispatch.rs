@@ -100,6 +100,7 @@ fn attachments_of(operation: &Operation) -> Attachments {
                     links: vec![],
                     composite_keys: Vec::new(),
                     composite_links: Vec::new(),
+                    left_out: vec![],
                 }),
             ),
         ]),

@@ -69,6 +69,7 @@ fn schema(keys: usize, plain: bool) -> QuerySchema {
             .collect(),
         composite_keys: Vec::new(),
         composite_links: Vec::new(),
+        left_out: vec![],
     }
 }
 

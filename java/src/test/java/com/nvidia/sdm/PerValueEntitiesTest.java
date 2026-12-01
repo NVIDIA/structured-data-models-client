@@ -664,20 +664,17 @@ class PerValueEntitiesTest {
     }
   }
 
-  @Test void aListColumnCountsEachElementAndWarns() throws Exception {
+  /** A column holding a list is left out of the schema (owner, 1 Dec): FOR EACH on it is refused, saying why and what to do. */
+  @Test void aListColumnIsRefusedSayingWhyAndWhatToDo() throws Exception {
     try (Connection connection = database("duckdb", true)) {
-      var said = materialize(SUM_PER + "customers.tags", described("duckdb", connection), List.of("vip"));
-      var labels = labels(said);
-      assertEquals(List.of("new", "old", "vip"), atAnchor(labels, "tags"));
-      List<Double> want = new ArrayList<>();
-      for (Label l : labels) {
-        List<Integer> holding = new ArrayList<>();
-        for (int i = 0; i < CUSTOMERS; i++) if (TAGS.get(i) != null && TAGS.get(i).contains(l.entity())) holding.add(i);
-        want.add(sum(holding, l.anchor()));
-      }
-      assertEquals(want, values(labels));
-      assertTrue(want.stream().anyMatch(v -> v > 0));
-      assertFalse(mentioning(said.warnings(), "customers.tags").isEmpty(), said.warnings()::toString);
+      var described = described("duckdb", connection);
+      var raised = assertThrows(StructuredDataException.class,
+          () -> materialize(SUM_PER + "customers.tags", described, List.of("vip")));
+      String message = raised.getMessage();
+      assertEquals("INVALID_REQUEST", raised.code(), message);
+      assertTrue(message.contains("holds a list"), message);
+      assertTrue(message.contains("one row per element"), message);
+      assertFalse(message.contains("does not exist"), message);
     }
   }
 

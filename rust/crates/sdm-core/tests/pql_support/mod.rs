@@ -146,6 +146,7 @@ pub fn schema(name: &str) -> QuerySchema {
             ],
             composite_keys: Vec::new(),
             composite_links: Vec::new(),
+            left_out: vec![],
         },
         "schema-2" => QuerySchema {
             tables: vec![
@@ -176,6 +177,7 @@ pub fn schema(name: &str) -> QuerySchema {
             ])],
             composite_keys: Vec::new(),
             composite_links: Vec::new(),
+            left_out: vec![],
         },
         "schema-3" => QuerySchema {
             tables: vec![table(
@@ -193,6 +195,7 @@ pub fn schema(name: &str) -> QuerySchema {
             links: vec![],
             composite_keys: Vec::new(),
             composite_links: Vec::new(),
+            left_out: vec![],
         },
         "schema-4" => QuerySchema {
             tables: vec![
@@ -221,6 +224,7 @@ pub fn schema(name: &str) -> QuerySchema {
             ],
             composite_keys: Vec::new(),
             composite_links: Vec::new(),
+            left_out: vec![],
         },
         "schema-5" => QuerySchema {
             tables: vec![
@@ -262,6 +266,7 @@ pub fn schema(name: &str) -> QuerySchema {
             ],
             composite_keys: Vec::new(),
             composite_links: Vec::new(),
+            left_out: vec![],
         },
         "schema-6" => QuerySchema {
             tables: vec![table(
@@ -281,6 +286,7 @@ pub fn schema(name: &str) -> QuerySchema {
             ])],
             composite_keys: Vec::new(),
             composite_links: Vec::new(),
+            left_out: vec![],
         },
         "schema-7" => QuerySchema {
             tables: vec![
@@ -319,6 +325,7 @@ pub fn schema(name: &str) -> QuerySchema {
             ],
             composite_keys: Vec::new(),
             composite_links: Vec::new(),
+            left_out: vec![],
         },
         _ => panic!("unknown test schema {name}"),
     }

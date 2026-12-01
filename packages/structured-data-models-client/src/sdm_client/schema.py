@@ -2681,6 +2681,14 @@ def query_schema(schema: Schema) -> dict[str, Any]:
         'links': links,
         'composite_keys': composite_keys,
         'composite_links': composite_links_of(schema),
+        # The columns describing the source left out, so a query naming one
+        # is told why it is absent.
+        'left_out': [
+            dict(column)
+            for column in (getattr(schema, '_inference', None) or {}).get(
+                'left_out', ()
+            )
+        ],
     }
 
 

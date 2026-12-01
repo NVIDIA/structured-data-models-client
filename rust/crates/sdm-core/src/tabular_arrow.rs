@@ -814,6 +814,7 @@ fn materialize(
         links: vec![],
         composite_keys: vec![],
         composite_links: vec![],
+        left_out: vec![],
     };
     let validation = crate::pql::resolve(
         &input.query,

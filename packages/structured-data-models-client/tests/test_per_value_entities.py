@@ -663,23 +663,22 @@ def test_a_database_source_gives_the_labels_frames_give(query):
     assert sorted_rows(labels) == sorted_rows(labels_of(frames))
 
 
-def test_a_list_column_counts_each_element_and_warns():
+def test_a_list_column_is_refused_saying_why_and_what_to_do():
+    """A column holding a list is left out of the schema (owner, 1 Dec), so
+    `FOR EACH` on it is refused. The refusal says why it is absent and how
+    to use its elements, not that the column does not exist."""
     pytest.importorskip('duckdb')
-    request, caught = materialize(
-        f'{SUM_PER_CITY}customers.tags', duckdb_schema(with_tags=True), ['vip']
-    )
-    labels = labels_of(request)
-    assert at_anchor(labels) == ['new', 'old', 'vip']
-    rows, joined = transactions(), customers().joined
-    want = []
-    for tag, anchor in zip(labels.entity, labels.anchor, strict=True):
-        holding = [i for i, tags in enumerate(TAGS) if tags and tag in tags]
-        assert any(joined[i] <= anchor for i in holding), (tag, anchor)
-        hits = rows[rows.cid.isin(holding) & in_window(rows['at'], anchor)]
-        want.append(float(hits.amount.sum()))
-    assert labels.label.tolist() == want
-    assert any(want)
-    assert mentioning(caught, 'customers.tags'), caught
+    with pytest.raises(StructuredDataError) as raised:
+        materialize(
+            f'{SUM_PER_CITY}customers.tags',
+            duckdb_schema(with_tags=True),
+            ['vip'],
+        )
+    message = str(raised.value)
+    assert raised.value.code == 'INVALID_REQUEST', message
+    assert 'holds a list' in message, message
+    assert 'one row per element' in message, message
+    assert 'does not exist' not in message, message
 
 
 def context_draw(described: Schema, seed: int) -> list[tuple[Any, Any]]:

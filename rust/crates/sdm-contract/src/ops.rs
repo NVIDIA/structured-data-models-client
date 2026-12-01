@@ -496,6 +496,21 @@ pub struct QuerySchema {
     /// [`SchemaInference::composite_links`] holds it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub composite_links: Vec<Vec<ColumnRef>>,
+    /// The columns the schema left out, as [`SchemaInference::left_out`]
+    /// holds them, so a query naming one is told why it is absent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOutColumn>,
+}
+
+/// A column a schema left out of its table, whose values have no scalar
+/// form (a list, binary or a duration).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LeftOutColumn {
+    pub table: String,
+    pub column: String,
+    /// The column's data type, as the contract names it.
+    pub dtype: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -993,6 +1008,10 @@ pub struct SchemaInference {
     /// links of one column; absent on older saved schemas, which hold none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub composite_links: Vec<Vec<ColumnRef>>,
+    /// The columns describing the source left out, in table order; absent
+    /// on older saved schemas and where none was left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOutColumn>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -76,14 +76,55 @@ pub struct Relationship {
     pub dst_table: String,
 }
 
-/// A schema: its tables, in the order given, and the groups linking them.
+/// A column the schema left out of its table, whose values have no single
+/// value a row (a list, binary or a duration), by its data type's name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeftOut {
+    pub table: String,
+    pub column: String,
+    pub dtype: String,
+}
+
+/// A schema: its tables, in the order given, the groups linking them, and
+/// the columns it left out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaDefinition {
     pub tables: Vec<(String, TableDefinition)>,
     pub col_groups: Vec<ColumnKeyGroup>,
+    pub left_out: Vec<LeftOut>,
 }
 
 impl SchemaDefinition {
+    /// Why `table` holds no column `column`, as a refusal says it: the
+    /// schema left it out, and why, with what to do instead; or it is not
+    /// there at all.
+    pub fn absent_column(&self, table: &str, column: &str) -> String {
+        let Some(left) = self
+            .left_out
+            .iter()
+            .find(|l| l.table == table && l.column == column)
+        else {
+            return format!(
+                "Column '{column}' does not exist in table '{table}'. Please be mindful of case \
+                 sensitivity and ensure that the name is spelled correctly."
+            );
+        };
+        if left.dtype.ends_with("list") {
+            format!(
+                "Column '{column}' of table '{table}' holds a list in each row, so the schema \
+                 left it out: a query names columns of one value a row. To use its elements, \
+                 put them in a table of their own, one row per element with a column linking \
+                 to '{table}', and name that table's column."
+            )
+        } else {
+            format!(
+                "Column '{column}' of table '{table}' holds {} values, which have no form a \
+                 query reads, so the schema left it out.",
+                left.dtype
+            )
+        }
+    }
+
     pub fn table(&self, name: &str) -> Option<&TableDefinition> {
         self.tables.iter().find(|(n, _)| n == name).map(|(_, t)| t)
     }
