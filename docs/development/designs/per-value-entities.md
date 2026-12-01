@@ -87,6 +87,7 @@ A condition that mixes both kinds in one `OR` or `NOT` (`segment = 'retail' OR C
 - **Empty string:** a value of its own (a source that stores it as null, such as Oracle, follows its own rule).
 - **Near-unique column, float, timestamp or boolean:** allowed; when the median group holds one row, the warning names `T`'s primary key as the alternative.
 - **Column that is a link:** the referenced rows are the entity (`ambiguous-links.md`), never a value table.
+- **Precedence:** `sdm-pql` resolves `FOR EACH T.c` once, before route enumeration: primary key first, then a single-column foreign key, then a value table, which also covers a link to a non-unique column (`ambiguous-links.md`, Decision 1).
 - **List column (owner preference, pending final confirmation):** a row counts toward each of its elements, with a warning; an answer exists and is the usual meaning of a tag list, so refusing would break the principle.
 - **Explicit `indices` naming absent values (owner preference, pending final confirmation):** refused, as an absent primary key is today (`NotInTable`), naming each value and any present value it matches after case and space folding; a value with no rows has no node and no context, so there is no answer to give.
 - **Internal columns:** `__kumo_values_*`, `__kumo_rows` and `__kumo_first` never appear in outputs or explanations; results and explanations show the value under the column's own name and `V` as "values of `T.c`".
