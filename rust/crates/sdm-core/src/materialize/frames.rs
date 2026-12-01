@@ -129,6 +129,10 @@ impl FrameGraph {
             batch: selected.batch,
         })
     }
+    /// How many of `table`'s rows there are, and how many hold `column`.
+    pub(super) fn non_null(&self, table: &str, column: &str) -> Result<(usize, usize), CoreError> {
+        self.0.snapshot.non_null(table, column)
+    }
     /// One unwindowed step along a chain of links: the rows of `edge.src`
     /// each of `keys` reaches, `columns` of them, each with its key's
     /// position.

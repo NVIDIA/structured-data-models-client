@@ -74,6 +74,20 @@ pub struct Validation {
     /// (`str(query.entity_ast.condition)`), which its notices and its
     /// refusal of a sample left empty quote.
     pub entity_filter: Option<String>,
+    /// For each aggregation whose table reaches the entity's by more than
+    /// one route, every route found, in the validator's order ([`routes`]):
+    /// a run that gathers labels chooses among them and says which.
+    pub routes: Vec<RouteChoice>,
+}
+
+/// The routes by which an aggregated table reaches the entity's, when there
+/// is more than one: every route found, in the order the validator gives
+/// them ([`parser::validator::join::JoinValidator::routes`]), the first the
+/// one the validated query carries. Each route's links in order, the first
+/// leaving the aggregated table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteChoice {
+    pub routes: Vec<Vec<Link>>,
 }
 
 impl Validation {
@@ -86,6 +100,7 @@ impl Validation {
             steps: None,
             ranking: None,
             entity_filter: None,
+            routes: Vec::new(),
         }
     }
 
@@ -302,6 +317,7 @@ fn resolve_here(
     let refusals = check_capabilities(&features(&query, schema), profile);
     if refusals.is_empty() {
         let steps = per_step(&validated).map_err(halted)?;
+        let routes = routes(&query, &schema_definition(schema));
         return Ok(Validation {
             diagnostics: found,
             query: Some(query),
@@ -310,6 +326,7 @@ fn resolve_here(
             steps,
             ranking: per_candidate(&validated),
             entity_filter: entity_filter(&validated),
+            routes,
         });
     }
     let later = found.split_off(found.iter().take_while(|d| is_error(d)).count());
@@ -714,6 +731,51 @@ fn span(span: Option<parser::Span>) -> Option<Span> {
         end_row: at(span.end_row),
         end_col: at(span.end_col),
     })
+}
+
+/// For each aggregation of `query` whose table reaches the entity's by more
+/// than one route of links, every route found, in the validator's order.
+fn routes(query: &ValidatedQuery, schema: &parser::SchemaDefinition) -> Vec<RouteChoice> {
+    let joins = parser::validator::join::JoinValidator::new(schema);
+    let mut choices: Vec<RouteChoice> = Vec::new();
+    for part in [
+        Some(&query.entity),
+        Some(&query.target),
+        query.assuming.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        walk(part, &mut |node| {
+            let NodeKind::Aggregation { route, .. } = &node.kind else {
+                return;
+            };
+            let (Some(first), Some(last)) = (route.first(), route.last()) else {
+                return;
+            };
+            let found = joins.routes(&first.from.table, &last.to.table);
+            if found.len() < 2 {
+                return;
+            }
+            let choice = RouteChoice {
+                routes: found
+                    .iter()
+                    .map(|r| {
+                        r.iter()
+                            .map(|l| Link {
+                                from: column_ref(&l.from),
+                                to: column_ref(&l.to),
+                            })
+                            .collect()
+                    })
+                    .collect(),
+            };
+            if !choices.contains(&choice) {
+                choices.push(choice);
+            }
+        });
+    }
+    choices
 }
 
 /// A response's errors, then its warnings.

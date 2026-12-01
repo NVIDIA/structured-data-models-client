@@ -12,9 +12,13 @@ these packages. The three Python distributions share one version.
 - **Aggregation along a chain of links.**
   An aggregation over a table more than one link away from the entity is now answered, where 1.0 refused it.
   For example, `PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.id` follows details to orders to territories.
-  The client follows the shortest route of child-to-parent foreign keys, up to six links, and reads the window off the aggregated table's own time column.
-  When two or more routes tie for the shortest, the query is refused with `INVALID_REQUEST`, and the message names each route by its link columns.
-  A longer route beside the shortest one is left aside, so a query that 1.0 answered along one link gets the same answer.
+  The client follows a route of child-to-parent foreign keys, up to six links, and reads the window off the aggregated table's own time column.
+  Where there is more than one route, it applies these rules in order until one route is left: fewest links; then coverage, leaving aside a route whose links hold a key on at least 10 percentage points fewer rows than the best one; then link columns named as the keys they point to, ahead of role links such as `return_order_id`; then the first by its link columns (`table.column`, in order).
+  The order the schema declares relationships in never decides.
+  Coverage is counted once per request, by the source's key counts or from the tables in memory.
+  Whenever more than one route exists, a `ROUTE_CHOSEN` warning names the route followed and the rule that chose it, and lists every route found, up to ten.
+  A query that 1.0 answered along one link gets the same answer, now with that warning where a longer route also exists.
+  A table with two foreign keys into the same parent is no longer refused: one is chosen by the rules above, with the warning.
   A row whose key is null at any step reaches no entity, and a key repeated in a middle table is refused rather than counted twice.
   List-valued targets and `PredictiveQuery.labels` are still refused along a chain.
 

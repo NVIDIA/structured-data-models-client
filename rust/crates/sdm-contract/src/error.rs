@@ -746,6 +746,7 @@ warning_codes! {
     ViewReadInPart = "VIEW_READ_IN_PART",
     SeedIgnored = "SEED_IGNORED",
     SessionCleanup = "SESSION_CLEANUP",
+    RouteChosen = "ROUTE_CHOSEN",
 }
 
 sentences! {
@@ -1102,6 +1103,8 @@ sentences! {
     ExcludedNotAFeature = "excluded_not_a_feature", E::InvalidRequest;
     NullComparedNowhere = "null_compared_nowhere", E::InvalidRequest;
     NoUniqueForeignKey = "no_unique_foreign_key", E::InvalidRequest;
+    RouteChosen = "route_chosen", W::RouteChosen;
+    RouteChosenMany = "route_chosen_many", W::RouteChosen;
     ContextTooRestrictive = "context_too_restrictive", E::InvalidRequest;
     NoEntityAtAnchor = "no_entity_at_anchor", E::InvalidRequest;
     NoEntityAtAnchorLater = "no_entity_at_anchor_later", E::InvalidRequest;

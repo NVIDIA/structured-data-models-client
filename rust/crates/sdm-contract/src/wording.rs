@@ -1169,6 +1169,12 @@ pub fn template(sentence: Sentence) -> Template {
         S::NoUniqueForeignKey => said(
             r#"no single foreign key leads from a table the query aggregates to the entity table, so the query cannot be gathered"#,
         ),
+        S::RouteChosen => said(
+            r#"Table '{aggregated}' reaches table '{entity}' by more than one route of foreign keys, and the labels follow {chosen}, since {decided_by}. Routes found: {routes!R}. To choose the last link of the route, name it as the entity, FOR EACH <table>.<link column>, such as FOR EACH {last_link}."#,
+        ),
+        S::RouteChosenMany => said(
+            r#"Table '{aggregated}' reaches table '{entity}' by more than one route of foreign keys, and the labels follow {chosen}, since {decided_by}. Routes found: {routes!R}; and {more:,} more. To choose the last link of the route, name it as the entity, FOR EACH <table>.<link column>, such as FOR EACH {last_link}."#,
+        ),
         S::ContextTooRestrictive => said(
             r#"Failed to collect any context examples. Is your predictive query too restrictive?"#,
         ),

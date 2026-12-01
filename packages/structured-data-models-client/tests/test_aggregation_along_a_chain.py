@@ -7,12 +7,15 @@
 `SUM(details.amount, 0, 30, days) FOR EACH territories.tid`, where each detail
 belongs to an order and each order to a territory, has one answer: follow the
 links up from details to territories and add up the details each territory
-reaches. When exactly one shortest route of child-to-parent links joins the
-two tables, the client follows it. The window is the aggregated table's own:
-a detail counts when the detail falls in it, whenever its order was placed.
+reaches. The window is the aggregated table's own: a detail counts when the
+detail falls in it, whenever its order was placed.
 
-Two shortest routes are two different questions, so that is still refused,
-and the refusal names both.
+Where more than one route of child-to-parent links joins the two tables, the
+client follows the one with the fewest links; among those, the one whose
+links hold a key on clearly more rows; then the one whose link columns are
+named as the keys they point to; then the first by its link columns. A
+warning names the route followed, the rule that chose it, and every route
+found.
 
 Each label is checked against a direct computation in pandas, at every anchor
 the context holds.
@@ -120,7 +123,7 @@ TWO_HOPS = [DETAILS_TO_ORDERS, ORDERS_TO_TERRITORIES]
 THREE_HOPS = [DETAILS_TO_ORDERS, ORDERS_TO_STORES, STORES_TO_TERRITORIES]
 
 
-def schema(links: list[Relationship]) -> Schema:
+def schema(links: list[Relationship], **tables: pd.DataFrame) -> Schema:
     frames = {
         'territories': territories(),
         'orders': orders(),
@@ -128,6 +131,7 @@ def schema(links: list[Relationship]) -> Schema:
         'stores': stores(),
         'shipments': shipments(),
     }
+    frames.update(tables)
     named = {link.source_table for link in links} | {
         link.target_table for link in links
     }
@@ -144,9 +148,20 @@ def schema(links: list[Relationship]) -> Schema:
 
 def context_labels(query: str, links: list[Relationship]) -> pd.DataFrame:
     """The context's labels, one row for each entity at each anchor."""
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore')
-        request = PredictiveQuery(query, schema(links)).materialize(
+    return labels_and_warnings(query, links)[0]
+
+
+def route_warnings(caught: list[str]) -> list[str]:
+    return [text for text in caught if text.startswith('[ROUTE_CHOSEN]')]
+
+
+def labels_and_warnings(
+    query: str, links: list[Relationship], **tables: pd.DataFrame
+) -> tuple[pd.DataFrame, list[str]]:
+    """The context's labels, and the route warnings materializing gave."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        request = PredictiveQuery(query, schema(links, **tables)).materialize(
             indices=[0],
             model=KumoRelational(),
             anchor_time=_days(90),
@@ -154,7 +169,7 @@ def context_labels(query: str, links: list[Relationship]) -> pd.DataFrame:
         )
     table = request.payloads[0]['context']['instance_table']
     frame = pd.DataFrame(table['rows'], columns=table['columns'])
-    return pd.DataFrame(
+    labels = pd.DataFrame(
         {
             'entity': frame['__kumo_entity_ref_0'].astype(int),
             'anchor': pd.to_datetime(
@@ -163,13 +178,19 @@ def context_labels(query: str, links: list[Relationship]) -> pd.DataFrame:
             'label': frame['TARGET'].astype(float),
         }
     )
+    return labels, route_warnings([str(w.message) for w in caught])
 
 
 def reached(route: list[Relationship], *, timed_on: str) -> pd.DataFrame:
     """Each row of the route's first table with the entity it reaches and the
     time of the table `timed_on` names. A null key on the way reaches no
     entity."""
-    frames = {'orders': orders(), 'details': details(), 'stores': stores()}
+    frames = {
+        'orders': orders(),
+        'details': details(),
+        'stores': stores(),
+        'shipments': shipments(),
+    }
     first = frames[route[0].source_table]
     rows = pd.DataFrame(
         {
@@ -307,38 +328,107 @@ def test_the_window_is_read_off_the_aggregated_table():
     assert labels.label.tolist() == right
 
 
-# --- two shortest routes are two questions ---------------------------------
+# --- routes as short as each other ------------------------------------------
+
+ORDERS_ROUTE = 'details -> orders -> territories (details.oid, orders.tid)'
+SHIPMENTS_ROUTE = (
+    'details -> shipments -> territories (details.shid, shipments.tid)'
+)
+FEWEST_LINKS = 'since it has the fewest links'
+COVERAGE = 'since its links hold a key on clearly more rows'
+PLAIN_NAME = 'since its link columns are named as the keys they point to'
+ALPHABETICAL = 'since its link columns come first in alphabetical order'
 
 
-def test_two_shortest_routes_are_refused_by_naming_both():
-    with pytest.raises(StructuredDataError) as raised:
-        context_labels(
-            'PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid',
-            TWO_HOPS + [DETAILS_TO_SHIPMENTS, SHIPMENTS_TO_TERRITORIES],
-        )
-    message = str(raised.value)
-    assert raised.value.code == 'INVALID_REQUEST', message
-    assert 'details -> orders -> territories' in message, message
-    assert 'details -> shipments -> territories' in message, message
-    assert 'an aggregation joins on one key' not in message, message
+def assert_one_route_warning(
+    caught: list[str], chosen: str, rule: str, found: list[str]
+) -> None:
+    assert len(caught) == 1, caught
+    text = caught[0]
+    assert f'the labels follow {chosen}, {rule}' in text, text
+    listed = text.split('Routes found: ')[1].split('. To choose')[0]
+    assert listed == '; '.join(found), text
+    assert 'FOR EACH <table>.<link column>' in text, text
 
 
-def test_two_links_into_one_table_are_refused_by_naming_both_columns():
-    """Two foreign keys from details into orders make two routes of the same
-    length, told apart only by their first link's column."""
-    with pytest.raises(StructuredDataError) as raised:
-        context_labels(
-            'PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid',
-            TWO_HOPS + [Relationship('details', 'shid', 'orders', 'oid')],
-        )
-    message = str(raised.value)
-    assert raised.value.code == 'INVALID_REQUEST', message
-    assert (
-        'details -> orders -> territories (details.oid, orders.tid)' in message
-    ), message
-    assert (
-        'details -> orders -> territories (details.shid, orders.tid)' in message
-    ), message
+def with_links_named(*names: str, shifted: str | None = None) -> pd.DataFrame:
+    """details with a copy of its foreign key into orders under each of
+    `names`, its nulls in the same rows; `shifted` names a copy pointing at
+    the next order instead, so labels along it differ."""
+    frame = details()
+    for name in names:
+        frame[name] = frame['oid']
+    if shifted:
+        frame[shifted] = (frame['oid'] + 1) % ORDERS
+    return frame
+
+
+@pytest.mark.parametrize('order', ['as written', 'reversed'])
+def test_coverage_chooses_among_routes_as_short(order):
+    """details.oid misses a row and orders.tid one in twelve, so the route
+    through orders reaches about 89% of details; the one through shipments
+    reaches every detail: more than ten points clearly more."""
+    links = TWO_HOPS + [DETAILS_TO_SHIPMENTS, SHIPMENTS_TO_TERRITORIES]
+    if order == 'reversed':
+        links = links[::-1]
+    labels, caught = labels_and_warnings(
+        'PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid',
+        links,
+    )
+    assert_every_entity_at_the_anchor(labels)
+    through_shipments = [DETAILS_TO_SHIPMENTS, SHIPMENTS_TO_TERRITORIES]
+    want = expected(labels, through_shipments, 'SUM')
+    assert labels.label.tolist() == want
+    assert want != expected(labels, TWO_HOPS, 'SUM')
+    assert_one_route_warning(
+        caught, SHIPMENTS_ROUTE, COVERAGE, [ORDERS_ROUTE, SHIPMENTS_ROUTE]
+    )
+
+
+def test_a_link_named_as_its_key_comes_before_a_role_link():
+    """details.a_oid comes first by name and covers as many rows, but
+    details.oid is named as the key it points to."""
+    labels, caught = labels_and_warnings(
+        'PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid',
+        [Relationship('details', 'a_oid', 'orders', 'oid')] + TWO_HOPS,
+        details=with_links_named(shifted='a_oid'),
+    )
+    assert labels.label.tolist() == expected(labels, TWO_HOPS, 'SUM')
+    by_role = 'details -> orders -> territories (details.a_oid, orders.tid)'
+    assert_one_route_warning(
+        caught, ORDERS_ROUTE, PLAIN_NAME, [ORDERS_ROUTE, by_role]
+    )
+
+
+def test_role_links_alike_in_all_else_follow_the_first_by_name():
+    """Two foreign keys from details into orders, both role links, holding a
+    key in the same rows: details.a_oid comes before details.b_oid."""
+    labels, caught = labels_and_warnings(
+        'PREDICT COUNT(details.*, 0, 30, days) FOR EACH territories.tid',
+        [
+            Relationship('details', 'b_oid', 'orders', 'oid'),
+            Relationship('details', 'a_oid', 'orders', 'oid'),
+            ORDERS_TO_TERRITORIES,
+        ],
+        details=with_links_named('a_oid', shifted='b_oid'),
+    )
+    # a_oid holds what oid holds, so the labels are oid's.
+    assert labels.label.tolist() == expected(labels, TWO_HOPS, 'COUNT')
+    route = 'details -> orders -> territories (details.{}_oid, orders.tid)'
+    assert_one_route_warning(
+        caught,
+        route.format('a'),
+        ALPHABETICAL,
+        [route.format('a'), route.format('b')],
+    )
+
+
+def test_one_route_gives_no_route_warning():
+    _, caught = labels_and_warnings(
+        'PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid',
+        TWO_HOPS,
+    )
+    assert caught == []
 
 
 # --- a longer route beside the shortest is not a second question ----------
@@ -347,7 +437,7 @@ def test_two_links_into_one_table_are_refused_by_naming_both_columns():
 def test_a_longer_route_beside_the_shortest_leaves_the_shortest_followed():
     """details -> orders -> stores -> territories is there as well, a link
     longer: the shortest route is the one followed."""
-    labels = context_labels(
+    labels, caught = labels_and_warnings(
         'PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid',
         THREE_HOPS + [ORDERS_TO_TERRITORIES],
     )
@@ -355,16 +445,32 @@ def test_a_longer_route_beside_the_shortest_leaves_the_shortest_followed():
     want = expected(labels, TWO_HOPS, 'SUM')
     assert labels.label.tolist() == want
     assert want != expected(labels, THREE_HOPS, 'SUM')
+    longer = (
+        'details -> orders -> stores -> territories '
+        '(details.oid, orders.sid, stores.tid)'
+    )
+    assert_one_route_warning(
+        caught, ORDERS_ROUTE, FEWEST_LINKS, [ORDERS_ROUTE, longer]
+    )
 
 
 def test_one_link_beside_a_longer_route_is_still_one_link():
     """As 2.0 answers it: orders points at territories directly."""
-    labels = context_labels(
+    labels, caught = labels_and_warnings(
         'PREDICT COUNT(orders.*, 0, 30, days) FOR EACH territories.tid',
         [ORDERS_TO_TERRITORIES, ORDERS_TO_STORES, STORES_TO_TERRITORIES],
     )
     assert labels.label.tolist() == expected(
         labels, [ORDERS_TO_TERRITORIES], 'COUNT'
+    )
+    assert_one_route_warning(
+        caught,
+        'orders -> territories (orders.tid)',
+        FEWEST_LINKS,
+        [
+            'orders -> territories (orders.tid)',
+            'orders -> stores -> territories (orders.sid, stores.tid)',
+        ],
     )
 
 
@@ -445,8 +551,14 @@ def duckdb_schema(links: list[Relationship], **tables: pd.DataFrame) -> Schema:
 
 
 def source_labels(query: str, described: Schema) -> pd.DataFrame:
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore')
+    return source_labels_and_warnings(query, described)[0]
+
+
+def source_labels_and_warnings(
+    query: str, described: Schema
+) -> tuple[pd.DataFrame, list[str]]:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
         request = PredictiveQuery(query, described).materialize(
             indices=[0],
             model=KumoRelational(),
@@ -455,7 +567,7 @@ def source_labels(query: str, described: Schema) -> pd.DataFrame:
         )
     table = request.payloads[0]['context']['instance_table']
     frame = pd.DataFrame(table['rows'], columns=table['columns'])
-    return pd.DataFrame(
+    labels = pd.DataFrame(
         {
             'entity': frame['__kumo_entity_ref_0'].astype(int),
             'anchor': pd.to_datetime(
@@ -464,6 +576,7 @@ def source_labels(query: str, described: Schema) -> pd.DataFrame:
             'label': frame['TARGET'].astype(float),
         }
     )
+    return labels, route_warnings([str(w.message) for w in caught])
 
 
 @pytest.mark.parametrize(
@@ -501,3 +614,20 @@ def test_a_key_repeated_in_a_middle_table_is_refused_not_counted_twice():
     message = str(raised.value)
     assert raised.value.code == 'INVALID_REQUEST', message
     assert 'orders.oid is not unique' in message, message
+
+
+def test_a_database_source_measures_coverage_with_its_key_counts():
+    """The same choice as from frames, its coverage counted by the source."""
+    links = TWO_HOPS + [DETAILS_TO_SHIPMENTS, SHIPMENTS_TO_TERRITORIES]
+    labels, caught = source_labels_and_warnings(
+        'PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid',
+        duckdb_schema(links),
+    )
+    through_shipments = [DETAILS_TO_SHIPMENTS, SHIPMENTS_TO_TERRITORIES]
+    assert labels.label.tolist() == expected(labels, through_shipments, 'SUM')
+    assert_one_route_warning(
+        caught,
+        SHIPMENTS_ROUTE,
+        COVERAGE,
+        [ORDERS_ROUTE, SHIPMENTS_ROUTE],
+    )

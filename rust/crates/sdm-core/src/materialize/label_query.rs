@@ -180,7 +180,15 @@ pub(crate) async fn extract(
         target_query.problem_type = None;
         target_query.num_forecasts = 1;
     }
-    let asked = asked(&target_query)?;
+    let mut asked = asked(&target_query)?;
+    super::routes::choose(
+        asker,
+        frames.as_ref(),
+        &graph,
+        &mut asked,
+        &validation.routes,
+    )
+    .await?;
     let entity = graph
         .table(&asked.entity_table)
         .ok_or_else(|| internal("labels entity absent"))?;

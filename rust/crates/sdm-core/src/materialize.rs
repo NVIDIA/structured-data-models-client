@@ -60,6 +60,7 @@ pub(crate) mod examples;
 pub(crate) mod frames;
 pub(crate) mod label_query;
 mod pushdown;
+mod routes;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -432,6 +433,18 @@ impl Shape {
     /// sampler meets them (`_add_time_offset`, depth first, left to
     /// right); a query with one is temporal (`QueryType.TEMPORAL`), one
     /// without static. A filter holds none.
+    fn windowed_mut<'a>(&'a mut self, into: &mut Vec<&'a mut Windowed>) {
+        match self {
+            Shape::Column(_) => {}
+            Shape::Aggregated(windowed) | Shape::Links(windowed) => into.push(windowed),
+            Shape::Condition { target, .. } | Shape::Not(target) => target.windowed_mut(into),
+            Shape::Both { left, right, .. } => {
+                left.windowed_mut(into);
+                right.windowed_mut(into);
+            }
+        }
+    }
+
     fn windowed<'a>(&'a self, into: &mut Vec<&'a Windowed>) {
         match self {
             Shape::Column(_) => {}
@@ -3372,6 +3385,9 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     let (Some(validated), Some(source_query)) = (validation.query, validation.text) else {
         return Err(unresolved(&query, &validation.diagnostics));
     };
+    // The routes among which the labels' route is chosen, where an
+    // aggregated table reaches the entity's by more than one.
+    let route_choices = validation.routes;
     // An entity filter chooses the labelled examples, never the entities
     // scored, which the client says before it gathers
     // (`_warn_the_filter_chose_only_the_examples`), as a code and the
@@ -3440,7 +3456,8 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         }
         Err(err) => return Err(err),
     };
-    let asked = asked(&validated)?;
+    let mut asked = asked(&validated)?;
+    routes::choose(asker, frames.as_ref(), &graph, &mut asked, &route_choices).await?;
     if let Some(frame) = &frames
         && asked.task == Task::Regression
         && let Shape::Column(column) = &asked.target

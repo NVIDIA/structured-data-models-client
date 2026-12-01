@@ -947,6 +947,23 @@ impl Snapshot {
         })
     }
 
+    /// How many of `table`'s admitted rows there are, and how many of them
+    /// hold a value of `column`: a key column's coverage, as a source's
+    /// key count gives it.
+    pub fn non_null(&self, table: &str, column: &str) -> Result<(usize, usize), CoreError> {
+        let held = self
+            .tables
+            .get(table)
+            .ok_or_else(|| invalid("unknown frame table"))?;
+        let values = named(&held.rows, column)?;
+        let present = held
+            .valid
+            .iter()
+            .filter(|&&row| values.is_valid(row))
+            .count();
+        Ok((held.valid.len(), present))
+    }
+
     /// One step along a chain of links, with no window and no time: every
     /// row of `edge.src` whose foreign key names a row of `edge.dst` keyed
     /// by one of `keys`, each with the position of its key. A key that

@@ -1,0 +1,133 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+// All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! The routes an aggregation's table reaches the entity's by, in the order
+//! the rules that need no data put them: fewest links, then fewest role
+//! links, then by link columns; never the schema's order.
+#[allow(
+    dead_code,
+    reason = "shared helpers include schemas used by other test binaries"
+)]
+mod pql_support;
+use pql_support::{NoZones, facts, profile};
+use sdm_contract::ops::{ColumnRef, Dtype, QueryColumn, QuerySchema, QueryTable, Stype};
+use sdm_contract::pql::NodeKind;
+use sdm_core::pql::{Validation, resolve};
+
+fn column(name: &str, dtype: Dtype, stype: Stype) -> QueryColumn {
+    QueryColumn {
+        name: name.into(),
+        dtype,
+        stype,
+    }
+}
+
+fn at(table: &str, column: &str) -> ColumnRef {
+    ColumnRef {
+        table: table.into(),
+        column: column.into(),
+    }
+}
+
+/// `events` holding `keys` foreign keys into `users`, named `k00`, `k01`,
+/// and so on, and `user_id` where `plain`, each its own link: as many
+/// routes of one link.
+fn schema(keys: usize, plain: bool) -> QuerySchema {
+    let mut names: Vec<String> = (0..keys).map(|k| format!("k{k:02}")).collect();
+    if plain {
+        names.push("user_id".into());
+    }
+    let mut events = vec![
+        column("event_id", Dtype::Int, Stype::Id),
+        column("at", Dtype::Time, Stype::Timestamp),
+        column("amount", Dtype::Float, Stype::Numerical),
+    ];
+    events.extend(names.iter().map(|n| column(n, Dtype::Int, Stype::Id)));
+    QuerySchema {
+        tables: vec![
+            QueryTable {
+                name: "users".into(),
+                primary_key: Some("user_id".into()),
+                time_column: None,
+                end_time_column: None,
+                columns: vec![column("user_id", Dtype::Int, Stype::Id)],
+            },
+            QueryTable {
+                name: "events".into(),
+                primary_key: Some("event_id".into()),
+                time_column: Some("at".into()),
+                end_time_column: None,
+                columns: events,
+            },
+        ],
+        links: names
+            .iter()
+            // Declared last first: the order chosen is not the schema's.
+            .rev()
+            .map(|n| vec![at("users", "user_id"), at("events", n)])
+            .collect(),
+    }
+}
+
+fn read(keys: usize, plain: bool) -> Validation {
+    resolve(
+        "PREDICT SUM(events.amount, 0, 30, days) FOR EACH users.user_id",
+        &schema(keys, plain),
+        &profile("RELATIONAL"),
+        &facts(),
+        &NoZones,
+    )
+    .unwrap()
+}
+
+/// The links the validated query's aggregation follows.
+fn followed(validation: &Validation) -> Vec<String> {
+    let query = validation.query.as_ref().expect("the query is accepted");
+    let NodeKind::Join { target, .. } = &query.target.kind else {
+        panic!("the target is not joined: {:?}", query.target.kind);
+    };
+    let NodeKind::Aggregation { route, .. } = &target.kind else {
+        panic!("the join holds no aggregation");
+    };
+    route.iter().map(|l| l.from.column.clone()).collect()
+}
+
+/// The columns of each route offered, in order.
+fn offered(validation: &Validation) -> Vec<Vec<String>> {
+    let [choice] = validation.routes.as_slice() else {
+        panic!("{:?}", validation.routes);
+    };
+    choice
+        .routes
+        .iter()
+        .map(|r| r.iter().map(|l| l.from.column.clone()).collect())
+        .collect()
+}
+
+#[test]
+fn one_route_offers_no_choice() {
+    let validation = read(1, false);
+    assert_eq!(followed(&validation), ["k00"]);
+    assert!(validation.routes.is_empty());
+}
+
+#[test]
+fn role_links_tie_in_order_of_their_columns_whatever_the_schema_s_order() {
+    let validation = read(3, false);
+    assert_eq!(followed(&validation), ["k00"]);
+    assert_eq!(offered(&validation), [["k00"], ["k01"], ["k02"]]);
+}
+
+#[test]
+fn a_plain_link_comes_before_role_links() {
+    let validation = read(2, true);
+    assert_eq!(followed(&validation), ["user_id"]);
+    assert_eq!(offered(&validation), [["user_id"], ["k00"], ["k01"]]);
+}
+
+#[test]
+fn every_route_is_offered_however_many() {
+    let validation = read(13, false);
+    assert_eq!(offered(&validation).len(), 13);
+}

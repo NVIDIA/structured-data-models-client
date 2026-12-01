@@ -217,7 +217,13 @@ impl<'a> JoinValidator<'a> {
     }
 
     /// Every route of links, child to parent, from `start` to `goal`, each
-    /// table on it once and at most [`MOST_LINKS`] long, shortest first.
+    /// table on it once and at most [`MOST_LINKS`] long, in the order the
+    /// rules that need no data choose among them: fewest links first; then
+    /// fewest role links, a link whose column is not named as the key it
+    /// points to (`return_order_id` to `orders.order_id`); then by the
+    /// columns its links follow (`table.column`, in the route's order),
+    /// compared as text. Never in the order the schema gives the links.
+    /// What a run reads of the data may choose among the shortest first.
     pub fn routes(&self, start: &str, goal: &str) -> Vec<Vec<Link>> {
         fn walk(
             links: &[Link],
@@ -248,50 +254,28 @@ impl<'a> JoinValidator<'a> {
         let mut found = Vec::new();
         let mut seen = BTreeSet::from([start.to_string()]);
         walk(&links, start, goal, &mut Vec::new(), &mut seen, &mut found);
-        found.sort_by_key(Vec::len);
+        found.sort_by_cached_key(|route| {
+            let columns: Vec<String> = route.iter().map(|l| l.from.to_string()).collect();
+            (route.len(), role_links(route), columns)
+        });
         found
     }
 
-    /// The one shortest route an aggregation of `fkey_table` follows up to
-    /// `pkey_table`, longer ones left aside, and an error unless there is
-    /// exactly one: none, as `_find_keys` reports it; several of the
-    /// shortest length, each named by its links, since each is a different
-    /// question.
+    /// The route an aggregation of `fkey_table` follows up to
+    /// `pkey_table`: the first of [`JoinValidator::routes`], which a run
+    /// may replace by another as short where the data decides; with none,
+    /// the error `_find_keys` reports.
     fn find_route(
         &self,
         node: &NodeRef,
         fkey_table: &str,
         pkey_table: &str,
     ) -> (Vec<Link>, ValidationResponse) {
-        let mut routes = self.routes(fkey_table, pkey_table);
-        if let Some(shortest) = routes.first().map(Vec::len) {
-            routes.retain(|r| r.len() == shortest);
-        }
-        match routes.len() {
-            0 => {
+        match self.routes(fkey_table, pkey_table).into_iter().next() {
+            Some(route) => (route, ValidationResponse::default()),
+            None => {
                 let (_, response) =
                     self.find_keys(node, fkey_table, pkey_table, false, false, None);
-                (Vec::new(), response)
-            }
-            1 => (routes.remove(0), ValidationResponse::default()),
-            _ => {
-                let mut response = ValidationResponse::default();
-                let named: Vec<String> = routes.iter().map(|r| route_text(r)).collect();
-                response.errors.push(ValidationError::new(
-                    "Ambiguous link between tables",
-                    format!(
-                        "{}: Encountered an error when processing '{}'. The shortest route \
-                         of foreign keys from table {fkey_table} to table {pkey_table} is not \
-                         unique (got \
-                         [{}]). Each route asks a different question, so none is picked. Keep \
-                         the links of the route this query means and drop the others.",
-                        loc_start(node),
-                        ast::to_string(node),
-                        named.join("; ")
-                    ),
-                    codes::JOIN_AMBIGUOUS_FOREIGN_KEY,
-                    span(node),
-                ));
                 (Vec::new(), response)
             }
         }
@@ -647,7 +631,16 @@ impl<'a> JoinValidator<'a> {
     }
 }
 
-/// A route as a refusal names it: its tables in order, then the column
+/// How many links of `route` are role links: a column not named as the
+/// key it points to.
+pub fn role_links(route: &[Link]) -> usize {
+    route
+        .iter()
+        .filter(|l| l.from.col_name != l.to.col_name)
+        .count()
+}
+
+/// A route as a message names it: its tables in order, then the column
 /// each link follows, `details -> orders -> territories (details.oid,
 /// orders.tid)`.
 pub fn route_text(route: &[Link]) -> String {

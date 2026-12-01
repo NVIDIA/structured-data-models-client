@@ -6,9 +6,12 @@ package com.nvidia.sdm;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.nvidia.sdm.internal.Json;
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.util.*;
+import java.util.concurrent.Callable;
 import java.util.function.Function;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.*;
@@ -20,8 +23,11 @@ import org.junit.jupiter.api.Test;
  *
  * <p>When exactly one shortest route of child-to-parent links joins the aggregated table to the
  * entity table, each label is the aggregate over the rows reached along that route, with the
- * window read off the aggregated table's own time column. Two shortest routes are still refused,
- * and the refusal names both. The same fixture as the Python test of the same name.
+ * window read off the aggregated table's own time column. Where more than one route joins them,
+ * the one with the fewest links is followed; among those, the one whose links hold a key on clearly
+ * more rows; then the one whose link columns are named as their keys; then the first by its link
+ * columns. A warning names the route, the rule that chose it and every route found. The same
+ * fixture as the Python test of the same name.
  */
 @SuppressWarnings("unchecked")
 class AggregationAlongAChainTest {
@@ -62,6 +68,9 @@ class AggregationAlongAChainTest {
         t.put("did", range(DETAILS, i -> (long) i));
         t.put("oid", range(DETAILS, i -> i == DETAILS - 1 ? null : (long) (i % ORDERS)));
         t.put("shid", range(DETAILS, i -> (long) (i % 4)));
+        // Role links into orders, null where oid is: a_oid holds what oid holds, b_oid the next order.
+        t.put("a_oid", range(DETAILS, i -> i == DETAILS - 1 ? null : (long) (i % ORDERS)));
+        t.put("b_oid", range(DETAILS, i -> i == DETAILS - 1 ? null : (long) ((i + 1) % ORDERS)));
         t.put("amount", range(DETAILS, i -> i + 1.0));
         t.put("at", range(DETAILS, i -> OFFSETS[i % OFFSETS.length]));
       }
@@ -255,39 +264,106 @@ class AggregationAlongAChainTest {
     assertEquals(right, values(labels));
   }
 
-  @Test void twoShortestRoutesAreRefusedByNamingBoth() {
-    List<Relationship> links = new ArrayList<>(TWO_HOPS);
-    links.addAll(List.of(DETAILS_TO_SHIPMENTS, SHIPMENTS_TO_TERRITORIES));
-    StructuredDataException refused = assertThrows(StructuredDataException.class, () -> contextLabels(
-        "PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid", links));
-    String message = refused.getMessage();
-    assertEquals("INVALID_REQUEST", refused.code(), message);
-    assertTrue(message.contains("details -> orders -> territories"), message);
-    assertTrue(message.contains("details -> shipments -> territories"), message);
-    assertFalse(message.contains("an aggregation joins on one key"), message);
+  static final String ORDERS_ROUTE = "details -> orders -> territories (details.oid, orders.tid)";
+
+  /** What {@code action} wrote to the warnings' log, which the tests' SLF4J binding writes to stderr. */
+  static List<String> routeWarnings(Callable<?> action) throws Exception {
+    PrintStream original = System.err;
+    ByteArrayOutputStream written = new ByteArrayOutputStream();
+    System.setErr(new PrintStream(written, true, StandardCharsets.UTF_8));
+    try {
+      action.call();
+    } finally {
+      System.setErr(original);
+    }
+    return written.toString(StandardCharsets.UTF_8).lines().filter(l -> l.contains("[ROUTE_CHOSEN]")).toList();
   }
 
-  /** Two foreign keys from details into orders: two routes of one length, told apart by column. */
-  @Test void twoLinksIntoOneTableAreRefusedByNamingBothColumns() {
+  static final String SHIPMENTS_ROUTE = "details -> shipments -> territories (details.shid, shipments.tid)";
+  static final String FEWEST_LINKS = "since it has the fewest links";
+  static final String COVERAGE = "since its links hold a key on clearly more rows";
+  static final String PLAIN_NAME = "since its link columns are named as the keys they point to";
+  static final String ALPHABETICAL = "since its link columns come first in alphabetical order";
+
+  static void assertOneRouteWarning(List<String> said, String chosen, String rule, List<String> found) {
+    assertEquals(1, said.size(), said::toString);
+    String text = said.get(0);
+    assertTrue(text.contains("the labels follow " + chosen + ", " + rule), text);
+    assertTrue(text.contains("Routes found: " + String.join("; ", found) + ". To choose"), text);
+    assertTrue(text.contains("FOR EACH <table>.<link column>"), text);
+  }
+
+  /** The labels and the route warnings of a query over {@code links}. */
+  record Said(List<Label> labels, List<String> warnings) {}
+
+  static Said said(String query, List<Relationship> links) throws Exception {
+    List<List<Label>> got = new ArrayList<>();
+    var warnings = routeWarnings(() -> got.add(contextLabels(query, links)));
+    return new Said(got.get(0), warnings);
+  }
+
+  /**
+   * details.oid misses a row and orders.tid one in twelve, so the route through orders reaches
+   * about 89% of details and the one through shipments every detail: clearly more, in either order.
+   */
+  @Test void coverageChoosesAmongRoutesAsShort() throws Exception {
     List<Relationship> links = new ArrayList<>(TWO_HOPS);
-    links.add(new Relationship("details", "shid", "orders", "oid"));
-    StructuredDataException refused = assertThrows(StructuredDataException.class, () -> contextLabels(
-        "PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid", links));
-    String message = refused.getMessage();
-    assertEquals("INVALID_REQUEST", refused.code(), message);
-    assertTrue(message.contains("details -> orders -> territories (details.oid, orders.tid)"), message);
-    assertTrue(message.contains("details -> orders -> territories (details.shid, orders.tid)"), message);
+    links.addAll(List.of(DETAILS_TO_SHIPMENTS, SHIPMENTS_TO_TERRITORIES));
+    List<Relationship> reversed = new ArrayList<>(links);
+    Collections.reverse(reversed);
+    var throughShipments = List.of(DETAILS_TO_SHIPMENTS, SHIPMENTS_TO_TERRITORIES);
+    for (List<Relationship> order : List.of(links, reversed)) {
+      var got = said("PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid", order);
+      assertEveryEntityAtTheAnchor(got.labels());
+      var want = expected(got.labels(), throughShipments, true, "details");
+      assertEquals(want, values(got.labels()));
+      assertNotEquals(expected(got.labels(), TWO_HOPS, true, "details"), want);
+      assertOneRouteWarning(got.warnings(), SHIPMENTS_ROUTE, COVERAGE, List.of(ORDERS_ROUTE, SHIPMENTS_ROUTE));
+    }
+  }
+
+  /** details.b_oid covers as many rows, but details.oid is named as the key it points to. */
+  @Test void aLinkNamedAsItsKeyComesBeforeARoleLink() throws Exception {
+    List<Relationship> links = new ArrayList<>();
+    links.add(new Relationship("details", "b_oid", "orders", "oid"));
+    links.addAll(TWO_HOPS);
+    var got = said("PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid", links);
+    assertEquals(expected(got.labels(), TWO_HOPS, true, "details"), values(got.labels()));
+    assertOneRouteWarning(got.warnings(), ORDERS_ROUTE, PLAIN_NAME, List.of(ORDERS_ROUTE,
+        "details -> orders -> territories (details.b_oid, orders.tid)"));
+  }
+
+  /** Two role links into orders, alike in all else: details.a_oid comes before details.b_oid. */
+  @Test void roleLinksAlikeInAllElseFollowTheFirstByName() throws Exception {
+    var got = said("PREDICT COUNT(details.*, 0, 30, days) FOR EACH territories.tid", List.of(
+        new Relationship("details", "b_oid", "orders", "oid"),
+        new Relationship("details", "a_oid", "orders", "oid"), ORDERS_TO_TERRITORIES));
+    // a_oid holds what oid holds, so the labels are oid's.
+    assertEquals(expected(got.labels(), TWO_HOPS, false, "details"), values(got.labels()));
+    String route = "details -> orders -> territories (details.%s, orders.tid)";
+    assertOneRouteWarning(got.warnings(), route.formatted("a_oid"), ALPHABETICAL,
+        List.of(route.formatted("a_oid"), route.formatted("b_oid")));
+  }
+
+  @Test void oneRouteGivesNoRouteWarning() throws Exception {
+    var got = said("PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid", TWO_HOPS);
+    assertEquals(List.of(), got.warnings());
   }
 
   /** A route a link longer is there as well: the shortest is the one followed. */
   @Test void aLongerRouteBesideTheShortestLeavesTheShortestFollowed() throws Exception {
     List<Relationship> links = new ArrayList<>(THREE_HOPS);
     links.add(ORDERS_TO_TERRITORIES);
-    var labels = contextLabels("PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid", links);
+    List<List<Label>> got = new ArrayList<>();
+    var said = routeWarnings(() -> got.add(contextLabels(
+        "PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid", links)));
+    var labels = got.get(0);
     assertEveryEntityAtTheAnchor(labels);
     var want = expected(labels, TWO_HOPS, true, "details");
     assertEquals(want, values(labels));
     assertNotEquals(expected(labels, THREE_HOPS, true, "details"), want);
+    assertOneRouteWarning(said, ORDERS_ROUTE, FEWEST_LINKS, List.of(ORDERS_ROUTE,
+        "details -> orders -> stores -> territories (details.oid, orders.sid, stores.tid)"));
   }
 
   /** An average, minimum or maximum gives no label to an entity that reaches no rows. */
