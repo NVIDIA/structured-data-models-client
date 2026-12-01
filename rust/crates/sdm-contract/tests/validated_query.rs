@@ -110,6 +110,7 @@ fn sample() -> ValidatedQuery {
                     column: "user_id".into(),
                 },
             }],
+            entity_route: Vec::new(),
             time_column: Some(ColumnRef {
                 table: "orders".into(),
                 column: "ts".into(),

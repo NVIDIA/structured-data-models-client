@@ -216,15 +216,19 @@ impl<'a> JoinValidator<'a> {
         links
     }
 
-    /// Every route of links, child to parent, from `start` to `goal`, each
-    /// table on it once and at most [`MOST_LINKS`] long, in the order the
-    /// rules that need no data choose among them: fewest links first; then
-    /// fewest role links, a link whose column is not named as the key it
-    /// points to (`return_order_id` to `orders.order_id`); then by the
-    /// columns its links follow (`table.column`, in the route's order),
-    /// compared as text. Never in the order the schema gives the links.
-    /// What a run reads of the data may choose among the shortest first.
-    pub fn routes(&self, start: &str, goal: &str) -> Vec<Vec<Link>> {
+    /// Every route by which the rows of `start` reach those of `goal`, in
+    /// the order the rules that need no data choose among them. A route
+    /// going only upward, child to parent, from `start` to `goal`
+    /// ([`JoinValidator::upward`]) always beats one meeting `goal` at a
+    /// shared parent ([`JoinValidator::shared`]), which are listed only
+    /// where there is no upward route. Then: fewest links over the whole
+    /// route; then fewest role links, a link whose column is not named as
+    /// the key it points to (`return_order_id` to `orders.order_id`); then
+    /// by the columns its links follow (`table.column`, in the route's
+    /// order, the side leaving `start` first), compared as text. Never in
+    /// the order the schema gives the links. What a run reads of the data
+    /// may choose among the shortest first.
+    pub fn routes(&self, start: &str, goal: &str) -> Vec<Route> {
         fn walk(
             links: &[Link],
             at: &str,
@@ -251,12 +255,29 @@ impl<'a> JoinValidator<'a> {
             }
         }
         let links = self.links(start, goal);
-        let mut found = Vec::new();
+        let mut paths = Vec::new();
         let mut seen = BTreeSet::from([start.to_string()]);
-        walk(&links, start, goal, &mut Vec::new(), &mut seen, &mut found);
+        walk(&links, start, goal, &mut Vec::new(), &mut seen, &mut paths);
+        let mut found: Vec<Route> = paths
+            .into_iter()
+            .map(|target_side| Route {
+                target_side,
+                entity_side: Vec::new(),
+            })
+            .collect();
+        if found.is_empty() && start != goal {
+            found = shared(&links, start, goal);
+        }
         found.sort_by_cached_key(|route| {
-            let columns: Vec<String> = route.iter().map(|l| l.from.to_string()).collect();
-            (route.len(), role_links(route), columns)
+            let columns = |side: &[Link]| -> Vec<String> {
+                side.iter().map(|l| l.from.to_string()).collect()
+            };
+            (
+                route.len(),
+                role_links(&route.target_side) + role_links(&route.entity_side),
+                columns(&route.target_side),
+                columns(&route.entity_side),
+            )
         });
         found
     }
@@ -270,13 +291,13 @@ impl<'a> JoinValidator<'a> {
         node: &NodeRef,
         fkey_table: &str,
         pkey_table: &str,
-    ) -> (Vec<Link>, ValidationResponse) {
+    ) -> (Option<Route>, ValidationResponse) {
         match self.routes(fkey_table, pkey_table).into_iter().next() {
-            Some(route) => (route, ValidationResponse::default()),
+            Some(route) => (Some(route), ValidationResponse::default()),
             None => {
                 let (_, response) =
                     self.find_keys(node, fkey_table, pkey_table, false, false, None);
-                (Vec::new(), response)
+                (None, response)
             }
         }
     }
@@ -561,12 +582,21 @@ impl<'a> JoinValidator<'a> {
                 if !response.ok() {
                     return Ok((node.clone(), response));
                 }
+                let route = route
+                    .ok_or_else(|| JoinFailure("an aggregation joined by no route".to_string()))?;
                 let last = route
+                    .target_side
                     .last()
                     .map(|link| link.from.clone())
                     .ok_or_else(|| JoinFailure("an aggregation joined by no link".to_string()))?;
-                if let Kind::Aggregation { route: slot, .. } = &mut node.borrow_mut().kind {
-                    *slot = route;
+                if let Kind::Aggregation {
+                    route: slot,
+                    entity_route,
+                    ..
+                } = &mut node.borrow_mut().kind
+                {
+                    *slot = route.target_side;
+                    *entity_route = route.entity_side;
                 }
                 let lhs_pkey = self
                     .schema
@@ -629,6 +659,110 @@ impl<'a> JoinValidator<'a> {
         }
         Ok((node.clone(), response))
     }
+}
+
+/// A route by which an aggregated table's rows reach the entity's: up
+/// from the aggregated table, and, where the two meet at a shared parent
+/// rather than at the entity's table, up from the entity's table too.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Route {
+    /// The links from the aggregated table up to the entity's table, or up
+    /// to the shared parent, in order.
+    pub target_side: Vec<Link>,
+    /// The links from the entity's table up to the shared parent, in
+    /// order; empty for a route going only upward.
+    pub entity_side: Vec<Link>,
+}
+
+impl Route {
+    /// How many links the whole route follows.
+    pub fn len(&self) -> usize {
+        self.target_side.len() + self.entity_side.len()
+    }
+
+    /// Whether the route follows no link.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The parent the two sides meet at; none for a route going only
+    /// upward.
+    pub fn shared_parent(&self) -> Option<&str> {
+        self.entity_side.last().map(|l| l.to.table_name.as_str())
+    }
+}
+
+/// Every route of `links`, child to parent, up from `start`, each table on
+/// it once and at most `most` long: one for every table reached, by every
+/// way of reaching it, in no particular order.
+fn upward(links: &[Link], start: &str, most: usize) -> Vec<Vec<Link>> {
+    fn walk(
+        links: &[Link],
+        at: &str,
+        most: usize,
+        route: &mut Vec<Link>,
+        seen: &mut BTreeSet<String>,
+        found: &mut Vec<Vec<Link>>,
+    ) {
+        if route.len() == most {
+            return;
+        }
+        for link in links.iter().filter(|l| l.from.table_name == at) {
+            let parent = &link.to.table_name;
+            if !seen.insert(parent.clone()) {
+                continue;
+            }
+            route.push(link.clone());
+            found.push(route.clone());
+            walk(links, parent, most, route, seen, found);
+            route.pop();
+            seen.remove(parent);
+        }
+    }
+    let mut found = Vec::new();
+    let mut seen = BTreeSet::from([start.to_string()]);
+    walk(links, start, most, &mut Vec::new(), &mut seen, &mut found);
+    found
+}
+
+/// Every route by which `start`'s rows meet `goal`'s at a shared parent:
+/// a route up from each to the same table, neither through the other's
+/// table, the two sharing no table but the parent, and at most
+/// [`MOST_LINKS`] long together.
+fn shared(links: &[Link], start: &str, goal: &str) -> Vec<Route> {
+    let tables = |side: &[Link]| -> BTreeSet<String> {
+        side.iter()
+            .flat_map(|l| [l.from.table_name.clone(), l.to.table_name.clone()])
+            .collect()
+    };
+    let from_goal = upward(links, goal, MOST_LINKS - 1);
+    let mut found = Vec::new();
+    for target_side in upward(links, start, MOST_LINKS - 1) {
+        let on_target = tables(&target_side);
+        if on_target.contains(goal) {
+            continue;
+        }
+        let parent = target_side
+            .last()
+            .map(|l| l.to.table_name.clone())
+            .unwrap_or_default();
+        for entity_side in &from_goal {
+            if target_side.len() + entity_side.len() > MOST_LINKS
+                || entity_side.last().is_none_or(|l| l.to.table_name != parent)
+            {
+                continue;
+            }
+            let on_entity = tables(entity_side);
+            if on_entity.intersection(&on_target).any(|t| *t != parent) {
+                continue;
+            }
+            found.push(Route {
+                target_side: target_side.clone(),
+                entity_side: entity_side.clone(),
+            });
+        }
+    }
+    found
 }
 
 /// How many links of `route` are role links: a column not named as the

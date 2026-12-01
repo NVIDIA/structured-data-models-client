@@ -1001,6 +1001,46 @@ impl Snapshot {
         })
     }
 
+    /// One step up a link, with no window and no time: for each of `keys`,
+    /// a key of `edge.src`, the row of `edge.dst` its foreign key names,
+    /// with the position of its key. A key naming no row, a null foreign
+    /// key, and one naming no row of `edge.dst` reach nothing.
+    pub fn parent_rows(
+        &self,
+        edge: &Edge,
+        keys: &ArrayRef,
+        columns: &[String],
+    ) -> Result<WalkedTable, CoreError> {
+        let adjacency = self
+            .adjacency
+            .iter()
+            .find(|adjacency| adjacency.reversed && adjacency.edge == *edge)
+            .ok_or_else(|| invalid("frame link read names an absent relationship"))?;
+        let child = self
+            .tables
+            .get(&edge.src)
+            .ok_or_else(|| invalid("frame link child is absent"))?;
+        let parent = self
+            .tables
+            .get(&edge.dst)
+            .ok_or_else(|| invalid("frame link parent is absent"))?;
+        let wanted = encoded_keys(keys, child.key_encoding)?;
+        let mut selected = Vec::new();
+        for (batch, key) in wanted.iter().enumerate() {
+            let Some(&row) = key.as_ref().and_then(|key| child.index.get(key)) else {
+                continue;
+            };
+            selected.extend(adjacency.groups[row].iter().map(|&up| (batch, up)));
+        }
+        let source_rows = selected.iter().map(|&(_, row)| row).collect::<Vec<_>>();
+        Ok(WalkedTable {
+            name: edge.dst.clone(),
+            rows: take(&parent.rows, &source_rows, columns)?,
+            batch: selected.iter().map(|&(batch, _)| batch).collect(),
+            source_rows,
+        })
+    }
+
     /// The local sampler's node mapper and edge order, per example and hop.
     pub fn walk(
         &self,

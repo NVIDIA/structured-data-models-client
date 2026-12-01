@@ -257,8 +257,13 @@ pub(crate) async fn extract(
     times.text_utc |= frames.is_some();
     let mut windows = Vec::new();
     asked.target.windowed(&mut windows);
-    // The labels alone are not gathered along a chain of links yet.
-    if asked.every_windowed().iter().any(|w| w.route.len() > 1) {
+    // The labels alone are not gathered along a chain of links, or through
+    // a shared parent, yet.
+    if asked
+        .every_windowed()
+        .iter()
+        .any(|w| w.route.len() > 1 || !w.entity_route.is_empty())
+    {
         return Err(not_yet("labels_along_a_chain"));
     }
     let target_fetches = fetches(&graph, &asked.entity_table, &windows)?;

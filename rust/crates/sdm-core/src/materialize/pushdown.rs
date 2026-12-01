@@ -202,10 +202,14 @@ fn answered(windowed: &Windowed, graph: &Graph) -> Option<WindowCheck> {
 /// `at_least` rows of `windowed`'s window: its column holding a value, and
 /// its filter's parts written for the aggregated table.
 fn answered_by(windowed: &Windowed, graph: &Graph, at_least: u64) -> Option<WindowCheck> {
-    // A table reached along a chain of links is not checked by one filter.
+    // A table reached along a chain of links, or through a shared parent,
+    // is not checked by one filter.
     let [edge] = windowed.route.as_slice() else {
         return None;
     };
+    if !windowed.entity_route.is_empty() {
+        return None;
+    }
     let table = graph.table(&windowed.table)?;
     let mut filters = Vec::new();
     if let Some(column) = &windowed.column {

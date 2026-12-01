@@ -1105,6 +1105,8 @@ sentences! {
     NoUniqueForeignKey = "no_unique_foreign_key", E::InvalidRequest;
     RouteChosen = "route_chosen", W::RouteChosen;
     RouteChosenMany = "route_chosen_many", W::RouteChosen;
+    RouteSharedParent = "route_shared_parent", W::RouteChosen;
+    RouteSharedParentMany = "route_shared_parent_many", W::RouteChosen;
     ContextTooRestrictive = "context_too_restrictive", E::InvalidRequest;
     NoEntityAtAnchor = "no_entity_at_anchor", E::InvalidRequest;
     NoEntityAtAnchorLater = "no_entity_at_anchor_later", E::InvalidRequest;

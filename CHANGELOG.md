@@ -21,6 +21,15 @@ these packages. The three Python distributions share one version.
   A table with two foreign keys into the same parent is no longer refused: one is chosen by the rules above, with the warning.
   A row whose key is null at any step reaches no entity, and a key repeated in a middle table is refused rather than counted twice.
   List-valued targets and `PredictiveQuery.labels` are still refused along a chain.
+- **Aggregation through a shared parent.**
+  Where no route of foreign keys goes only upward from the aggregated table to the entity, an aggregation whose table and entity both point up at a shared parent is now answered, where 1.0 refused it.
+  For example, with `cards.customer_id` and `transactions.customer_id` both pointing at `customers`, `PREDICT SUM(transactions.amount, 0, 30, days) FOR EACH cards.card_id` gives each card the total of its customer's transactions, so two cards of one customer get the same label.
+  A route going only upward always wins; among shared parents the nearest wins, by fewest links over the whole route, up to six, and then the rules above.
+  The window applies to the aggregated table alone, not to the entity's own time column.
+  A card whose customer is null, or names no customer, gets no label rather than 0.
+  A `ROUTE_CHOSEN` warning is always given: it names the shared parent, says what each label counts, counts the entity rows left without a label, and lists every route found.
+  Adding a direct link later, such as `transactions.card_id`, switches the labels to that upward route and changes what they count.
+  List-valued targets and `PredictiveQuery.labels` are still refused through a shared parent.
 
 ## 2.0.0 - 2026-11-25
 

@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/77",
+  "$id": "sdm-contract/78",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -16281,6 +16281,8 @@
         "no_unique_foreign_key",
         "route_chosen",
         "route_chosen_many",
+        "route_shared_parent",
+        "route_shared_parent_many",
         "context_too_restrictive",
         "no_entity_at_anchor",
         "no_entity_at_anchor_later",

@@ -1175,6 +1175,12 @@ pub fn template(sentence: Sentence) -> Template {
         S::RouteChosenMany => said(
             r#"Table '{aggregated}' reaches table '{entity}' by more than one route of foreign keys, and the labels follow {chosen}, since {decided_by}. Routes found: {routes!R}; and {more:,} more. To choose the last link of the route, name it as the entity, FOR EACH <table>.<link column>, such as FOR EACH {last_link}."#,
         ),
+        S::RouteSharedParent => said(
+            r#"Table '{aggregated}' reaches table '{entity}' by no route of foreign keys going only upward, so the labels follow {chosen}, which meets it at the shared parent table '{parent}', since {decided_by}: each '{entity}' row counts the '{aggregated}' rows of its '{parent}' row, and rows of '{entity}' with the same '{parent}' row get the same label. {unlabelled:,} '{entity}' rows the labels read reach no '{parent}' row, and get no label. Routes found: {routes!R}."#,
+        ),
+        S::RouteSharedParentMany => said(
+            r#"Table '{aggregated}' reaches table '{entity}' by no route of foreign keys going only upward, so the labels follow {chosen}, which meets it at the shared parent table '{parent}', since {decided_by}: each '{entity}' row counts the '{aggregated}' rows of its '{parent}' row, and rows of '{entity}' with the same '{parent}' row get the same label. {unlabelled:,} '{entity}' rows the labels read reach no '{parent}' row, and get no label. Routes found: {routes!R}; and {more:,} more."#,
+        ),
         S::ContextTooRestrictive => said(
             r#"Failed to collect any context examples. Is your predictive query too restrictive?"#,
         ),

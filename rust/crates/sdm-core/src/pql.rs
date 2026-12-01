@@ -75,19 +75,49 @@ pub struct Validation {
     /// refusal of a sample left empty quote.
     pub entity_filter: Option<String>,
     /// For each aggregation whose table reaches the entity's by more than
-    /// one route, every route found, in the validator's order ([`routes`]):
-    /// a run that gathers labels chooses among them and says which.
+    /// one route, or only through a parent the two share, every route
+    /// found, in the validator's order ([`routes`]): a run that gathers
+    /// labels chooses among them and says which.
     pub routes: Vec<RouteChoice>,
 }
 
 /// The routes by which an aggregated table reaches the entity's, when there
-/// is more than one: every route found, in the order the validator gives
-/// them ([`parser::validator::join::JoinValidator::routes`]), the first the
-/// one the validated query carries. Each route's links in order, the first
-/// leaving the aggregated table.
+/// is more than one or the one meets the entity at a shared parent: every
+/// route found, in the order the validator gives them
+/// ([`parser::validator::join::JoinValidator::routes`]), the first the one
+/// the validated query carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteChoice {
-    pub routes: Vec<Vec<Link>>,
+    pub routes: Vec<Route>,
+}
+
+/// One route of a [`RouteChoice`], as the validated query carries it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Route {
+    /// The links up from the aggregated table, in order, to the entity's
+    /// table or to the parent the two share.
+    pub links: Vec<Link>,
+    /// The links up from the entity's table to the shared parent, in
+    /// order; empty for a route going only upward.
+    pub entity_links: Vec<Link>,
+}
+
+impl Route {
+    /// How many links the whole route follows.
+    pub fn len(&self) -> usize {
+        self.links.len() + self.entity_links.len()
+    }
+
+    /// Whether the route follows no link.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The parent the two sides meet at; none for a route going only
+    /// upward.
+    pub fn shared_parent(&self) -> Option<&str> {
+        self.entity_links.last().map(|l| l.to.table.as_str())
+    }
 }
 
 impl Validation {
@@ -734,7 +764,8 @@ fn span(span: Option<parser::Span>) -> Option<Span> {
 }
 
 /// For each aggregation of `query` whose table reaches the entity's by more
-/// than one route of links, every route found, in the validator's order.
+/// than one route of links, or only through a parent the two share, every
+/// route found, in the validator's order.
 fn routes(query: &ValidatedQuery, schema: &parser::SchemaDefinition) -> Vec<RouteChoice> {
     let joins = parser::validator::join::JoinValidator::new(schema);
     let mut choices: Vec<RouteChoice> = Vec::new();
@@ -747,26 +778,36 @@ fn routes(query: &ValidatedQuery, schema: &parser::SchemaDefinition) -> Vec<Rout
     .flatten()
     {
         walk(part, &mut |node| {
-            let NodeKind::Aggregation { route, .. } = &node.kind else {
+            let NodeKind::Aggregation {
+                route,
+                entity_route,
+                ..
+            } = &node.kind
+            else {
                 return;
             };
-            let (Some(first), Some(last)) = (route.first(), route.last()) else {
+            let Some(first) = route.first() else {
                 return;
             };
-            let found = joins.routes(&first.from.table, &last.to.table);
-            if found.len() < 2 {
+            // The entity's table: where the entity's side of the route
+            // starts, or else where the route ends.
+            let Some(entity) = entity_route
+                .first()
+                .map(|l| &l.from.table)
+                .or_else(|| route.last().map(|l| &l.to.table))
+            else {
+                return;
+            };
+            let found = joins.routes(&first.from.table, entity);
+            if found.len() < 2 && found.iter().all(|r| r.shared_parent().is_none()) {
                 return;
             }
             let choice = RouteChoice {
                 routes: found
                     .iter()
-                    .map(|r| {
-                        r.iter()
-                            .map(|l| Link {
-                                from: column_ref(&l.from),
-                                to: column_ref(&l.to),
-                            })
-                            .collect()
+                    .map(|r| Route {
+                        links: r.target_side.iter().map(link).collect(),
+                        entity_links: r.entity_side.iter().map(link).collect(),
                     })
                     .collect(),
             };
@@ -833,6 +874,14 @@ fn validated_query(validated: &parser::ValidatedQuery) -> Result<ValidatedQuery,
 
 /// The parser holds a column's table and column apart, as the contract
 /// does, so neither is ever split on a dot.
+/// A validator's link, in the validated-query format.
+fn link(link: &parser::schema::Link) -> Link {
+    Link {
+        from: column_ref(&link.from),
+        to: column_ref(&link.to),
+    }
+}
+
 fn column_ref(name: &parser::schema::ColumnKey) -> ColumnRef {
     ColumnRef {
         table: name.table_name.clone(),
@@ -961,6 +1010,7 @@ fn node(n: &NodeRef) -> Result<PqlNode, CoreError> {
             aggr,
             aggr_time_range,
             route,
+            entity_route,
             time_col,
         } => NodeKind::Aggregation {
             aggregation: aggregation(*aggr),
@@ -969,13 +1019,8 @@ fn node(n: &NodeRef) -> Result<PqlNode, CoreError> {
                 .as_ref()
                 .map(|r| window(&r.borrow()))
                 .transpose()?,
-            route: route
-                .iter()
-                .map(|link| Link {
-                    from: column_ref(&link.from),
-                    to: column_ref(&link.to),
-                })
-                .collect(),
+            route: route.iter().map(link).collect(),
+            entity_route: entity_route.iter().map(link).collect(),
             time_column: time_col.as_ref().map(column_ref),
         },
         Kind::Join {
@@ -1073,8 +1118,12 @@ pub fn features(query: &ValidatedQuery, schema: &QuerySchema) -> QueryFeatures {
             }
             NodeKind::Join { .. } => follows_foreign_key = true,
             // The tables a route passes through are read too.
-            NodeKind::Aggregation { route, .. } => {
-                for link in route {
+            NodeKind::Aggregation {
+                route,
+                entity_route,
+                ..
+            } => {
+                for link in route.iter().chain(entity_route) {
                     tables.insert(link.from.table.clone());
                     tables.insert(link.to.table.clone());
                 }

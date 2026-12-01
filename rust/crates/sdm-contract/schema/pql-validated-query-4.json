@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-pql-validated-query/3",
+  "$id": "sdm-pql-validated-query/4",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ValidatedQuery",
   "description": "A query PQL accepted.",
@@ -431,7 +431,14 @@
               ]
             },
             "route": {
-              "description": "The links the aggregated rows follow up to the entity's table,\nin order: the first leaves the aggregated table, the last\nreaches the entity's. Empty where the aggregation is not joined.",
+              "description": "The links the aggregated rows follow up to the entity's table,\nin order: the first leaves the aggregated table, the last\nreaches the entity's, or the parent the two share where\n`entity_route` is not empty. Empty where the aggregation is not\njoined.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Link"
+              }
+            },
+            "entity_route": {
+              "description": "The links the entity's rows follow up to the parent they share\nwith the aggregated rows, in order: the first leaves the\nentity's table, the last reaches the parent `route` reaches.\nEmpty where `route` reaches the entity's table itself.",
               "type": "array",
               "items": {
                 "$ref": "#/$defs/Link"
@@ -458,7 +465,8 @@
             "node",
             "aggregation",
             "target",
-            "route"
+            "route",
+            "entity_route"
           ]
         },
         {

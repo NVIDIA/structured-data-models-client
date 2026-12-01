@@ -101,7 +101,7 @@ fn offered(validation: &Validation) -> Vec<Vec<String>> {
     choice
         .routes
         .iter()
-        .map(|r| r.iter().map(|l| l.from.column.clone()).collect())
+        .map(|r| r.links.iter().map(|l| l.from.column.clone()).collect())
         .collect()
 }
 

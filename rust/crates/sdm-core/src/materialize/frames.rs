@@ -127,6 +127,7 @@ impl FrameGraph {
             times: times_ns(named(&selected.rows, time)?, time)?,
             rows: selected.rows,
             batch: selected.batch,
+            unreached: Vec::new(),
         })
     }
     /// How many of `table`'s rows there are, and how many hold `column`.
@@ -136,6 +137,18 @@ impl FrameGraph {
     /// One unwindowed step along a chain of links: the rows of `edge.src`
     /// each of `keys` reaches, `columns` of them, each with its key's
     /// position.
+    /// One unwindowed step up a link: for each of `keys`, a key of
+    /// `edge.src`, the row of `edge.dst` its foreign key names, `columns`
+    /// of it, with the key's position.
+    pub(super) fn parent(
+        &self,
+        edge: &Edge,
+        keys: &ArrayRef,
+        columns: &[String],
+    ) -> Result<(RecordBatch, Vec<usize>), CoreError> {
+        let selected = self.0.snapshot.parent_rows(edge, keys, columns)?;
+        Ok((selected.rows, selected.batch))
+    }
     pub(super) fn linked(
         &self,
         edge: &Edge,
