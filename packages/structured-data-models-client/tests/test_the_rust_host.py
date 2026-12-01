@@ -682,12 +682,15 @@ def test_the_schema_s_warnings_are_worded_here_as_the_reference_words_them() -> 
         'ways over one pair and an aggregation between them is refused for '
         'not having a single one. Declare whichever of the two a question is '
         'about and leave the other out.',
+        # Not the reference's words: it refused a query crossing the pair,
+        # and this client follows one of the links and warns which.
         "[TWO_WAYS_TO_A_TABLE] 'refunds' reaches 'accounts' through "
-        "'account_id' and 'payer', and an aggregation across the two tables "
-        'has to be resolved to one of them, so a query that crosses this pair '
-        'is refused until it is. They are all kept because they are all real, '
-        'and which one a question means is not something this can decide. To '
-        "keep 'account_id', drop the others: schema.relationships = [link for "
+        "'account_id' and 'payer'. They are all kept because they are all "
+        'real. An aggregation across the two tables follows one of them, '
+        'chosen by the share of rows each holds a key on and then by name, '
+        'and a warning says which, but which one a question means is not '
+        "something this can decide. To keep 'account_id', drop the others: "
+        'schema.relationships = [link for '
         'link in schema.relationships if not (link.source_table == '
         "'refunds' and link.target_table == 'accounts' and "
         "link.source_column in ['payer'])].",

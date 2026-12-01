@@ -75,25 +75,31 @@ def two_ways_to_one_table() -> Schema:
     return schema
 
 
-def test_the_ambiguous_link_refusal_offers_one_remedy_and_it_runs(
+def test_an_ambiguous_link_is_followed_by_its_plain_name_and_said(
     two_ways_to_one_table: Schema,
 ) -> None:
+    """No longer refused, so there is no remedy to follow: orders.user_id is
+    named as the key it points to, and is followed over ship_user_id."""
     query = PredictiveQuery(
         'PREDICT SUM(orders.price, 0, 30, days) FOR EACH users.user_id',
         two_ways_to_one_table,
     )
-    with pytest.raises(StructuredDataError) as raised:
-        query.materialize(indices=[1], model=KumoRelational())
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        request = query.materialize(indices=[1], model=KumoRelational())
 
-    said = str(raised.value)
-    assert 'unlink(' not in said
-    assert said.count('schema.relationships = ') == 1
-
-    remedy = said[said.index('schema.relationships = ') :].rstrip('. ')
-    exec(remedy, {'schema': two_ways_to_one_table})
-    assert [
-        link.source_column for link in two_ways_to_one_table.relationships
-    ] == ['ship_user_id']
+    assert request.predict_rows == 1
+    said = [
+        str(w.message)
+        for w in caught
+        if str(w.message).startswith('[ROUTE_CHOSEN]')
+    ]
+    assert len(said) == 1, said
+    assert 'unlink(' not in said[0]
+    assert (
+        'the labels follow orders -> users (orders.user_id), since its link '
+        'columns are named as the keys they point to' in said[0]
+    ), said
 
 
 def test_a_refusal_written_any_other_way_keeps_its_words() -> None:

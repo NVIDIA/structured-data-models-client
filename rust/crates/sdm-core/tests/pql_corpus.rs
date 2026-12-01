@@ -185,12 +185,6 @@ fn diagnostic_rules_return_their_named_errors() {
             &["PQL_TIME_PAST_NOT_ALLOWED"],
         ),
         (
-            "schema-4",
-            "FINE_TUNING",
-            r###"PREDICT COUNT(trips.*, 0, 7, days) FOR EACH people.person_id"###,
-            &["PQL_JOIN_AMBIGUOUS_FOREIGN_KEY"],
-        ),
-        (
             "schema-1",
             "RELATIONAL",
             r###"PREDICT COUNT(orders.*, 0, 30, days) FOR EACH orders.order_id"###,

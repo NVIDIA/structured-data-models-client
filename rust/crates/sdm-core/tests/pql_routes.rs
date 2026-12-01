@@ -10,7 +10,7 @@
     reason = "shared helpers include schemas used by other test binaries"
 )]
 mod pql_support;
-use pql_support::{NoZones, facts, profile};
+use pql_support::{NoZones, facts, profile, schema as named_schema};
 use sdm_contract::ops::{ColumnRef, Dtype, QueryColumn, QuerySchema, QueryTable, Stype};
 use sdm_contract::pql::NodeKind;
 use sdm_core::pql::{Validation, resolve};
@@ -130,4 +130,20 @@ fn a_plain_link_comes_before_role_links() {
 fn every_route_is_offered_however_many() {
     let validation = read(13, false);
     assert_eq!(offered(&validation).len(), 13);
+}
+
+#[test]
+fn two_keys_into_one_table_are_offered_not_refused() {
+    // Two role links, trips.driver_id and trips.rider_id, into people:
+    // refused through 2.0, now chosen among when the labels are read.
+    let validation = resolve(
+        "PREDICT COUNT(trips.*, 0, 7, days) FOR EACH people.person_id",
+        &named_schema("schema-4"),
+        &profile("FINE_TUNING"),
+        &facts(),
+        &NoZones,
+    )
+    .unwrap();
+    assert_eq!(followed(&validation), ["driver_id"]);
+    assert_eq!(offered(&validation), [["driver_id"], ["rider_id"]]);
 }

@@ -719,7 +719,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"{source_table!r} and {target_table!r} name each other, and a relationship is crossed in both directions, so this is two ways over one pair and an aggregation between them is refused for not having a single one. Declare whichever of the two a question is about and leave the other out."#,
         ),
         S::TwoWaysToATable => said(
-            r#"{source_table!r} reaches {target_table!r} through {columns!l}, and an aggregation across the two tables has to be resolved to one of them, so a query that crosses this pair is refused until it is. They are all kept because they are all real, and which one a question means is not something this can decide. To keep {kept!r}, drop the others: {advice:keep_one_link(source_table, target_table, others)}."#,
+            r#"{source_table!r} reaches {target_table!r} through {columns!l}. They are all kept because they are all real. An aggregation across the two tables follows one of them, chosen by the share of rows each holds a key on and then by name, and a warning says which, but which one a question means is not something this can decide. To keep {kept!r}, drop the others: {advice:keep_one_link(source_table, target_table, others)}."#,
         ),
         S::NoTables => said(r#"{host.source!r} holds no table to describe"#),
         S::SourceNoPart => said(r#"table {table!r} is read from a source named by no part"#),
