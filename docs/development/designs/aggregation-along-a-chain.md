@@ -2,6 +2,8 @@
 
 Status: reviewed, approved with changes (folded in below). Tie handling changed by owner decision: warn, do not refuse.
 
+Principle (owner, 1 Dec): when the graph allows several answers, pick the best by fixed rules and warn, naming the choice, the alternatives and how to choose another. Refuse only when there is no answer at all.
+
 ## Problem
 
 `PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.id` is refused when `details` reaches `territories` only through `orders`: details → orders → territories.
@@ -37,8 +39,11 @@ No public API change in Python or Java.
 
 5. **Routes that meet at a shared parent** (stage two, after the upward-only route lands). Reviewed; findings folded in.
    - **The case:** `B.customer_id → customers` and `transactions.customer_id → customers`, then `PREDICT SUM(transactions.amount, 0, 30, days) FOR EACH B.id`. No upward route joins transactions to B; both point up at customers (P).
-   - **Limit:** the entity reaches P in exactly one link, P is the nearest shared parent, and the target side stays within the hop limit. Anything else is refused as today. This keeps tables that merely share a distant parent, such as `countries`, from being joined.
-   - **Precedence:** a route that goes only upward always beats a shared-parent route. Among shared-parent routes the tie rules in point 1 apply. "Fewest links" counts the whole route, and the alphabetical rule reads the target side and then the entity side.
+   - **Ranking, not refusal:**
+     - A route that goes only upward always beats a shared-parent route.
+     - Among shared-parent routes, the nearest shared parent wins: fewest links over the whole route. Then the tie rules in point 1 apply, with the alphabetical rule reading the target side and then the entity side.
+     - The whole route stays within the hop limit. Only when no route exists is the query refused.
+     - A distant shared parent, such as `countries`, is therefore used only when nothing nearer exists, and the warning says so plainly.
    - **Meaning:** an entity row's label is the aggregate over the target rows whose ancestor at P is the entity row's P. A target row may count toward several entity rows, for example two cards of one customer, which is the intended meaning. The entity row's own time column does not limit the label; the window applies only to the target table.
    - **Null or dangling link from the entity to P:** that entity row gets no label (not 0). The warning counts such rows. Both the source path and the in-memory path behave this way.
    - **Warning:** always emitted. It names P and what each label counts, for example "each B row counts the transactions of its customer". It never suggests `FOR EACH B.customer_id`, because that would change the entity.
@@ -67,7 +72,7 @@ No public API change in Python or Java.
 - Shared parent (stage two), in Python and Java:
   - B points at customers, and transactions point at customers: labels per B row match a direct computation, and a warning names customers;
   - a B row with a null or dangling customer gets no label, and is counted in the warning;
-  - tables that share only a distant parent (two or more links from the entity): still refused;
+  - a near and a distant shared parent: the nearer is used, and the warning lists both;
   - two B rows with the same customer both get that customer's total;
   - an upward route and a shared-parent route both exist: the upward one is used;
   - no route at all: still refused.

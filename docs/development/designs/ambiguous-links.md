@@ -2,6 +2,8 @@
 
 Status: proposed, not implemented.
 
+Principle (owner, 1 Dec): when the graph allows several answers, pick the best by fixed rules and warn, naming the choice, the alternatives and how to choose another. Refuse only when there is no answer at all.
+
 ## Problem
 
 A table can link to the same table more than once, for example `orders.BillToAddressID` and `orders.ShipToAddressID` both pointing at `addresses`.
