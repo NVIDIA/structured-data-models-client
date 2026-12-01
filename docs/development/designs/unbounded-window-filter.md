@@ -27,3 +27,11 @@ Each checks that every example the `-INF` filter keeps has an event at or before
 - Python: `packages/structured-data-models-client/tests/test_an_unbounded_past_window_filters_the_entities.py`.
 - Java: `java/src/test/java/com/nvidia/sdm/UnboundedPastWindowFilterTest.java`.
 - Rust unit tests in `sdm-core` for `shape` with an open start and for `pooled` with `None`, added with the fix.
+
+## Review (approved, folded in)
+
+The in-memory read in `materialize/frames.rs` also takes an optional start and sets no lower bound.
+On the source path, the start seed is left out and `by_time` is asked for an upper bound only; providers need no change.
+`lag.rs` keeps a plain start, unwrapped with a named internal error, since only targets reach it.
+The chain branch from the chain-of-links fix re-maps an optional start the same way as a present one; add a chain case to the tests.
+The target's own `-INF` refusal stays.
