@@ -45,7 +45,7 @@ class ARefusalNamesTheCallersValuesTest {
         var numbers = assertThrows(StructuredDataException.class, () -> schema.withPrimaryKey("t", "k"));
         assertTrue(numbers.getMessage().contains("e.g. 1."), numbers::getMessage);
         var words = assertThrows(StructuredDataException.class, () -> schema.withPrimaryKey("t", "s"));
-        assertTrue(words.getMessage().contains("e.g. 'a'."), words::getMessage);
+        assertTrue(words.getMessage().contains("e.g. \"a\"."), words::getMessage);
       }
     }
   }
@@ -53,7 +53,7 @@ class ARefusalNamesTheCallersValuesTest {
   static final String[] DDL = {
     "CREATE TABLE c (cid BIGINT)",
     "INSERT INTO c VALUES (10), (11), (12)",
-    "CREATE TABLE o (oid BIGINT, cid BIGINT, at TIMESTAMP)",
+    "CREATE TABLE o (oid BIGINT, cid BIGINT, \"at\" TIMESTAMP)",
   };
 
   static Schema database(Connection connection) throws Exception {

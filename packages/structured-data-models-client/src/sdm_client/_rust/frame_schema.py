@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from sdm_client._rust import (
@@ -17,7 +18,7 @@ from sdm_client._rust import (
 )
 
 
-def key_count(frame: Any, names: list[str]) -> dict[str, Any]:
+def key_count(frame: Any, names: Sequence[str]) -> dict[str, Any]:
     """The count of a frame's key the core decides its uniqueness by: its
     rows, those missing a part, its distinct values, and the first value
     repeated, as the contract's scalars in the key's order, which a refusal
@@ -36,7 +37,7 @@ def key_count(frame: Any, names: list[str]) -> dict[str, Any]:
     }
 
 
-def _example(frame: Any, names: list[str], example: Any) -> Any:
+def _example(frame: Any, names: Sequence[str], example: Any) -> Any:
     """A repeated key value as the contract's scalars, each typed as its
     column is read; none where no value repeats."""
     if example is None:
