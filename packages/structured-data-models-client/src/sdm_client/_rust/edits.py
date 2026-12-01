@@ -91,24 +91,14 @@ def check_schema(schema: Any) -> None:
 
 
 def _link(link: Any) -> Any:
+    from sdm_client._rust.codec import given_link
     from sdm_client.schema import Relationship
 
     if not isinstance(link, Relationship):
         return _spelled(link, include_type=True)
-    names = (
-        link.source_table,
-        link.source_column,
-        link.target_table,
-        link.target_column,
-    )
-    if not all(isinstance(name, str) for name in names):
-        return _spelled(link)
-    return _given(
-        [
-            {'table': str.__str__(names[0]), 'column': str.__str__(names[1])},
-            {'table': str.__str__(names[2]), 'column': str.__str__(names[3])},
-        ]
-    )
+    # A Relationship is written, or refused saying how to write one, in one
+    # place for every path (`codec.given_link`).
+    return _given(given_link(link))
 
 
 def _frame_key_counts(schema: Any, edit: dict[str, Any]) -> dict[str, Any]:

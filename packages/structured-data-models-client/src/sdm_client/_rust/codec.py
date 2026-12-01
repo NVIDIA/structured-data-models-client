@@ -530,3 +530,63 @@ def read(control: bytes, attachments: dict[int, Any]) -> dict[str, Any]:
     if whole['message'] == 'attached':
         raise CodecError('an attached message carries another')
     return whole
+
+
+def given_link(link: Any) -> list[dict[str, str]]:
+    r"""A ``Relationship`` as the contract writes a link: its two ends,
+    each a table and a column. Refused, saying how to write one, where it is
+    not a ``Relationship`` or holds anything but four names; a column given
+    as several names is a link of several columns, which a ``Relationship``
+    declares by one of them."""
+    from sdm_client.errors import StructuredDataError
+    from sdm_client.schema import Relationship
+
+    if not isinstance(link, Relationship):
+        raise StructuredDataError(
+            f'a relationship must be a Relationship, got '
+            f'{type(link).__name__}: {link!r}. Build one with '
+            f'Relationship(source_table, source_column, target_table, '
+            f'target_column)',
+            code='INVALID_REQUEST',
+        )
+    named = {
+        'source_table': link.source_table,
+        'source_column': link.source_column,
+        'target_table': link.target_table,
+        'target_column': link.target_column,
+    }
+    several = {
+        field: value
+        for field, value in named.items()
+        if isinstance(value, (list, tuple)) and field.endswith('_column')
+    }
+    if several:
+        column = next(iter(several.values()))
+        first = column[0] if len(column) else '<column>'
+        raise StructuredDataError(
+            f'{link!r} gives several columns a side; a Relationship names '
+            f'one. For a link of several columns, name one column of the '
+            f"target's key of several columns, such as "
+            f'Relationship({link.source_table!r}, {first!r}, '
+            f'{link.target_table!r}, {first!r}): where '
+            f'{link.source_table!r} holds every column of that key, the link '
+            f'is read as the whole key, and a warning says so',
+            code='INVALID_REQUEST',
+        )
+    for field, value in named.items():
+        if not isinstance(value, str):
+            raise StructuredDataError(
+                f'a Relationship names its tables and columns as text; its '
+                f'{field} is {type(value).__name__}: {value!r}',
+                code='INVALID_REQUEST',
+            )
+    return [
+        {
+            'table': str.__str__(link.source_table),
+            'column': str.__str__(link.source_column),
+        },
+        {
+            'table': str.__str__(link.target_table),
+            'column': str.__str__(link.target_column),
+        },
+    ]

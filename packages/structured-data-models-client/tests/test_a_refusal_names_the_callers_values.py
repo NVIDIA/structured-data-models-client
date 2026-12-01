@@ -95,3 +95,28 @@ def test_indices_naming_no_row_are_refused_alike_on_frames_and_a_database():
     assert str(on_frames) == str(on_database)
     assert '99' in str(on_frames) and '98' in str(on_frames), str(on_frames)
     assert 'sanitization' not in str(on_frames)
+
+
+@pytest.mark.parametrize('how', ['from_data', 'append'])
+def test_a_relationship_of_several_columns_a_side_is_refused_saying_how(how):
+    """A Relationship names one column a side; one given several is a link
+    of several columns, which is declared by one column of the key. Every
+    way a relationship arrives refuses it saying so, never as a message the
+    core cannot read."""
+    tables = {
+        'p': pd.DataFrame({'a': [1, 2], 'b': [1, 1]}),
+        'c': pd.DataFrame({'id': [1], 'a': [1], 'b': [1]}),
+    }
+    link = Relationship('c', ['a', 'b'], 'p', ['a', 'b'])
+    with pytest.raises(StructuredDataError) as raised:
+        if how == 'from_data':
+            Schema.from_data(tables, relationships=[link])
+        else:
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')
+                schema = Schema.from_data(tables)
+            schema.relationships[:] = [link]
+    message = str(raised.value)
+    assert raised.value.code == 'INVALID_REQUEST', message
+    assert "Relationship('c', 'a', 'p', 'a')" in message, message
+    assert 'read as the whole key' in message, message

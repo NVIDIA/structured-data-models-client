@@ -108,13 +108,7 @@ def assemble(
     links = (
         None
         if relationships is None
-        else [
-            [
-                {'table': link.source_table, 'column': link.source_column},
-                {'table': link.target_table, 'column': link.target_column},
-            ]
-            for link in relationships
-        ]
+        else [codec.given_link(link) for link in relationships]
     )
     # Read iterable key declarations once, before observations and encoding.
     keys = {
