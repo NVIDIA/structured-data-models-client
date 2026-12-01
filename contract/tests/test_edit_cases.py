@@ -44,8 +44,8 @@ def observed(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
 
 def test_there_are_refused_and_accepted_edit_cases() -> None:
     expects = [json.loads(path.read_text())['expect'] for path in CASES]
-    assert sum(e['outcome'] == 'refusal' for e in expects) == 7
-    assert sum(e['outcome'] == 'success' for e in expects) == 2
+    assert sum(e['outcome'] == 'refusal' for e in expects) == 6
+    assert sum(e['outcome'] == 'success' for e in expects) == 3
 
 
 def test_each_edit_case_has_its_declared_outcome(

@@ -718,8 +718,11 @@ impl Walk<'_> {
                 }
                 frame = first_of_each_key(frame, table, key)?;
             }
-            let entity =
-                table.name == self.entity.name || self.link_entity == Some(table.name.as_str());
+            // A table of a column's values is sent with its key, the value,
+            // as the entity's is: its size feature is counted by it.
+            let entity = table.name == self.entity.name
+                || self.link_entity == Some(table.name.as_str())
+                || sdm_pql::validator::values::is_value_table(&table.name);
             let features = features(self.graph, table, self.excluded);
             let mut sent: BTreeSet<String> = features.iter().map(|(n, _)| n.clone()).collect();
             if entity && let Some(key) = &table.primary_key {

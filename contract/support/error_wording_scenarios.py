@@ -43,7 +43,6 @@ COMMITTED = (
     'edit.key-missing-column',
     'edit.key-time-column',
     'edit.leave-out-the-key',
-    'edit.link-not-the-key',
     'edit.meaning-not-carried',
     'edit.meaning-unknown',
     'edit.time-column-not-a-time',

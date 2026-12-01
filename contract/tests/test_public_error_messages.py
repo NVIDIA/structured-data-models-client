@@ -72,7 +72,6 @@ NAMED: dict[str, list[str]] = {
     'edit.key-missing-column': ["'users'", "'nope'"],
     'edit.key-time-column': ["'ts'", 'primary key'],
     'edit.leave-out-the-key': ['orders.order_id', 'primary key'],
-    'edit.link-not-the-key': ['orders.user_id', 'users.age', "'user_id'"],
     'edit.meaning-not-carried': ["'country'", "'numerical'"],
     'edit.meaning-unknown': ["'banana'", 'semantic type'],
     'edit.time-column-not-a-time': ["'age'", "'timestamp'"],

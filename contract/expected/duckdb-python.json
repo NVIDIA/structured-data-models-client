@@ -35,7 +35,7 @@
     "edit.key-missing-column": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "from_source"},
     "edit.key-time-column": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "from_source"},
     "edit.leave-out-the-key": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "from_source"},
-    "edit.link-not-the-key": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "from_source"},
+    "edit.link-not-the-key": {"code": null, "error": null, "result": "success", "stage": "materialize"},
     "edit.meaning-not-carried": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "from_source"},
     "edit.meaning-unknown": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "from_source"},
     "edit.time-column-not-a-time": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "from_source"},

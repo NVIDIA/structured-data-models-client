@@ -35,7 +35,7 @@
       "anchor_time": "2024-03-01"
     }
   },
-  "until": "from_source",
+  "until": "materialize",
   "core": {
     "describe_source": {
       "provider": {
@@ -51,11 +51,9 @@
     }
   },
   "expect": {
-    "outcome": "refusal",
-    "stage": "from_source",
-    "error": "StructuredDataError",
-    "code": "INVALID_REQUEST"
+    "outcome": "success",
+    "stage": "materialize"
   },
-  "why": "A relationship to a column that is not its table's key is refused at the assignment",
+  "why": "A relationship to a column that is not its table's key goes through a table of the values the two columns hold, which the request adds (per-value-entities.md, issue 5)",
   "source": "Correctness case edit.link-not-the-key using the shop fixture."
 }
