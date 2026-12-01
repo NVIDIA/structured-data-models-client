@@ -46,8 +46,8 @@ class AmbiguousLinksTest {
   static final List<String> FOUR = List.of(BILL_TO, PAYER, SHIP_TO, SOLD_TO);
 
   static final Map<String, String> KEYS = Map.of("addresses", "address_id", "orders", "order_id",
-      "employees", "employee_id", "events", "event_id");
-  static final Map<String, String> TIMES = Map.of("orders", "placed", "events", "at");
+      "employees", "employee_id", "events", "event_id", "details", "detail_id");
+  static final Map<String, String> TIMES = Map.of("orders", "placed", "events", "at", "details", "at");
 
   static List<Object> range(int n, Function<Integer, Object> value) {
     List<Object> out = new ArrayList<>();
@@ -68,6 +68,17 @@ class AmbiguousLinksTest {
         t.put(PAYER, range(ORDERS, i -> 100L + (i * i) % 5));
         t.put(SOLD_TO, range(ORDERS, i -> 100L + (i / 7) % 5));
         t.put("placed", range(ORDERS, i -> OFFSETS[i % OFFSETS.length]));
+      }
+      case "region_orders" -> {
+        t = table("orders");
+        t.put("region", range(ORDERS, i -> (long) (i % 3 / 2)));
+      }
+      case "details" -> {
+        // Each line of an order, two per order, timed as its order.
+        var placed = table("orders").get("placed");
+        t.put("detail_id", range(2 * ORDERS, i -> (long) i));
+        t.put("order_id", range(2 * ORDERS, i -> (long) (i / 2)));
+        t.put("at", range(2 * ORDERS, i -> placed.get(i / 2)));
       }
       case "agreeing_addresses" -> t.put("address_id", List.of(100L, 101L));
       case "agreeing_orders" -> {
@@ -389,5 +400,38 @@ class AmbiguousLinksTest {
     var own = employeeLabels("employees.employee_id");
     assertEquals(expected(own, events, "employee_id", "at"), values(own));
     assertNotEquals(expected(labels, events, "employee_id", "at"), want);
+  }
+
+  // --- a condition on the linking table, and a route up to it ------------------------------------
+
+  /** {@code WHERE orders.region = 1} chooses which orders reach an address, not which are predicted. */
+  @Test void aConditionOnTheLinkingTableChoosesTheRowsThatCount() throws Exception {
+    var got = said(countForEach("orders." + SHIP_TO + " WHERE orders.region = 1"),
+        linked("addresses", "addresses", "orders", "region_orders"), TWO_LINKS);
+    assertEveryAddressAtTheAnchor(got.labels());
+    var rows = table("region_orders");
+    Map<String, List<Object>> kept = new LinkedHashMap<>();
+    for (String column : rows.keySet()) kept.put(column, new ArrayList<>());
+    for (int row = 0; row < ORDERS; row++)
+      if ((Long) rows.get("region").get(row) == 1L)
+        for (String column : rows.keySet()) kept.get(column).add(rows.get(column).get(row));
+    var want = expected(got.labels(), kept, SHIP_TO, "placed");
+    assertEquals(want, values(got.labels()));
+    assertNotEquals(expected(got.labels(), SHIP_TO), want, "the condition chose nothing");
+    assertEquals(List.of(), got.warnings());
+  }
+
+  /** Details reach orders, then ship-to: each address counts the lines of the orders shipped to it. */
+  @Test void aTableFurtherAwayFollowsARouteUpToTheNamedLink() throws Exception {
+    List<Relationship> links = new ArrayList<>(TWO_LINKS);
+    links.add(new Relationship("details", "order_id", "orders", "order_id"));
+    var got = said("PREDICT COUNT(details.*, 0, 30, days) FOR EACH orders." + SHIP_TO,
+        linked("addresses", "addresses", "orders", "orders", "details", "details"), links);
+    assertEveryAddressAtTheAnchor(got.labels());
+    var shipTo = table("orders").get(SHIP_TO);
+    var rows = table("details");
+    rows.put("address", rows.get("order_id").stream().map(o -> shipTo.get((int) (long) (Long) o)).toList());
+    assertEquals(expected(got.labels(), rows, "address", "at"), values(got.labels()));
+    assertEquals(List.of(), got.warnings());
   }
 }

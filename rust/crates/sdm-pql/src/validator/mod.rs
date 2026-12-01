@@ -6,6 +6,7 @@
 //! (`predictive_query.validator`), and what they share.
 
 pub mod join;
+pub mod links;
 pub mod model;
 pub mod predictive_query;
 pub mod problem_type;

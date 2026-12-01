@@ -1108,6 +1108,10 @@ sentences! {
     RouteChosenMany = "route_chosen_many", W::RouteChosen;
     RouteSharedParent = "route_shared_parent", W::RouteChosen;
     RouteSharedParentMany = "route_shared_parent_many", W::RouteChosen;
+    RouteChosenSameLastLink = "route_chosen_same_last_link", W::RouteChosen;
+    RouteChosenSameLastLinkMany = "route_chosen_same_last_link_many", W::RouteChosen;
+    RouteLinkNotUsed = "route_link_not_used", W::RouteChosen;
+    RouteLinkNotFollowed = "route_link_not_followed", W::RouteChosen;
     ValuesReadAsNow = "values_read_as_now", W::ValueEntity;
     ValuesReadAsNowChild = "values_read_as_now_child", W::ValueEntity;
     ValuesNullsLeftOut = "values_nulls_left_out", W::ValueEntity;

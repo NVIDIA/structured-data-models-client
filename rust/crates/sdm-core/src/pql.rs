@@ -30,8 +30,8 @@ use sdm_contract::ops::{
     Severity, Span, Stype,
 };
 use sdm_contract::pql::{
-    Aggregation, ConditionOp, EntityClause, Link, LogicalOp, NodeKind, NodeType, PqlLiteral,
-    PqlNode, ProblemType, QueryMode, TimeUnit, ValidatedQuery, ValueTable, Window,
+    Aggregation, ConditionOp, EntityClause, Link, LogicalOp, NamedLink, NodeKind, NodeType,
+    PqlLiteral, PqlNode, ProblemType, QueryMode, TimeUnit, ValidatedQuery, ValueTable, Window,
 };
 use sdm_contract::{
     CoreError, CoreWarning, Detail, HostFacts, Scalar, Sentence, Unit, WarningCode,
@@ -41,6 +41,7 @@ use sdm_pql as parser;
 use sdm_pql::ast::{self, ConstValue, Kind, NodeRef};
 use sdm_pql::literal::Literal;
 use sdm_pql::types as t;
+use sdm_pql::validator::join::Followed;
 
 use crate::profiles::{
     Mode, Profile, QueryFeatures, check_capabilities, check_parsed_capabilities,
@@ -79,6 +80,10 @@ pub struct Validation {
     /// found, in the validator's order ([`routes`]): a run that gathers
     /// labels chooses among them and says which.
     pub routes: Vec<RouteChoice>,
+    /// Where the entity names a link that an aggregation does not follow,
+    /// the warning a run that gathers labels gives for each such
+    /// aggregation ([`routes`]).
+    pub link_warnings: Vec<CoreWarning>,
 }
 
 /// The routes by which an aggregated table reaches the entity's, when there
@@ -131,6 +136,7 @@ impl Validation {
             ranking: None,
             entity_filter: None,
             routes: Vec::new(),
+            link_warnings: Vec::new(),
         }
     }
 
@@ -359,7 +365,8 @@ fn resolve_here(
             ..validated.clone()
         };
         let steps = per_step(&written).map_err(halted)?;
-        let routes = routes(&query, validated.schema.as_deref().unwrap_or(&definition));
+        let (routes, link_warnings) =
+            routes(&query, validated.schema.as_deref().unwrap_or(&definition));
         return Ok(Validation {
             diagnostics: found,
             query: Some(query),
@@ -369,6 +376,7 @@ fn resolve_here(
             ranking: per_candidate(&written),
             entity_filter: entity_filter(&written),
             routes,
+            link_warnings,
         });
     }
     let later = found.split_off(found.iter().take_while(|d| is_error(d)).count());
@@ -777,10 +785,22 @@ fn span(span: Option<parser::Span>) -> Option<Span> {
 
 /// For each aggregation of `query` whose table reaches the entity's by more
 /// than one route of links, or only through a parent the two share, every
-/// route found, in the validator's order.
-fn routes(query: &ValidatedQuery, schema: &parser::SchemaDefinition) -> Vec<RouteChoice> {
-    let joins = parser::validator::join::JoinValidator::new(schema);
+/// route found, in the validator's order; where the entity names a link
+/// ([`ValidatedQuery::link`]), each route ends with it. And the warning of
+/// each aggregation that does not follow that link.
+fn routes(
+    query: &ValidatedQuery,
+    schema: &parser::SchemaDefinition,
+) -> (Vec<RouteChoice>, Vec<CoreWarning>) {
+    let named = query.link.as_ref().map(|l| parser::schema::Link {
+        from: parser::schema::ColumnKey::new(&l.from.table, &l.from.column),
+        to: parser::schema::ColumnKey::new(&l.to.table, &l.to.column),
+    });
+    let joins = parser::validator::join::JoinValidator::with_link(schema, named);
     let mut choices: Vec<RouteChoice> = Vec::new();
+    let mut warnings: Vec<CoreWarning> = Vec::new();
+    // Whether an aggregation follows the link the entity names.
+    let mut used = false;
     for part in [
         Some(&query.entity),
         Some(&query.target),
@@ -810,7 +830,15 @@ fn routes(query: &ValidatedQuery, schema: &parser::SchemaDefinition) -> Vec<Rout
             else {
                 return;
             };
-            let found = joins.routes(&first.from.table, entity);
+            let (found, followed) = joins.entity_routes(&first.from.table, entity);
+            used |= followed == Followed::Named;
+            if let (Some(named), Followed::NotFollowed) = (query.link.as_ref(), followed) {
+                let warning = link_warning(Sentence::RouteLinkNotFollowed, named)
+                    .with_field("aggregated", Detail::text(&first.from.table));
+                if !warnings.contains(&warning) {
+                    warnings.push(warning);
+                }
+            }
             if found.len() < 2 && found.iter().all(|r| r.shared_parent().is_none()) {
                 return;
             }
@@ -828,7 +856,39 @@ fn routes(query: &ValidatedQuery, schema: &parser::SchemaDefinition) -> Vec<Rout
             }
         });
     }
-    choices
+    if let Some(named) = query.link.as_ref()
+        && !used
+        && warnings.is_empty()
+    {
+        warnings.push(link_warning(Sentence::RouteLinkNotUsed, named));
+    }
+    (choices, warnings)
+}
+
+/// The warning `sentence` that the link the entity names, `named`, is not
+/// followed: nothing the query reads goes through it
+/// ([`Sentence::RouteLinkNotUsed`]), or an aggregated table reaches no row
+/// of the table it leaves ([`Sentence::RouteLinkNotFollowed`], whose
+/// caller names that table).
+fn link_warning(sentence: Sentence, named: &NamedLink) -> CoreWarning {
+    let message = match sentence {
+        Sentence::RouteLinkNotUsed => {
+            "the query reads nothing through the link the entity names, so it does not apply"
+        }
+        _ => {
+            "the aggregated table does not reach the table the entity's link leaves, so the link \
+             is not followed"
+        }
+    };
+    CoreWarning::new(sentence, message).with_fields([
+        (
+            "link",
+            Detail::text(format!("{}.{}", named.from.table, named.from.column)),
+        ),
+        ("linking", Detail::text(&named.from.table)),
+        ("entity", Detail::text(&named.to.table)),
+        ("key", Detail::text(&named.to.column)),
+    ])
 }
 
 /// A response's errors, then its warnings.
@@ -886,6 +946,7 @@ fn validated_query(validated: &parser::ValidatedQuery) -> Result<ValidatedQuery,
             .iter()
             .map(value_table)
             .collect::<Result<_, _>>()?,
+        link: validated.link.as_deref().map(named_link).transpose()?,
     })
 }
 
@@ -898,6 +959,16 @@ fn value_table(table: &parser::validator::values::ValueTable) -> Result<ValueTab
         entity: table.entity.as_ref().map(column_ref),
         member: table.member.as_ref().map(node).transpose()?,
         lifted: table.lifted.iter().map(column_ref).collect(),
+    })
+}
+
+/// A link named as the entity, in the validated-query format.
+fn named_link(named: &parser::validator::links::NamedLink) -> Result<NamedLink, CoreError> {
+    Ok(NamedLink {
+        from: column_ref(&named.link.from),
+        to: column_ref(&named.link.to),
+        member: named.member.as_ref().map(node).transpose()?,
+        lifted: named.lifted.iter().map(column_ref).collect(),
     })
 }
 

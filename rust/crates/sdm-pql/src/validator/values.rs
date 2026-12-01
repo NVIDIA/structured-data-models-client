@@ -16,9 +16,9 @@
 //!
 //! [`resolve_entity`] resolves `FOR EACH T.c` once, before routes are
 //! enumerated, in the order of `ambiguous-links.md`, Decision 1: the
-//! primary key first, then a single-column foreign key (fix C, which
-//! extends this step: such a column is left as it stands here), then a
-//! table of values, which also covers a link to a non-unique column.
+//! primary key first, then a single-column foreign key, which names the
+//! rows it refers to ([`super::links`]), then a table of values, which also
+//! covers a link to a non-unique column.
 //!
 //! A query on a table of values is rewritten onto it ([`rewrite`]): the
 //! entity is the table's key, and the entity filter splits into its value
@@ -95,9 +95,8 @@ impl ValueTable {
 pub enum Entity {
     /// (a) `c` is `T`'s primary key: the rows of `T`, as ever.
     Key,
-    /// (b) `c` is a single-column foreign key: fix C resolves it to the
-    /// rows it refers to; until then it is left as it stands, and refused
-    /// as a column that is not a key.
+    /// (b) `c` is a single-column foreign key: the rows it refers to,
+    /// reached through it alone ([`super::links`]).
     Link,
     /// (c) any other column: a table of its values.
     Values,
@@ -434,7 +433,45 @@ pub fn rewrite(
     let Some(entity) = table.entity.clone() else {
         return Ok(query.clone());
     };
-    let key = table.key_column();
+    let split = split(query, schema, &entity, &table.key_column())?;
+    table.member = split.member;
+    for column in split.lifted {
+        if !table.lifted.contains(&column) {
+            table.lifted.push(column);
+        }
+    }
+    Ok(split.query)
+}
+
+/// A query rewritten from a column of a table onto the key of another, and
+/// its entity filter split ([`split`]).
+pub struct Split {
+    /// The query, its entity the key, holding the value part of the
+    /// entity filter.
+    pub query: ParsedQuery,
+    /// The member part of the entity filter, over the column's table,
+    /// typed: which of its rows count toward each entity.
+    pub member: Option<NodeRef>,
+    /// The member columns a condition mixing both parts lifted to the
+    /// entity's level, in the order the query names them.
+    pub lifted: Vec<ColumnKey>,
+}
+
+/// `query`, whose entity is `entity`, rewritten onto `key`: the entity,
+/// each reference to `entity` in the value part of the entity filter, and
+/// the entities `FOR` names. The member part, the conditions on the other
+/// columns of `entity`'s table, is split off and typed against `schema`; a
+/// condition mixing both in one `OR` or `NOT` is lifted to the key's
+/// level.
+pub fn split(
+    query: &ParsedQuery,
+    schema: &SchemaDefinition,
+    entity: &ColumnKey,
+    key: &ColumnKey,
+) -> Result<Split, ValidationResponse> {
+    let entity = entity.clone();
+    let key = key.clone();
+    let mut lifted_columns: Vec<ColumnKey> = Vec::new();
     let rename = |column: &ColumnKey| (*column == entity).then(|| key.clone());
     let column_node = query.entity_column_obj();
     let location = column_node.borrow().base.location;
@@ -476,14 +513,15 @@ pub fn rewrite(
                     let mut columns = Vec::new();
                     value_parts.push(lifted(&part, &entity, &rename, &mut columns)?);
                     for column in columns {
-                        if !table.lifted.contains(&column) {
-                            table.lifted.push(column);
+                        if !lifted_columns.contains(&column) {
+                            lifted_columns.push(column);
                         }
                     }
                 }
             }
         }
     }
+    let mut member_filter = None;
     if let Some(member) = and_all(member_parts)? {
         let holding = schema.table(&entity.table_name);
         for column in ast::all_query_columns(&member) {
@@ -509,7 +547,7 @@ pub fn rewrite(
         if !response.ok() {
             return Err(response);
         }
-        table.member = Some(member);
+        member_filter = Some(member);
     }
     let column = ast::column(key.clone(), location).map_err(built)?;
     let entity_ast = match and_all(value_parts)? {
@@ -521,7 +559,7 @@ pub fn rewrite(
     let copied = |node: &NodeRef, rename: &dyn Fn(&ColumnKey) -> Option<ColumnKey>| {
         ast::copy(node, rename).map_err(built)
     };
-    Ok(ParsedQuery {
+    let query = ParsedQuery {
         entity_ast,
         target_ast: copied(&query.target_ast, &none)?,
         whatif_ast: query
@@ -535,6 +573,11 @@ pub fn rewrite(
             .map(|ids| copied(ids, &rename))
             .transpose()?,
         ..query.clone()
+    };
+    Ok(Split {
+        query,
+        member: member_filter,
+        lifted: lifted_columns,
     })
 }
 

@@ -1,6 +1,7 @@
 # Ambiguous links
 
-Status: proposed, not implemented; revised after an independent review.
+Status: approved; implemented.
+The validated query carries the named link and its member filter (format 6); the warnings that a link was not used, not followed, or cannot choose among routes sharing their last link are `ROUTE_CHOSEN` sentences (contract 81).
 
 Principle (owner, 1 Dec): when the graph allows several answers, pick the best by fixed rules and warn, naming the choice, the alternatives and how to choose another.
 Refuse only when there is no answer at all.

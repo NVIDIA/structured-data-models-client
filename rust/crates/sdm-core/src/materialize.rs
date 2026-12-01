@@ -3397,6 +3397,8 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // The routes among which the labels' route is chosen, where an
     // aggregated table reaches the entity's by more than one.
     let route_choices = validation.routes;
+    // An aggregation that does not follow the link the entity names.
+    let link_warnings = validation.link_warnings;
     // The tables of a column's values the query was resolved with, each
     // added to the graph with its links (`per-value-entities.md`).
     let value_tables = validated.values.clone();
@@ -3474,6 +3476,9 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         Err(err) => return Err(err),
     };
     let mut asked = asked(&validated)?;
+    for warning in link_warnings {
+        asker.warn(warning);
+    }
     let shared_warnings =
         routes::choose(asker, frames.as_ref(), &graph, &mut asked, &route_choices).await?;
     // For each route through a shared parent, by its entity's side, how
@@ -3535,6 +3540,15 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     );
     read_times.frames = frames.clone();
     read_times.text_utc |= frames.is_some();
+    // The link the entity names, read through its member filter: before
+    // the tables of values, which read the same rows.
+    if let Some(named) = &validated.link
+        && let Some(masked) =
+            values::mask_link(asker, frames.as_ref(), &graph, &read_times, named).await?
+    {
+        frames = Some(masked);
+        read_times.frames = frames.clone();
+    }
     // Each table of values built once, over the rows of the columns linked
     // to it, and the graph read through it from here on.
     let values = if value_tables.is_empty() {

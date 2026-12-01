@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-pql-validated-query/5",
+  "$id": "sdm-pql-validated-query/6",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ValidatedQuery",
   "description": "A query PQL accepted.",
@@ -79,6 +79,17 @@
       "items": {
         "$ref": "#/$defs/ValueTable"
       }
+    },
+    "link": {
+      "description": "The link the entity names (`ambiguous-links.md`): for\n`FOR EACH T.c`, where `c` is a single-column foreign key, the link\nfrom `T.c` to the key it refers to. `entity` is then that key, and\neach aggregation reaching its table follows a route up to `T`, then\nthis link, as its `route` holds.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/NamedLink"
+        },
+        {
+          "type": "null"
+        }
+      ]
     }
   },
   "additionalProperties": false,
@@ -791,6 +802,43 @@
         "name",
         "key",
         "columns"
+      ]
+    },
+    "NamedLink": {
+      "description": "A link named as the entity, and the rows of its table that follow it.",
+      "type": "object",
+      "properties": {
+        "from": {
+          "description": "The named column.",
+          "$ref": "#/$defs/ColumnRef"
+        },
+        "to": {
+          "description": "The key it refers to: the entity.",
+          "$ref": "#/$defs/ColumnRef"
+        },
+        "member": {
+          "description": "The member part of the entity filter, over the named column's\ntable: which of its rows reach the entity through the link. The\ncolumn is read as null in every other row, wherever the run reads\nit.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PqlNode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lifted": {
+          "description": "The columns of that table a condition mixing both parts of the\nentity filter read at the entity's level.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ColumnRef"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "from",
+        "to"
       ]
     }
   }

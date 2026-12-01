@@ -30,6 +30,13 @@ these packages. The three Python distributions share one version.
   A `ROUTE_CHOSEN` warning is always given: it names the shared parent, says what each label counts, counts the entity rows left without a label, and lists every route found.
   Adding a direct link later, such as `transactions.card_id`, switches the labels to that upward route and changes what they count.
   List-valued targets and `PredictiveQuery.labels` are still refused through a shared parent.
+- **A link named as the entity.**
+  `FOR EACH orders.ship_to_address_id`, where the column is a single-column foreign key, now predicts for the rows it refers to, `addresses`, and the labels follow that link and no other, where 1.0 refused the column as not a key.
+  A table further away follows a route up to `orders`, chosen by the rules above, and then the link; for a link from a table to itself, such as `FOR EACH employees.manager_id`, each manager counts the rows of its direct reports only.
+  A `WHERE` on another column of `orders` chooses which orders reach an address through the link, as for a table of values.
+  Where the query reads nothing through the link, or a table it aggregates does not reach `orders`, the link is set aside with a `ROUTE_CHOSEN` warning, and the query is answered as for `FOR EACH addresses.address_id`; only a table that reaches neither is refused.
+  A primary key that is also a link keeps its meaning.
+  Where routes are chosen among and differ at their last link, the warning now offers `FOR EACH <table>.<link column>` for another last link, never the one followed; where they share it, the warning says naming a link cannot choose, and to leave the unwanted links out of the schema for the request.
 - **One prediction per distinct value of a column.**
   `FOR EACH customers.city`, where `city` is neither the key of `customers` nor a link, now predicts once per distinct non-null value of the column, where 1.0 refused it.
   Each value's members are the rows holding it, and a target reached through them is aggregated per value: `PREDICT SUM(transactions.amount, 0, 30, days) FOR EACH customers.city` adds up the transactions of each city's customers.

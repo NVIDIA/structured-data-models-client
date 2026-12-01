@@ -125,7 +125,7 @@ pub(crate) async fn extract(
         .checked_mul(options.max_iterations)
         .and_then(|v| usize::try_from(v).ok())
         .ok_or_else(|| invalid_option("size", "size times max_iterations exceeds this platform"))?;
-    let frames = inputs.frames.clone();
+    let mut frames = inputs.frames.clone();
     let mut memo = Memo {
         asker,
         memo: SamplerMemo {
@@ -181,6 +181,9 @@ pub(crate) async fn extract(
         target_query.num_forecasts = 1;
     }
     let mut asked = asked(&target_query)?;
+    for warning in &validation.link_warnings {
+        asker.warn(warning.clone());
+    }
     super::routes::choose(
         asker,
         frames.as_ref(),
@@ -255,6 +258,14 @@ pub(crate) async fn extract(
     );
     times.frames = frames.clone();
     times.text_utc |= frames.is_some();
+    // The link the entity names, read through its member filter.
+    if let Some(named) = &validated.link
+        && let Some(masked) =
+            super::values::mask_link(asker, frames.as_ref(), &graph, &times, named).await?
+    {
+        frames = Some(masked);
+        times.frames = frames.clone();
+    }
     let mut windows = Vec::new();
     asked.target.windowed(&mut windows);
     // The labels alone are not gathered along a chain of links, or through

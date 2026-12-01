@@ -1,0 +1,371 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+// All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! A link named as the entity (`ambiguous-links.md`): `FOR EACH T.c`,
+//! where `c` is a single-column foreign key, predicts for the rows `c`
+//! refers to, and each aggregation follows a route up to `T`, then `c`.
+#[allow(
+    dead_code,
+    reason = "shared helpers include schemas used by other test binaries"
+)]
+mod pql_support;
+use pql_support::{NoZones, facts, profile};
+use sdm_contract::ops::{ColumnRef, Dtype, QueryColumn, QuerySchema, QueryTable, Stype};
+use sdm_contract::pql::{NodeKind, PqlNode};
+use sdm_contract::{Detail, Sentence};
+use sdm_core::pql::{Validation, resolve};
+
+fn column(name: &str, dtype: Dtype, stype: Stype) -> QueryColumn {
+    QueryColumn {
+        name: name.into(),
+        dtype,
+        stype,
+    }
+}
+
+fn id(name: &str) -> QueryColumn {
+    column(name, Dtype::Int, Stype::Id)
+}
+
+fn at(table: &str, column: &str) -> ColumnRef {
+    ColumnRef {
+        table: table.into(),
+        column: column.into(),
+    }
+}
+
+fn table(name: &str, key: &str, time: Option<&str>, columns: Vec<QueryColumn>) -> QueryTable {
+    let mut all = vec![id(key)];
+    all.extend(columns);
+    if let Some(time) = time {
+        all.push(column(time, Dtype::Time, Stype::Timestamp));
+    }
+    QueryTable {
+        name: name.into(),
+        primary_key: Some(key.into()),
+        time_column: time.map(Into::into),
+        end_time_column: None,
+        columns: all,
+    }
+}
+
+/// Orders billed to and shipped to addresses; order details, each with
+/// two links to its order; regions holding addresses; and employees,
+/// each linked to its manager, with their events.
+fn schema() -> QuerySchema {
+    QuerySchema {
+        tables: vec![
+            table(
+                "addresses",
+                "address_id",
+                None,
+                vec![
+                    id("region_id"),
+                    column("city", Dtype::String, Stype::Categorical),
+                ],
+            ),
+            table(
+                "orders",
+                "order_id",
+                Some("placed"),
+                vec![
+                    id("bill_to"),
+                    id("ship_to"),
+                    column("status", Dtype::String, Stype::Categorical),
+                ],
+            ),
+            table(
+                "details",
+                "detail_id",
+                Some("at"),
+                vec![
+                    id("a_order_id"),
+                    id("b_order_id"),
+                    column("amount", Dtype::Float, Stype::Numerical),
+                ],
+            ),
+            table(
+                "regions",
+                "region_id",
+                Some("opened"),
+                vec![column("name", Dtype::String, Stype::Categorical)],
+            ),
+            table("stock", "stock_id", Some("at"), vec![id("region_id")]),
+            table("employees", "employee_id", None, vec![id("manager_id")]),
+            table("events", "event_id", Some("at"), vec![id("employee_id")]),
+        ],
+        links: vec![
+            vec![
+                at("addresses", "address_id"),
+                at("orders", "bill_to"),
+                at("orders", "ship_to"),
+            ],
+            vec![
+                at("orders", "order_id"),
+                at("details", "a_order_id"),
+                at("details", "b_order_id"),
+            ],
+            vec![
+                at("regions", "region_id"),
+                at("addresses", "region_id"),
+                at("stock", "region_id"),
+            ],
+            vec![
+                at("employees", "employee_id"),
+                at("employees", "manager_id"),
+                at("events", "employee_id"),
+            ],
+        ],
+    }
+}
+
+fn read(query: &str) -> Validation {
+    read_for(query, "RELATIONAL")
+}
+
+fn read_for(query: &str, model: &str) -> Validation {
+    resolve(query, &schema(), &profile(model), &facts(), &NoZones).unwrap()
+}
+
+fn accepted(query: &str) -> Validation {
+    let validation = read(query);
+    assert!(
+        validation.query.is_some(),
+        "{query}: {:?}",
+        validation.diagnostics
+    );
+    validation
+}
+
+/// The entity column of an accepted query, through its filter.
+fn entity(validation: &Validation) -> ColumnRef {
+    let query = validation.query.as_ref().unwrap();
+    let node = match &query.entity.kind {
+        NodeKind::Filter { target, .. } => target.as_ref(),
+        _ => &query.entity,
+    };
+    match &node.kind {
+        NodeKind::Column { column } => column.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The links, `table.column`, of the target's aggregation's route.
+fn followed(validation: &Validation) -> Vec<String> {
+    fn find(node: &PqlNode) -> Option<Vec<String>> {
+        match &node.kind {
+            NodeKind::Aggregation { route, .. } => Some(
+                route
+                    .iter()
+                    .map(|l| format!("{}.{}", l.from.table, l.from.column))
+                    .collect(),
+            ),
+            NodeKind::Join { target, .. } => find(target),
+            _ => None,
+        }
+    }
+    find(&validation.query.as_ref().unwrap().target).expect("the target aggregates")
+}
+
+fn offered(validation: &Validation) -> Vec<Vec<String>> {
+    let [choice] = validation.routes.as_slice() else {
+        panic!("{:?}", validation.routes);
+    };
+    choice
+        .routes
+        .iter()
+        .map(|r| {
+            r.links
+                .iter()
+                .map(|l| format!("{}.{}", l.from.table, l.from.column))
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn a_named_link_predicts_for_the_rows_it_refers_to_and_is_followed_alone() {
+    for link in ["ship_to", "bill_to"] {
+        let validation = accepted(&format!(
+            "PREDICT COUNT(orders.*, 0, 30, days) FOR EACH orders.{link}"
+        ));
+        assert_eq!(entity(&validation), at("addresses", "address_id"));
+        let query = validation.query.as_ref().unwrap();
+        let carried = query.link.as_ref().expect("the link is carried");
+        assert_eq!(carried.from, at("orders", link));
+        assert_eq!(carried.to, at("addresses", "address_id"));
+        assert_eq!(followed(&validation), [format!("orders.{link}")]);
+        assert!(validation.routes.is_empty(), "{:?}", validation.routes);
+        assert!(validation.link_warnings.is_empty());
+        // Written back as the caller wrote it.
+        assert_eq!(
+            validation.text.as_deref(),
+            Some(format!("PREDICT COUNT(orders.*, 0, 30, days) FOR EACH orders.{link}").as_str())
+        );
+    }
+}
+
+#[test]
+fn a_key_that_is_also_a_link_keeps_its_meaning() {
+    let mut schema = schema();
+    // Each address's profile is keyed by the address it describes.
+    schema.tables.push(table(
+        "profiles",
+        "address_id",
+        None,
+        vec![column("note", Dtype::String, Stype::Categorical)],
+    ));
+    schema.links[0].push(at("profiles", "address_id"));
+    let validation = resolve(
+        "PREDICT COUNT(orders.*, 0, 30, days) FOR EACH addresses.address_id",
+        &schema,
+        &profile("RELATIONAL"),
+        &facts(),
+        &NoZones,
+    )
+    .unwrap();
+    assert_eq!(entity(&validation), at("addresses", "address_id"));
+    let validation = resolve(
+        "PREDICT profiles.note FOR EACH profiles.address_id",
+        &schema,
+        &profile("RELATIONAL"),
+        &facts(),
+        &NoZones,
+    )
+    .unwrap();
+    assert!(validation.query.is_some(), "{:?}", validation.diagnostics);
+    assert_eq!(entity(&validation), at("profiles", "address_id"));
+    assert!(validation.query.unwrap().link.is_none());
+}
+
+#[test]
+fn routes_up_to_the_link_s_table_are_chosen_among_then_the_link_taken() {
+    let validation = accepted("PREDICT SUM(details.amount, 0, 30, days) FOR EACH orders.ship_to");
+    assert_eq!(entity(&validation), at("addresses", "address_id"));
+    assert_eq!(
+        followed(&validation),
+        ["details.a_order_id", "orders.ship_to"]
+    );
+    assert_eq!(
+        offered(&validation),
+        [
+            ["details.a_order_id", "orders.ship_to"],
+            ["details.b_order_id", "orders.ship_to"],
+        ]
+    );
+}
+
+#[test]
+fn a_self_link_follows_the_link_once() {
+    let validation = accepted("PREDICT COUNT(events.*, 0, 30, days) FOR EACH employees.manager_id");
+    assert_eq!(entity(&validation), at("employees", "employee_id"));
+    assert_eq!(
+        followed(&validation),
+        ["events.employee_id", "employees.manager_id"]
+    );
+    assert!(validation.routes.is_empty(), "{:?}", validation.routes);
+    // Left open, the employee's own events.
+    let own = accepted("PREDICT COUNT(events.*, 0, 30, days) FOR EACH employees.employee_id");
+    assert_eq!(followed(&own), ["events.employee_id"]);
+    assert!(own.query.unwrap().link.is_none());
+}
+
+#[test]
+fn the_link_s_target_table_ignores_the_link_and_warns() {
+    let validation = accepted("PREDICT addresses.city FOR EACH orders.ship_to");
+    assert_eq!(entity(&validation), at("addresses", "address_id"));
+    let [warning] = validation.link_warnings.as_slice() else {
+        panic!("{:?}", validation.link_warnings);
+    };
+    assert_eq!(warning.sentence, Sentence::RouteLinkNotUsed);
+    assert_eq!(warning.fields["link"], Detail::text("orders.ship_to"));
+    assert_eq!(warning.fields["entity"], Detail::text("addresses"));
+    assert_eq!(warning.fields["key"], Detail::text("address_id"));
+}
+
+#[test]
+fn a_table_that_does_not_reach_the_link_s_table_takes_another_route_and_warns() {
+    let validation = accepted("PREDICT COUNT(stock.*, 0, 30, days) FOR EACH orders.ship_to");
+    assert_eq!(followed(&validation), ["stock.region_id"]);
+    let [warning] = validation.link_warnings.as_slice() else {
+        panic!("{:?}", validation.link_warnings);
+    };
+    // Stock reaches addresses by no route at all, but regions; neither
+    // through orders.
+    assert_eq!(warning.sentence, Sentence::RouteLinkNotFollowed);
+    assert_eq!(warning.fields["link"], Detail::text("orders.ship_to"));
+    assert_eq!(warning.fields["linking"], Detail::text("orders"));
+    assert_eq!(warning.fields["aggregated"], Detail::text("stock"));
+}
+
+#[test]
+fn no_route_to_either_table_is_refused_naming_the_link_and_both_tables() {
+    let validation = read("PREDICT COUNT(events.*, 0, 30, days) FOR EACH orders.ship_to");
+    assert!(validation.query.is_none());
+    let [diagnostic] = validation.diagnostics.as_slice() else {
+        panic!("{:?}", validation.diagnostics);
+    };
+    assert_eq!(diagnostic.code, "PQL_JOIN_MISSING_FOREIGN_KEY");
+    for named in ["events", "orders", "addresses", "orders.ship_to"] {
+        assert!(diagnostic.message.contains(named), "{}", diagnostic.message);
+    }
+}
+
+#[test]
+fn the_entity_s_checks_read_the_table_the_link_refers_to() {
+    // A static target on a table with a time column, for an entity table
+    // without one, may leak: addresses has none, orders has one.
+    let linked = read_for(
+        "PREDICT regions.name FOR EACH orders.ship_to",
+        "FINE_TUNING",
+    );
+    let keyed = read_for(
+        "PREDICT regions.name FOR EACH addresses.address_id",
+        "FINE_TUNING",
+    );
+    assert!(linked.query.is_some(), "{:?}", linked.diagnostics);
+    let codes = |v: &Validation| {
+        v.diagnostics
+            .iter()
+            .map(|d| d.code.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(codes(&linked), ["PQL_TIME_POTENTIAL_LEAKAGE"]);
+    assert_eq!(codes(&linked), codes(&keyed));
+    assert!(
+        linked.diagnostics[0]
+            .message
+            .contains("Entity table addresses")
+    );
+}
+
+#[test]
+fn a_condition_on_the_link_s_table_chooses_the_rows_that_follow_it() {
+    let validation = accepted(
+        "PREDICT COUNT(orders.*, 0, 30, days) FOR EACH orders.ship_to \
+         WHERE orders.status = 'open' AND addresses.city = 'x'",
+    );
+    let query = validation.query.as_ref().unwrap();
+    let named = query.link.as_ref().unwrap();
+    let Some(member) = &named.member else {
+        panic!("{named:?}")
+    };
+    let NodeKind::Condition { target, .. } = &member.kind else {
+        panic!("{member:?}")
+    };
+    assert!(
+        matches!(&target.kind, NodeKind::Column { column } if *column == at("orders", "status"))
+    );
+    // The condition on the entity's own table chooses entities.
+    let NodeKind::Filter { condition, .. } = &query.entity.kind else {
+        panic!("{:?}", query.entity)
+    };
+    let NodeKind::Condition { target, .. } = &condition.kind else {
+        panic!("{condition:?}")
+    };
+    assert!(
+        matches!(&target.kind, NodeKind::Column { column } if *column == at("addresses", "city"))
+    );
+    assert!(named.lifted.is_empty());
+}

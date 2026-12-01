@@ -19,7 +19,7 @@ use crate::query::{ParsedQuery, ValidatedQuery};
 use crate::response::{ValidationError, ValidationResponse};
 use crate::schema::SchemaDefinition;
 use crate::validator::predictive_query::PredictiveQueryValidator;
-use crate::validator::values;
+use crate::validator::{links, values};
 use crate::visitor::{ParseError, parse_query_held};
 
 pub use crate::visitor::{DateWarning, LiteralWarning};
@@ -100,15 +100,32 @@ pub fn resolve(
     mode: Mode,
     filters: Filters,
 ) -> Resolved {
-    // `FOR EACH T.c` resolved once, before routes are enumerated: a table
-    // of `c`'s values, where `c` is neither a key nor a link, added to the
-    // schema with one for each link to a column that is not a key, and the
-    // query rewritten onto it.
+    // `FOR EACH T.c` resolved once, before routes are enumerated: the rows
+    // a single-column foreign key refers to, the query rewritten onto
+    // their key and the link carried; or a table of `c`'s values, where
+    // `c` is neither a key nor a link, added to the schema with one for
+    // each link to a column that is not a key, and the query rewritten
+    // onto it.
     let entity = parsed.query.entity_column();
-    let values_entity = values::resolve_entity(schema, &entity) == values::Entity::Values;
+    let resolved_as = values::resolve_entity(schema, &entity);
+    let link = match resolved_as {
+        values::Entity::Link => links::named(schema, &entity),
+        _ => None,
+    };
+    let values_entity = resolved_as == values::Entity::Values;
     let (augmented, mut tables) = values::augment(schema, values_entity.then_some(&entity));
     let mut asked = None;
     let mut query = parsed.query;
+    let mut named = None;
+    if let Some(link) = link {
+        match links::rewrite(&query, schema, link) {
+            Ok((rewritten, link)) => {
+                asked = Some(std::mem::replace(&mut query, rewritten));
+                named = Some(link);
+            }
+            Err(response) => return Resolved::Refused(response),
+        }
+    }
     if let Some(table) = tables.iter_mut().find(|t| t.entity.is_some()) {
         match values::rewrite(&query, schema, table) {
             Ok(rewritten) => asked = Some(std::mem::replace(&mut query, rewritten)),
@@ -116,7 +133,10 @@ pub fn resolve(
         }
     }
     let resolving = augmented.as_ref().unwrap_or(schema);
-    let validator = PredictiveQueryValidator::new(resolving, mode, filters);
+    let validator = PredictiveQueryValidator {
+        link: named.as_ref().map(|n| n.link.clone()),
+        ..PredictiveQueryValidator::new(resolving, mode, filters)
+    };
     match validator.validate_predictive_query(query) {
         Err(raised) => Resolved::Refused(ValidationResponse::error(ValidationError::new(
             "Unsupported constant",
@@ -128,6 +148,7 @@ pub fn resolve(
             resolved.values = tables;
             resolved.schema = augmented.map(Box::new);
             resolved.asked = asked.map(Box::new);
+            resolved.link = named.map(Box::new);
             Resolved::Accepted(resolved)
         }
         Ok((_, response)) => Resolved::Refused(response),

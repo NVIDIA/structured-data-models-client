@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use crate::ops::{ColumnRef, Dtype, Span, Stype};
 
 /// The version of the validated-query format this build writes.
-pub const VALIDATED_QUERY_VERSION: u32 = 5;
+pub const VALIDATED_QUERY_VERSION: u32 = 6;
 
 /// A query PQL accepted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -60,6 +60,33 @@ pub struct ValidatedQuery {
     /// caller's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub values: Vec<ValueTable>,
+    /// The link the entity names (`ambiguous-links.md`): for
+    /// `FOR EACH T.c`, where `c` is a single-column foreign key, the link
+    /// from `T.c` to the key it refers to. `entity` is then that key, and
+    /// each aggregation reaching its table follows a route up to `T`, then
+    /// this link, as its `route` holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<NamedLink>,
+}
+
+/// A link named as the entity, and the rows of its table that follow it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NamedLink {
+    /// The named column.
+    pub from: ColumnRef,
+    /// The key it refers to: the entity.
+    pub to: ColumnRef,
+    /// The member part of the entity filter, over the named column's
+    /// table: which of its rows reach the entity through the link. The
+    /// column is read as null in every other row, wherever the run reads
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<PqlNode>,
+    /// The columns of that table a condition mixing both parts of the
+    /// entity filter read at the entity's level.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lifted: Vec<ColumnRef>,
 }
 
 /// A table of the distinct non-null values of the columns linked to it,

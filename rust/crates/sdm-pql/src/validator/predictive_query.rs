@@ -10,7 +10,7 @@ use crate::codes;
 use crate::profiles::{Filters, Mode};
 use crate::query::{ParsedQuery, ValidatedQuery};
 use crate::response::{Span, ValidationError, ValidationResponse, ValidationWarning};
-use crate::schema::{ColumnKey, SchemaDefinition};
+use crate::schema::{ColumnKey, Link, SchemaDefinition};
 use crate::types::{AggregationType, ProblemType, TaskType};
 
 use super::get_rhs_lp_table;
@@ -26,6 +26,9 @@ pub struct PredictiveQueryValidator<'a> {
     pub allow_timestamp_arrays: bool,
     pub mode: Mode,
     pub filters: Filters,
+    /// The link the entity names, if it names one: each aggregation
+    /// reaching the entity's table follows it last.
+    pub link: Option<Link>,
 }
 
 /// Validation stopped where Python raises rather than reports.
@@ -54,6 +57,7 @@ impl<'a> PredictiveQueryValidator<'a> {
             allow_timestamp_arrays: true,
             mode,
             filters,
+            link: None,
         }
     }
 
@@ -106,7 +110,7 @@ impl<'a> PredictiveQueryValidator<'a> {
         if !response.ok() {
             return Ok((None, response));
         }
-        let mut joins = JoinValidator::new(self.schema);
+        let mut joins = JoinValidator::with_link(self.schema, self.link.clone());
         response = response.merge(joins.infer_and_validate_joins(&mut query)?);
         if !response.ok() {
             return Ok((None, response));
@@ -130,6 +134,7 @@ impl<'a> PredictiveQueryValidator<'a> {
                 values: Vec::new(),
                 schema: None,
                 asked: None,
+                link: None,
             }),
             response,
         ))

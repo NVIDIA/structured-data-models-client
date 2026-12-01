@@ -34,7 +34,7 @@ use crate::fallback;
 use arrow_row::{OwnedRow, RowConverter, SortField};
 use sdm_contract::data::Relation;
 use sdm_contract::ops::DescribedColumn;
-use sdm_contract::pql::ValueTable;
+use sdm_contract::pql::{NamedLink, ValueTable};
 use sdm_engine::random::hash;
 
 /// A table of values' size feature.
@@ -629,6 +629,66 @@ pub(super) async fn build(
         .map(|frames| frames.with_tables(graph, replaced))
         .transpose()?;
     Ok(Values { built, frames })
+}
+
+/// The link the entity names, `named`, read through its member filter
+/// (`ambiguous-links.md`): its column null in each row of its table the
+/// filter does not hold for, so the graph and the labels see only the rows
+/// it keeps reach the entity through the link. For frames, the frames with
+/// the table replaced; for a provider, the table held in memory for the
+/// run, every request on it answered by the in-memory fallback. `None`
+/// where there is no member filter, or nothing to replace in frames. A
+/// condition the filter lifted to the entity's level is said.
+pub(super) async fn mask_link(
+    asker: &Asker,
+    frames: Option<&frames::FrameGraph>,
+    graph: &Graph,
+    times: &Times,
+    named: &NamedLink,
+) -> Result<Option<frames::FrameGraph>, CoreError> {
+    if !named.lifted.is_empty() {
+        asker.warn(
+            CoreWarning::new(
+                Sentence::ValuesMixedCondition,
+                "a condition mixing the link's table's columns with the link is read at the \
+                 entity's level",
+            )
+            .with_fields([
+                ("column", Detail::text(dotted(&named.from))),
+                (
+                    "columns",
+                    Detail::List(
+                        named
+                            .lifted
+                            .iter()
+                            .map(|c| Scalar::Utf8(dotted(c)))
+                            .collect(),
+                    ),
+                ),
+            ]),
+        );
+    }
+    let Some(member) = &named.member else {
+        return Ok(None);
+    };
+    let holding = graph
+        .table(&named.from.table)
+        .ok_or_else(|| internal("a named link's table is not the graph's"))?;
+    let filter = condition_shape(member, &|node| filter_column(node, &holding.name))?;
+    let wanted: BTreeSet<String> = holding.columns.iter().map(|c| c.name.clone()).collect();
+    let wanted = holding.ordered(&wanted);
+    let rows = rows_of(asker, frames, times, holding, &wanted).await?;
+    let keep = labels::truth(&row_condition(&filter, &rows)?)?.values;
+    let kept = nulled(&rows, &named.from.column, &keep)?;
+    match frames {
+        Some(frames) => Ok(Some(
+            frames.with_tables(graph, BTreeMap::from([(holding.name.clone(), kept)]))?,
+        )),
+        None => {
+            asker.hold(holding.source.clone(), kept);
+            Ok(None)
+        }
+    }
 }
 
 /// A table of values the provider builds by `relation`, as the run reads

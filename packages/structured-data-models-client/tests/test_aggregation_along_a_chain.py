@@ -346,9 +346,19 @@ def assert_one_route_warning(
     assert len(caught) == 1, caught
     text = caught[0]
     assert f'the labels follow {chosen}, {rule}' in text, text
-    listed = text.split('Routes found: ')[1].split('. To choose')[0]
-    assert listed == '; '.join(found), text
-    assert 'FOR EACH <table>.<link column>' in text, text
+    listed = text.split('Routes found: ')[1]
+    # Routes that differ at their last link are chosen among by naming
+    # one as the entity; routes sharing it cannot be, and the warning says
+    # how to leave a link out of the schema instead.
+    last_links = {route.rsplit(', ', 1)[-1].rstrip(')') for route in found}
+    if len(last_links) > 1:
+        assert listed.split('. To choose')[0] == '; '.join(found), text
+        assert 'FOR EACH <table>.<link column>' in text, text
+    else:
+        assert listed.split('. The routes differ')[0] == '; '.join(found), text
+        assert 'differ only before their last link' in text, text
+        assert 'out of the schema' in text, text
+        assert 'FOR EACH' not in text, text
 
 
 def with_links_named(*names: str, shifted: str | None = None) -> pd.DataFrame:

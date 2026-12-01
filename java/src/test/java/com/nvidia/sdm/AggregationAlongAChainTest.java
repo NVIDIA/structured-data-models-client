@@ -289,8 +289,18 @@ class AggregationAlongAChainTest {
     assertEquals(1, said.size(), said::toString);
     String text = said.get(0);
     assertTrue(text.contains("the labels follow " + chosen + ", " + rule), text);
-    assertTrue(text.contains("Routes found: " + String.join("; ", found) + ". To choose"), text);
-    assertTrue(text.contains("FOR EACH <table>.<link column>"), text);
+    // Routes that differ at their last link are chosen among by naming one as the entity; routes
+    // sharing it cannot be, and the warning says how to leave a link out of the schema instead.
+    long lastLinks = found.stream().map(r -> r.substring(r.lastIndexOf(' ') + 1)).distinct().count();
+    if (lastLinks > 1) {
+      assertTrue(text.contains("Routes found: " + String.join("; ", found) + ". To choose"), text);
+      assertTrue(text.contains("FOR EACH <table>.<link column>"), text);
+    } else {
+      assertTrue(text.contains("Routes found: " + String.join("; ", found) + ". The routes differ only before"),
+          text);
+      assertTrue(text.contains("out of the schema"), text);
+      assertFalse(text.contains("FOR EACH"), text);
+    }
   }
 
   /** The labels and the route warnings of a query over {@code links}. */

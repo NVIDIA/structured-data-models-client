@@ -1181,6 +1181,18 @@ pub fn template(sentence: Sentence) -> Template {
         S::RouteSharedParentMany => said(
             r#"Table '{aggregated}' reaches table '{entity}' by no route of foreign keys going only upward, so the labels follow {chosen}, which meets it at the shared parent table '{parent}', since {decided_by}: each '{entity}' row counts the '{aggregated}' rows of its '{parent}' row, and rows of '{entity}' with the same '{parent}' row get the same label. {unlabelled:,} '{entity}' rows the labels read reach no '{parent}' row, and get no label. Routes found: {routes!R}; and {more:,} more."#,
         ),
+        S::RouteChosenSameLastLink => said(
+            r#"Table '{aggregated}' reaches table '{entity}' by more than one route of foreign keys, and the labels follow {chosen}, since {decided_by}. Routes found: {routes!R}. The routes differ only before their last link, {last_link}, so naming a link as the entity cannot choose among them; to follow another route, leave the links it should not follow out of the schema for this request."#,
+        ),
+        S::RouteChosenSameLastLinkMany => said(
+            r#"Table '{aggregated}' reaches table '{entity}' by more than one route of foreign keys, and the labels follow {chosen}, since {decided_by}. Routes found: {routes!R}; and {more:,} more. The routes differ only before their last link, {last_link}, so naming a link as the entity cannot choose among them; to follow another route, leave the links it should not follow out of the schema for this request."#,
+        ),
+        S::RouteLinkNotUsed => said(
+            r#"The entity names the link {link}, which points to table '{entity}', and the query reads nothing through it, so the link does not apply: the query is answered as FOR EACH {entity}.{key}."#,
+        ),
+        S::RouteLinkNotFollowed => said(
+            r#"The entity names the link {link}, from table '{linking}' to table '{entity}', and table '{aggregated}' reaches no row of '{linking}' by a route of foreign keys, so the link is not followed: the labels follow a route from '{aggregated}' to '{entity}', as for FOR EACH {entity}.{key}."#,
+        ),
         S::ValuesReadAsNow => said(
             r#"{column} is read as it is now, so a row whose value changed counts toward its new value at every past date."#,
         ),

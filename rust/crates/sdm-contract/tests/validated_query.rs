@@ -8,8 +8,8 @@
 use sdm_contract::ValidatedQuery;
 use sdm_contract::ops::{ColumnRef, Dtype, Span, Stype};
 use sdm_contract::pql::{
-    Aggregation, ConditionOp, EntityClause, Link, LogicalOp, NodeKind, NodeType, PqlLiteral,
-    PqlNode, ProblemType, QueryMode, TimeUnit, Window,
+    Aggregation, ConditionOp, EntityClause, Link, LogicalOp, NamedLink, NodeKind, NodeType,
+    PqlLiteral, PqlNode, ProblemType, QueryMode, TimeUnit, Window,
 };
 
 fn span(start: u32, end: u32) -> Option<Span> {
@@ -175,6 +175,21 @@ fn sample() -> ValidatedQuery {
         evaluate: false,
         explain: true,
         values: Vec::new(),
+        link: Some(NamedLink {
+            from: ColumnRef {
+                table: "orders".into(),
+                column: "user_id".into(),
+            },
+            to: ColumnRef {
+                table: "users".into(),
+                column: "user_id".into(),
+            },
+            member: Some(column("orders", "price")),
+            lifted: vec![ColumnRef {
+                table: "orders".into(),
+                column: "price".into(),
+            }],
+        }),
     }
 }
 

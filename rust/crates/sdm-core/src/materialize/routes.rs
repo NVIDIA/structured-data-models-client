@@ -321,25 +321,45 @@ async fn coverage(
 
 /// The warning of a choice among routes: the route followed, the rule that
 /// chose it, and every route found, at most [`ROUTES_LISTED`], with how many
-/// more there are.
+/// more there are. Where another route ends with a different link, it
+/// offers the first such link as the entity, `FOR EACH <table>.<link
+/// column>`, which chooses it; where every route ends with the chosen
+/// one's last link, naming a link cannot choose, and it says so and how
+/// to leave a link out of the schema instead.
 fn warning(choice: &RouteChoice, chosen: &Route, rule: Rule) -> CoreWarning {
     let first = &chosen.links[0];
     let last = &chosen.links[chosen.links.len() - 1];
+    let alternative = choice
+        .routes
+        .iter()
+        .filter(|r| r.shared_parent().is_none())
+        .filter_map(|r| r.links.last())
+        .find(|l| *l != last);
     let more = choice.routes.len().saturating_sub(ROUTES_LISTED);
-    let (sentence, message) = match (chosen.shared_parent(), more) {
-        (None, 0) => (
+    let (sentence, message) = match (chosen.shared_parent(), more, alternative) {
+        (None, 0, Some(_)) => (
             Sentence::RouteChosen,
             "the aggregated table reaches the entity's by more than one route",
         ),
-        (None, _) => (
+        (None, _, Some(_)) => (
             Sentence::RouteChosenMany,
             "the aggregated table reaches the entity's by more than ten routes",
         ),
-        (Some(_), 0) => (
+        (None, 0, None) => (
+            Sentence::RouteChosenSameLastLink,
+            "the aggregated table reaches the entity's by more than one route, all ending with \
+             the same link",
+        ),
+        (None, _, None) => (
+            Sentence::RouteChosenSameLastLinkMany,
+            "the aggregated table reaches the entity's by more than ten routes, all ending with \
+             the same link",
+        ),
+        (Some(_), 0, _) => (
             Sentence::RouteSharedParent,
             "the aggregated table reaches the entity's only through a shared parent",
         ),
-        (Some(_), _) => (
+        (Some(_), _, _) => (
             Sentence::RouteSharedParentMany,
             "the aggregated table reaches the entity's only through a shared parent, by more \
              than ten routes",
@@ -372,10 +392,16 @@ fn warning(choice: &RouteChoice, chosen: &Route, rule: Rule) -> CoreWarning {
         // The entity's own link to the parent is never offered as the
         // entity: naming it would change what each label is for.
         Some(parent) => said.with_field("parent", Detail::text(super::values::shown(parent))),
-        None => said.with_field(
-            "last_link",
-            Detail::text(format!("{}.{}", last.from.table, last.from.column)),
-        ),
+        // The link offered as the entity: an alternative last link, which
+        // chooses a route the rules did not; or, where every route ends
+        // with the chosen one's, that link, which cannot choose.
+        None => {
+            let offered = alternative.unwrap_or(last);
+            said.with_field(
+                "last_link",
+                Detail::text(format!("{}.{}", offered.from.table, offered.from.column)),
+            )
+        }
     }
 }
 
@@ -501,6 +527,52 @@ mod tests {
         };
         let said = warning(&short, &short.routes[0], Rule::Alphabetical);
         assert_eq!(said.sentence, Sentence::RouteChosen);
+    }
+
+    #[test]
+    fn the_warning_offers_another_last_link_never_the_chosen_one() {
+        let choice = RouteChoice {
+            routes: vec![
+                up(vec![link("orders.bill_to", "addresses.address_id")]),
+                up(vec![link("orders.ship_to", "addresses.address_id")]),
+            ],
+        };
+        let (chosen, rule) = decide(&choice, &by(&[]));
+        assert_eq!(chosen.links[0].from.column, "bill_to");
+        let said = warning(&choice, chosen, rule);
+        assert_eq!(said.sentence, Sentence::RouteChosen);
+        assert_eq!(said.fields["last_link"], Detail::text("orders.ship_to"));
+        // Chosen by coverage, the other is offered.
+        let (chosen, rule) = decide(&choice, &by(&[("orders.bill_to", 0.5)]));
+        assert_eq!(rule, Rule::Coverage);
+        let said = warning(&choice, chosen, rule);
+        assert_eq!(said.fields["last_link"], Detail::text("orders.bill_to"));
+    }
+
+    #[test]
+    fn routes_sharing_their_last_link_offer_no_link_to_name() {
+        let ship = link("orders.ship_to", "addresses.address_id");
+        let choice = RouteChoice {
+            routes: vec![
+                up(vec![
+                    link("details.a_order_id", "orders.order_id"),
+                    ship.clone(),
+                ]),
+                up(vec![link("details.b_order_id", "orders.order_id"), ship]),
+            ],
+        };
+        let (chosen, rule) = decide(&choice, &by(&[]));
+        assert_eq!(rule, Rule::Alphabetical);
+        let said = warning(&choice, chosen, rule);
+        assert_eq!(said.sentence, Sentence::RouteChosenSameLastLink);
+        assert_eq!(said.fields["last_link"], Detail::text("orders.ship_to"));
+        let text = sdm_contract::wording::template(said.sentence).text;
+        assert!(
+            text.contains("differ only before their last link"),
+            "{text}"
+        );
+        assert!(text.contains("out of the schema"), "{text}");
+        assert!(!text.contains("FOR EACH"), "{text}");
     }
 
     /// Transactions and cards meet at customers, two links, or at

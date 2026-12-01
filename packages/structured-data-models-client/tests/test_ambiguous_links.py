@@ -408,3 +408,69 @@ def test_a_self_link_named_as_the_entity_counts_per_manager():
         own, 'employee_id', events(), time='at'
     )
     assert want != expected(labels, 'employee_id', events(), time='at')
+
+
+# --- a condition on the linking table, and a route up to it ---------------
+
+
+def test_a_condition_on_the_linking_table_chooses_the_rows_that_count():
+    """`WHERE orders.region = 1` chooses which orders reach an address
+    through ship-to, not which addresses are predicted."""
+    statuses = orders().assign(region=[i % 3 // 2 for i in range(ORDERS)])
+    labels, caught = labels_and_warnings(
+        count_for_each(f'orders.{SHIP_TO} WHERE orders.region = 1'),
+        TWO_LINKS,
+        orders=statuses,
+    )
+    assert_every_address_at_the_anchor(labels)
+    want = expected(labels, SHIP_TO, statuses[statuses.region == 1])
+    assert labels.label.tolist() == want
+    assert want != expected(labels, SHIP_TO), 'the condition chose nothing'
+    assert caught == []
+
+
+def details() -> pd.DataFrame:
+    """Each line of an order, two per order, timed as its order."""
+    placed = orders().placed
+    return pd.DataFrame(
+        {
+            'detail_id': range(2 * ORDERS),
+            'order_id': [i // 2 for i in range(2 * ORDERS)],
+            'at': [placed[i // 2] for i in range(2 * ORDERS)],
+        }
+    )
+
+
+def test_a_table_further_away_follows_a_route_up_to_the_named_link():
+    """Details reach orders, then ship-to: each address counts the lines
+    of the orders shipped to it."""
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        described = Schema.from_data(
+            {
+                'addresses': addresses(),
+                'orders': orders(),
+                'details': details(),
+            },
+            relationships=[
+                *TWO_LINKS,
+                Relationship('details', 'order_id', 'orders', 'order_id'),
+            ],
+            primary_keys={
+                'addresses': 'address_id',
+                'orders': 'order_id',
+                'details': 'detail_id',
+            },
+            time_columns={'orders': 'placed', 'details': 'at'},
+        )
+    request, caught = materialize(
+        f'PREDICT COUNT(details.*, 0, 30, days) FOR EACH orders.{SHIP_TO}',
+        described,
+        [ADDRESS_IDS[0]],
+    )
+    labels = labels_of(request)
+    assert_every_address_at_the_anchor(labels)
+    ship_to = orders().set_index('order_id')[SHIP_TO]
+    rows = details().assign(address=lambda f: f.order_id.map(ship_to))
+    assert labels.label.tolist() == expected(labels, 'address', rows, time='at')
+    assert caught == []

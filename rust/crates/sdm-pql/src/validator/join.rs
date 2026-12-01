@@ -28,6 +28,10 @@ const MOST_LINKS: usize = 6;
 
 pub struct JoinValidator<'a> {
     pub schema: &'a SchemaDefinition,
+    /// The link the entity names, if it names one
+    /// ([`super::links`]): an aggregation reaching the table it points
+    /// at follows it last.
+    named: Option<Link>,
     target_filter_example: Option<String>,
     entity_filter_tables: BTreeSet<String>,
     entity_filter_is_row_level: bool,
@@ -46,8 +50,14 @@ fn span(node: &NodeRef) -> Option<Span> {
 
 impl<'a> JoinValidator<'a> {
     pub fn new(schema: &'a SchemaDefinition) -> Self {
+        Self::with_link(schema, None)
+    }
+
+    /// A validator whose entity names `named`, if anything.
+    pub fn with_link(schema: &'a SchemaDefinition, named: Option<Link>) -> Self {
         JoinValidator {
             schema,
+            named,
             target_filter_example: None,
             entity_filter_tables: BTreeSet::new(),
             entity_filter_is_row_level: false,
@@ -286,18 +296,86 @@ impl<'a> JoinValidator<'a> {
         found
     }
 
+    /// The routes by which the rows of `start` reach those of `goal`, the
+    /// entity's table, and how the link the entity names was used.
+    ///
+    /// Where the entity names a link `L` from `T` to `goal`, each route
+    /// runs up to `T` and then takes `L`: the routes up to `T`
+    /// ([`JoinValidator::routes`], going only upward and leaving room for
+    /// `L`), in their order, each followed by `L`; where `start` is `T`
+    /// itself, `L` alone, so a link from `T` to itself is followed once.
+    /// Where `start` is `goal` itself, `L` does not apply; where no route
+    /// reaches `T`, `L` cannot be followed: both take the routes to `goal`
+    /// as if the entity named no link.
+    pub fn entity_routes(&self, start: &str, goal: &str) -> (Vec<Route>, Followed) {
+        let Some(link) = self.named.as_ref().filter(|l| l.to.table_name == goal) else {
+            return (self.routes(start, goal), Followed::Unnamed);
+        };
+        let linking = link.from.table_name.as_str();
+        let prefixes: Vec<Vec<Link>> = if start == linking {
+            vec![Vec::new()]
+        } else if start == goal {
+            return (self.routes(start, goal), Followed::NotUsed);
+        } else {
+            self.routes(start, linking)
+                .into_iter()
+                .filter(|r| r.entity_side.is_empty() && r.target_side.len() < MOST_LINKS)
+                .map(|r| r.target_side)
+                .collect()
+        };
+        if prefixes.is_empty() {
+            return (self.routes(start, goal), Followed::NotFollowed);
+        }
+        let routes = prefixes
+            .into_iter()
+            .map(|mut target_side| {
+                target_side.push(link.clone());
+                Route {
+                    target_side,
+                    entity_side: Vec::new(),
+                }
+            })
+            .collect();
+        (routes, Followed::Named)
+    }
+
     /// The route an aggregation of `fkey_table` follows up to
-    /// `pkey_table`: the first of [`JoinValidator::routes`], which a run
-    /// may replace by another as short where the data decides; with none,
-    /// the error `_find_keys` reports.
+    /// `pkey_table`: the first of [`JoinValidator::entity_routes`], which
+    /// a run may replace by another as short where the data decides; with
+    /// none, the error `_find_keys` reports, or, where the entity names a
+    /// link, an error naming the link and both tables.
     fn find_route(
         &self,
         node: &NodeRef,
         fkey_table: &str,
         pkey_table: &str,
     ) -> (Option<Route>, ValidationResponse) {
-        match self.routes(fkey_table, pkey_table).into_iter().next() {
+        let (routes, followed) = self.entity_routes(fkey_table, pkey_table);
+        match routes.into_iter().next() {
             Some(route) => (Some(route), ValidationResponse::default()),
+            None if followed == Followed::NotFollowed => {
+                let link = self
+                    .named
+                    .as_ref()
+                    .map(|l| (l.from.table_name.as_str(), l.from.to_string()))
+                    .unwrap_or_default();
+                let error = ValidationError::new(
+                    "Missing foreign key",
+                    format!(
+                        "{}: Encountered an error when processing '{}'. Table {fkey_table} \
+                         reaches neither table {}, whose link {} the entity names, nor table \
+                         {pkey_table}, which the link points to, by a route of foreign keys \
+                         within {MOST_LINKS} links.",
+                        loc_start(node),
+                        ast::to_string(node),
+                        link.0,
+                        link.1,
+                    ),
+                    codes::JOIN_MISSING_FOREIGN_KEY,
+                    span(node),
+                );
+                (None, ValidationResponse::error(error))
+            }
             None => {
                 let (_, response) =
                     self.find_keys(node, fkey_table, pkey_table, false, false, None);
@@ -663,6 +741,22 @@ impl<'a> JoinValidator<'a> {
         }
         Ok((node.clone(), response))
     }
+}
+
+/// How the link the entity names was used for one aggregation
+/// ([`JoinValidator::entity_routes`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Followed {
+    /// The entity names no link, or names one pointing elsewhere.
+    Unnamed,
+    /// Every route ends with the link.
+    Named,
+    /// The aggregated table is the one the link points to, so the link
+    /// does not apply.
+    NotUsed,
+    /// No route reaches the link's own table, so the routes reach the
+    /// table it points to without it.
+    NotFollowed,
 }
 
 /// A route by which an aggregated table's rows reach the entity's: up
