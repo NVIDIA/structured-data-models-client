@@ -250,7 +250,26 @@ fn decide<'c>(choice: &'c RouteChoice, share: &dyn Fn(&Link) -> f64) -> (&'c Rou
     if left.len() == 1 {
         return (left[0], Rule::PlainName);
     }
-    // The validator ordered the routes by their link columns already.
+    // The validator ordered the routes by their link columns; a link of a
+    // key of several columns is ordered by its real columns, never by the
+    // hidden column it is folded into (`composite-keys.md`, point 10).
+    let folded = |route: &&Route| {
+        route
+            .links
+            .iter()
+            .chain(&route.entity_links)
+            .any(|l| l.from.column.starts_with(sdm_schema::fold::FOLDED_PREFIX))
+    };
+    if left.iter().any(folded) {
+        left.sort_by_key(|route| {
+            route
+                .links
+                .iter()
+                .chain(&route.entity_links)
+                .map(|l| sdm_schema::fold::shown(&format!("{}.{}", l.from.table, l.from.column)))
+                .collect::<Vec<_>>()
+        });
+    }
     (left[0], Rule::Alphabetical)
 }
 
@@ -467,6 +486,38 @@ mod tests {
                 .find(|(c, _)| *c == name)
                 .map_or(1.0, |(_, s)| *s)
         }
+    }
+
+    #[test]
+    fn a_link_of_a_key_of_several_columns_is_ordered_by_its_real_columns() {
+        // `events` reaches `offers` by two links of two columns each, both
+        // plain: `(a, z)`, whose hidden name's hexadecimal sorts after
+        // `(ab, c)`'s, comes first by its real columns
+        // (`composite-keys.md`, point 10).
+        let folded = |columns: &[&str]| {
+            sdm_schema::fold::folded_name(
+                &columns.iter().map(|c| (*c).to_owned()).collect::<Vec<_>>(),
+            )
+        };
+        let a = folded(&["a", "z"]);
+        let b = folded(&["ab", "c"]);
+        assert!(b < a);
+        let to_users = link("offers.user_id", "users.user_id");
+        let choice = RouteChoice {
+            routes: vec![
+                up(vec![
+                    link(&format!("events.{b}"), &format!("offers.{b}")),
+                    to_users.clone(),
+                ]),
+                up(vec![
+                    link(&format!("events.{a}"), &format!("offers.{a}")),
+                    to_users,
+                ]),
+            ],
+        };
+        let (chosen, rule) = decide(&choice, &by(&[]));
+        assert_eq!(rule, Rule::Alphabetical);
+        assert_eq!(chosen.links[0].from.column, a);
     }
 
     #[test]
