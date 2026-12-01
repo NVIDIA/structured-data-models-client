@@ -16,7 +16,9 @@ struct Owner {
     snapshot: Snapshot,
     graph: Graph,
     types: sdm_schema::assemble::HostTypes,
-    neighbors: Mutex<Mt19937>,
+    /// The continuing neighbor stream, shared with the graphs a request
+    /// adds tables of values to ([`FrameGraph::with_tables`]).
+    neighbors: Arc<Mutex<Mt19937>>,
     busy: AtomicBool,
 }
 
@@ -58,6 +60,55 @@ impl FrameGraph {
             ));
         }
         Ok(Lease(self.clone()))
+    }
+    /// Every admitted row of `table`, every column.
+    pub(super) fn admitted(&self, table: &str) -> Result<RecordBatch, CoreError> {
+        self.0.snapshot.admitted(table)
+    }
+
+    /// This graph as `graph` holds it, for one request: the tables
+    /// `replaced` names read from their rows there, every other from its
+    /// rows here, sharing this graph's neighbor stream. How a request adds
+    /// its tables of a column's values (`per-value-entities.md`).
+    pub(super) fn with_tables(
+        &self,
+        graph: &Graph,
+        mut replaced: BTreeMap<String, RecordBatch>,
+    ) -> Result<FrameGraph, CoreError> {
+        let mut input = BTreeMap::new();
+        let mut primary_keys = BTreeMap::new();
+        for table in &graph.tables {
+            let rows = match replaced.remove(&table.name) {
+                Some(rows) => rows,
+                None => self.0.snapshot.admitted(&table.name)?,
+            };
+            if rows
+                .schema()
+                .fields()
+                .iter()
+                .any(|f| f.name().starts_with(sdm_engine::graph::FOLDED_PREFIX))
+            {
+                return Err(not_yet("values_with_composite_keys"));
+            }
+            input.insert(table.name.clone(), rows);
+            primary_keys.insert(
+                table.name.clone(),
+                table.primary_key.iter().cloned().collect::<Vec<_>>(),
+            );
+        }
+        let native = sdm_engine::graph::NativeGraph {
+            topology: graph.clone(),
+            primary_keys,
+        };
+        let snapshot = Snapshot::new_frame(&native, input, None, BTreeMap::new())?;
+        Ok(FrameGraph(Arc::new(Owner {
+            description: self.0.description.clone(),
+            snapshot,
+            graph: graph.clone(),
+            types: self.0.types.clone(),
+            neighbors: Arc::clone(&self.0.neighbors),
+            busy: AtomicBool::new(false),
+        })))
     }
     pub(super) fn column_type(&self, table: &str, column: &str) -> Result<DataType, CoreError> {
         self.0.snapshot.column_type(table, column)
@@ -346,7 +397,7 @@ pub(crate) fn prepare(
         snapshot,
         graph,
         types: read.types,
-        neighbors: Mutex::new(Mt19937::seeded(123)),
+        neighbors: Arc::new(Mutex::new(Mt19937::seeded(123))),
         busy: AtomicBool::new(false),
     }));
     let graph = asker.attach(Attachment::FrameGraph(owner))?;

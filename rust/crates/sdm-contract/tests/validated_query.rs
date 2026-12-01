@@ -174,6 +174,7 @@ fn sample() -> ValidatedQuery {
         mode: QueryMode::Inference,
         evaluate: false,
         explain: true,
+        values: Vec::new(),
     }
 }
 

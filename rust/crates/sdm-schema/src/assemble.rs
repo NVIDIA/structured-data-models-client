@@ -406,12 +406,26 @@ pub(crate) fn checked(
     types: &HostTypes,
 ) -> Result<(), CoreError> {
     let field = "relationships";
-    let refused = match joins(tables, link, types) {
+    let why = match joins(tables, link, types) {
         Ok(()) => return Ok(()),
+        // A link the caller gives to a column that is not its table's key
+        // goes through a table of the values the two hold, which each
+        // request adds to its graph (`per-value-entities.md`, issue 5):
+        // held to the columns' types like any other, never to a key of
+        // several columns.
+        Err(Unjoinable::NotTheKey) if links_to_a_value(tables, link) => {
+            if joins_by_types(tables, link, types) {
+                return Ok(());
+            }
+            Unjoinable::Types
+        }
+        Err(why) => why,
+    };
+    let refused = match why {
         // The first end the schema does not hold, in the reference's order
         // (`_require_column` of the source, then of the target), named as
         // `_require_column` names it.
-        Err(Unjoinable::Missing) => link
+        Unjoinable::Missing => link
             .iter()
             .find_map(|end| {
                 let Some(table) = tables.iter().find(|t| t.name == end.table) else {
@@ -436,7 +450,7 @@ pub(crate) fn checked(
             }),
         // What the target's key is (`_require_joinable`): several columns,
         // or one or none other than the column named.
-        Err(Unjoinable::NotTheKey) => {
+        Unjoinable::NotTheKey => {
             let key: &[String] = link
                 .get(1)
                 .and_then(|end| tables.iter().find(|t| t.name == end.table))
@@ -457,7 +471,7 @@ pub(crate) fn checked(
                 Detail::List(key.iter().cloned().map(Scalar::Utf8).collect()),
             )
         }
-        Err(Unjoinable::Types) => {
+        Unjoinable::Types => {
             let dtype = |at: Option<&ColumnRef>| {
                 at.and_then(|at| column(tables, at).map(|c| named(types, at, c)))
                     .unwrap_or("unsupported")
@@ -966,6 +980,32 @@ pub fn joins(
         return Err(Unjoinable::Types);
     }
     Ok(())
+}
+
+/// Whether `link`, which refers to no key, refers to a column of a table
+/// keyed by at most one column: a link to that column's values.
+fn links_to_a_value(tables: &[DescribedTable], link: &[ColumnRef]) -> bool {
+    let [_, referenced] = link else {
+        return false;
+    };
+    tables
+        .iter()
+        .find(|t| t.name == referenced.table)
+        .is_some_and(|t| t.primary_key.len() <= 1)
+}
+
+/// Whether `link`'s two columns hold values of one family.
+fn joins_by_types(tables: &[DescribedTable], link: &[ColumnRef], types: &HostTypes) -> bool {
+    let [foreign, referenced] = link else {
+        return false;
+    };
+    match (column(tables, foreign), column(tables, referenced)) {
+        (Some(source), Some(target)) => {
+            join_family(named(types, foreign, source))
+                == join_family(named(types, referenced, target))
+        }
+        _ => false,
+    }
 }
 
 /// The links, each once, in their order (`_each_link_once`).

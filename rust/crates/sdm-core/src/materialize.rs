@@ -61,6 +61,7 @@ pub(crate) mod frames;
 pub(crate) mod label_query;
 mod pushdown;
 mod routes;
+mod values;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -341,7 +342,7 @@ pub fn seed_scalar(seed: &Seed) -> Result<Scalar, CoreError> {
 /// The schema PQL resolves the query against, as the client's
 /// `to_schema_definition` writes it from the schema the description is:
 /// a table's key where it has one column, its time column, and a group of
-/// the two columns of each link, ordered by table and column.
+/// the two columns of each link, the foreign key first.
 fn query_schema(description: &SourceDescription) -> QuerySchema {
     QuerySchema {
         tables: description
@@ -366,15 +367,10 @@ fn query_schema(description: &SourceDescription) -> QuerySchema {
                 end_time_column: t.end_time_column.clone(),
             })
             .collect(),
-        links: description
-            .links
-            .iter()
-            .map(|link| {
-                let mut group: Vec<ColumnRef> = link.clone();
-                group.sort();
-                group
-            })
-            .collect(),
+        // Each link `[foreign, referenced]`, in that order, so a link to a
+        // column that is not its table's key names the table of values it
+        // goes through by its referenced end (`per-value-entities.md`).
+        links: description.links.clone(),
     }
 }
 
@@ -3139,7 +3135,7 @@ fn resolved(
 
 /// One question gathered: the body of `materialize` before fix 21.
 pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreError> {
-    let frames = inputs.frames.clone();
+    let mut frames = inputs.frames.clone();
     // The memo the run leaves the host: the one handed back, or a new one
     //, left as it is by a run refused before it reads.
     let mut memo = Memo {
@@ -3375,7 +3371,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         }
     }
 
-    let graph = if let Some(frames) = &frames {
+    let mut graph = if let Some(frames) = &frames {
         frames.graph()
     } else {
         Graph::new(&description)?
@@ -3401,6 +3397,11 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // The routes among which the labels' route is chosen, where an
     // aggregated table reaches the entity's by more than one.
     let route_choices = validation.routes;
+    // The tables of a column's values the query was resolved with, each
+    // added to the graph with its links (`per-value-entities.md`).
+    let value_tables = validated.values.clone();
+    values::add(&mut graph, &value_tables)?;
+    let graph = graph;
     // An entity filter chooses the labelled examples, never the entities
     // scored, which the client says before it gathers
     // (`_warn_the_filter_chose_only_the_examples`), as a code and the
@@ -3531,6 +3532,23 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     );
     read_times.frames = frames.clone();
     read_times.text_utc |= frames.is_some();
+    // Each table of values built once, over the rows of the columns linked
+    // to it, and the graph read through it from here on.
+    let values = if value_tables.is_empty() {
+        None
+    } else {
+        let built =
+            values::build(asker, frames.as_ref(), &graph, &read_times, &value_tables).await?;
+        if built.frames.is_some() {
+            frames.clone_from(&built.frames);
+            read_times.frames = frames.clone();
+        }
+        for table in &built.built {
+            table.warn(asker, &graph);
+        }
+        Some(built)
+    };
+    let value_entity = values.as_ref().and_then(|v| v.of(&entity.name));
 
     // The tables whose times bound the anchor: a temporal query's
     // aggregated tables; for a static query, every table with a time
@@ -3659,7 +3677,10 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // provider applies, or, where the in-memory fallback answers the
     // sample, every kind (it applies the rest itself).
     // Frames are sampled in memory and hold no provider: no filter is sent.
-    let taken = if frames.is_some() {
+    let taken = if value_entity.is_some() {
+        // A table of values is drawn in memory, every filter applied there.
+        sdm_contract::data::FilterKind::ALL.into()
+    } else if frames.is_some() {
         BTreeSet::new()
     } else if asker
         .capabilities()?
@@ -3683,7 +3704,11 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // the anchors, each draw of the entities that may give an example
     // there. Where no check can be written, one draw of every anchor.
     let checks = match &span {
-        Some(_) if !anchor_entity && taken.contains(&sdm_contract::data::FilterKind::HasRows) => {
+        Some(_)
+            if !anchor_entity
+                && value_entity.is_none()
+                && taken.contains(&sdm_contract::data::FilterKind::HasRows) =>
+        {
             pushdown::window_checks(&asked, &graph)
         }
         _ => Vec::new(),
@@ -3699,7 +3724,8 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // before its value filters thin it: sized instead by the rows the
     // filters keep, counted with them, the draw keeps about as many as
     // were asked for.
-    let sizes_by_rows = frames.is_none() && asker.capabilities()?.sample_rows;
+    let sizes_by_rows =
+        frames.is_none() && value_entity.is_none() && asker.capabilities()?.sample_rows;
     let table_rows = if sizes_by_rows {
         rows_of(&memo.memo, &entity.name)
     } else {
@@ -3721,7 +3747,20 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     let (kept, entity_key, indices, examples, labelled, labelled_rows, report) = loop {
         // Seeds are optional. An unseeded provider warns only of a seed the
         // caller named, above, not of the default one.
-        let (sampled, row_anchors) = if let Some(frames) = &frames {
+        let (sampled, row_anchors) = if let Some(built) = value_entity {
+            let seed = seed
+                .to_u128()
+                .ok_or_else(|| internal("a seed of a draw of values past u128"))?;
+            let kept: Vec<Filter> = filters
+                .iter()
+                .filter(|f| {
+                    f.kind()
+                        .is_some_and(|k| k != sdm_contract::data::FilterKind::HasRows)
+                })
+                .cloned()
+                .collect();
+            (built.draw(&columns, &kept, draw_size, seed)?, None)
+        } else if let Some(frames) = &frames {
             (frames.entities(entity, &columns, draw_size, &seed)?, None)
         } else if let (true, Some((start, end))) = (per_anchor, &span) {
             let step = timeframe(*start, *end, "anchor_time")?;
@@ -4197,6 +4236,10 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // (`_columns_to_leave_out`, then the hops `_resolve_options` resolves,
     // then the names `sample_subgraph` checks.)
     let exclude_cols = options::excluded(&deferred)?;
+    // The entities to predict for, each a value the table of values holds.
+    if let Some(built) = value_entity {
+        built.absent(&indices)?;
+    }
     let walk_hops = options::neighbors(
         &deferred,
         if matches!(asked.target, Shape::Links(_)) {
@@ -4211,6 +4254,11 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         Vec::new()
     } else {
         lookbacks(&mut memo, &read_times, &graph).await?
+    };
+    // A table of values is one hop further from its rows (Decision 6).
+    let walk_hops = match value_entity {
+        Some(built) => values::hops(asker, built, walk_hops, deferred.neighbors.is_some()),
+        None => walk_hops,
     };
     let hops_ignored = options::hops_ignored(&deferred);
     // The engine says it ignores `num_hops` where `num_neighbors` is given
@@ -4421,6 +4469,10 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             (!unseeded).then(|| seed.to_u128()).flatten(),
         )
         .await?;
+        let mut walked = walked;
+        if let (Some(values), Some(&earliest)) = (&values, anchors.iter().min()) {
+            values.sized(&mut walked.tables, earliest)?;
+        }
         keep_stored_times(&mut memo, &read_times);
         sent.extend(walked.tables.iter().map(|t| t.name.clone()));
         // The lagged columns of this call's examples: the narrowed

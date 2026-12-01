@@ -747,6 +747,7 @@ warning_codes! {
     SeedIgnored = "SEED_IGNORED",
     SessionCleanup = "SESSION_CLEANUP",
     RouteChosen = "ROUTE_CHOSEN",
+    ValueEntity = "VALUE_ENTITY",
 }
 
 sentences! {
@@ -1107,6 +1108,18 @@ sentences! {
     RouteChosenMany = "route_chosen_many", W::RouteChosen;
     RouteSharedParent = "route_shared_parent", W::RouteChosen;
     RouteSharedParentMany = "route_shared_parent_many", W::RouteChosen;
+    ValuesReadAsNow = "values_read_as_now", W::ValueEntity;
+    ValuesReadAsNowChild = "values_read_as_now_child", W::ValueEntity;
+    ValuesNullsLeftOut = "values_nulls_left_out", W::ValueEntity;
+    ValuesNearDuplicates = "values_near_duplicates", W::ValueEntity;
+    ValuesNearUnique = "values_near_unique", W::ValueEntity;
+    ValuesMixedCondition = "values_mixed_condition", W::ValueEntity;
+    ValuesListElements = "values_list_elements", W::ValueEntity;
+    ValuesLinkToAValue = "values_link_to_a_value", W::ValueEntity;
+    ValuesHopTaken = "values_hop_taken", W::ValueEntity;
+    ValuesNeighborDropped = "values_neighbor_dropped", W::ValueEntity;
+    ValuesAbsent = "values_absent", E::InvalidRequest;
+    ValuesAbsentNear = "values_absent_near", E::InvalidRequest;
     ContextTooRestrictive = "context_too_restrictive", E::InvalidRequest;
     NoEntityAtAnchor = "no_entity_at_anchor", E::InvalidRequest;
     NoEntityAtAnchorLater = "no_entity_at_anchor_later", E::InvalidRequest;

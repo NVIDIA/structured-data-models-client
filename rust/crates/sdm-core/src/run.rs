@@ -178,6 +178,10 @@ struct Shared {
     /// The time since the run started as the host last told it
     /// ([`Run::tell_elapsed`]); the core reads no clock of its own.
     elapsed: std::time::Duration,
+    /// The relations the run holds in memory, by the relation a request
+    /// names them by ([`Asker::hold`]): every request naming one is
+    /// answered from its rows, never by the host.
+    held: BTreeMap<Relation, RecordBatch>,
 }
 
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -317,6 +321,9 @@ impl Asker {
                 "the operation asked for data and names no provider",
             ));
         };
+        if let Some(ask) = self.in_memory(&request)? {
+            return Ok(ask);
+        }
         let request = self.guarded(request);
         let limits = match data.route(&request)? {
             Route::Plan(plan) => {
@@ -344,6 +351,101 @@ impl Asker {
             budget: None,
             raw: false,
         })
+    }
+
+    /// Holds `rows` as the relation `relation` for the rest of the run:
+    /// a table the run made itself, such as a table of a column's values,
+    /// or a table it reads through a filter of its own
+    /// (`per-value-entities.md`, the `Scan` fallback). Every request naming
+    /// it is answered from these rows, a `scan` directly and any other by
+    /// the in-memory fallback over them, whatever the provider declares.
+    pub(crate) fn hold(&self, relation: Relation, rows: RecordBatch) {
+        lock(&self.shared).held.insert(relation, rows);
+    }
+
+    /// Whether the run holds `relation` in memory ([`Asker::hold`]).
+    pub(crate) fn holds(&self, relation: &Relation) -> bool {
+        lock(&self.shared).held.contains_key(relation)
+    }
+
+    /// The answer to `request` from the relations the run holds, where it
+    /// names one: a `scan`'s rows, projected and cut to its limit; any
+    /// other request by the in-memory fallback over them, which reads
+    /// them by scans answered here.
+    fn in_memory(&self, request: &DataRequest) -> Result<Option<Ask>, CoreError> {
+        let shared = lock(&self.shared);
+        if shared.held.is_empty()
+            || !request
+                .relations()
+                .iter()
+                .any(|(_, relation)| shared.held.contains_key(*relation))
+        {
+            return Ok(None);
+        }
+        if let DataRequest::Scan {
+            table,
+            columns,
+            filters,
+            limit,
+        } = request
+        {
+            let rows = shared
+                .held
+                .get(table)
+                .ok_or_else(|| internal("a scan names a held relation beside another"))?;
+            let mut rows = rows.clone();
+            if !filters.is_empty() {
+                let mask = crate::value_filter::may_hold(&rows, filters)?;
+                rows = arrow_select::filter::filter_record_batch(&rows, &mask.into())
+                    .map_err(|_| internal("a held relation's filters do not apply"))?;
+            }
+            if let Some(limit) = limit {
+                let most = usize::try_from(*limit).unwrap_or(usize::MAX);
+                rows = rows.slice(0, rows.num_rows().min(most));
+            }
+            let indices: Vec<usize> = columns
+                .iter()
+                .map(|name| {
+                    rows.schema()
+                        .index_of(name)
+                        .map_err(|_| internal("a scan of a held relation names a column it lacks"))
+                })
+                .collect::<Result<_, _>>()?;
+            let rows = rows
+                .project(&indices)
+                .map_err(|_| internal("a held relation's columns do not project"))?;
+            let data = ArrowData::new(rows.schema(), vec![rows]);
+            return Ok(Some(Ask {
+                shared: Arc::clone(&self.shared),
+                state: AskState::Fallback(Box::pin(std::future::ready(Reply::Fetch(
+                    FetchResult::Data(data),
+                )))),
+                budget: None,
+                raw: false,
+            }));
+        }
+        drop(shared);
+        let seeds = match request {
+            DataRequest::Neighbors { seeds, .. } | DataRequest::Lookup { seeds, .. } => {
+                Some(self.take_attached(seeds.attachment)?)
+            }
+            _ => None,
+        };
+        let limits = sdm_contract::data::FallbackLimits {
+            max_rows: u64::MAX,
+            max_bytes: u64::MAX,
+        };
+        Ok(Some(Ask {
+            shared: Arc::clone(&self.shared),
+            state: AskState::Fallback(Box::pin(crate::fallback::answer(
+                self.clone(),
+                request.clone(),
+                limits,
+                seeds,
+            ))),
+            budget: None,
+            raw: false,
+        }))
     }
 
     /// [`Asker::fetch`], the answer held to `budget` as each page arrives.

@@ -544,6 +544,89 @@ pub fn not(node: NodeRef) -> Built {
     logical(node, BoolOp::Not, None, None)
 }
 
+/// A fresh copy of a parsed tree, sharing no node or window with `node`,
+/// each column renamed where `rename` names it otherwise: how a query is
+/// rewritten onto the table of a column's values
+/// (`crate::validator::values`). A constant keeps its type and its date
+/// reading; every other node is built again, so its derived state is its
+/// constructor's.
+pub fn copy(node: &NodeRef, rename: &dyn Fn(&ColumnKey) -> Option<ColumnKey>) -> Built {
+    let n = node.borrow();
+    let location = n.base.location;
+    match &n.kind {
+        Kind::Column { name, .. } => column(rename(name).unwrap_or_else(|| name.clone()), location),
+        Kind::Constant {
+            value,
+            time,
+            day_first,
+        } => {
+            let value = match value {
+                ConstValue::Text(text) => ConstValue::Text(text.clone()),
+                ConstValue::List(items) => ConstValue::List(
+                    items
+                        .iter()
+                        .map(|item| copy(item, rename))
+                        .collect::<Result<_, _>>()?,
+                ),
+            };
+            Ok(wrap(
+                Base {
+                    date_offset_range: None,
+                    dtype: n.base.dtype,
+                    stype: n.base.stype,
+                    location,
+                },
+                Kind::Constant {
+                    value,
+                    time: *time,
+                    day_first: *day_first,
+                },
+            ))
+        }
+        Kind::Condition {
+            target,
+            op,
+            value,
+            input_op,
+        } => finish(wrap(
+            base_at(location),
+            Kind::Condition {
+                target: copy(target, rename)?,
+                op: *op,
+                value: copy(value, rename)?,
+                input_op: input_op.clone(),
+            },
+        )),
+        Kind::Logical { left, op, right } => logical(
+            copy(left, rename)?,
+            *op,
+            right.as_ref().map(|r| copy(r, rename)).transpose()?,
+            location,
+        ),
+        Kind::Filter { target, condition } => {
+            filter(copy(target, rename)?, copy(condition, rename)?, location)
+        }
+        Kind::Aggregation {
+            target,
+            aggr,
+            aggr_time_range,
+            ..
+        } => aggregation(
+            copy(target, rename)?,
+            *aggr,
+            aggr_time_range
+                .as_ref()
+                .map(|range| Rc::new(RefCell::new(range.borrow().clone()))),
+            location,
+        ),
+        Kind::Join {
+            rhs_target,
+            lhs_key,
+            rhs_key,
+        } => join(copy(rhs_target, rename)?, lhs_key.clone(), rhs_key.clone()),
+    }
+}
+
 // --- Reading nodes -----------------------------------------------------------
 
 /// `node.children`, in Python's order.

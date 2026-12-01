@@ -11,6 +11,7 @@ pub mod predictive_query;
 pub mod problem_type;
 pub mod time_range;
 pub mod type_validator;
+pub mod values;
 
 use crate::ast;
 use crate::query::ValidatedQuery;

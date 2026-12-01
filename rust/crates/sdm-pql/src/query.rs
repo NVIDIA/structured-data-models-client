@@ -200,6 +200,15 @@ impl ParsedQuery {
 pub struct ValidatedQuery {
     pub query: ParsedQuery,
     pub validation_response: ValidationResponse,
+    /// The tables of values the query was resolved with
+    /// ([`crate::validator::values`]); none for most.
+    pub values: Vec<crate::validator::values::ValueTable>,
+    /// The schema those tables were added to, where there are any: the
+    /// one `query` was resolved against.
+    pub schema: Option<crate::schema::SchemaDefinition>,
+    /// The query as the caller wrote it, where it was rewritten onto a
+    /// table of values: what its text is written back from.
+    pub asked: Option<ParsedQuery>,
 }
 
 impl ValidatedQuery {

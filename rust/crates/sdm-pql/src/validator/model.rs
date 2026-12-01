@@ -250,6 +250,11 @@ impl ModelValidator<'_> {
     /// `_is_key_col`: whether a column is a primary key, and whether a
     /// foreign key.
     pub fn is_key_col(&self, column: &ColumnKey) -> (bool, bool) {
+        // A table of values' key, and a column linked to one, hold values,
+        // which a query compares and filters on as on any other column.
+        if super::values::is_value_column(self.schema, column) {
+            return (false, false);
+        }
         let is_pkey = self
             .schema
             .table(&column.table_name)

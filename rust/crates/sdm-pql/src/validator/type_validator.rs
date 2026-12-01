@@ -190,6 +190,19 @@ impl TypeValidator<'_> {
         self.infer_stype(node);
     }
 
+    /// One condition outside a query, typed and checked as a query's are:
+    /// the member part of a filter on a table of values
+    /// (`super::values`), which the rewritten query no longer holds.
+    pub fn check(&self, node: &NodeRef) -> ValidationResponse {
+        self.infer_dtypes_of(node);
+        self.infer_stypes_of(node);
+        let response = self.validate_dtypes_of(node);
+        if !response.ok() {
+            return response;
+        }
+        response.merge(self.validate_stypes_of(node))
+    }
+
     /// Every node's data type, the entity IDs' included.
     pub fn infer_dtypes(&self, query: &ParsedQuery) {
         self.infer_dtypes_of(&query.entity_ast);

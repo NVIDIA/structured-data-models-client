@@ -49,7 +49,7 @@ class PerValueEntitiesTest {
 
   /** Two customers have no city; '' is a value; 'paris' and 'Nice ' are near matches. */
   static final String[] CITIES = {
-    "Paris", "Lyon", "Paris", "Nice", null, "Lyon", "", "paris", "Paris", "Nice", null, "Rome", "Nice "
+    "Paris", "Lyon", "Paris", null, "Nice", "Lyon", "", "paris", "Paris", "Nice", null, "Rome", "Nice "
   };
   static final Set<Integer> CORPORATE = Set.of(1, 2, 4, 5, 7, 11);
   /** Days from ANCHOR; three customers join inside the window at ANCHOR. */
@@ -516,8 +516,12 @@ class PerValueEntitiesTest {
     var said = materialize("PREDICT COUNT(transactions.*, 0, 30, days) FOR EACH transactions.status", shop(),
         List.of("paid"));
     var labels = labels(said);
-    assertEquals(sorted(List.of((Object[]) STATUSES)), atAnchor(labels, "status"));
     var t = table("transactions");
+    // A status is an entity from its first transaction on, as a city is from its first customer's joining.
+    Set<Object> held = new HashSet<>();
+    for (int row = 0; row < TRANSACTIONS; row++)
+      if (!((LocalDateTime) t.get("at").get(row)).isAfter(ANCHOR)) held.add(t.get("status").get(row));
+    assertEquals(sorted(held), atAnchor(labels, "status"));
     List<Double> want = new ArrayList<>();
     for (Label l : labels) {
       double n = 0;
@@ -549,7 +553,9 @@ class PerValueEntitiesTest {
   @Test void aLinkToARepeatedColumnCountsEachRowOnce() throws Exception {
     var said = materialize(TARGETS_PER_STORE, schema(List.of("stores", "targets"), List.of(TO_REGION)), List.of(3L));
     var labels = labels(said);
-    assertEquals(range(5, i -> (long) i), atAnchor(labels, "sid"));
+    // Store 4 holds no region, so it reaches no value and gets no label, as a null link to a shared
+    // parent does (aggregation-along-a-chain.md).
+    assertEquals(range(4, i -> (long) i), atAnchor(labels, "sid"));
     var s = table("stores");
     var g = table("targets");
     List<Double> want = new ArrayList<>();

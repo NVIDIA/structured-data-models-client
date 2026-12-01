@@ -646,6 +646,57 @@ pub struct Hops {
 }
 
 impl Hops {
+    /// How many hops the walk takes.
+    pub fn len(&self) -> usize {
+        self.listed.len().saturating_add(self.more)
+    }
+
+    /// Whether the walk takes no hop.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The hops of a walk from a table of a column's values
+    /// (`per-value-entities.md`, Decision 6): one more, the first's size
+    /// again, in front, for the hop from each value to its rows, so the
+    /// rows' own neighborhood is as deep as for a prediction per row; at
+    /// most `most` in all, the last dropped where that adds one past it.
+    /// Whether one was dropped.
+    pub fn with_value_hop(&self, most: usize) -> (Hops, bool) {
+        let Some(first) = self.listed.first().cloned() else {
+            return (self.clone(), false);
+        };
+        let mut listed = Vec::with_capacity(self.listed.len() + 1);
+        listed.push(first);
+        listed.extend(self.listed.iter().cloned());
+        let mut hops = Hops {
+            listed,
+            more: self.more,
+        };
+        let dropped = hops.len() > most;
+        if dropped {
+            if hops.more > 0 {
+                hops.more -= 1;
+            } else {
+                hops.listed.pop();
+            }
+        }
+        (hops, dropped)
+    }
+
+    /// Each listed hop's size as the caller wrote it, for a message.
+    pub fn sizes(&self) -> Vec<String> {
+        (0..self.len())
+            .filter_map(|at| self.get(at))
+            .map(|hop| match hop {
+                Hop::Keep(n) => n.to_string(),
+                Hop::Negative(bound) => bound.as_str().to_owned(),
+                Hop::Expression(text) => text.clone(),
+                Hop::Stop => "0".to_owned(),
+            })
+            .collect()
+    }
+
     /// The size of hop `hop`, counted from zero; none past the last.
     pub fn get(&self, hop: usize) -> Option<&Hop> {
         match self.listed.get(hop) {
@@ -1399,6 +1450,20 @@ impl Options {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_table_of_values_takes_one_hop_more_within_the_most() {
+        let two = Hops::from(vec![Hop::Keep(32), Hop::Keep(8)]);
+        let (taken, dropped) = two.with_value_hop(6);
+        assert!(!dropped);
+        assert_eq!(taken.sizes(), ["32", "32", "8"]);
+        let six = Hops::from(vec![Hop::Keep(5); 6]);
+        let (taken, dropped) = six.with_value_hop(6);
+        assert!(dropped);
+        assert_eq!(taken.len(), 6);
+        let none = Hops::from(Vec::new());
+        assert!(none.with_value_hop(6).0.is_empty());
+    }
     use sdm_contract::ErrorCode;
 
     fn read(text: &str) -> Value {

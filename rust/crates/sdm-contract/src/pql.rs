@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use crate::ops::{ColumnRef, Dtype, Span, Stype};
 
 /// The version of the validated-query format this build writes.
-pub const VALIDATED_QUERY_VERSION: u32 = 4;
+pub const VALIDATED_QUERY_VERSION: u32 = 5;
 
 /// A query PQL accepted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -52,6 +52,40 @@ pub struct ValidatedQuery {
     pub evaluate: bool,
     /// The query started with `EXPLAIN`.
     pub explain: bool,
+    /// The tables of a column's values the query was resolved with
+    /// (`per-value-entities.md`): one where it predicts for each value of
+    /// a column that is neither a key nor a link, its entity that table's
+    /// key; one for each link to a column that is not its table's key.
+    /// Each is added to the request's graph; none is a table of the
+    /// caller's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<ValueTable>,
+}
+
+/// A table of the distinct non-null values of the columns linked to it,
+/// keyed by the value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ValueTable {
+    pub name: String,
+    /// The key: the values, under the name of the column holding them.
+    pub key: String,
+    /// The columns linked to the table, each of whose distinct values is a
+    /// row of it: the entity's column alone, or both ends of a link to a
+    /// column that is not unique, the referenced end last. The last
+    /// column's rows are the members its size feature counts.
+    pub columns: Vec<ColumnRef>,
+    /// The entity's column, where the query predicts for each value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity: Option<ColumnRef>,
+    /// The member part of the entity filter, over the entity's table:
+    /// which of its rows count toward a value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<PqlNode>,
+    /// The member columns a condition mixing both parts read at the
+    /// value's level.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lifted: Vec<ColumnRef>,
 }
 
 /// One node of a validated query.

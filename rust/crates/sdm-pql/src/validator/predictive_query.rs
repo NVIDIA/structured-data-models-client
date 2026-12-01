@@ -127,6 +127,9 @@ impl<'a> PredictiveQueryValidator<'a> {
             Some(ValidatedQuery {
                 query,
                 validation_response: response.clone(),
+                values: Vec::new(),
+                schema: None,
+                asked: None,
             }),
             response,
         ))

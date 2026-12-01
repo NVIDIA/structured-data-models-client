@@ -182,6 +182,16 @@ impl Held<'_> {
     // Only columns compared by the core need compatible collation. Feature
     // text merely projected by lookup/neighbor reads does not.
     fn check_text_order(&self, batch: &RecordBatch) -> Result<(), CoreError> {
+        // A relation the run holds in memory compares its text by its
+        // bytes, as the core made it.
+        if self
+            .request
+            .relations()
+            .iter()
+            .all(|(_, relation)| self.asker.holds(relation))
+        {
+            return Ok(());
+        }
         if matches!(
             self.asker.capabilities()?.fallback_text_order,
             Some(sdm_contract::data::FallbackTextOrder::BinaryUtf8)
@@ -1059,7 +1069,7 @@ fn equal_rows(request: &DataRequest, field: &str, arrays: &[ArrayRef]) -> Result
 /// as `0.0`, and every NaN as one NaN, as DuckDB and Postgres compare them
 /// (SQLite stores a NaN as null). Arrow's row format orders by the bits,
 /// telling them apart. Any other array is as it is.
-fn compared(array: &ArrayRef) -> ArrayRef {
+pub(crate) fn compared(array: &ArrayRef) -> ArrayRef {
     use arrow_array::types::{Float32Type, Float64Type};
     macro_rules! alike {
         ($t:ty, $f:ty) => {

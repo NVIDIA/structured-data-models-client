@@ -7,6 +7,8 @@ package com.nvidia.sdm.internal;
 import com.nvidia.sdm.internal.jdbc.ArrowColumns;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.time.LocalDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
 import org.apache.arrow.memory.BufferAllocator;
@@ -20,7 +22,8 @@ import org.apache.arrow.vector.types.pojo.Schema;
  * The entities a call names, as one Arrow column {@code indices}, of the type their Java values
  * are, as the Python host builds it of the type pyarrow infers from the values ({@code
  * _rust/materialize.py}'s {@code _indices}): whole numbers an {@code int64}, with a {@code Double}
- * among them a {@code double}, text {@code utf8}, booleans {@code bool}, decimals a {@code
+ * among them a {@code double}, text {@code utf8}, booleans {@code bool}, {@code LocalDateTime}s a
+ * zone-less {@code timestamp} of microseconds, decimals a {@code
  * decimal128} as wide as the widest needs, nulls alone the null type; values of more than one
  * kind, or a whole number past 64 bits, each as its text ({@link #text}), a null null. The core
  * casts the column to the key's type by its own rule table and refuses an entity that does not
@@ -55,6 +58,7 @@ public final class Indices {
     boolean real = false;
     boolean texts = true;
     boolean flags = true;
+    boolean times = true;
     boolean decimals = true;
     int integers = 0;
     int scale = 0;
@@ -68,6 +72,7 @@ public final class Indices {
       real |= value instanceof Double || value instanceof Float;
       texts &= value instanceof String;
       flags &= value instanceof Boolean;
+      times &= value instanceof LocalDateTime;
       decimals &= value instanceof BigDecimal;
       if (value instanceof BigDecimal decimal) {
         integers = Math.max(integers, decimal.precision() - decimal.scale());
@@ -85,6 +90,9 @@ public final class Indices {
     }
     if (flags) {
       return ArrowColumns.BOOL;
+    }
+    if (times) {
+      return ArrowColumns.TIMESTAMP_US;
     }
     if (decimals) {
       int precision = Math.max(1, integers + scale);
@@ -104,6 +112,10 @@ public final class Indices {
     }
     if (type == ArrowColumns.UTF8) {
       return text(value);
+    }
+    if (type == ArrowColumns.TIMESTAMP_US) {
+      return ChronoUnit.MICROS.between(
+          LocalDateTime.of(1970, 1, 1, 0, 0), (LocalDateTime) value);
     }
     return value;
   }

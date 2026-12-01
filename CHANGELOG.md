@@ -30,6 +30,19 @@ these packages. The three Python distributions share one version.
   A `ROUTE_CHOSEN` warning is always given: it names the shared parent, says what each label counts, counts the entity rows left without a label, and lists every route found.
   Adding a direct link later, such as `transactions.card_id`, switches the labels to that upward route and changes what they count.
   List-valued targets and `PredictiveQuery.labels` are still refused through a shared parent.
+- **One prediction per distinct value of a column.**
+  `FOR EACH customers.city`, where `city` is neither the key of `customers` nor a link, now predicts once per distinct non-null value of the column, where 1.0 refused it.
+  Each value's members are the rows holding it, and a target reached through them is aggregated per value: `PREDICT SUM(transactions.amount, 0, 30, days) FOR EACH customers.city` adds up the transactions of each city's customers.
+  The request's graph gains a table of the values, with a size feature counting only the members at or before the request's earliest anchor, and a link from each member to its value.
+  A `WHERE` on another column of the table chooses which rows count toward each value; one on the value or on an aggregation chooses which values are predicted; a condition mixing both in one `OR` or `NOT` is read at the value's level, with a warning.
+  Values are grouped by their exact bytes, `-0.0` and `0.0` as one; nulls belong to no value.
+  A value is an entity from its first member's time on, and is read as the column holds it now.
+  `VALUE_ENTITY` warnings say so, and name rows holding null, values that differ only by case or spaces, and values held by one row each; indices naming no value are refused, naming any value that differs only by case or spaces.
+  The model is shown one hop more, so the members' neighborhood is as deep as for a prediction per row, within the limit of six.
+- **A relationship to a column that is not a key.**
+  A relationship pointing at a column that is not its table's primary key is now accepted, where 1.0 refused it, and goes through a table of the values the two columns hold: each row reaches every row of the other table holding its value, once.
+  A value only one side holds still has a row of its own, so an aggregate over the other side gives it 0 rather than no label; a row holding null reaches none.
+  A `VALUE_ENTITY` warning names the relationship.
 
 ## 2.0.0 - 2026-11-25
 

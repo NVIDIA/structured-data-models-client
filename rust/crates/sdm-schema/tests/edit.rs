@@ -477,8 +477,10 @@ fn the_relationships_are_checked_settled_and_warned_of() {
     .unwrap();
     let codes: Vec<&str> = done.warnings.iter().map(|w| w.code.as_str()).collect();
     assert_eq!(codes, ["TABLES_NAME_EACH_OTHER"]);
+    // A link to a column that is not the key goes through a table of its
+    // values (`per-value-entities.md`, issue 5).
+    assert!(made(shop(), &links(&[("orders", "user_id", "users", "age")])).is_ok());
     for refused_links in [
-        links(&[("orders", "user_id", "users", "age")]),
         links(&[("orders", "nope", "users", "user_id")]),
         links(&[("orders", "user_id", "nope", "user_id")]),
         links(&[("orders", "ts", "users", "user_id")]),
@@ -496,7 +498,7 @@ fn a_refused_edit_changes_nothing() {
     // a host that keeps its schema on a refusal keeps the reference's.
     let bad = links(&[
         ("orders", "order_id", "users", "user_id"),
-        ("orders", "user_id", "users", "age"),
+        ("orders", "user_id", "users", "nope"),
     ]);
     assert!(made(shop(), &bad).is_err());
     let bad = key("users", Some(&["age", "nope"]));

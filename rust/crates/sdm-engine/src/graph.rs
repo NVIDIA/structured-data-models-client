@@ -140,7 +140,7 @@ impl Graph {
     /// The graph of `description`. A link names a foreign key and the
     /// primary key it refers to, `[foreign, referenced]`; one repeated is
     /// kept once, and one whose referenced column is not its table's key is
-    /// refused, as the reference's materializer refuses it; a column named
+    /// left to the table of that column's values a request adds; a column named
     /// with the samplers' reserved prefix is refused, as their sampler
     /// refuses it. So is a table keyed by several columns, as the
     /// reference's SQL samplers refuse every such table: its engine folds
@@ -210,11 +210,16 @@ impl Graph {
             if src.column(&foreign.column).is_none() {
                 return Err(invalid("a link names a column its table lacks", "schema"));
             }
+            // A link to a column that is not its table's key goes through
+            // a table of that column's values, which a request whose query
+            // was resolved with it adds with its own links
+            // (`per-value-entities.md`, Decision 7); it is no edge of the
+            // schema's own graph.
             if dst.primary_key.as_deref() != Some(referenced.column.as_str()) {
-                return Err(invalid(
-                    "a link refers to a column that is not its table's primary key",
-                    "schema",
-                ));
+                if dst.column(&referenced.column).is_none() {
+                    return Err(invalid("a link names a column its table lacks", "schema"));
+                }
+                continue;
             }
             let edge = Edge {
                 src: foreign.table.clone(),

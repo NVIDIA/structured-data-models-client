@@ -20,7 +20,10 @@ pub struct JoinFailure(pub String);
 
 /// The most links a route of an aggregation follows: the client's hop
 /// limit (`num_hops` is at most 6), so a route is never longer than the
-/// graph a model is shown.
+/// graph a model is shown. A route ending with the link to a table of
+/// values does not count that link, so it may follow one more: the model
+/// is shown one hop more for a table of values
+/// (`per-value-entities.md`, Decision 6).
 const MOST_LINKS: usize = 6;
 
 pub struct JoinValidator<'a> {
@@ -237,7 +240,8 @@ impl<'a> JoinValidator<'a> {
             seen: &mut BTreeSet<String>,
             found: &mut Vec<Vec<Link>>,
         ) {
-            if route.len() == MOST_LINKS {
+            let most = MOST_LINKS + usize::from(super::values::is_value_table(goal));
+            if route.len() == most {
                 return;
             }
             for link in links.iter().filter(|l| l.from.table_name == at) {

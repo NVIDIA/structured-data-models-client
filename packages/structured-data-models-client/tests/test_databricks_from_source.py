@@ -1675,10 +1675,6 @@ _SIDES = {
         _linked('orders', 'nothing', 'users', 'user_id'),
         'before',
     ),
-    'link_to_a_column_not_the_key': (
-        _linked('orders', 'price', 'users', 'age'),
-        'before',
-    ),
     'link_types_on_the_caller_s_types': (
         _retyped('orders', 'user_id', 'string', 'ID', unlinked=True),
         'before',

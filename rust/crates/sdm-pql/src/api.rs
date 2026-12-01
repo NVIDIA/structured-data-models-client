@@ -19,6 +19,7 @@ use crate::query::{ParsedQuery, ValidatedQuery};
 use crate::response::{ValidationError, ValidationResponse};
 use crate::schema::SchemaDefinition;
 use crate::validator::predictive_query::PredictiveQueryValidator;
+use crate::validator::values;
 use crate::visitor::{ParseError, parse_query_held};
 
 pub use crate::visitor::{DateWarning, LiteralWarning};
@@ -99,15 +100,36 @@ pub fn resolve(
     mode: Mode,
     filters: Filters,
 ) -> Resolved {
-    let validator = PredictiveQueryValidator::new(schema, mode, filters);
-    match validator.validate_predictive_query(parsed.query) {
+    // `FOR EACH T.c` resolved once, before routes are enumerated: a table
+    // of `c`'s values, where `c` is neither a key nor a link, added to the
+    // schema with one for each link to a column that is not a key, and the
+    // query rewritten onto it.
+    let entity = parsed.query.entity_column();
+    let values_entity = values::resolve_entity(schema, &entity) == values::Entity::Values;
+    let (augmented, mut tables) = values::augment(schema, values_entity.then_some(&entity));
+    let mut asked = None;
+    let mut query = parsed.query;
+    if let Some(table) = tables.iter_mut().find(|t| t.entity.is_some()) {
+        match values::rewrite(&query, schema, table) {
+            Ok(rewritten) => asked = Some(std::mem::replace(&mut query, rewritten)),
+            Err(response) => return Resolved::Refused(response),
+        }
+    }
+    let resolving = augmented.as_ref().unwrap_or(schema);
+    let validator = PredictiveQueryValidator::new(resolving, mode, filters);
+    match validator.validate_predictive_query(query) {
         Err(raised) => Resolved::Refused(ValidationResponse::error(ValidationError::new(
             "Unsupported constant",
             raised.0,
             codes::VALUE_INT_OUT_OF_RANGE,
             None,
         ))),
-        Ok((Some(resolved), response)) if response.ok() => Resolved::Accepted(resolved),
+        Ok((Some(mut resolved), response)) if response.ok() => {
+            resolved.values = tables;
+            resolved.schema = augmented;
+            resolved.asked = asked;
+            Resolved::Accepted(resolved)
+        }
         Ok((_, response)) => Resolved::Refused(response),
     }
 }

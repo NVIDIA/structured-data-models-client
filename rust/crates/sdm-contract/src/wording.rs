@@ -1181,6 +1181,42 @@ pub fn template(sentence: Sentence) -> Template {
         S::RouteSharedParentMany => said(
             r#"Table '{aggregated}' reaches table '{entity}' by no route of foreign keys going only upward, so the labels follow {chosen}, which meets it at the shared parent table '{parent}', since {decided_by}: each '{entity}' row counts the '{aggregated}' rows of its '{parent}' row, and rows of '{entity}' with the same '{parent}' row get the same label. {unlabelled:,} '{entity}' rows the labels read reach no '{parent}' row, and get no label. Routes found: {routes!R}; and {more:,} more."#,
         ),
+        S::ValuesReadAsNow => said(
+            r#"{column} is read as it is now, so a row whose value changed counts toward its new value at every past date."#,
+        ),
+        S::ValuesReadAsNowChild => said(
+            r#"{column} is read as it is now, so a row whose value changed counts toward its new value at every past date; use a column of {child!r} to keep each of its rows' own value."#,
+        ),
+        S::ValuesNullsLeftOut => said(
+            r#"{rows:,} rows of {table!r} hold null in {column}, so they belong to no value of it and reach no entity."#,
+        ),
+        S::ValuesNearDuplicates => said(
+            r#"Values of {column} that differ only by case or surrounding spaces are kept apart, each an entity of its own: {values!l}."#,
+        ),
+        S::ValuesNearUnique => said(
+            r#"Most values of {column} are held by one row of {table!r} each, so a prediction per value is nearly one per row; FOR EACH {table}.{key} predicts for each row."#,
+        ),
+        S::ValuesMixedCondition => said(
+            r#"The entity filter tests {columns!a} with the value of {column} in one OR or NOT, so it is read at the value's level: a value is kept where some member row holds each condition on {columns!a} by the anchor time, and every member of a kept value counts. Join the conditions with AND to count only the members that hold them."#,
+        ),
+        S::ValuesListElements => {
+            said(r#"{column} holds lists, so each row counts toward each of its elements."#)
+        }
+        S::ValuesLinkToAValue => said(
+            r#"The link from {source} to {target} refers to a column that is not the key of {target_table!r}, so it goes through a table of the values the two hold: each {source_table!r} row reaches every {target_table!r} row holding its value, and one whose value no {target_table!r} row holds reaches none."#,
+        ),
+        S::ValuesHopTaken => said(
+            r#"The hop from each value of {column} to its rows is one of the {hops} hops the model is shown, so the neighborhood of {table!r} is one hop shallower than for a prediction per row."#,
+        ),
+        S::ValuesNeighborDropped => said(
+            r#"num_neighbors {given!j} is read as {read!j}: its first entry is repeated for the hop from each value of {column} to its rows, and its last dropped to keep {hops} hops."#,
+        ),
+        S::ValuesAbsent => {
+            said(r#"The values {keys!l} are not values of {column}: no row holds them."#)
+        }
+        S::ValuesAbsentNear => said(
+            r#"The values {keys!l} are not values of {column}: no row holds them. Present values that differ from them only by case or surrounding spaces: {near!a}."#,
+        ),
         S::ContextTooRestrictive => said(
             r#"Failed to collect any context examples. Is your predictive query too restrictive?"#,
         ),

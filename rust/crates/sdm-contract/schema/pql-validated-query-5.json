@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-pql-validated-query/4",
+  "$id": "sdm-pql-validated-query/5",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ValidatedQuery",
   "description": "A query PQL accepted.",
@@ -72,6 +72,13 @@
     "explain": {
       "description": "The query started with `EXPLAIN`.",
       "type": "boolean"
+    },
+    "values": {
+      "description": "The tables of a column's values the query was resolved with\n(`per-value-entities.md`): one where it predicts for each value of\na column that is neither a key nor a link, its entity that table's\nkey; one for each link to a column that is not its table's key.\nEach is added to the request's graph; none is a table of the\ncaller's.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ValueTable"
+      }
     }
   },
   "additionalProperties": false,
@@ -729,6 +736,61 @@
       "enum": [
         "training",
         "inference"
+      ]
+    },
+    "ValueTable": {
+      "description": "A table of the distinct non-null values of the columns linked to it,\nkeyed by the value.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "key": {
+          "description": "The key: the values, under the name of the column holding them.",
+          "type": "string"
+        },
+        "columns": {
+          "description": "The columns linked to the table, each of whose distinct values is a\nrow of it: the entity's column alone, or both ends of a link to a\ncolumn that is not unique, the referenced end last. The last\ncolumn's rows are the members its size feature counts.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ColumnRef"
+          }
+        },
+        "entity": {
+          "description": "The entity's column, where the query predicts for each value.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ColumnRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "member": {
+          "description": "The member part of the entity filter, over the entity's table:\nwhich of its rows count toward a value.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PqlNode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lifted": {
+          "description": "The member columns a condition mixing both parts read at the\nvalue's level.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ColumnRef"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "key",
+        "columns"
       ]
     }
   }

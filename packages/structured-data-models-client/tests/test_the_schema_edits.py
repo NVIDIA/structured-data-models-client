@@ -148,7 +148,7 @@ SEQUENCES: dict[str, list[Edit]] = {
         lambda s: s['orders'].__delitem__('ts'),
         lambda s: s['orders'].__delitem__('nope'),
         lambda s: setattr(
-            s, 'relationships', [_link('orders', 'user_id', 'users', 'age')]
+            s, 'relationships', [_link('orders', 'user_id', 'users', 'nope')]
         ),
         lambda s: setattr(s, 'relationships', ['orders.user_id']),
         lambda s: s.relationships.append(

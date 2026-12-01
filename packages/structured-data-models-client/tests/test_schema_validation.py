@@ -298,13 +298,14 @@ def test_a_composite_key_naming_a_missing_column_is_refused():
 # --- a relationship has to be one an edge can express -----------------------
 
 
-def test_a_relationship_must_point_at_the_primary_key():
-    with pytest.raises(StructuredDataError) as error:
-        Schema.from_data(
-            {'users': users(), 'orders': orders()},
-            relationships=[Relationship('orders', 'user_id', 'users', 'age')],
-        )
-    assert 'primary key' in str(error.value)
+def test_a_relationship_to_a_column_that_is_not_the_key_is_kept():
+    """It goes through a table of the values the two columns hold, which
+    each request adds (`per-value-entities.md`, issue 5)."""
+    link = Relationship('orders', 'user_id', 'users', 'age')
+    schema = Schema.from_data(
+        {'users': users(), 'orders': orders()}, relationships=[link]
+    )
+    assert schema.relationships == [link]
 
 
 def test_a_relationship_joining_incomparable_types_is_refused():

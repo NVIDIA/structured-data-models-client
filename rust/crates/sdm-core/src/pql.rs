@@ -31,7 +31,7 @@ use sdm_contract::ops::{
 };
 use sdm_contract::pql::{
     Aggregation, ConditionOp, EntityClause, Link, LogicalOp, NodeKind, NodeType, PqlLiteral,
-    PqlNode, ProblemType, QueryMode, TimeUnit, ValidatedQuery, Window,
+    PqlNode, ProblemType, QueryMode, TimeUnit, ValidatedQuery, ValueTable, Window,
 };
 use sdm_contract::{
     CoreError, CoreWarning, Detail, HostFacts, Scalar, Sentence, Unit, WarningCode,
@@ -336,7 +336,8 @@ fn resolve_here(
         key_columns: profile.capabilities.key_columns_in_filters,
         timestamp_columns: profile.capabilities.timestamp_columns_in_filters,
     };
-    let validated = match parser::resolve(parsed, &schema_definition(schema), mode, filters) {
+    let definition = schema_definition(schema);
+    let validated = match parser::resolve(parsed, &definition, mode, filters) {
         parser::Resolved::Accepted(validated) => validated,
         parser::Resolved::Refused(response) => {
             return Ok(Validation::refused(diagnostics(&response), warnings));
@@ -346,16 +347,26 @@ fn resolve_here(
     let mut found = diagnostics(&validated.validation_response);
     let refusals = check_capabilities(&features(&query, schema), profile);
     if refusals.is_empty() {
-        let steps = per_step(&validated).map_err(halted)?;
-        let routes = routes(&query, &schema_definition(schema));
+        // A query rewritten onto a table of a column's values is written
+        // back, planned in steps and quoted as the caller wrote it; its
+        // routes are found in the schema the tables were added to.
+        let written = parser::ValidatedQuery {
+            query: validated
+                .asked
+                .clone()
+                .unwrap_or_else(|| validated.query.clone()),
+            ..validated.clone()
+        };
+        let steps = per_step(&written).map_err(halted)?;
+        let routes = routes(&query, validated.schema.as_ref().unwrap_or(&definition));
         return Ok(Validation {
             diagnostics: found,
             query: Some(query),
-            text: Some(validated.query.to_string_with(false, false)),
+            text: Some(written.query.to_string_with(false, false)),
             warnings,
             steps,
-            ranking: per_candidate(&validated),
-            entity_filter: entity_filter(&validated),
+            ranking: per_candidate(&written),
+            entity_filter: entity_filter(&written),
             routes,
         });
     }
@@ -869,6 +880,23 @@ fn validated_query(validated: &parser::ValidatedQuery) -> Result<ValidatedQuery,
         },
         evaluate: q.evaluate,
         explain: q.explain,
+        values: validated
+            .values
+            .iter()
+            .map(value_table)
+            .collect::<Result<_, _>>()?,
+    })
+}
+
+/// A table of a column's values, in the validated-query format.
+fn value_table(table: &parser::validator::values::ValueTable) -> Result<ValueTable, CoreError> {
+    Ok(ValueTable {
+        name: table.name.clone(),
+        key: table.key.clone(),
+        columns: table.columns.iter().map(column_ref).collect(),
+        entity: table.entity.as_ref().map(column_ref),
+        member: table.member.as_ref().map(node).transpose()?,
+        lifted: table.lifted.iter().map(column_ref).collect(),
     })
 }
 
@@ -1135,8 +1163,14 @@ pub fn features(query: &ValidatedQuery, schema: &QuerySchema) -> QueryFeatures {
         NodeKind::Filter { target, .. } => target,
         _ => &query.entity,
     };
+    // A table of a column's values stands for the table holding the column.
     let entity_table = match &entity_column.kind {
-        NodeKind::Column { column } => column.table.clone(),
+        NodeKind::Column { column } => query
+            .values
+            .iter()
+            .find(|v| v.name == column.table)
+            .and_then(|v| v.entity.as_ref())
+            .map_or_else(|| column.table.clone(), |held| held.table.clone()),
         _ => String::new(),
     };
     let target = through_join(&query.target);

@@ -643,6 +643,27 @@ impl Snapshot {
             .ok_or_else(|| invalid("an untimed frame was bounded in time"))
     }
 
+    /// Every admitted row of `table`, every column: what a table of a
+    /// column's values is grouped from, and what a snapshot of the graph
+    /// that table is added to is prepared from again.
+    pub fn admitted(&self, table: &str) -> Result<RecordBatch, CoreError> {
+        let table = self
+            .tables
+            .get(table)
+            .ok_or_else(|| invalid("unknown frame table"))?;
+        let columns: Vec<String> = table
+            .rows
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
+        let rows = take(&table.rows, &table.valid, &columns)?;
+        // The admitted rows keep their columns' own nullability.
+        RecordBatch::try_new(table.rows.schema(), rows.columns().to_vec())
+            .map_err(|_| invalid("admitted frame rows do not keep their schema"))
+    }
+
     /// Entity sampling uses the sanitized primary-key map, before RS-1.
     pub fn entities(
         &self,

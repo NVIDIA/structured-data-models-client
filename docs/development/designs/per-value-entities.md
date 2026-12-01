@@ -1,6 +1,6 @@
 # Per-value entities
 
-Status: proposed, not implemented; revised after an independent review.
+Status: approved; implemented (stage 4) but for the built-in SQL kits' grouped relation, which every source still answers by the `Scan` fallback, and list columns, which the schema leaves out.
 
 Principle (owner, 1 Dec): when the graph allows several answers, pick the best by fixed rules and warn, naming the choice, the alternatives and how to choose another.
 Refuse only when there is no answer at all.

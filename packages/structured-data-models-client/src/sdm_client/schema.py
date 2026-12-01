@@ -2393,10 +2393,10 @@ def _require_joinable(
     r"""A relationship has to be one the engine can actually build.
 
     An edge joins a foreign key to the *primary key* of the table it points at.
-    That is the only shape the graph has, so a link naming some other
-    column is not narrower, it is different: the language would resolve one
-    graph while the engine built another. And the two columns have to hold
-    comparable values, or the join matches nothing.
+    A link naming some other column goes through a table of the values the
+    two columns hold, which each request adds to its graph
+    (``docs/development/designs/per-value-entities.md``, issue 5). The two
+    columns have to hold comparable values, or the join matches nothing.
     """
     target = tables[link.target_table]
     key = target.primary_key
@@ -2406,15 +2406,6 @@ def _require_joinable(
             f'{link} points at {link.target_table!r}, whose primary key is '
             f'{list(keys)}. An edge joins one column to one key, so a table '
             f'with a composite key cannot be the target of a relationship',
-            code='INVALID_REQUEST',
-        )
-    if link.target_column not in keys:
-        named = f'{key!r}' if key is not None else 'no primary key'
-        raise StructuredDataError(
-            f'{link} does not join to a primary key: table '
-            f'{link.target_table!r} has {named}. A relationship points at the '
-            f'key that identifies a row, so set that key first if it is not '
-            f'the one inference found',
             code='INVALID_REQUEST',
         )
     source_dtype = tables[link.source_table][link.source_column].dtype

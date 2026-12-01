@@ -1,0 +1,809 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+// All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Tables of a column's values, as a run builds them
+//! (`docs/development/designs/per-value-entities.md`).
+//!
+//! The query's validation writes each table into the validated query
+//! (`sdm_pql::validator::values`): its name, its key, the columns linked to
+//! it and the member filter. A run adds each to its graph ([`add`]) and
+//! builds its rows once ([`build`]): one row per distinct non-null value
+//! the linked columns hold, grouped by the row format's order of the
+//! values as SQL compares them (`-0.0` and `0.0` one value, every NaN one),
+//! text by its bytes; a list's elements each a value; with the earliest
+//! time of a member holding the value (`__kumo_first`) where the members'
+//! table has a time column, and the members holding it up to the request's
+//! earliest anchor (`__kumo_rows`), counted once the anchors are known
+//! ([`Values::sized`]). The member filter nulls the column of each member
+//! row it does not hold for, so the graph, the table and the labels see the
+//! same members.
+//!
+//! In memory, the frames are grouped and the graph's snapshot prepared
+//! again with the tables. A provider's rows are read by a `scan` of the
+//! columns the tables need, and the tables held in memory for the run
+//! ([`Asker::hold`]); a table whose column a member filter nulls is held
+//! too (the design's `Scan` fallback, every path's).
+//!
+//! The draw of values is the same on every path ([`Values::draw`]): each
+//! value's rank in that order, from 1, ordered by RS-2's seeded hash of the
+//! rank, then by the rank, the first `n` kept.
+
+use super::*;
+use crate::fallback;
+use arrow_row::{OwnedRow, RowConverter, SortField};
+use sdm_contract::ops::DescribedColumn;
+use sdm_contract::pql::ValueTable;
+use sdm_engine::random::hash;
+
+/// A table of values' size feature.
+pub(super) const ROWS: &str = "__kumo_rows";
+/// A table of values' time column.
+pub(super) const FIRST: &str = "__kumo_first";
+
+/// The column `column` of `table`, `table.column`, as a message names it.
+fn dotted(column: &ColumnRef) -> String {
+    format!("{}.{}", column.table, column.column)
+}
+
+/// Whether the table of values `table` has a time column: one linked
+/// column, of a table with one.
+fn timed(graph: &Graph, table: &ValueTable) -> bool {
+    table.columns.len() == 1
+        && table
+            .columns
+            .first()
+            .and_then(|c| graph.table(&c.table))
+            .is_some_and(|t| t.time_column.is_some())
+}
+
+/// The type of a list's elements, or the type itself.
+fn element(column_type: &ColumnType) -> ColumnType {
+    match column_type {
+        ColumnType::List { item } => item.column_type.clone(),
+        other => other.clone(),
+    }
+}
+
+fn element_dtype(dtype: Dtype) -> Dtype {
+    match dtype {
+        Dtype::Floatlist => Dtype::Float,
+        Dtype::Intlist => Dtype::Int,
+        Dtype::Stringlist => Dtype::String,
+        other => other,
+    }
+}
+
+/// Each table of values added to `graph`, with a link from each column
+/// holding its values.
+pub(super) fn add(graph: &mut Graph, tables: &[ValueTable]) -> Result<(), CoreError> {
+    for table in tables {
+        let holding = table
+            .columns
+            .last()
+            .ok_or_else(|| internal("a table of values links no column"))?;
+        let column = graph
+            .table(&holding.table)
+            .and_then(|t| t.column(&holding.column))
+            .ok_or_else(|| internal("a table of values' column is not the graph's"))?
+            .clone();
+        let described =
+            |name: &str, received: ColumnType, dtype: Dtype, stype: Stype| DescribedColumn {
+                name: name.to_owned(),
+                received,
+                dtype,
+                stype,
+                stype_before_key: None,
+                nullable: name != table.key,
+                unique: name == table.key,
+                declared_type: None,
+                catalog: None,
+                exact_number: None,
+                ..column.clone()
+            };
+        let mut columns = vec![
+            described(
+                &table.key,
+                element(&column.received),
+                element_dtype(column.dtype),
+                Stype::Id,
+            ),
+            described(ROWS, ColumnType::Int64, Dtype::Int, Stype::Numerical),
+        ];
+        let timed = timed(graph, table);
+        if timed {
+            columns.push(described(
+                FIRST,
+                ColumnType::Timestamp {
+                    unit: sdm_contract::types::Unit::Ns,
+                    zone: None,
+                },
+                Dtype::Date,
+                Stype::Timestamp,
+            ));
+        }
+        graph.tables.push(Table {
+            name: table.name.clone(),
+            source: sdm_contract::data::Relation::named(table.name.clone()),
+            columns,
+            primary_key: Some(table.key.clone()),
+            time_column: timed.then(|| FIRST.to_owned()),
+            end_time_column: None,
+        });
+        for linked in &table.columns {
+            graph.edges.push(Edge {
+                src: linked.table.clone(),
+                fkey: linked.column.clone(),
+                dst: table.name.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// One table of values as the run built it.
+pub(super) struct Built {
+    pub table: ValueTable,
+    /// Its rows, in the order of their values: the key, the size feature
+    /// (counted by [`Values::sized`]) and, where timed, the time column.
+    rows: RecordBatch,
+    /// Each value's members' times, ascending; none where the members'
+    /// table has no time column, every member then counted.
+    members: Vec<Vec<Option<i64>>>,
+    /// The values in the row format, each to its row.
+    index: BTreeMap<OwnedRow, usize>,
+    converter: RowConverter,
+    /// How many rows of the entity's table hold no value.
+    pub null_rows: usize,
+}
+
+/// The tables of values a run built, and the graph it reads them through.
+pub(super) struct Values {
+    pub built: Vec<Built>,
+    /// The frames with the tables added, where the run reads frames.
+    pub frames: Option<frames::FrameGraph>,
+}
+
+/// One linked column's values, each element of a list its own: the
+/// values, and the row of its table each came from.
+struct Held {
+    values: ArrayRef,
+    rows: Vec<usize>,
+}
+
+/// `array`'s values, a list's elements each its own, with the row each is
+/// of; a null list or element holds none.
+fn elements(array: &ArrayRef) -> Result<Held, CoreError> {
+    let list = match array.data_type() {
+        DataType::List(_) => Some(array.as_list::<i32>().clone()),
+        DataType::LargeList(_) => {
+            let large = array.as_list::<i64>();
+            let mut rows = Vec::new();
+            let mut taken = Vec::new();
+            for row in 0..large.len() {
+                if large.is_null(row) {
+                    continue;
+                }
+                let (start, end) = (large.value_offsets()[row], large.value_offsets()[row + 1]);
+                for at in start..end {
+                    taken.push(u32::try_from(at).map_err(|_| internal("a list past u32"))?);
+                    rows.push(row);
+                }
+            }
+            let values =
+                arrow_select::take::take(large.values().as_ref(), &UInt32Array::from(taken), None)
+                    .map_err(|_| internal("a list's elements cannot be taken"))?;
+            return Ok(Held { values, rows });
+        }
+        _ => None,
+    };
+    let Some(list) = list else {
+        return Ok(Held {
+            values: Arc::clone(array),
+            rows: (0..array.len()).collect(),
+        });
+    };
+    let mut rows = Vec::new();
+    let mut taken = Vec::new();
+    for row in 0..list.len() {
+        if list.is_null(row) {
+            continue;
+        }
+        let (start, end) = (list.value_offsets()[row], list.value_offsets()[row + 1]);
+        for at in start..end {
+            taken.push(u32::try_from(at).map_err(|_| internal("a list past u32"))?);
+            rows.push(row);
+        }
+    }
+    let values = arrow_select::take::take(list.values().as_ref(), &UInt32Array::from(taken), None)
+        .map_err(|_| internal("a list's elements cannot be taken"))?;
+    Ok(Held { values, rows })
+}
+
+/// A linked column's rows as read: the batch, read for its times.
+struct Linked {
+    column: ColumnRef,
+    rows: RecordBatch,
+}
+
+/// The rows of `table` holding `columns`: a frame's admitted rows, or a
+/// provider's by one `scan`, read for its times.
+async fn rows_of(
+    asker: &Asker,
+    frames: Option<&frames::FrameGraph>,
+    times: &Times,
+    table: &Table,
+    columns: &[String],
+) -> Result<RecordBatch, CoreError> {
+    if let Some(frames) = frames {
+        return frames.admitted(&table.name);
+    }
+    let read = one_batch(
+        &ask(
+            asker,
+            DataRequest::Scan {
+                table: table.source.clone(),
+                columns: columns.to_vec(),
+                filters: Vec::new(),
+                limit: None,
+            },
+        )
+        .await?,
+    )?;
+    times.read(asker, table, read)
+}
+
+/// `batch` with `column` null where `keep` does not hold.
+fn nulled(batch: &RecordBatch, column: &str, keep: &[bool]) -> Result<RecordBatch, CoreError> {
+    let at = batch
+        .schema()
+        .index_of(column)
+        .map_err(|_| internal("a member filter's column is not its table's"))?;
+    let mask = arrow_array::BooleanArray::from(keep.to_vec());
+    let null = arrow_array::new_null_array(batch.column(at).data_type(), batch.num_rows());
+    let kept = arrow_select::zip::zip(&mask, batch.column(at), &null)
+        .map_err(|_| internal("a member filter does not null its column"))?;
+    let mut columns = batch.columns().to_vec();
+    columns[at] = kept;
+    RecordBatch::try_new(batch.schema(), columns)
+        .map_err(|_| internal("a member filter's rows do not keep their schema"))
+}
+
+/// Builds each table of values over the rows of the columns linked to it,
+/// and the graph the run reads them through: for frames, the frames with
+/// the tables added; for a provider, the tables held in memory.
+pub(super) async fn build(
+    asker: &Asker,
+    frames: Option<&frames::FrameGraph>,
+    graph: &Graph,
+    times: &Times,
+    tables: &[ValueTable],
+) -> Result<Values, CoreError> {
+    let mut built = Vec::new();
+    let mut replaced: BTreeMap<String, RecordBatch> = BTreeMap::new();
+    for table in tables {
+        let members = table
+            .columns
+            .last()
+            .ok_or_else(|| internal("a table of values links no column"))?;
+        let mut linked = Vec::new();
+        let mut null_rows = 0;
+        for column in &table.columns {
+            let holding = graph
+                .table(&column.table)
+                .ok_or_else(|| internal("a linked column's table is not the graph's"))?;
+            let is_entity = table.entity.as_ref() == Some(column);
+            let filter = match (&table.member, is_entity) {
+                (Some(member), true) => Some(condition_shape(member, &|node| {
+                    filter_column(node, &column.table)
+                })?),
+                _ => None,
+            };
+            // A member filter's table is held whole, its column nulled
+            // where the filter does not hold; any other only by the
+            // columns the table of values reads.
+            let mut wanted: BTreeSet<String> = BTreeSet::from([column.column.clone()]);
+            if let Some(time) = &holding.time_column {
+                wanted.insert(time.clone());
+            }
+            if let Some(filter) = &filter {
+                filter.entity_columns(&mut wanted);
+                wanted.extend(holding.columns.iter().map(|c| c.name.clone()));
+            }
+            let wanted = holding.ordered(&wanted);
+            let rows = rows_of(asker, frames, times, holding, &wanted).await?;
+            if is_entity {
+                null_rows = named(&rows, &column.column)?.null_count();
+            }
+            let rows = match &filter {
+                Some(filter) => {
+                    let keep = labels::truth(&row_condition(filter, &rows)?)?.values;
+                    let kept = nulled(&rows, &column.column, &keep)?;
+                    // Held as read, its times read as the run reads them, so
+                    // the in-memory fallback compares them on any source.
+                    match frames {
+                        Some(_) => {
+                            replaced.insert(holding.name.clone(), kept.clone());
+                        }
+                        None => asker.hold(holding.source.clone(), kept.clone()),
+                    }
+                    kept
+                }
+                None => rows,
+            };
+            linked.push(Linked {
+                column: column.clone(),
+                rows,
+            });
+        }
+        let mut table_built = grouped(graph, table, members, &linked)?;
+        table_built.null_rows = null_rows;
+        built.push(table_built);
+    }
+    for value in &built {
+        if frames.is_none() {
+            asker.hold(
+                sdm_contract::data::Relation::named(value.table.name.clone()),
+                value.rows.clone(),
+            );
+        } else {
+            replaced.insert(value.table.name.clone(), value.rows.clone());
+        }
+    }
+    let frames = frames
+        .map(|frames| frames.with_tables(graph, replaced))
+        .transpose()?;
+    Ok(Values { built, frames })
+}
+
+/// The values `linked` hold, grouped into the rows of `table`.
+fn grouped(
+    graph: &Graph,
+    table: &ValueTable,
+    members: &ColumnRef,
+    linked: &[Linked],
+) -> Result<Built, CoreError> {
+    // The values of every side read as the members' column holds them.
+    let mut sides = Vec::with_capacity(linked.len());
+    for linked in linked {
+        sides.push(elements(named(&linked.rows, &linked.column.column)?)?);
+    }
+    let key_type = sides
+        .last()
+        .ok_or_else(|| internal("a table of values links no column"))?
+        .values
+        .data_type()
+        .clone();
+    let mut arrays: Vec<ArrayRef> = Vec::new();
+    // Each element: its side, and its row there.
+    let mut owners: Vec<(usize, usize)> = Vec::new();
+    for (side, held) in sides.into_iter().enumerate() {
+        let values = if held.values.data_type() == &key_type {
+            held.values
+        } else {
+            arrow_cast::cast(&held.values, &key_type)
+                .map_err(|_| internal("a linked column's values do not cast to the key's type"))?
+        };
+        owners.extend(held.rows.iter().map(|&row| (side, row)));
+        arrays.push(fallback::compared(&values));
+    }
+    let refs: Vec<&dyn Array> = arrays.iter().map(|a| a.as_ref()).collect();
+    let all = arrow_select::concat::concat(&refs)
+        .map_err(|_| internal("a table of values' columns do not concatenate"))?;
+    let converter = RowConverter::new(vec![SortField::new(key_type.clone())])
+        .map_err(|_| not_yet("value_type"))?;
+    let rows = converter
+        .convert_columns(&[Arc::clone(&all)])
+        .map_err(|_| not_yet("value_type"))?;
+    // The distinct values, in the row format's order.
+    let mut index: BTreeMap<OwnedRow, usize> = BTreeMap::new();
+    for at in 0..all.len() {
+        if all.is_valid(at) {
+            index.entry(rows.row(at).owned()).or_insert(at);
+        }
+    }
+    let firsts: Vec<usize> = index.values().copied().collect();
+    for (position, at) in index.values_mut().enumerate() {
+        *at = position;
+    }
+    let keys = take(&all, &firsts)?;
+    // The members: each element of the last column's side.
+    let member_side = linked.len() - 1;
+    let member_rows = &linked[member_side].rows;
+    let member_table = graph
+        .table(&members.table)
+        .ok_or_else(|| internal("a table of values' members are not the graph's"))?;
+    let member_times = match &member_table.time_column {
+        Some(time) => Some(times_ns(named(member_rows, time)?, time)?),
+        None => None,
+    };
+    let mut held: Vec<Vec<Option<i64>>> = vec![Vec::new(); firsts.len()];
+    for (at, &(side, row)) in owners.iter().enumerate() {
+        if side != member_side || !all.is_valid(at) {
+            continue;
+        }
+        let value = index[&rows.row(at).owned()];
+        held[value].push(member_times.as_ref().map_or(Some(i64::MIN), |t| t[row]));
+    }
+    for times in &mut held {
+        times.sort_unstable();
+    }
+    let mut fields = vec![
+        arrow_schema::Field::new(&table.key, key_type, false),
+        arrow_schema::Field::new(ROWS, DataType::Int64, false),
+    ];
+    let mut columns: Vec<ArrayRef> = vec![
+        keys,
+        Arc::new(arrow_array::Int64Array::from(vec![0i64; firsts.len()])),
+    ];
+    if timed(graph, table) {
+        fields.push(arrow_schema::Field::new(
+            FIRST,
+            DataType::Timestamp(ArrowUnit::Nanosecond, None),
+            true,
+        ));
+        columns.push(Arc::new(TimestampNanosecondArray::from(
+            held.iter()
+                .map(|times| times.iter().flatten().copied().min())
+                .collect::<Vec<_>>(),
+        )));
+    }
+    let rows = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns)
+        .map_err(|_| internal("a table of values' columns do not make one batch"))?;
+    Ok(Built {
+        table: table.clone(),
+        rows,
+        members: held,
+        index,
+        converter,
+        null_rows: 0,
+    })
+}
+
+impl Values {
+    /// The entity's table of values `entity` names, if it is one.
+    pub(super) fn of(&self, entity: &str) -> Option<&Built> {
+        self.built.iter().find(|b| b.table.name == entity)
+    }
+
+    /// Each walked table of values with its size feature: the members
+    /// holding each value whose time is at or before `earliest`, the
+    /// request's earliest anchor (every member where they have no time).
+    pub(super) fn sized(
+        &self,
+        tables: &mut [sdm_request::payload::SampledTable],
+        earliest: i64,
+    ) -> Result<(), CoreError> {
+        for sampled in tables {
+            let Some(built) = self.of(&sampled.name) else {
+                continue;
+            };
+            let key = sampled
+                .columns
+                .iter()
+                .find_map(|(name, column)| match column {
+                    sdm_request::payload::SampledColumn::Arrow(array)
+                        if *name == built.table.key =>
+                    {
+                        Some(Arc::clone(array))
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| internal("a table of values was sent without its key"))?;
+            let rows = built
+                .converter
+                .convert_columns(&[fallback::compared(&key)])
+                .map_err(|_| not_yet("value_type"))?;
+            let sizes: Vec<i64> = (0..key.len())
+                .map(|at| {
+                    built.index.get(&rows.row(at).owned()).map_or(0, |&value| {
+                        let times = &built.members[value];
+                        times
+                            .iter()
+                            .filter(|t| t.is_some_and(|t| t <= earliest))
+                            .count() as i64
+                    })
+                })
+                .collect();
+            for (name, column) in &mut sampled.columns {
+                if name == ROWS {
+                    *column = sdm_request::payload::SampledColumn::Arrow(Arc::new(
+                        arrow_array::Int64Array::from(sizes.clone()),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Built {
+    /// A seeded draw of at most `n` of the table's values meeting
+    /// `filters`, `columns` of them: each value's rank, from 1, in the
+    /// values' order, ordered by RS-2's seeded hash of the rank, then the
+    /// rank; the first `n` kept, in the values' order.
+    pub(super) fn draw(
+        &self,
+        columns: &[String],
+        filters: &[Filter],
+        n: usize,
+        seed: u128,
+    ) -> Result<RecordBatch, CoreError> {
+        let passing = crate::value_filter::may_hold(&self.rows, filters)?;
+        let mut drawn: Vec<usize> = (0..self.rows.num_rows()).filter(|&r| passing[r]).collect();
+        if drawn.len() > n {
+            let coefficients = hash::coefficients(seed);
+            let rank = |row: usize| i64::try_from(row + 1).unwrap_or(i64::MAX);
+            drawn.sort_by_key(|&row| (hash::seeded_hash(&coefficients, rank(row)), row));
+            drawn.truncate(n);
+            drawn.sort_unstable();
+        }
+        let indices = UInt32Array::from_iter_values(drawn.iter().map(|&r| r as u32));
+        let mut fields = Vec::new();
+        let mut arrays = Vec::new();
+        for name in columns {
+            let array = named(&self.rows, name)?;
+            fields.push(arrow_schema::Field::new(
+                name,
+                array.data_type().clone(),
+                true,
+            ));
+            arrays.push(
+                arrow_select::take::take(array.as_ref(), &indices, None)
+                    .map_err(|_| internal("a draw of values cannot be taken"))?,
+            );
+        }
+        RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), arrays)
+            .map_err(|_| internal("a draw of values does not make one batch"))
+    }
+
+    /// The refusal of entities to predict for that are no value of the
+    /// table: `absent`, each as the caller gave it, and the present values
+    /// that differ from one only by case or surrounding spaces.
+    pub(super) fn absent(&self, indices: &ArrayRef) -> Result<(), CoreError> {
+        let rows = self
+            .converter
+            .convert_columns(&[fallback::compared(indices)])
+            .map_err(|_| not_yet("value_type"))?;
+        let missing: Vec<usize> = (0..indices.len())
+            .filter(|&at| !self.index.contains_key(&rows.row(at).owned()))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let column = self
+            .table
+            .entity
+            .as_ref()
+            .map(dotted)
+            .unwrap_or_else(|| self.table.name.clone());
+        let mut keys = Vec::new();
+        for &at in &missing {
+            let value = key_scalar(indices.as_ref(), at);
+            if !keys.contains(&value) {
+                keys.push(value);
+            }
+        }
+        let fold = |text: &str| text.trim().to_lowercase();
+        let wanted: BTreeSet<String> = keys
+            .iter()
+            .filter_map(|k| match k {
+                Scalar::Utf8(text) => Some(fold(text)),
+                _ => None,
+            })
+            .collect();
+        let key = named(&self.rows, &self.table.key)?;
+        let mut near = Vec::new();
+        if let Some(present) = key.as_string_opt::<i32>() {
+            for value in present.iter().flatten() {
+                // Quoted here, so every host shows the value's text alike,
+                // spaces and all.
+                if wanted.contains(&fold(value)) {
+                    near.push(Scalar::Utf8(format!("'{value}'")));
+                }
+            }
+        }
+        let refused = if near.is_empty() {
+            invalid(
+                Sentence::ValuesAbsent,
+                "an entity to predict for is no value of the column",
+                "indices",
+            )
+        } else {
+            invalid(
+                Sentence::ValuesAbsentNear,
+                "an entity to predict for is no value of the column",
+                "indices",
+            )
+            .with_field("near", Detail::List(near))
+        };
+        Err(refused
+            .with_field("reason", Detail::text("not_in_table"))
+            .with_field("column", Detail::text(column))
+            .with_field("keys", Detail::List(keys)))
+    }
+
+    /// The warnings of the table: a column read as it is now, the rows
+    /// holding no value, values differing only by case or spaces, values
+    /// held by one row each, a mixed condition read at the value's level, a
+    /// list's elements and a link to a column that is not a key.
+    pub(super) fn warn(&self, asker: &Asker, graph: &Graph) {
+        let null_rows = self.null_rows;
+        let said = |sentence, message: &str, fields: Vec<(&str, Detail)>| {
+            asker.warn(CoreWarning::new(sentence, message).with_fields(fields));
+        };
+        if let [source, target] = self.table.columns.as_slice() {
+            said(
+                Sentence::ValuesLinkToAValue,
+                "a link to a column that is not a key goes through a table of its values",
+                vec![
+                    ("source", Detail::text(dotted(source))),
+                    ("target", Detail::text(dotted(target))),
+                    ("source_table", Detail::text(&source.table)),
+                    ("target_table", Detail::text(&target.table)),
+                    ("table", Detail::text(&self.table.name)),
+                ],
+            );
+        }
+        let Some(entity) = &self.table.entity else {
+            return;
+        };
+        let column = dotted(entity);
+        let child = graph
+            .edges
+            .iter()
+            .find(|e| e.dst == entity.table && e.src != entity.table)
+            .map(|e| e.src.clone());
+        match child {
+            Some(child) => said(
+                Sentence::ValuesReadAsNowChild,
+                "a column's values are read as they are now",
+                vec![
+                    ("column", Detail::text(&column)),
+                    ("child", Detail::text(child)),
+                ],
+            ),
+            None => said(
+                Sentence::ValuesReadAsNow,
+                "a column's values are read as they are now",
+                vec![("column", Detail::text(&column))],
+            ),
+        }
+        if graph
+            .table(&entity.table)
+            .and_then(|t| t.column(&entity.column))
+            .is_some_and(|c| matches!(c.received, ColumnType::List { .. }))
+        {
+            said(
+                Sentence::ValuesListElements,
+                "each row of a list column counts toward each of its elements",
+                vec![("column", Detail::text(&column))],
+            );
+        }
+        if null_rows > 0 {
+            said(
+                Sentence::ValuesNullsLeftOut,
+                "rows holding no value reach no entity",
+                vec![
+                    ("column", Detail::text(&column)),
+                    ("table", Detail::text(&entity.table)),
+                    ("rows", count(null_rows)),
+                ],
+            );
+        }
+        if let Ok(key) = named(&self.rows, &self.table.key)
+            && let Some(text) = key.as_string_opt::<i32>()
+        {
+            let mut folded: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for value in text.iter().flatten() {
+                folded
+                    .entry(value.trim().to_lowercase())
+                    .or_default()
+                    .push(value.to_owned());
+            }
+            let near: Vec<Scalar> = folded
+                .into_values()
+                .filter(|values| values.len() > 1)
+                .flatten()
+                .map(Scalar::Utf8)
+                .collect();
+            if !near.is_empty() {
+                said(
+                    Sentence::ValuesNearDuplicates,
+                    "values differing only by case or spaces are kept apart",
+                    vec![
+                        ("column", Detail::text(&column)),
+                        ("values", Detail::List(near)),
+                    ],
+                );
+            }
+        }
+        let mut sizes: Vec<usize> = self.members.iter().map(Vec::len).collect();
+        sizes.sort_unstable();
+        if let (Some(&median), Some(key)) = (
+            sizes.get(sizes.len() / 2),
+            graph
+                .table(&entity.table)
+                .and_then(|t| t.primary_key.clone()),
+        ) && median == 1
+        {
+            said(
+                Sentence::ValuesNearUnique,
+                "most values are held by one row each",
+                vec![
+                    ("column", Detail::text(&column)),
+                    ("table", Detail::text(&entity.table)),
+                    ("key", Detail::text(key)),
+                ],
+            );
+        }
+        if !self.table.lifted.is_empty() {
+            said(
+                Sentence::ValuesMixedCondition,
+                "a condition mixing member columns with the value is read at the value's level",
+                vec![
+                    ("column", Detail::text(&column)),
+                    (
+                        "columns",
+                        Detail::List(
+                            self.table
+                                .lifted
+                                .iter()
+                                .map(|c| Scalar::Utf8(dotted(c)))
+                                .collect(),
+                        ),
+                    ),
+                ],
+            );
+        }
+    }
+}
+
+/// The most hops a walk takes.
+const MOST_HOPS: usize = 6;
+
+/// The hops of a walk from the table of values `built`: one more, in front,
+/// for the hop from each value to its rows, the last dropped past
+/// [`MOST_HOPS`], and said.
+pub(super) fn hops(
+    asker: &Asker,
+    built: &Built,
+    hops: options::Hops,
+    listed: bool,
+) -> options::Hops {
+    let (taken, dropped) = hops.with_value_hop(MOST_HOPS);
+    if dropped && let Some(entity) = &built.table.entity {
+        let column = dotted(entity);
+        let sizes = |hops: &options::Hops| {
+            Detail::List(hops.sizes().into_iter().map(Scalar::Utf8).collect())
+        };
+        let (sentence, fields) = if listed {
+            (
+                Sentence::ValuesNeighborDropped,
+                vec![
+                    ("column", Detail::text(&column)),
+                    ("given", sizes(&hops)),
+                    ("read", sizes(&taken)),
+                    ("hops", count(MOST_HOPS)),
+                ],
+            )
+        } else {
+            (
+                Sentence::ValuesHopTaken,
+                vec![
+                    ("column", Detail::text(&column)),
+                    ("table", Detail::text(&entity.table)),
+                    ("hops", count(MOST_HOPS)),
+                ],
+            )
+        };
+        asker.warn(
+            CoreWarning::new(
+                sentence,
+                "the hop to a table of values is one of the model's",
+            )
+            .with_fields(fields),
+        );
+    }
+    taken
+}

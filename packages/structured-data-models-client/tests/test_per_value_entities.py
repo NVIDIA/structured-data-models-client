@@ -48,8 +48,8 @@ CITIES = [
     'Paris',
     'Lyon',
     'Paris',
-    'Nice',
     None,
+    'Nice',
     'Lyon',
     '',
     'paris',
@@ -478,8 +478,10 @@ def test_a_column_that_can_change_is_read_as_it_is_now_and_warns():
         ['paid'],
     )
     labels = labels_of(request)
-    assert at_anchor(labels) == sorted(STATUSES)
     rows = transactions()
+    # A status is an entity from its first transaction on, as a city is
+    # from its first customer's joining.
+    assert at_anchor(labels) == sorted(set(rows[rows['at'] <= ANCHOR].status))
     want = [
         float((in_window(rows['at'], anchor) & (rows.status == value)).sum())
         for value, anchor in zip(labels.entity, labels.anchor, strict=True)
@@ -555,13 +557,15 @@ def test_a_link_to_a_repeated_column_counts_each_row_once():
         [3],
     )
     labels = labels_of(request)
-    assert at_anchor(labels) == list(range(5)), labels
+    # Store 4 holds no region, so it reaches no value and gets no label, as
+    # a null link to a shared parent does (`aggregation-along-a-chain.md`).
+    assert at_anchor(labels) == list(range(4)), labels
     shop, rows = stores(), targets()
     want = []
     for sid, anchor in zip(labels.entity, labels.anchor, strict=True):
         region = shop.region[sid]
         hits = rows[(rows.region == region) & in_window(rows['at'], anchor)]
-        want.append(float(hits.amount.sum()) if pd.notna(region) else 0.0)
+        want.append(float(hits.amount.sum()))
     assert labels.label.tolist() == want
     # The store whose region no target holds is labelled 0, not left out.
     assert set(labels[labels.entity == 3].label) == {0.0}

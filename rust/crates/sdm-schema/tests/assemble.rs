@@ -588,8 +588,12 @@ fn a_link_that_cannot_join_is_refused_by_the_consistency_check() {
     refused(&|s| s.links[0][1].table = "gone".into());
     refused(&|s| s.links[0].pop().map(|_| ()).unwrap());
     refused(&|s| s.links[0].clear());
-    refused(&|s| s.tables[1].primary_key.clear());
     refused(&|s| s.tables[1].primary_key.push("age".into()));
+    // A link to a table with no key goes through a table of its column's
+    // values (`per-value-entities.md`, issue 5).
+    let mut keyless = description();
+    keyless.tables[1].primary_key.clear();
+    assert!(assemble::check_links(&keyless, &assemble::HostTypes::default()).is_ok());
     refused(&|s| s.tables[0].columns[1].dtype = Dtype::String);
     // A number joins a number.
     let mut widened = description();
@@ -809,9 +813,15 @@ fn relationships_given_are_the_schema_s_and_checked() {
     let one = [link(("orders", "user_id"), ("users", "user_id"))];
     let made = given(&one, None).unwrap();
     assert_eq!(links(&made.description).len(), 1);
+    // A link to a column that is not the key goes through a table of its
+    // values (`per-value-entities.md`, issue 5).
+    let to_a_value = [link(("orders", "user_id"), ("users", "age"))];
+    assert_eq!(
+        links(&given(&to_a_value, None).unwrap().description).len(),
+        1
+    );
     for bad in [
         link(("orders", "gone"), ("users", "user_id")),
-        link(("orders", "user_id"), ("users", "age")),
         link(("orders", "price"), ("nowhere", "user_id")),
     ] {
         let err = given(&[bad], None).unwrap_err();
