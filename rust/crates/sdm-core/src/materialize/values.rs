@@ -41,6 +41,51 @@ pub(super) const ROWS: &str = "__kumo_rows";
 /// A table of values' time column.
 pub(super) const FIRST: &str = "__kumo_first";
 
+/// The table and column whose values the table of values `name` holds,
+/// read back from its name; `None` for any other table.
+fn decoded(name: &str) -> Option<(String, String)> {
+    let hex = name.strip_prefix(sdm_pql::validator::values::PREFIX)?;
+    let (table, column) = hex.split_once('_')?;
+    let text = |hex: &str| -> Option<String> {
+        let bytes: Option<Vec<u8>> = (0..hex.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok())
+            .collect();
+        String::from_utf8(bytes?).ok()
+    };
+    Some((text(table)?, text(column)?))
+}
+
+/// A table as a message names it: a table of values as the values of the
+/// column it holds, never by its internal name; any other as itself.
+pub(super) fn shown(name: &str) -> String {
+    match decoded(name) {
+        Some((table, column)) => format!("values of {table}.{column}"),
+        None => name.to_owned(),
+    }
+}
+
+/// `error`, about the entity table `name`, naming the table whose rows are
+/// the members of a table of values, and their time column, in place of
+/// the table and its own; any other as it is.
+pub(super) fn members_named(error: CoreError, graph: &Graph, name: &str) -> CoreError {
+    let Some((table, _)) = decoded(name) else {
+        return error;
+    };
+    let named = error.fields.contains_key("entity_table");
+    let time = graph.table(&table).and_then(|t| t.time_column.clone());
+    let mut error = error;
+    if named {
+        error = error.with_field("entity_table", Detail::text(&table));
+        if let Some(time) = time
+            && error.fields.contains_key("column")
+        {
+            error = error.with_field("column", Detail::text(time));
+        }
+    }
+    error
+}
+
 /// The column `column` of `table`, `table.column`, as a message names it.
 fn dotted(column: &ColumnRef) -> String {
     format!("{}.{}", column.table, column.column)
@@ -99,7 +144,6 @@ pub(super) fn add(graph: &mut Graph, tables: &[ValueTable]) -> Result<(), CoreEr
                 declared_type: None,
                 catalog: None,
                 exact_number: None,
-                ..column.clone()
             };
         let mut columns = vec![
             described(

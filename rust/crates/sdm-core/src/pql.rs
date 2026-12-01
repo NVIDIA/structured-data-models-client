@@ -353,12 +353,13 @@ fn resolve_here(
         let written = parser::ValidatedQuery {
             query: validated
                 .asked
-                .clone()
-                .unwrap_or_else(|| validated.query.clone()),
+                .as_deref()
+                .unwrap_or(&validated.query)
+                .clone(),
             ..validated.clone()
         };
         let steps = per_step(&written).map_err(halted)?;
-        let routes = routes(&query, validated.schema.as_ref().unwrap_or(&definition));
+        let routes = routes(&query, validated.schema.as_deref().unwrap_or(&definition));
         return Ok(Validation {
             diagnostics: found,
             query: Some(query),

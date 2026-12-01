@@ -126,8 +126,8 @@ pub fn resolve(
         ))),
         Ok((Some(mut resolved), response)) if response.ok() => {
             resolved.values = tables;
-            resolved.schema = augmented;
-            resolved.asked = asked;
+            resolved.schema = augmented.map(Box::new);
+            resolved.asked = asked.map(Box::new);
             Resolved::Accepted(resolved)
         }
         Ok((_, response)) => Resolved::Refused(response),

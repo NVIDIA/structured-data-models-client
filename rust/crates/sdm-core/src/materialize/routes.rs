@@ -110,7 +110,7 @@ fn route_text(route: &Route) -> String {
         .map(|l| format!("{} -> ", l.from.table))
         .collect();
     if let Some(last) = route.links.last() {
-        text.push_str(&last.to.table);
+        text.push_str(&super::values::shown(&last.to.table));
     }
     for link in route.entity_links.iter().rev() {
         text.push_str(&format!(" <- {}", link.from.table));
@@ -351,7 +351,7 @@ fn warning(choice: &RouteChoice, chosen: &Route, rule: Rule) -> CoreWarning {
         .map_or(&last.to.table, |l| &l.from.table);
     let said = CoreWarning::new(sentence, message).with_fields([
         ("aggregated", Detail::text(&first.from.table)),
-        ("entity", Detail::text(entity)),
+        ("entity", Detail::text(super::values::shown(entity))),
         ("chosen", Detail::text(route_text(chosen))),
         ("rule", Detail::text(rule.code())),
         ("decided_by", Detail::text(rule.said())),
@@ -371,7 +371,7 @@ fn warning(choice: &RouteChoice, chosen: &Route, rule: Rule) -> CoreWarning {
     match chosen.shared_parent() {
         // The entity's own link to the parent is never offered as the
         // entity: naming it would change what each label is for.
-        Some(parent) => said.with_field("parent", Detail::text(parent)),
+        Some(parent) => said.with_field("parent", Detail::text(super::values::shown(parent))),
         None => said.with_field(
             "last_link",
             Detail::text(format!("{}.{}", last.from.table, last.from.column)),

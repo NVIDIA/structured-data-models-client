@@ -55,6 +55,25 @@ pub fn seeded_hash(coefficients: &[u64; 4], x: i64) -> u64 {
 mod tests {
     use super::*;
 
+    /// The coefficients are the ones the SQLite dialect draws, recorded
+    /// from the reference's numpy, so a draw of values is the same on
+    /// every path.
+    #[test]
+    fn the_coefficients_are_the_recorded_ones() {
+        let recorded: serde_json::Value =
+            serde_json::from_str(include_str!("../../../sdm-sql/tests/rs2.json")).unwrap();
+        for vector in recorded["vectors"].as_array().unwrap() {
+            let seed: u128 = vector["seed"].as_str().unwrap().parse().unwrap();
+            let expected: Vec<u64> = vector["coefficients"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c.as_u64().unwrap())
+                .collect();
+            assert_eq!(coefficients(seed).to_vec(), expected, "seed {seed}");
+        }
+    }
+
     #[test]
     fn the_hash_is_the_cubic_the_sql_writes() {
         let c = coefficients(42);

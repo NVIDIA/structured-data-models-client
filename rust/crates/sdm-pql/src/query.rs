@@ -205,10 +205,10 @@ pub struct ValidatedQuery {
     pub values: Vec<crate::validator::values::ValueTable>,
     /// The schema those tables were added to, where there are any: the
     /// one `query` was resolved against.
-    pub schema: Option<crate::schema::SchemaDefinition>,
+    pub schema: Option<Box<crate::schema::SchemaDefinition>>,
     /// The query as the caller wrote it, where it was rewritten onto a
     /// table of values: what its text is written back from.
-    pub asked: Option<ParsedQuery>,
+    pub asked: Option<Box<ParsedQuery>>,
 }
 
 impl ValidatedQuery {

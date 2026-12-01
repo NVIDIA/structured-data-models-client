@@ -4041,7 +4041,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             }
         }
         aggregated.sort_by(|a, b| a.name.cmp(&b.name));
-        return Err(empty_sample(
+        let refused = empty_sample(
             &mut memo,
             &read_times,
             entity,
@@ -4050,7 +4050,9 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             (!anchor_entity).then_some(context_anchor),
             validation.entity_filter.as_deref(),
         )
-        .await);
+        .await;
+        // A table of values' rows are its members' values.
+        return Err(values::members_named(refused, &graph, &entity.name));
     }
     // A first draw as large as asked for (the table holds more), which
     // still gave too few: drawn again or not.
