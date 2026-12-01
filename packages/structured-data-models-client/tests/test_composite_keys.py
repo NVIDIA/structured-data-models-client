@@ -413,13 +413,35 @@ def test_a_foreign_key_of_two_columns_is_kept_apart_from_relationships(
         and isinstance(link.target_column, str)
         for link in links
     ), links
-    assert OFFERS_TO_PRODUCTS in links, links
-    assert OFFERS_TO_SELLERS in links, links
-    assert not any(link.target_table == 'offers' for link in links), links
+    # Only the declared links of one column: `lines.product_id` is part of
+    # the link of two columns, so no name guesses a link of its own to
+    # products.
+    assert sorted(links, key=str) == sorted(
+        [OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS], key=str
+    ), links
     assert COMPOSITE_LINK in links_printed(schema)
     assert len(said) == 1, said
     assert COMPOSITE_LINK in said[0], said
     assert_no_hidden_name(schema, said)
+
+
+@pytest.mark.parametrize('route', ['duckdb', 'sqlite', 'custom'])
+def test_relationships_given_keep_the_declared_link_of_two_columns(
+    route, tmp_path
+):
+    """Relationships given name one column a side, so they cannot state
+    the link of two columns: the source's declaration of it is kept, and
+    the labels follow it."""
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        schema = Schema.from_source(
+            SOURCES[route](tmp_path),
+            time_columns=TIMES,
+            relationships=[OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS],
+        )
+    assert schema['offers'].primary_key == KEY
+    assert COMPOSITE_LINK in links_printed(schema)
+    assert_labels_match(THROUGH_OFFERS, schema)
 
 
 @pytest.mark.parametrize('route', ROUTES)

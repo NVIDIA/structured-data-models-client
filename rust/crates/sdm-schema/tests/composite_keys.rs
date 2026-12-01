@@ -292,6 +292,7 @@ fn a_run_folds_each_key_and_link_of_several_columns_into_one_column() {
         links: Vec::new(),
         composite_keys: vec![vec![at("offers", "offer_id"), at("offers", "product_id")]],
         composite_links: vec![composite()],
+        left_out: vec![],
     };
     let resolved = fold::query_schema(&query);
     assert_eq!(

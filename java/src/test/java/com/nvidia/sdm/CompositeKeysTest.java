@@ -460,9 +460,9 @@ class CompositeKeysTest {
     assertEquals(List.of("seller_id"), schema.table("sellers").primaryKey());
     assertEquals(List.of("line_id"), schema.table("lines").primaryKey());
     var links = schema.relationships();
-    assertTrue(links.contains(OFFERS_TO_PRODUCTS), links::toString);
-    assertTrue(links.contains(OFFERS_TO_SELLERS), links::toString);
-    assertTrue(links.stream().noneMatch(l -> l.targetTable().equals("offers")), links::toString);
+    // Only the declared links of one column: lines.product_id is part of the link of two columns,
+    // so no name guesses a link of its own to products.
+    assertEquals(Set.of(OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS), Set.copyOf(links), links::toString);
     assertTrue(links.stream().noneMatch(l -> l.toString().contains("__kumo")), links::toString);
     assertTrue(schema.linkReport().toText().lines().anyMatch(COMPOSITE_LINK::equals),
         schema.linkReport()::toText);
@@ -562,6 +562,15 @@ class CompositeKeysTest {
     assertKeptAndLinked(got.get(0));
     assertSaidOnce(said);
     assertLabelsMatch(THROUGH_OFFERS, got.get(0));
+  }
+
+  /** Relationships given name one column a side, so the source's link of two columns is kept. */
+  @Test void relationshipsGivenKeepTheDeclaredLinkOfTwoColumns() throws Exception {
+    var options = FromSourceOptions.builder().timeColumn("offers", "listed").timeColumn("lines", "sold")
+        .relationships(List.of(OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS)).build();
+    Schema schema = Schema.fromSource(new CompositeSource(), options);
+    assertKeptAndLinked(schema);
+    assertLabelsMatch(THROUGH_OFFERS, schema);
   }
 
   @Test void aCustomSourceLabelsThroughATableKeyedByTwoColumns() throws Exception {

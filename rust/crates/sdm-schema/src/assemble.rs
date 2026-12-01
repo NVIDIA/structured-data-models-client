@@ -202,11 +202,25 @@ pub fn assemble(
     duplicates: Option<Scalar>,
 ) -> Result<Assembled, CoreError> {
     let choices = tables.iter().map(|t| t.time.clone()).collect();
+    let left_out: Vec<ops::LeftOutColumn> = tables
+        .iter()
+        .flat_map(|table| {
+            table.left_out.iter().map(|column| ops::LeftOutColumn {
+                table: table.name.clone(),
+                column: column.name.clone(),
+                dtype: dtype_name(column.dtype).to_owned(),
+            })
+        })
+        .collect();
     let described = tables
         .into_iter()
         .map(|t| described_table(t, duplicates.clone()))
         .collect();
-    assemble_described(described, choices, declared, given, true)
+    let mut assembled = assemble_described(described, choices, declared, given, true)?;
+    if let Some(state) = &mut assembled.description.inference {
+        state.left_out = left_out;
+    }
+    Ok(assembled)
 }
 
 /// Assemble logical source facts already converted by a semantic model.
@@ -325,6 +339,12 @@ fn assemble_described(
             checked(&described, link, &HostTypes::default())?;
             kept.push(link.clone());
         }
+        // A link of several columns the source declares is kept too: a
+        // caller's relationships name one column a side, so they cannot
+        // state it, and giving them is no word on it (`composite-keys.md`).
+        for link in declared.iter().filter(|link| fold::is_composite(link)) {
+            keep(&described, link, &mut composite, &mut warnings);
+        }
         kept
     } else {
         let (several, declared): (Vec<Link>, Vec<Link>) = declared
@@ -347,10 +367,14 @@ fn assemble_described(
             }
         }
         // The declared, then those inferred by name whose foreign key no
-        // declared one covers, each kept only where it can join.
+        // declared one covers, each kept only where it can join. A column
+        // of a link of several columns kept is covered too, declared or
+        // found by its names: what it refers to is settled, so no name
+        // guesses another.
         let covered: BTreeSet<(&str, &str)> = declared
             .iter()
-            .filter_map(|link| link.first())
+            .chain(&composite)
+            .flat_map(|link| fold::ends(link).0)
             .map(|f| (f.table.as_str(), f.column.as_str()))
             .collect();
         let by_name: Vec<Link> = if infer_by_name {
@@ -408,6 +432,7 @@ fn assemble_described(
             })
             .collect(),
         composite_links: composite,
+        left_out: Vec::new(),
     };
     // A lone edit stamp, settled by the links, unless the caller named the
     // table's time column.

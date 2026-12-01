@@ -181,6 +181,29 @@ pub fn edit(
                     found.push(kept);
                 }
             }
+            // A column of a link of several columns refers through it: a
+            // link of its own that a name guessed is dropped, as a schema
+            // built with the key never guesses one. A declared one stays.
+            let covered: std::collections::BTreeSet<(&str, &str)> = found
+                .iter()
+                .flat_map(|link| crate::fold::ends(link).0)
+                .map(|c| (c.table.as_str(), c.column.as_str()))
+                .collect();
+            let guessed = |link: &Vec<ColumnRef>| {
+                covered.contains(&(link[0].table.as_str(), link[0].column.as_str()))
+                    && state.links.iter().any(|origin| {
+                        &origin.link == link
+                            && origin.origin == sdm_contract::ops::InferenceOrigin::Inferred
+                    })
+            };
+            let dropped: Vec<Vec<ColumnRef>> = description
+                .links
+                .iter()
+                .filter(|l| guessed(l))
+                .cloned()
+                .collect();
+            description.links.retain(|l| !dropped.contains(l));
+            state.links.retain(|origin| !dropped.contains(&origin.link));
             warnings.extend(crate::fold::read(&found));
         }
         SchemaEdit::EndTimeColumn { table, column } => {
