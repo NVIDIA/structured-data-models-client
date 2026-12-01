@@ -16,8 +16,12 @@ No public API change in Python or Java.
 
 1. **A deterministic route, with a warning when there is a choice.**
    - Routes are enumerated link by link (foreign-key columns, not just tables), child to parent only, within the client's hop limit.
-   - Pick the route with the fewest links. Among routes of equal length, pick the alphabetically first by its link names (`table.fk_column`, in order). This is never declaration or internal order, so the same schema always gives the same answer.
-   - When more than one route exists, warn rather than refuse. The warning names the chosen route, lists every route found (capped at 10, with "and N more"), and says that `FOR EACH <table>.<link column>` chooses the last link (see `ambiguous-links.md`). It uses the client's existing warning channel in Python and Java, with the routes as structured data where that channel allows.
+   - Pick a route by these rules, in order, until one route is left:
+     1. Fewest links.
+     2. Coverage: the route whose links are non-null on clearly more rows, at least 10 percentage points more. Measured once per request with the existing key-count request. Smaller differences do not decide, so the pick does not flip as data changes slightly.
+     3. Plain name: a link whose column is named after the key it points to (`order_id` to `orders.order_id`) beats a role link (`return_order_id`).
+     4. Alphabetical by link names (`table.fk_column`, in order). Never declaration or internal order, so the result is always deterministic.
+   - When more than one route exists, warn rather than refuse. The warning names the chosen route and the rule that decided, lists every route found (capped at 10, with "and N more"), and says that `FOR EACH <table>.<link column>` chooses the last link (see `ambiguous-links.md`). It uses the client's existing warning channel in Python and Java, with the routes as structured data where that channel allows.
    - Child to parent only, so each aggregated row reaches at most one entity per example.
 2. **The validator computes the route once, and the labels read it** (`sdm-pql/src/validator/join.rs`, `sdm-contract/src/pql.rs`):
    - The validated query carries the route as an ordered list of links, in place of the single join key.
@@ -47,7 +51,7 @@ No public API change in Python or Java.
 - Add:
   - AVG, MIN and MAX with an entity that reaches no rows;
   - a longer alternative route exists, and the shortest is used;
-  - a tie (the alphabetically first route is used, and a warning lists both), including a hop with two foreign keys;
+  - each tie rule deciding in turn (coverage, plain name, alphabetical), with a warning that lists the routes and names the deciding rule, including a hop with two foreign keys;
   - one DuckDB source-path test.
 - Update the one-link refusal tests in `test_aggregation_join_paths.py`.
 - End to end on AdventureWorks against a local NIM: line sales per territory and per subcategory. The labels must match a direct computation.

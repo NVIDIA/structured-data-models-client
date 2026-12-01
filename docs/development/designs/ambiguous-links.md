@@ -24,7 +24,7 @@ No API change: no new grammar, options, error types or tables.
 
 1. **One route: follow it.** When exactly one shortest route of child-to-parent links joins the target table to the entity, use it. This is shared with the chain-of-links fix.
 2. **Name the link as the entity.** `FOR EACH orders.ShipToAddressID` means the `addresses` rows reached through that link. The entity table is `addresses`, and the labels follow that link and no other. Both links stay in the graph. The same works for self-links, such as `FOR EACH employees.manager_id`.
-3. **Otherwise pick deterministically and warn.** Use the same rule as `aggregation-along-a-chain.md`: fewest links first, then the alphabetically first by link names. The warning names the link used, lists every candidate (capped at 10), and gives the `FOR EACH <table>.<link column>` form that chooses one. It goes through the existing warning channel, with the candidates as structured data where that channel allows. No refusal, so an agent-built query always runs, and the agent can rerun with the named link if the choice was wrong.
+3. **Otherwise pick deterministically and warn.** Use the same rules as `aggregation-along-a-chain.md`: fewest links, then clearly higher coverage, then the plain name, then alphabetical. The warning names the link used and the rule that decided, lists every candidate (capped at 10), and gives the `FOR EACH <table>.<link column>` form that chooses one. It goes through the existing warning channel, with the candidates as structured data where that channel allows. No refusal, so an agent-built query always runs, and the agent can rerun with the named link if the choice was wrong.
 
 ## Not doing
 
@@ -41,7 +41,7 @@ No API change: no new grammar, options, error types or tables.
 
 ## Tests
 
-- Two links: the alphabetically first is used, and a warning names both, in Python and Java.
+- Two links: each tie rule deciding in turn, and a warning naming both links and the deciding rule, in Python and Java.
 - `FOR EACH orders.ShipToAddressID` and `FOR EACH orders.BillToAddressID`: labels match a direct computation for each link.
 - A self-link and a four-link table.
 - A two-hop route with ambiguity at the first hop: deterministic pick, and a warning listing both routes.
