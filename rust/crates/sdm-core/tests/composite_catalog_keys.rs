@@ -57,7 +57,7 @@ fn texts(names: &[&str], rows: &[&[&str]]) -> RecordBatch {
 
 /// What `dialect`'s reader makes of `rows`, the answer to a describe of
 /// `part` for the table `offers`.
-fn read(dialect: &str, part: DescribePart, rows: RecordBatch) -> CatalogAnswer {
+fn catalog_answer(dialect: &str, part: DescribePart, rows: RecordBatch) -> CatalogAnswer {
     let request = DataRequest::Describe {
         tables: vec![
             serde_json::from_value(serde_json::json!({"source":["main","shop","offers"]})).unwrap(),
@@ -102,7 +102,7 @@ fn keyed(catalog: Vec<CatalogColumn>, keys: Vec<CatalogKey>) -> Vec<String> {
 
 #[test]
 fn a_databricks_key_of_two_columns_is_kept_whole() {
-    let CatalogAnswer::Columns(catalog) = read(
+    let CatalogAnswer::Columns(catalog) = catalog_answer(
         "databricks",
         DescribePart::Columns,
         texts(
@@ -144,7 +144,7 @@ fn a_databricks_key_of_two_columns_is_kept_whole() {
     };
     // `information_schema.table_constraints` joined to `key_column_usage`,
     // one row per column of the key, in its ordinal order.
-    let CatalogAnswer::Keys(keys) = read(
+    let CatalogAnswer::Keys(keys) = catalog_answer(
         "databricks",
         DescribePart::Keys,
         texts(
@@ -183,11 +183,13 @@ fn a_snowflake_key_of_two_columns_is_kept_whole() {
             ],
         )
     };
-    let CatalogAnswer::Columns(mut catalog) = read("snowflake", DescribePart::Columns, describe())
+    let CatalogAnswer::Columns(mut catalog) =
+        catalog_answer("snowflake", DescribePart::Columns, describe())
     else {
         panic!("columns")
     };
-    let CatalogAnswer::Keys(mut keys) = read("snowflake", DescribePart::Keys, describe()) else {
+    let CatalogAnswer::Keys(mut keys) = catalog_answer("snowflake", DescribePart::Keys, describe())
+    else {
         panic!("keys")
     };
     assert!(catalog.iter().all(|c| !c.primary_key));

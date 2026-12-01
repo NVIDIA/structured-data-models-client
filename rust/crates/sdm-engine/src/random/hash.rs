@@ -55,27 +55,38 @@ pub fn seeded_hash(coefficients: &[u64; 4], x: i64) -> u64 {
 mod tests {
     use super::*;
 
-    /// The coefficients are the ones the SQLite dialect draws, recorded
-    /// from the reference's numpy, so a draw of values is the same on
-    /// every path.
+    /// The coefficients are numpy's, recorded from the reference for seeds
+    /// on both sides of each seeding's edge (one 32-bit word, then words
+    /// least significant first). The draw in a database is held to this
+    /// one by the per-value tests, which compare the two draws.
     #[test]
     fn the_coefficients_are_the_recorded_ones() {
-        let recorded: serde_json::Value =
-            serde_json::from_str(include_str!("../../../sdm-sql/tests/rs2.json")).unwrap();
-        for vector in recorded["vectors"].as_array().unwrap() {
-            let seed: u128 = vector["seed"].as_str().unwrap().parse().unwrap();
-            let expected: Vec<u64> = vector["coefficients"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|c| c.as_u64().unwrap())
-                .collect();
-            assert_eq!(coefficients(seed).to_vec(), expected, "seed {seed}");
+        let recorded: [(u128, [u64; 4]); 8] = [
+            (0, [209652396, 398764591, 924231285, 1478610112]),
+            (42, [1608637542, 1273642419, 1935803228, 787846414]),
+            (2147483647, [1689602031, 1683664746, 672857501, 597262924]),
+            (4294967295, [419326371, 479346978, 1771170828, 269265991]),
+            (4294967296, [485306839, 1508871100, 1794561286, 1867113682]),
+            (
+                18446744073709551616,
+                [2051475107, 1011314613, 1593907883, 395124210],
+            ),
+            (
+                79228162514264337593543950336,
+                [1386687762, 946893446, 2020088715, 1926955118],
+            ),
+            (
+                85070591730234615865843651857942052864,
+                [151000173, 61197737, 1870612467, 1360558579],
+            ),
+        ];
+        for (seed, expected) in recorded {
+            assert_eq!(coefficients(seed), expected, "seed {seed}");
         }
     }
 
     #[test]
-    fn the_hash_is_the_cubic_the_sql_writes() {
+    fn the_hash_is_the_cubic_polynomial_written_out() {
         let c = coefficients(42);
         assert!(c.iter().all(|&c| c < HASH_PRIME));
         let p = HASH_PRIME as u128;

@@ -42,8 +42,8 @@ pub(super) const ROWS: &str = "__kumo_rows";
 /// A table of values' time column.
 pub(super) const FIRST: &str = "__kumo_first";
 
-use sdm_pql::validator::values::decoded;
-pub(super) use sdm_pql::validator::values::shown;
+use crate::pql::value_table_of as decoded;
+pub(super) use crate::pql::value_table_shown as shown;
 
 /// `error`, about the entity table `name`, naming the table whose rows are
 /// the members of a table of values, and their time column, in place of

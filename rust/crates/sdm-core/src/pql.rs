@@ -45,7 +45,9 @@ use sdm_pql::validator::join::Followed;
 /// The prefix a request's table of values is named with, and whether a
 /// table is one (`per-value-entities.md`): the parser's, read through this
 /// adapter, the one module of the core that names the parser.
-pub(crate) use sdm_pql::validator::values::is_value_table;
+pub(crate) use sdm_pql::validator::values::{
+    decoded as value_table_of, is_value_table, shown as value_table_shown,
+};
 
 use crate::profiles::{
     Mode, Profile, QueryFeatures, check_capabilities, check_parsed_capabilities,
