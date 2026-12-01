@@ -88,6 +88,8 @@ these packages. The three Python distributions share one version.
   A key that repeats in a table in memory was refused saying it repeats `None`; the refusal now shows a value it repeats, when the schema is built and when a key is set, in Python and Java.
 - **A warning is given once a call.**
   A ranking with `candidates=` asks one question per candidate, and each gave what it noticed, so a table no relationship connects was named once per candidate; each warning is now given once a call.
+- **A target window that looks back says why it is refused.**
+  `SUM(orders.amount, -30, 0, days)` reads rows already in the data, which the model is also given, so there is nothing to predict; the refusal now says so and what to write instead: a window starting at 0 or later to forecast, or the same window in `WHERE` to choose entities by recent activity.
 - **Indices naming no row are refused alike on every source.**
   On tables in memory they were refused as `Task references 2 unresolved row(s) ... after graph sanitization`; they are now refused naming the keys, in the same words as a database: `The primary keys [99, 98] do not exist in the 'c' table`.
 

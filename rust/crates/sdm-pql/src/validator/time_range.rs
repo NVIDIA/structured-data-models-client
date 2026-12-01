@@ -285,9 +285,15 @@ impl TimeRangeValidator<'_> {
         if (is_open || start.is_some_and(|s| s < 0)) && !allow.past_looking {
             response.errors.push(ValidationError::new(
                 "Invalid time range",
+                // What the window means and what to write instead: a
+                // window reaching before the prediction time reads rows
+                // already in the data, so it has no answer to predict.
                 format!(
-                    "{}: {query_name} cannot have an aggregation in the past. Both start and end \
-                     need to be non negative.",
+                    "{}: {node_text} looks back from the prediction time, so its answer is \
+                     already in the data and there is nothing to predict. To forecast, give it \
+                     a window that starts at 0 or later, such as 0, 30, days. To choose the \
+                     entities by their recent activity, put it in WHERE instead, such as WHERE \
+                     COUNT({target_table_name}.*, -30, 0, days) > 0.",
                     loc_start(node)
                 ),
                 codes::TIME_PAST_NOT_ALLOWED,

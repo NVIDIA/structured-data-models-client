@@ -639,13 +639,17 @@ class PredictiveQuery:
             )
             or 'the query did not resolve'
         )
-        return StructuredDataError(
+        refused = StructuredDataError(
             f'{self.text!r} is not a query {PROFILE_MODELS[profile]} '
             f'can answer: {_without_a_remedy_this_caller_cannot_run(reasons)}'
             f'{self._why_the_target_is_text(reasons, profile)}'
             f'{self._how_to_resolve_an_ambiguous_link(reasons)}',
             code='INVALID_REQUEST',
         )
+        # The refusal the core gives an unresolved query, named alike
+        # whichever side words it.
+        refused._sentence = 'unresolved'
+        return refused
 
     def _how_to_resolve_an_ambiguous_link(self, reasons: str) -> str:
         r"""Say how to resolve an ambiguous link, in the words of this object.

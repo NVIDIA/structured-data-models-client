@@ -22,7 +22,7 @@ import pandas as pd
 import pyarrow as pa
 import pytest
 from generated_cases import ANCHOR, Case, cases
-from generated_refusals import registered
+from generated_refusals import expected_refusal, registered
 
 from sdm_client import KumoRelational, PredictiveQuery, Schema
 from sdm_client.errors import StructuredDataError
@@ -47,20 +47,18 @@ KNOWN: list[tuple[Any, str]] = [
         'route search walks links only upward and through one shared parent: '
         'the values of a column of a table reached through a shared parent',
     ),
-    (
-        lambda c: c.question.start is not None and c.question.start < 0,
-        'a target window in the past is refused; owner to decide whether it '
-        'goes on the register',
-    ),
 ]
 
 
 def _param(case: Case) -> Any:
-    marks = [
-        pytest.mark.xfail(strict=True, reason=why)
-        for applies, why in KNOWN
-        if applies(case)
-    ][:1]
+    """The case, marked with the first known gap it falls in, unless the
+    register refuses it anyway."""
+    known = [why for applies, why in KNOWN if applies(case)]
+    marks = (
+        [pytest.mark.xfail(strict=True, reason=known[0])]
+        if known and expected_refusal(case) is None
+        else []
+    )
     return pytest.param(case, id=case.name, marks=marks)
 
 
@@ -137,6 +135,7 @@ def test_a_generated_case_is_answered_as_the_oracle_says(
         expected = oracle.answer(case)
     except oracle.NoAnswer:
         expected = None
+    refusing = expected_refusal(case)
     try:
         request, said = run(case, source)
     except StructuredDataError as error:
@@ -146,7 +145,12 @@ def test_a_generated_case_is_answered_as_the_oracle_says(
         assert entry is not None, (
             f'refused, and no register entry allows it\n{case.query}\n{text}'
         )
+        missing = [words for words in entry.says if words not in text]
+        assert not missing, f'the refusal does not say {missing}\n{text}'
         return
+    assert refusing is None, (
+        f'answered where the register refuses: {refusing.why}\n{case.query}'
+    )
     assert expected is not None, (
         f'answered where the oracle finds no route\n{case.query}'
     )
