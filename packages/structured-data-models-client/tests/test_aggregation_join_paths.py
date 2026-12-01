@@ -321,9 +321,10 @@ def test_aggregating_a_parent_for_each_child_keeps_the_plain_message():
     assert 'There is no foreign key from table A to table B' in message
 
 
-def test_two_children_of_one_parent_are_not_routed_through_it():
-    """`C -> A <- D` joins each child to the parent and to nothing else, so
-    `C reaches D through C -> A -> D` is a join that does not exist."""
+def test_two_children_of_one_parent_meet_at_it():
+    """`B -> A <- D`: no route goes only upward from B to D, so each D row
+    counts the B rows of its A row, and a warning names A as the shared
+    parent."""
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         schema = Schema.from_data(
@@ -332,16 +333,18 @@ def test_two_children_of_one_parent_are_not_routed_through_it():
             primary_keys={'A': 'a_id', 'B': 'b_id', 'D': 'd_id'},
             time_columns={'B': 'b_when', 'D': 'd_when'},
         )
-    with pytest.raises(StructuredDataError) as raised:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
         PredictiveQuery(
             'PREDICT SUM(B.b_amt, 0, 30, days) FOR EACH D.d_id', schema
         ).materialize(indices=[1, 2], model=KumoRelational())
-    message = str(raised.value)
-    assert 'reaches' not in message
-    assert 'There is no foreign key from table B to table D' in message
+    said = [str(w.message) for w in caught]
+    routes = [text for text in said if text.startswith('[ROUTE_CHOSEN]')]
+    assert len(routes) == 1, said
+    assert "shared parent table 'A'" in routes[0], routes[0]
 
 
-def test_the_route_is_only_offered_upward():
+def test_no_route_goes_down_from_a_parent():
     """Directly, on the helper, over the three shapes at once."""
     tables = {name: frames()[name] for name in ('A', 'B', 'C', 'D')}
     tables['A'] = tables['A'].assign(a_when=DAYS[: len(tables['A'])])
@@ -359,11 +362,12 @@ def test_the_route_is_only_offered_upward():
             },
         )
 
+    # A parent aggregated for its children has no route at all. Siblings
+    # meet at their shared parent instead
+    # (`test_routes_that_meet_at_a_shared_parent.py`).
     for child, parent, value, key in [
         ('A', 'C', 'a_val', 'c_id'),
         ('A', 'B', 'a_val', 'b_id'),
-        ('C', 'D', 'c_amt', 'd_id'),
-        ('D', 'C', 'd_amt', 'c_id'),
     ]:
         with pytest.raises(StructuredDataError) as raised:
             PredictiveQuery(
