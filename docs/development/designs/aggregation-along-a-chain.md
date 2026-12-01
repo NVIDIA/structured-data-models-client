@@ -14,10 +14,10 @@ Failing tests: `test_aggregation_along_a_chain.py` and `AggregationAlongAChainTe
 
 No public API change in Python or Java.
 
-1. **Exactly one route, or refuse.**
+1. **The unique shortest route, or refuse.**
    - Routes are enumerated link by link (foreign-key columns, not just tables), child to parent only, within the client's hop limit.
-   - Accept only when exactly one route joins the aggregated table to the entity.
-   - When there are several, of any length (details → orders → territories alongside details → customers → stores → territories), refuse and name every route by its link columns. Two routes are two different questions, so the client does not guess. This is stricter than the prototype, which took the shortest. A caller who means one route can name its last link (`FOR EACH orders.territory_id`), as in `ambiguous-links.md`.
+   - Accept when exactly one route has the fewest links, and use it. Longer routes are ignored, as 2.0 already does today when a direct link exists alongside a longer route (orders → territories alongside orders → customers → territories). This matches the prototype.
+   - Refuse when two or more routes tie at the fewest links, and name each route by its link columns. A caller who means one of them can name its last link (`FOR EACH orders.territory_id`), as in `ambiguous-links.md`.
    - Child to parent only, so each aggregated row reaches at most one entity per example.
 2. **The validator computes the route once, and the labels read it** (`sdm-pql/src/validator/join.rs`, `sdm-contract/src/pql.rs`):
    - The validated query carries the route as an ordered list of links, in place of the single join key.
@@ -46,7 +46,7 @@ No public API change in Python or Java.
 - The failing tests pass in Python and Java.
 - Add:
   - AVG, MIN and MAX with an entity that reaches no rows;
-  - a refused case with a longer alternative route;
+  - a longer alternative route exists, and the shortest is used;
   - a hop with two foreign keys (refused, naming both link columns);
   - one DuckDB source-path test.
 - Update the one-link refusal tests in `test_aggregation_join_paths.py`.
