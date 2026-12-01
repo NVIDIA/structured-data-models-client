@@ -1,41 +1,53 @@
 # Aggregation along a chain of links
 
-Status: proposed, not implemented.
+Status: reviewed, approved with changes (folded in below). Not yet implemented.
 
 ## Problem
 
 `PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.id` is refused when `details` reaches `territories` only through `orders`: details → orders → territories.
 The validator requires the aggregated table to point straight at the entity.
 The model already sees multi-hop graphs; only the client's labels and validation stop at one link.
-The old prototype client answered these queries with one join along the route.
 
 Failing tests: `test_aggregation_along_a_chain.py` and `AggregationAlongAChainTest.java`.
 
 ## Decision
 
-No API change.
+No public API change in Python or Java.
 
-1. **Validator** (`sdm-pql/src/validator/join.rs`):
-   - Accept an aggregation when exactly one shortest route of child-to-parent links joins the aggregated table to the entity table, and each step has exactly one foreign key.
-   - Refuse when there is no route, or when there are two or more shortest routes; the message then names every candidate route.
-   - Child-to-parent only, so every aggregated row reaches at most one entity and nothing is counted twice.
-2. **Labels** (`sdm-core/src/materialize.rs`, `materialize/label_query.rs`, `materialize/frames.rs`):
-   - A fetch carries a route, an ordered list of links, instead of one link.
-   - Rows are fetched with the existing requests: one unwindowed `Neighbors` step per middle table, starting from the entity keys, then one windowed `Neighbors` on the aggregated table.
-   - Each row keeps the position of the example it belongs to, so `aggregate` is unchanged.
-   - The time window is read from the aggregated table's own time column only. Middle tables are never windowed.
-   - `fetched` is keyed by route, not by table name. This also removes the overwrite bug that fix C would otherwise hit.
-3. **Providers:** no change. A one-statement pushed-down join for warehouses is a later optimisation, only if key lists between steps prove too large.
+1. **Exactly one route, or refuse.**
+   - Routes are enumerated link by link (foreign-key columns, not just tables), child to parent only, within the client's hop limit.
+   - Accept only when exactly one route joins the aggregated table to the entity.
+   - When there are several, of any length (details → orders → territories alongside details → customers → stores → territories), refuse and name every route by its link columns. Two routes are two different questions, so the client does not guess. This is stricter than the prototype, which took the shortest. A caller who means one route can name its last link (`FOR EACH orders.territory_id`), as in `ambiguous-links.md`.
+   - Child to parent only, so each aggregated row reaches at most one entity per example.
+2. **The validator computes the route once, and the labels read it** (`sdm-pql/src/validator/join.rs`, `sdm-contract/src/pql.rs`):
+   - The validated query carries the route as an ordered list of links, in place of the single join key.
+   - The materializer stops working the link out again from the graph edges (`materialize.rs` `fetches`).
+   - This bumps the internal validated-query format to version 3 and regenerates its schema. It is internal only.
+   - The same carried route is how `ambiguous-links.md`'s link pick and the virtual entity table (planned) reach the labels, provided routes are computed over the full set of links, virtual links included.
+3. **Labels** (`sdm-core/src/materialize.rs`, `materialize/label_query.rs`, `materialize/frames.rs`, `sdm-engine/src/frames.rs`):
+   - **Middle steps:** one unwindowed lookup per step, from the entity keys toward the aggregated table, done once per distinct key and shared across examples. The source path uses the existing `Neighbors` request. The in-memory path gets a new `sdm-engine` step that follows one link with no window and no time column.
+   - **Last step:** windowed, on the aggregated table's own time column, as today.
+   - Each row keeps its example's position, so `aggregate` is unchanged.
+   - `fetched` is keyed by route, not by table name.
+4. **Providers:** no change. A one-statement pushed-down join for warehouses is a later optimisation, only if key lists between steps prove too large.
 
 ## Behaviour
 
-- A row whose key is null at any step reaches no entity and is left out, as a null key is today for one link.
-- An entity that reaches no rows gets 0 for SUM and COUNT, and no label for AVG, MIN and MAX, as for one link today.
-- Filters inside the aggregation stay limited to the aggregated table. Filters on other tables along the route are out of scope.
-- This changes behaviour against 1.0, which refuses these queries. Record it in the changelog.
+- **Null key:** a row whose key is null at any step reaches no entity and is left out.
+- **Repeated key in a middle table:** checked like any other repeated key, so it cannot double-count.
+- **An entity that reaches no rows:** 0 for SUM and COUNT, no label for AVG, MIN and MAX, as with one link.
+- **Filters:** filters inside the aggregation stay on the aggregated table.
+- **Still refused for chains, with a clear message:** list-valued targets and the label-only operation.
+- **Error message:** the old "an aggregation joins on one key" message is replaced by the route messages above.
+- **Change against 1.0,** which refuses these queries: record it in the changelog.
 
 ## Tests
 
-- The new failing tests pass, in Python and Java.
-- Update the refusal tests that assumed one link: `test_two_hops_are_refused_by_naming_the_route`, the C → B → A case in `test_the_route_is_only_offered_upward`, and that module's docstring.
+- The failing tests pass in Python and Java.
+- Add:
+  - AVG, MIN and MAX with an entity that reaches no rows;
+  - a refused case with a longer alternative route;
+  - a hop with two foreign keys (refused, naming both link columns);
+  - one DuckDB source-path test.
+- Update the one-link refusal tests in `test_aggregation_join_paths.py`.
 - End to end on AdventureWorks against a local NIM: line sales per territory and per subcategory. The labels must match a direct computation.
