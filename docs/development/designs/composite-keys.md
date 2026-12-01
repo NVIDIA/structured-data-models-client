@@ -108,3 +108,16 @@ Rust:
 - SQL snapshot tests: Databricks' key reader, its foreign key reader with a two-column foreign key, and `seed_cte` with two key columns; Snowflake's `SHOW PRIMARY KEYS` grouping and key reader with two.
 - One live run each on Databricks and Snowflake, on the authorized volume and as a one-time job, before landing.
 - Contract: new warning sentences and their wording in both hosts; generated schema files are regenerated, never edited by hand.
+
+## Third review, folded in
+
+A time column inside a multi-column key is allowed at every place that refuses it today:
+- `assemble.rs:595` and `:644` (`time_is_key`) when declared;
+- `edit.rs:295` and `:339` when set by an edit, and `edit.rs:287` calls the widened `can_identify`;
+- `refine.rs:137` keeps a source-read key that holds the time column, instead of dropping it.
+
+A key that is only the time column stays refused.
+For a Postgres key `(id, snapshot_date)`, the key is kept whole, and the time-column guess may pick `snapshot_date` (`refine.rs:75` no longer excludes key columns when the key has several), with the usual warning naming the guess.
+Decimals arrive as float64 or text, so no separate decimal type is added; text decimals go through `read_numbers`.
+A foreign-key read (`materialize.rs:2273`) lists each column once, even when the time column is also a key part.
+Java `hashCode` matches the widened `equals`.
