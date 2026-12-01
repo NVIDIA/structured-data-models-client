@@ -30,11 +30,14 @@ No public API change: no new grammar, options, error types or tables.
 2. **Where the resolution lives.** The validated query's `entity` (`sdm-contract/src/pql.rs:35`) carries the resolved entity table and column, plus the named link.
    - Every check that reads the raw entity node (`predictive_query.rs:174-193` and `:340-380`, `time_range.rs`) reads the resolved one, so it sees the referenced table.
    - `sdm-core` needs no change: it reads the carried route as for fix A.
+   - This changes the internal validated-query format, which is versioned and hash-locked (`sdm-contract/src/pql.rs:27`): bump its version and regenerate the schema. No public API change.
 3. **Routes for a named link `L` from `T` to `P`.** Routes run from the target table up to `T`, then take `L`.
    - The tie rules of fix A choose among those prefixes, and fix A's warning applies when there is more than one.
    - When the target table is `T` itself, the prefix is the empty route, so the route is `[L]` alone; `routes(employees, employees)` must not return `[manager_id]` as a prefix, which would count grand-reports.
-   - The walk in `join.rs:231-256` ends a route as soon as it reaches the goal table, so for a self-link (goal `employees`, `L` = `manager_id`) it must continue past the goal: `tasks` -> `employees` by `assignee_id`, then `manager_id`.
-   - When no route reaches `T`, refuse, naming the target table, `T` and `L`: there is no answer, so the principle allows it.
+   - Build it as `routes(target, T)` followed by `L`; the walk in `join.rs:231-256` needs no change. For a self-link: `tasks` -> `employees` by `assignee_id`, then `manager_id`.
+   - When the target is on the referenced table `P` itself (`PREDICT addresses.col FOR EACH orders.ShipToAddressID`), `L` does not apply: answer as `FOR EACH P.<key>` and warn that the link was not used.
+   - When no route reaches `T` but one reaches `P`, take the unnamed route to `P` by fix A's rules and warn that `L` could not be followed.
+   - Refuse only when no route reaches `T` or `P`: there is no answer.
 4. **Unnamed links: pick and warn,** with fix A's rules (fewest links, clearly higher coverage, plain name, alphabetical).
    - When the tied routes differ at the last link, the warning offers `FOR EACH <table>.<link column>` naming an alternative last link, never the chosen one (today `routes.rs:374-377` names the chosen link; it changes to the first alternative that differs there).
    - When the tied routes share the last link and differ only before it, `FOR EACH` cannot choose between them; the warning says the tie rules decided and gives the existing schema-level remedy: leave the unwanted link out of the schema for that request, which is no API change.
@@ -49,7 +52,7 @@ No public API change: no new grammar, options, error types or tables.
 ## Edge cases
 
 - **Self-link** (`FOR EACH employees.manager_id`): counts direct reports only; every `employees` row is an entity, so one that no row names as manager gets 0; the model sees the same graph, with the `manager_id` edge as its first hop and no extra hop.
-- **Null link values:** such rows reach no entity; a named link emits no `ROUTE_CHOSEN` warning, so their count goes in a separate `NULL_LINKS` warning naming the link and the count.
+- **Null link values:** such rows reach no entity, as in fix A, with no new warning code. Rows that fix B's member filter nulled are not null links.
 - **Equal links:** an order whose bill-to and ship-to are equal counts once under either link.
 - **`WHERE` on the linking table's own columns** (`orders.status` with `FOR EACH orders.ShipToAddressID`): read as fix B's member filter, so it filters which `orders` rows count toward each address, not which addresses are predicted.
 - **Route cap:** the client's six-link limit holds, so the warning's route list stays small.
