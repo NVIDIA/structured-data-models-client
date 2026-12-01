@@ -1178,6 +1178,9 @@ pub fn template(sentence: Sentence) -> Template {
         S::RouteSharedParent => said(
             r#"Table '{aggregated}' reaches table '{entity}' by no route of foreign keys going only upward, so the labels follow {chosen}, which meets it at the shared parent table '{parent}', since {decided_by}: each '{entity}' row counts the '{aggregated}' rows of its '{parent}' row, and rows of '{entity}' with the same '{parent}' row get the same label. {unlabelled:,} '{entity}' rows the labels read reach no '{parent}' row, and get no label. Routes found: {routes!R}."#,
         ),
+        S::RouteBothWays => said(
+            r#"Table '{aggregated}' reaches table '{entity}' only by following links both ways, so the labels follow {chosen}, since {decided_by}: each '{entity}' row counts every '{aggregated}' row this route joins to it, once, so one '{aggregated}' row may count toward several '{entity}' rows. To keep this route however the schema grows, name its last link as the entity: FOR EACH {last_link}. Routes found: {routes!R}."#,
+        ),
         S::RouteSharedParentMany => said(
             r#"Table '{aggregated}' reaches table '{entity}' by no route of foreign keys going only upward, so the labels follow {chosen}, which meets it at the shared parent table '{parent}', since {decided_by}: each '{entity}' row counts the '{aggregated}' rows of its '{parent}' row, and rows of '{entity}' with the same '{parent}' row get the same label. {unlabelled:,} '{entity}' rows the labels read reach no '{parent}' row, and get no label. Routes found: {routes!R}; and {more:,} more."#,
         ),

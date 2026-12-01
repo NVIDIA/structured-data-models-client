@@ -156,12 +156,18 @@ impl FrameGraph {
                 upper: seconds(hi),
             })
             .collect::<Vec<_>>();
-        let selected = self.0.snapshot.temporal_rows(
-            &fetch.route[0],
-            keys,
-            &windows,
-            &fetch.table.ordered(&fetch.columns),
-        )?;
+        let columns = fetch.table.ordered(&fetch.columns);
+        // The route leaves the aggregated table up its link, or down a
+        // link pointing at it, where the table is read by its own key.
+        let selected = if fetch.up[0] {
+            self.0
+                .snapshot
+                .temporal_rows(&fetch.route[0], keys, &windows, &columns)?
+        } else {
+            self.0
+                .snapshot
+                .temporal_keyed_rows(&fetch.table.name, keys, &windows, &columns)?
+        };
         let time = fetch
             .table
             .time_column
@@ -181,16 +187,15 @@ impl FrameGraph {
     /// One unwindowed step along a chain of links: the rows of `edge.src`
     /// each of `keys` reaches, `columns` of them, each with its key's
     /// position.
-    /// One unwindowed step up a link: for each of `keys`, a key of
-    /// `edge.src`, the row of `edge.dst` its foreign key names, `columns`
-    /// of it, with the key's position.
-    pub(super) fn parent(
+    /// The rows of `table` keyed by each of `keys`, `columns` of them,
+    /// each with its key's position; a key naming no row reaches nothing.
+    pub(super) fn keyed(
         &self,
-        edge: &Edge,
+        table: &Table,
         keys: &ArrayRef,
         columns: &[String],
     ) -> Result<(RecordBatch, Vec<usize>), CoreError> {
-        let selected = self.0.snapshot.parent_rows(edge, keys, columns)?;
+        let selected = self.0.snapshot.keyed_rows(&table.name, keys, columns)?;
         Ok((selected.rows, selected.batch))
     }
     pub(super) fn linked(

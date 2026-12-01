@@ -612,18 +612,15 @@ def test_a_database_source_follows_the_route(aggregate, route):
     assert rows(labels) == rows(context_labels(query, route))
 
 
-def test_a_key_repeated_in_a_middle_table_is_refused_not_counted_twice():
-    """Two rows of orders hold one key: every detail of that order would be
-    reached twice."""
+def test_a_key_repeated_in_a_middle_table_counts_each_row_once():
+    """Two rows of orders hold one key, so every detail of that order is
+    reached twice; each row counts once per entity (owner, 1 Dec;
+    `routes-in-any-direction.md`), so the labels are those without the
+    repeat."""
     repeated = pd.concat([orders(), orders().iloc[[0]]], ignore_index=True)
-    with pytest.raises(StructuredDataError) as raised:
-        source_labels(
-            'PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid',
-            duckdb_schema(TWO_HOPS, orders=repeated),
-        )
-    message = str(raised.value)
-    assert raised.value.code == 'INVALID_REQUEST', message
-    assert 'orders.oid is not unique' in message, message
+    query = 'PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid'
+    labels = source_labels(query, duckdb_schema(TWO_HOPS, orders=repeated))
+    assert labels.label.tolist() == expected(labels, TWO_HOPS, 'SUM')
 
 
 def test_a_database_source_measures_coverage_with_its_key_counts():

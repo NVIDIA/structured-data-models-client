@@ -102,32 +102,55 @@ pub struct RouteChoice {
     pub routes: Vec<Route>,
 }
 
-/// One route of a [`RouteChoice`], as the validated query carries it.
+/// One route of a [`RouteChoice`], as the validated query carries it: its
+/// links in the order walked from the aggregated table, and whether each
+/// is walked up, from the table its column is in to the table it points at
+/// (`routes-in-any-direction.md`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Route {
-    /// The links up from the aggregated table, in order, to the entity's
-    /// table or to the parent the two share.
     pub links: Vec<Link>,
-    /// The links up from the entity's table to the shared parent, in
-    /// order; empty for a route going only upward.
-    pub entity_links: Vec<Link>,
+    pub up: Vec<bool>,
 }
 
 impl Route {
     /// How many links the whole route follows.
     pub fn len(&self) -> usize {
-        self.links.len() + self.entity_links.len()
+        self.links.len()
     }
 
     /// Whether the route follows no link.
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.links.is_empty()
     }
 
-    /// The parent the two sides meet at; none for a route going only
-    /// upward.
+    /// How many steps the route takes, a pass through a table of values,
+    /// up into it and straight down out of it, counted as one, as the
+    /// validator counts it.
+    pub fn steps_len(&self) -> usize {
+        let mut steps = 0;
+        let mut at = 0;
+        while at < self.links.len() {
+            let through = self.up[at]
+                && is_value_table(&self.links[at].to.table)
+                && self.up.get(at + 1) == Some(&false)
+                && self.links[at + 1].to.table == self.links[at].to.table;
+            steps += 1;
+            at += if through { 2 } else { 1 };
+        }
+        steps
+    }
+
+    /// Whether the route walks any link down.
+    pub fn turns(&self) -> bool {
+        self.up.iter().any(|up| !up)
+    }
+
+    /// The parent the aggregated rows and the entity's share, for a route
+    /// going up then down; none otherwise.
     pub fn shared_parent(&self) -> Option<&str> {
-        self.entity_links.last().map(|l| l.to.table.as_str())
+        let turn = self.up.iter().position(|up| !up)?;
+        let shaped = turn > 0 && self.up[turn..].iter().all(|up| !up);
+        shaped.then(|| self.links[turn].to.table.as_str())
     }
 }
 
@@ -829,44 +852,38 @@ fn routes(
     .flatten()
     {
         walk(part, &mut |node| {
-            let NodeKind::Aggregation {
-                route,
-                entity_route,
-                ..
-            } = &node.kind
-            else {
+            let NodeKind::Aggregation { route, target, .. } = &node.kind else {
                 return;
             };
-            let Some(first) = route.first() else {
+            if route.is_empty() {
+                return;
+            }
+            // The aggregated table, and the entity's: where the route,
+            // walked from it, ends.
+            let Some(aggregated) = aggregated_table(target) else {
                 return;
             };
-            // The entity's table: where the entity's side of the route
-            // starts, or else where the route ends.
-            let Some(entity) = entity_route
-                .first()
-                .map(|l| &l.from.table)
-                .or_else(|| route.last().map(|l| &l.to.table))
-            else {
-                return;
-            };
-            let (found, followed) = joins.entity_routes(&first.from.table, entity);
+            let entity = route_end(aggregated, route);
+            let (found, followed) = joins.entity_routes(aggregated, &entity);
             used |= followed == Followed::Named;
             if let (Some(named), Followed::NotFollowed) = (query.link.as_ref(), followed) {
                 let warning = link_warning(Sentence::RouteLinkNotFollowed, named)
-                    .with_field("aggregated", Detail::text(&first.from.table));
+                    .with_field("aggregated", Detail::text(aggregated));
                 if !warnings.contains(&warning) {
                     warnings.push(warning);
                 }
             }
-            if found.len() < 2 && found.iter().all(|r| r.shared_parent().is_none()) {
+            // A route that walks a link down is always said, as is a
+            // choice among several.
+            if found.len() < 2 && found.iter().all(|r| r.up.iter().all(|up| *up)) {
                 return;
             }
             let choice = RouteChoice {
                 routes: found
                     .iter()
                     .map(|r| Route {
-                        links: r.target_side.iter().map(link).collect(),
-                        entity_links: r.entity_side.iter().map(link).collect(),
+                        links: r.links.iter().map(link).collect(),
+                        up: r.up.clone(),
                     })
                     .collect(),
             };
@@ -882,6 +899,47 @@ fn routes(
         warnings.push(link_warning(Sentence::RouteLinkNotUsed, named));
     }
     (choices, warnings)
+}
+
+/// The table an aggregation's rows are of: its column's, or the column a
+/// filter of it chooses rows of.
+fn aggregated_table(target: &PqlNode) -> Option<&str> {
+    match &target.kind {
+        NodeKind::Column { column } => Some(column.table.as_str()),
+        NodeKind::Filter { target, .. } => aggregated_table(target),
+        _ => None,
+    }
+}
+
+/// The table `route` ends at, walked from `start`: a link leaving the
+/// table reached is walked up, one arriving at it down.
+pub(crate) fn route_end(start: &str, route: &[Link]) -> String {
+    let mut at = start.to_string();
+    for link in route {
+        at = if link.from.table == at {
+            link.to.table.clone()
+        } else {
+            link.from.table.clone()
+        };
+    }
+    at
+}
+
+/// Whether each link of `route` is walked up, walked from `start`.
+pub(crate) fn route_directions(start: &str, route: &[Link]) -> Vec<bool> {
+    let mut at = start.to_string();
+    route
+        .iter()
+        .map(|link| {
+            let up = link.from.table == at;
+            at = if up {
+                link.to.table.clone()
+            } else {
+                link.from.table.clone()
+            };
+            up
+        })
+        .collect()
 }
 
 /// The warning `sentence` that the link the entity names, `named`, is not
@@ -1131,7 +1189,6 @@ fn node(n: &NodeRef) -> Result<PqlNode, CoreError> {
             aggr,
             aggr_time_range,
             route,
-            entity_route,
             time_col,
         } => NodeKind::Aggregation {
             aggregation: aggregation(*aggr),
@@ -1141,7 +1198,6 @@ fn node(n: &NodeRef) -> Result<PqlNode, CoreError> {
                 .map(|r| window(&r.borrow()))
                 .transpose()?,
             route: route.iter().map(link).collect(),
-            entity_route: entity_route.iter().map(link).collect(),
             time_column: time_col.as_ref().map(column_ref),
         },
         Kind::Join {
@@ -1239,12 +1295,8 @@ pub fn features(query: &ValidatedQuery, schema: &QuerySchema) -> QueryFeatures {
             }
             NodeKind::Join { .. } => follows_foreign_key = true,
             // The tables a route passes through are read too.
-            NodeKind::Aggregation {
-                route,
-                entity_route,
-                ..
-            } => {
-                for link in route.iter().chain(entity_route) {
+            NodeKind::Aggregation { route, .. } => {
+                for link in route {
                     tables.insert(link.from.table.clone());
                     tables.insert(link.to.table.clone());
                 }

@@ -280,7 +280,7 @@ pub(crate) async fn extract(
     if asked
         .every_windowed()
         .iter()
-        .any(|w| w.route.len() > 1 || !w.entity_route.is_empty())
+        .any(|w| w.route.len() > 1 || w.up.iter().any(|up| !up))
     {
         return Err(not_yet("labels_along_a_chain"));
     }

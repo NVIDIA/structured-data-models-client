@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use crate::ops::{ColumnRef, Dtype, Span, Stype};
 
 /// The version of the validated-query format this build writes.
-pub const VALIDATED_QUERY_VERSION: u32 = 6;
+pub const VALIDATED_QUERY_VERSION: u32 = 7;
 
 /// A query PQL accepted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -165,17 +165,12 @@ pub enum NodeKind {
         target: Box<PqlNode>,
         /// The window the query wrote, in the unit validation left it in.
         window: Option<Window>,
-        /// The links the aggregated rows follow up to the entity's table,
-        /// in order: the first leaves the aggregated table, the last
-        /// reaches the entity's, or the parent the two share where
-        /// `entity_route` is not empty. Empty where the aggregation is not
-        /// joined.
+        /// The links the aggregated rows follow to the entity's table, in
+        /// the order walked from the aggregated table: each walked up,
+        /// where it leaves the table reached, or down, where it arrives at
+        /// it (`routes-in-any-direction.md`). Empty where the aggregation
+        /// is not joined.
         route: Vec<Link>,
-        /// The links the entity's rows follow up to the parent they share
-        /// with the aggregated rows, in order: the first leaves the
-        /// entity's table, the last reaches the parent `route` reaches.
-        /// Empty where `route` reaches the entity's table itself.
-        entity_route: Vec<Link>,
         /// The time column of the aggregated table, for a windowed
         /// aggregation.
         time_column: Option<ColumnRef>,

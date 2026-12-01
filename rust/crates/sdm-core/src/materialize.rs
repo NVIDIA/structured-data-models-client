@@ -390,14 +390,13 @@ struct Windowed {
     aggregation: Option<labels::Aggregation>,
     /// The aggregated table, and its column; none for the table's `*`.
     table: String,
-    /// The links its rows follow up to the entity's table, or to the
-    /// parent they share with the entity's rows, as the query's
-    /// validation found them, the first leaving the aggregated table.
+    /// The links its rows follow to the entity's table, as the query's
+    /// validation found them, in the order walked from the aggregated
+    /// table (`routes-in-any-direction.md`).
     route: Vec<Edge>,
-    /// The links the entity's rows follow up to the parent they share
-    /// with the aggregated rows, the first leaving the entity's table;
-    /// empty where `route` reaches the entity's table itself.
-    entity_route: Vec<Edge>,
+    /// Whether each link of `route` is walked up, from the table its
+    /// column is in to the table it points at.
+    up: Vec<bool>,
     column: Option<String>,
     /// The condition choosing the rows aggregated (`WHERE`), over the
     /// table's columns: a [`Shape`] whose columns are the table's.
@@ -647,7 +646,6 @@ fn shape(node: &PqlNode, entity_table: &str) -> Result<Shape, CoreError> {
             target,
             window,
             route,
-            entity_route,
             ..
         } => {
             let aggregation = match aggregation {
@@ -677,11 +675,12 @@ fn shape(node: &PqlNode, entity_table: &str) -> Result<Shape, CoreError> {
                 ),
             };
             let window = window.ok_or_else(|| unvalidated("an aggregation with no window"))?;
+            let (route, up) = steps(route, &column.table, entity_table)?;
             Ok(Shape::Aggregated(Windowed {
                 aggregation: Some(aggregation),
                 table: column.table.clone(),
-                route: edges(route, &column.table)?,
-                entity_route: entity_edges(entity_route, entity_table)?,
+                route,
+                up,
                 column: (column.column != "*").then(|| column.column.clone()),
                 filter,
                 start: window.start.map(|start| Offset::of(start, window.unit)),
@@ -706,13 +705,16 @@ fn target_shape(node: &PqlNode, entity: &str) -> Result<Shape, CoreError> {
         target,
         window,
         route,
-        entity_route,
         ..
     } = &node.kind
     {
-        // A list of the rows a chain of links, or a shared parent, reaches
-        // is not one this build gathers.
-        if route.len() > 1 || !entity_route.is_empty() {
+        // A list of the rows a chain of links, or a route walking a link
+        // down, reaches is not one this build gathers.
+        if route.len() > 1
+            || route
+                .first()
+                .is_some_and(|l| l.from.table != column_table(target))
+        {
             return Err(not_yet("list_target_along_a_chain"));
         }
         let (column, filter) = match &target.kind {
@@ -732,11 +734,12 @@ fn target_shape(node: &PqlNode, entity: &str) -> Result<Shape, CoreError> {
             ),
         };
         let window = window.ok_or_else(|| unvalidated("link target without a window"))?;
+        let (route, up) = steps(route, &column.table, entity)?;
         return Ok(Shape::Links(Windowed {
             aggregation: None,
             table: column.table.clone(),
-            route: edges(route, &column.table)?,
-            entity_route: Vec::new(),
+            route,
+            up,
             column: Some(column.column.clone()),
             filter,
             start: window.start.map(|start| Offset::of(start, window.unit)),
@@ -746,38 +749,54 @@ fn target_shape(node: &PqlNode, entity: &str) -> Result<Shape, CoreError> {
     shape(node, entity)
 }
 
-/// An aggregation's route as the graph's edges, from `table`, the
-/// aggregated table, up: each link leaving the table the one before it
-/// reached.
-fn edges(route: &[sdm_contract::pql::Link], table: &str) -> Result<Vec<Edge>, CoreError> {
-    let out = entity_edges(route, table)?;
-    if out.is_empty() {
+/// An aggregation's route as the graph's edges, in the order walked from
+/// `table`, the aggregated table, and whether each is walked up: a link
+/// leaving the table reached is walked up, one arriving at it down. The
+/// route must join the links in turn and end at `entity_table`.
+fn steps(
+    route: &[sdm_contract::pql::Link],
+    table: &str,
+    entity_table: &str,
+) -> Result<(Vec<Edge>, Vec<bool>), CoreError> {
+    if route.is_empty() {
         return Err(unvalidated(
             "an aggregation joined to the entity by no link",
         ));
     }
-    Ok(out)
-}
-
-/// A route's links as the graph's edges, from `table` up: each link
-/// leaving the table the one before it reached. The entity's side of a
-/// route through a shared parent, from the entity's table; empty for a
-/// route going only upward.
-fn entity_edges(route: &[sdm_contract::pql::Link], table: &str) -> Result<Vec<Edge>, CoreError> {
+    let up = crate::pql::route_directions(table, route);
     let mut at = table;
-    let mut out = Vec::with_capacity(route.len());
-    for link in route {
-        if link.from.table != at {
+    let mut edges = Vec::with_capacity(route.len());
+    for (link, &up) in route.iter().zip(&up) {
+        let (from, to) = if up {
+            (&link.from.table, &link.to.table)
+        } else {
+            (&link.to.table, &link.from.table)
+        };
+        if from != at {
             return Err(unvalidated("a route whose links do not join"));
         }
-        out.push(Edge {
+        edges.push(Edge {
             src: link.from.table.clone(),
             fkey: link.from.column.clone(),
             dst: link.to.table.clone(),
         });
-        at = &link.to.table;
+        at = to;
     }
-    Ok(out)
+    if at != entity_table {
+        return Err(unvalidated(
+            "a route that does not reach the entity's table",
+        ));
+    }
+    Ok((edges, up))
+}
+
+/// The table a target's column is of.
+fn column_table(node: &PqlNode) -> &str {
+    match &node.kind {
+        NodeKind::Column { column } => &column.table,
+        NodeKind::Filter { target, .. } => column_table(target),
+        _ => "",
+    }
 }
 
 /// A filter's column: one of the aggregated table's, the validation
@@ -3412,9 +3431,9 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     }
     let shared_warnings =
         routes::choose(asker, frames.as_ref(), &graph, &mut asked, &route_choices).await?;
-    // For each route through a shared parent, by its entity's side, how
-    // many of the entities the last draw labelled reach no parent.
-    let mut unreached_entities: BTreeMap<Vec<Edge>, usize> = BTreeMap::new();
+    // For each route through a shared parent, how many of the entities the
+    // last draw labelled reach no parent.
+    let mut unreached_entities: BTreeMap<RouteKey, usize> = BTreeMap::new();
     if let Some(frame) = &frames
         && asked.task == Task::Regression
         && let Shape::Column(column) = &asked.target
@@ -3927,11 +3946,11 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         };
         let fetched = labelling.read(&labelled_fetches).await?;
         for (key, rows) in &fetched {
-            if !key.1.is_empty() {
+            if key.1.iter().any(|up| !up) {
                 let unreached: Vec<usize> =
                     rows.unreached.iter().map(|&e| examples.index[e]).collect();
                 let (distinct, _) = distinct_keys(&take(&entity_key, &unreached)?)?;
-                unreached_entities.insert(key.1.clone(), distinct.len());
+                unreached_entities.insert(key.clone(), distinct.len());
             }
         }
 
@@ -3983,10 +4002,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // Each route through a shared parent said, with how many of the
     // entities labelled reach no parent.
     for pending in shared_warnings {
-        let unreached = unreached_entities
-            .get(&pending.entity_route)
-            .copied()
-            .unwrap_or(0);
+        let unreached = unreached_entities.get(&pending.route).copied().unwrap_or(0);
         asker.warn(pending.said(unreached));
     }
     let gathered = labelled_rows.len().min(context_examples);
@@ -5029,54 +5045,47 @@ async fn empty_sample(
 
 /// One aggregated table's read of the rows the target's aggregations of it
 /// along one route take (`_by_time`): the links by which its rows reach
-/// the entity table, the first leaving the aggregated table and the last
-/// reaching the entity's, the window its rows are read over from each
-/// example's anchor, pooled over those aggregations, and the columns they
-/// and their filters read, with the table's time column.
+/// the entity table, in the order walked from the aggregated table, and
+/// whether each is walked up; the tables the route passes, the aggregated
+/// table first and the entity's last; the window its rows are read over
+/// from each example's anchor, pooled over those aggregations; and the
+/// columns they and their filters read, with the table's time column.
 pub(crate) struct Fetch<'g> {
     table: &'g Table,
     route: Vec<Edge>,
-    /// The table each link past the first leaves, in the route's order:
-    /// the tables between the aggregated table and the entity's.
-    middle: Vec<&'g Table>,
-    /// Where the route meets the entity's rows at a shared parent: the
-    /// links up from the entity's table to it, each with the table it
-    /// leaves, and the parent; none for a route going only upward.
-    shared: Option<SharedParent<'g>>,
+    up: Vec<bool>,
+    tables: Vec<&'g Table>,
     /// The pooled window; no start where one of its windows has none.
     start: Option<Offset>,
     end: Offset,
     columns: BTreeSet<String>,
 }
 
-/// The entity's side of a route that meets the aggregated rows at a shared
-/// parent: the links up from the entity's table, each with the table it
-/// leaves, the first the entity's, and the parent they reach.
-pub(crate) struct SharedParent<'g> {
-    route: Vec<(Edge, &'g Table)>,
-    parent: &'g Table,
-}
-
-/// What the rows read along a route are kept by: the route up from the
-/// aggregated table, and the entity's side of it where the two meet at a
-/// shared parent.
-type RouteKey = (Vec<Edge>, Vec<Edge>);
+/// What the rows read along a route are kept by: the route's links, in
+/// the order walked from the aggregated table, and their directions.
+type RouteKey = (Vec<Edge>, Vec<bool>);
 
 impl Windowed {
     fn key(&self) -> RouteKey {
-        (self.route.clone(), self.entity_route.clone())
+        (self.route.clone(), self.up.clone())
     }
 }
 
 impl Fetch<'_> {
     fn key(&self) -> RouteKey {
-        (
-            self.route.clone(),
-            self.shared
-                .iter()
-                .flat_map(|s| s.route.iter().map(|(e, _)| e.clone()))
-                .collect(),
-        )
+        (self.route.clone(), self.up.clone())
+    }
+
+    /// The column a step of the route joins on at the table on its
+    /// aggregated side (`near`) or on its entity's side: a link's own
+    /// column at its child, the key it points at at its parent.
+    fn joined(&self, step: usize, near: bool) -> Result<String, CoreError> {
+        let child_side = self.up[step] == near;
+        if child_side {
+            Ok(self.route[step].fkey.clone())
+        } else {
+            graph_key(self.tables[if near { step } else { step + 1 }])
+        }
     }
 }
 
@@ -5094,22 +5103,24 @@ fn fetches<'g>(
 ) -> Result<Vec<Fetch<'g>>, CoreError> {
     let mut out: Vec<Fetch<'g>> = Vec::new();
     for windowed in windows {
-        // The table the aggregated rows' route ends at: the entity's, or
-        // the parent the entity's own route reaches.
-        let ends_at = match windowed.entity_route.last() {
-            Some(last) => windowed
-                .entity_route
-                .first()
-                .is_some_and(|e| e.src == entity_table)
-                .then_some(last.dst.as_str()),
-            None => Some(entity_table),
-        };
-        let joined = ends_at.is_some_and(|end| windowed.route.last().is_some_and(|e| e.dst == end))
-            && windowed
-                .route
-                .iter()
-                .chain(&windowed.entity_route)
-                .all(|e| graph.edges.contains(e));
+        // The route joins its links in turn from the aggregated table and
+        // ends at the entity's, every link an edge of the graph.
+        let mut tables = vec![windowed.table.as_str()];
+        for (edge, &up) in windowed.route.iter().zip(&windowed.up) {
+            let (from, to) = if up {
+                (&edge.src, &edge.dst)
+            } else {
+                (&edge.dst, &edge.src)
+            };
+            if tables.last() != Some(&from.as_str()) {
+                tables.clear();
+                break;
+            }
+            tables.push(to);
+        }
+        let joined = tables.last() == Some(&entity_table)
+            && windowed.route.len() == windowed.up.len()
+            && windowed.route.iter().all(|e| graph.edges.contains(e));
         if !joined {
             return Err(invalid(
                 Sentence::NoUniqueForeignKey,
@@ -5142,35 +5153,19 @@ fn fetches<'g>(
                         .clone()
                         .ok_or_else(|| internal("the aggregated table has no time column"))?,
                 );
-                let middle = route[1..]
+                let tables = tables
                     .iter()
-                    .map(|e| {
+                    .map(|name| {
                         graph
-                            .table(&e.src)
+                            .table(name)
                             .ok_or_else(|| internal("a table of a route is not in the graph"))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                let in_graph = |name: &str| {
-                    graph
-                        .table(name)
-                        .ok_or_else(|| internal("a table of a route is not in the graph"))
-                };
-                let shared = match windowed.entity_route.last() {
-                    None => None,
-                    Some(last) => Some(SharedParent {
-                        route: windowed
-                            .entity_route
-                            .iter()
-                            .map(|e| Ok((e.clone(), in_graph(&e.src)?)))
-                            .collect::<Result<Vec<_>, CoreError>>()?,
-                        parent: in_graph(&last.dst)?,
-                    }),
-                };
                 out.push(Fetch {
                     table,
                     route,
-                    middle,
-                    shared,
+                    up: windowed.up.clone(),
+                    tables,
                     start: windowed.start,
                     end: windowed.end,
                     columns,
@@ -5429,161 +5424,220 @@ async fn fetch_rows(
     starts: Option<Vec<i64>>,
     ends: Vec<i64>,
 ) -> Result<Fetched, CoreError> {
-    let Some(shared) = &fetch.shared else {
-        return fetch_down(asker, times, fetch, keys, starts, ends).await;
-    };
-    let parents = climb(asker, times, shared, &keys).await?;
-    let (distinct, which) = distinct_keys(&parents)?;
-    // One seed for each parent and window, and the examples it is for.
-    let mut seed_of: BTreeMap<(usize, Option<i64>, i64), usize> = BTreeMap::new();
-    let mut seed_parents = Vec::new();
+    // The distinct entities, and which each example is.
+    let (entities, of_example) = distinct_keys(&keys)?;
+    let walked = walk(asker, times, fetch, &entities).await?;
+    // One seed for each key the route reaches at the aggregated table,
+    // read once over the widest window any of its examples asks.
+    let mut examples_of: Vec<Vec<usize>> = vec![Vec::new(); entities.len()];
+    for (example, entity) in of_example.iter().enumerate() {
+        if let Some(entity) = entity {
+            examples_of[*entity].push(example);
+        }
+    }
+    let mut seed_examples: Vec<Vec<usize>> = vec![Vec::new(); walked.keys.len()];
+    for &(entity, key) in &walked.pairs {
+        seed_examples[key].extend(&examples_of[entity]);
+    }
+    let mut seeds = Vec::new();
     let mut seed_starts = Vec::new();
     let mut seed_ends = Vec::new();
-    let mut examples_of: Vec<Vec<usize>> = Vec::new();
-    let mut unreached = Vec::new();
-    for (example, parent) in which.iter().enumerate() {
-        let Some(parent) = *parent else {
-            unreached.push(example);
+    let mut kept: Vec<&Vec<usize>> = Vec::new();
+    for (key, examples) in seed_examples.iter().enumerate() {
+        if examples.is_empty() {
             continue;
-        };
-        let start = starts.as_ref().map(|starts| starts[example]);
-        let seed = *seed_of
-            .entry((parent, start, ends[example]))
-            .or_insert_with(|| {
-                seed_parents.push(parent);
-                seed_starts.extend(start);
-                seed_ends.push(ends[example]);
-                examples_of.push(Vec::new());
-                examples_of.len() - 1
-            });
-        examples_of[seed].push(example);
+        }
+        seeds.push(key);
+        if let Some(starts) = &starts {
+            seed_starts.push(
+                examples
+                    .iter()
+                    .map(|&e| starts[e])
+                    .min()
+                    .unwrap_or(i64::MIN),
+            );
+        }
+        seed_ends.push(examples.iter().map(|&e| ends[e]).max().unwrap_or(i64::MIN));
+        kept.push(examples);
     }
-    let down = fetch_down(
+    let mut unreached: Vec<usize> = Vec::new();
+    for (example, entity) in of_example.iter().enumerate() {
+        if entity.is_none_or(|e| walked.unreached[e]) {
+            unreached.push(example);
+        }
+    }
+    let read = windowed_rows(
         asker,
         times,
         fetch,
-        take(&distinct, &seed_parents)?,
+        take(&walked.keys, &seeds)?,
         starts.is_some().then_some(seed_starts),
         seed_ends,
     )
     .await?;
+    // Each row read, for each example of its seed whose own window holds it.
     let mut rows = Vec::new();
     let mut batch = Vec::new();
-    for (row, &seed) in down.batch.iter().enumerate() {
-        for &example in &examples_of[seed] {
-            rows.push(row);
-            batch.push(example);
+    for (row, &seed) in read.batch.iter().enumerate() {
+        let Some(at) = read.times[row] else {
+            continue;
+        };
+        for &example in kept[seed] {
+            let after = starts.as_ref().is_none_or(|starts| at > starts[example]);
+            if after && at <= ends[example] {
+                rows.push(row);
+                batch.push(example);
+            }
         }
     }
     Ok(Fetched {
-        times: rows.iter().map(|&row| down.times[row]).collect(),
-        rows: take_batch(&down.rows, &rows)?,
+        times: rows.iter().map(|&row| read.times[row]).collect(),
+        rows: take_batch(&read.rows, &rows)?,
         batch,
         unreached,
     })
 }
 
-/// The key of the shared parent each of `keys`, keys of the entity's
-/// table, reaches up `shared`'s links: one unwindowed step per link, once
-/// for each distinct key, whatever the time of a row; null where a key, or
-/// a foreign key on the way, is null or names no row. A key held by more
-/// than one row of a table on the way is refused as any repeated key.
-async fn climb(
+/// The keys of the aggregated table's joining column that `fetch`'s route
+/// reaches from each entity, walked from the entity's table toward the
+/// aggregated one with no window, whatever the time of a row on the way.
+struct Walked {
+    /// The distinct keys reached, of the column the aggregated table is
+    /// read by.
+    keys: ArrayRef,
+    /// Each (entity, key) pair, once.
+    pairs: Vec<(usize, usize)>,
+    /// Whether each entity has no label: its own leading steps, read from
+    /// its side, go up to a parent, and break on a null or dangling link.
+    unreached: Vec<bool>,
+}
+
+/// `fetch`'s route walked from `entities`, distinct keys of the entity's
+/// table, to the aggregated table: one unwindowed read per table on the
+/// way, once for each distinct key, keeping each (entity, key) pair once
+/// (`routes-in-any-direction.md`, points 5 and 6). A step walked up from
+/// the aggregated side reads the rows of its child whose link names the
+/// keys held; one walked down reads the parent's rows those keys name. A
+/// table of values costs no read: its key is the value held. A null at
+/// any step reaches nothing.
+async fn walk(
     asker: &Asker,
     times: &Times,
-    shared: &SharedParent<'_>,
-    keys: &ArrayRef,
-) -> Result<ArrayRef, CoreError> {
-    let (mut current, mut at) = distinct_keys(keys)?;
-    let last = shared.route.len().saturating_sub(1);
-    for (step, (edge, table)) in shared.route.iter().enumerate() {
-        let key = table
-            .primary_key
-            .clone()
-            .ok_or_else(|| internal("a table of a route has no key"))?;
-        // Each row reached, its key on the way up, and the key it came
-        // from.
-        let (found, batch) = match &times.frames {
-            Some(frames) => {
-                let parent_key = graph_key(if step == last {
-                    shared.parent
-                } else {
-                    shared.route[step + 1].1
-                })?;
-                let (rows, batch) =
-                    frames.parent(edge, &current, std::slice::from_ref(&parent_key))?;
-                (Arc::clone(named(&rows, &parent_key)?), batch)
-            }
-            None => {
-                let rows = keyed_rows(asker, table, &key, &[&key, &edge.fkey], &current).await?;
-                let held = named(&rows, &key)?;
-                let (unique, _) = distinct_keys(held)?;
-                if unique.len() < held.len() {
-                    return Err(repeated_key(table, &key, held, unique.len())?);
-                }
-                let batch = batches(&rows, current.len())?;
-                let found = Arc::clone(named(&rows, &edge.fkey)?);
-                if step < last {
-                    (found, batch)
-                } else {
-                    // Only the parent's keys that name one of its rows,
-                    // read as the parent's key.
-                    let parent_key = graph_key(shared.parent)?;
-                    let (named_keys, of_row) = distinct_keys(&found)?;
-                    let parents = keyed_rows(
-                        asker,
-                        shared.parent,
-                        &parent_key,
-                        &[&parent_key],
-                        &named_keys,
-                    )
-                    .await?;
-                    let held = named(&parents, &parent_key)?;
-                    let (unique, _) = distinct_keys(held)?;
-                    if unique.len() < held.len() {
-                        return Err(repeated_key(
-                            shared.parent,
-                            &parent_key,
-                            held,
-                            unique.len(),
-                        )?);
-                    }
-                    let mut parent_row = vec![None; named_keys.len()];
-                    for (row, &named) in batches(&parents, named_keys.len())?.iter().enumerate() {
-                        parent_row[named] = Some(row);
-                    }
-                    let mut kept = Vec::new();
-                    let mut kept_batch = Vec::new();
-                    for (row, named) in of_row.iter().enumerate() {
-                        if let Some(&Some(parent)) = named.map(|n| &parent_row[n]) {
-                            kept.push(parent);
-                            kept_batch.push(batch[row]);
-                        }
-                    }
-                    (take(held, &kept)?, kept_batch)
-                }
-            }
-        };
-        // The row each key of `current` reaches, where it reaches one.
-        let mut next: Vec<Option<usize>> = vec![None; current.len()];
-        for (row, &from) in batch.iter().enumerate() {
-            if found.is_valid(row) {
-                next[from] = Some(row);
-            }
+    fetch: &Fetch<'_>,
+    entities: &ArrayRef,
+) -> Result<Walked, CoreError> {
+    let last = fetch.route.len() - 1;
+    // The keys held at the table each step reaches, of the column the step
+    // joins on there, and the (entity, key) pairs.
+    let mut current = Arc::clone(entities);
+    let mut pairs: Vec<(usize, usize)> = (0..entities.len()).map(|e| (e, e)).collect();
+    let mut unreached = vec![false; entities.len()];
+    // At the entity's table, the column the last step joins on: its key,
+    // or, where the step arrives down a link the entity's table holds,
+    // that link's column, read from the entity's rows.
+    let at_entity = fetch.joined(last, false)?;
+    let entity_table = fetch.tables[last + 1];
+    if at_entity != graph_key(entity_table)? {
+        let (found, of) = step_rows(asker, times, entity_table, None, &current, &at_entity).await?;
+        (current, pairs) = paired(&pairs, &found, &of)?;
+        // The entity's own link is null: it reaches no parent.
+        let mut reached = vec![false; entities.len()];
+        for &(entity, _) in &pairs {
+            reached[entity] = true;
         }
-        let (distinct, which) = distinct_keys(&found)?;
-        for slot in &mut at {
-            *slot = slot.and_then(|from| next[from]).and_then(|row| which[row]);
+        for (entity, flag) in unreached.iter_mut().enumerate() {
+            *flag |= !reached[entity];
         }
-        current = distinct;
     }
-    let indices = UInt32Array::from(
-        at.iter()
-            .map(|slot| slot.map(|i| i as u32))
-            .collect::<Vec<_>>(),
-    );
-    arrow_select::take::take(current.as_ref(), &indices, None)
-        .map_err(|_| internal("rows could not be taken"))
+    // Leading steps walked up to a parent from the entity's side.
+    let mut climbing = true;
+    for step in (1..=last).rev() {
+        let table = fetch.tables[step];
+        let next = fetch.joined(step - 1, false)?;
+        // From the entity's side, a step walked up from the aggregated
+        // side goes down to its child, one walked down goes up to its parent.
+        let to_child = fetch.up[step];
+        climbing &= !to_child;
+        let (found, of) = if sdm_pql::validator::values::is_value_table(&table.name) {
+            // A table of values: the value held is its key, and the only
+            // column a step joins on there.
+            (Arc::clone(&current), (0..current.len()).map(Some).collect())
+        } else {
+            let by = if to_child {
+                Some(&fetch.route[step])
+            } else {
+                None
+            };
+            step_rows(asker, times, table, by, &current, &next).await?
+        };
+        (current, pairs) = paired(&pairs, &found, &of)?;
+        if climbing {
+            let mut reached = vec![false; entities.len()];
+            for &(entity, _) in &pairs {
+                reached[entity] = true;
+            }
+            for (entity, flag) in unreached.iter_mut().enumerate() {
+                *flag |= !reached[entity];
+            }
+        }
+    }
+    Ok(Walked {
+        keys: current,
+        pairs,
+        unreached,
+    })
+}
+
+/// The value of `column` of each row of `table` the keys held reach, and,
+/// for each, the position of its key: the rows whose link `by` names one of
+/// `keys` (a step down to a child), or, with none, the rows keyed by them
+/// (a step up to a parent). A key naming no row reaches nothing.
+async fn step_rows(
+    asker: &Asker,
+    times: &Times,
+    table: &Table,
+    by: Option<&Edge>,
+    keys: &ArrayRef,
+    column: &str,
+) -> Result<(ArrayRef, Vec<Option<usize>>), CoreError> {
+    let columns = vec![column.to_owned()];
+    let (rows, batch) = match (&times.frames, by) {
+        (Some(frames), Some(edge)) => frames.linked(edge, keys, &columns)?,
+        (Some(frames), None) => frames.keyed(table, keys, &columns)?,
+        (None, by) => {
+            let key = graph_key(table)?;
+            let joined = by.map_or(key.as_str(), |edge| edge.fkey.as_str());
+            let rows = keyed_rows(asker, table, joined, &[column], keys).await?;
+            let batch = batches(&rows, keys.len())?;
+            (rows, batch)
+        }
+    };
+    let found = Arc::clone(named(&rows, column)?);
+    Ok((found, batch.into_iter().map(Some).collect()))
+}
+
+/// The pairs `pairs` reach through a step: each (entity, key) to each value
+/// found for that key, `of` giving the key each value was found for; the
+/// distinct values, nulls dropped, and the pairs over them, each once.
+fn paired(
+    pairs: &[(usize, usize)],
+    found: &ArrayRef,
+    of: &[Option<usize>],
+) -> Result<(ArrayRef, Vec<(usize, usize)>), CoreError> {
+    let (distinct, which) = distinct_keys(found)?;
+    let mut by_key: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (row, key) in of.iter().enumerate() {
+        if let (Some(key), Some(value)) = (key, which[row]) {
+            by_key.entry(*key).or_default().push(value);
+        }
+    }
+    let mut next = BTreeSet::new();
+    for &(entity, key) in pairs {
+        for &value in by_key.get(&key).into_iter().flatten() {
+            next.insert((entity, value));
+        }
+    }
+    Ok((distinct, next.into_iter().collect()))
 }
 
 /// A table's primary key, which a route's tables all have.
@@ -5620,42 +5674,11 @@ async fn keyed_rows(
     )
 }
 
-/// `fetch`'s rows down its route from `keys`, keys of the table the route
-/// ends at, one per seed: each seed's rows of the aggregated table after
-/// its `starts` and not after its `ends`, each row with its seed's
-/// position. Along one link, one read (`_by_time`, one statement). Along a
-/// chain, the keys each middle table holds for the seeds are read first
-/// ([`reach`]), and the aggregated table's read seeds each seed's window
-/// with every key it reaches.
-async fn fetch_down(
-    asker: &Asker,
-    times: &Times,
-    fetch: &Fetch<'_>,
-    keys: ArrayRef,
-    starts: Option<Vec<i64>>,
-    ends: Vec<i64>,
-) -> Result<Fetched, CoreError> {
-    let (keys, starts, ends, example) = if fetch.route.len() > 1 {
-        let reached = reach(asker, times, fetch, &keys).await?;
-        let starts = starts.map(|starts| reached.example.iter().map(|&e| starts[e]).collect());
-        let ends = reached.example.iter().map(|&e| ends[e]).collect();
-        (reached.keys, starts, ends, Some(reached.example))
-    } else {
-        (keys, starts, ends, None)
-    };
-    let mut fetched = windowed_rows(asker, times, fetch, keys, starts, ends).await?;
-    if let Some(example) = example {
-        for batch in &mut fetched.batch {
-            *batch = example[*batch];
-        }
-    }
-    Ok(fetched)
-}
-
-/// The rows of `fetch`'s aggregated table whose foreign key, the first
-/// link of its route, names one of `keys`, after its seed's `starts`
+/// The rows of `fetch`'s aggregated table whose joining column, by the
+/// route's first step, holds one of `keys`, after its seed's `starts`
 /// (none bounding a window open to the past) and not after its `ends`,
-/// each with its seed's position.
+/// each with its seed's position: the link's own column where the route
+/// leaves the table up, its key where it leaves down (a bridge).
 async fn windowed_rows(
     asker: &Asker,
     times: &Times,
@@ -5677,6 +5700,7 @@ async fn windowed_rows(
     let mut seed_times = vec![(SEED_END, ends)];
     seed_times.extend(starts.map(|starts| (SEED_START, starts)));
     let seeds = sample::seeds(keys, seed_times)?;
+    let joined = fetch.joined(0, true)?;
     let rows = times.read(
         asker,
         table,
@@ -5689,7 +5713,7 @@ async fn windowed_rows(
                         table,
                         sample::by_time(
                             table,
-                            &fetch.route[0].fkey,
+                            &joined,
                             table.ordered(&fetch.columns),
                             key_set(asker, seeds)?,
                             bounded,
@@ -5705,83 +5729,6 @@ async fn windowed_rows(
         batch: batches(&rows, seeds_asked)?,
         times: times_ns(named(&rows, &time_column)?, &time_column)?,
         rows,
-    })
-}
-
-/// The keys of the table the first link of a chain reaches, each for an
-/// example: as many seeds as the examples' entities reach such keys, and
-/// the example each seed is for.
-struct Reached {
-    keys: ArrayRef,
-    example: Vec<usize>,
-}
-
-/// The keys of the table `fetch`'s first link reaches, for each example's
-/// entity (`keys`): its route followed down from the entity's table, one
-/// unwindowed read per middle table, once for each distinct key, whatever
-/// the time of a middle row; the window is the aggregated table's alone.
-/// A null key at any step reaches nothing. A key repeated in a middle table
-/// would count the rows below it twice, and is refused as any repeated key.
-async fn reach(
-    asker: &Asker,
-    times: &Times,
-    fetch: &Fetch<'_>,
-    keys: &ArrayRef,
-) -> Result<Reached, CoreError> {
-    let (mut current, of_example) = distinct_keys(keys)?;
-    let entities = current.len();
-    // The distinct entity each key of `current` is reached from.
-    let mut owner: Vec<usize> = (0..entities).collect();
-    for (edge, table) in fetch.route[1..].iter().zip(&fetch.middle).rev() {
-        let key = table
-            .primary_key
-            .clone()
-            .ok_or_else(|| internal("a middle table of a route has no key"))?;
-        let (rows, batch) = match &times.frames {
-            Some(frames) => frames.linked(edge, &current, std::slice::from_ref(&key))?,
-            None => {
-                let seeds = sample::seeds(Arc::clone(&current), vec![])?;
-                let rows = one_batch(
-                    &ask(
-                        asker,
-                        sample::by_link(
-                            table,
-                            &edge.fkey,
-                            vec![key.clone()],
-                            key_set(asker, seeds)?,
-                        ),
-                    )
-                    .await?,
-                )?;
-                let batch = batches(&rows, current.len())?;
-                (rows, batch)
-            }
-        };
-        let found = named(&rows, &key)?;
-        let valid: Vec<usize> = (0..found.len()).filter(|&r| found.is_valid(r)).collect();
-        let next = take(found, &valid)?;
-        let (unique, _) = distinct_keys(&next)?;
-        if unique.len() < next.len() {
-            return Err(repeated_key(table, &key, &next, unique.len())?);
-        }
-        owner = valid.iter().map(|&r| owner[batch[r]]).collect();
-        current = next;
-    }
-    let mut by_entity: Vec<Vec<usize>> = vec![Vec::new(); entities];
-    for (at, &entity) in owner.iter().enumerate() {
-        by_entity[entity].push(at);
-    }
-    let mut positions = Vec::new();
-    let mut example = Vec::new();
-    for (at, entity) in of_example.iter().enumerate() {
-        if let Some(entity) = entity {
-            positions.extend(&by_entity[*entity]);
-            example.extend(std::iter::repeat_n(at, by_entity[*entity].len()));
-        }
-    }
-    Ok(Reached {
-        keys: take(&current, &positions)?,
-        example,
     })
 }
 
@@ -5810,37 +5757,6 @@ fn distinct_keys(keys: &ArrayRef) -> Result<(ArrayRef, Vec<Option<usize>>), Core
         which.push(Some(index));
     }
     Ok((take(keys, &first)?, which))
-}
-
-/// The refusal of a middle table's key that more than one of the rows a
-/// chain reaches holds, as any key not unique is refused.
-fn repeated_key(
-    table: &Table,
-    key: &str,
-    found: &ArrayRef,
-    distinct: usize,
-) -> Result<CoreError, CoreError> {
-    let (_, which) = distinct_keys(found)?;
-    let mut counts = vec![0_usize; distinct];
-    let mut example = None;
-    for (at, index) in which.iter().enumerate() {
-        if let Some(index) = index {
-            counts[*index] += 1;
-            if counts[*index] == 2 && example.is_none() {
-                example = Some(sdm_engine::keys::named(found.as_ref(), at));
-            }
-        }
-    }
-    Ok(CoreError::new(
-        Sentence::KeyNotUniqueColumn,
-        "a primary key is not unique enough to identify a row",
-    )
-    .with_field("field", Detail::text("primary_keys"))
-    .with_field("table", Detail::text(&table.name))
-    .with_field("column", Detail::text(key))
-    .with_field("rows", count(found.len()))
-    .with_field("repeats", count(found.len() - distinct))
-    .with_field("example", Detail::Scalar(example.unwrap_or(Scalar::Null))))
 }
 
 /// Each of `anchors` moved by `offset`, a time outside what nanoseconds
@@ -6288,7 +6204,7 @@ mod tests {
                     fkey: "user_id".to_owned(),
                     dst: "users".to_owned(),
                 }],
-                entity_route: Vec::new(),
+                up: vec![true],
                 column: None,
                 filter: None,
                 start: Some(Offset::of(0, TimeUnit::Days)),
@@ -6413,7 +6329,6 @@ mod tests {
                 from: column("orders", "user_id"),
                 to: column("users", "user_id"),
             }],
-            entity_route: Vec::new(),
             time_column: Some(column("orders", "ts")),
         })
     }

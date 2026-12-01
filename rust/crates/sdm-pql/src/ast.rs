@@ -243,14 +243,11 @@ pub enum Kind {
         target: NodeRef,
         aggr: AggregationType,
         aggr_time_range: Option<DorRef>,
-        /// The links the aggregated rows follow up to the table the
-        /// aggregation is joined to, or up to the parent they share with
-        /// it, in order; empty until joined.
+        /// The links the aggregated rows follow to the table the
+        /// aggregation is joined to, in the order walked from the
+        /// aggregated table, each up or down (`routes-in-any-direction.md`);
+        /// empty until joined.
         route: Vec<Link>,
-        /// The links the joined table's rows follow up to the parent they
-        /// share with the aggregated rows, in order; empty where `route`
-        /// reaches the joined table itself.
-        entity_route: Vec<Link>,
         time_col: Option<ColumnKey>,
     },
     Join {
@@ -504,7 +501,6 @@ pub fn aggregation(
             aggr,
             aggr_time_range,
             route: Vec::new(),
-            entity_route: Vec::new(),
             time_col: None,
         },
     ))

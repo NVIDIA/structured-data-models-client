@@ -32,22 +32,7 @@ SOURCES = ['frames', 'duckdb']
 #: What the generator found and is not fixed yet, each a predicate over a
 #: case and why. Strict: a case that starts passing fails the run until its
 #: entry is removed, so the list never outlives the fix.
-KNOWN: list[tuple[Any, str]] = [
-    (
-        lambda c: (
-            c.grown.topology.first == 'value' and c.grown.topology.depth > 1
-        ),
-        'route search walks links only upward and through one shared parent: '
-        'a link to a repeated column cannot be a step of a longer route',
-    ),
-    (
-        lambda c: (
-            c.grown.topology.shared and c.grown.topology.entity == 'value'
-        ),
-        'route search walks links only upward and through one shared parent: '
-        'the values of a column of a table reached through a shared parent',
-    ),
-]
+KNOWN: list[tuple[Any, str]] = []
 
 
 def _param(case: Case) -> Any:

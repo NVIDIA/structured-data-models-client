@@ -82,43 +82,48 @@ impl Rule {
     }
 }
 
-/// A route as the graph's edges: up from the aggregated table, and up
-/// from the entity's table where the two meet at a shared parent.
+/// A route as the graph's edges, in the order walked from the aggregated
+/// table, and whether each is walked up.
 fn edges(route: &Route) -> RouteKey {
-    let edges = |links: &[Link]| -> Vec<Edge> {
-        links
-            .iter()
-            .map(|l| Edge {
-                src: l.from.table.clone(),
-                fkey: l.from.column.clone(),
-                dst: l.to.table.clone(),
-            })
-            .collect()
-    };
-    (edges(&route.links), edges(&route.entity_links))
-}
-
-/// A route as a message names it: its tables in order, then the column each
-/// link follows, `details -> orders -> territories (details.oid,
-/// orders.tid)`; one meeting the entity's table at a shared parent goes
-/// back down to it, `transactions -> customers <- cards
-/// (transactions.customer_id, cards.customer_id)`.
-fn route_text(route: &Route) -> String {
-    let mut text: String = route
+    let edges = route
         .links
         .iter()
-        .map(|l| format!("{} -> ", l.from.table))
+        .map(|l| Edge {
+            src: l.from.table.clone(),
+            fkey: l.from.column.clone(),
+            dst: l.to.table.clone(),
+        })
         .collect();
-    if let Some(last) = route.links.last() {
-        text.push_str(&super::values::shown(&last.to.table));
+    (edges, route.up.clone())
+}
+
+/// The table a route starts at: the aggregated table.
+fn start(route: &Route) -> &str {
+    match (route.links.first(), route.up.first()) {
+        (Some(link), Some(false)) => &link.to.table,
+        (Some(link), _) => &link.from.table,
+        _ => "",
     }
-    for link in route.entity_links.iter().rev() {
-        text.push_str(&format!(" <- {}", link.from.table));
+}
+
+/// A route as a message names it: its tables in the order walked, each
+/// link up (`->`) or down (`<-`), then the column each link follows,
+/// `details -> orders -> territories (details.oid, orders.tid)`;
+/// `transactions -> customers <- cards (transactions.customer_id,
+/// cards.customer_id)`; `sales <- sale_promotions -> promotions
+/// (sale_promotions.sale_id, sale_promotions.promotion_id)`.
+fn route_text(route: &Route) -> String {
+    let mut text = super::values::shown(start(route));
+    for (link, up) in route.links.iter().zip(&route.up) {
+        if *up {
+            text.push_str(&format!(" -> {}", super::values::shown(&link.to.table)));
+        } else {
+            text.push_str(&format!(" <- {}", super::values::shown(&link.from.table)));
+        }
     }
     let columns: Vec<String> = route
         .links
         .iter()
-        .chain(route.entity_links.iter().rev())
         .map(|l| format!("{}.{}", l.from.table, l.from.column))
         .collect();
     format!("{text} ({})", columns.join(", "))
@@ -128,16 +133,26 @@ fn role_links(route: &Route) -> usize {
     route
         .links
         .iter()
-        .chain(&route.entity_links)
         .filter(|l| l.from.column != l.to.column)
         .count()
+}
+
+/// The links of `route` it walks up, which coverage is read over: a link
+/// walked down says nothing of how many rows reach the entity.
+fn up_links(route: &Route) -> impl Iterator<Item = &Link> {
+    route
+        .links
+        .iter()
+        .zip(&route.up)
+        .filter(|(_, up)| **up)
+        .map(|(link, _)| link)
 }
 
 /// The warning of a route through a shared parent, given once the labels
 /// are read, when how many of the entity's rows reach no parent is known.
 pub(super) struct SharedWarning {
-    /// The entity's side of the route followed, as the graph's edges.
-    pub(super) entity_route: Vec<Edge>,
+    /// The route followed, as the graph's edges and their directions.
+    pub(super) route: RouteKey,
     warning: CoreWarning,
 }
 
@@ -171,10 +186,7 @@ pub(super) async fn choose(
     for choice in choices {
         let shortest = shortest(choice);
         if shortest.len() > 1 {
-            for link in shortest
-                .iter()
-                .flat_map(|r| r.links.iter().chain(&r.entity_links))
-            {
+            for link in shortest.iter().flat_map(|r| up_links(r)) {
                 if !measured.contains(link) {
                     measured.push(link.clone());
                 }
@@ -199,12 +211,12 @@ pub(super) async fn choose(
         }
         for windowed in windows {
             if windowed.key() == validated {
-                (windowed.route, windowed.entity_route) = followed.clone();
+                (windowed.route, windowed.up) = followed.clone();
             }
         }
         if chosen.shared_parent().is_some() {
             shared.push(SharedWarning {
-                entity_route: followed.1,
+                route: followed,
                 warning: warning(choice, chosen, rule),
             });
         } else {
@@ -216,8 +228,17 @@ pub(super) async fn choose(
 
 /// The routes of `choice` with the fewest links.
 fn shortest(choice: &RouteChoice) -> Vec<&Route> {
-    let fewest = choice.routes.iter().map(Route::len).min().unwrap_or(0);
-    choice.routes.iter().filter(|r| r.len() == fewest).collect()
+    let fewest = choice
+        .routes
+        .iter()
+        .map(Route::steps_len)
+        .min()
+        .unwrap_or(0);
+    choice
+        .routes
+        .iter()
+        .filter(|r| r.steps_len() == fewest)
+        .collect()
 }
 
 /// The route the rules leave of `choice`, and the rule that left it alone;
@@ -232,14 +253,7 @@ fn decide<'c>(choice: &'c RouteChoice, share: &dyn Fn(&Link) -> f64) -> (&'c Rou
     }
     // The share of the first table's rows that reach the entity, were each
     // link's keys missing independently of the others'.
-    let covered = |route: &Route| {
-        route
-            .links
-            .iter()
-            .chain(&route.entity_links)
-            .map(share)
-            .product::<f64>()
-    };
+    let covered = |route: &Route| up_links(route).map(share).product::<f64>();
     let best = left.iter().map(|r| covered(r)).fold(f64::MIN, f64::max);
     left.retain(|r| best - covered(r) < CLEARLY);
     if left.len() == 1 {
@@ -257,7 +271,6 @@ fn decide<'c>(choice: &'c RouteChoice, share: &dyn Fn(&Link) -> f64) -> (&'c Rou
         route
             .links
             .iter()
-            .chain(&route.entity_links)
             .any(|l| l.from.column.starts_with(sdm_schema::fold::FOLDED_PREFIX))
     };
     if left.iter().any(folded) {
@@ -265,7 +278,6 @@ fn decide<'c>(choice: &'c RouteChoice, share: &dyn Fn(&Link) -> f64) -> (&'c Rou
             route
                 .links
                 .iter()
-                .chain(&route.entity_links)
                 .map(|l| sdm_schema::fold::shown(&format!("{}.{}", l.from.table, l.from.column)))
                 .collect::<Vec<_>>()
         });
@@ -346,16 +358,20 @@ async fn coverage(
 /// one's last link, naming a link cannot choose, and it says so and how
 /// to leave a link out of the schema instead.
 fn warning(choice: &RouteChoice, chosen: &Route, rule: Rule) -> CoreWarning {
-    let first = &chosen.links[0];
     let last = &chosen.links[chosen.links.len() - 1];
     let alternative = choice
         .routes
         .iter()
-        .filter(|r| r.shared_parent().is_none())
+        .filter(|r| !r.turns())
         .filter_map(|r| r.links.last())
         .find(|l| *l != last);
     let more = choice.routes.len().saturating_sub(ROUTES_LISTED);
+    let turned = chosen.turns() && chosen.shared_parent().is_none();
     let (sentence, message) = match (chosen.shared_parent(), more, alternative) {
+        _ if turned => (
+            Sentence::RouteBothWays,
+            "the aggregated table reaches the entity's only by following links both ways",
+        ),
         (None, 0, Some(_)) => (
             Sentence::RouteChosen,
             "the aggregated table reaches the entity's by more than one route",
@@ -384,13 +400,10 @@ fn warning(choice: &RouteChoice, chosen: &Route, rule: Rule) -> CoreWarning {
              than ten routes",
         ),
     };
-    let entity = chosen
-        .entity_links
-        .first()
-        .map_or(&last.to.table, |l| &l.from.table);
+    let entity = crate::pql::route_end(start(chosen), &chosen.links);
     let said = CoreWarning::new(sentence, message).with_fields([
-        ("aggregated", Detail::text(&first.from.table)),
-        ("entity", Detail::text(super::values::shown(entity))),
+        ("aggregated", Detail::text(start(chosen))),
+        ("entity", Detail::text(super::values::shown(&entity))),
         ("chosen", Detail::text(route_text(chosen))),
         ("rule", Detail::text(rule.code())),
         ("decided_by", Detail::text(rule.said())),
@@ -411,6 +424,12 @@ fn warning(choice: &RouteChoice, chosen: &Route, rule: Rule) -> CoreWarning {
         // The entity's own link to the parent is never offered as the
         // entity: naming it would change what each label is for.
         Some(parent) => said.with_field("parent", Detail::text(super::values::shown(parent))),
+        // A route both ways offers its own last link, which makes sure of
+        // it however the schema grows.
+        None if turned => said.with_field(
+            "last_link",
+            Detail::text(format!("{}.{}", last.from.table, last.from.column)),
+        ),
         // The link offered as the entity: an alternative last link, which
         // chooses a route the rules did not; or, where every route ends
         // with the chosen one's, that link, which cannot choose.
@@ -444,10 +463,8 @@ mod tests {
     }
 
     fn up(links: Vec<Link>) -> Route {
-        Route {
-            links,
-            entity_links: Vec::new(),
-        }
+        let up = vec![true; links.len()];
+        Route { links, up }
     }
 
     /// `events` with a role link and a plain link into `orders`, each its
@@ -632,18 +649,20 @@ mod tests {
         RouteChoice {
             routes: vec![
                 Route {
-                    links: vec![link("transactions.customer_id", "customers.customer_id")],
-                    entity_links: vec![link("cards.customer_id", "customers.customer_id")],
+                    links: vec![
+                        link("transactions.customer_id", "customers.customer_id"),
+                        link("cards.customer_id", "customers.customer_id"),
+                    ],
+                    up: vec![true, false],
                 },
                 Route {
                     links: vec![
                         link("transactions.merchant_id", "merchants.merchant_id"),
                         link("merchants.country_id", "countries.country_id"),
-                    ],
-                    entity_links: vec![
-                        link("cards.customer_id", "customers.customer_id"),
                         link("customers.country_id", "countries.country_id"),
+                        link("cards.customer_id", "customers.customer_id"),
                     ],
+                    up: vec![true, true, false, false],
                 },
             ],
         }

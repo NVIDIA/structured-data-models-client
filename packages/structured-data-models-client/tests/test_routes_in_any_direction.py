@@ -232,11 +232,6 @@ def expected(shape: dict[str, Any], entity: Any, anchor: pd.Timestamp) -> float:
     return float(rows.loc[inside, 'amount'].sum())
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason='route search walks links only upward and through one shared parent '
-    '(routes-in-any-direction.md)',
-)
 @pytest.mark.parametrize('source', ['frames', 'duckdb'])
 @pytest.mark.parametrize('name', list(SHAPES))
 def test_each_entity_gets_the_rows_the_route_joins_to_it_once(name, source):

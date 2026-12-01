@@ -290,7 +290,11 @@ fn the_link_s_target_table_ignores_the_link_and_warns() {
 #[test]
 fn a_table_that_does_not_reach_the_link_s_table_takes_another_route_and_warns() {
     let validation = accepted("PREDICT COUNT(stock.*, 0, 30, days) FOR EACH orders.ship_to");
-    assert_eq!(followed(&validation), ["stock.region_id"]);
+    // Up to regions, then down to addresses: one route, both its links.
+    assert_eq!(
+        followed(&validation),
+        ["stock.region_id", "addresses.region_id"]
+    );
     let [warning] = validation.link_warnings.as_slice() else {
         panic!("{:?}", validation.link_warnings);
     };

@@ -208,7 +208,7 @@ fn answered_by(windowed: &Windowed, graph: &Graph, at_least: u64) -> Option<Wind
     let [edge] = windowed.route.as_slice() else {
         return None;
     };
-    if !windowed.entity_route.is_empty() {
+    if windowed.up.iter().any(|up| !up) {
         return None;
     }
     let table = graph.table(&windowed.table)?;

@@ -987,6 +987,85 @@ impl Snapshot {
         })
     }
 
+    /// The rows of `table` keyed by each of `keys`, `columns` of them, each
+    /// with the position of its key: one step down a route walked from the
+    /// entity's side, which reads the parent a child's foreign key names.
+    /// A key naming no row, and a null, reach nothing.
+    pub fn keyed_rows(
+        &self,
+        table: &str,
+        keys: &ArrayRef,
+        columns: &[String],
+    ) -> Result<WalkedTable, CoreError> {
+        let held = self
+            .tables
+            .get(table)
+            .ok_or_else(|| invalid("frame keyed read names an absent table"))?;
+        let wanted = encoded_keys(keys, held.key_encoding)?;
+        let selected: Vec<(usize, usize)> = wanted
+            .iter()
+            .enumerate()
+            .filter_map(|(batch, key)| {
+                key.as_ref()
+                    .and_then(|key| held.index.get(key))
+                    .map(|&row| (batch, row))
+            })
+            .collect();
+        let source_rows = selected.iter().map(|&(_, row)| row).collect::<Vec<_>>();
+        Ok(WalkedTable {
+            name: table.to_owned(),
+            rows: take(&held.rows, &source_rows, columns)?,
+            batch: selected.iter().map(|&(batch, _)| batch).collect(),
+            source_rows,
+        })
+    }
+
+    /// The rows of `table` keyed by each of `keys` whose time falls in
+    /// that key's window, `columns` of them, each with the position of its
+    /// key: the aggregated table read by its own key, where a route leaves
+    /// it down a link pointing at it (through a bridge table). A key
+    /// naming no row, a null, and a row with no time reach nothing.
+    pub fn temporal_keyed_rows(
+        &self,
+        table: &str,
+        keys: &ArrayRef,
+        windows: &[TemporalWindow],
+        columns: &[String],
+    ) -> Result<WalkedTable, CoreError> {
+        if windows.len() != keys.len() {
+            return Err(invalid("frame label windows do not align with entity keys"));
+        }
+        let held = self
+            .tables
+            .get(table)
+            .ok_or_else(|| invalid("frame keyed read names an absent table"))?;
+        let time = held
+            .time
+            .as_ref()
+            .ok_or_else(|| invalid("frame label read requires a temporal source"))?;
+        let wanted = encoded_keys(keys, held.key_encoding)?;
+        let mut selected = Vec::new();
+        for (batch, (key, window)) in wanted.iter().zip(windows).enumerate() {
+            let Some(&row) = key.as_ref().and_then(|key| held.index.get(key)) else {
+                continue;
+            };
+            let Some(at) = time[row] else {
+                continue;
+            };
+            let second = i128::from(at.div_euclid(NANOS_PER_SECOND));
+            if window.lower.is_none_or(|lower| second > lower) && second <= window.upper {
+                selected.push((batch, row));
+            }
+        }
+        let source_rows = selected.iter().map(|&(_, row)| row).collect::<Vec<_>>();
+        Ok(WalkedTable {
+            name: table.to_owned(),
+            rows: take(&held.rows, &source_rows, columns)?,
+            batch: selected.iter().map(|&(batch, _)| batch).collect(),
+            source_rows,
+        })
+    }
+
     /// How many of `table`'s admitted rows there are, and how many of them
     /// hold a value of `column`: a key column's coverage, as a source's
     /// key count gives it.

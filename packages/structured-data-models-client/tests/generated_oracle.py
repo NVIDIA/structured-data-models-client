@@ -243,6 +243,7 @@ def answer(case: Any) -> Answer:
     rows = reached(tables, route, 'facts')
     entity_frame = tables[target]
     members: dict[Any, set[int]] = {}
+    keyed = column == grown.keys.get(target)
     for fact_row, hits in rows.items():
         for hit in hits:
             value = entity_frame.loc[hit, column]
@@ -250,7 +251,10 @@ def answer(case: Any) -> Answer:
                 continue
             members.setdefault(_plain(value), set()).add(fact_row)
     unlabelled: set[Any] = set()
-    if route.down:
+    # An entity row whose own way up to a shared parent breaks has no label;
+    # the values of a column have none of their own to break, so a value
+    # joined to no row gets 0 or no label as for one link.
+    if route.down and keyed:
         # An entity row whose own way up to the shared parent is broken.
         ups = reached(tables, Route(tuple(reversed(route.down))), target)
         for row, hits in ups.items():

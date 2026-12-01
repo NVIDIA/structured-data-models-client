@@ -19,9 +19,14 @@ these packages. The three Python distributions share one version.
   Whenever more than one route exists, a `ROUTE_CHOSEN` warning names the route followed and the rule that chose it, and lists every route found, up to ten.
   A query that 1.0 answered along one link gets the same answer, now with that warning where a longer route also exists.
   A table with two foreign keys into the same parent is no longer refused: one is chosen by the rules above, with the warning.
-  A row whose key is null at any step reaches no entity, and a key repeated in a middle table is refused rather than counted twice.
+  A row whose key is null at any step reaches no entity, and a row reached twice counts once.
   A ranking with `candidates=` is answered along a chain, since it asks one count per candidate.
   A list-valued target sent whole, without `candidates=`, and `PredictiveQuery.labels` are still refused along a chain.
+- **Routes that step down a link, and many-to-many.**
+  An aggregation now follows a route that goes down a link as well as up, where 2.0.0 refused it: through a bridge table, `PREDICT SUM(sales.amount, 0, 30, days) FOR EACH promotions.promotion_id` with `sale_promotions` linking sales to promotions; a link to a repeated column inside a longer route; and the values of a column of a table reached through a shared parent.
+  An entity's label aggregates the set of rows the route joins to it: each row counts once per entity and may count toward several, so a sale in two promotions counts toward both, and a sale reaching a category through two of its products counts once.
+  Routes are searched by their turns: up only first, then down only, then one turn (a shared parent or a bridge, the shorter winning), then up, down and up; a link to a repeated column counts as one step.
+  A route that goes down a link always warns, spelling the route out and offering its last link as the entity, `FOR EACH sale_promotions.promotion_id`, to keep it as the schema grows.
 - **Aggregation through a shared parent.**
   Where no route of foreign keys goes only upward from the aggregated table to the entity, an aggregation whose table and entity both point up at a shared parent is now answered, where 1.0 refused it.
   For example, with `cards.customer_id` and `transactions.customer_id` both pointing at `customers`, `PREDICT SUM(transactions.amount, 0, 30, days) FOR EACH cards.card_id` gives each card the total of its customer's transactions, so two cards of one customer get the same label.

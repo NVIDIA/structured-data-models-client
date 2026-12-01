@@ -1,6 +1,6 @@
 # Routes in any direction
 
-Status: draft, revised after the first review.
+Status: reviewed, revised; implemented.
 
 Principle (owner, 1 Dec): when the graph allows several answers, pick the best by fixed rules and warn; refuse only when no answer exists.
 Owner, 1 Dec: many-to-many counts each row once per entity (below, point 5).
@@ -27,10 +27,12 @@ No public API change in Python or Java.
    The validated query carries the steps in place of `target_side` and `entity_side`; the internal validated-query format and contract versions bump.
 2. **Kinds**, searched in this order, stopping at the first kind that has a route, so a schema with an upward route lists, warns and validates as it does now:
    1. Up only.
-   2. One turn: up then down (a shared parent) or down then up (a bridge).
-   3. Two turns: up, down, up.
+   2. Down only (the entity's table is a child of the aggregated one).
+   3. One turn: up then down (a shared parent) or down then up (a bridge).
+   4. Two turns: up, down, up.
 
    No route turns more than twice or goes down more than once in a row of steps; no table appears twice, so a cycle is never walked, and a link from a table to itself is only ever a whole route of one step, up.
+   A pass through a table of values, up into it and straight down out of it, is one step up, as the link to a repeated column it stands for is one link: it neither turns the route nor adds a hop.
 3. **Choice within the kind**, rules in order until one route is left: fewest links; coverage, over up steps only, as today (a route 10 points or more below the best is left aside); fewest role links; first by its steps (`table.column` as shown, folded keys by their real columns, then the direction).
    Within one turn a bridge of two links beats a shared parent of three, so the partner's promotions query never counts every sale of the promotion's country through a hub.
 4. **A named link** (`FOR EACH T.c`, `c` a link to the entity table) is the last step of every route: the route to `T` may be of any kind; only where none reaches `T` do the routes reach the entity's table without it, as today.
