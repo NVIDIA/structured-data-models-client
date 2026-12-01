@@ -26,7 +26,9 @@ import org.junit.jupiter.params.provider.CsvSource;
  * Each user's first event comes ten days after the previous user's, and the last ten users have
  * none, so the filter keeps a different set at each anchor. The examples kept are checked against
  * a direct computation, and against the same filter over a finite window longer than all of the
- * data. The same fixture as the Python test of the same name.
+ * data. The same holds along a chain of links: with each event belonging to a session and each
+ * session to a user, the filter counts the events each user reaches through its sessions. The same
+ * fixture as the Python test of the same name.
  */
 @SuppressWarnings("unchecked")
 class UnboundedPastWindowFilterTest {
@@ -40,17 +42,29 @@ class UnboundedPastWindowFilterTest {
     return (int) (uid - 100) * 10;
   }
 
-  static Schema inMemory() {
+  /** The schema in memory; along a chain, each event refers to its user's session, 1000 above it. */
+  static Schema inMemory(boolean chain) {
     int events = WITH_EVENTS * EVENTS_EACH;
+    long parentOffset = chain ? 1000 : 0;
     try (RootAllocator allocator = new RootAllocator();
         BigIntVector uid = new BigIntVector("uid", allocator);
+        BigIntVector sid = new BigIntVector("sid", allocator);
+        BigIntVector sessionUser = new BigIntVector("uid", allocator);
         BigIntVector eid = new BigIntVector("eid", allocator);
-        BigIntVector owner = new BigIntVector("uid", allocator);
+        BigIntVector owner = new BigIntVector(chain ? "sid" : "uid", allocator);
         TimeStampMilliVector ts = new TimeStampMilliVector("ts", allocator);
         Float8Vector amt = new Float8Vector("amt", allocator)) {
       uid.allocateNew(USERS);
       for (int u = 0; u < USERS; u++) uid.set(u, 100 + u);
       uid.setValueCount(USERS);
+      sid.allocateNew(USERS);
+      sessionUser.allocateNew(USERS);
+      for (int u = 0; u < USERS; u++) {
+        sid.set(u, 1100 + u);
+        sessionUser.set(u, 100 + u);
+      }
+      sid.setValueCount(USERS);
+      sessionUser.setValueCount(USERS);
       eid.allocateNew(events);
       owner.allocateNew(events);
       ts.allocateNew(events);
@@ -59,34 +73,50 @@ class UnboundedPastWindowFilterTest {
       for (int u = 0; u < WITH_EVENTS; u++) {
         for (int k = 0; k < EVENTS_EACH; k++, row++) {
           eid.set(row, row);
-          owner.set(row, 100 + u);
+          owner.set(row, 100 + u + parentOffset);
           ts.set(row, START.plusDays(10L * u + 7L * k).toEpochDay() * 86_400_000L);
           amt.set(row, k + 1.0);
         }
       }
       for (FieldVector v : List.<FieldVector>of(eid, owner, ts, amt)) v.setValueCount(events);
       try (Table users = new Table(List.of(uid));
+          Table sessionTable = new Table(List.of(sid, sessionUser));
           Table eventTable = new Table(List.of(eid, owner, ts, amt))) {
         Map<String, Table> tables = new LinkedHashMap<>();
         tables.put("users", users);
+        if (chain) tables.put("sessions", sessionTable);
         tables.put("events", eventTable);
-        return Schema.fromData(tables)
+        Schema schema = Schema.fromData(tables)
             .withPrimaryKey("users", "uid")
             .withPrimaryKey("events", "eid")
-            .withTimeColumn("events", "ts")
-            .withRelationships(List.of(new Relationship("events", "uid", "users", "uid")));
+            .withTimeColumn("events", "ts");
+        if (!chain) {
+          return schema.withRelationships(List.of(new Relationship("events", "uid", "users", "uid")));
+        }
+        return schema.withPrimaryKey("sessions", "sid").withRelationships(List.of(
+            new Relationship("events", "sid", "sessions", "sid"),
+            new Relationship("sessions", "uid", "users", "uid")));
       }
     }
   }
 
-  static Connection duckDb() throws Exception {
+  /** The schema in DuckDB; along a chain, each event refers to its user's session. */
+  static Connection duckDb(boolean chain) throws Exception {
     Connection connection = DriverManager.getConnection("jdbc:duckdb:");
     try (var statement = connection.createStatement()) {
       statement.execute("CREATE TABLE users (uid BIGINT PRIMARY KEY)");
       statement.execute("INSERT INTO users SELECT 100 + u FROM range(" + USERS + ") t(u)");
-      statement.execute("CREATE TABLE events (eid BIGINT PRIMARY KEY, uid BIGINT REFERENCES users(uid), "
+      String parent = "uid BIGINT REFERENCES users(uid)";
+      if (chain) {
+        statement.execute(
+            "CREATE TABLE sessions (sid BIGINT PRIMARY KEY, uid BIGINT REFERENCES users(uid))");
+        statement.execute("INSERT INTO sessions SELECT 1100 + u, 100 + u FROM range(" + USERS + ") t(u)");
+        parent = "sid BIGINT REFERENCES sessions(sid)";
+      }
+      statement.execute("CREATE TABLE events (eid BIGINT PRIMARY KEY, " + parent + ", "
           + "ts TIMESTAMP, amt DOUBLE)");
-      statement.execute("INSERT INTO events SELECT u * " + EVENTS_EACH + " + k, 100 + u, "
+      statement.execute("INSERT INTO events SELECT u * " + EVENTS_EACH + " + k, "
+          + (chain ? 1100 : 100) + " + u, "
           + "TIMESTAMP '2024-01-01' + to_days((10 * u + 7 * k)::INTEGER), k + 1.0 "
           + "FROM range(" + WITH_EVENTS + ") a(u), range(" + EVENTS_EACH + ") b(k)");
     }
@@ -131,17 +161,19 @@ class UnboundedPastWindowFilterTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"count", "sum"})
-  void anUnboundedPastWindowInMemoryKeepsWhatADirectCountKeeps(String aggregation) throws Exception {
-    Schema schema = inMemory();
+  @CsvSource({"count, false", "sum, false", "count, true", "sum, true"})
+  void anUnboundedPastWindowInMemoryKeepsWhatADirectCountKeeps(String aggregation, boolean chain)
+      throws Exception {
+    Schema schema = inMemory(chain);
     var covering = kept(schema, aggregation, COVERING);
     assertKeptByADirectCount(kept(schema, aggregation, "-INF"), covering);
   }
 
   @ParameterizedTest
-  @CsvSource({"count", "sum"})
-  void anUnboundedPastWindowInDuckDbKeepsWhatADirectCountKeeps(String aggregation) throws Exception {
-    try (Connection connection = duckDb()) {
+  @CsvSource({"count, false", "sum, false", "count, true", "sum, true"})
+  void anUnboundedPastWindowInDuckDbKeepsWhatADirectCountKeeps(String aggregation, boolean chain)
+      throws Exception {
+    try (Connection connection = duckDb(chain)) {
       Schema schema = Schema.fromSource(DuckDbSource.of(connection));
       var covering = kept(schema, aggregation, COVERING);
       assertKeptByADirectCount(kept(schema, aggregation, "-INF"), covering);

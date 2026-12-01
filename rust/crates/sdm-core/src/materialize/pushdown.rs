@@ -105,7 +105,8 @@ fn written(shape: &Shape, entity: &Table, negated: bool) -> Option<Filter> {
 pub(super) struct WindowCheck {
     /// The one link by which the checked table refers to the entity's.
     pub edge: Edge,
-    pub start: Offset,
+    /// None for a window open to the past.
+    pub start: Option<Offset>,
     pub end: Offset,
     /// Not-null and value filters on the table's rows.
     pub filters: Vec<Filter>,
@@ -268,11 +269,10 @@ pub(super) fn has_rows(
         },
         inclusive: true,
     };
-    let lower = check
-        .start
-        .add_to(anchor, "anchor_time")
-        .ok()?
-        .checked_sub(DAY)?;
+    let lower = match check.start {
+        Some(start) => Some(start.add_to(anchor, "anchor_time").ok()?.checked_sub(DAY)?),
+        None => None,
+    };
     let upper = check
         .end
         .add_to(anchor, "anchor_time")
@@ -280,7 +280,7 @@ pub(super) fn has_rows(
         .checked_add(DAY)?;
     let mut filters = vec![Filter::TimeRange {
         column: time.clone(),
-        lower: Some(bound(lower)),
+        lower: lower.map(bound),
         upper: Some(bound(upper)),
     }];
     filters.extend(check.filters.iter().cloned());

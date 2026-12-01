@@ -101,15 +101,16 @@ impl FrameGraph {
         &self,
         fetch: &Fetch<'_>,
         keys: &ArrayRef,
-        starts: &[i64],
+        starts: Option<&[i64]>,
         ends: &[i64],
     ) -> Result<Fetched, CoreError> {
-        let windows = starts
+        let seconds = |at: i64| i128::from(at.div_euclid(1_000_000_000));
+        let windows = ends
             .iter()
-            .zip(ends)
-            .map(|(&lo, &hi)| TemporalWindow {
-                lower: Some(i128::from(lo.div_euclid(1_000_000_000))),
-                upper: i128::from(hi.div_euclid(1_000_000_000)),
+            .enumerate()
+            .map(|(seed, &hi)| TemporalWindow {
+                lower: starts.map(|starts| seconds(starts[seed])),
+                upper: seconds(hi),
             })
             .collect::<Vec<_>>();
         let selected = self.0.snapshot.temporal_rows(

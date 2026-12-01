@@ -13,6 +13,10 @@ Each user's first event comes ten days after the previous user's, and the last
 ten users have none, so the filter keeps a different set at each anchor. The
 examples kept are checked against a direct computation in pandas, and against
 the same filter over a finite window longer than all of the data.
+
+The same holds along a chain of links: with each event belonging to a session
+and each session to a user, the filter counts the events each user reaches
+through its sessions.
 """
 
 from __future__ import annotations
@@ -57,29 +61,67 @@ def events() -> pd.DataFrame:
     return frame
 
 
-def in_memory() -> Schema:
+def sessions() -> pd.DataFrame:
+    """One session for each user, `sid` 1000 above its `uid`."""
+    return pd.DataFrame(
+        {'sid': range(1100, 1100 + USERS), 'uid': users()['uid']}
+    )
+
+
+def chained_events() -> pd.DataFrame:
+    """The events, each referring to its user's session."""
+    frame = events()
+    frame['uid'] += 1000
+    return frame.rename(columns={'uid': 'sid'})
+
+
+def in_memory(chain: bool) -> Schema:
+    tables = {'users': users()}
+    keys = {'users': 'uid', 'events': 'eid'}
+    if chain:
+        tables |= {'sessions': sessions(), 'events': chained_events()}
+        keys['sessions'] = 'sid'
+        links = [
+            Relationship('events', 'sid', 'sessions', 'sid'),
+            Relationship('sessions', 'uid', 'users', 'uid'),
+        ]
+    else:
+        tables['events'] = events()
+        links = [Relationship('events', 'uid', 'users', 'uid')]
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         return Schema.from_data(
-            {'users': users(), 'events': events()},
-            primary_keys={'users': 'uid', 'events': 'eid'},
+            tables,
+            primary_keys=keys,
             time_columns={'events': 'ts'},
-            relationships=[Relationship('events', 'uid', 'users', 'uid')],
+            relationships=links,
         )
 
 
-def in_duckdb() -> Schema:
+def in_duckdb(chain: bool) -> Schema:
     connection = duckdb.connect()
     connection.register('given_users', users())
-    connection.register('given_events', events())
     connection.execute('CREATE TABLE users (uid BIGINT PRIMARY KEY)')
     connection.execute('INSERT INTO users SELECT * FROM given_users')
+    connection.unregister('given_users')
+    if chain:
+        connection.register('given_sessions', sessions())
+        connection.register('given_events', chained_events())
+        connection.execute(
+            'CREATE TABLE sessions (sid BIGINT PRIMARY KEY, '
+            'uid BIGINT REFERENCES users(uid))'
+        )
+        connection.execute('INSERT INTO sessions SELECT * FROM given_sessions')
+        connection.unregister('given_sessions')
+        parent = 'sid BIGINT REFERENCES sessions(sid)'
+    else:
+        connection.register('given_events', events())
+        parent = 'uid BIGINT REFERENCES users(uid)'
     connection.execute(
-        'CREATE TABLE events (eid BIGINT PRIMARY KEY, '
-        'uid BIGINT REFERENCES users(uid), ts TIMESTAMP, amt DOUBLE)'
+        f'CREATE TABLE events (eid BIGINT PRIMARY KEY, {parent}, '
+        'ts TIMESTAMP, amt DOUBLE)'
     )
     connection.execute('INSERT INTO events SELECT * FROM given_events')
-    connection.unregister('given_users')
     connection.unregister('given_events')
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
@@ -87,6 +129,7 @@ def in_duckdb() -> Schema:
 
 
 PATHS = {'in_memory': in_memory, 'duckdb': in_duckdb}
+ROUTES = {'one_link': False, 'chain': True}
 
 FILTERS = {
     'count': 'COUNT(events.*, {start}, 0, days) > 0',
@@ -124,12 +167,13 @@ def kept_by_a_direct_count(examples: pd.DataFrame) -> pd.Series:
     )
 
 
+@pytest.mark.parametrize('route', sorted(ROUTES))
 @pytest.mark.parametrize('kind', sorted(FILTERS))
 @pytest.mark.parametrize('path', sorted(PATHS))
 def test_an_unbounded_past_window_keeps_what_a_direct_count_keeps(
-    path: str, kind: str
+    path: str, kind: str, route: str
 ) -> None:
-    schema = PATHS[path]()
+    schema = PATHS[path](ROUTES[route])
     kept = context(schema, '-INF', kind)
 
     assert len(kept) > 0

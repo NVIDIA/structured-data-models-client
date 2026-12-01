@@ -1,6 +1,6 @@
 # Entity filter mixing a column condition and an aggregate
 
-Status: proposed; no code of its own, closed by the unbounded window filter fix (fix E).
+Status: implemented; no code of its own, closed by the unbounded window filter fix (fix E).
 
 ## Problem
 

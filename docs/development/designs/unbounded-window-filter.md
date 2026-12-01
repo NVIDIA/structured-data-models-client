@@ -1,6 +1,6 @@
 # Unbounded window in an entity filter
 
-Status: proposed, not implemented.
+Status: implemented.
 
 ## Problem
 

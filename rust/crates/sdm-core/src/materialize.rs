@@ -397,8 +397,9 @@ struct Windowed {
     /// The condition choosing the rows aggregated (`WHERE`), over the
     /// table's columns: a [`Shape`] whose columns are the table's.
     filter: Option<Box<Shape>>,
-    /// The window's ends, as offsets from each example's anchor.
-    start: Offset,
+    /// The window's ends, as offsets from each example's anchor; no start
+    /// for a window open to the past (`-INF`).
+    start: Option<Offset>,
     end: Offset,
 }
 
@@ -607,7 +608,7 @@ fn asked(query: &ValidatedQuery) -> Result<Asked, CoreError> {
 }
 
 /// A target the query's validation refuses for the relational model before
-/// it reaches here (`COUNT_DISTINCT`, `FIRST` and `LAST`; a window with no start; a column of another table than the
+/// it reaches here (`COUNT_DISTINCT`, `FIRST` and `LAST`; a column of another table than the
 /// entity's, outside an aggregation, or of another than the aggregated
 /// table's in a filter; a table's `*` or a constant as the target; an
 /// operator other than a comparison and `IN`; a condition of a condition):
@@ -671,9 +672,6 @@ fn shape(node: &PqlNode, entity_table: &str) -> Result<Shape, CoreError> {
                 ),
             };
             let window = window.ok_or_else(|| unvalidated("an aggregation with no window"))?;
-            let start = window
-                .start
-                .ok_or_else(|| unvalidated("a window with no start"))?;
             Ok(Shape::Aggregated(Windowed {
                 aggregation: Some(aggregation),
                 table: column.table.clone(),
@@ -681,7 +679,7 @@ fn shape(node: &PqlNode, entity_table: &str) -> Result<Shape, CoreError> {
                 entity_route: entity_edges(entity_route, entity_table)?,
                 column: (column.column != "*").then(|| column.column.clone()),
                 filter,
-                start: Offset::of(start, window.unit),
+                start: window.start.map(|start| Offset::of(start, window.unit)),
                 end: Offset::of(window.end, window.unit),
             }))
         }
@@ -729,9 +727,6 @@ fn target_shape(node: &PqlNode, entity: &str) -> Result<Shape, CoreError> {
             ),
         };
         let window = window.ok_or_else(|| unvalidated("link target without a window"))?;
-        let start = window
-            .start
-            .ok_or_else(|| unvalidated("link window without a start"))?;
         return Ok(Shape::Links(Windowed {
             aggregation: None,
             table: column.table.clone(),
@@ -739,7 +734,7 @@ fn target_shape(node: &PqlNode, entity: &str) -> Result<Shape, CoreError> {
             entity_route: Vec::new(),
             column: Some(column.column.clone()),
             filter,
-            start: Offset::of(start, window.unit),
+            start: window.start.map(|start| Offset::of(start, window.unit)),
             end: Offset::of(window.end, window.unit),
         }));
     }
@@ -4080,9 +4075,21 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             // `time_offset_dict`).
             let mut fetched = BTreeMap::new();
             for fetch in &fetches {
-                let (starts, ends) = crate::lag::reach(steps, fetch.start, fetch.end, &back)?;
-                let rows =
-                    fetch_rows(asker, &read_times, fetch, Arc::clone(&keys), starts, ends).await?;
+                // Only the target's windows are lagged, and validation
+                // refuses a target's window with no start.
+                let start = fetch
+                    .start
+                    .ok_or_else(|| unvalidated("a lagged target's window with no start"))?;
+                let (starts, ends) = crate::lag::reach(steps, start, fetch.end, &back)?;
+                let rows = fetch_rows(
+                    asker,
+                    &read_times,
+                    fetch,
+                    Arc::clone(&keys),
+                    Some(starts),
+                    ends,
+                )
+                .await?;
                 fetched.insert(fetch.key(), rows);
             }
             keep_stored_times(&mut memo, &read_times);
@@ -5022,7 +5029,8 @@ pub(crate) struct Fetch<'g> {
     /// links up from the entity's table to it, each with the table it
     /// leaves, and the parent; none for a route going only upward.
     shared: Option<SharedParent<'g>>,
-    start: Offset,
+    /// The pooled window; no start where one of its windows has none.
+    start: Option<Offset>,
     end: Offset,
     columns: BTreeSet<String>,
 }
@@ -5106,7 +5114,7 @@ fn fetches<'g>(
         }
         match out.iter_mut().find(|f| f.key() == key) {
             Some(fetch) => {
-                fetch.start = pooled(fetch.start, windowed.start, true);
+                fetch.start = earliest(fetch.start, windowed.start);
                 fetch.end = pooled(fetch.end, windowed.end, false);
                 fetch.columns.extend(columns);
             }
@@ -5220,6 +5228,12 @@ fn pooled(first: Offset, second: Offset, earliest: bool) -> Offset {
     }
 }
 
+/// Of two window starts, the one that reaches furthest back for every
+/// anchor ([`pooled`]); none, the earliest of all, where either has none.
+fn earliest(first: Option<Offset>, second: Option<Offset>) -> Option<Offset> {
+    Some(pooled(first?, second?, true))
+}
+
 /// What a run's labels are read from: the entity rows sampled and, for
 /// each table the target aggregates, its rows each example's windows hold
 /// (`_sample_query_data`).
@@ -5254,7 +5268,7 @@ impl Labelling<'_> {
         let anchors = &self.examples.anchors;
         let mut fetched = BTreeMap::new();
         for fetch in fetches {
-            let starts = shifted(anchors, fetch.start, "anchor_time")?;
+            let starts = shifted_start(anchors, fetch.start, "anchor_time")?;
             let ends = shifted(anchors, fetch.end, "anchor_time")?;
             let rows = fetch_rows(
                 self.asker,
@@ -5385,7 +5399,7 @@ fn temporal_target(
 
 /// `fetch`'s rows: each example's rows of the aggregated table its route
 /// leads up to the example's entity (`keys`, one per example), after its
-/// `starts` and not after its `ends`, each row with its example's
+/// `starts` (where the window has a start) and not after its `ends`, each row with its example's
 /// position ([`fetch_down`]). Along a route that meets the entity's rows
 /// at a shared parent, each entity is first followed up to the parent's
 /// key ([`climb`]), once for each distinct entity; the rows are read down
@@ -5398,7 +5412,7 @@ async fn fetch_rows(
     times: &Times,
     fetch: &Fetch<'_>,
     keys: ArrayRef,
-    starts: Vec<i64>,
+    starts: Option<Vec<i64>>,
     ends: Vec<i64>,
 ) -> Result<Fetched, CoreError> {
     let Some(shared) = &fetch.shared else {
@@ -5407,7 +5421,7 @@ async fn fetch_rows(
     let parents = climb(asker, times, shared, &keys).await?;
     let (distinct, which) = distinct_keys(&parents)?;
     // One seed for each parent and window, and the examples it is for.
-    let mut seed_of: BTreeMap<(usize, i64, i64), usize> = BTreeMap::new();
+    let mut seed_of: BTreeMap<(usize, Option<i64>, i64), usize> = BTreeMap::new();
     let mut seed_parents = Vec::new();
     let mut seed_starts = Vec::new();
     let mut seed_ends = Vec::new();
@@ -5418,11 +5432,12 @@ async fn fetch_rows(
             unreached.push(example);
             continue;
         };
+        let start = starts.as_ref().map(|starts| starts[example]);
         let seed = *seed_of
-            .entry((parent, starts[example], ends[example]))
+            .entry((parent, start, ends[example]))
             .or_insert_with(|| {
                 seed_parents.push(parent);
-                seed_starts.push(starts[example]);
+                seed_starts.extend(start);
                 seed_ends.push(ends[example]);
                 examples_of.push(Vec::new());
                 examples_of.len() - 1
@@ -5434,7 +5449,7 @@ async fn fetch_rows(
         times,
         fetch,
         take(&distinct, &seed_parents)?,
-        seed_starts,
+        starts.is_some().then_some(seed_starts),
         seed_ends,
     )
     .await?;
@@ -5603,12 +5618,12 @@ async fn fetch_down(
     times: &Times,
     fetch: &Fetch<'_>,
     keys: ArrayRef,
-    starts: Vec<i64>,
+    starts: Option<Vec<i64>>,
     ends: Vec<i64>,
 ) -> Result<Fetched, CoreError> {
     let (keys, starts, ends, example) = if fetch.route.len() > 1 {
         let reached = reach(asker, times, fetch, &keys).await?;
-        let starts = reached.example.iter().map(|&e| starts[e]).collect();
+        let starts = starts.map(|starts| reached.example.iter().map(|&e| starts[e]).collect());
         let ends = reached.example.iter().map(|&e| ends[e]).collect();
         (reached.keys, starts, ends, Some(reached.example))
     } else {
@@ -5624,18 +5639,19 @@ async fn fetch_down(
 }
 
 /// The rows of `fetch`'s aggregated table whose foreign key, the first
-/// link of its route, names one of `keys`, after its seed's `starts` and
-/// not after its `ends`, each with its seed's position.
+/// link of its route, names one of `keys`, after its seed's `starts`
+/// (none bounding a window open to the past) and not after its `ends`,
+/// each with its seed's position.
 async fn windowed_rows(
     asker: &Asker,
     times: &Times,
     fetch: &Fetch<'_>,
     keys: ArrayRef,
-    starts: Vec<i64>,
+    starts: Option<Vec<i64>>,
     ends: Vec<i64>,
 ) -> Result<Fetched, CoreError> {
     if let Some(frames) = &times.frames {
-        return frames.fetch(fetch, &keys, &starts, &ends);
+        return frames.fetch(fetch, &keys, starts.as_deref(), &ends);
     }
     let seeds_asked = keys.len();
     let table = fetch.table;
@@ -5643,7 +5659,10 @@ async fn windowed_rows(
         .time_column
         .clone()
         .ok_or_else(|| internal("the aggregated table has no time column"))?;
-    let seeds = sample::seeds(keys, vec![(SEED_END, ends), (SEED_START, starts)])?;
+    let bounded = starts.is_some();
+    let mut seed_times = vec![(SEED_END, ends)];
+    seed_times.extend(starts.map(|starts| (SEED_START, starts)));
+    let seeds = sample::seeds(keys, seed_times)?;
     let rows = times.read(
         asker,
         table,
@@ -5659,7 +5678,7 @@ async fn windowed_rows(
                             &fetch.route[0].fkey,
                             table.ordered(&fetch.columns),
                             key_set(asker, seeds)?,
-                            true,
+                            bounded,
                         )?,
                     )
                     .await?,
@@ -5816,6 +5835,18 @@ fn shifted(anchors: &[i64], offset: Offset, field: &str) -> Result<Vec<i64>, Cor
     anchors.iter().map(|a| offset.add_to(*a, field)).collect()
 }
 
+/// Each anchor moved by a window's `start`; none for a window open to the
+/// past.
+fn shifted_start(
+    anchors: &[i64],
+    start: Option<Offset>,
+    field: &str,
+) -> Result<Option<Vec<i64>>, CoreError> {
+    start
+        .map(|start| shifted(anchors, start, field))
+        .transpose()
+}
+
 /// `windowed` over each of `examples` examples' rows of its table in
 /// `fetched`: those its filter keeps, after its own window's start and
 /// not after its end from the example's anchor (`execute_aggregation`).
@@ -5827,7 +5858,7 @@ fn aggregate(
     field: &str,
 ) -> Result<labels::Aggregated, CoreError> {
     let ends = shifted(anchors, windowed.end, field)?;
-    let starts = shifted(anchors, windowed.start, field)?;
+    let starts = shifted_start(anchors, windowed.start, field)?;
     let values = match &windowed.column {
         Some(column) => label_values(named(&fetched.rows, column)?)?,
         None => labels::Values::Ones(fetched.rows.num_rows()),
@@ -5845,7 +5876,7 @@ fn aggregate(
         &values,
         &fetched.times,
         labels::Bounds {
-            starts: Some(&starts),
+            starts: starts.as_deref(),
             ends: &ends,
         },
         kept.as_deref(),
@@ -6050,7 +6081,7 @@ fn label_examples(
             .as_ref()
             .map(|filter| labels::truth(&row_condition(filter, &rows.rows)?).map(|v| v.values))
             .transpose()?;
-        let starts = shifted(&examples.anchors, window.start, "anchor_time")?;
+        let starts = shifted_start(&examples.anchors, window.start, "anchor_time")?;
         let ends = shifted(&examples.anchors, window.end, "anchor_time")?;
         let linked = sdm_engine::frame_labels::distinct_identifiers(
             examples.index.len(),
@@ -6058,7 +6089,7 @@ fn label_examples(
             values,
             &rows.times,
             labels::Bounds {
-                starts: Some(&starts),
+                starts: starts.as_deref(),
                 ends: &ends,
             },
             kept.as_deref(),
@@ -6274,7 +6305,7 @@ mod tests {
                 entity_route: Vec::new(),
                 column: None,
                 filter: None,
-                start: Offset::of(0, TimeUnit::Days),
+                start: Some(Offset::of(0, TimeUnit::Days)),
                 end: Offset::of(30, TimeUnit::Days),
             })),
             test: Test::Compare(op, Some(labels::Constant::Int(0))),
@@ -6362,6 +6393,72 @@ mod tests {
         assert_eq!(
             time_constant("2263-01-01T00:00:00", None).unwrap_err().code,
             ErrorCode::InvalidRequest
+        );
+    }
+
+    /// A node of `kind`, with nothing validation infers.
+    fn node(kind: NodeKind) -> PqlNode {
+        PqlNode {
+            dtype: None,
+            stype: None,
+            range: None,
+            span: None,
+            kind,
+        }
+    }
+
+    /// `COUNT(orders.*, start, 0, days)` of `users`' orders.
+    fn count_of_orders(start: Option<i32>) -> PqlNode {
+        let column = |table: &str, column: &str| sdm_contract::ops::ColumnRef {
+            table: table.to_owned(),
+            column: column.to_owned(),
+        };
+        node(NodeKind::Aggregation {
+            aggregation: Aggregation::Count,
+            target: Box::new(node(NodeKind::Column {
+                column: column("orders", "*"),
+            })),
+            window: Some(sdm_contract::pql::Window {
+                start,
+                end: 0,
+                unit: TimeUnit::Days,
+            }),
+            route: vec![sdm_contract::pql::Link {
+                from: column("orders", "user_id"),
+                to: column("users", "user_id"),
+            }],
+            entity_route: Vec::new(),
+            time_column: Some(column("orders", "ts")),
+        })
+    }
+
+    /// An entity filter's window open to the past (`-INF`) shapes as a
+    /// window with no start, never refused as one validation lets through.
+    #[test]
+    fn a_window_open_to_the_past_shapes_with_no_start() {
+        let Shape::Aggregated(open) = shape(&count_of_orders(None), "users").unwrap() else {
+            panic!("not an aggregation")
+        };
+        assert_eq!(open.start, None);
+        assert_eq!(open.end, Offset::of(0, TimeUnit::Days));
+        let Shape::Aggregated(bounded) = shape(&count_of_orders(Some(-30)), "users").unwrap()
+        else {
+            panic!("not an aggregation")
+        };
+        assert_eq!(bounded.start, Some(Offset::of(-30, TimeUnit::Days)));
+    }
+
+    /// A table's pooled start is none, the earliest of all, where any of
+    /// its windows has none; two starts pool as [`pooled`] pools them.
+    #[test]
+    fn a_window_with_no_start_pools_as_the_earliest() {
+        let of = Offset::of;
+        assert_eq!(earliest(None, Some(of(-30, TimeUnit::Days))), None);
+        assert_eq!(earliest(Some(of(-30, TimeUnit::Days)), None), None);
+        assert_eq!(earliest(None, None), None);
+        assert_eq!(
+            earliest(Some(of(-30, TimeUnit::Days)), Some(of(-7, TimeUnit::Days))),
+            Some(of(-30, TimeUnit::Days))
         );
     }
 }
