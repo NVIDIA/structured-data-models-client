@@ -211,8 +211,11 @@ moment of your choosing. A target reaching backwards is refused:
 
 ```
 PREDICT COUNT(orders.*, -30, 0, days) FOR EACH users.user_id
-→ TARGET cannot have an aggregation in the past. Both start and end need to be
-  non negative.
+→ COUNT(orders.*, -30, 0, days) looks back from the prediction time, so its
+  answer is already in the data and there is nothing to predict. To forecast,
+  give it a window that starts at 0 or later, such as 0, 30, days. To choose
+  the entities by their recent activity, put it in WHERE instead, such as WHERE
+  COUNT(orders.*, -30, 0, days) > 0.
 ```
 
 That is the one rule that catches people, because the past is where the data

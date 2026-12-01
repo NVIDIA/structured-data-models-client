@@ -1611,7 +1611,9 @@ def test_a_window_in_the_past_is_refused(schema):
     """The rule ``pql.md`` leads with, because it is the one people hit."""
     from sdm_client.errors import StructuredDataError
 
-    with pytest.raises(StructuredDataError, match='in the past'):
+    with pytest.raises(
+        StructuredDataError, match='looks back from the prediction time'
+    ):
         resolve(
             'PREDICT COUNT(orders.*, -30, 0, days) FOR EACH users.user_id',
             schema,
