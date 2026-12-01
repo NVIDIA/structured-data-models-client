@@ -26,21 +26,26 @@ No public API change in Python or Java: no new names, types, options or listed r
 1. **Ownership.**
    - Reading: each `sdm-sql` dialect returns every declared key and foreign key whole, grouped by constraint, in key order.
    - Keeping: `sdm-schema` (`infer.rs` keys, `assemble.rs` links) and `sdm-core/src/describe.rs`.
+   - Key checks: `can_identify` (`assemble.rs:48-60`, used at `:139` and `:586-593`) widens for parts of a key of several columns to date, timestamp and decimal; a key of one column keeps today's types.
+   - `assemble.rs:595` allows the time column as a part of a key of several columns (point 9); a key of only the time column stays refused.
    - The name codec (`folded_name`) moves down into `sdm-schema`, which `sdm-engine` already depends on; `sdm-schema` cannot call `sdm-engine`.
    - Folding values: `sdm-engine` alone (`frame_identity::encode`), for both paths, so the folded values cannot differ by route.
 2. **Composite links are internal, not listed.**
    - `schema.relationships` stays single-column and never holds a composite link or a hidden name.
-   - The schema keeps composite links in its own description, beside the keys; they survive copy, pickle and Java's copies, and an old pickle without them loads with none.
+   - The schema keeps declared composite links in the private `_inference` (Python) and `inference` (Java), not in `_core_description`, which unpickling strips (`schema.py:1220`); they survive copy and pickle, and an old pickle without them loads with none.
+   - They take part in equality in both hosts: Java `equals` (`Schema.java:750`) compares them, though not the rest of `inference`.
    - The printout shows them by real columns: `lines (offer_id, product_id) -> offers (offer_id, product_id)`.
    - Schema build reports them in one warning by real columns; no warning or message ever shows or asks for a hidden name.
-   - `Schema(schema.tables, schema.relationships)` gets them back by re-reading the declared keys from the source, or by name inference from the frames (point 6).
+   - `Schema(schema.tables, schema.relationships)` gets them back without I/O: Python `Schema.__init__` (`schema.py:919-972`) and Java's constructor call one `sdm-schema` step that links each table holding every column of another table's key of several columns, by name (point 6).
+   - Single-column links are still never inferred there; a declared composite link whose columns are named differently is lost in such a rebuild (Not doing).
    - Removing a table or changing its key removes its composite links.
 3. **The fold, on both sides of every link, inside the core only.**
    - A key of several columns is folded into one hidden column, and each foreign key of several columns on its own table, its parts ordered as the target key's.
    - The graph, labels and model payload see one column on each end; the hidden names never leave the core.
    - A name past 200 characters uses a fixed digest of the codec's name instead, so the length never refuses.
 4. **The source path uses the existing requests, not per-dialect fold SQL.**
-   - `SampleEntities`, `Lookup` and `Neighbors` already take `key: Vec<String>` and key sets of several columns; the core asks for the parts and folds the returned rows in Rust.
+   - `SampleEntities`, `Lookup` and `Neighbors` already carry `key: Vec<String>` and key sets of several columns, and DuckDB, SQLite and Postgres already bind them; Databricks and Snowflake do not (point 5).
+   - The core asks for the parts and folds the returned rows in Rust.
    - Key sets for the next step are built from the parts of the rows the core holds.
    - Folding in each dialect's SQL is rejected: text of numbers, escaping and collation differ by warehouse.
    - `refuse_composite_keys` and the refusal in `Graph::new` are deleted; `Graph::new` keys such a table by its folded name, as the in-memory graph does.
@@ -48,13 +53,18 @@ No public API change in Python or Java: no new names, types, options or listed r
    - DuckDB, SQLite, Postgres: readers unchanged; seed joins of several columns already exist (`seed_key_columns`).
    - Snowflake: keys come from `SHOW PRIMARY KEYS` and `SHOW UNIQUE KEYS`, grouped by constraint name and ordered by `key_sequence`; the key text reader (`:663`) accepts several columns.
    - Databricks: keys keep every column, ordered by `ordinal_position`; foreign keys join `key_column_usage` to itself on `position_in_unique_constraint = ordinal_position` (replacing `constraint_column_usage`, `databricks.rs:678`) to pair the columns; `seed_cte` unpacks several key columns like the other dialects.
+   - Both, `key_text`: `coerced` (`key_text.rs:316-326`) accepts every seed part column (`seed_key_columns`), not only `key`, `key_1`, `key_2` and a timestamp.
+   - Both, binding: each part binds by its own exact type, not `key_type` (`:377-386`): integer as `bigint`/`NUMBER`, decimal with a fraction as its exact text cast to `decimal(p,s)`/`NUMBER(p,s)`, date as `date`/`DATE`, timestamp as `timestamp`/`TIMESTAMP_NTZ` from UTC text, float as `double`/`FLOAT`, text as `string`/`VARCHAR` (`databricks.rs:1262`, `snowflake.rs:530`).
+   - A key of one column keeps today's binding, which matches the old client.
 6. **Inference in memory:** a table holding every column of another table's key of several columns, by name, is linked to it, as single-column links are inferred by name today.
 7. **A link to one column of a key of several** (`lines.offer_id -> offers.offer_id`):
    - When the source table holds every key column by the same name, it is read as the link of the whole key, with a warning naming the target table, its full key and the columns used.
    - Otherwise it resolves as `per-value-entities.md` resolves a link to a non-key column (issue 5): a link to the value table `V(offers.offer_id)`, with its warning.
 8. **`FOR EACH offers.offer_id`** follows `per-value-entities.md`'s order: primary key, then single-column foreign key, then value table; here it is a value entity, one prediction per distinct `offer_id`.
    - PQL cannot name several columns without new grammar, so a prediction for each whole `(offer_id, product_id)` is not expressible; the parser's existing refusal is the only one left.
-9. **Route warnings and tie rules** (`aggregation-along-a-chain.md`, `ambiguous-links.md`) render and sort a composite link by its real columns, `lines.(offer_id, product_id)`, never by hex.
+9. **The time column as a key part** (`(id, snapshot_date)`): it keeps its role as the row's time for windows and for hiding rows after the anchor; it is also folded into the row's identity.
+   - A foreign key holding it points at one snapshot; that parent row is hidden before its time like any other row.
+10. **Route warnings and tie rules** (`aggregation-along-a-chain.md`, `ambiguous-links.md`) render and sort a composite link by its real columns, `lines.(offer_id, product_id)`, never by hex.
 
 ## Edge cases
 
@@ -63,7 +73,8 @@ No public API change in Python or Java: no new names, types, options or listed r
 - A part of a type that truly cannot be folded (none known among key types) gets a named warning naming the table, key and column; the table keeps no key and its composite links are dropped in the same warning.
 - Nulls: a row missing any part of its key is dropped, as a row missing a key of one column is today, and counted in the sanitization report.
 - Nulls: a foreign key with any part null is no link for that row (SQL `MATCH SIMPLE`); `encode` yields a null fold instead of refusing (`component_null`).
-- Types are checked pair by pair: widths of integers, whole decimals and text encodings already fold alike; a safe cast (integer to decimal, date to timestamp) is applied with no warning.
+- Postgres `numeric` with no precision arrives as text, so its parts fold through `read_numbers` (`keys.rs:154`), keeping `1.0` and `1.00` equal.
+- Types are checked pair by pair: widths of integers, whole decimals and text encodings already fold alike; a safe cast (integer to decimal, float32 to float64, date to timestamp) is applied with no warning.
 - A pair whose types cannot be made equal (text against integer) drops that link, with a warning naming both columns and types.
 - Key order is the declared order (constraint ordinal, `key_sequence`, or the caller's `primary_keys` order); a foreign key's pairs are reordered to it before folding.
 - A foreign key of several columns to a unique constraint that is not the primary key: treated as a single-column link to a non-key column is (point 7, second case).
@@ -74,6 +85,7 @@ No public API change in Python or Java: no new names, types, options or listed r
 - Listing composite links in `schema.relationships`, or any public hidden name.
 - Sending tuple edges to the model instead of the folded column.
 - Folding in each dialect's SQL, or inferring links from differently named columns.
+- Keeping a declared composite link with differently named columns through a rebuild from `tables` and `relationships`; copy and pickle keep it.
 
 ## Tests
 
@@ -83,13 +95,16 @@ The two failing files change their expectations as follows, in Python and Java, 
 - A schema rebuilt from its tables and relationships, and a pickled or copied one, still labels `THROUGH_OFFERS` correctly.
 - `FOR EACH offers.offer_id` gives one label per distinct `offer_id`, matching a direct computation; it needs `per-value-entities.md` landed.
 - A link to one column of the key, when the source lacks the other: labels through the value table, with a warning.
-- The float test becomes: the key `(offer_id, price)` is kept and labels match; new cases with a date, a timestamp and a decimal with scale as a part.
+- The float test becomes: the key `(offer_id, price)` is kept and labels match; new cases with a date, a timestamp and a decimal with scale as a part, and `(id, snapshot_date)` with the time column as a part.
+- Equal schemas compare equal after pickle, and a schema without the composite link does not.
 - `THROUGH_OFFERS` also needs fix A (`aggregation-along-a-chain.md`), since `lines` reaches `sellers` through `offers`.
 
 Rust:
 - `infer.rs` keeps a key of two columns; `describe.rs` turns a foreign key of two pairs into one composite link, reordered; `assemble.rs` reads a one-column link as the whole key, with the warning.
 - `encode` folds a null part to null, and floats, dates, timestamps and decimals exactly; the source and in-memory folds of the same rows are equal.
 - A pair type mismatch warns; a safe cast does not.
+- `assemble.rs` accepts date, timestamp, decimal and time-column parts of a key of several columns, and still refuses them alone where it does today.
+- `key_text::coerced` and both dialects' binding with three parts: decimal with a fraction, date and timestamp, bound exactly.
 - SQL snapshot tests: Databricks' key reader, its foreign key reader with a two-column foreign key, and `seed_cte` with two key columns; Snowflake's `SHOW PRIMARY KEYS` grouping and key reader with two.
 - One live run each on Databricks and Snowflake, on the authorized volume and as a one-time job, before landing.
 - Contract: new warning sentences and their wording in both hosts; generated schema files are regenerated, never edited by hand.
