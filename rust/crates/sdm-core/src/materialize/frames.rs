@@ -113,7 +113,7 @@ impl FrameGraph {
             })
             .collect::<Vec<_>>();
         let selected = self.0.snapshot.temporal_rows(
-            &fetch.edge,
+            &fetch.route[0],
             keys,
             &windows,
             &fetch.table.ordered(&fetch.columns),
@@ -128,6 +128,18 @@ impl FrameGraph {
             rows: selected.rows,
             batch: selected.batch,
         })
+    }
+    /// One unwindowed step along a chain of links: the rows of `edge.src`
+    /// each of `keys` reaches, `columns` of them, each with its key's
+    /// position.
+    pub(super) fn linked(
+        &self,
+        edge: &Edge,
+        keys: &ArrayRef,
+        columns: &[String],
+    ) -> Result<(RecordBatch, Vec<usize>), CoreError> {
+        let selected = self.0.snapshot.linked_rows(edge, keys, columns)?;
+        Ok((selected.rows, selected.batch))
     }
     pub(super) fn walk(
         &self,

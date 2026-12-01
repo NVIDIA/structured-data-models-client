@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use crate::ops::{ColumnRef, Dtype, Span, Stype};
 
 /// The version of the validated-query format this build writes.
-pub const VALIDATED_QUERY_VERSION: u32 = 2;
+pub const VALIDATED_QUERY_VERSION: u32 = 3;
 
 /// A query PQL accepted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -104,8 +104,10 @@ pub enum NodeKind {
         target: Box<PqlNode>,
         /// The window the query wrote, in the unit validation left it in.
         window: Option<Window>,
-        /// The column the aggregation groups by, joined to the entity.
-        group_by: Option<ColumnRef>,
+        /// The links the aggregated rows follow up to the entity's table,
+        /// in order: the first leaves the aggregated table, the last
+        /// reaches the entity's. Empty where the aggregation is not joined.
+        route: Vec<Link>,
         /// The time column of the aggregated table, for a windowed
         /// aggregation.
         time_column: Option<ColumnRef>,
@@ -116,6 +118,15 @@ pub enum NodeKind {
         lhs_key: ColumnRef,
         rhs_key: ColumnRef,
     },
+}
+
+/// One foreign key followed from a child table up to its parent: `from`, a
+/// column of the child, holds values of the parent's primary key `to`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Link {
+    pub from: ColumnRef,
+    pub to: ColumnRef,
 }
 
 /// A node's data type: a value's, or an array's of that element type.

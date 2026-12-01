@@ -30,8 +30,8 @@ use sdm_contract::ops::{
     Severity, Span, Stype,
 };
 use sdm_contract::pql::{
-    Aggregation, ConditionOp, EntityClause, LogicalOp, NodeKind, NodeType, PqlLiteral, PqlNode,
-    ProblemType, QueryMode, TimeUnit, ValidatedQuery, Window,
+    Aggregation, ConditionOp, EntityClause, Link, LogicalOp, NodeKind, NodeType, PqlLiteral,
+    PqlNode, ProblemType, QueryMode, TimeUnit, ValidatedQuery, Window,
 };
 use sdm_contract::{
     CoreError, CoreWarning, Detail, HostFacts, Scalar, Sentence, Unit, WarningCode,
@@ -898,7 +898,7 @@ fn node(n: &NodeRef) -> Result<PqlNode, CoreError> {
             target,
             aggr,
             aggr_time_range,
-            group_by,
+            route,
             time_col,
         } => NodeKind::Aggregation {
             aggregation: aggregation(*aggr),
@@ -907,7 +907,13 @@ fn node(n: &NodeRef) -> Result<PqlNode, CoreError> {
                 .as_ref()
                 .map(|r| window(&r.borrow()))
                 .transpose()?,
-            group_by: group_by.as_ref().map(column_ref),
+            route: route
+                .iter()
+                .map(|link| Link {
+                    from: column_ref(&link.from),
+                    to: column_ref(&link.to),
+                })
+                .collect(),
             time_column: time_col.as_ref().map(column_ref),
         },
         Kind::Join {
@@ -1004,6 +1010,13 @@ pub fn features(query: &ValidatedQuery, schema: &QuerySchema) -> QueryFeatures {
                 tables.insert(column.table.clone());
             }
             NodeKind::Join { .. } => follows_foreign_key = true,
+            // The tables a route passes through are read too.
+            NodeKind::Aggregation { route, .. } => {
+                for link in route {
+                    tables.insert(link.from.table.clone());
+                    tables.insert(link.to.table.clone());
+                }
+            }
             _ => {}
         });
     }

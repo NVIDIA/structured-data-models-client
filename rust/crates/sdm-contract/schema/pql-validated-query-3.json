@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-pql-validated-query/2",
+  "$id": "sdm-pql-validated-query/3",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ValidatedQuery",
   "description": "A query PQL accepted.",
@@ -430,16 +430,12 @@
                 }
               ]
             },
-            "group_by": {
-              "description": "The column the aggregation groups by, joined to the entity.",
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/ColumnRef"
-                },
-                {
-                  "type": "null"
-                }
-              ]
+            "route": {
+              "description": "The links the aggregated rows follow up to the entity's table,\nin order: the first leaves the aggregated table, the last\nreaches the entity's. Empty where the aggregation is not joined.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Link"
+              }
             },
             "time_column": {
               "description": "The time column of the aggregated table, for a windowed\naggregation.",
@@ -461,7 +457,8 @@
           "required": [
             "node",
             "aggregation",
-            "target"
+            "target",
+            "route"
           ]
         },
         {
@@ -684,6 +681,23 @@
         "first",
         "last",
         "list_distinct"
+      ]
+    },
+    "Link": {
+      "description": "One foreign key followed from a child table up to its parent: `from`, a\ncolumn of the child, holds values of the parent's primary key `to`.",
+      "type": "object",
+      "properties": {
+        "from": {
+          "$ref": "#/$defs/ColumnRef"
+        },
+        "to": {
+          "$ref": "#/$defs/ColumnRef"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "from",
+        "to"
       ]
     },
     "ProblemType": {

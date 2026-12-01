@@ -7,6 +7,17 @@ these packages. The three Python distributions share one version.
 
 ## Unreleased
 
+### Changed
+
+- **Aggregation along a chain of links.**
+  An aggregation over a table more than one link away from the entity is now answered, where 1.0 refused it.
+  For example, `PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.id` follows details to orders to territories.
+  The client follows the shortest route of child-to-parent foreign keys, up to six links, and reads the window off the aggregated table's own time column.
+  When two or more routes tie for the shortest, the query is refused with `INVALID_REQUEST`, and the message names each route by its link columns.
+  A longer route beside the shortest one is left aside, so a query that 1.0 answered along one link gets the same answer.
+  A row whose key is null at any step reaches no entity, and a key repeated in a middle table is refused rather than counted twice.
+  List-valued targets and `PredictiveQuery.labels` are still refused along a chain.
+
 ## 2.0.0 - 2026-11-25
 
 2.0 moves the client's core logic into one shared Rust engine and adds Java support.

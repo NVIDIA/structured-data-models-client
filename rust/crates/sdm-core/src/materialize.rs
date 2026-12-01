@@ -384,6 +384,9 @@ struct Windowed {
     aggregation: Option<labels::Aggregation>,
     /// The aggregated table, and its column; none for the table's `*`.
     table: String,
+    /// The links its rows follow up to the entity's table, as the query's
+    /// validation found them, the first leaving the aggregated table.
+    route: Vec<Edge>,
     column: Option<String>,
     /// The condition choosing the rows aggregated (`WHERE`), over the
     /// table's columns: a [`Shape`] whose columns are the table's.
@@ -619,6 +622,7 @@ fn shape(node: &PqlNode, entity_table: &str) -> Result<Shape, CoreError> {
             aggregation,
             target,
             window,
+            route,
             ..
         } => {
             let aggregation = match aggregation {
@@ -654,6 +658,7 @@ fn shape(node: &PqlNode, entity_table: &str) -> Result<Shape, CoreError> {
             Ok(Shape::Aggregated(Windowed {
                 aggregation: Some(aggregation),
                 table: column.table.clone(),
+                route: edges(route, &column.table)?,
                 column: (column.column != "*").then(|| column.column.clone()),
                 filter,
                 start: Offset::of(start, window.unit),
@@ -677,9 +682,15 @@ fn target_shape(node: &PqlNode, entity: &str) -> Result<Shape, CoreError> {
         aggregation: Aggregation::ListDistinct,
         target,
         window,
+        route,
         ..
     } = &node.kind
     {
+        // A list of the rows a chain of links reaches is not one this
+        // build gathers.
+        if route.len() > 1 {
+            return Err(not_yet("list_target_along_a_chain"));
+        }
         let (column, filter) = match &target.kind {
             NodeKind::Filter { target, condition } => {
                 let column =
@@ -703,6 +714,7 @@ fn target_shape(node: &PqlNode, entity: &str) -> Result<Shape, CoreError> {
         return Ok(Shape::Links(Windowed {
             aggregation: None,
             table: column.table.clone(),
+            route: edges(route, &column.table)?,
             column: Some(column.column.clone()),
             filter,
             start: Offset::of(start, window.unit),
@@ -710,6 +722,31 @@ fn target_shape(node: &PqlNode, entity: &str) -> Result<Shape, CoreError> {
         }));
     }
     shape(node, entity)
+}
+
+/// An aggregation's route as the graph's edges, from `table`, the
+/// aggregated table, up: each link leaving the table the one before it
+/// reached.
+fn edges(route: &[sdm_contract::pql::Link], table: &str) -> Result<Vec<Edge>, CoreError> {
+    let mut at = table;
+    let mut out = Vec::with_capacity(route.len());
+    for link in route {
+        if link.from.table != at {
+            return Err(unvalidated("a route whose links do not join"));
+        }
+        out.push(Edge {
+            src: link.from.table.clone(),
+            fkey: link.from.column.clone(),
+            dst: link.to.table.clone(),
+        });
+        at = &link.to.table;
+    }
+    if out.is_empty() {
+        return Err(unvalidated(
+            "an aggregation joined to the entity by no link",
+        ));
+    }
+    Ok(out)
 }
 
 /// A filter's column: one of the aggregated table's, the validation
@@ -3990,7 +4027,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
                 let (starts, ends) = crate::lag::reach(steps, fetch.start, fetch.end, &back)?;
                 let rows =
                     fetch_rows(asker, &read_times, fetch, Arc::clone(&keys), starts, ends).await?;
-                fetched.insert(fetch.table.name.clone(), rows);
+                fetched.insert(fetch.route.clone(), rows);
             }
             keep_stored_times(&mut memo, &read_times);
             let shape = autoregressive(&asked.target);
@@ -4914,22 +4951,27 @@ async fn empty_sample(
 }
 
 /// One aggregated table's read of the rows the target's aggregations of it
-/// take (`_by_time`): the foreign key by which it refers to the entity
-/// table, the window its rows are read over from each example's anchor,
-/// pooled over those aggregations, and the columns they and their filters
-/// read, with the table's time column.
-struct Fetch<'g> {
+/// along one route take (`_by_time`): the links by which its rows reach
+/// the entity table, the first leaving the aggregated table and the last
+/// reaching the entity's, the window its rows are read over from each
+/// example's anchor, pooled over those aggregations, and the columns they
+/// and their filters read, with the table's time column.
+pub(crate) struct Fetch<'g> {
     table: &'g Table,
-    edge: Edge,
+    route: Vec<Edge>,
+    /// The table each link past the first leaves, in the route's order:
+    /// the tables between the aggregated table and the entity's.
+    middle: Vec<&'g Table>,
     start: Offset,
     end: Offset,
     columns: BTreeSet<String>,
 }
 
-/// The reads the target's aggregations take, one for each table they
-/// aggregate, in the order the reference's sampler meets the tables
-/// (`_get_query_time_offset_dict`): each table's foreign key to the entity
-/// table must be its only one, or the query is refused as there; the
+/// The reads the target's aggregations take, one for each route they
+/// aggregate along, in the order the reference's sampler meets the tables
+/// (`_get_query_time_offset_dict`): each route is the one the query's
+/// validation found, and each of its links must be an edge of the graph
+/// ending at the entity table, or the query is refused as there; the
 /// window is the earliest start and the latest end of its aggregations'
 /// (`min_date_offset`, `max_date_offset`).
 fn fetches<'g>(
@@ -4939,21 +4981,16 @@ fn fetches<'g>(
 ) -> Result<Vec<Fetch<'g>>, CoreError> {
     let mut out: Vec<Fetch<'g>> = Vec::new();
     for windowed in windows {
-        let found: Vec<_> = graph
-            .edges
-            .iter()
-            .filter(|e| e.src == windowed.table && e.dst == entity_table)
-            .collect();
-        let edge = match found.as_slice() {
-            [one] => (*one).clone(),
-            _ => {
-                return Err(invalid(
-                    Sentence::NoUniqueForeignKey,
-                    "no unique foreign key leads from the aggregated table to the entity table",
-                    "query",
-                ));
-            }
-        };
+        let joined = windowed.route.last().is_some_and(|e| e.dst == entity_table)
+            && windowed.route.iter().all(|e| graph.edges.contains(e));
+        if !joined {
+            return Err(invalid(
+                Sentence::NoUniqueForeignKey,
+                "no unique foreign key leads from the aggregated table to the entity table",
+                "query",
+            ));
+        }
+        let route = windowed.route.clone();
         let mut columns = BTreeSet::new();
         if let Some(column) = &windowed.column {
             columns.insert(column.clone());
@@ -4961,7 +4998,7 @@ fn fetches<'g>(
         if let Some(filter) = &windowed.filter {
             filter.entity_columns(&mut columns);
         }
-        match out.iter_mut().find(|f| f.edge == edge) {
+        match out.iter_mut().find(|f| f.route == route) {
             Some(fetch) => {
                 fetch.start = pooled(fetch.start, windowed.start, true);
                 fetch.end = pooled(fetch.end, windowed.end, false);
@@ -4977,9 +5014,18 @@ fn fetches<'g>(
                         .clone()
                         .ok_or_else(|| internal("the aggregated table has no time column"))?,
                 );
+                let middle = route[1..]
+                    .iter()
+                    .map(|e| {
+                        graph
+                            .table(&e.src)
+                            .ok_or_else(|| internal("a table of a route is not in the graph"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
                 out.push(Fetch {
                     table,
-                    edge,
+                    route,
+                    middle,
                     start: windowed.start,
                     end: windowed.end,
                     columns,
@@ -5077,7 +5123,7 @@ impl Labelling<'_> {
     /// Each table in `fetches` read for the examples, in order, by name,
     /// which [`Labelling::build`] puts a target or a condition together
     /// from.
-    async fn read(&self, fetches: &[Fetch<'_>]) -> Result<BTreeMap<String, Fetched>, CoreError> {
+    async fn read(&self, fetches: &[Fetch<'_>]) -> Result<BTreeMap<Vec<Edge>, Fetched>, CoreError> {
         let keys = take(self.entity_key, &self.examples.index)?;
         let anchors = &self.examples.anchors;
         let mut fetched = BTreeMap::new();
@@ -5093,7 +5139,7 @@ impl Labelling<'_> {
                 ends,
             )
             .await?;
-            fetched.insert(fetch.table.name.clone(), rows);
+            fetched.insert(fetch.route.clone(), rows);
         }
         Ok(fetched)
     }
@@ -5103,7 +5149,7 @@ impl Labelling<'_> {
     fn build(
         &self,
         shape: &Shape,
-        fetched: &BTreeMap<String, Fetched>,
+        fetched: &BTreeMap<Vec<Edge>, Fetched>,
         whole: bool,
     ) -> Result<labels::Target, CoreError> {
         Ok(match shape {
@@ -5125,7 +5171,7 @@ impl Labelling<'_> {
                 windowed,
                 {
                     let rows = fetched
-                        .get(&windowed.table)
+                        .get(&windowed.route)
                         .ok_or_else(|| internal("an aggregation's table was not read"))?;
                     if let Some(column) = &windowed.column
                         && float32_overflows(named(&rows.rows, column)?)
@@ -5183,7 +5229,7 @@ fn autoregressive(target: &Shape) -> Shape {
 /// outside what nanoseconds hold is refused naming `field`.
 fn temporal_target(
     shape: &Shape,
-    fetched: &BTreeMap<String, Fetched>,
+    fetched: &BTreeMap<Vec<Edge>, Fetched>,
     anchors: &[i64],
     examples: usize,
     field: &str,
@@ -5193,7 +5239,7 @@ fn temporal_target(
         Shape::Aggregated(windowed) => labels::Target::Aggregated(aggregate(
             windowed,
             fetched
-                .get(&windowed.table)
+                .get(&windowed.route)
                 .ok_or_else(|| internal("an aggregation's table was not read"))?,
             anchors,
             examples,
@@ -5211,10 +5257,42 @@ fn temporal_target(
     })
 }
 
-/// `fetch`'s rows: each example's rows of the table whose foreign key
-/// names the example's entity (`keys`, one per example), after its
-/// `starts` and not after its `ends` (`_by_time`, one statement).
+/// `fetch`'s rows: each example's rows of the aggregated table its route
+/// leads up to the example's entity (`keys`, one per example), after its
+/// `starts` and not after its `ends`, each row with its example's
+/// position. Along one link, one read (`_by_time`, one statement). Along a
+/// chain, the keys each middle table holds for the entities are read
+/// first ([`reach`]), and the aggregated table's read seeds each example
+/// with every key its entity reaches, over the example's own window.
 async fn fetch_rows(
+    asker: &Asker,
+    times: &Times,
+    fetch: &Fetch<'_>,
+    keys: ArrayRef,
+    starts: Vec<i64>,
+    ends: Vec<i64>,
+) -> Result<Fetched, CoreError> {
+    let (keys, starts, ends, example) = if fetch.route.len() > 1 {
+        let reached = reach(asker, times, fetch, &keys).await?;
+        let starts = reached.example.iter().map(|&e| starts[e]).collect();
+        let ends = reached.example.iter().map(|&e| ends[e]).collect();
+        (reached.keys, starts, ends, Some(reached.example))
+    } else {
+        (keys, starts, ends, None)
+    };
+    let mut fetched = windowed_rows(asker, times, fetch, keys, starts, ends).await?;
+    if let Some(example) = example {
+        for batch in &mut fetched.batch {
+            *batch = example[*batch];
+        }
+    }
+    Ok(fetched)
+}
+
+/// The rows of `fetch`'s aggregated table whose foreign key, the first
+/// link of its route, names one of `keys`, after its seed's `starts` and
+/// not after its `ends`, each with its seed's position.
+async fn windowed_rows(
     asker: &Asker,
     times: &Times,
     fetch: &Fetch<'_>,
@@ -5225,7 +5303,7 @@ async fn fetch_rows(
     if let Some(frames) = &times.frames {
         return frames.fetch(fetch, &keys, &starts, &ends);
     }
-    let examples = keys.len();
+    let seeds_asked = keys.len();
     let table = fetch.table;
     let time_column = table
         .time_column
@@ -5244,7 +5322,7 @@ async fn fetch_rows(
                         table,
                         sample::by_time(
                             table,
-                            &fetch.edge.fkey,
+                            &fetch.route[0].fkey,
                             table.ordered(&fetch.columns),
                             key_set(asker, seeds)?,
                             true,
@@ -5256,10 +5334,145 @@ async fn fetch_rows(
         )?,
     )?;
     Ok(Fetched {
-        batch: batches(&rows, examples)?,
+        batch: batches(&rows, seeds_asked)?,
         times: times_ns(named(&rows, &time_column)?, &time_column)?,
         rows,
     })
+}
+
+/// The keys of the table the first link of a chain reaches, each for an
+/// example: as many seeds as the examples' entities reach such keys, and
+/// the example each seed is for.
+struct Reached {
+    keys: ArrayRef,
+    example: Vec<usize>,
+}
+
+/// The keys of the table `fetch`'s first link reaches, for each example's
+/// entity (`keys`): its route followed down from the entity's table, one
+/// unwindowed read per middle table, once for each distinct key, whatever
+/// the time of a middle row; the window is the aggregated table's alone.
+/// A null key at any step reaches nothing. A key repeated in a middle table
+/// would count the rows below it twice, and is refused as any repeated key.
+async fn reach(
+    asker: &Asker,
+    times: &Times,
+    fetch: &Fetch<'_>,
+    keys: &ArrayRef,
+) -> Result<Reached, CoreError> {
+    let (mut current, of_example) = distinct_keys(keys)?;
+    let entities = current.len();
+    // The distinct entity each key of `current` is reached from.
+    let mut owner: Vec<usize> = (0..entities).collect();
+    for (edge, table) in fetch.route[1..].iter().zip(&fetch.middle).rev() {
+        let key = table
+            .primary_key
+            .clone()
+            .ok_or_else(|| internal("a middle table of a route has no key"))?;
+        let (rows, batch) = match &times.frames {
+            Some(frames) => frames.linked(edge, &current, std::slice::from_ref(&key))?,
+            None => {
+                let seeds = sample::seeds(Arc::clone(&current), vec![])?;
+                let rows = one_batch(
+                    &ask(
+                        asker,
+                        sample::by_link(
+                            table,
+                            &edge.fkey,
+                            vec![key.clone()],
+                            key_set(asker, seeds)?,
+                        ),
+                    )
+                    .await?,
+                )?;
+                let batch = batches(&rows, current.len())?;
+                (rows, batch)
+            }
+        };
+        let found = named(&rows, &key)?;
+        let valid: Vec<usize> = (0..found.len()).filter(|&r| found.is_valid(r)).collect();
+        let next = take(found, &valid)?;
+        let (unique, _) = distinct_keys(&next)?;
+        if unique.len() < next.len() {
+            return Err(repeated_key(table, &key, &next, unique.len())?);
+        }
+        owner = valid.iter().map(|&r| owner[batch[r]]).collect();
+        current = next;
+    }
+    let mut by_entity: Vec<Vec<usize>> = vec![Vec::new(); entities];
+    for (at, &entity) in owner.iter().enumerate() {
+        by_entity[entity].push(at);
+    }
+    let mut positions = Vec::new();
+    let mut example = Vec::new();
+    for (at, entity) in of_example.iter().enumerate() {
+        if let Some(entity) = entity {
+            positions.extend(&by_entity[*entity]);
+            example.extend(std::iter::repeat_n(at, by_entity[*entity].len()));
+        }
+    }
+    Ok(Reached {
+        keys: take(&current, &positions)?,
+        example,
+    })
+}
+
+/// The distinct non-null values of `keys`, in the order first met, and
+/// which of them each value is; none for a null.
+fn distinct_keys(keys: &ArrayRef) -> Result<(ArrayRef, Vec<Option<usize>>), CoreError> {
+    let converter =
+        arrow_row::RowConverter::new(vec![arrow_row::SortField::new(keys.data_type().clone())])
+            .map_err(|_| internal("keys could not be compared"))?;
+    let rows = converter
+        .convert_columns(std::slice::from_ref(keys))
+        .map_err(|_| internal("keys could not be compared"))?;
+    let mut seen: BTreeMap<arrow_row::Row<'_>, usize> = BTreeMap::new();
+    let mut first = Vec::new();
+    let mut which = Vec::with_capacity(keys.len());
+    for at in 0..keys.len() {
+        if keys.is_null(at) {
+            which.push(None);
+            continue;
+        }
+        let next = seen.len();
+        let index = *seen.entry(rows.row(at)).or_insert_with(|| {
+            first.push(at);
+            next
+        });
+        which.push(Some(index));
+    }
+    Ok((take(keys, &first)?, which))
+}
+
+/// The refusal of a middle table's key that more than one of the rows a
+/// chain reaches holds, as any key not unique is refused.
+fn repeated_key(
+    table: &Table,
+    key: &str,
+    found: &ArrayRef,
+    distinct: usize,
+) -> Result<CoreError, CoreError> {
+    let (_, which) = distinct_keys(found)?;
+    let mut counts = vec![0_usize; distinct];
+    let mut example = None;
+    for (at, index) in which.iter().enumerate() {
+        if let Some(index) = index {
+            counts[*index] += 1;
+            if counts[*index] == 2 && example.is_none() {
+                example = Some(key_scalar(found.as_ref(), at));
+            }
+        }
+    }
+    Ok(CoreError::new(
+        Sentence::KeyNotUniqueColumn,
+        "a primary key is not unique enough to identify a row",
+    )
+    .with_field("field", Detail::text("primary_keys"))
+    .with_field("table", Detail::text(&table.name))
+    .with_field("column", Detail::text(key))
+    .with_field("rows", count(found.len()))
+    .with_field("repeats", count(found.len() - distinct))
+    .with_field("example", Detail::Scalar(example.unwrap_or(Scalar::Null))))
 }
 
 /// Each of `anchors` moved by `offset`, a time outside what nanoseconds
@@ -5468,7 +5681,7 @@ fn key_scalar(array: &dyn Array, row: usize) -> Scalar {
 fn label_examples(
     asked: &Asked,
     labelling: &Labelling<'_>,
-    fetched: BTreeMap<String, Fetched>,
+    fetched: BTreeMap<Vec<Edge>, Fetched>,
     examples: &sample::Examples,
     nan_key: &BTreeSet<usize>,
 ) -> Result<PreparedLabelled, CoreError> {
@@ -5484,7 +5697,7 @@ fn label_examples(
     }
     let mut labelled = if let Shape::Links(window) = &asked.target {
         let rows = fetched
-            .get(&window.table)
+            .get(&window.route)
             .ok_or_else(|| internal("link target rows were not read"))?;
         let column = window
             .column
@@ -5712,6 +5925,11 @@ mod tests {
             target: Box::new(Shape::Aggregated(Windowed {
                 aggregation: Some(labels::Aggregation::Count),
                 table: "orders".to_owned(),
+                route: vec![Edge {
+                    src: "orders".to_owned(),
+                    fkey: "user_id".to_owned(),
+                    dst: "users".to_owned(),
+                }],
                 column: None,
                 filter: None,
                 start: Offset::of(0, TimeUnit::Days),

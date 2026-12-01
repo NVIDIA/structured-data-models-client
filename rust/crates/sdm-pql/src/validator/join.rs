@@ -11,12 +11,17 @@ use crate::ast::{self, Kind, NodeRef};
 use crate::codes;
 use crate::query::ParsedQuery;
 use crate::response::{Span, ValidationError, ValidationResponse};
-use crate::schema::{ColumnKey, SchemaDefinition};
+use crate::schema::{ColumnKey, Link, SchemaDefinition};
 
 /// A join could not be built: the merge of two windows overflowed, which
 /// Python raises rather than reports.
 #[derive(Debug)]
 pub struct JoinFailure(pub String);
+
+/// The most links a route of an aggregation follows: the client's hop
+/// limit (`num_hops` is at most 6), so a route is never longer than the
+/// graph a model is shown.
+const MOST_LINKS: usize = 6;
 
 pub struct JoinValidator<'a> {
     pub schema: &'a SchemaDefinition,
@@ -164,6 +169,132 @@ impl<'a> JoinValidator<'a> {
             }
         }
         Vec::new()
+    }
+
+    /// Every link a query may follow, child to parent: each column of a
+    /// group whose one primary key is the parent's, other than that key;
+    /// and, from `start` to `goal`, each column `_find_keys` takes for a
+    /// key, a group holding more than one primary key included.
+    fn links(&self, start: &str, goal: &str) -> Vec<Link> {
+        let pkey_of = |t: &str| self.schema.table(t).and_then(|d| d.pkey.clone());
+        let mut links: Vec<Link> = Vec::new();
+        for group in &self.schema.col_groups {
+            let parents: Vec<ColumnKey> = group
+                .columns
+                .iter()
+                .filter(|c| pkey_of(&c.table_name).as_ref() == Some(&c.col_name))
+                .cloned()
+                .collect();
+            if let [parent] = parents.as_slice() {
+                for column in group.columns.iter().filter(|c| *c != parent) {
+                    links.push(Link {
+                        from: column.clone(),
+                        to: parent.clone(),
+                    });
+                }
+            }
+            let Some(goal_key) = pkey_of(goal).map(|k| ColumnKey::new(goal, &k)) else {
+                continue;
+            };
+            if !group.columns.contains(&goal_key) {
+                continue;
+            }
+            for column in group
+                .columns
+                .iter()
+                .filter(|c| c.table_name == start && **c != goal_key)
+            {
+                let link = Link {
+                    from: column.clone(),
+                    to: goal_key.clone(),
+                };
+                if !links.contains(&link) {
+                    links.push(link);
+                }
+            }
+        }
+        links
+    }
+
+    /// Every route of links, child to parent, from `start` to `goal`, each
+    /// table on it once and at most [`MOST_LINKS`] long, shortest first.
+    pub fn routes(&self, start: &str, goal: &str) -> Vec<Vec<Link>> {
+        fn walk(
+            links: &[Link],
+            at: &str,
+            goal: &str,
+            route: &mut Vec<Link>,
+            seen: &mut BTreeSet<String>,
+            found: &mut Vec<Vec<Link>>,
+        ) {
+            if route.len() == MOST_LINKS {
+                return;
+            }
+            for link in links.iter().filter(|l| l.from.table_name == at) {
+                let parent = &link.to.table_name;
+                if parent == goal {
+                    let mut whole = route.clone();
+                    whole.push(link.clone());
+                    found.push(whole);
+                } else if seen.insert(parent.clone()) {
+                    route.push(link.clone());
+                    walk(links, parent, goal, route, seen, found);
+                    route.pop();
+                    seen.remove(parent);
+                }
+            }
+        }
+        let links = self.links(start, goal);
+        let mut found = Vec::new();
+        let mut seen = BTreeSet::from([start.to_string()]);
+        walk(&links, start, goal, &mut Vec::new(), &mut seen, &mut found);
+        found.sort_by_key(Vec::len);
+        found
+    }
+
+    /// The one shortest route an aggregation of `fkey_table` follows up to
+    /// `pkey_table`, longer ones left aside, and an error unless there is
+    /// exactly one: none, as `_find_keys` reports it; several of the
+    /// shortest length, each named by its links, since each is a different
+    /// question.
+    fn find_route(
+        &self,
+        node: &NodeRef,
+        fkey_table: &str,
+        pkey_table: &str,
+    ) -> (Vec<Link>, ValidationResponse) {
+        let mut routes = self.routes(fkey_table, pkey_table);
+        if let Some(shortest) = routes.first().map(Vec::len) {
+            routes.retain(|r| r.len() == shortest);
+        }
+        match routes.len() {
+            0 => {
+                let (_, response) =
+                    self.find_keys(node, fkey_table, pkey_table, false, false, None);
+                (Vec::new(), response)
+            }
+            1 => (routes.remove(0), ValidationResponse::default()),
+            _ => {
+                let mut response = ValidationResponse::default();
+                let named: Vec<String> = routes.iter().map(|r| route_text(r)).collect();
+                response.errors.push(ValidationError::new(
+                    "Ambiguous link between tables",
+                    format!(
+                        "{}: Encountered an error when processing '{}'. The shortest route \
+                         of foreign keys from table {fkey_table} to table {pkey_table} is not \
+                         unique (got \
+                         [{}]). Each route asks a different question, so none is picked. Keep \
+                         the links of the route this query means and drop the others.",
+                        loc_start(node),
+                        ast::to_string(node),
+                        named.join("; ")
+                    ),
+                    codes::JOIN_AMBIGUOUS_FOREIGN_KEY,
+                    span(node),
+                ));
+                (Vec::new(), response)
+            }
+        }
     }
 
     /// `_find_keys`: the foreign keys from `fkey_table` to `pkey_table`,
@@ -317,9 +448,8 @@ impl<'a> JoinValidator<'a> {
                 let through = self.route_between(fkey_table, pkey_table);
                 let explanation = if !through.is_empty() && is_aggr {
                     format!(
-                        "{fkey_table} reaches {pkey_table} through {}, and an aggregation joins \
-                         on one key rather than following a path, so its target has to be a \
-                         table that points at {pkey_table} directly. Aggregate {fkey_table} for \
+                        "{fkey_table} reaches {pkey_table} only through {}, more than the \
+                         {MOST_LINKS} links an aggregation follows. Aggregate {fkey_table} for \
                          each {} instead, or carry {pkey_table}'s key on {fkey_table} as well.",
                         through.join(" -> "),
                         through[1]
@@ -442,26 +572,25 @@ impl<'a> JoinValidator<'a> {
                     *target = new_target;
                 }
                 response = response.merge(target_response);
-                let (keys, join_response) =
-                    self.find_keys(node, &target_table, source_table, false, false, None);
+                let (route, join_response) = self.find_route(node, &target_table, source_table);
                 response = response.merge(join_response);
                 if !response.ok() {
                     return Ok((node.clone(), response));
                 }
-                if let Kind::Aggregation { group_by, .. } = &mut node.borrow_mut().kind {
-                    *group_by = Some(keys[0].clone());
+                let last = route
+                    .last()
+                    .map(|link| link.from.clone())
+                    .ok_or_else(|| JoinFailure("an aggregation joined by no link".to_string()))?;
+                if let Kind::Aggregation { route: slot, .. } = &mut node.borrow_mut().kind {
+                    *slot = route;
                 }
                 let lhs_pkey = self
                     .schema
                     .table(source_table)
                     .and_then(|t| t.pkey.clone())
                     .unwrap_or_default();
-                let joined = ast::join(
-                    node.clone(),
-                    ColumnKey::new(source_table, &lhs_pkey),
-                    keys[0].clone(),
-                )
-                .map_err(|e| JoinFailure(e.message().to_string()))?;
+                let joined = ast::join(node.clone(), ColumnKey::new(source_table, &lhs_pkey), last)
+                    .map_err(|e| JoinFailure(e.message().to_string()))?;
                 return Ok((joined, response));
             }
             Shape::Condition(target) => {
@@ -516,6 +645,18 @@ impl<'a> JoinValidator<'a> {
         }
         Ok((node.clone(), response))
     }
+}
+
+/// A route as a refusal names it: its tables in order, then the column
+/// each link follows, `details -> orders -> territories (details.oid,
+/// orders.tid)`.
+pub fn route_text(route: &[Link]) -> String {
+    let mut tables: Vec<&str> = route.iter().map(|l| l.from.table_name.as_str()).collect();
+    if let Some(last) = route.last() {
+        tables.push(&last.to.table_name);
+    }
+    let columns: Vec<String> = route.iter().map(|l| l.from.to_string()).collect();
+    format!("{} ({})", tables.join(" -> "), columns.join(", "))
 }
 
 /// Whether the subtree holds an aggregation.

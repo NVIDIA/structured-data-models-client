@@ -103,7 +103,8 @@ fn written(shape: &Shape, entity: &Table, negated: bool) -> Option<Filter> {
 /// have an answer.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct WindowCheck {
-    pub table: String,
+    /// The one link by which the checked table refers to the entity's.
+    pub edge: Edge,
     pub start: Offset,
     pub end: Offset,
     /// Not-null and value filters on the table's rows.
@@ -201,6 +202,10 @@ fn answered(windowed: &Windowed, graph: &Graph) -> Option<WindowCheck> {
 /// `at_least` rows of `windowed`'s window: its column holding a value, and
 /// its filter's parts written for the aggregated table.
 fn answered_by(windowed: &Windowed, graph: &Graph, at_least: u64) -> Option<WindowCheck> {
+    // A table reached along a chain of links is not checked by one filter.
+    let [edge] = windowed.route.as_slice() else {
+        return None;
+    };
     let table = graph.table(&windowed.table)?;
     let mut filters = Vec::new();
     if let Some(column) = &windowed.column {
@@ -214,7 +219,7 @@ fn answered_by(windowed: &Windowed, graph: &Graph, at_least: u64) -> Option<Wind
         filters.push(written);
     }
     Some(WindowCheck {
-        table: windowed.table.clone(),
+        edge: edge.clone(),
         start: windowed.start,
         end: windowed.end,
         filters,
@@ -239,7 +244,11 @@ pub(super) fn has_rows(
     key: &str,
     anchor: i64,
 ) -> Option<Filter> {
-    let table = graph.table(&check.table)?;
+    let edge = &check.edge;
+    if edge.dst != entity.name {
+        return None;
+    }
+    let table = graph.table(&edge.src)?;
     let time = table.time_column.as_ref()?;
     if !matches!(
         table.column(time)?.received,
@@ -247,14 +256,6 @@ pub(super) fn has_rows(
     ) {
         return None;
     }
-    let edges: Vec<_> = graph
-        .edges
-        .iter()
-        .filter(|e| e.src == table.name && e.dst == entity.name)
-        .collect();
-    let [edge] = edges.as_slice() else {
-        return None;
-    };
     let bound = |at: i64| Bound {
         value: Scalar::Timestamp {
             unit: Unit::Ns,

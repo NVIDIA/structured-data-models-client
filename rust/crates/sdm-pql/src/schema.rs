@@ -60,6 +60,14 @@ pub struct ColumnKeyGroup {
     pub columns: Vec<ColumnKey>,
 }
 
+/// One foreign key followed from a child table up to its parent: `from`, a
+/// column of the child, holds values of the parent's primary key `to`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Link {
+    pub from: ColumnKey,
+    pub to: ColumnKey,
+}
+
 /// An edge between two tables.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Relationship {

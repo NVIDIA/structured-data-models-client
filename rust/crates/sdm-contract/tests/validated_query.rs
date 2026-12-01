@@ -8,8 +8,8 @@
 use sdm_contract::ValidatedQuery;
 use sdm_contract::ops::{ColumnRef, Dtype, Span, Stype};
 use sdm_contract::pql::{
-    Aggregation, ConditionOp, EntityClause, LogicalOp, NodeKind, NodeType, PqlLiteral, PqlNode,
-    ProblemType, QueryMode, TimeUnit, Window,
+    Aggregation, ConditionOp, EntityClause, Link, LogicalOp, NodeKind, NodeType, PqlLiteral,
+    PqlNode, ProblemType, QueryMode, TimeUnit, Window,
 };
 
 fn span(start: u32, end: u32) -> Option<Span> {
@@ -100,10 +100,16 @@ fn sample() -> ValidatedQuery {
                 },
             )),
             window: Some(window),
-            group_by: Some(ColumnRef {
-                table: "orders".into(),
-                column: "user_id".into(),
-            }),
+            route: vec![Link {
+                from: ColumnRef {
+                    table: "orders".into(),
+                    column: "user_id".into(),
+                },
+                to: ColumnRef {
+                    table: "users".into(),
+                    column: "user_id".into(),
+                },
+            }],
             time_column: Some(ColumnRef {
                 table: "orders".into(),
                 column: "ts".into(),

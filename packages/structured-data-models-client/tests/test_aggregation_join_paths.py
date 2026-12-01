@@ -10,10 +10,11 @@ last. The refusal said "there is no foreign key from bureau to application" at a
 moment when there was exactly one, and reversing the declaration order swapped
 which child worked: same tables, same rows, same query.
 
-A table two hops away cannot be aggregated either, and that one is a real limit
-rather than a defect: an aggregation joins on a single key and the language has
-no form for a path. But the refusal was the same "there is no foreign key"
-sentence, which sends the caller to add a key that already exists one hop away.
+A table two hops away was refused with the same "there is no foreign key"
+sentence, which sent the caller to add a key that already exists one hop away.
+It is now aggregated along its route when exactly one shortest route of
+child-to-parent links joins it to the entity, and refused, naming each route by
+its link columns, when two shortest routes tie.
 """
 
 from __future__ import annotations
@@ -233,24 +234,21 @@ def test_each_single_hop_of_a_chain_works():
     )
 
 
-def test_two_hops_are_refused_by_naming_the_route():
-    """An aggregation joins on one key, so this cannot be expressed. Saying
-    "there is no foreign key from C to A" was false and sent the caller to add
-    one that already exists a hop away."""
-    with pytest.raises(StructuredDataError) as raised:
+def test_two_hops_are_aggregated_along_the_route():
+    """Refused through 2.0 as "an aggregation joins on one key"; the one
+    route C -> B -> A is now followed."""
+    assert (
         materialize(
             'PREDICT SUM(C.c_amt, 0, 30, days) FOR EACH A.a_id',
             ['A', 'B', 'C'],
             CHAIN,
-        )
-    message = str(raised.value)
-    assert 'C reaches A through C -> B -> A' in message
-    assert 'there is no foreign key' not in message.lower()
-    assert 'Aggregate C for each B instead' in message
+        ).predict_rows
+        == 2
+    )
 
 
-def test_the_remedy_the_refusal_names_actually_works():
-    """The one thing that makes naming the route worth doing."""
+def test_one_hop_from_the_route_still_works():
+    """Aggregating C for each B, the remedy 2.0 named, keeps working."""
     assert (
         materialize(
             'PREDICT SUM(C.c_amt, 0, 30, days) FOR EACH B.b_id',
@@ -350,12 +348,11 @@ def test_the_route_is_only_offered_upward():
             },
         )
 
-    for child, parent, value, key, route in [
-        ('C', 'A', 'c_amt', 'a_id', 'C -> B -> A'),
-        ('A', 'C', 'a_val', 'c_id', None),
-        ('A', 'B', 'a_val', 'b_id', None),
-        ('C', 'D', 'c_amt', 'd_id', None),
-        ('D', 'C', 'd_amt', 'c_id', None),
+    for child, parent, value, key in [
+        ('A', 'C', 'a_val', 'c_id'),
+        ('A', 'B', 'a_val', 'b_id'),
+        ('C', 'D', 'c_amt', 'd_id'),
+        ('D', 'C', 'd_amt', 'c_id'),
     ]:
         with pytest.raises(StructuredDataError) as raised:
             PredictiveQuery(
@@ -364,23 +361,21 @@ def test_the_route_is_only_offered_upward():
                 schema,
             ).materialize(indices=[1, 2], model=KumoRelational())
         message = str(raised.value)
-        if route:
-            assert route in message
-        else:
-            assert (
-                f'There is no foreign key from table {child} to table {parent}'
-                in message
-            )
-            assert 'reaches' not in message
-    assert (
-        PredictiveQuery(
-            'PREDICT SUM(B.b_amt, 0, 30, days) FOR EACH A.a_id',
-            schema,
+        assert (
+            f'There is no foreign key from table {child} to table {parent}'
+            in message
         )
-        .materialize(indices=[1, 2], model=KumoRelational())
-        .predict_rows
-        == 2
-    )
+        assert 'reaches' not in message
+    for text in [
+        'PREDICT SUM(B.b_amt, 0, 30, days) FOR EACH A.a_id',
+        'PREDICT SUM(C.c_amt, 0, 30, days) FOR EACH A.a_id',
+    ]:
+        assert (
+            PredictiveQuery(text, schema)
+            .materialize(indices=[1, 2], model=KumoRelational())
+            .predict_rows
+            == 2
+        )
 
 
 def test_a_one_to_one_link_names_no_direction():

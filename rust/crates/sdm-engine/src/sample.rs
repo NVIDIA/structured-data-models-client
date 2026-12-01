@@ -552,6 +552,21 @@ pub fn by_time(
     })
 }
 
+/// One unwindowed step along a chain of links: every row of `table` whose
+/// foreign key `fkey` is a seed's key, `columns` in order, unordered and
+/// whenever its time, the seeds holding no time.
+pub fn by_link(table: &Table, fkey: &str, columns: Vec<String>, seeds: KeySet) -> DataRequest {
+    DataRequest::Neighbors {
+        table: table.source.clone(),
+        key: vec![fkey.to_owned()],
+        columns,
+        seeds: typed(seeds, table, fkey),
+        window: None,
+        per_seed: None,
+        order: None,
+    }
+}
+
 /// `_by_pkey`'s request: one row of `table` for each seed whose key is the
 /// table's key, `columns` in order, with how many rows hold it where
 /// `counted`, as the reference reads the count only where it scores (the

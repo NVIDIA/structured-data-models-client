@@ -321,3 +321,183 @@ def test_two_shortest_routes_are_refused_by_naming_both():
     assert 'details -> orders -> territories' in message, message
     assert 'details -> shipments -> territories' in message, message
     assert 'an aggregation joins on one key' not in message, message
+
+
+def test_two_links_into_one_table_are_refused_by_naming_both_columns():
+    """Two foreign keys from details into orders make two routes of the same
+    length, told apart only by their first link's column."""
+    with pytest.raises(StructuredDataError) as raised:
+        context_labels(
+            'PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid',
+            TWO_HOPS + [Relationship('details', 'shid', 'orders', 'oid')],
+        )
+    message = str(raised.value)
+    assert raised.value.code == 'INVALID_REQUEST', message
+    assert (
+        'details -> orders -> territories (details.oid, orders.tid)' in message
+    ), message
+    assert (
+        'details -> orders -> territories (details.shid, orders.tid)' in message
+    ), message
+
+
+# --- a longer route beside the shortest is not a second question ----------
+
+
+def test_a_longer_route_beside_the_shortest_leaves_the_shortest_followed():
+    """details -> orders -> stores -> territories is there as well, a link
+    longer: the shortest route is the one followed."""
+    labels = context_labels(
+        'PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid',
+        THREE_HOPS + [ORDERS_TO_TERRITORIES],
+    )
+    assert_every_entity_at_the_anchor(labels)
+    want = expected(labels, TWO_HOPS, 'SUM')
+    assert labels.label.tolist() == want
+    assert want != expected(labels, THREE_HOPS, 'SUM')
+
+
+def test_one_link_beside_a_longer_route_is_still_one_link():
+    """As 2.0 answers it: orders points at territories directly."""
+    labels = context_labels(
+        'PREDICT COUNT(orders.*, 0, 30, days) FOR EACH territories.tid',
+        [ORDERS_TO_TERRITORIES, ORDERS_TO_STORES, STORES_TO_TERRITORIES],
+    )
+    assert labels.label.tolist() == expected(
+        labels, [ORDERS_TO_TERRITORIES], 'COUNT'
+    )
+
+
+# --- an entity that reaches no rows ----------------------------------------
+
+
+@pytest.mark.parametrize('aggregate', ['AVG', 'MIN', 'MAX'])
+def test_an_entity_that_reaches_no_rows_has_no_label(aggregate):
+    labels = context_labels(
+        f'PREDICT {aggregate}(details.amount, 0, 30, days) '
+        'FOR EACH territories.tid',
+        TWO_HOPS,
+    )
+    assert len(labels), 'no example was labelled'
+    # The territory with no orders reaches nothing, so it is never labelled.
+    assert TERRITORIES - 1 not in set(labels.entity)
+    rows = reached(TWO_HOPS, timed_on='details')
+    reduce = {'AVG': 'mean', 'MIN': 'min', 'MAX': 'max'}[aggregate]
+    for entity, anchor, label in labels.itertuples(index=False):
+        hits = rows[
+            (rows['__entity'] == entity)
+            & (rows['__time'] > anchor)
+            & (rows['__time'] <= anchor + WINDOW)
+        ]
+        assert len(hits), (entity, anchor)
+        assert label == pytest.approx(getattr(hits['amount'], reduce)())
+
+
+# --- what is still refused along a chain ------------------------------------
+
+
+def test_labels_alone_are_refused_along_a_chain():
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        query = PredictiveQuery(
+            'PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid',
+            schema(TWO_HOPS),
+        )
+        with pytest.raises(StructuredDataError) as raised:
+            query.labels(10, anchor_time=ANCHOR)
+    assert 'labels_along_a_chain' in str(raised.value), str(raised.value)
+
+
+# --- the same labels read from a database ------------------------------------
+
+
+def duckdb_schema(links: list[Relationship], **tables: pd.DataFrame) -> Schema:
+    import duckdb
+
+    from sdm_client import DuckDBSource
+
+    frames = {
+        'territories': territories(),
+        'orders': orders(),
+        'details': details(),
+        'stores': stores(),
+        'shipments': shipments(),
+    }
+    frames.update(tables)
+    named = {link.source_table for link in links} | {
+        link.target_table for link in links
+    }
+    connection = duckdb.connect()
+    for name in sorted(named):
+        frame = frames[name]
+        connection.register('frame', frame)
+        connection.execute(f'CREATE TABLE {name} AS SELECT * FROM frame')
+        connection.unregister('frame')
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        return Schema.from_source(
+            DuckDBSource(connection),
+            primary_keys={k: v for k, v in KEYS.items() if k in named},
+            time_columns={k: v for k, v in TIMES.items() if k in named},
+            relationships=links,
+            check_keys=False,
+        )
+
+
+def source_labels(query: str, described: Schema) -> pd.DataFrame:
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        request = PredictiveQuery(query, described).materialize(
+            indices=[0],
+            model=KumoRelational(),
+            anchor_time=_days(90),
+            context_anchor_time=ANCHOR,
+        )
+    table = request.payloads[0]['context']['instance_table']
+    frame = pd.DataFrame(table['rows'], columns=table['columns'])
+    return pd.DataFrame(
+        {
+            'entity': frame['__kumo_entity_ref_0'].astype(int),
+            'anchor': pd.to_datetime(
+                frame['__kumo_anchor_time']
+            ).dt.tz_localize(None),
+            'label': frame['TARGET'].astype(float),
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ('aggregate', 'route'),
+    [('SUM', TWO_HOPS), ('COUNT', THREE_HOPS)],
+    ids=['two links', 'three links'],
+)
+def test_a_database_source_follows_the_route(aggregate, route):
+    target = 'details.amount' if aggregate == 'SUM' else 'details.*'
+    query = (
+        f'PREDICT {aggregate}({target}, 0, 30, days) FOR EACH territories.tid'
+    )
+    labels = source_labels(query, duckdb_schema(route))
+    assert_every_entity_at_the_anchor(labels)
+    want = expected(labels, route, aggregate)
+    assert labels.label.tolist() == want
+    assert any(want)
+
+    # The same labels as from frames, whichever order each draws them in.
+    def rows(frame: pd.DataFrame) -> list[tuple[int, pd.Timestamp, float]]:
+        return sorted(frame.itertuples(index=False, name=None))
+
+    assert rows(labels) == rows(context_labels(query, route))
+
+
+def test_a_key_repeated_in_a_middle_table_is_refused_not_counted_twice():
+    """Two rows of orders hold one key: every detail of that order would be
+    reached twice."""
+    repeated = pd.concat([orders(), orders().iloc[[0]]], ignore_index=True)
+    with pytest.raises(StructuredDataError) as raised:
+        source_labels(
+            'PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid',
+            duckdb_schema(TWO_HOPS, orders=repeated),
+        )
+    message = str(raised.value)
+    assert raised.value.code == 'INVALID_REQUEST', message
+    assert 'orders.oid is not unique' in message, message

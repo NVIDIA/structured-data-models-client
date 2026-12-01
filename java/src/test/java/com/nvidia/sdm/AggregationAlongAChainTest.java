@@ -266,4 +266,57 @@ class AggregationAlongAChainTest {
     assertTrue(message.contains("details -> shipments -> territories"), message);
     assertFalse(message.contains("an aggregation joins on one key"), message);
   }
+
+  /** Two foreign keys from details into orders: two routes of one length, told apart by column. */
+  @Test void twoLinksIntoOneTableAreRefusedByNamingBothColumns() {
+    List<Relationship> links = new ArrayList<>(TWO_HOPS);
+    links.add(new Relationship("details", "shid", "orders", "oid"));
+    StructuredDataException refused = assertThrows(StructuredDataException.class, () -> contextLabels(
+        "PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid", links));
+    String message = refused.getMessage();
+    assertEquals("INVALID_REQUEST", refused.code(), message);
+    assertTrue(message.contains("details -> orders -> territories (details.oid, orders.tid)"), message);
+    assertTrue(message.contains("details -> orders -> territories (details.shid, orders.tid)"), message);
+  }
+
+  /** A route a link longer is there as well: the shortest is the one followed. */
+  @Test void aLongerRouteBesideTheShortestLeavesTheShortestFollowed() throws Exception {
+    List<Relationship> links = new ArrayList<>(THREE_HOPS);
+    links.add(ORDERS_TO_TERRITORIES);
+    var labels = contextLabels("PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid", links);
+    assertEveryEntityAtTheAnchor(labels);
+    var want = expected(labels, TWO_HOPS, true, "details");
+    assertEquals(want, values(labels));
+    assertNotEquals(expected(labels, THREE_HOPS, true, "details"), want);
+  }
+
+  /** An average, minimum or maximum gives no label to an entity that reaches no rows. */
+  @Test void anEntityThatReachesNoRowsHasNoLabel() throws Exception {
+    var d = table("details");
+    var o = table("orders");
+    for (String aggregate : List.of("AVG", "MIN", "MAX")) {
+      var labels = contextLabels("PREDICT " + aggregate + "(details.amount, 0, 30, days) FOR EACH territories.tid",
+          TWO_HOPS);
+      assertFalse(labels.isEmpty(), aggregate);
+      for (Label label : labels) {
+        assertNotEquals(TERRITORIES - 1, label.entity(), aggregate);
+        List<Double> hits = new ArrayList<>();
+        for (int row = 0; row < DETAILS; row++) {
+          Long order = (Long) d.get("oid").get(row);
+          if (order == null) continue;
+          Long territory = (Long) o.get("tid").get(o.get("oid").indexOf(order));
+          int at = (Integer) d.get("at").get(row);
+          if (territory != null && territory == label.entity() && at > label.anchor()
+              && at <= label.anchor() + WINDOW) hits.add((Double) d.get("amount").get(row));
+        }
+        assertFalse(hits.isEmpty(), aggregate + " " + label);
+        double want = switch (aggregate) {
+          case "AVG" -> hits.stream().mapToDouble(Double::doubleValue).average().orElseThrow();
+          case "MIN" -> Collections.min(hits);
+          default -> Collections.max(hits);
+        };
+        assertEquals(want, label.label(), 1e-4, aggregate + " " + label);
+      }
+    }
+  }
 }
