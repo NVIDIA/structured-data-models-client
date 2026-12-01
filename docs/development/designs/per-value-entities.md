@@ -118,3 +118,11 @@ Per dialect, in `sdm-sql` and `sdm-testkit`, for DuckDB, SQLite, Postgres, Snowf
 - the same seed draws the same values twice and the same values as the engine and `Scan` fallback, and `Lookup`, `KeyCounts` and `Neighbors` equal the in-memory table;
 - a case-insensitive column (Snowflake, Databricks, SQLite `NOCASE`) keeps case variants apart;
 - live runs on DuckDB, SQLite and Postgres every build, and on Snowflake and Databricks where access exists; end to end on AdventureWorks: line sales per `addresses.City`, matching a direct computation.
+
+## Third review (approved), notes folded in
+
+Every read of `T.c` uses the derived relation, not only the value-to-member hop, so no path links a failing member to a value.
+The rank is taken after the member filter and the value-part `WHERE`, on every path, so SQL and the fallback number the same value set.
+Per-relation determinism is an internal flag beside the `serde(skip)` capability, since `ProviderCapabilities.sampling` is one value per provider.
+The comment on `MOST_LINKS` changes with the value-link exemption.
+Known order mismatches, which change only which values are sampled, never labels: SQLite columns mixing storage classes, Postgres databases not in UTF-8, and timestamps finer than microseconds on Snowflake or Databricks.
