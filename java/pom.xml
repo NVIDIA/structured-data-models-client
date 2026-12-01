@@ -17,7 +17,7 @@
 
   <groupId>com.nvidia</groupId>
   <artifactId>structured-data-models-client</artifactId>
-  <!-- Kept at the client's version (rust/Cargo.toml's). -->
+  <!-- The client's version (rust/Cargo.toml's), but for a Java release candidate, which runs ahead of it. -->
   <version>2.0.1rc1</version>
   <packaging>jar</packaging>
 
