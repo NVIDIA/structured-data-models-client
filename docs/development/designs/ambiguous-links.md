@@ -67,6 +67,6 @@ Python `test_ambiguous_links.py` and Java `AmbiguousLinksTest.java`, the same ca
 - Self-link: direct reports only, an employee with none labelled 0, never grand-reports.
 - Unnamed links: each tie rule deciding in turn; the warning offers an alternative last link, not the chosen one.
 - Routes differing only before the last link: the warning names the tie rule and the schema-level remedy, and offers no `FOR EACH` form.
-- Null link values: the `NULL_LINKS` warning carries the count.
+- Null link values: those rows reach no entity, and filtered rows are not counted as null links.
 - A `WHERE` on `orders.status` with a named link: labels equal a direct filtered computation.
 - The resolved entity in `predictive_query.rs` and `time_range.rs` checks: a time range on the referenced table is checked against it.
