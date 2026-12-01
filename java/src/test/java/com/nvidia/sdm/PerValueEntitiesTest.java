@@ -1,0 +1,694 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+// All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+package com.nvidia.sdm;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import com.nvidia.sdm.internal.Json;
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.Statement;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.util.*;
+import java.util.function.Function;
+import java.util.function.Predicate;
+import java.util.stream.Collectors;
+import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.*;
+import org.apache.arrow.vector.table.Table;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+/**
+ * One prediction per distinct value of an ordinary column.
+ *
+ * <p>{@code FOR EACH customers.city}, where {@code city} is neither the key of {@code customers}
+ * nor a link, makes the entity the distinct non-null values of the column. Each city's members are
+ * the customers holding it, and a target reached through them is added up per city. The graph
+ * gains a table of the values, with a size feature that counts only the members the model may see.
+ * A {@code WHERE} on another customer column filters which members count; one on the value or on
+ * an aggregate filters which values are predicted. A link to a column that is not unique (issue 5)
+ * goes through the same table of values. The same fixture as the Python test {@code
+ * test_per_value_entities.py}; the design is {@code docs/development/designs/per-value-entities.md}.
+ */
+@SuppressWarnings("unchecked")
+class PerValueEntitiesTest {
+  static final LocalDateTime ANCHOR = LocalDateTime.of(2024, 3, 1, 0, 0);
+  static final int WINDOW = 30;
+  /** Days from ANCHOR. 5, 15 and 25 fall in its window; none sits on a window's edge. */
+  static final int[] OFFSETS = {-20, 5, 15, 25, 40, 60};
+  static final int TRANSACTIONS = 40;
+
+  /** Two customers have no city; '' is a value; 'paris' and 'Nice ' are near matches. */
+  static final String[] CITIES = {
+    "Paris", "Lyon", "Paris", "Nice", null, "Lyon", "", "paris", "Paris", "Nice", null, "Rome", "Nice "
+  };
+  static final Set<Integer> CORPORATE = Set.of(1, 2, 4, 5, 7, 11);
+  /** Days from ANCHOR; three customers join inside the window at ANCHOR. */
+  static final int[] JOINED = {-100, -90, -80, 5, -70, 15, -60, -50, 25, -40, 10, -10, -20};
+  static final Double[] SCORES = {1.5, -0.0, 0.0, 2.5, 1.5, null, 0.0, 2.5, -0.0, 1.5, 0.0, null, 2.5};
+  static final LocalDateTime[] BIRTHS = {LocalDateTime.of(1990, 1, 1, 0, 0), LocalDateTime.of(1985, 6, 15, 0, 0), null};
+  static final List<List<String>> TAGS = Arrays.asList(
+      List.of("vip", "new"), List.of("new"), List.of(), null, List.of("vip"), List.of("old", "vip"),
+      List.of("new"), null, List.of("old"), List.of("vip", "old"), List.of("new"), List.of(), List.of("vip"));
+  static final int CUSTOMERS = CITIES.length;
+  static final String[] STATUSES = {"paid", "refunded", "open"};
+
+  static final Relationship LINK = new Relationship("transactions", "cid", "customers", "cid");
+  static final Relationship TO_REGION = new Relationship("stores", "region", "targets", "region");
+  static final Map<String, String> KEYS = Map.of("customers", "cid", "transactions", "tid", "stores", "sid",
+      "targets", "gid");
+  static final Map<String, String> TIMES = Map.of("customers", "joined", "transactions", "at", "targets", "at");
+
+  static LocalDateTime days(int n) {
+    return ANCHOR.plusDays(n);
+  }
+
+  /** A table as column name to values: Long, Double, String, Boolean or LocalDateTime. */
+  static Map<String, List<Object>> table(String name) {
+    Map<String, List<Object>> t = new LinkedHashMap<>();
+    switch (name) {
+      case "customers" -> {
+        t.put("cid", range(CUSTOMERS, i -> (long) i));
+        t.put("city", range(CUSTOMERS, i -> CITIES[i]));
+        t.put("segment", range(CUSTOMERS, i -> CORPORATE.contains(i) ? "corporate" : "retail"));
+        t.put("joined", range(CUSTOMERS, i -> days(JOINED[i])));
+        t.put("score", range(CUSTOMERS, i -> SCORES[i]));
+        t.put("born", range(CUSTOMERS, i -> i == 6 ? null : BIRTHS[i % 3]));
+        t.put("vip", range(CUSTOMERS, i -> i % 3 == 0));
+      }
+      case "transactions" -> {
+        t.put("tid", range(TRANSACTIONS, i -> (long) i));
+        t.put("cid", range(TRANSACTIONS, i -> (long) (i % CUSTOMERS)));
+        t.put("amount", range(TRANSACTIONS, i -> i + 1.0));
+        t.put("at", range(TRANSACTIONS, i -> days(OFFSETS[i % OFFSETS.length])));
+        t.put("status", range(TRANSACTIONS, i -> STATUSES[i % 3]));
+      }
+      case "stores" -> {
+        // Stores 0 and 2 share a region; 3's region has no targets; 4 has none.
+        t.put("sid", range(5, i -> (long) i));
+        t.put("region", Arrays.asList("north", "south", "north", "east", null));
+      }
+      case "targets" -> {
+        // Many rows per region; 'west' belongs to no store.
+        String[] regions = {"north", "south", "west"};
+        t.put("gid", range(20, i -> (long) i));
+        t.put("region", range(20, i -> regions[i % 3]));
+        t.put("amount", range(20, i -> i + 1.0));
+        t.put("at", range(20, i -> days(OFFSETS[i % OFFSETS.length])));
+      }
+      default -> throw new IllegalArgumentException(name);
+    }
+    return t;
+  }
+
+  static List<Object> range(int n, Function<Integer, Object> value) {
+    List<Object> out = new ArrayList<>();
+    for (int i = 0; i < n; i++) out.add(value.apply(i));
+    return out;
+  }
+
+  static Object firstNonNull(List<Object> values) {
+    return values.stream().filter(Objects::nonNull).findFirst().orElseThrow();
+  }
+
+  static Table arrow(RootAllocator allocator, String name) {
+    List<FieldVector> columns = new ArrayList<>();
+    try {
+      for (var column : table(name).entrySet()) {
+        String field = column.getKey();
+        List<Object> values = column.getValue();
+        Object sample = firstNonNull(values);
+        FieldVector vector = sample instanceof LocalDateTime ? new TimeStampMilliVector(field, allocator)
+            : sample instanceof Double ? new Float8Vector(field, allocator)
+            : sample instanceof String ? new VarCharVector(field, allocator)
+            : sample instanceof Boolean ? new BitVector(field, allocator)
+            : new BigIntVector(field, allocator);
+        columns.add(vector);
+        vector.allocateNew();
+        for (int row = 0; row < values.size(); row++) {
+          Object value = values.get(row);
+          if (value == null) vector.setNull(row);
+          else if (vector instanceof TimeStampMilliVector time)
+            time.setSafe(row, ((LocalDateTime) value).toInstant(ZoneOffset.UTC).toEpochMilli());
+          else if (vector instanceof Float8Vector floats) floats.setSafe(row, (Double) value);
+          else if (vector instanceof VarCharVector text) text.setSafe(row, ((String) value).getBytes(StandardCharsets.UTF_8));
+          else if (vector instanceof BitVector bits) bits.setSafe(row, (Boolean) value ? 1 : 0);
+          else ((BigIntVector) vector).setSafe(row, (Long) value);
+        }
+        vector.setValueCount(values.size());
+      }
+      return new Table(columns);
+    } finally {
+      columns.forEach(FieldVector::close);
+    }
+  }
+
+  static Schema schema(List<String> names, List<Relationship> links) {
+    try (RootAllocator allocator = new RootAllocator()) {
+      Map<String, Table> tables = new LinkedHashMap<>();
+      try {
+        for (String name : names) tables.put(name, arrow(allocator, name));
+        Schema schema = Schema.fromData(tables);
+        for (String name : names) {
+          schema = schema.withPrimaryKey(name, KEYS.get(name));
+          if (TIMES.containsKey(name)) schema = schema.withTimeColumn(name, TIMES.get(name));
+        }
+        return schema.withRelationships(links);
+      } finally {
+        tables.values().forEach(Table::close);
+      }
+    }
+  }
+
+  static Schema shop() {
+    return schema(List.of("customers", "transactions"), List.of(LINK));
+  }
+
+  // --- reading a request ---------------------------------------------------------------------
+
+  /** A materialized request's payload, and every warning materializing it wrote. */
+  record Said(Map<String, Object> payload, List<String> warnings) {}
+
+  static Said materialize(String query, Schema schema, List<?> indices) throws Exception {
+    return materialize(query, schema, indices, options -> options);
+  }
+
+  static Said materialize(String query, Schema schema, List<?> indices,
+      Function<MaterializeOptions.Builder, MaterializeOptions.Builder> more) throws Exception {
+    PrintStream original = System.err;
+    ByteArrayOutputStream written = new ByteArrayOutputStream();
+    System.setErr(new PrintStream(written, true, StandardCharsets.UTF_8));
+    Request request;
+    try {
+      request = PredictiveQuery.parse(query).materialize(schema, more.apply(MaterializeOptions.builder()
+          .model(SdmClient.KUMO_RELATIONAL).indices(indices).anchorTime(days(90)).contextAnchorTime(ANCHOR)).build());
+    } finally {
+      System.setErr(original);
+    }
+    var payload = (Map<String, Object>) Json.read(request.payloads().get(0).getBytes(StandardCharsets.UTF_8));
+    return new Said(payload, written.toString(StandardCharsets.UTF_8).lines().toList());
+  }
+
+  static List<Map<String, Object>> rows(Map<String, Object> table) {
+    List<String> columns = (List<String>) table.get("columns");
+    List<Map<String, Object>> out = new ArrayList<>();
+    for (List<Object> row : (List<List<Object>>) table.get("rows")) {
+      Map<String, Object> named = new LinkedHashMap<>();
+      for (int i = 0; i < columns.size(); i++) named.put(columns.get(i), row.get(i));
+      out.add(named);
+    }
+    return out;
+  }
+
+  static List<Map<String, Object>> instances(Said said, String part) {
+    return rows((Map<String, Object>) ((Map<String, Object>) said.payload().get(part)).get("instance_table"));
+  }
+
+  static List<Map<String, Object>> related(Said said, String part, String table) {
+    var tables = (Map<String, Object>) ((Map<String, Object>) said.payload().get(part)).get("related_tables");
+    return rows((Map<String, Object>) tables.get(table));
+  }
+
+  static LocalDateTime time(Object written) {
+    return LocalDateTime.parse(written.toString().substring(0, 19));
+  }
+
+  /** One context label: a value, its anchor, and the label. */
+  record Label(Object entity, LocalDateTime anchor, double label) {}
+
+  static List<Label> labels(Said said) {
+    return instances(said, "context").stream().map(row -> new Label(row.get("__kumo_entity_ref_0"),
+        time(row.get("__kumo_anchor_time")), ((Number) row.get("TARGET")).doubleValue())).toList();
+  }
+
+  /** The one table of values the request carries, and its value column. */
+  static String[] valueTable(Said said) {
+    var tables = (Map<String, Object>) ((Map<String, Object>) said.payload().get("schema")).get("related_tables");
+    var names = tables.keySet().stream().filter(n -> n.startsWith("__kumo_values_")).toList();
+    assertEquals(1, names.size(), tables.keySet()::toString);
+    var keys = ((List<String>) ((Map<String, Object>) tables.get(names.get(0))).get("primary_key")).stream()
+        .filter(k -> !k.equals("instance_id")).toList();
+    assertEquals(1, keys.size(), keys::toString);
+    return new String[] {names.get(0), keys.get(0)};
+  }
+
+  static Set<List<Object>> linksInto(Said said, String table) {
+    Set<List<Object>> out = new HashSet<>();
+    for (var link : (List<Map<String, Object>>) ((Map<String, Object>) said.payload().get("schema")).get("relationships"))
+      if (table.equals(link.get("target_table"))) out.add(List.of(String.valueOf(link.get("source_table")),
+          link.get("source_columns")));
+    return out;
+  }
+
+  // --- the direct computation ------------------------------------------------------------------
+
+  /** A value as the fixture holds it, -0.0 as 0.0: the payload's JSON read back to that type. */
+  static Object normal(String column, Object value) {
+    if (value == null) return null;
+    return switch (column) {
+      case "score" -> ((Number) value).doubleValue() + 0.0;
+      case "born" -> value instanceof LocalDateTime t ? t : time(value);
+      case "vip" -> (Boolean) value;
+      case "sid" -> ((Number) value).longValue();
+      default -> value.toString();
+    };
+  }
+
+  static boolean inWindow(LocalDateTime at, LocalDateTime anchor) {
+    return at.isAfter(anchor) && !at.isAfter(anchor.plusDays(WINDOW));
+  }
+
+  static Predicate<Integer> everyone() {
+    return i -> true;
+  }
+
+  static Predicate<Integer> segment(String segment) {
+    return i -> (CORPORATE.contains(i) ? "corporate" : "retail").equals(segment);
+  }
+
+  /** The customers that count and hold {@code value} in {@code column}. */
+  static List<Integer> holding(String column, Object value, Predicate<Integer> who) {
+    var c = table("customers");
+    List<Integer> out = new ArrayList<>();
+    for (int i = 0; i < CUSTOMERS; i++) {
+      Object held = normal(column, c.get(column).get(i));
+      if (held != null && held.equals(normal(column, value)) && who.test(i)) out.add(i);
+    }
+    return out;
+  }
+
+  /** The amounts, in the window at {@code anchor}, of the transactions of {@code customers}. */
+  static double sum(List<Integer> customers, LocalDateTime anchor) {
+    var t = table("transactions");
+    double total = 0;
+    for (int row = 0; row < TRANSACTIONS; row++)
+      if (customers.contains((int) (long) (Long) t.get("cid").get(row)) && inWindow((LocalDateTime) t.get("at").get(row), anchor))
+        total += (Double) t.get("amount").get(row);
+    return total;
+  }
+
+  static List<Double> expectedSums(List<Label> labels, String column, Predicate<Integer> who) {
+    return labels.stream().map(l -> sum(holding(column, l.entity(), who), l.anchor())).toList();
+  }
+
+  static List<Double> expectedJoins(List<Label> labels) {
+    return labels.stream().map(l -> (double) holding("city", l.entity(), everyone()).stream()
+        .filter(i -> inWindow(days(JOINED[i]), l.anchor())).count()).toList();
+  }
+
+  /** The distinct non-null values held by a counted member that joined by {@code anchor}. */
+  static List<Object> valuesAt(LocalDateTime anchor, String column, Predicate<Integer> who) {
+    var c = table("customers");
+    Set<Object> out = new HashSet<>();
+    for (int i = 0; i < CUSTOMERS; i++)
+      if (c.get(column).get(i) != null && !days(JOINED[i]).isAfter(anchor) && who.test(i))
+        out.add(normal(column, c.get(column).get(i)));
+    return sorted(out);
+  }
+
+  static List<Object> sorted(Collection<Object> values) {
+    List<Object> out = new ArrayList<>(values);
+    out.sort((a, b) -> ((Comparable<Object>) a).compareTo(b));
+    return out;
+  }
+
+  static List<Object> atAnchor(List<Label> labels, String column) {
+    return sorted(labels.stream().filter(l -> l.anchor().equals(ANCHOR)).map(l -> normal(column, l.entity())).toList());
+  }
+
+  static List<Double> values(List<Label> labels) {
+    return labels.stream().map(Label::label).toList();
+  }
+
+  static List<String> mentioning(List<String> said, String... words) {
+    return said.stream().filter(line -> Arrays.stream(words).allMatch(line::contains)).toList();
+  }
+
+  static final String SUM_PER = "PREDICT SUM(transactions.amount, 0, 30, days) FOR EACH ";
+  static final String CITY = "customers.city";
+  static final String RETAIL = SUM_PER + CITY + " WHERE customers.segment=\"retail\"";
+  static final String AT_LEAST_ONE = "COUNT(transactions.*, -INF, 0, days) > 0";
+  static final List<Object> ALL_CITIES =
+      sorted(Arrays.stream(CITIES).filter(Objects::nonNull).collect(Collectors.toSet()));
+
+  // --- one prediction per distinct value -------------------------------------------------------
+
+  @Test void onePredictionPerDistinctCity() throws Exception {
+    var said = materialize(SUM_PER + CITY, shop(), ALL_CITIES);
+    assertEquals(ALL_CITIES, instances(said, "predict").stream().map(r -> r.get("__kumo_entity_ref_0")).toList());
+    assertEquals(valuesAt(ANCHOR, "city", everyone()), atAnchor(labels(said), "city"));
+    assertEquals(ALL_CITIES, valuesAt(ANCHOR, "city", everyone()));
+    assertTrue(linksInto(said, valueTable(said)[0]).contains(List.of("customers", List.of("city"))));
+  }
+
+  /** COUNT(customers.*) counts the customers of each city that join in the window. */
+  @Test void aTargetOnTheMembersIsCountedPerCity() throws Exception {
+    var labels = labels(materialize("PREDICT COUNT(customers.*, 0, 30, days) FOR EACH " + CITY, shop(), List.of("Paris")));
+    var want = expectedJoins(labels);
+    assertEquals(want, values(labels));
+    assertTrue(want.stream().anyMatch(v -> v > 0), "nothing was counted");
+  }
+
+  /** transactions -> customers -> city: each city adds up its customers' transactions. */
+  @Test void aTargetThroughTheMembersIsAddedUpPerCity() throws Exception {
+    var labels = labels(materialize(SUM_PER + CITY, shop(), List.of("Paris")));
+    var want = expectedSums(labels, "city", everyone());
+    assertEquals(want, values(labels));
+    assertTrue(want.stream().anyMatch(v -> v > 0), "nothing was reached");
+  }
+
+  // --- the size feature does not leak ----------------------------------------------------------
+
+  @Test void theSizeFeatureCountsOnlyMembersUpToTheEarliestAnchor() throws Exception {
+    var said = materialize(SUM_PER + CITY, shop(), ALL_CITIES);
+    LocalDateTime earliest = ANCHOR.plusYears(10);
+    for (String part : List.of("context", "predict"))
+      for (var row : instances(said, part)) {
+        LocalDateTime anchor = time(row.get("__kumo_anchor_time"));
+        if (anchor.isBefore(earliest)) earliest = anchor;
+      }
+    final LocalDateTime cut = earliest;
+    Function<Object, Long> seen = value -> holding("city", value, everyone()).stream()
+        .filter(i -> !days(JOINED[i]).isAfter(cut)).count();
+    assertNotEquals(ALL_CITIES.stream().map(seen).toList(),
+        ALL_CITIES.stream().map(v -> (long) holding("city", v, everyone()).size()).toList(),
+        "the fixture no longer has members joining after the earliest anchor");
+    String[] value = valueTable(said);
+    for (String part : List.of("context", "predict")) {
+      var rows = related(said, part, value[0]);
+      assertFalse(rows.isEmpty(), part);
+      for (var row : rows)
+        assertEquals(seen.apply(row.get(value[1])), ((Number) row.get("__kumo_rows")).longValue(), part + " " + row);
+    }
+  }
+
+  // --- nulls, empty strings and near matches ----------------------------------------------------
+
+  @Test void nullsFormNoValueAndBelongToNoCity() throws Exception {
+    var said = materialize(SUM_PER + CITY, shop(), List.of("Paris"));
+    var labels = labels(said);
+    assertTrue(labels.stream().noneMatch(l -> l.entity() == null));
+    assertTrue(labels.stream().anyMatch(l -> "".equals(l.entity())), "the empty string is a value");
+    List<Integer> homeless = new ArrayList<>(), housed = new ArrayList<>();
+    for (int i = 0; i < CUSTOMERS; i++) (CITIES[i] == null ? homeless : housed).add(i);
+    assertTrue(sum(homeless, ANCHOR) > 0, "the fixture lost its homeless rows in the window");
+    assertEquals(sum(housed, ANCHOR),
+        labels.stream().filter(l -> l.anchor().equals(ANCHOR)).mapToDouble(Label::label).sum());
+    assertFalse(mentioning(said.warnings(), CITY, "null").isEmpty(), said.warnings()::toString);
+  }
+
+  @Test void caseVariantsStayDistinctAndAWarningNamesThem() throws Exception {
+    var said = materialize(SUM_PER + CITY, shop(), List.of("Paris"));
+    var labels = labels(said);
+    assertTrue(labels.stream().map(Label::entity).collect(Collectors.toSet())
+        .containsAll(List.of("Paris", "paris", "Nice", "Nice ")));
+    assertEquals(expectedSums(labels, "city", everyone()), values(labels));
+    Function<String, List<Double>> at = city -> labels.stream()
+        .filter(l -> l.entity().equals(city) && l.anchor().equals(ANCHOR)).map(Label::label).toList();
+    assertNotEquals(at.apply("Paris"), at.apply("paris"));
+    assertFalse(mentioning(said.warnings(), CITY, "Paris", "paris", "Nice").isEmpty(), said.warnings()::toString);
+  }
+
+  // --- WHERE ------------------------------------------------------------------------------------
+
+  @Test void aMemberFilterCountsOnlyTheMembersThatPass() throws Exception {
+    var said = materialize(RETAIL, shop(), List.of("Paris"));
+    var labels = labels(said);
+    assertEquals(valuesAt(ANCHOR, "city", segment("retail")), atAnchor(labels, "city"));
+    assertTrue(labels.stream().noneMatch(l -> "Lyon".equals(l.entity())), "Lyon has no retail customer");
+    var want = expectedSums(labels, "city", segment("retail"));
+    assertEquals(want, values(labels));
+    assertNotEquals(expectedSums(labels, "city", everyone()), want, "the filter changes no label");
+    assertTrue(mentioning(said.warnings(), "some member").isEmpty(), said.warnings()::toString);
+  }
+
+  @Test void theModelGraphLinksOnlyTheMembersThatPass() throws Exception {
+    var said = materialize(RETAIL, shop(), List.of("Paris", "Nice"));
+    int seen = 0;
+    for (String part : List.of("context", "predict")) {
+      Map<Object, Object> value = new HashMap<>();
+      for (var row : instances(said, part)) value.put(row.get("instance_id"), row.get("__kumo_entity_ref_0"));
+      for (var row : related(said, part, "customers")) {
+        Object city = value.get(row.get("instance_id"));
+        int cid = ((Number) row.get("cid")).intValue();
+        assertTrue(holding("city", city, segment("retail")).contains(cid), part + " " + city + " " + cid);
+        seen++;
+      }
+    }
+    assertTrue(seen > 0, "no member reached the graph");
+  }
+
+  @Test void aFilterOnTheValueFiltersValues() throws Exception {
+    var labels = labels(materialize(SUM_PER + CITY + " WHERE customers.city IN (\"Paris\", \"Nice\")", shop(),
+        List.of("Paris")));
+    assertEquals(Set.of("Paris", "Nice"), labels.stream().map(Label::entity).collect(Collectors.toSet()));
+    assertEquals(expectedSums(labels, "city", everyone()), values(labels));
+  }
+
+  /** The cities, present at {@code anchor}, with a customer's transaction by then. */
+  static Set<Object> withATransactionBy(LocalDateTime anchor) {
+    var t = table("transactions");
+    Set<Object> out = new HashSet<>();
+    for (int row = 0; row < TRANSACTIONS; row++) {
+      int cid = (int) (long) (Long) t.get("cid").get(row);
+      if (CITIES[cid] != null && !((LocalDateTime) t.get("at").get(row)).isAfter(anchor)) out.add(CITIES[cid]);
+    }
+    out.retainAll(valuesAt(anchor, "city", everyone()));
+    return out;
+  }
+
+  @Test void aFilterOnAnAggregateFiltersValues() throws Exception {
+    var labels = labels(materialize(SUM_PER + CITY + " WHERE " + AT_LEAST_ONE, shop(), List.of("Paris")));
+    var kept = sorted(withATransactionBy(ANCHOR));
+    assertTrue(!kept.isEmpty() && kept.size() < valuesAt(ANCHOR, "city", everyone()).size(), "the filter keeps all");
+    assertEquals(kept, atAnchor(labels, "city"));
+    assertEquals(expectedSums(labels, "city", everyone()), values(labels));
+  }
+
+  /** A city is kept when some customer of it is corporate or it has a transaction; all members count. */
+  @Test void aMixedConditionIsReadAsSomeMemberHoldsAndWarns() throws Exception {
+    var said = materialize(SUM_PER + CITY + " WHERE customers.segment=\"corporate\" OR " + AT_LEAST_ONE, shop(),
+        List.of("Paris"));
+    var labels = labels(said);
+    Set<Object> kept = new HashSet<>(withATransactionBy(ANCHOR));
+    for (int i : CORPORATE) if (CITIES[i] != null && !days(JOINED[i]).isAfter(ANCHOR)) kept.add(CITIES[i]);
+    assertNotEquals(withATransactionBy(ANCHOR), kept, "the fixture cannot tell the readings apart");
+    assertEquals(sorted(kept), atAnchor(labels, "city"));
+    assertEquals(expectedSums(labels, "city", everyone()), values(labels));
+    assertFalse(mentioning(said.warnings(), "customers.segment", CITY).isEmpty(), said.warnings()::toString);
+  }
+
+  // --- columns of other types ---------------------------------------------------------------------
+
+  @ParameterizedTest
+  @ValueSource(strings = {"score", "born", "vip"})
+  void aFloatTimestampOrBooleanColumnIsAValueEntity(String column) throws Exception {
+    Object first = table("customers").get(column).get(0);
+    var labels = labels(materialize(SUM_PER + "customers." + column, shop(),
+        List.of(first)));
+    assertEquals(valuesAt(ANCHOR, column, everyone()), atAnchor(labels, column));
+    var want = expectedSums(labels, column, everyone());
+    assertEquals(want, values(labels));
+    assertTrue(want.stream().anyMatch(v -> v > 0), "nothing was reached");
+  }
+
+  @Test void minusZeroAndZeroAreOneValue() throws Exception {
+    var labels = labels(materialize(SUM_PER + "customers.score", shop(), List.of(0.0)));
+    var zeros = labels.stream().filter(l -> l.anchor().equals(ANCHOR) && ((Number) l.entity()).doubleValue() == 0.0)
+        .toList();
+    assertEquals(1, zeros.size(), labels::toString);
+    assertEquals("0.0", String.valueOf(((Number) zeros.get(0).entity()).doubleValue()));
+    assertEquals(List.of(0.0, 1.5, 2.5), atAnchor(labels, "score"));
+  }
+
+  // --- a column whose value changes over time ---------------------------------------------------
+
+  @Test void aColumnThatCanChangeIsReadAsItIsNowAndWarns() throws Exception {
+    var said = materialize("PREDICT COUNT(transactions.*, 0, 30, days) FOR EACH transactions.status", shop(),
+        List.of("paid"));
+    var labels = labels(said);
+    assertEquals(sorted(List.of((Object[]) STATUSES)), atAnchor(labels, "status"));
+    var t = table("transactions");
+    List<Double> want = new ArrayList<>();
+    for (Label l : labels) {
+      double n = 0;
+      for (int row = 0; row < TRANSACTIONS; row++)
+        if (t.get("status").get(row).equals(l.entity()) && inWindow((LocalDateTime) t.get("at").get(row), l.anchor())) n++;
+      want.add(n);
+    }
+    assertEquals(want, values(labels));
+    assertFalse(mentioning(said.warnings(), "transactions.status", "is read as it is now").isEmpty(),
+        said.warnings()::toString);
+    var city = materialize(SUM_PER + CITY, shop(), List.of("Paris"));
+    assertFalse(mentioning(city.warnings(), CITY, "is read as it is now").isEmpty(), city.warnings()::toString);
+  }
+
+  // --- explicit indices that name no value ------------------------------------------------------
+
+  @Test void indicesNamingAbsentValuesAreRefusedWithTheNearMatch() {
+    var raised = assertThrows(StructuredDataException.class,
+        () -> materialize(SUM_PER + CITY, shop(), List.of("PARIS", "Atlantis")));
+    String message = raised.getMessage();
+    assertEquals("INVALID_REQUEST", raised.code(), message);
+    for (String word : List.of("PARIS", "Atlantis", "'Paris'", "'paris'")) assertTrue(message.contains(word), message);
+  }
+
+  // --- a link to a column that is not unique (issue 5) ------------------------------------------
+
+  static final String TARGETS_PER_STORE = "PREDICT SUM(targets.amount, 0, 30, days) FOR EACH stores.sid";
+
+  @Test void aLinkToARepeatedColumnCountsEachRowOnce() throws Exception {
+    var said = materialize(TARGETS_PER_STORE, schema(List.of("stores", "targets"), List.of(TO_REGION)), List.of(3L));
+    var labels = labels(said);
+    assertEquals(range(5, i -> (long) i), atAnchor(labels, "sid"));
+    var s = table("stores");
+    var g = table("targets");
+    List<Double> want = new ArrayList<>();
+    for (Label l : labels) {
+      Object region = s.get("region").get((int) (long) (Long) normal("sid", l.entity()));
+      double total = 0;
+      for (int row = 0; row < 20; row++)
+        if (region != null && region.equals(g.get("region").get(row)) && inWindow((LocalDateTime) g.get("at").get(row), l.anchor()))
+          total += (Double) g.get("amount").get(row);
+      want.add(total);
+    }
+    assertEquals(want, values(labels));
+    // The store whose region no target holds is labelled 0, not left out.
+    assertTrue(labels.stream().filter(l -> normal("sid", l.entity()).equals(3L)).allMatch(l -> l.label() == 0.0));
+    // Two stores share north, and each gets north's sum once.
+    var north = labels.stream().filter(l -> l.anchor().equals(ANCHOR) && List.of(0L, 2L).contains(normal("sid", l.entity())))
+        .map(Label::label).collect(Collectors.toSet());
+    assertEquals(1, north.size(), north::toString);
+    assertTrue(north.iterator().next() > 0);
+    assertFalse(mentioning(said.warnings(), "stores.region", "targets.region").isEmpty(), said.warnings()::toString);
+  }
+
+  @Test void theTableOfValuesIsTheUnionOfBothSides() throws Exception {
+    var said = materialize(TARGETS_PER_STORE, schema(List.of("stores", "targets"), List.of(TO_REGION)), List.of(3L));
+    String[] value = valueTable(said);
+    assertEquals(Set.of(List.of("stores", List.of("region")), List.of("targets", List.of("region"))),
+        linksInto(said, value[0]));
+    var east = related(said, "predict", value[0]).stream().filter(r -> "east".equals(r.get(value[1]))).toList();
+    assertEquals(1, east.size(), east::toString);
+    assertEquals(0L, ((Number) east.get(0).get("__kumo_rows")).longValue());
+  }
+
+  // --- the same values read from a database ---------------------------------------------------
+
+  static final DateTimeFormatter ISO = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+
+  /** The shop in a new database, with the customers' tags as a list column on DuckDB if asked. */
+  static Connection database(String kind, boolean withTags) throws Exception {
+    boolean sqlite = kind.equals("sqlite");
+    Connection connection = DriverManager.getConnection(sqlite ? "jdbc:sqlite::memory:" : "jdbc:duckdb:");
+    for (String name : List.of("customers", "transactions")) {
+      var t = table(name);
+      List<String> columns = new ArrayList<>();
+      for (var column : t.entrySet()) {
+        Object sample = firstNonNull(column.getValue());
+        String type = sample instanceof LocalDateTime ? (sqlite ? "TEXT" : "TIMESTAMP")
+            : sample instanceof Double ? (sqlite ? "REAL" : "DOUBLE")
+            : sample instanceof String ? (sqlite ? "TEXT" : "VARCHAR")
+            : sample instanceof Boolean ? (sqlite ? "INTEGER" : "BOOLEAN") : (sqlite ? "INTEGER" : "BIGINT");
+        columns.add("\"" + column.getKey() + "\" " + type);
+      }
+      try (Statement statement = connection.createStatement()) {
+        statement.execute("CREATE TABLE " + name + " (" + String.join(", ", columns) + ")");
+      }
+      String marks = String.join(", ", Collections.nCopies(t.size(), "?"));
+      try (PreparedStatement insert = connection.prepareStatement("INSERT INTO " + name + " VALUES (" + marks + ")")) {
+        int count = t.values().iterator().next().size();
+        for (int row = 0; row < count; row++) {
+          int at = 1;
+          for (List<Object> values : t.values()) {
+            Object value = values.get(row);
+            if (value instanceof LocalDateTime time)
+              insert.setObject(at, sqlite ? time.format(ISO) : java.sql.Timestamp.valueOf(time));
+            else if (sqlite && value instanceof Boolean b) insert.setLong(at, b ? 1 : 0);
+            else insert.setObject(at, value);
+            at++;
+          }
+          insert.executeUpdate();
+        }
+      }
+    }
+    if (withTags) {
+      try (Statement statement = connection.createStatement()) {
+        statement.execute("ALTER TABLE customers ADD COLUMN tags VARCHAR[]");
+        for (int i = 0; i < CUSTOMERS; i++) {
+          List<String> tags = TAGS.get(i);
+          String list = tags == null ? "NULL"
+              : tags.stream().map(tag -> "'" + tag + "'").collect(Collectors.joining(", ", "[", "]"));
+          statement.execute("UPDATE customers SET tags = " + list + " WHERE cid = " + i);
+        }
+      }
+    }
+    return connection;
+  }
+
+  static Schema described(String kind, Connection connection) {
+    Source source = kind.equals("sqlite") ? SqliteSource.of(connection) : DuckDbSource.of(connection);
+    return Schema.fromSource(source, FromSourceOptions.builder()
+        .primaryKey("customers", "cid").primaryKey("transactions", "tid")
+        .timeColumn("customers", "joined").timeColumn("transactions", "at")
+        .relationships(List.of(LINK)).checkKeys(false).build());
+  }
+
+  static List<String> sortedLabels(List<Label> labels) {
+    return labels.stream().map(l -> l.entity() + "|" + l.anchor() + "|" + l.label()).sorted().toList();
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void aDatabaseSourceGivesTheLabelsFramesGive(boolean retail) throws Exception {
+    String query = retail ? RETAIL : SUM_PER + CITY;
+    try (Connection connection = database("duckdb", false)) {
+      var labels = labels(materialize(query, described("duckdb", connection), List.of("Paris")));
+      assertEquals(expectedSums(labels, "city", retail ? segment("retail") : everyone()), values(labels));
+      assertEquals(sortedLabels(labels(materialize(query, shop(), List.of("Paris")))), sortedLabels(labels));
+    }
+  }
+
+  @Test void aListColumnCountsEachElementAndWarns() throws Exception {
+    try (Connection connection = database("duckdb", true)) {
+      var said = materialize(SUM_PER + "customers.tags", described("duckdb", connection), List.of("vip"));
+      var labels = labels(said);
+      assertEquals(List.of("new", "old", "vip"), atAnchor(labels, "tags"));
+      List<Double> want = new ArrayList<>();
+      for (Label l : labels) {
+        List<Integer> holding = new ArrayList<>();
+        for (int i = 0; i < CUSTOMERS; i++) if (TAGS.get(i) != null && TAGS.get(i).contains(l.entity())) holding.add(i);
+        want.add(sum(holding, l.anchor()));
+      }
+      assertEquals(want, values(labels));
+      assertTrue(want.stream().anyMatch(v -> v > 0));
+      assertFalse(mentioning(said.warnings(), "customers.tags").isEmpty(), said.warnings()::toString);
+    }
+  }
+
+  static List<String> contextDraw(String kind) throws Exception {
+    try (Connection connection = database(kind, false)) {
+      var said = materialize(SUM_PER + CITY, described(kind, connection), List.of("Paris"),
+          options -> options.numContextSamples(4).randomSeed(11));
+      return instances(said, "context").stream()
+          .map(r -> r.get("__kumo_entity_ref_0") + "|" + r.get("__kumo_anchor_time")).toList();
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"duckdb", "sqlite"})
+  void theSameSeedDrawsTheSameValues(String kind) throws Exception {
+    var first = contextDraw(kind);
+    assertTrue(!first.isEmpty() && first.size() <= 4, first::toString);
+    assertEquals(first, contextDraw(kind));
+  }
+}
