@@ -844,6 +844,8 @@ impl Snapshot {
             .get(table)
             .ok_or_else(|| invalid("unknown entity table"))?;
         let mut found = Vec::new();
+        // The keys no row holds, in the order given, as the caller gave them.
+        let mut absent = Vec::new();
         for (column, encoding) in columns {
             let encoding = encoding.or_else(|| {
                 (named_table.key_encoding.is_some()
@@ -851,13 +853,30 @@ impl Snapshot {
                 .then_some(StringEncoding::Utf8)
             });
             let wanted = encoded_keys(column, encoding)?;
-            found.extend(wanted.iter().map(|key| {
-                key.as_ref()
+            for (at, key) in wanted.iter().enumerate() {
+                let row = key
+                    .as_ref()
                     .and_then(|key| named_table.index.get(key))
-                    .copied()
-            }));
+                    .copied();
+                if row.is_none() {
+                    absent.push(crate::keys::named(column.as_ref(), at));
+                }
+                found.push(row);
+            }
         }
-        let missing = found.iter().filter(|row| row.is_none()).count();
+        let missing = absent.len();
+        if missing > 0 && self.dropped_summary().is_none() {
+            // No row was dropped as unusable, so the keys are not in the
+            // table: said as a source's lookup says it.
+            return Err(CoreError::new(
+                Sentence::NotInTable,
+                "an entity to predict for is not in the entity table",
+            )
+            .with_field("field", Detail::text("indices"))
+            .with_field("reason", Detail::text("not_in_table"))
+            .with_field("table", Detail::text(table))
+            .with_field("keys", Detail::List(absent)));
+        }
         if missing > 0 {
             return Err(CoreError::new(
                 Sentence::FrameTaskReferences,

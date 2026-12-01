@@ -2708,7 +2708,6 @@ fn names<'a>(names: impl IntoIterator<Item = &'a str>) -> Detail {
 /// (`_drop_context_that_answers_the_question`).
 fn notices(
     asker: &Asker,
-    description: &SourceDescription,
     graph: &Graph,
     asked: &Asked,
     sent: &BTreeSet<String>,
@@ -2716,11 +2715,13 @@ fn notices(
     answering: usize,
     windowed: bool,
 ) {
-    let mut missing: Vec<&str> = description
+    // The schema's tables: the graph's, apart from the tables of values
+    // the run adds, which the caller never named.
+    let mut missing: Vec<&str> = graph
         .tables
         .iter()
         .map(|t| t.name.as_str())
-        .filter(|n| !sent.contains(*n))
+        .filter(|n| !crate::pql::is_value_table(n) && !sent.contains(*n))
         .collect();
     missing.sort_unstable();
     // The tables a path of edges connects to the entity table, read in
@@ -4323,7 +4324,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             repeated.dedup();
             let mut keys: Vec<Scalar> = Vec::with_capacity(repeated.len());
             for at in repeated {
-                let value = key_scalar(scored.as_ref(), at - num_train);
+                let value = sdm_engine::keys::named(scored.as_ref(), at - num_train);
                 if !keys.contains(&value) {
                     keys.push(value);
                 }
@@ -4359,7 +4360,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             let found: BTreeSet<usize> = positions.iter().copied().collect();
             let keys = (num_train..examples_total)
                 .filter(|at| !found.contains(at))
-                .map(|at| key_scalar(scored.as_ref(), at - num_train))
+                .map(|at| sdm_engine::keys::named(scored.as_ref(), at - num_train))
                 .collect();
             return Err(invalid(
                 Sentence::NotInTable,
@@ -4535,7 +4536,6 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // counted across the calls.
     notices(
         asker,
-        &description,
         &graph,
         &asked,
         &sent,
@@ -5827,7 +5827,7 @@ fn repeated_key(
         if let Some(index) = index {
             counts[*index] += 1;
             if counts[*index] == 2 && example.is_none() {
-                example = Some(key_scalar(found.as_ref(), at));
+                example = Some(sdm_engine::keys::named(found.as_ref(), at));
             }
         }
     }
@@ -6033,34 +6033,6 @@ fn big_integers(table: &Table, batch: RecordBatch) -> Result<(RecordBatch, bool)
     RecordBatch::try_new(Arc::new(schema), columns)
         .map(|batch| (batch, true))
         .map_err(|_| internal("a fetch's big integers do not read back into its rows"))
-}
-
-/// One entity the caller gave, as a scalar a refusal names it by: an
-/// integer, a float or text as itself, any other unnamed (null).
-fn key_scalar(array: &dyn Array, row: usize) -> Scalar {
-    use arrow_array::types::{
-        Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type,
-        UInt64Type,
-    };
-    use arrow_schema::DataType;
-    if array.is_null(row) {
-        return Scalar::Null;
-    }
-    match array.data_type() {
-        DataType::Int8 => Scalar::Int8(array.as_primitive::<Int8Type>().value(row)),
-        DataType::Int16 => Scalar::Int16(array.as_primitive::<Int16Type>().value(row)),
-        DataType::Int32 => Scalar::Int32(array.as_primitive::<Int32Type>().value(row)),
-        DataType::Int64 => Scalar::Int64(array.as_primitive::<Int64Type>().value(row)),
-        DataType::UInt8 => Scalar::UInt8(array.as_primitive::<UInt8Type>().value(row)),
-        DataType::UInt16 => Scalar::UInt16(array.as_primitive::<UInt16Type>().value(row)),
-        DataType::UInt32 => Scalar::UInt32(array.as_primitive::<UInt32Type>().value(row)),
-        DataType::UInt64 => Scalar::UInt64(array.as_primitive::<UInt64Type>().value(row)),
-        DataType::Utf8 => Scalar::Utf8(array.as_string::<i32>().value(row).to_owned()),
-        DataType::LargeUtf8 => Scalar::Utf8(array.as_string::<i64>().value(row).to_owned()),
-        DataType::Utf8View => Scalar::Utf8(array.as_string_view().value(row).to_owned()),
-        DataType::Float64 => Scalar::Float64(array.as_primitive::<Float64Type>().value(row)),
-        _ => Scalar::Null,
-    }
 }
 
 /// Apply the same target/filter rules to prediction context or standalone labels.

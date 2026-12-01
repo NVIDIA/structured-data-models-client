@@ -706,16 +706,25 @@ def test_tables_left_out_are_told_apart_as_the_schema_links_them():
                 Relationship('transactions', 'sid', 'stores', 'sid'),
                 Relationship('stores', 'rid', 'regions', 'rid'),
             ],
-            primary_keys={**KEYS, 'stores': 'sid', 'regions': 'rid', 'notes': 'nid'},
+            primary_keys={
+                **KEYS,
+                'stores': 'sid',
+                'regions': 'rid',
+                'notes': 'nid',
+            },
             time_columns=TIMES,
         )
-    _, caught = materialize(SUM_PER_CITY + CITY, described, ['Paris'], num_hops=1)
+    _, caught = materialize(
+        SUM_PER_CITY + CITY, described, ['Paris'], num_hops=1
+    )
     assert not mentioning(caught, '__kumo_'), caught
     unlinked = mentioning(caught, 'no relationship connects')
     assert len(unlinked) == 1, caught
     assert 'notes' in unlinked[0], unlinked
     assert 'values of customers.city' in unlinked[0], unlinked
-    assert 'stores' not in unlinked[0] and 'regions' not in unlinked[0], unlinked
+    assert 'stores' not in unlinked[0] and 'regions' not in unlinked[0], (
+        unlinked
+    )
 
 
 def context_draw(described: Schema, seed: int) -> list[tuple[Any, Any]]:

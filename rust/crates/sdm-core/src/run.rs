@@ -758,8 +758,14 @@ impl Asker {
     }
 
     /// Gives a warning, after every warning given before it.
+    /// Gives `warning`, once a run: a call made of parts, such as a
+    /// ranking's question per candidate, says each thing it notices once,
+    /// not once a part.
     pub fn warn(&self, warning: CoreWarning) {
-        lock(&self.shared).warnings.push(warning);
+        let mut shared = lock(&self.shared);
+        if !shared.warnings.contains(&warning) {
+            shared.warnings.push(warning);
+        }
     }
 
     /// Keeps `memo` as what the run leaves the host, in place of any kept

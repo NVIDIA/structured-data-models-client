@@ -1091,7 +1091,7 @@ impl Built {
             .unwrap_or_else(|| self.table.name.clone());
         let mut keys = Vec::new();
         for &at in &missing {
-            let value = key_scalar(indices.as_ref(), at);
+            let value = sdm_engine::keys::named(indices.as_ref(), at);
             if !keys.contains(&value) {
                 keys.push(value);
             }

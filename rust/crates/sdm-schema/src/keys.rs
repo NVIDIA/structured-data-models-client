@@ -395,17 +395,26 @@ pub fn count_frame(
     }
     let mut distinct = BTreeSet::new();
     let mut missing = 0;
+    // The first row repeating a key already held: the example a refusal
+    // shows, as the count of a source's key shows one.
+    let mut repeated = None;
     for row in 0..rows {
         let key = columns
             .iter()
             .map(|column| column[row].as_ref())
             .collect::<Option<Vec<_>>>();
         if let Some(key) = key {
-            distinct.insert(key);
+            if !distinct.insert(key) && repeated.is_none() {
+                repeated = Some(row);
+            }
         } else {
             missing += 1;
         }
     }
+    let example = match repeated {
+        Some(row) => Some(row_of(schema, batches, names, row)?),
+        None => None,
+    };
     Ok(sdm_contract::frames::FrameKeyCount {
         rows: rows as u64,
         distinct: distinct.len() as u64,
@@ -416,6 +425,40 @@ pub fn count_frame(
             .filter(|(_, values)| values.iter().any(Option::is_none))
             .map(|(name, _)| name.clone())
             .collect(),
-        example: None,
+        example,
     })
+}
+
+/// The key's values at `row` of the frame, counted across its batches, one
+/// scalar per column in the key's order.
+fn row_of(
+    schema: &arrow_schema::Schema,
+    batches: &[RecordBatch],
+    names: &[String],
+    mut row: usize,
+) -> Result<Vec<Scalar>, CoreError> {
+    let batch = batches
+        .iter()
+        .find(|batch| {
+            let here = row < batch.num_rows();
+            if !here {
+                row -= batch.num_rows();
+            }
+            here
+        })
+        .ok_or_else(|| {
+            CoreError::protocol(Sentence::InvalidMessage, "frame key row is past its rows")
+        })?;
+    names
+        .iter()
+        .map(|name| {
+            let index = schema.index_of(name).map_err(|_| {
+                CoreError::protocol(
+                    Sentence::InvalidMessage,
+                    "frame edit key is absent from Arrow data",
+                )
+            })?;
+            Ok(values::scalar(batch.column(index).as_ref(), row).unwrap_or(Scalar::Null))
+        })
+        .collect()
 }

@@ -17,6 +17,55 @@ from sdm_client._rust import (
 )
 
 
+def key_count(frame: Any, names: list[str]) -> dict[str, Any]:
+    """The count of a frame's key the core decides its uniqueness by: its
+    rows, those missing a part, its distinct values, and the first value
+    repeated, as the contract's scalars in the key's order, which a refusal
+    shows."""
+    from sdm_client.schema import _key_quality
+
+    quality = _key_quality(frame, names)
+    return {
+        'rows': len(frame),
+        'missing': quality.nulls,
+        'missing_columns': [
+            column for column in names if bool(frame[column].isna().any())
+        ],
+        'distinct': len(frame) - quality.nulls - quality.duplicates,
+        'example': _example(frame, names, quality.example),
+    }
+
+
+def _example(frame: Any, names: list[str], example: Any) -> Any:
+    """A repeated key value as the contract's scalars, each typed as its
+    column is read; none where no value repeats."""
+    if example is None:
+        return None
+    import pyarrow as pa
+
+    from sdm_client import provider
+    from sdm_client._rust.host_providers import write_value
+
+    parts = example if len(names) > 1 else (example,)
+    written = []
+    try:
+        for name, part in zip(names, parts, strict=True):
+            kind = pa.Array.from_pandas(frame[name].dropna().iloc[:1]).type
+            # pandas' strings convert as Arrow's large text; a value of
+            # either is the same contract scalar.
+            if pa.types.is_large_string(kind):
+                kind = pa.string()
+            elif pa.types.is_large_binary(kind):
+                kind = pa.binary()
+            plain = pa.scalar(part, type=kind).as_py()
+            written.append(write_value(provider.Value(value=plain, type=kind)))
+    except (pa.ArrowException, TypeError, ValueError):
+        # A column of mixed objects has no one Arrow type: the refusal
+        # then counts the repeats without showing one.
+        return None
+    return written
+
+
 def infer_tables(tables: Any) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Observe native columns once and retain full time-choice input facts."""
     built = {}
@@ -50,7 +99,7 @@ def assemble(
     Public input validation and key-quality observations precede this step.
     No table data or public column owner is copied during result binding.
     """
-    from sdm_client.schema import Relationship, _key_quality, _Links
+    from sdm_client.schema import Relationship, _Links
 
     held: dict[str, Any] = {'tables': [], 'links': []}
     for table in built.values():
@@ -85,16 +134,7 @@ def assemble(
             for column in names
         ):
             continue
-        quality = _key_quality(frame, names)
-        counts[name] = {
-            'rows': len(frame),
-            'missing': quality.nulls,
-            'missing_columns': [
-                column for column in names if bool(frame[column].isna().any())
-            ],
-            'distinct': len(frame) - quality.nulls - quality.duplicates,
-            'example': None,
-        }
+        counts[name] = key_count(frame, names)
     description = direct._call(
         'assemble_frame_schema',
         {

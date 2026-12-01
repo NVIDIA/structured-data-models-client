@@ -82,6 +82,15 @@ these packages. The three Python distributions share one version.
   A value only one side holds still has a row of its own, so an aggregate over the other side gives it 0 rather than no label; a row holding null reaches none.
   A `VALUE_ENTITY` warning names the relationship.
 
+### Fixed
+
+- **A repeated key is shown.**
+  A key that repeats in a table in memory was refused saying it repeats `None`; the refusal now shows a value it repeats, when the schema is built and when a key is set, in Python and Java.
+- **A warning is given once a call.**
+  A ranking with `candidates=` asks one question per candidate, and each gave what it noticed, so a table no relationship connects was named once per candidate; each warning is now given once a call.
+- **Indices naming no row are refused alike on every source.**
+  On tables in memory they were refused as `Task references 2 unresolved row(s) ... after graph sanitization`; they are now refused naming the keys, in the same words as a database: `The primary keys [99, 98] do not exist in the 'c' table`.
+
 ## 2.0.0 - 2026-11-25
 
 2.0 moves the client's core logic into one shared Rust engine and adds Java support.

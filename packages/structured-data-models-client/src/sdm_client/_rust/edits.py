@@ -113,7 +113,7 @@ def _link(link: Any) -> Any:
 
 def _frame_key_counts(schema: Any, edit: dict[str, Any]) -> dict[str, Any]:
     """Observe current native values; Rust validates the edit and chooses policy."""
-    from sdm_client.schema import _key_quality
+    from sdm_client._rust.frame_schema import key_count
 
     if edit['edit'] != 'primary_key':
         return {}
@@ -127,18 +127,7 @@ def _frame_key_counts(schema: Any, edit: dict[str, Any]) -> dict[str, Any]:
     frame = table.data
     if any(not isinstance(name, str) or name not in frame for name in names):
         return {}
-    quality = _key_quality(frame, names)
-    return {
-        edit['table']: {
-            'rows': len(frame),
-            'missing': quality.nulls,
-            'missing_columns': [
-                name for name in names if bool(frame[name].isna().any())
-            ],
-            'distinct': len(frame) - quality.nulls - quality.duplicates,
-            'example': None,
-        }
-    }
+    return {edit['table']: key_count(frame, names)}
 
 
 def _made(schema: Any, edit: dict[str, Any]) -> dict[str, Any]:
