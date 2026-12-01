@@ -35,6 +35,13 @@ No public API change in Python or Java.
    - `fetched` is keyed by route, not by table name.
 4. **Providers:** no change. A one-statement pushed-down join for warehouses is a later optimisation, only if key lists between steps prove too large.
 
+5. **Routes that meet at a shared parent** (stage two, after the upward-only route lands):
+   - The case: `B.customer_id → customers` and `transactions.customer_id → customers`, then `PREDICT SUM(transactions.amount, 0, 30, days) FOR EACH B.id`. No upward route joins transactions to B; both point up at customers.
+   - Rule: a route may go up from the aggregated table to a shared parent P, and up from the entity to the same P. The label for an entity row is the aggregate over the target rows whose ancestor at P equals the entity row's ancestor at P. Each entity row has exactly one P, so nothing is counted twice within one label. A target row may count toward several entity rows, for example two cards of one customer, which is the intended meaning.
+   - Precedence: a route that goes only upward always beats one that meets at a shared parent. Shared-parent routes are considered only when no upward route exists, and then the tie rules in point 1 apply.
+   - Whenever a shared-parent route is used, a warning names P and says what each label counts, for example "each B row counts the transactions of its customer". The tie warning, when there is one, also lists the alternatives.
+   - Labels: from the entity keys, follow the entity's upward steps to P, then P's downward steps to the target table, using the same unwindowed steps as point 3, with the window on the target table only. The validated query carries both segments.
+
 ## Behaviour
 
 - **Null key:** a row whose key is null at any step reaches no entity and is left out.
@@ -53,5 +60,10 @@ No public API change in Python or Java.
   - a longer alternative route exists, and the shortest is used;
   - each tie rule deciding in turn (coverage, plain name, alphabetical), with a warning that lists the routes and names the deciding rule, including a hop with two foreign keys;
   - one DuckDB source-path test.
+- Shared parent (stage two), in Python and Java:
+  - B points at customers, and transactions point at customers: labels per B row match a direct computation, and a warning names customers;
+  - two B rows with the same customer both get that customer's total;
+  - an upward route and a shared-parent route both exist: the upward one is used;
+  - no route at all: still refused.
 - Update the one-link refusal tests in `test_aggregation_join_paths.py`.
 - End to end on AdventureWorks against a local NIM: line sales per territory and per subcategory. The labels must match a direct computation.
