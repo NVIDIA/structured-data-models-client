@@ -261,7 +261,7 @@ pub(crate) async fn extract(
     // The link the entity names, read through its member filter.
     if let Some(named) = &validated.link
         && let Some(masked) =
-            super::values::mask_link(asker, frames.as_ref(), &graph, &times, named).await?
+            super::values::mask_link(asker, frames.as_ref(), &graph, &times, named, false).await?
     {
         frames = Some(masked);
         times.frames = frames.clone();

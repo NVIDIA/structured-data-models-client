@@ -9,6 +9,10 @@ import com.nvidia.sdm.internal.Json;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.Statement;
 import java.time.LocalDate;
 import java.util.*;
 import java.util.concurrent.Callable;
@@ -79,6 +83,11 @@ class AmbiguousLinksTest {
         t.put("detail_id", range(2 * ORDERS, i -> (long) i));
         t.put("order_id", range(2 * ORDERS, i -> (long) (i / 2)));
         t.put("at", range(2 * ORDERS, i -> placed.get(i / 2)));
+      }
+      case "zoned_addresses" -> {
+        // The first address is in zone 1.
+        t.put("address_id", new ArrayList<>(ADDRESS_IDS));
+        t.put("zone", List.of(1L, 0L, 0L, 0L, 0L, 0L));
       }
       case "agreeing_addresses" -> t.put("address_id", List.of(100L, 101L));
       case "agreeing_orders" -> {
@@ -186,6 +195,19 @@ class AmbiguousLinksTest {
       out.add(new Label(((Number) row.get(entity)).longValue(), day, ((Number) row.get(target)).doubleValue()));
     }
     return out;
+  }
+
+  /** The warnings of {@code code} {@code action} wrote to the warnings' log, on stderr. */
+  static List<String> warningsOf(String code, Callable<?> action) throws Exception {
+    PrintStream original = System.err;
+    ByteArrayOutputStream written = new ByteArrayOutputStream();
+    System.setErr(new PrintStream(written, true, StandardCharsets.UTF_8));
+    try {
+      action.call();
+    } finally {
+      System.setErr(original);
+    }
+    return written.toString(StandardCharsets.UTF_8).lines().filter(l -> l.contains("[" + code + "]")).toList();
   }
 
   /** What {@code action} wrote to the warnings' log, which the tests' SLF4J binding writes to stderr. */
@@ -433,5 +455,93 @@ class AmbiguousLinksTest {
     rows.put("address", rows.get("order_id").stream().map(o -> shipTo.get((int) (long) (Long) o)).toList());
     assertEquals(expected(got.labels(), rows, "address", "at"), values(got.labels()));
     assertEquals(List.of(), got.warnings());
+  }
+
+  static final String IN_REGION = countForEach("orders." + SHIP_TO + " WHERE orders.region = 1");
+
+  /** A DuckDB database holding the named tables, each as table name to the fixture it is read from. */
+  static Connection duckDb(Map<String, String> sources) throws Exception {
+    Connection connection = DriverManager.getConnection("jdbc:duckdb:");
+    for (var source : sources.entrySet()) {
+      var t = table(source.getValue());
+      List<String> columns = new ArrayList<>();
+      for (String column : t.keySet())
+        columns.add("\"" + column + "\" " + (TIMES.containsValue(column) ? "TIMESTAMP" : "BIGINT"));
+      try (Statement statement = connection.createStatement()) {
+        statement.execute("CREATE TABLE " + source.getKey() + " (" + String.join(", ", columns) + ")");
+      }
+      String marks = String.join(", ", Collections.nCopies(t.size(), "?"));
+      try (PreparedStatement insert =
+          connection.prepareStatement("INSERT INTO " + source.getKey() + " VALUES (" + marks + ")")) {
+        int count = t.values().iterator().next().size();
+        for (int row = 0; row < count; row++) {
+          int at = 1;
+          for (var column : t.entrySet()) {
+            Object value = column.getValue().get(row);
+            if (value != null && TIMES.containsValue(column.getKey()))
+              insert.setObject(at, java.sql.Timestamp.valueOf(ANCHOR.plusDays((Integer) value).atStartOfDay()));
+            else insert.setObject(at, value);
+            at++;
+          }
+          insert.executeUpdate();
+        }
+      }
+    }
+    return connection;
+  }
+
+  static List<String> sortedLabels(List<Label> labels) {
+    return labels.stream().map(l -> l.entity() + "|" + l.anchor() + "|" + l.label()).sorted().toList();
+  }
+
+  /** DuckDB reads the link column through the condition in SQL and gives the labels the frames give. */
+  @Test void aDatabaseAppliesTheConditionOnTheLinkingTableItself() throws Exception {
+    var sources = linked("addresses", "addresses", "orders", "region_orders");
+    try (Connection connection = duckDb(sources)) {
+      Schema database = Schema.fromSource(DuckDbSource.of(connection), FromSourceOptions.builder()
+          .primaryKey("addresses", "address_id").primaryKey("orders", "order_id")
+          .timeColumn("orders", "placed").relationships(TWO_LINKS).checkKeys(false).build());
+      var pushed = labelsOf(payload(IN_REGION, database, List.of(100L)));
+      var frames = labelsOf(payload(IN_REGION, schema(sources, TWO_LINKS), List.of(100L)));
+      assertEquals(sortedLabels(frames), sortedLabels(pushed));
+      var rows = table("region_orders");
+      Map<String, List<Object>> kept = new LinkedHashMap<>();
+      for (String column : rows.keySet()) kept.put(column, new ArrayList<>());
+      for (int row = 0; row < ORDERS; row++)
+        if ((Long) rows.get("region").get(row) == 1L)
+          for (String column : rows.keySet()) kept.get(column).add(rows.get(column).get(row));
+      assertEquals(expected(pushed, kept, SHIP_TO, "placed"), values(pushed));
+    }
+  }
+
+  /**
+   * {@code orders.region = 1 OR addresses.zone = 1} is read at the address's level: an address is
+   * predicted where it is in zone 1 or some order in region 1 was shipped to it by the anchor, and
+   * every order shipped to a kept address counts.
+   */
+  @Test void aConditionMixingTheLinkingTableAndTheEntityIsLifted() throws Exception {
+    var sources = linked("addresses", "zoned_addresses", "orders", "region_orders");
+    String query = countForEach("orders." + SHIP_TO + " WHERE orders.region = 1 OR addresses.zone = 1");
+    List<List<Label>> got = new ArrayList<>();
+    var lifted = warningsOf("VALUE_ENTITY",
+        () -> got.add(labelsOf(payload(query, schema(sources, TWO_LINKS), List.of(100L)))));
+    assertEquals(1, lifted.size(), lifted::toString);
+    assertTrue(lifted.get(0).contains("orders." + SHIP_TO) && lifted.get(0).contains("orders.region"), lifted::toString);
+    var labels = got.get(0);
+    var rows = table("region_orders");
+    var zone = table("zoned_addresses").get("zone");
+    java.util.function.BiPredicate<Long, Integer> kept = (entity, anchor) -> {
+      if ((Long) zone.get(ADDRESS_IDS.indexOf(entity)) == 1L) return true;
+      for (int row = 0; row < ORDERS; row++)
+        if ((Long) rows.get("region").get(row) == 1L && entity.equals(rows.get(SHIP_TO).get(row))
+            && (Integer) rows.get("placed").get(row) <= anchor)
+          return true;
+      return false;
+    };
+    for (Label l : labels) assertTrue(kept.test(l.entity(), l.anchor()), l::toString);
+    var atAnchor = labels.stream().filter(l -> l.anchor() == 0).map(Label::entity).sorted().toList();
+    assertEquals(ADDRESS_IDS.stream().filter(e -> kept.test(e, 0)).toList(), atAnchor);
+    assertTrue(atAnchor.size() < ADDRESS_IDS.size(), "the condition kept every address");
+    assertEquals(expected(labels, SHIP_TO), values(labels));
   }
 }

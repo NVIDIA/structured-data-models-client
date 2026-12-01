@@ -474,3 +474,114 @@ def test_a_table_further_away_follows_a_route_up_to_the_named_link():
     rows = details().assign(address=lambda f: f.order_id.map(ship_to))
     assert labels.label.tolist() == expected(labels, 'address', rows, time='at')
     assert caught == []
+
+
+def regional_orders() -> pd.DataFrame:
+    """The orders, a third of them in region 1."""
+    return orders().assign(region=[i % 3 // 2 for i in range(ORDERS)])
+
+
+IN_REGION = count_for_each(f'orders.{SHIP_TO} WHERE orders.region = 1')
+
+
+def test_a_database_applies_the_condition_on_the_linking_table_itself(
+    monkeypatch,
+):
+    """DuckDB reads the link column through the condition in SQL, as a
+    masked column, and gives the labels the frames give."""
+    duckdb = pytest.importorskip('duckdb')
+    import pyarrow as pa
+
+    from sdm_client import DuckDBSource
+    from sdm_client._rust import sql_kit
+
+    asked: list[str] = []
+    answer = sql_kit.KitRun._answer_wire
+
+    def recorded(self, wire, keys):
+        asked.append(repr(wire))
+        return answer(self, wire, keys)
+
+    monkeypatch.setattr(sql_kit.KitRun, '_answer_wire', recorded)
+    connection = duckdb.connect()
+    for name, frame in (
+        ('addresses', addresses()),
+        ('orders', regional_orders()),
+    ):
+        # Registered as Arrow: DuckDB cannot read pandas 3's strings in place.
+        connection.register(
+            'frame', pa.Table.from_pandas(frame, preserve_index=False)
+        )
+        connection.execute(f'CREATE TABLE {name} AS SELECT * FROM frame')
+        connection.unregister('frame')
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        database = Schema.from_source(
+            DuckDBSource(connection),
+            primary_keys={'addresses': 'address_id', 'orders': 'order_id'},
+            time_columns={'orders': 'placed'},
+            relationships=TWO_LINKS,
+            check_keys=False,
+        )
+    pushed, _ = materialize(IN_REGION, database, [ADDRESS_IDS[0]])
+    assert any("'mask'" in wire for wire in asked), asked
+    framed, _ = materialize(
+        IN_REGION, schema(TWO_LINKS, orders=regional_orders()), [ADDRESS_IDS[0]]
+    )
+    key = ['entity', 'anchor']
+    pushed_labels = labels_of(pushed).sort_values(key).reset_index(drop=True)
+    framed_labels = labels_of(framed).sort_values(key).reset_index(drop=True)
+    pd.testing.assert_frame_equal(pushed_labels, framed_labels)
+    rows = regional_orders()
+    want = expected(pushed_labels, SHIP_TO, rows[rows.region == 1])
+    assert pushed_labels.label.tolist() == want
+
+
+def zoned_addresses() -> pd.DataFrame:
+    """The addresses, the first in zone 1."""
+    return addresses().assign(zone=[1, 0, 0, 0, 0, 0])
+
+
+def test_a_condition_mixing_the_linking_table_and_the_entity_is_lifted():
+    """`orders.region = 1 OR addresses.zone = 1` is read at the address's
+    level: an address is predicted where it is in zone 1 or some order in
+    region 1 was shipped to it by the anchor, and every order shipped to a
+    kept address counts."""
+    rows = regional_orders()
+    query = count_for_each(
+        f'orders.{SHIP_TO} WHERE orders.region = 1 OR addresses.zone = 1'
+    )
+    described = schema(TWO_LINKS, orders=rows, addresses=zoned_addresses())
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        request = PredictiveQuery(query, described).materialize(
+            indices=[ADDRESS_IDS[0]],
+            model=KumoRelational(),
+            anchor_time=_days(90),
+            context_anchor_time=ANCHOR,
+        )
+    said = [str(w.message) for w in caught]
+    lifted = [text for text in said if text.startswith('[VALUE_ENTITY]')]
+    assert len(lifted) == 1, said
+    assert f'orders.{SHIP_TO}' in lifted[0], lifted
+    assert 'orders.region' in lifted[0], lifted
+    labels = labels_of(request)
+    zone = zoned_addresses().set_index('address_id')['zone']
+
+    def kept(entity: int, anchor: pd.Timestamp) -> bool:
+        reached = rows[
+            (rows.region == 1)
+            & (rows[SHIP_TO] == entity)
+            & (rows.placed <= anchor)
+        ]
+        return zone[entity] == 1 or len(reached) > 0
+
+    assert all(
+        kept(e, a) for e, a in zip(labels.entity, labels.anchor, strict=True)
+    ), labels
+    at_anchor = labels[labels.anchor == ANCHOR]
+    assert sorted(at_anchor.entity) == [
+        e for e in ADDRESS_IDS if kept(e, ANCHOR)
+    ]
+    assert len(at_anchor) < len(ADDRESS_IDS), 'the condition kept every address'
+    assert labels.label.tolist() == expected(labels, SHIP_TO)

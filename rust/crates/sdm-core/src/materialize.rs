@@ -3406,6 +3406,12 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // itself; any other source's rows are read and grouped here.
     let pushdown = frames.is_none() && asker.capabilities()?.grouped_relations;
     let grouped = values::add(&mut graph, &value_tables, pushdown)?;
+    // The member filter of the link the entity names, written as a mask
+    // the provider reads, where it can be.
+    let link_pushed = match &validated.link {
+        Some(named) => values::push_link_mask(&mut graph, named, pushdown)?,
+        None => false,
+    };
     let graph = graph;
     // An entity filter chooses the labelled examples, never the entities
     // scored, which the client says before it gathers
@@ -3543,8 +3549,15 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // The link the entity names, read through its member filter: before
     // the tables of values, which read the same rows.
     if let Some(named) = &validated.link
-        && let Some(masked) =
-            values::mask_link(asker, frames.as_ref(), &graph, &read_times, named).await?
+        && let Some(masked) = values::mask_link(
+            asker,
+            frames.as_ref(),
+            &graph,
+            &read_times,
+            named,
+            link_pushed,
+        )
+        .await?
     {
         frames = Some(masked);
         read_times.frames = frames.clone();

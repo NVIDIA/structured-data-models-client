@@ -631,13 +631,53 @@ pub(super) async fn build(
     Ok(Values { built, frames })
 }
 
+/// The member filter of the link the entity names, `named`, written as a
+/// mask on its table in `graph` (`CASE WHEN <filter> THEN column END`
+/// wherever the provider reads it), where the provider reads the core's
+/// masked relations (`pushdown`), the table is no derived relation and the
+/// filter is one it writes exactly, as for a table of values ([`pushed`]).
+/// Whether it was: where not, the run reads the table through
+/// [`mask_link`].
+pub(super) fn push_link_mask(
+    graph: &mut Graph,
+    named: &NamedLink,
+    pushdown: bool,
+) -> Result<bool, CoreError> {
+    let Some(member) = &named.member else {
+        return Ok(false);
+    };
+    if !pushdown {
+        return Ok(false);
+    }
+    let holding = graph
+        .table(&named.from.table)
+        .ok_or_else(|| internal("a named link's table is not the graph's"))?;
+    if holding.source.is_derived() {
+        return Ok(false);
+    }
+    let shape = condition_shape(member, &|node| filter_column(node, &named.from.table))?;
+    let Some(filter) = exact(&shape, holding, false) else {
+        return Ok(false);
+    };
+    let masked = sdm_contract::data::Masked {
+        column: named.from.column.clone(),
+        columns: holding.columns.iter().map(|c| c.name.clone()).collect(),
+        filter: sdm_contract::data::MemberFilter(filter),
+    };
+    if let Some(holding) = graph.tables.iter_mut().find(|t| t.name == named.from.table) {
+        holding.source.mask = Some(Box::new(masked));
+    }
+    Ok(true)
+}
+
 /// The link the entity names, `named`, read through its member filter
 /// (`ambiguous-links.md`): its column null in each row of its table the
 /// filter does not hold for, so the graph and the labels see only the rows
 /// it keeps reach the entity through the link. For frames, the frames with
 /// the table replaced; for a provider, the table held in memory for the
 /// run, every request on it answered by the in-memory fallback. `None`
-/// where there is no member filter, or nothing to replace in frames. A
+/// where there is no member filter, the provider reads it as a mask
+/// (`pushed`, [`push_link_mask`]), or nothing is replaced in frames. A
 /// condition the filter lifted to the entity's level is said.
 pub(super) async fn mask_link(
     asker: &Asker,
@@ -645,6 +685,7 @@ pub(super) async fn mask_link(
     graph: &Graph,
     times: &Times,
     named: &NamedLink,
+    pushed: bool,
 ) -> Result<Option<frames::FrameGraph>, CoreError> {
     if !named.lifted.is_empty() {
         asker.warn(
@@ -668,7 +709,7 @@ pub(super) async fn mask_link(
             ]),
         );
     }
-    let Some(member) = &named.member else {
+    let Some(member) = named.member.as_ref().filter(|_| !pushed) else {
         return Ok(None);
     };
     let holding = graph

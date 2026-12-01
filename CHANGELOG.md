@@ -33,7 +33,7 @@ these packages. The three Python distributions share one version.
 - **A link named as the entity.**
   `FOR EACH orders.ship_to_address_id`, where the column is a single-column foreign key, now predicts for the rows it refers to, `addresses`, and the labels follow that link and no other, where 1.0 refused the column as not a key.
   A table further away follows a route up to `orders`, chosen by the rules above, and then the link; for a link from a table to itself, such as `FOR EACH employees.manager_id`, each manager counts the rows of its direct reports only.
-  A `WHERE` on another column of `orders` chooses which orders reach an address through the link, as for a table of values.
+  A `WHERE` on another column of `orders` chooses which orders reach an address through the link, as for a table of values: a built-in SQL source reads the link column through the condition in SQL where the condition can be written exactly, and any other source reads the table in memory; a condition mixing `orders` and the entity in one `OR` or `NOT` is read at the entity's level, with a warning.
   Where the query reads nothing through the link, or a table it aggregates does not reach `orders`, the link is set aside with a `ROUTE_CHOSEN` warning, and the query is answered as for `FOR EACH addresses.address_id`; only a table that reaches neither is refused.
   A primary key that is also a link keeps its meaning.
   Where routes are chosen among and differ at their last link, the warning now offers `FOR EACH <table>.<link column>` for another last link, never the one followed; where they share it, the warning says naming a link cannot choose, and to leave the unwanted links out of the schema for the request.
