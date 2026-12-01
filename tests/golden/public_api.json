@@ -766,7 +766,7 @@
       },
       "__version__": {
         "kind": "str",
-        "value": "2.0.0"
+        "value": "2.0.1rc1"
       },
       "build_timeseries": {
         "kind": "callable",
@@ -1511,7 +1511,7 @@
       },
       "__version__": {
         "kind": "str",
-        "value": "2.0.0"
+        "value": "2.0.1rc1"
       },
       "quote_ident": {
         "kind": "callable",
