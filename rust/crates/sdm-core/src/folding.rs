@@ -330,7 +330,22 @@ fn seeds(asker: &Asker, given: &KeySet, folded: &Folded) -> Result<KeySet, CoreE
         arrow_select::concat::concat_batches(&batches[0].schema(), &batches)
             .map_err(|_| internal("a folded key set does not join"))?
     };
-    crate::materialize::key_set(asker, batch)
+    let mut keyed = crate::materialize::key_set(asker, batch)?;
+    // What the given key set says of each column (a window bound's stored
+    // spelling, a key's uniqueness) is said of it still: a column kept is
+    // the same column, and each part of the key is what the folded key was.
+    let said = |name: &str| given.columns.iter().find(|c| c.name == name);
+    for column in &mut keyed.columns {
+        let from = if names.contains(&column.name) {
+            said(SEED_KEY)
+        } else {
+            said(&column.name)
+        };
+        if let Some(from) = from {
+            column.metadata.clone_from(&from.metadata);
+        }
+    }
+    Ok(keyed)
 }
 
 /// `request` as the provider is asked it, and how to fold its answer back;

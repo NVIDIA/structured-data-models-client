@@ -67,6 +67,10 @@ these packages. The three Python distributions share one version.
   `FOR EACH` on a list column is refused this way: put its elements in a table of their own, one row per element, linked to the table.
 - **Messages name a table of values by its column.**
   Every validation message names a table of values as the column it holds the values of, never by its internal name.
+- **A window read through a key of several columns, on SQLite.**
+  SQLite compares a window's bound with the time column's stored text, so the core spells the bound as the column stores it.
+  A read through a key of several columns rebuilt its keys and lost that spelling, so a row stamped exactly at the anchor and stored as `...T00:00:00Z` was left out.
+  The rebuilt keys now keep everything said of each column.
 - **A draw of values on Databricks.**
   The seeded draw of a table of values hashed `ROW_NUMBER()` at the width the database gives it; Databricks gives 32 bits and refused the hash's first overflow.
   The hash now widens its input to 64 bits on every database, which changes no draw.

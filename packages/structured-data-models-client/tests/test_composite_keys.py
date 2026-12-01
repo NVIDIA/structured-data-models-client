@@ -770,3 +770,67 @@ def test_the_time_column_can_be_one_part_of_the_key():
     assert len(labels)
     assert labels.label.tolist() == want
     assert any(want)
+
+
+# --- a window read through a key of several columns, on stored text --------
+
+
+def test_a_window_through_a_key_of_two_columns_reads_stored_text_times_as_times(
+    tmp_path,
+):
+    """SQLite compares a window's bound with the time column's stored text,
+    so the bound is spelled as the column stores it. Read through a key of
+    several columns, the bound keeps that spelling: a line stamped at the
+    anchor, stored as `...T00:00:00Z`, is in the history as it is in DuckDB's
+    and as it is through a key of one column."""
+    dbapi = pytest.importorskip('adbc_driver_sqlite.dbapi')
+    ddl = (
+        'CREATE TABLE sellers (seller_id INTEGER PRIMARY KEY, region TEXT)',
+        'CREATE TABLE offers (offer_id INTEGER NOT NULL, product_id INTEGER NOT NULL, '
+        'seller_id INTEGER REFERENCES sellers (seller_id), price REAL, '
+        'PRIMARY KEY (offer_id, product_id))',
+        'CREATE TABLE lines (line_id INTEGER PRIMARY KEY, offer_id INTEGER, '
+        'product_id INTEGER, qty INTEGER, sold TIMESTAMP, '
+        'FOREIGN KEY (offer_id, product_id) REFERENCES offers (offer_id, product_id))',
+        "INSERT INTO sellers VALUES (1, 'a'), (2, 'b')",
+        'INSERT INTO offers VALUES (1, 1, 1, 1.0), (1, 2, 2, 2.0)',
+    )
+    days = ['2025-03-01', '2025-03-01', '2025-02-01', '2025-01-01']
+    query = 'PREDICT COUNT(lines.*, 0, 30, days) FOR EACH sellers.seller_id'
+
+    def history(schema: Schema) -> list[str]:
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            request = PredictiveQuery(query, schema).materialize(
+                indices=[1, 2],
+                model=KumoRelational(),
+                anchor_time=pd.Timestamp('2025-03-01'),
+            )
+        table = request.payloads[0]['predict']['related_tables']['lines']
+        at = table['columns'].index('sold')
+        return sorted(str(row[at])[:10] for row in table['rows'])
+
+    path = tmp_path / 'stored.sqlite'
+    with sqlite3.connect(path) as connection:
+        for statement in ddl:
+            connection.execute(statement)
+        connection.executemany(
+            'INSERT INTO lines VALUES (?, ?, ?, ?, ?)',
+            [
+                (i + 1, 1, 1 + i % 2, 1, f'{day}T00:00:00Z')
+                for i, day in enumerate(days)
+            ],
+        )
+    stored = history(Schema.from_source(SQLiteSource(dbapi.connect(str(path)))))
+    duck = duckdb.connect(str(tmp_path / 'times.duckdb'))
+    for statement in ddl:
+        duck.execute(statement)
+    duck.executemany(
+        'INSERT INTO lines VALUES (?, ?, ?, ?, ?)',
+        [(i + 1, 1, 1 + i % 2, 1, day) for i, day in enumerate(days)],
+    )
+    assert (
+        stored
+        == history(Schema.from_source(DuckDBSource(duck)))
+        == sorted(days)
+    )
