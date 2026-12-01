@@ -681,6 +681,43 @@ def test_a_list_column_is_refused_saying_why_and_what_to_do():
     assert 'does not exist' not in message, message
 
 
+def test_tables_left_out_are_told_apart_as_the_schema_links_them():
+    """The notice of the tables a request leaves out walks the graph the
+    request is built over, where the table of values is linked to its
+    members. Stores and regions, linked through transactions, are said to
+    be reached by no row, never to be unlinked; only notes, which nothing
+    links, is unlinked. No notice names the table of values internally."""
+    stores = pd.DataFrame({'sid': range(4), 'rid': [0, 1, 0, 1]})
+    regions = pd.DataFrame({'rid': range(2), 'name': ['north', 'south']})
+    notes = pd.DataFrame({'nid': range(3), 'text': ['a', 'b', 'c']})
+    rows = transactions().assign(sid=[i % 4 for i in range(TRANSACTIONS)])
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        described = Schema.from_data(
+            {
+                'customers': customers(),
+                'transactions': rows,
+                'stores': stores,
+                'regions': regions,
+                'notes': notes,
+            },
+            relationships=[
+                LINK,
+                Relationship('transactions', 'sid', 'stores', 'sid'),
+                Relationship('stores', 'rid', 'regions', 'rid'),
+            ],
+            primary_keys={**KEYS, 'stores': 'sid', 'regions': 'rid', 'notes': 'nid'},
+            time_columns=TIMES,
+        )
+    _, caught = materialize(SUM_PER_CITY + CITY, described, ['Paris'], num_hops=1)
+    assert not mentioning(caught, '__kumo_'), caught
+    unlinked = mentioning(caught, 'no relationship connects')
+    assert len(unlinked) == 1, caught
+    assert 'notes' in unlinked[0], unlinked
+    assert 'values of customers.city' in unlinked[0], unlinked
+    assert 'stores' not in unlinked[0] and 'regions' not in unlinked[0], unlinked
+
+
 def context_draw(described: Schema, seed: int) -> list[tuple[Any, Any]]:
     request, _ = materialize(
         SUM_PER_CITY + CITY,

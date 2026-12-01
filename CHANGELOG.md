@@ -20,7 +20,8 @@ these packages. The three Python distributions share one version.
   A query that 1.0 answered along one link gets the same answer, now with that warning where a longer route also exists.
   A table with two foreign keys into the same parent is no longer refused: one is chosen by the rules above, with the warning.
   A row whose key is null at any step reaches no entity, and a key repeated in a middle table is refused rather than counted twice.
-  List-valued targets and `PredictiveQuery.labels` are still refused along a chain.
+  A ranking with `candidates=` is answered along a chain, since it asks one count per candidate.
+  A list-valued target sent whole, without `candidates=`, and `PredictiveQuery.labels` are still refused along a chain.
 - **Aggregation through a shared parent.**
   Where no route of foreign keys goes only upward from the aggregated table to the entity, an aggregation whose table and entity both point up at a shared parent is now answered, where 1.0 refused it.
   For example, with `cards.customer_id` and `transactions.customer_id` both pointing at `customers`, `PREDICT SUM(transactions.amount, 0, 30, days) FOR EACH cards.card_id` gives each card the total of its customer's transactions, so two cards of one customer get the same label.
@@ -29,7 +30,8 @@ these packages. The three Python distributions share one version.
   A card whose customer is null, or names no customer, gets no label rather than 0.
   A `ROUTE_CHOSEN` warning is always given: it names the shared parent, says what each label counts, counts the entity rows left without a label, and lists every route found.
   Adding a direct link later, such as `transactions.card_id`, switches the labels to that upward route and changes what they count.
-  List-valued targets and `PredictiveQuery.labels` are still refused through a shared parent.
+  A ranking with `candidates=` is answered through a shared parent, since it asks one count per candidate.
+  A list-valued target sent whole, without `candidates=`, and `PredictiveQuery.labels` are still refused through a shared parent.
 - **A link named as the entity.**
   `FOR EACH orders.ship_to_address_id`, where the column is a single-column foreign key, now predicts for the rows it refers to, `addresses`, and the labels follow that link and no other, where 1.0 refused the column as not a key.
   A table further away follows a route up to `orders`, chosen by the rules above, and then the link; for a link from a table to itself, such as `FOR EACH employees.manager_id`, each manager counts the rows of its direct reports only.
@@ -67,6 +69,7 @@ these packages. The three Python distributions share one version.
   `FOR EACH` on a list column is refused this way: put its elements in a table of their own, one row per element, linked to the table.
 - **Messages name a table of values by its column.**
   Every validation message names a table of values as the column it holds the values of, never by its internal name.
+  The notice of tables a request leaves out does the same, and walks the links of the graph the request is built over, so with a prediction per value a table linked to the members is said to be reached by no row, not to be unlinked.
 - **A window read through a key of several columns, on SQLite.**
   SQLite compares a window's bound with the time column's stored text, so the core spells the bound as the column stores it.
   A read through a key of several columns rebuilt its keys and lost that spelling, so a row stamped exactly at the anchor and stored as `...T00:00:00Z` was left out.

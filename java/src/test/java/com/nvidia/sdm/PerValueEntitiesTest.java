@@ -65,7 +65,7 @@ class PerValueEntitiesTest {
   static final Relationship LINK = new Relationship("transactions", "cid", "customers", "cid");
   static final Relationship TO_REGION = new Relationship("stores", "region", "targets", "region");
   static final Map<String, String> KEYS = Map.of("customers", "cid", "transactions", "tid", "stores", "sid",
-      "targets", "gid");
+      "targets", "gid", "visits", "vid", "shops", "shop", "areas", "area", "notes", "nid");
   static final Map<String, String> TIMES = Map.of("customers", "joined", "transactions", "at", "targets", "at");
 
   static LocalDateTime days(int n) {
@@ -105,6 +105,17 @@ class PerValueEntitiesTest {
         t.put("amount", range(20, i -> i + 1.0));
         t.put("at", range(20, i -> days(OFFSETS[i % OFFSETS.length])));
       }
+      case "visits" -> {
+        t.put("vid", range(20, i -> (long) i));
+        t.put("cid", range(20, i -> (long) (i % CUSTOMERS)));
+        t.put("shop", range(20, i -> (long) (i % 4)));
+      }
+      case "shops" -> {
+        t.put("shop", range(4, i -> (long) i));
+        t.put("area", range(4, i -> (long) (i % 2)));
+      }
+      case "areas" -> t.put("area", range(2, i -> (long) i));
+      case "notes" -> t.put("nid", range(3, i -> (long) i));
       default -> throw new IllegalArgumentException(name);
     }
     return t;
@@ -676,6 +687,24 @@ class PerValueEntitiesTest {
       assertTrue(message.contains("one row per element"), message);
       assertFalse(message.contains("does not exist"), message);
     }
+  }
+
+  /**
+   * The notice of tables a request leaves out walks the graph the request is built over, where the table of
+   * values is linked to its members: shops and areas, linked through visits, are never said to be unlinked;
+   * only notes, which nothing links, is. No notice names the table of values internally.
+   */
+  @Test void tablesLeftOutAreToldApartAsTheSchemaLinksThem() throws Exception {
+    var described = schema(List.of("customers", "transactions", "visits", "shops", "areas", "notes"), List.of(LINK,
+        new Relationship("visits", "cid", "customers", "cid"), new Relationship("visits", "shop", "shops", "shop"),
+        new Relationship("shops", "area", "areas", "area")));
+    var said = materialize(SUM_PER + CITY, described, List.of("Paris"), options -> options.option("num_hops", 1));
+    assertTrue(mentioning(said.warnings(), "__kumo_").isEmpty(), said.warnings()::toString);
+    var unlinked = mentioning(said.warnings(), "no relationship connects");
+    assertEquals(1, unlinked.size(), said.warnings()::toString);
+    assertTrue(unlinked.get(0).contains("notes"), unlinked::toString);
+    assertTrue(unlinked.get(0).contains("values of customers.city"), unlinked::toString);
+    assertFalse(unlinked.get(0).contains("shops") || unlinked.get(0).contains("areas"), unlinked::toString);
   }
 
   static List<String> contextDraw(String kind) throws Exception {

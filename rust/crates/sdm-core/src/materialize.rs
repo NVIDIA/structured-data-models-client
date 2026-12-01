@@ -2698,15 +2698,18 @@ fn names<'a>(names: impl IntoIterator<Item = &'a str>) -> Detail {
 
 /// The notices of what the request leaves out, given as the client gives
 /// them after it gathers, each a code and fields the host words: the
-/// schema's tables the request does not carry, those no relationship
-/// connects to the entity table apart from those linked and reached by no
-/// row (`_warn_of_tables_left_out`); the columns left out because the
+/// schema's tables the request does not carry, those no edge of the graph
+/// the request was built over connects to the entity table apart from those
+/// linked and reached by no row (`_warn_of_tables_left_out`). The graph, not
+/// the schema's links, since the entity can be a table the run added, a
+/// table of a column's values, linked only there; the columns left out because the
 /// model does not read them, `unread` ([`warn_of_unread_columns`]); and the
 /// context examples that answered the question, taken out
 /// (`_drop_context_that_answers_the_question`).
 fn notices(
     asker: &Asker,
     description: &SourceDescription,
+    graph: &Graph,
     asked: &Asked,
     sent: &BTreeSet<String>,
     unread: &[(String, String)],
@@ -2720,17 +2723,15 @@ fn notices(
         .filter(|n| !sent.contains(*n))
         .collect();
     missing.sort_unstable();
-    // The tables a relationship path connects to the entity table, read in
+    // The tables a path of edges connects to the entity table, read in
     // both directions (`_tables_linked_to`).
     let mut linked = BTreeSet::from([asked.entity_table.as_str()]);
     let mut queue = vec![asked.entity_table.as_str()];
     while let Some(at) = queue.pop() {
-        for link in &description.links {
-            if let [a, b] = link.as_slice() {
-                for (from, to) in [(a, b), (b, a)] {
-                    if from.table == at && linked.insert(to.table.as_str()) {
-                        queue.push(to.table.as_str());
-                    }
+        for edge in &graph.edges {
+            for (from, to) in [(&edge.src, &edge.dst), (&edge.dst, &edge.src)] {
+                if from == at && linked.insert(to.as_str()) {
+                    queue.push(to.as_str());
                 }
             }
         }
@@ -2745,7 +2746,7 @@ fn notices(
                 ("tables".to_owned(), names(unlinked.iter().copied())),
                 (
                     "entity_table".to_owned(),
-                    Detail::text(asked.entity_table.as_str()),
+                    Detail::text(values::shown(&asked.entity_table)),
                 ),
             ]
             .into(),
@@ -4535,6 +4536,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     notices(
         asker,
         &description,
+        &graph,
         &asked,
         &sent,
         &unread,
