@@ -766,11 +766,16 @@ pub(crate) fn grouped(
 /// The seeded hash of `reference`, an integer expression, under the
 /// coefficients of `seed` (register RS-2, the reference's `_seeded_hash`):
 /// a cubic polynomial modulo 2**31 - 1, written as the reference writes it.
+///
+/// `reference` is widened to 64 bits first: every step stays below 2**62,
+/// but a 32-bit input (Databricks' `ROW_NUMBER()`) overflows at its first
+/// `+ p`, and a database checking overflow refuses the query. The width is
+/// the hash's to fix, not each caller's.
 pub(crate) fn seeded_hash(seed: u128, reference: &str) -> String {
     use crate::mt19937::{HASH_PRIME, coefficients};
     let p = HASH_PRIME;
     let [c0, c1, c2, c3] = coefficients(seed);
-    let x = format!("(({reference} % {p} + {p}) % {p})");
+    let x = format!("((CAST({reference} AS BIGINT) % {p} + {p}) % {p})");
     format!("(((({c3} * {x} + {c2}) % {p}) * {x} + {c1}) % {p} * {x} + {c0}) % {p}")
 }
 

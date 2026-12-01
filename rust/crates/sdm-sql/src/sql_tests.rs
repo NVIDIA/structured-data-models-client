@@ -665,6 +665,13 @@ fn every_dialect_builds_and_draws_a_table_of_values_in_one_statement() {
             assert!(text.contains(part), "{name} lacks {part}: {text}");
         }
         assert_eq!(text.contains("COLLATE \"C\""), name == "postgres", "{name}");
+        // The rank is hashed at 64 bits on every dialect: Databricks'
+        // ROW_NUMBER() is 32 bits and refuses the hash's first overflow.
+        let rank = d.identifier("__kumo_rank");
+        assert!(
+            text.contains(&format!("CAST({rank} AS BIGINT)")),
+            "{name} hashes the rank at its own width: {text}"
+        );
         let scan = DataRequest::Scan {
             table: grouped_city(parts, Some(1_709_251_200_000_000_000)),
             columns: names(&["city", "__kumo_rows"]),
