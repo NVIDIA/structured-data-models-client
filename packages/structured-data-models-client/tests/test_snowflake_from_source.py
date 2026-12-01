@@ -245,6 +245,8 @@ class _Warehouse(SnowflakeConnection):
             if isinstance(preview, pa.Table):
                 return pa.table({'rows': pa.array([len(preview)], pa.int64())})
         found = self._recording.answers.get((text, json.dumps(parameters)))
+        if found is None:
+            found = self._counted_by_two_columns(text, parameters)
         if found is None and self._view_base is not None:
             # Recorded base rows supply the reads after the old client's
             # view-count failure; only the source relation name differs.
@@ -420,6 +422,55 @@ def _first_of_each_seed(table: pa.Table, counted: bool) -> pa.Table:
     return first
 
 
+def _counted_by_two_columns(
+    self: _Warehouse, text: str, parameters: list[Any]
+) -> pa.Table | None:
+    r"""The key counts of ``rule.composite-foreign-key-declared``, whose
+    ``users`` is keyed by ``(user_id, region)``. The recording was made by
+    a client that dropped that key and counted ``user_id`` alone; the
+    counts of the key of two columns are computed here from the recorded
+    previews, each of which holds every row of its table, in the recorded
+    answer's types (``composite-keys.md``)."""
+    if self._case != 'rule.composite-foreign-key-declared':
+        return None
+    if 'COUNT(DISTINCT "user_id", "region")' not in text or parameters:
+        return None
+    recorded = next(
+        answer
+        for (asked, _), answer in self._recording.answers.items()
+        if asked.startswith('SELECT 0 AS k, COUNT(*)')
+    )
+    rows = []
+    for k, (name, key) in enumerate(
+        [('orders', ['order_id']), ('users', ['user_id', 'region'])]
+    ):
+        preview = next(
+            answer
+            for (asked, _), answer in self._recording.answers.items()
+            if asked.startswith('SELECT "') and f'."{name}" LIMIT 1000' in asked
+        ).to_pandas()
+        assert len(preview) < 1000, 'the preview holds every row'
+        held = preview[key].dropna()
+        rows.append(
+            (
+                k,
+                len(preview),
+                len(held.drop_duplicates()),
+                len(preview) - len(held),
+            )
+        )
+    return pa.Table.from_arrays(
+        [
+            pa.array([row[at] for row in rows], recorded.schema.field(at).type)
+            for at in range(4)
+        ],
+        schema=recorded.schema,
+    )
+
+
+_Warehouse._counted_by_two_columns = _counted_by_two_columns  # type: ignore[attr-defined]
+
+
 class Session:
     r"""A Snowpark session, recognised by its class's name and module."""
 
@@ -456,10 +507,18 @@ def _assert_schema_facts(
         table = schema[name]
         assert table.source_name == name
         assert list(table.columns) == columns[name]
-        assert table.primary_key == (user_key if name == 'users' else order_key)
+        # `users` of the composite case declares `PRIMARY KEY (user_id,
+        # region)`, kept whole (`composite-keys.md`); `orders` refers to it
+        # by both columns, a link kept apart from the relationships.
+        user_primary = ('user_id', 'region') if composite else user_key
+        assert table.primary_key == (
+            user_primary if name == 'users' else order_key
+        )
         assert table.time_column == ('ts' if name == 'orders' else None)
         for column, facts in table.columns.items():
-            if column in (user_key, order_key, foreign_key):
+            if composite and (name, column) == ('users', 'region'):
+                dtype, stype = 'string', 'ID'
+            elif column in (user_key, order_key, foreign_key):
                 dtype, stype = 'int64', 'ID'
             elif column in ('country', 'region'):
                 dtype, stype = 'string', 'categorical'
@@ -480,9 +539,13 @@ def _assert_schema_facts(
     )
     assert links == (
         [('orders', foreign_key, 'users', user_key)]
-        if selected == {'users', 'orders'}
+        if selected == {'users', 'orders'} and not composite
         else []
     )
+    if composite:
+        assert schema.link_report().to_text() == (
+            'orders (user_id, region) -> users (user_id, region)'
+        )
 
 
 def _described(

@@ -917,17 +917,18 @@ fn preview_with(
         Keying::Never => true,
     };
     // A primary key of several columns the catalog declares is kept whole,
-    // in the order its constraint gives (`composite-keys.md`).
-    let several: Option<Vec<String>> = (primary.len() > 1).then(|| {
-        constraints
-            .iter()
-            .find(|c| {
-                c.kind == KeyKind::Primary
-                    && c.columns.len() == primary.len()
-                    && c.columns.iter().all(|column| primary.contains(column))
-            })
-            .map_or_else(|| primary.clone(), |c| c.columns.clone())
-    });
+    // in the order its constraint gives (`composite-keys.md`): read off the
+    // constraint itself, since a catalog may flag no column as part of the
+    // key (Databricks and Snowflake list keys as constraints only), or else
+    // the columns the catalog flags, in table order.
+    let held_column = |name: &String| columns.iter().any(|c| &c.name == name);
+    let several: Option<Vec<String>> = constraints
+        .iter()
+        .find(|c| {
+            c.kind == KeyKind::Primary && c.columns.len() > 1 && c.columns.iter().all(held_column)
+        })
+        .map(|c| c.columns.clone())
+        .or_else(|| (primary.len() > 1).then(|| primary.clone()));
     let (key, tied_keys) = match (keying, primary.as_slice(), unique_columns.as_slice()) {
         (Keying::Never, _, _) => (Vec::new(), Vec::new()),
         (_, [one], _) => (vec![one.clone()], Vec::new()),

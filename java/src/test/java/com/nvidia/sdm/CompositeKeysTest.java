@@ -184,6 +184,19 @@ class CompositeKeysTest {
    */
   static final class CompositeSource implements Source {
     final Map<String, Data> tables = tables();
+    /**
+     * Whether {@code describe} flags each key column; when false, each key is declared only as a
+     * constraint, as the Databricks and Snowflake catalogs declare one.
+     */
+    final boolean flagged;
+
+    CompositeSource() {
+      this(true);
+    }
+
+    CompositeSource(boolean flagged) {
+      this.flagged = flagged;
+    }
 
     @Override
     public Capabilities capabilities() {
@@ -209,8 +222,8 @@ class CompositeKeysTest {
           Data table = tables.get(names.get(0));
           List<String> key = KEYS.get(names.get(0));
           for (String column : table.columns().keySet())
-            rows.add(List.of(column, table.types().get(column).toString(), key.contains(column),
-                key.contains(column)));
+            rows.add(List.of(column, table.types().get(column).toString(), flagged && key.contains(column),
+                flagged && key.contains(column)));
         }
         case KEYS -> rows.add(List.of("primary", KEYS.get(names.get(0))));
         case FOREIGN_KEYS -> {
@@ -537,6 +550,18 @@ class CompositeKeysTest {
     var said = warnings(() -> got.add(Schema.fromSource(new CompositeSource(), timed())));
     assertKeptAndLinked(got.get(0));
     assertSaidOnce(said);
+  }
+
+  /**
+   * A source whose catalog flags no column as part of a key and declares each key only as a
+   * constraint, as Databricks and Snowflake do, keeps the key of two columns too.
+   */
+  @Test void aSourceDeclaringKeysOnlyAsConstraintsKeepsTheKeyOfTwoColumns() throws Exception {
+    List<Schema> got = new ArrayList<>();
+    var said = warnings(() -> got.add(Schema.fromSource(new CompositeSource(false), timed())));
+    assertKeptAndLinked(got.get(0));
+    assertSaidOnce(said);
+    assertLabelsMatch(THROUGH_OFFERS, got.get(0));
   }
 
   @Test void aCustomSourceLabelsThroughATableKeyedByTwoColumns() throws Exception {

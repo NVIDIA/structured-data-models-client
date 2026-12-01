@@ -216,7 +216,11 @@ def sqlite_source(tmp_path: Path, ddl: tuple[str, ...] = DDL) -> SQLiteSource:
 class CompositeSource(SqlSource):
     """A caller's own source over DuckDB tables with no constraints, whose
     `describe` declares the key of two columns and the foreign key of two
-    columns itself."""
+    columns itself. With `flagged` false it flags no column as part of a
+    key and declares each key only as a constraint, as the Databricks and
+    Snowflake catalogs do."""
+
+    flagged = True
 
     def _describe(self, request: p.Describe) -> list[tuple[Any, ...]]:
         if request.part is p.DescribePart.COLUMNS:
@@ -224,7 +228,12 @@ class CompositeSource(SqlSource):
             keyed = KEYS[table]
             keyed = [keyed] if isinstance(keyed, str) else keyed
             return [
-                (name, kind, name in keyed, name in keyed)
+                (
+                    name,
+                    kind,
+                    self.flagged and name in keyed,
+                    self.flagged and name in keyed,
+                )
                 for name, kind, _, _ in super()._describe(request)
             ]
         if request.part is p.DescribePart.KEYS:
@@ -241,6 +250,13 @@ class CompositeSource(SqlSource):
                 return [(0, 'offers', list(KEY), list(KEY))]
             return []
         return super()._describe(request)
+
+
+def constraint_source(tmp_path: Path) -> CompositeSource:
+    """The caller's own source, its keys declared as constraints only."""
+    source = custom_source(tmp_path)
+    source.flagged = False
+    return source
 
 
 def custom_source(tmp_path: Path) -> CompositeSource:
@@ -264,6 +280,7 @@ SOURCES = {
     'duckdb': duckdb_source,
     'sqlite': sqlite_source,
     'custom': custom_source,
+    'constraints': constraint_source,
 }
 
 
@@ -370,7 +387,7 @@ def assert_no_hidden_name(schema: Schema, said: list[str]) -> None:
 
 # --- a declared key and foreign key of two columns are kept ---------------
 
-ROUTES = ['duckdb', 'sqlite', 'custom', 'frames']
+ROUTES = ['duckdb', 'sqlite', 'custom', 'constraints', 'frames']
 
 
 @pytest.mark.parametrize('route', ROUTES)
