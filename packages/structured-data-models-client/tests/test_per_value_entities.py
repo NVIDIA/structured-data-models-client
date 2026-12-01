@@ -711,3 +711,33 @@ def test_the_same_seed_draws_the_same_values(database, tmp_path):
     first = context_draw(build(0), 11)
     assert 0 < len(first) <= 4, first
     assert context_draw(build(1), 11) == first
+
+
+@pytest.mark.parametrize('query', [SUM_PER_CITY + CITY, RETAIL])
+def test_a_database_builds_the_values_itself_as_frames_do(query, monkeypatch):
+    """DuckDB builds the table of values in SQL, the member filter as a
+    masked column, and gives the labels, the sizes and the draw of values
+    the frames give."""
+    pytest.importorskip('duckdb')
+    from sdm_client._rust import sql_kit
+
+    asked: list[str] = []
+    answer = sql_kit.KitRun._answer_wire
+
+    def counted(self, wire, keys):
+        asked.append(wire['request'])
+        return answer(self, wire, keys)
+
+    monkeypatch.setattr(sql_kit.KitRun, '_answer_wire', counted)
+    request, _ = materialize(query, duckdb_schema(), ['Paris', 'Nice'])
+    frames, _ = materialize(query, schema(), ['Paris', 'Nice'])
+    assert {'sample_entities', 'lookup'} <= set(asked), asked
+    assert sorted_rows(labels_of(request)) == sorted_rows(labels_of(frames))
+    name, key = value_table(request)
+    for part in ('context', 'predict'):
+        sizes = [
+            related(each, part, name)[[key, '__kumo_rows']].values.tolist()
+            for each in (request, frames)
+        ]
+        assert sizes[0] == sizes[1], part
+    assert context_draw(duckdb_schema(), 11) == context_draw(schema(), 11)

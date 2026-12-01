@@ -152,6 +152,7 @@ impl SqlDialect for Databricks {
             fallback_text_order: None,
             fallback: None,
             derived_relations: true,
+            grouped_relations: true,
             sample_rows: true,
             neighbor_lookback: true,
             // The reference carries on without keys its catalog fails to

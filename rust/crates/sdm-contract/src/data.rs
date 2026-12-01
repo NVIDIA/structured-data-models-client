@@ -272,6 +272,142 @@ pub struct Relation {
     /// columns, if any, are the relation's own.
     #[serde(default, skip_serializing_if = "is_false")]
     pub found: bool,
+    /// The relation is the core's own grouping of the source's rows by
+    /// value (`per-value-entities.md`): one row per distinct value of the
+    /// columns it names. Asked only of a provider declaring
+    /// [`ProviderCapabilities::grouped_relations`]; its `source` names the
+    /// table of values, never a table of the source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<Box<Grouped>>,
+    /// One column of the relation is read only where a condition holds, and
+    /// is null elsewhere (a member filter, `per-value-entities.md`). Asked
+    /// only of a provider declaring
+    /// [`ProviderCapabilities::grouped_relations`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<Box<Masked>>,
+}
+
+/// A relation grouping rows by value ([`Relation::group`]): one row per
+/// distinct non-null value the sides' columns hold. Its `columns`, in
+/// order: the value, its key; how many rows of the member side hold it, up
+/// to `cutoff` where given, by the member side's time column; and, where
+/// named, the earliest such time.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct Grouped {
+    pub columns: Vec<String>,
+    pub sides: Vec<GroupedSide>,
+    /// The latest time, in nanoseconds of a zone-less timestamp, a member
+    /// counted holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutoff: Option<i64>,
+    /// One value of the member side's time column as the source stores
+    /// it, for a source comparing times as their stored text
+    /// ([`ProviderCapabilities::compares_stored_times`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored: Option<StoredTime>,
+    /// The values are text, ordered by their bytes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub binary_order: bool,
+    /// The values are floats, `-0.0` read as `0.0`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub floats: bool,
+}
+
+/// One relation whose column's values a [`Grouped`] relation holds: its
+/// `columns`, the value's, then, on the member side where its rows are
+/// counted by time, their time column.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct GroupedSide {
+    pub table: Relation,
+    pub columns: Vec<String>,
+    /// Its rows are the members a grouped relation counts.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub members: bool,
+}
+
+/// A stored time, as a scalar of the source's own type ([`Grouped::stored`]).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct StoredTime(pub Scalar);
+
+impl StoredTime {
+    fn text(&self) -> String {
+        serde_json::to_string(&self.0).unwrap_or_default()
+    }
+}
+
+impl PartialEq for StoredTime {
+    fn eq(&self, other: &Self) -> bool {
+        self.text() == other.text()
+    }
+}
+
+impl Eq for StoredTime {}
+
+impl PartialOrd for StoredTime {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for StoredTime {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.text().cmp(&other.text())
+    }
+}
+
+impl std::hash::Hash for StoredTime {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.text().hash(state);
+    }
+}
+
+/// A column read only where `filter` holds ([`Relation::mask`]); `columns`
+/// every column of the relation, in order.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct Masked {
+    pub column: String,
+    pub columns: Vec<String>,
+    pub filter: MemberFilter,
+}
+
+/// A value filter that holds exactly where a condition does, as a
+/// [`Masked`] column reads it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct MemberFilter(pub Filter);
+
+impl MemberFilter {
+    fn text(&self) -> String {
+        serde_json::to_string(&self.0).unwrap_or_default()
+    }
+}
+
+impl PartialOrd for MemberFilter {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for MemberFilter {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.text().cmp(&other.text())
+    }
+}
+
+impl std::hash::Hash for MemberFilter {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.text().hash(state);
+    }
 }
 
 /// One column of a derived relation: the name the relation gives it, and
@@ -303,6 +439,8 @@ impl Relation {
             columns: Vec::new(),
             filter: None,
             found: false,
+            group: None,
+            mask: None,
         }
     }
 
@@ -317,6 +455,31 @@ impl Relation {
     /// refers to.
     pub fn dotted(&self) -> String {
         self.source.join(".")
+    }
+
+    /// The relation as the source names it: without the core's grouping or
+    /// mask of its rows.
+    pub fn plain(&self) -> Relation {
+        Relation {
+            group: None,
+            mask: None,
+            ..self.clone()
+        }
+    }
+
+    /// The source's relations a grouped relation reads, each side's.
+    pub fn nested_mut(&mut self) -> Vec<&mut Relation> {
+        match &mut self.group {
+            Some(group) => group.sides.iter_mut().map(|side| &mut side.table).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Whether the relation is the core's own: grouped or masked, which
+    /// only a provider declaring
+    /// [`ProviderCapabilities::grouped_relations`] reads.
+    pub fn is_the_cores(&self) -> bool {
+        self.group.is_some() || self.mask.is_some()
     }
 
     /// The one part of a relation of one part; `None` for any other.
@@ -1430,6 +1593,12 @@ pub struct ProviderCapabilities {
     /// [`DERIVED_RULE`]).
     #[serde(default, skip_serializing_if = "is_false")]
     pub derived_relations: bool,
+    /// The provider reads the core's grouped and masked relations
+    /// ([`Relation::group`], [`Relation::mask`]): the built-in SQL kit's,
+    /// which no host's mapping of a source's capabilities declares. Left
+    /// out, `false`: the core builds such tables from its own reads.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub grouped_relations: bool,
     /// The provider sizes an entity sample by the table's rows, as the
     /// reference's warehouse samplers do (a sampled percentage of the
     /// rows): the core counts each sampled table's rows first and names

@@ -3400,7 +3400,10 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // The tables of a column's values the query was resolved with, each
     // added to the graph with its links (`per-value-entities.md`).
     let value_tables = validated.values.clone();
-    values::add(&mut graph, &value_tables)?;
+    // A provider reading the core's grouped relations builds each table
+    // itself; any other source's rows are read and grouped here.
+    let pushdown = frames.is_none() && asker.capabilities()?.grouped_relations;
+    let grouped = values::add(&mut graph, &value_tables, pushdown)?;
     let graph = graph;
     // An entity filter chooses the labelled examples, never the entities
     // scored, which the client says before it gathers
@@ -3537,8 +3540,15 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     let values = if value_tables.is_empty() {
         None
     } else {
-        let built =
-            values::build(asker, frames.as_ref(), &graph, &read_times, &value_tables).await?;
+        let built = values::build(
+            asker,
+            frames.as_ref(),
+            &graph,
+            &read_times,
+            &value_tables,
+            &grouped,
+        )
+        .await?;
         if built.frames.is_some() {
             frames.clone_from(&built.frames);
             read_times.frames = frames.clone();
@@ -3548,7 +3558,10 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         }
         Some(built)
     };
-    let value_entity = values.as_ref().and_then(|v| v.of(&entity.name));
+    // The entity's table of values, and that table where the run built it
+    // itself and draws from it in memory.
+    let values_entity = values.as_ref().and_then(|v| v.of(&entity.name));
+    let value_entity = values_entity.filter(|b| b.drawn_here());
 
     // The tables whose times bound the anchor: a temporal query's
     // aggregated tables; for a static query, every table with a time
@@ -3706,7 +3719,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     let checks = match &span {
         Some(_)
             if !anchor_entity
-                && value_entity.is_none()
+                && values_entity.is_none()
                 && taken.contains(&sdm_contract::data::FilterKind::HasRows) =>
         {
             pushdown::window_checks(&asked, &graph)
@@ -3725,7 +3738,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // filters keep, counted with them, the draw keeps about as many as
     // were asked for.
     let sizes_by_rows =
-        frames.is_none() && value_entity.is_none() && asker.capabilities()?.sample_rows;
+        frames.is_none() && values_entity.is_none() && asker.capabilities()?.sample_rows;
     let table_rows = if sizes_by_rows {
         rows_of(&memo.memo, &entity.name)
     } else {
@@ -3751,15 +3764,8 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             let seed = seed
                 .to_u128()
                 .ok_or_else(|| internal("a seed of a draw of values past u128"))?;
-            let kept: Vec<Filter> = filters
-                .iter()
-                .filter(|f| {
-                    f.kind()
-                        .is_some_and(|k| k != sdm_contract::data::FilterKind::HasRows)
-                })
-                .cloned()
-                .collect();
-            (built.draw(&columns, &kept, draw_size, seed)?, None)
+            // Every filter a provider building the table would apply.
+            (built.draw(&columns, &filters, draw_size, seed)?, None)
         } else if let Some(frames) = &frames {
             (frames.entities(entity, &columns, draw_size, &seed)?, None)
         } else if let (true, Some((start, end))) = (per_anchor, &span) {
@@ -4239,7 +4245,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // then the names `sample_subgraph` checks.)
     let exclude_cols = options::excluded(&deferred)?;
     // The entities to predict for, each a value the table of values holds.
-    if let Some(built) = value_entity {
+    if let Some(built) = values_entity {
         built.absent(&indices)?;
     }
     let walk_hops = options::neighbors(
@@ -4258,7 +4264,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         lookbacks(&mut memo, &read_times, &graph).await?
     };
     // A table of values is one hop further from its rows (Decision 6).
-    let walk_hops = match value_entity {
+    let walk_hops = match values_entity {
         Some(built) => values::hops(asker, built, walk_hops, deferred.neighbors.is_some()),
         None => walk_hops,
     };
@@ -4473,7 +4479,9 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         .await?;
         let mut walked = walked;
         if let (Some(values), Some(&earliest)) = (&values, anchors.iter().min()) {
-            values.sized(&mut walked.tables, earliest)?;
+            values
+                .sized(asker, &graph, &read_times, &mut walked.tables, earliest)
+                .await?;
         }
         keep_stored_times(&mut memo, &read_times);
         sent.extend(walked.tables.iter().map(|t| t.name.clone()));

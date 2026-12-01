@@ -65,7 +65,14 @@ def chosen(source: p.Source) -> tuple[dict[str, Any], HostProvider]:
             'Source.capabilities() must return a Capabilities, got '
             f'{type(declared).__name__}'
         )
-    choice = {'provider': 'host', 'capabilities': capabilities(declared)}
+    wire = capabilities(declared)
+    # The built-in SQL kit reads the core's grouped and masked relations,
+    # which no source's public capabilities declare.
+    from sdm_client._rust.sql_kit import KitRun
+
+    if isinstance(source, KitRun) and source._reads_grouped_relations():
+        wire['grouped_relations'] = True
+    choice = {'provider': 'host', 'capabilities': wire}
     return choice, HostProvider(source)
 
 
@@ -91,9 +98,19 @@ class HostProvider:
     def __call__(
         self, step: dict[str, Any], keys: Mapping[int, Any] | None = None
     ) -> p.ArrowStream:
-        request = read_request(step['request'], keys or {})
+        from sdm_client._rust.sql_kit import KitRun
+
         expected = expected_schema(step['plan'].get('expect'))
-        answer = self._source.answer(request, expected)
+        if isinstance(self._source, KitRun) and _names_the_cores(
+            step['request']
+        ):
+            # The core's own relations go to the built-in kit as the core
+            # wrote them: a public request has no place for them.
+            readers = {at: _reader(key) for at, key in (keys or {}).items()}
+            answer = self._source._answer_wire(step['request'], readers)
+        else:
+            request = read_request(step['request'], keys or {})
+            answer = self._source.answer(request, expected)
         if not isinstance(answer, p.ArrowStream):
             raise TypeError(
                 f'Source.answer() returned a {type(answer).__name__}; '
@@ -115,6 +132,18 @@ class HostProvider:
         if not isinstance(told, p.ProviderFailure):
             return None
         return failure(told)
+
+
+def _names_the_cores(wire: Any) -> bool:
+    r"""Whether a request's JSON names a grouped or masked relation, the
+    core's own, which only the built-in SQL kit reads."""
+    if isinstance(wire, Mapping):
+        if 'group' in wire or 'mask' in wire:
+            return True
+        return any(_names_the_cores(value) for value in wire.values())
+    if isinstance(wire, list):
+        return any(_names_the_cores(value) for value in wire)
+    return False
 
 
 # --- refusals ----------------------------------------------------------------

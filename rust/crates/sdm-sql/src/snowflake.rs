@@ -136,6 +136,7 @@ impl SqlDialect for Snowflake {
             fallback_text_order: None,
             fallback: None,
             derived_relations: true,
+            grouped_relations: true,
             // The sample's size is its own `n ROWS`.
             sample_rows: false,
             // A neighbor read looks back by the tables' rows and time span

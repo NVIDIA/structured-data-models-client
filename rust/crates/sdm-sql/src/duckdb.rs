@@ -306,6 +306,7 @@ impl SqlDialect for Duckdb {
             reads_nan_as_missing: false,
             samples_by_key_dtype: false,
             derived_relations: true,
+            grouped_relations: true,
             neighbor_lookback: false,
             keys_optional: false,
             key_enforcement: false,

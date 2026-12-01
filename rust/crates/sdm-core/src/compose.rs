@@ -227,6 +227,15 @@ impl DataAccess {
     /// request; a request the provider declared is never the fallback's.
     pub fn route(&self, request: &DataRequest) -> Result<Route, CoreError> {
         request.check()?;
+        // The core's grouped and masked relations only of a provider that
+        // reads them: never a host's source, which would read the table.
+        if !self.capabilities.grouped_relations
+            && request.relations().iter().any(|(_, r)| r.is_the_cores())
+        {
+            return Err(crate::run::internal(
+                "a grouped or masked relation was asked of a provider that reads none",
+            ));
+        }
         // A derived relation only of a provider declaring it reads one,
         // whichever way the request is answered (contract v28).
         for (field, relation) in request.relations() {

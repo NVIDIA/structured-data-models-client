@@ -254,27 +254,40 @@ impl Asker {
         let shared = lock(&self.shared);
         let catalog = matches!(request, DataRequest::Describe { .. });
         for relation in request.relations_mut() {
-            let named = relation.clone();
-            if let Some(pinned) = shared.pinned.get(&named) {
-                relation.source = pinned.source.clone();
-            }
-            // A catalog read names the table itself.
-            if catalog {
-                continue;
-            }
-            if let Some(columns) = shared.guarded.get(&named) {
-                relation.found = true;
-                relation.columns = columns
-                    .iter()
-                    .map(|name| RelationColumn {
-                        name: name.clone(),
-                        column: Some(name.clone()),
-                        expression: None,
-                    })
-                    .collect();
+            Self::guard_one(&shared, relation, catalog);
+            // A grouped relation's sides are tables of the source.
+            for side in relation.nested_mut() {
+                Self::guard_one(&shared, side, catalog);
             }
         }
         request
+    }
+
+    /// `relation` read where the run pinned it, and as the columns the
+    /// catalog read for it, by the relation as the source names it.
+    fn guard_one(shared: &Shared, relation: &mut Relation, catalog: bool) {
+        if relation.group.is_some() {
+            return;
+        }
+        let named = relation.plain();
+        if let Some(pinned) = shared.pinned.get(&named) {
+            relation.source = pinned.source.clone();
+        }
+        // A catalog read names the table itself.
+        if catalog {
+            return;
+        }
+        if let Some(columns) = shared.guarded.get(&named) {
+            relation.found = true;
+            relation.columns = columns
+                .iter()
+                .map(|name| RelationColumn {
+                    name: name.clone(),
+                    column: Some(name.clone()),
+                    expression: None,
+                })
+                .collect();
+        }
     }
 
     /// The schema as the source holds it at this run, once the run has read

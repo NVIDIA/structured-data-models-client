@@ -697,4 +697,33 @@ class PerValueEntitiesTest {
     assertTrue(!first.isEmpty() && first.size() <= 4, first::toString);
     assertEquals(first, contextDraw(kind));
   }
+
+  static List<String> sizes(Said said, String part) {
+    String[] value = valueTable(said);
+    return related(said, part, value[0]).stream().map(r -> r.get(value[1]) + "|" + r.get("__kumo_rows")).toList();
+  }
+
+  /**
+   * DuckDB builds the table of values in SQL, the member filter as a masked column, and gives the
+   * labels, the sizes and the draw of values the frames give.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void aDatabaseBuildsTheValuesItselfAsFramesDo(boolean retail) throws Exception {
+    String query = retail ? RETAIL : SUM_PER + CITY;
+    List<Object> asked = List.of("Paris", "Nice");
+    try (Connection connection = database("duckdb", false)) {
+      var pushed = materialize(query, described("duckdb", connection), asked);
+      var frames = materialize(query, shop(), asked);
+      assertEquals(sortedLabels(labels(frames)), sortedLabels(labels(pushed)));
+      for (String part : List.of("context", "predict")) assertEquals(sizes(frames, part), sizes(pushed, part), part);
+      var draw = materialize(SUM_PER + CITY, described("duckdb", connection), List.of("Paris"),
+          options -> options.numContextSamples(4).randomSeed(11));
+      var framesDraw = materialize(SUM_PER + CITY, shop(), List.of("Paris"),
+          options -> options.numContextSamples(4).randomSeed(11));
+      Function<Said, List<String>> drawn = said -> instances(said, "context").stream()
+          .map(r -> r.get("__kumo_entity_ref_0") + "|" + r.get("__kumo_anchor_time")).toList();
+      assertEquals(drawn.apply(framesDraw), drawn.apply(draw));
+    }
+  }
 }

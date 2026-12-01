@@ -587,6 +587,12 @@ fn in_namespace(request: &DataRequest, namespace: &[String]) -> DataRequest {
         if relation.source.len() == 1 {
             relation.source.splice(0..0, namespace.iter().cloned());
         }
+        // A grouped relation's sides are the source's tables.
+        for side in relation.nested_mut() {
+            if side.source.len() == 1 {
+                side.source.splice(0..0, namespace.iter().cloned());
+            }
+        }
     }
     request
 }

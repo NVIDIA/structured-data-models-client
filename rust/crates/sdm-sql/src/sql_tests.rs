@@ -31,6 +31,8 @@ fn relation(parts: &[&str]) -> Relation {
         columns: Vec::new(),
         filter: None,
         found: false,
+        group: None,
+        mask: None,
         source: parts.iter().map(|p| (*p).to_owned()).collect(),
     }
 }
@@ -192,6 +194,7 @@ impl SqlDialect for Plain {
             samples_by_key_dtype: false,
             reads_nan_as_missing: false,
             derived_relations: false,
+            grouped_relations: false,
             neighbor_lookback: false,
             keys_optional: false,
             key_enforcement: false,
@@ -594,4 +597,93 @@ fn only_postgres_normalizes_keyless_string_tie_terms() {
         dialect("postgres").order_term(&term, "t.", None),
         "t.\"body\"\"quoted\" ASC NULLS LAST"
     );
+}
+
+/// A table of a city's values over `customers`, its member filter a mask.
+fn grouped_city(parts: &[&str], cutoff: Option<i64>) -> Relation {
+    use sdm_contract::data::{CompareOp, Grouped, GroupedSide, Masked, MemberFilter};
+    let mut customers = relation(parts);
+    customers.mask = Some(Box::new(Masked {
+        column: "city".into(),
+        columns: names(&["cid", "city", "segment", "joined"]),
+        filter: MemberFilter(Filter::Compare {
+            column: "segment".into(),
+            op: CompareOp::Eq,
+            value: Scalar::Utf8("retail".into()),
+        }),
+    }));
+    Relation {
+        group: Some(Box::new(Grouped {
+            columns: names(&["city", "__kumo_rows", "__kumo_first"]),
+            sides: vec![GroupedSide {
+                table: customers,
+                columns: names(&["city", "joined"]),
+                members: true,
+            }],
+            cutoff,
+            stored: None,
+            binary_order: true,
+            floats: false,
+        })),
+        ..relation(&["__kumo_values_city"])
+    }
+}
+
+#[test]
+fn every_dialect_builds_and_draws_a_table_of_values_in_one_statement() {
+    for name in ["duckdb", "sqlite", "postgres", "snowflake", "databricks"] {
+        let d = dialect(name);
+        let parts: &[&str] = match name {
+            "postgres" => &["public", "customers"],
+            "snowflake" | "databricks" => &["db", "public", "customers"],
+            _ => &["customers"],
+        };
+        assert!(d.capabilities().grouped_relations, "{name}");
+        let sample = DataRequest::SampleEntities {
+            table: grouped_city(parts, None),
+            key: names(&["city"]),
+            n: 4,
+            seed: Scalar::Int64(11),
+            columns: names(&["city", "__kumo_first"]),
+            filters: vec![],
+            key_dtype: None,
+            rows: None,
+        };
+        let statements = sql::plan(d, &sample, &[], 0).unwrap().statements;
+        let [drawn] = statements.as_slice() else {
+            panic!("{name}: {statements:?}")
+        };
+        let text = &drawn.text;
+        for part in [
+            "GROUP BY",
+            "ROW_NUMBER() OVER (ORDER BY",
+            "CASE WHEN",
+            "IS NOT NULL",
+            "% 2147483647",
+            "LIMIT 4",
+        ] {
+            assert!(text.contains(part), "{name} lacks {part}: {text}");
+        }
+        assert_eq!(text.contains("COLLATE \"C\""), name == "postgres", "{name}");
+        let scan = DataRequest::Scan {
+            table: grouped_city(parts, Some(1_709_251_200_000_000_000)),
+            columns: names(&["city", "__kumo_rows"]),
+            filters: vec![],
+            limit: None,
+        };
+        let text = &sql::plan(d, &scan, &[], 0).unwrap().statements[0].text;
+        assert!(
+            text.contains("2024-03-01"),
+            "{name} counts no cutoff: {text}"
+        );
+        assert!(text.contains("MIN("), "{name}: {text}");
+    }
+    // A dialect that reads no grouped relation refuses one by name.
+    let scan = DataRequest::Scan {
+        table: grouped_city(&["customers"], None),
+        columns: names(&["city"]),
+        filters: vec![],
+        limit: None,
+    };
+    assert!(plain(&scan).is_err());
 }

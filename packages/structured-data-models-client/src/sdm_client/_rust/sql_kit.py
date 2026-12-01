@@ -47,6 +47,27 @@ class KitRun(p.Source):
             json.loads(self._kit.capabilities())
         )
 
+    def _reads_grouped_relations(self) -> bool:
+        r"""Whether the kit reads the core's grouped and masked relations,
+        which the public capabilities have no place for."""
+        declared = json.loads(self._kit.capabilities())
+        return declared.get('grouped_relations') is True
+
+    def _answer_wire(
+        self, wire: Mapping[str, Any], keys: Mapping[int, Any]
+    ) -> p.ArrowStream:
+        r"""The answer to a request as the core wrote it, ``wire``, its key
+        sets ``keys`` by attachment: a request naming the core's own
+        relations, which no public request holds."""
+        core = native()
+        try:
+            answer: p.ArrowStream = self._kit.answer(
+                json.dumps(wire).encode(), dict(keys), self._run
+            )
+        except core.CoreError as refused:
+            raise errors.refusal(refused.control, refused.attachments) from None
+        return answer
+
     def answer(
         self, request: p.DataRequest, expected: pa.Schema | None
     ) -> p.ArrowStream:

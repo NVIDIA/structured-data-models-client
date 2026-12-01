@@ -54,6 +54,30 @@ public final class KitRun implements Source {
   }
 
   /**
+   * Whether the kit reads the core's grouped and masked relations, which the public capabilities
+   * have no place for.
+   */
+  @SuppressWarnings("unchecked")
+  boolean readsGroupedRelations() {
+    try {
+      Map<String, Object> declared = (Map<String, Object>) Json.read(kit.capabilities());
+      return Boolean.TRUE.equals(declared.get("grouped_relations"));
+    } catch (Json.JsonException e) {
+      throw new IllegalStateException("the kit's capabilities could not be read", e);
+    }
+  }
+
+  /**
+   * The answer to a request as the core wrote it, {@code wire}, its key sets {@code keys} by
+   * attachment: a request naming the core's own relations, which no public request holds.
+   */
+  ArrowReader answerWire(
+      Map<String, Object> wire, Map<Integer, ArrowReader> keys, BufferAllocator allocator)
+      throws Exception {
+    return answered(Json.write(wire), new LinkedHashMap<>(keys), allocator);
+  }
+
+  /**
    * The answer to {@code request}, in the contract's shape, which the kit writes itself, so {@code
    * expected} is not read; its vectors allocated from {@code allocator}.
    *
@@ -65,6 +89,12 @@ public final class KitRun implements Source {
       DataRequest request, Optional<Schema> expected, BufferAllocator allocator) throws Exception {
     Map<Integer, ArrowReader> keys = new LinkedHashMap<>();
     byte[] asked = Json.write(HostProviders.Requests.write(request, keys));
+    return answered(asked, keys, allocator);
+  }
+
+  /** The kit's answer to the request {@code asked}, as JSON, its key sets {@code keys}. */
+  private ArrowReader answered(
+      byte[] asked, Map<Integer, ArrowReader> keys, BufferAllocator allocator) throws Exception {
     NativeArrow answer =
         kit.answer(
             asked,

@@ -75,7 +75,13 @@ public final class HostProviders {
     }
     Map<String, Object> choice = new LinkedHashMap<>();
     choice.put("provider", "host");
-    choice.put("capabilities", capabilities(declared));
+    Map<String, Object> wire = capabilities(declared);
+    // The built-in SQL kit reads the core's grouped and masked relations, which no source's public
+    // capabilities declare.
+    if (source instanceof KitRun kit && kit.readsGroupedRelations()) {
+      wire.put("grouped_relations", true);
+    }
+    choice.put("capabilities", wire);
     return new Providers.Chosen(choice, new Adapter(source));
   }
 
@@ -115,8 +121,13 @@ public final class HostProviders {
       Map<String, Object> plan = (Map<String, Object>) step.get("plan");
       Optional<Schema> expected = expected((Map<String, Object>) plan.get("expect"));
       Map<String, Object> wire = (Map<String, Object>) step.get("request");
-      DataRequest request = Requests.read(wire, id -> keySet(keys, id));
       try {
+        // The core's own relations go to the built-in kit as the core wrote them: a public request
+        // has no place for them.
+        if (source instanceof KitRun kit && namesTheCores(wire)) {
+          return kit.answerWire(wire, keys, allocator);
+        }
+        DataRequest request = Requests.read(wire, id -> keySet(keys, id));
         return source.answer(request, expected, allocator);
       } catch (NativeError refused) {
         // The core's own error, raised by the source: its refusal by name.
@@ -128,6 +139,21 @@ public final class HostProviders {
     @Override
     public Map<String, Object> failure(Exception failure) {
       return HostProviders.failure(source.failure(failure));
+    }
+
+    /** Whether a request's JSON names a grouped or masked relation, the core's own. */
+    @SuppressWarnings("unchecked")
+    private static boolean namesTheCores(Object wire) {
+      if (wire instanceof Map<?, ?> map) {
+        if (map.containsKey("group") || map.containsKey("mask")) {
+          return true;
+        }
+        return map.values().stream().anyMatch(Adapter::namesTheCores);
+      }
+      if (wire instanceof List<?> list) {
+        return list.stream().anyMatch(Adapter::namesTheCores);
+      }
+      return false;
     }
 
     private static ArrowReader keySet(Map<Integer, ArrowReader> keys, int id) {

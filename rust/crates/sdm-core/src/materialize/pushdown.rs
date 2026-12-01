@@ -494,6 +494,8 @@ mod tests {
                 columns: vec![],
                 filter: None,
                 found: false,
+                group: None,
+                mask: None,
                 source: vec!["users".into()],
             },
             columns: columns

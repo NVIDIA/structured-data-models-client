@@ -39,6 +39,7 @@ these packages. The three Python distributions share one version.
   A value is an entity from its first member's time on, and is read as the column holds it now.
   `VALUE_ENTITY` warnings say so, and name rows holding null, values that differ only by case or spaces, and values held by one row each; indices naming no value are refused, naming any value that differs only by case or spaces.
   The model is shown one hop more, so the members' neighborhood is as deep as for a prediction per row, within the limit of six.
+  The built-in SQL sources build the table of values in one `GROUP BY` statement and draw from it in SQL, a member filter written as a masked column, so they read no whole table into memory; any other source's rows are read and grouped by the client, with the same values, labels and draw.
 - **A relationship to a column that is not a key.**
   A relationship pointing at a column that is not its table's primary key is now accepted, where 1.0 refused it, and goes through a table of the values the two columns hold: each row reaches every row of the other table holding its value, once.
   A value only one side holds still has a row of its own, so an aggregate over the other side gives it 0 rather than no label; a row holding null reaches none.

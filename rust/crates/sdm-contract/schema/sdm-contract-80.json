@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/79",
+  "$id": "sdm-contract/80",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -1908,6 +1908,28 @@
         "found": {
           "description": "The columns are the ones the source's catalog found, each read by\nits own name, with no filter (round 2): a provider may read\nthe table through them, so that one since dropped or renamed fails\nthe read rather than reading anything else by its name (the\nreference's Databricks reads, `_quoted_source_name`), or read the\ntable whole where no column needs it. Left out, `false`: the\ncolumns, if any, are the relation's own.",
           "type": "boolean"
+        },
+        "group": {
+          "description": "The relation is the core's own grouping of the source's rows by\nvalue (`per-value-entities.md`): one row per distinct value of the\ncolumns it names. Asked only of a provider declaring\n[`ProviderCapabilities::grouped_relations`]; its `source` names the\ntable of values, never a table of the source.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Grouped"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mask": {
+          "description": "One column of the relation is read only where a condition holds, and\nis null elsewhere (a member filter, `per-value-entities.md`). Asked\nonly of a provider declaring\n[`ProviderCapabilities::grouped_relations`].",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Masked"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -1940,152 +1962,797 @@
         "name"
       ]
     },
-    "HeldColumn": {
-      "description": "One column as the host holds it.",
+    "Grouped": {
+      "description": "A relation grouping rows by value ([`Relation::group`]): one row per\ndistinct non-null value the sides' columns hold. Its `columns`, in\norder: the value, its key; how many rows of the member side hold it, up\nto `cutoff` where given, by the member side's time column; and, where\nnamed, the earliest such time.",
+      "type": "object",
+      "properties": {
+        "columns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "sides": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GroupedSide"
+          }
+        },
+        "cutoff": {
+          "description": "The latest time, in nanoseconds of a zone-less timestamp, a member\ncounted holds.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "stored": {
+          "description": "One value of the member side's time column as the source stores\nit, for a source comparing times as their stored text\n([`ProviderCapabilities::compares_stored_times`]).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StoredTime"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "binary_order": {
+          "description": "The values are text, ordered by their bytes.",
+          "type": "boolean"
+        },
+        "floats": {
+          "description": "The values are floats, `-0.0` read as `0.0`.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "columns",
+        "sides"
+      ]
+    },
+    "GroupedSide": {
+      "description": "One relation whose column's values a [`Grouped`] relation holds: its\n`columns`, the value's, then, on the member side where its rows are\ncounted by time, their time column.",
+      "type": "object",
+      "properties": {
+        "table": {
+          "$ref": "#/$defs/Relation"
+        },
+        "columns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "members": {
+          "description": "Its rows are the members a grouped relation counts.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "table",
+        "columns"
+      ]
+    },
+    "StoredTime": {
+      "description": "A stored time, as a scalar of the source's own type ([`Grouped::stored`]).",
+      "$ref": "#/$defs/Scalar"
+    },
+    "Scalar": {
+      "description": "The encoded form: what crosses the boundary, field for field.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "t": {
+              "type": "string",
+              "const": "null"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "v": {
+              "type": "boolean"
+            },
+            "t": {
+              "type": "string",
+              "const": "bool"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "v": {
+              "$ref": "#/$defs/Digits"
+            },
+            "t": {
+              "type": "string",
+              "const": "i8"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "v": {
+              "$ref": "#/$defs/Digits"
+            },
+            "t": {
+              "type": "string",
+              "const": "i16"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "v": {
+              "$ref": "#/$defs/Digits"
+            },
+            "t": {
+              "type": "string",
+              "const": "i32"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "v": {
+              "$ref": "#/$defs/Digits"
+            },
+            "t": {
+              "type": "string",
+              "const": "i64"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "v": {
+              "$ref": "#/$defs/Digits"
+            },
+            "t": {
+              "type": "string",
+              "const": "u8"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "v": {
+              "$ref": "#/$defs/Digits"
+            },
+            "t": {
+              "type": "string",
+              "const": "u16"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "v": {
+              "$ref": "#/$defs/Digits"
+            },
+            "t": {
+              "type": "string",
+              "const": "u32"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "v": {
+              "$ref": "#/$defs/Digits"
+            },
+            "t": {
+              "type": "string",
+              "const": "u64"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "v": {
+              "$ref": "#/$defs/FloatText"
+            },
+            "t": {
+              "type": "string",
+              "const": "f32"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "v": {
+              "$ref": "#/$defs/FloatText"
+            },
+            "t": {
+              "type": "string",
+              "const": "f64"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "v"
+          ]
+        },
+        {
+          "description": "The unscaled integer: the value is `v * 10^-s`.",
+          "type": "object",
+          "properties": {
+            "p": {
+              "type": "integer",
+              "format": "uint8",
+              "minimum": 0,
+              "maximum": 255
+            },
+            "s": {
+              "type": "integer",
+              "format": "int8",
+              "minimum": -128,
+              "maximum": 127
+            },
+            "v": {
+              "$ref": "#/$defs/Digits"
+            },
+            "t": {
+              "type": "string",
+              "const": "d128"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "p",
+            "s",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "p": {
+              "type": "integer",
+              "format": "uint8",
+              "minimum": 0,
+              "maximum": 255
+            },
+            "s": {
+              "type": "integer",
+              "format": "int8",
+              "minimum": -128,
+              "maximum": 127
+            },
+            "v": {
+              "$ref": "#/$defs/Digits"
+            },
+            "t": {
+              "type": "string",
+              "const": "d256"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "p",
+            "s",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "v": {
+              "type": "string"
+            },
+            "t": {
+              "type": "string",
+              "const": "utf8"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "v"
+          ]
+        },
+        {
+          "description": "Standard base64 with padding.",
+          "type": "object",
+          "properties": {
+            "v": {
+              "type": "string"
+            },
+            "t": {
+              "type": "string",
+              "const": "binary"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "v": {
+              "$ref": "#/$defs/Digits"
+            },
+            "t": {
+              "type": "string",
+              "const": "date32"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "unit": {
+              "$ref": "#/$defs/Unit"
+            },
+            "zone": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "v": {
+              "$ref": "#/$defs/Digits"
+            },
+            "t": {
+              "type": "string",
+              "const": "ts"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "unit",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "unit": {
+              "$ref": "#/$defs/Unit"
+            },
+            "v": {
+              "$ref": "#/$defs/Digits"
+            },
+            "t": {
+              "type": "string",
+              "const": "duration"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "unit",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "unit": {
+              "$ref": "#/$defs/Unit"
+            },
+            "v": {
+              "$ref": "#/$defs/Digits"
+            },
+            "t": {
+              "type": "string",
+              "const": "time64"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "unit",
+            "v"
+          ]
+        }
+      ]
+    },
+    "Digits": {
+      "type": "string",
+      "pattern": "^(0|-?[1-9][0-9]*)$"
+    },
+    "FloatText": {
+      "type": "string",
+      "pattern": "^(NaN|inf|-inf|-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?)$"
+    },
+    "Unit": {
+      "description": "The unit of a timestamp, duration or time of day.",
+      "type": "string",
+      "enum": [
+        "ns",
+        "us"
+      ]
+    },
+    "Masked": {
+      "description": "A column read only where `filter` holds ([`Relation::mask`]); `columns`\nevery column of the relation, in order.",
+      "type": "object",
+      "properties": {
+        "column": {
+          "type": "string"
+        },
+        "columns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "filter": {
+          "$ref": "#/$defs/MemberFilter"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "column",
+        "columns",
+        "filter"
+      ]
+    },
+    "MemberFilter": {
+      "description": "A value filter that holds exactly where a condition does, as a\n[`Masked`] column reads it.",
+      "$ref": "#/$defs/Filter"
+    },
+    "Filter": {
+      "description": "A condition on the rows a request reads; a request's filters are a\nconjunction.",
+      "oneOf": [
+        {
+          "description": "The row's `columns` equal one of the key set's rows.",
+          "type": "object",
+          "properties": {
+            "columns": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "keys": {
+              "$ref": "#/$defs/KeySet"
+            },
+            "filter": {
+              "type": "string",
+              "const": "key_in"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "filter",
+            "columns",
+            "keys"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "column": {
+              "type": "string"
+            },
+            "lower": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Bound"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "upper": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Bound"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "filter": {
+              "type": "string",
+              "const": "time_range"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "filter",
+            "column"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "column": {
+              "type": "string"
+            },
+            "filter": {
+              "type": "string",
+              "const": "not_null"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "filter",
+            "column"
+          ]
+        },
+        {
+          "description": "The row's `column` compared with `value` by `op`. A null meets no\ncomparison. A value filter ([`FilterKind`]).",
+          "type": "object",
+          "properties": {
+            "column": {
+              "type": "string"
+            },
+            "op": {
+              "$ref": "#/$defs/CompareOp"
+            },
+            "value": {
+              "$ref": "#/$defs/Scalar"
+            },
+            "filter": {
+              "type": "string",
+              "const": "compare"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "filter",
+            "column",
+            "op",
+            "value"
+          ]
+        },
+        {
+          "description": "The row's `column` equals one of `values`; a null equals none. A\nvalue filter.",
+          "type": "object",
+          "properties": {
+            "column": {
+              "type": "string"
+            },
+            "values": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Scalar"
+              }
+            },
+            "filter": {
+              "type": "string",
+              "const": "in"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "filter",
+            "column",
+            "values"
+          ]
+        },
+        {
+          "description": "The row's `column` is null. A value filter.",
+          "type": "object",
+          "properties": {
+            "column": {
+              "type": "string"
+            },
+            "filter": {
+              "type": "string",
+              "const": "is_null"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "filter",
+            "column"
+          ]
+        },
+        {
+          "description": "At least one of `filters` holds. A value filter.",
+          "type": "object",
+          "properties": {
+            "filters": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Filter"
+              }
+            },
+            "filter": {
+              "type": "string",
+              "const": "any_of"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "filter",
+            "filters"
+          ]
+        },
+        {
+          "description": "Every one of `filters` holds, for a conjunction inside\n[`Filter::AnyOf`]. A value filter.",
+          "type": "object",
+          "properties": {
+            "filters": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Filter"
+              }
+            },
+            "filter": {
+              "type": "string",
+              "const": "all_of"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "filter",
+            "filters"
+          ]
+        },
+        {
+          "description": "The row's `column` is referred to by at least `at_least` rows of\n`table` through its column `key` that meet `filters`: a time range,\nnot-null and value filters on `table`'s rows. A value filter.",
+          "type": "object",
+          "properties": {
+            "column": {
+              "type": "string"
+            },
+            "table": {
+              "$ref": "#/$defs/Relation"
+            },
+            "key": {
+              "type": "string"
+            },
+            "filters": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Filter"
+              }
+            },
+            "at_least": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "filter": {
+              "type": "string",
+              "const": "has_rows"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "filter",
+            "column",
+            "table",
+            "key",
+            "filters",
+            "at_least"
+          ]
+        }
+      ]
+    },
+    "KeySet": {
+      "description": "A set of keys: an Arrow attachment, and the columns it holds.",
+      "type": "object",
+      "properties": {
+        "attachment": {
+          "$ref": "#/$defs/AttachmentId"
+        },
+        "columns": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Field"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "attachment",
+        "columns"
+      ]
+    },
+    "Field": {
+      "description": "A named, typed column or child of a nested type.",
       "type": "object",
       "properties": {
         "name": {
           "type": "string"
         },
-        "dtype": {
-          "description": "The column's data type as the host names it, on the client's wire\n([`Dtype::wire_name`]).\nNone means the caller has not declared a dtype.",
-          "type": [
-            "string",
-            "null"
-          ]
+        "type": {
+          "$ref": "#/$defs/ColumnType"
         },
-        "stype": {
-          "$ref": "#/$defs/Stype"
+        "nullable": {
+          "type": "boolean"
         },
-        "stype_before_key": {
-          "description": "What the column meant before the schema joined on it, as the host\nholds it ([`DescribedColumn::stype_before_key`]).",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Stype"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "source": {
-          "description": "What the source said of the column when it was described or last\nedited, as the core answered it; absent from the JSON for a column\nthe source was never asked of (built by hand). A column with none,\nor with facts of another relation than its table's, is one whose\nfacts `materialize` reads from the source, and which `edit_schema`\nedits by its data type, as the reference's setters do.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/SourceFacts"
-            },
-            {
-              "type": "null"
-            }
-          ]
+        "metadata": {
+          "description": "Arrow field metadata, kept as it came.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false,
       "required": [
         "name",
-        "stype"
-      ]
-    },
-    "Stype": {
-      "description": "PQL's semantic types.",
-      "type": "string",
-      "enum": [
-        "numerical",
-        "categorical",
-        "multicategorical",
-        "ID",
-        "text",
-        "timestamp",
-        "sequence",
-        "image",
-        "unsupported"
-      ]
-    },
-    "SourceFacts": {
-      "description": "What the source said of one column ([`DescribedColumn`]'s facts), which\na host keeps on the column and hands back whole (contract v28).",
-      "type": "object",
-      "properties": {
-        "relation": {
-          "description": "The relation of the source the facts were read from: a column of a\ntable the host points at another relation since holds facts of none\nof it, and is read afresh, as one with none is.",
-          "$ref": "#/$defs/Relation"
-        },
-        "dtype": {
-          "description": "The data type the source's catalog and values give the column\n([`DescribedColumn::dtype`]), which tells a date from a time of day\nwhere the wire's name does not.",
-          "$ref": "#/$defs/Dtype"
-        },
-        "received": {
-          "description": "The type the provider handed over, after admission\n([`DescribedColumn::received`]).",
-          "$ref": "#/$defs/ColumnType"
-        },
-        "nullable": {
-          "description": "[`DescribedColumn::nullable`].",
-          "type": "boolean"
-        },
-        "unique": {
-          "description": "[`DescribedColumn::unique`].",
-          "type": "boolean"
-        },
-        "declared_type": {
-          "description": "[`DescribedColumn::declared_type`]; absent from the JSON when none.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "catalog": {
-          "description": "[`DescribedColumn::catalog`]; absent from the JSON when none.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/CatalogDeclaration"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "exact_number": {
-          "description": "[`DescribedColumn::exact_number`]; absent from the JSON when none.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ExactNumber"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "relation",
-        "dtype",
-        "received",
-        "nullable",
-        "unique"
-      ]
-    },
-    "Dtype": {
-      "description": "PQL's data types.",
-      "type": "string",
-      "enum": [
-        "bool",
-        "int",
-        "byte",
-        "int16",
-        "int32",
-        "int64",
-        "float",
-        "float32",
-        "float64",
-        "string",
-        "binary",
-        "date",
-        "time",
-        "timedelta",
-        "floatlist",
-        "intlist",
-        "stringlist",
-        "unsupported"
+        "type",
+        "nullable"
       ]
     },
     "ColumnType": {
@@ -2509,42 +3176,6 @@
         }
       ]
     },
-    "Unit": {
-      "description": "The unit of a timestamp, duration or time of day.",
-      "type": "string",
-      "enum": [
-        "ns",
-        "us"
-      ]
-    },
-    "Field": {
-      "description": "A named, typed column or child of a nested type.",
-      "type": "object",
-      "properties": {
-        "name": {
-          "type": "string"
-        },
-        "type": {
-          "$ref": "#/$defs/ColumnType"
-        },
-        "nullable": {
-          "type": "boolean"
-        },
-        "metadata": {
-          "description": "Arrow field metadata, kept as it came.",
-          "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          }
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "name",
-        "type",
-        "nullable"
-      ]
-    },
     "IndexType": {
       "description": "The index type of a dictionary.",
       "type": "string",
@@ -2557,6 +3188,183 @@
         "uint16",
         "uint32",
         "uint64"
+      ]
+    },
+    "Bound": {
+      "description": "One bound of a time range.",
+      "type": "object",
+      "properties": {
+        "value": {
+          "$ref": "#/$defs/Scalar"
+        },
+        "inclusive": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "value",
+        "inclusive"
+      ]
+    },
+    "CompareOp": {
+      "description": "How a [`Filter::Compare`] compares a column with its value.",
+      "type": "string",
+      "enum": [
+        "eq",
+        "ne",
+        "lt",
+        "le",
+        "gt",
+        "ge"
+      ]
+    },
+    "HeldColumn": {
+      "description": "One column as the host holds it.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "dtype": {
+          "description": "The column's data type as the host names it, on the client's wire\n([`Dtype::wire_name`]).\nNone means the caller has not declared a dtype.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stype": {
+          "$ref": "#/$defs/Stype"
+        },
+        "stype_before_key": {
+          "description": "What the column meant before the schema joined on it, as the host\nholds it ([`DescribedColumn::stype_before_key`]).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Stype"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source": {
+          "description": "What the source said of the column when it was described or last\nedited, as the core answered it; absent from the JSON for a column\nthe source was never asked of (built by hand). A column with none,\nor with facts of another relation than its table's, is one whose\nfacts `materialize` reads from the source, and which `edit_schema`\nedits by its data type, as the reference's setters do.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SourceFacts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "stype"
+      ]
+    },
+    "Stype": {
+      "description": "PQL's semantic types.",
+      "type": "string",
+      "enum": [
+        "numerical",
+        "categorical",
+        "multicategorical",
+        "ID",
+        "text",
+        "timestamp",
+        "sequence",
+        "image",
+        "unsupported"
+      ]
+    },
+    "SourceFacts": {
+      "description": "What the source said of one column ([`DescribedColumn`]'s facts), which\na host keeps on the column and hands back whole (contract v28).",
+      "type": "object",
+      "properties": {
+        "relation": {
+          "description": "The relation of the source the facts were read from: a column of a\ntable the host points at another relation since holds facts of none\nof it, and is read afresh, as one with none is.",
+          "$ref": "#/$defs/Relation"
+        },
+        "dtype": {
+          "description": "The data type the source's catalog and values give the column\n([`DescribedColumn::dtype`]), which tells a date from a time of day\nwhere the wire's name does not.",
+          "$ref": "#/$defs/Dtype"
+        },
+        "received": {
+          "description": "The type the provider handed over, after admission\n([`DescribedColumn::received`]).",
+          "$ref": "#/$defs/ColumnType"
+        },
+        "nullable": {
+          "description": "[`DescribedColumn::nullable`].",
+          "type": "boolean"
+        },
+        "unique": {
+          "description": "[`DescribedColumn::unique`].",
+          "type": "boolean"
+        },
+        "declared_type": {
+          "description": "[`DescribedColumn::declared_type`]; absent from the JSON when none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "catalog": {
+          "description": "[`DescribedColumn::catalog`]; absent from the JSON when none.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CatalogDeclaration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "exact_number": {
+          "description": "[`DescribedColumn::exact_number`]; absent from the JSON when none.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExactNumber"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "relation",
+        "dtype",
+        "received",
+        "nullable",
+        "unique"
+      ]
+    },
+    "Dtype": {
+      "description": "PQL's data types.",
+      "type": "string",
+      "enum": [
+        "bool",
+        "int",
+        "byte",
+        "int16",
+        "int32",
+        "int64",
+        "float",
+        "float32",
+        "float64",
+        "string",
+        "binary",
+        "date",
+        "time",
+        "timedelta",
+        "floatlist",
+        "intlist",
+        "stringlist",
+        "unsupported"
       ]
     },
     "CatalogDeclaration": {
@@ -2612,403 +3420,6 @@
           "const": "other"
         }
       ]
-    },
-    "Scalar": {
-      "description": "The encoded form: what crosses the boundary, field for field.",
-      "oneOf": [
-        {
-          "type": "object",
-          "properties": {
-            "t": {
-              "type": "string",
-              "const": "null"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "v": {
-              "type": "boolean"
-            },
-            "t": {
-              "type": "string",
-              "const": "bool"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "v": {
-              "$ref": "#/$defs/Digits"
-            },
-            "t": {
-              "type": "string",
-              "const": "i8"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "v": {
-              "$ref": "#/$defs/Digits"
-            },
-            "t": {
-              "type": "string",
-              "const": "i16"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "v": {
-              "$ref": "#/$defs/Digits"
-            },
-            "t": {
-              "type": "string",
-              "const": "i32"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "v": {
-              "$ref": "#/$defs/Digits"
-            },
-            "t": {
-              "type": "string",
-              "const": "i64"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "v": {
-              "$ref": "#/$defs/Digits"
-            },
-            "t": {
-              "type": "string",
-              "const": "u8"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "v": {
-              "$ref": "#/$defs/Digits"
-            },
-            "t": {
-              "type": "string",
-              "const": "u16"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "v": {
-              "$ref": "#/$defs/Digits"
-            },
-            "t": {
-              "type": "string",
-              "const": "u32"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "v": {
-              "$ref": "#/$defs/Digits"
-            },
-            "t": {
-              "type": "string",
-              "const": "u64"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "v": {
-              "$ref": "#/$defs/FloatText"
-            },
-            "t": {
-              "type": "string",
-              "const": "f32"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "v": {
-              "$ref": "#/$defs/FloatText"
-            },
-            "t": {
-              "type": "string",
-              "const": "f64"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "v"
-          ]
-        },
-        {
-          "description": "The unscaled integer: the value is `v * 10^-s`.",
-          "type": "object",
-          "properties": {
-            "p": {
-              "type": "integer",
-              "format": "uint8",
-              "minimum": 0,
-              "maximum": 255
-            },
-            "s": {
-              "type": "integer",
-              "format": "int8",
-              "minimum": -128,
-              "maximum": 127
-            },
-            "v": {
-              "$ref": "#/$defs/Digits"
-            },
-            "t": {
-              "type": "string",
-              "const": "d128"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "p",
-            "s",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "p": {
-              "type": "integer",
-              "format": "uint8",
-              "minimum": 0,
-              "maximum": 255
-            },
-            "s": {
-              "type": "integer",
-              "format": "int8",
-              "minimum": -128,
-              "maximum": 127
-            },
-            "v": {
-              "$ref": "#/$defs/Digits"
-            },
-            "t": {
-              "type": "string",
-              "const": "d256"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "p",
-            "s",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "v": {
-              "type": "string"
-            },
-            "t": {
-              "type": "string",
-              "const": "utf8"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "v"
-          ]
-        },
-        {
-          "description": "Standard base64 with padding.",
-          "type": "object",
-          "properties": {
-            "v": {
-              "type": "string"
-            },
-            "t": {
-              "type": "string",
-              "const": "binary"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "v": {
-              "$ref": "#/$defs/Digits"
-            },
-            "t": {
-              "type": "string",
-              "const": "date32"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "unit": {
-              "$ref": "#/$defs/Unit"
-            },
-            "zone": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "v": {
-              "$ref": "#/$defs/Digits"
-            },
-            "t": {
-              "type": "string",
-              "const": "ts"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "unit",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "unit": {
-              "$ref": "#/$defs/Unit"
-            },
-            "v": {
-              "$ref": "#/$defs/Digits"
-            },
-            "t": {
-              "type": "string",
-              "const": "duration"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "unit",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "unit": {
-              "$ref": "#/$defs/Unit"
-            },
-            "v": {
-              "$ref": "#/$defs/Digits"
-            },
-            "t": {
-              "type": "string",
-              "const": "time64"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "unit",
-            "v"
-          ]
-        }
-      ]
-    },
-    "Digits": {
-      "type": "string",
-      "pattern": "^(0|-?[1-9][0-9]*)$"
-    },
-    "FloatText": {
-      "type": "string",
-      "pattern": "^(NaN|inf|-inf|-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?)$"
     },
     "DirectInference": {
       "type": "object",
@@ -14722,6 +15133,10 @@
           "description": "The provider reads derived relations ([`Relation::columns`],\n[`Relation::filter`]; contract v28). Left out, `false`: the core\nrefuses a derived relation for the provider by name (rule\n[`DERIVED_RULE`]).",
           "type": "boolean"
         },
+        "grouped_relations": {
+          "description": "The provider reads the core's grouped and masked relations\n([`Relation::group`], [`Relation::mask`]): the built-in SQL kit's,\nwhich no host's mapping of a source's capabilities declares. Left\nout, `false`: the core builds such tables from its own reads.",
+          "type": "boolean"
+        },
         "sample_rows": {
           "description": "The provider sizes an entity sample by the table's rows, as the\nreference's warehouse samplers do (a sampled percentage of the\nrows): the core counts each sampled table's rows first and names\nthe count on the sample ([`DataRequest::SampleEntities`]'s `rows`;\ncontract v28). Left out, `false`.",
           "type": "boolean"
@@ -17055,289 +17470,6 @@
           "type": "string",
           "const": "view_definition"
         }
-      ]
-    },
-    "Filter": {
-      "description": "A condition on the rows a request reads; a request's filters are a\nconjunction.",
-      "oneOf": [
-        {
-          "description": "The row's `columns` equal one of the key set's rows.",
-          "type": "object",
-          "properties": {
-            "columns": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            },
-            "keys": {
-              "$ref": "#/$defs/KeySet"
-            },
-            "filter": {
-              "type": "string",
-              "const": "key_in"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "filter",
-            "columns",
-            "keys"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "column": {
-              "type": "string"
-            },
-            "lower": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/Bound"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "upper": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/Bound"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "filter": {
-              "type": "string",
-              "const": "time_range"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "filter",
-            "column"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "column": {
-              "type": "string"
-            },
-            "filter": {
-              "type": "string",
-              "const": "not_null"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "filter",
-            "column"
-          ]
-        },
-        {
-          "description": "The row's `column` compared with `value` by `op`. A null meets no\ncomparison. A value filter ([`FilterKind`]).",
-          "type": "object",
-          "properties": {
-            "column": {
-              "type": "string"
-            },
-            "op": {
-              "$ref": "#/$defs/CompareOp"
-            },
-            "value": {
-              "$ref": "#/$defs/Scalar"
-            },
-            "filter": {
-              "type": "string",
-              "const": "compare"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "filter",
-            "column",
-            "op",
-            "value"
-          ]
-        },
-        {
-          "description": "The row's `column` equals one of `values`; a null equals none. A\nvalue filter.",
-          "type": "object",
-          "properties": {
-            "column": {
-              "type": "string"
-            },
-            "values": {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/Scalar"
-              }
-            },
-            "filter": {
-              "type": "string",
-              "const": "in"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "filter",
-            "column",
-            "values"
-          ]
-        },
-        {
-          "description": "The row's `column` is null. A value filter.",
-          "type": "object",
-          "properties": {
-            "column": {
-              "type": "string"
-            },
-            "filter": {
-              "type": "string",
-              "const": "is_null"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "filter",
-            "column"
-          ]
-        },
-        {
-          "description": "At least one of `filters` holds. A value filter.",
-          "type": "object",
-          "properties": {
-            "filters": {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/Filter"
-              }
-            },
-            "filter": {
-              "type": "string",
-              "const": "any_of"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "filter",
-            "filters"
-          ]
-        },
-        {
-          "description": "Every one of `filters` holds, for a conjunction inside\n[`Filter::AnyOf`]. A value filter.",
-          "type": "object",
-          "properties": {
-            "filters": {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/Filter"
-              }
-            },
-            "filter": {
-              "type": "string",
-              "const": "all_of"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "filter",
-            "filters"
-          ]
-        },
-        {
-          "description": "The row's `column` is referred to by at least `at_least` rows of\n`table` through its column `key` that meet `filters`: a time range,\nnot-null and value filters on `table`'s rows. A value filter.",
-          "type": "object",
-          "properties": {
-            "column": {
-              "type": "string"
-            },
-            "table": {
-              "$ref": "#/$defs/Relation"
-            },
-            "key": {
-              "type": "string"
-            },
-            "filters": {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/Filter"
-              }
-            },
-            "at_least": {
-              "type": "integer",
-              "format": "uint64",
-              "minimum": 0
-            },
-            "filter": {
-              "type": "string",
-              "const": "has_rows"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "filter",
-            "column",
-            "table",
-            "key",
-            "filters",
-            "at_least"
-          ]
-        }
-      ]
-    },
-    "KeySet": {
-      "description": "A set of keys: an Arrow attachment, and the columns it holds.",
-      "type": "object",
-      "properties": {
-        "attachment": {
-          "$ref": "#/$defs/AttachmentId"
-        },
-        "columns": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/Field"
-          }
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "attachment",
-        "columns"
-      ]
-    },
-    "Bound": {
-      "description": "One bound of a time range.",
-      "type": "object",
-      "properties": {
-        "value": {
-          "$ref": "#/$defs/Scalar"
-        },
-        "inclusive": {
-          "type": "boolean"
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "value",
-        "inclusive"
-      ]
-    },
-    "CompareOp": {
-      "description": "How a [`Filter::Compare`] compares a column with its value.",
-      "type": "string",
-      "enum": [
-        "eq",
-        "ne",
-        "lt",
-        "le",
-        "gt",
-        "ge"
       ]
     },
     "TableKey": {

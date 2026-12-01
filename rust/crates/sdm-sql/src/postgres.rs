@@ -136,6 +136,26 @@ impl SqlDialect for Postgres {
         }
     }
 
+    fn subquery(&self, request: &DataRequest, text: String) -> String {
+        if matches!(
+            request,
+            DataRequest::Lookup { .. } | DataRequest::Neighbors { .. }
+        ) {
+            text
+        } else {
+            format!("{text} AS {}", self.identifier("__sdm_projection"))
+        }
+    }
+
+    /// Text ordered by its bytes, whatever the database's collation.
+    fn binary_order(&self, column: &str, text: bool) -> String {
+        if text {
+            format!("{column} COLLATE \"C\"")
+        } else {
+            column.to_owned()
+        }
+    }
+
     fn name(&self) -> &'static str {
         NAME
     }
@@ -153,6 +173,7 @@ impl SqlDialect for Postgres {
             opaque_vendor: None,
             samples_by_key_dtype: false,
             derived_relations: true,
+            grouped_relations: true,
             neighbor_lookback: false,
             keys_optional: false,
             key_enforcement: false,
