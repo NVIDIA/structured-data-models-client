@@ -447,6 +447,8 @@ fn an_unreadable_attachment_s_message_is_checked_before_the_run_changes() {
             json(&QuerySchema {
                 tables: vec![],
                 links: vec![],
+                composite_keys: Vec::new(),
+                composite_links: Vec::new(),
             }),
         ),
     ]);
@@ -549,6 +551,8 @@ fn canaries_reach_no_error() {
     let query_schema = json(&QuerySchema {
         tables: vec![],
         links: vec![],
+        composite_keys: Vec::new(),
+        composite_links: Vec::new(),
     });
     let attachments = || {
         Attachments::from([

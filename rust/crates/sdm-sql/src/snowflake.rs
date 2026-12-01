@@ -433,7 +433,11 @@ impl SqlDialect for Snowflake {
         let (select, rest) = joined.split_once("\nFROM TMP").unwrap_or((&joined, ""));
         format!(
             "{select}{counted}\nFROM TMP{rest}\nQUALIFY ROW_NUMBER() OVER (PARTITION BY TMP.__KUMO_BATCH__ ORDER BY {}) = 1",
-            identifier(&read.key[0])
+            read.key
+                .iter()
+                .map(|k| identifier(k))
+                .collect::<Vec<_>>()
+                .join(", ")
         )
     }
 
@@ -582,13 +586,9 @@ fn global(read: &SeedRead<'_>, bounds: &[(&str, &str, &str)], between: &str) -> 
 
 /// `TMP` as the reference unpacks the key set (`Snowflake::seeds_prelude`).
 fn seeds_cte(read: &SeedRead<'_>) -> Result<String, CoreError> {
-    let [_] = read.key else {
-        return Err(not_taken(
-            read.request,
-            "key",
-            "a key of several columns is read as the reference reads none",
-        ));
-    };
+    if read.key.len() > 1 {
+        return several_seeds_cte(read);
+    }
     let Some(key) = read.seeds.columns.iter().find(|c| c.name == SEED_KEY) else {
         return Err(sdm_contract::data::refused(
             read.request,
@@ -630,8 +630,78 @@ fn seeds_cte(read: &SeedRead<'_>) -> Result<String, CoreError> {
     ))
 }
 
+/// `TMP` for a key of several columns (`composite-keys.md`, point 5):
+/// each seed an array of its key's parts in order, then its window's
+/// bounds; each part read by its own exact type
+/// ([`key_text::PartBinding`]) as `__KUMO_ID_<n>__`.
+fn several_seeds_cte(read: &SeedRead<'_>) -> Result<String, CoreError> {
+    let parts = sdm_contract::data::seed_key_columns(read.key.len());
+    let bounds = bounds(read);
+    for column in &read.seeds.columns {
+        if !parts.contains(&column.name)
+            && column.name != SEED_BATCH
+            && !bounds.iter().any(|(_, _, seed)| *seed == column.name)
+        {
+            return Err(not_taken(
+                read.request,
+                "seeds",
+                "a seed column past the key, the batch and the window's bounds",
+            ));
+        }
+    }
+    let batch = if read.offset == 0 {
+        "f.index".to_owned()
+    } else {
+        format!("f.index + {}", read.offset)
+    };
+    let mut lines = vec![format!("{batch} as __KUMO_BATCH__")];
+    for (at, part) in parts.iter().enumerate() {
+        let Some(column) = read.seeds.columns.iter().find(|c| &c.name == part) else {
+            return Err(sdm_contract::data::refused(
+                read.request,
+                "seeds",
+                "the seeds lack a key column",
+            ));
+        };
+        lines.push(format!(
+            "{} as __KUMO_ID_{}__",
+            part_value(key_text::part_binding_of(&column.column_type), at),
+            at + 1
+        ));
+    }
+    for (at, (name, _, _)) in bounds.iter().enumerate() {
+        lines.push(format!(
+            "f.value[{}]::TIMESTAMP_NTZ as {name}",
+            parts.len() + at
+        ));
+    }
+    Ok(format!(
+        "WITH TMP as (\n  SELECT\n    {}\n  FROM TABLE(FLATTEN(INPUT => PARSE_JSON(?))) f\n)\n",
+        lines.join(",\n    ")
+    ))
+}
+
+/// The expression reading a key part of `binding` from place `at` of a
+/// seed's array, as its own type.
+fn part_value(binding: key_text::PartBinding, at: usize) -> String {
+    use key_text::PartBinding as B;
+    match binding {
+        B::Integer => format!("f.value[{at}]::NUMBER"),
+        B::Double => format!("f.value[{at}]::FLOAT"),
+        B::Text => format!("f.value[{at}]::VARCHAR"),
+        B::Decimal { precision, scale } => {
+            format!("f.value[{at}]::VARCHAR::NUMBER({precision}, {scale})")
+        }
+        B::Date => format!("f.value[{at}]::VARCHAR::DATE"),
+        B::Timestamp { .. } => format!("f.value[{at}]::VARCHAR::TIMESTAMP_NTZ"),
+        B::Bool => format!("f.value[{at}]::VARCHAR::BOOLEAN"),
+    }
+}
+
 /// The rows of the table each seed's key holds, joined to `TMP`, as the
-/// reference writes them: the batch, then the columns asked for.
+/// reference writes them: the batch, then the columns asked for. A key of
+/// several columns joins each part to its seed's (`__KUMO_ID_<n>__`), a
+/// zoned timestamp compared as its UTC wall clock.
 fn joined(read: &SeedRead<'_>) -> String {
     let columns = read
         .columns
@@ -639,10 +709,36 @@ fn joined(read: &SeedRead<'_>) -> String {
         .map(|c| identifier(c))
         .collect::<Vec<_>>()
         .join(", ");
+    let on = if read.key.len() > 1 {
+        let parts = sdm_contract::data::seed_key_columns(read.key.len());
+        read.key
+            .iter()
+            .zip(&parts)
+            .enumerate()
+            .map(|(at, (column, seed))| {
+                let zoned = read.seeds.columns.iter().any(|c| {
+                    &c.name == seed
+                        && key_text::part_binding_of(&c.column_type)
+                            == key_text::PartBinding::Timestamp { zoned: true }
+                });
+                let column = if zoned {
+                    format!(
+                        "CONVERT_TIMEZONE('UTC', {})::TIMESTAMP_NTZ",
+                        identifier(column)
+                    )
+                } else {
+                    identifier(column)
+                };
+                format!("{column} = TMP.__KUMO_ID_{}__", at + 1)
+            })
+            .collect::<Vec<_>>()
+            .join("\n AND ")
+    } else {
+        format!("{} = TMP.__KUMO_ID__", identifier(&read.key[0]))
+    };
     format!(
-        "SELECT TMP.__KUMO_BATCH__ as __KUMO_BATCH__, {columns}\nFROM TMP\nJOIN {}\n  ON {} = TMP.__KUMO_ID__",
+        "SELECT TMP.__KUMO_BATCH__ as __KUMO_BATCH__, {columns}\nFROM TMP\nJOIN {}\n  ON {on}",
         read.table,
-        identifier(&read.key[0])
     )
 }
 
@@ -661,18 +757,29 @@ fn key_rows(
     key_text::in_batch_order(schema, batches)?;
     let (schema, batches) = key_text::coerced(schema, batches, Sentence::KeySetIntegerRange)?;
     let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
-    if key_text::key_columns(&names).len() != 1 {
-        return Err(not_taken(
-            request,
-            "key",
-            "a key of several columns is read as the reference reads none",
-        ));
-    }
-    let order: Vec<usize> = key_text::fields(names.iter().copied(), request)
-        .into_iter()
-        .filter_map(|(column, _)| schema.index_of(column).ok())
-        .collect();
-    let lookup = matches!(request, DataRequest::Lookup { .. });
+    let parts = key_text::key_columns(&names);
+    // A key of several columns: its parts in order, then the window's
+    // bounds, each seed an array (`composite-keys.md`, point 5).
+    let several = parts.len() > 1;
+    let order: Vec<usize> = if several {
+        parts
+            .iter()
+            .copied()
+            .chain(
+                key_text::fields(names.iter().copied(), request)
+                    .into_iter()
+                    .map(|(column, _)| column)
+                    .filter(|column| !parts.contains(column)),
+            )
+            .filter_map(|column| schema.index_of(column).ok())
+            .collect()
+    } else {
+        key_text::fields(names.iter().copied(), request)
+            .into_iter()
+            .filter_map(|(column, _)| schema.index_of(column).ok())
+            .collect()
+    };
+    let lookup = !several && matches!(request, DataRequest::Lookup { .. });
     let mut rows = Vec::new();
     for batch in &batches {
         for row in 0..batch.num_rows() {

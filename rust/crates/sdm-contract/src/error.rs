@@ -748,6 +748,7 @@ warning_codes! {
     SessionCleanup = "SESSION_CLEANUP",
     RouteChosen = "ROUTE_CHOSEN",
     ValueEntity = "VALUE_ENTITY",
+    CompositeLinks = "COMPOSITE_LINKS",
 }
 
 sentences! {
@@ -1112,6 +1113,10 @@ sentences! {
     RouteChosenSameLastLinkMany = "route_chosen_same_last_link_many", W::RouteChosen;
     RouteLinkNotUsed = "route_link_not_used", W::RouteChosen;
     RouteLinkNotFollowed = "route_link_not_followed", W::RouteChosen;
+    CompositeLinksRead = "composite_links_read", W::CompositeLinks;
+    CompositeLinkWhole = "composite_link_whole", W::CompositeLinks;
+    CompositeLinkTypes = "composite_link_types", W::CompositeLinks;
+    CompositeLinkNotTheKey = "composite_link_not_the_key", W::CompositeLinks;
     ValuesReadAsNow = "values_read_as_now", W::ValueEntity;
     ValuesReadAsNowChild = "values_read_as_now_child", W::ValueEntity;
     ValuesNullsLeftOut = "values_nulls_left_out", W::ValueEntity;

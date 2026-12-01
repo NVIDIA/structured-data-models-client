@@ -42,6 +42,10 @@ use sdm_pql::ast::{self, ConstValue, Kind, NodeRef};
 use sdm_pql::literal::Literal;
 use sdm_pql::types as t;
 use sdm_pql::validator::join::Followed;
+/// The prefix a request's table of values is named with, and whether a
+/// table is one (`per-value-entities.md`): the parser's, read through this
+/// adapter, the one module of the core that names the parser.
+pub(crate) use sdm_pql::validator::values::{PREFIX as VALUES_PREFIX, is_value_table};
 
 use crate::profiles::{
     Mode, Profile, QueryFeatures, check_capabilities, check_parsed_capabilities,
@@ -219,6 +223,9 @@ pub fn validate_warned(
     facts: &HostFacts,
     zones: &dyn Zones,
 ) -> (Result<QueryValidation, CoreError>, Vec<CoreWarning>) {
+    // Each key of several columns folded into its one column, as a run reads
+    // the schema (`composite-keys.md`).
+    let schema = &sdm_schema::fold::query_schema(schema);
     on_adapter_stack(|| {
         let resolved = resolve_here(query, schema, profile, facts, zones);
         match resolved {
@@ -288,6 +295,7 @@ pub fn resolve(
     facts: &HostFacts,
     zones: &dyn Zones,
 ) -> Result<Validation, CoreError> {
+    let schema = &sdm_schema::fold::query_schema(schema);
     on_adapter_stack(|| resolve_here(query, schema, profile, facts, zones).map_err(|h| *h.error))
 }
 

@@ -416,6 +416,8 @@ fn query_schema(description: &SourceDescription) -> QuerySchema {
                 group
             })
             .collect(),
+        composite_keys: Vec::new(),
+        composite_links: Vec::new(),
     }
 }
 

@@ -250,6 +250,20 @@ pub fn start(
                 crate::direct::value(&asker, &true)
             })
         }
+        Operation::CompositeLinksByName(request) => {
+            let held: sdm_contract::ops::HeldSchema = take_json(&mut attachments, request.input)?;
+            Run::new(move |asker| async move {
+                let read = sdm_schema::held::read(held, &std::collections::BTreeMap::new(), true)?;
+                let links: Vec<Vec<sdm_contract::ops::ColumnRef>> =
+                    sdm_schema::fold::links_by_name(&read.description.tables)
+                        .into_iter()
+                        .filter_map(|link| {
+                            sdm_schema::fold::settled(&read.description.tables, &link).ok()
+                        })
+                        .collect();
+                crate::direct::value(&asker, &links)
+            })
+        }
         Operation::CheckDirectOption(request) => {
             let input: sdm_contract::direct::DirectOptionObservation =
                 take_json(&mut attachments, request.input)?;

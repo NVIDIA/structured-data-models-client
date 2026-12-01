@@ -217,9 +217,35 @@ public final class Schema {
     return new MetadataReport(tables().stream().map(Table::metadataReport).toList());
   }
 
-  /** Snapshot existing directed relationships. */
+  /**
+   * Snapshot existing directed relationships. A link between keys of several columns, which
+   * {@link #relationships()} does not list, follows them, each end's columns written {@code (a, b)}.
+   */
   public LinkReport linkReport() {
-    return new LinkReport(relationships().stream().map(r -> new LinkMetadata(r.sourceTable(), r.sourceColumn(), r.targetTable(), r.targetColumn())).toList());
+    List<LinkMetadata> links = new ArrayList<>(relationships().stream()
+        .map(r -> new LinkMetadata(r.sourceTable(), r.sourceColumn(), r.targetTable(), r.targetColumn())).toList());
+    for (List<Map<String, Object>> link : compositeLinks()) {
+      int half = link.size() / 2;
+      links.add(new LinkMetadata((String) link.get(0).get("table"), columnsText(link.subList(0, half)),
+          (String) link.get(half).get("table"), columnsText(link.subList(half, link.size()))));
+    }
+    return new LinkReport(links);
+  }
+
+  /**
+   * The links between keys of several columns the schema keeps privately, each the foreign key's
+   * columns then the referenced key's ({@code composite-keys.md}); never among its relationships.
+   */
+  @SuppressWarnings("unchecked")
+  List<List<Map<String, Object>>> compositeLinks() {
+    if (inference == null || !(inference.get("composite_links") instanceof List<?> links)) return List.of();
+    List<List<Map<String, Object>>> out = new ArrayList<>();
+    for (Object link : links) out.add((List<Map<String, Object>>) link);
+    return out;
+  }
+
+  private static String columnsText(List<Map<String, Object>> ends) {
+    return "(" + String.join(", ", ends.stream().map(e -> (String) e.get("column")).toList()) + ")";
   }
 
   /** Its tables, in order. */
@@ -590,6 +616,7 @@ public final class Schema {
   Map<String, Object> queryShape() {
     Map<String, String> dtypeNames = (Map<String, String>) NativeCore.load().get("dtype_names");
     List<Object> named = new ArrayList<>();
+    List<Object> compositeKeys = new ArrayList<>();
     for (Table table : tables) {
       Map<String, Object> value = new LinkedHashMap<>();
       value.put("name", table.name());
@@ -599,8 +626,15 @@ public final class Schema {
       value.put("time_column", table.timeColumn().orElse(null));
       value.put("end_time_column", table.endTimeColumn().orElse(null));
       named.add(value);
+      if (table.primaryKey().size() > 1) {
+        compositeKeys.add(table.primaryKey().stream()
+            .map(column -> (Object) Map.of("table", table.name(), "column", column)).toList());
+      }
     }
-    return Map.of("tables", named, "links", links(relationships));
+    // Each key of several columns and each link between such keys, which the core folds
+    // (composite-keys.md).
+    return Map.of("tables", named, "links", links(relationships), "composite_keys", compositeKeys,
+        "composite_links", compositeLinks());
   }
 
   /** Relationships as the contract writes links, each {@code [foreign key, referenced key]}. */
@@ -746,22 +780,34 @@ public final class Schema {
     return read;
   }
 
+  /**
+   * Two schemas are equal when their tables, relationships, source and links between keys of
+   * several columns are; the rest of what the core recorded of their inference is not compared.
+   */
   @Override
   public boolean equals(Object other) {
     return other instanceof Schema schema
         && tables.equals(schema.tables)
         && relationships.equals(schema.relationships)
+        && compositeLinks().equals(schema.compositeLinks())
         && source == schema.source;
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(tables, relationships, System.identityHashCode(source));
+    return Objects.hash(tables, relationships, compositeLinks(), System.identityHashCode(source));
   }
 
   @Override
   public String toString() {
-    return "Schema(" + tables + ", relationships=" + relationships + ")";
+    List<String> composite = new ArrayList<>();
+    for (List<Map<String, Object>> link : compositeLinks()) {
+      int half = link.size() / 2;
+      composite.add(link.get(0).get("table") + " " + columnsText(link.subList(0, half)) + " -> "
+          + link.get(half).get("table") + " " + columnsText(link.subList(half, link.size())));
+    }
+    return "Schema(" + tables + ", relationships=" + relationships
+        + (composite.isEmpty() ? "" : ", composite links=" + composite) + ")";
   }
 
   static String text(byte[] bytes) {

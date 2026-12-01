@@ -308,12 +308,18 @@ pub(crate) fn coerced(
             "a key set holds a column this dialect does not bind",
         )
     };
+    let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+    let parts = key_columns(&names);
+    let several = parts.len() > 1;
+    let is_part = |name: &str| several && parts.contains(&name);
     let mut fields = Vec::new();
     for field in schema.fields() {
         if field.name() == SEED_BATCH {
             continue;
         }
-        let bound = if field.name() == SEED_KEY {
+        let bound = if is_part(field.name()) {
+            part_binding(field.data_type()).bound_type()
+        } else if field.name() == SEED_KEY {
             match arrow_key_type(field.data_type()) {
                 KeyType::Integer => DataType::Int64,
                 KeyType::Double => DataType::Float64,
@@ -336,7 +342,9 @@ pub(crate) fn coerced(
                 continue;
             }
             let column = batch.column(at);
-            let bound: ArrayRef = if field.name() == SEED_KEY {
+            let bound: ArrayRef = if is_part(field.name()) {
+                part_binding(field.data_type()).bound(column, integer_range_error)?
+            } else if field.name() == SEED_KEY {
                 match arrow_key_type(field.data_type()) {
                     KeyType::Integer => arrow_cast(column, &DataType::Int64, integer_range_error)?,
                     KeyType::Double => arrow_cast(column, &DataType::Float64, integer_range_error)?,
@@ -361,6 +369,165 @@ pub(crate) fn coerced(
         rewritten.push(RecordBatch::try_new(Arc::clone(&out), columns).map_err(|_| unbound())?);
     }
     Ok((out, rewritten))
+}
+
+/// How one part of a key of several columns is bound
+/// (`composite-keys.md`, point 5): each by its own exact type, never
+/// through the one key's [`KeyType`]. In the key set's JSON an integer is
+/// a number, a float a double and text a string; a decimal with a
+/// fraction, a date, a timestamp and a boolean are text the statement casts
+/// back to the part's type, so no value passes through a double.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PartBinding {
+    Integer,
+    Double,
+    Decimal {
+        precision: u8,
+        scale: i8,
+    },
+    Date,
+    /// A timestamp, as UTC text; `zoned` for an instant, else a wall clock.
+    Timestamp {
+        zoned: bool,
+    },
+    Bool,
+    Text,
+}
+
+/// How a key part of Arrow type `data_type` is bound.
+pub(crate) fn part_binding(data_type: &DataType) -> PartBinding {
+    match data_type {
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::Decimal128(_, 0) => PartBinding::Integer,
+        DataType::Decimal128(precision, scale) => PartBinding::Decimal {
+            precision: *precision,
+            scale: *scale,
+        },
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => PartBinding::Double,
+        DataType::Date32 | DataType::Date64 => PartBinding::Date,
+        DataType::Timestamp(_, zone) => PartBinding::Timestamp {
+            zoned: zone.is_some(),
+        },
+        DataType::Boolean => PartBinding::Bool,
+        _ => PartBinding::Text,
+    }
+}
+
+/// How a key part of contract type `column_type` is bound.
+pub(crate) fn part_binding_of(column_type: &ColumnType) -> PartBinding {
+    part_binding(&column_type.to_arrow())
+}
+
+impl PartBinding {
+    /// The Arrow type the part is written in, for its JSON.
+    fn bound_type(self) -> DataType {
+        match self {
+            PartBinding::Integer => DataType::Int64,
+            PartBinding::Double => DataType::Float64,
+            _ => DataType::Utf8,
+        }
+    }
+
+    /// `column`, one part's values, as [`Self::bound_type`] writes them.
+    fn bound(
+        self,
+        column: &ArrayRef,
+        integer_range_error: Sentence,
+    ) -> Result<ArrayRef, CoreError> {
+        use arrow_array::types as t;
+        let unbound = || {
+            CoreError::new(
+                Sentence::KeySetTypeUnbound,
+                "a key of this type is not one the binding writes as text",
+            )
+        };
+        Ok(match self {
+            PartBinding::Integer => arrow_cast(column, &DataType::Int64, integer_range_error)?,
+            PartBinding::Double => arrow_cast(column, &DataType::Float64, integer_range_error)?,
+            PartBinding::Text => arrow_cast(column, &DataType::Utf8, integer_range_error)?,
+            PartBinding::Decimal { scale, .. } => {
+                let values = column
+                    .as_primitive_opt::<t::Decimal128Type>()
+                    .ok_or_else(unbound)?;
+                Arc::new(
+                    values
+                        .iter()
+                        .map(|v| v.map(|v| decimal_text(v, scale)))
+                        .collect::<StringArray>(),
+                )
+            }
+            PartBinding::Date => {
+                let nanos = ::arrow_cast::cast(
+                    column,
+                    &DataType::Timestamp(arrow_schema::TimeUnit::Nanosecond, None),
+                )
+                .map_err(|_| unbound())?;
+                Arc::new(
+                    nanos
+                        .as_primitive::<TimestampNanosecondType>()
+                        .iter()
+                        .map(|v| v.map(|v| wall_clock_text(v)[..10].to_owned()))
+                        .collect::<StringArray>(),
+                )
+            }
+            PartBinding::Timestamp { .. } => {
+                let nanos = ::arrow_cast::cast(
+                    column,
+                    &DataType::Timestamp(arrow_schema::TimeUnit::Nanosecond, None),
+                )
+                .map_err(|_| unbound())?;
+                Arc::new(
+                    nanos
+                        .as_primitive::<TimestampNanosecondType>()
+                        .iter()
+                        .map(|v| v.map(exact_clock_text))
+                        .collect::<StringArray>(),
+                )
+            }
+            PartBinding::Bool => {
+                let values = column.as_boolean_opt().ok_or_else(unbound)?;
+                Arc::new(
+                    values
+                        .iter()
+                        .map(|v| v.map(|v| if v { "true" } else { "false" }))
+                        .collect::<StringArray>(),
+                )
+            }
+        })
+    }
+}
+
+/// A decimal of `value` ten-to-the-`scale`ths as its exact text.
+fn decimal_text(value: i128, scale: i8) -> String {
+    let digits = value.unsigned_abs().to_string();
+    let scale = usize::try_from(scale).unwrap_or(0);
+    let padded = format!("{digits:0>width$}", width = scale + 1);
+    let (whole, fraction) = padded.split_at(padded.len() - scale);
+    let sign = if value < 0 { "-" } else { "" };
+    if scale == 0 {
+        format!("{sign}{whole}")
+    } else {
+        format!("{sign}{whole}.{fraction}")
+    }
+}
+
+/// A wall clock in nanoseconds since the epoch as its exact text,
+/// `%Y-%m-%d %H:%M:%S` then the fraction of a second it holds, if any.
+pub(crate) fn exact_clock_text(nanos: i64) -> String {
+    let fraction = nanos.rem_euclid(1_000_000_000);
+    let text = wall_clock_text(nanos);
+    if fraction == 0 {
+        return text;
+    }
+    let digits = format!("{fraction:09}");
+    format!("{text}.{}", digits.trim_end_matches('0'))
 }
 
 /// How a key is written in a key set's JSON, as the old client coerces

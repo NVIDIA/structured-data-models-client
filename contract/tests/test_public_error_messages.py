@@ -87,7 +87,6 @@ NAMED: dict[str, list[str]] = {
         'send the column as strings',
     ],
     'rank.entities-by-candidates.at': ["'users'", '499', 'candidate 0'],
-    'rule.composite-key-given': ['orders'],
     'sample.anchor-entity.context-time': ["'entity'", 'context'],
     'sample.anchor-entity.no-time-column': ["'users'", 'time column'],
     'sample.anchor-entity.temporal': ["'entity'", 'static'],

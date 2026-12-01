@@ -71,6 +71,11 @@ pub enum Operation {
     CheckDirectShape(crate::direct::DirectInput),
     CheckDirectCell(crate::direct::DirectInput),
     CheckColumn(crate::direct::DirectInput),
+    /// The links between keys of several columns a schema's tables make
+    /// by their columns' names alone (`composite-keys.md`, point 6): a
+    /// [`HeldSchema`] in, the links as [`SchemaInference::composite_links`]
+    /// holds them out.
+    CompositeLinksByName(crate::direct::DirectInput),
     CheckDirectOption(crate::direct::DirectInput),
     CheckDirectResponseField(crate::direct::DirectInput),
     RestoreDirectResponse(crate::direct::DirectInput),
@@ -162,6 +167,7 @@ impl Operation {
             Operation::CheckDirectShape(_) => "check_direct_shape",
             Operation::CheckDirectCell(_) => "check_direct_cell",
             Operation::CheckColumn(_) => "check_column",
+            Operation::CompositeLinksByName(_) => "composite_links_by_name",
             Operation::CheckDirectOption(_) => "check_direct_option",
             Operation::CheckDirectResponseField(_) => "check_direct_response_field",
             Operation::RestoreDirectResponse(_) => "restore_direct_response",
@@ -335,6 +341,7 @@ impl Operation {
             | Operation::FeatureImportance(v)
             | Operation::PlanResultMerge(v)
             | Operation::CheckColumn(v)
+            | Operation::CompositeLinksByName(v)
             | Operation::CheckDirectOption(v)
             | Operation::CheckDirectResponseField(v)
             | Operation::RestoreDirectResponse(v)
@@ -480,6 +487,15 @@ pub struct QuerySchema {
     pub tables: Vec<QueryTable>,
     /// Groups of linked columns, such as a primary key and its foreign keys.
     pub links: Vec<Vec<ColumnRef>>,
+    /// Each key of several columns, its columns in the key's order
+    /// (`composite-keys.md`); the core folds each into one column of its
+    /// own before the query is resolved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub composite_keys: Vec<Vec<ColumnRef>>,
+    /// Each link between keys of several columns, as
+    /// [`SchemaInference::composite_links`] holds it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub composite_links: Vec<Vec<ColumnRef>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -971,6 +987,12 @@ pub struct SchemaInference {
     pub time_declared: BTreeSet<String>,
     pub times: BTreeMap<String, InferredTime>,
     pub links: Vec<LinkOrigin>,
+    /// The links between keys of several columns (`composite-keys.md`),
+    /// each the foreign key's columns, then the referenced key's, both in
+    /// the referenced key's order. Kept here, never among the schema's
+    /// links of one column; absent on older saved schemas, which hold none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub composite_links: Vec<Vec<ColumnRef>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -2060,6 +2082,10 @@ pub struct Attachments {
     pub checkdirectcell_input: crate::direct::cell::DirectCellInput,
     #[schemars(rename = "CheckColumn.input")]
     pub checkcolumn_input: CheckColumn,
+    #[schemars(rename = "CompositeLinksByName.input")]
+    pub compositelinksbyname_input: HeldSchema,
+    #[schemars(rename = "DirectValue.composite_links")]
+    pub directvalue_composite_links: Vec<Vec<ColumnRef>>,
     #[schemars(rename = "CheckDirectOption.input")]
     pub checkdirectoption_input: crate::direct::DirectOptionObservation,
     #[schemars(rename = "ObserveDirectDtype.input")]

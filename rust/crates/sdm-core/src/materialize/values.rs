@@ -6,7 +6,7 @@
 //! (`docs/development/designs/per-value-entities.md`).
 //!
 //! The query's validation writes each table into the validated query
-//! (`sdm_pql::validator::values`): its name, its key, the columns linked to
+//! (the parser's `validator::values`): its name, its key, the columns linked to
 //! it and the member filter. A run adds each to its graph ([`add`]) and
 //! builds its rows once ([`build`]): one row per distinct non-null value
 //! the linked columns hold, grouped by the row format's order of the
@@ -45,7 +45,7 @@ pub(super) const FIRST: &str = "__kumo_first";
 /// The table and column whose values the table of values `name` holds,
 /// read back from its name; `None` for any other table.
 fn decoded(name: &str) -> Option<(String, String)> {
-    let hex = name.strip_prefix(sdm_pql::validator::values::PREFIX)?;
+    let hex = name.strip_prefix(crate::pql::VALUES_PREFIX)?;
     let (table, column) = hex.split_once('_')?;
     let text = |hex: &str| -> Option<String> {
         let bytes: Option<Vec<u8>> = (0..hex.len())

@@ -916,29 +916,51 @@ fn preview_with(
         Keying::Inferred { stated } => stated,
         Keying::Never => true,
     };
+    // A primary key of several columns the catalog declares is kept whole,
+    // in the order its constraint gives (`composite-keys.md`).
+    let several: Option<Vec<String>> = (primary.len() > 1).then(|| {
+        constraints
+            .iter()
+            .find(|c| {
+                c.kind == KeyKind::Primary
+                    && c.columns.len() == primary.len()
+                    && c.columns.iter().all(|column| primary.contains(column))
+            })
+            .map_or_else(|| primary.clone(), |c| c.columns.clone())
+    });
     let (key, tied_keys) = match (keying, primary.as_slice(), unique_columns.as_slice()) {
-        (Keying::Never, _, _) => (None, Vec::new()),
-        (_, [one], _) => (Some(one.clone()), Vec::new()),
-        (_, _, [one]) => (Some((*one).clone()), Vec::new()),
+        (Keying::Never, _, _) => (Vec::new(), Vec::new()),
+        (_, [one], _) => (vec![one.clone()], Vec::new()),
+        _ if several.is_some() => (several.clone().unwrap_or_default(), Vec::new()),
+        (_, _, [one]) => (vec![(*one).clone()], Vec::new()),
         _ => match guess_key(name, &columns, &samples) {
-            Guess::Key(key) => (Some(key), Vec::new()),
-            Guess::None => (None, Vec::new()),
-            Guess::Tied(tied) => (None, tied),
+            Guess::Key(key) => (vec![key], Vec::new()),
+            Guess::None => (Vec::new(), Vec::new()),
+            Guess::Tied(tied) => (Vec::new(), tied),
         },
     };
     let mut key = key;
-    if let Some(found) = key.clone() {
-        let column = columns
-            .iter_mut()
-            .find(|c| c.name == found)
-            .expect("the key is a column of the table");
-        if !matches!(column.dtype, Dtype::Int | Dtype::Float | Dtype::String) {
-            if !key_stated {
-                return Err(not_yet("key_type"));
-            }
-            // The caller's key replaces it: none is inferred.
-            key = None;
-        } else {
+    let parts = key.len();
+    let identifies = |dtype: Dtype| {
+        matches!(dtype, Dtype::Int | Dtype::Float | Dtype::String)
+            || (parts > 1 && dtype == Dtype::Date)
+    };
+    if key.iter().any(|found| {
+        columns
+            .iter()
+            .find(|c| &c.name == found)
+            .is_some_and(|c| !identifies(c.dtype))
+    }) {
+        if !key_stated && parts == 1 {
+            return Err(not_yet("key_type"));
+        }
+        // The caller's key replaces it: none is inferred.
+        key = Vec::new();
+    }
+    for found in &key {
+        if let Some(column) = columns.iter_mut().find(|c| &c.name == found)
+            && (parts == 1 || matches!(column.dtype, Dtype::Int | Dtype::Float | Dtype::String))
+        {
             column.stype = Stype::Id;
         }
     }
@@ -952,7 +974,7 @@ fn preview_with(
             unread_times,
             day_first,
             tied_keys,
-            primary_key: key.into_iter().collect(),
+            primary_key: key,
             time: TimeChoice::default(),
             time_column: None,
             unique,
@@ -1511,10 +1533,11 @@ pub fn first_values_past_the_years(
 }
 
 /// The timestamps a table's time column is chosen among, in table order:
-/// every column of a timestamp's meaning but the key.
+/// every column of a timestamp's meaning but a key of only it; a part of a
+/// key of several columns may be the time (`composite-keys.md`, point 9).
 fn candidates(columns: &[InferredColumn], key: &[String]) -> Vec<usize> {
     (0..columns.len())
-        .filter(|&i| columns[i].stype == Stype::Timestamp && !key.contains(&columns[i].name))
+        .filter(|&i| columns[i].stype == Stype::Timestamp && key != [columns[i].name.clone()])
         .collect()
 }
 

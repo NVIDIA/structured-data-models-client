@@ -716,48 +716,33 @@ fn what_the_core_does_not_materialize_yet_is_refused_by_name() {
     ]);
     let mut run = materialize(host(), &parent, QUERY, None).unwrap();
     assert!(matches!(run.next(), Ok(Step::Fetch { .. })));
-    // A key of several columns, of a table no link refers to: refused as
-    // the reference's SQL samplers refuse every such table, before anything
-    // is read, where the reference first reads the source's fold of it
-    //, an invalid request naming the table and its key's columns.
-    let mut composite = shop();
-    composite.tables[0].primary_key = vec!["order_id".into(), "user_id".into()];
-    let mut run = materialize(host(), &composite, QUERY, None).unwrap();
-    let err = run.next().unwrap_err();
-    assert_eq!(err.code, ErrorCode::InvalidRequest, "{err:?}");
-    assert_eq!(err.fields["field"], Detail::text("schema"));
-    assert_eq!(err.fields["table"], Detail::text("orders"));
-    assert_eq!(
-        err.fields["columns"],
-        Detail::List(vec![
-            Scalar::Utf8("order_id".into()),
-            Scalar::Utf8("user_id".into())
-        ])
-    );
-    assert!(!err.fields.contains_key("rule"), "{err:?}");
-    // A float among the key's columns is refused before anything is read.
+    // A key of several columns is folded into one column for the run
+    // (`composite-keys.md`): a table no link refers to, the entity's
+    // table, whose key the query no longer names (its column is a table of
+    // values), and a table a link refers to by one column of its key (a
+    // link to that column's values), each reaches its first read.
+    for (table, key) in [
+        (0, ["order_id", "user_id"]),
+        (1, ["user_id", "age"]),
+        (1, ["user_id", "country"]),
+    ] {
+        let mut composite = shop();
+        composite.tables[table].primary_key = key.iter().map(|k| (*k).to_owned()).collect();
+        let mut run = materialize(host(), &composite, QUERY, None).unwrap();
+        let next = run.next();
+        assert!(
+            matches!(next, Ok(Step::Fetch { .. })),
+            "{}: {key:?}: {next:?}",
+            composite.tables[table].name
+        );
+    }
+    // A float among a key's columns is kept; the query, which sums that
+    // key's column, is refused by the language's own rule, not the key.
     let mut composite = shop();
     composite.tables[0].primary_key = vec!["order_id".into(), "price".into()];
     let mut run = materialize(host(), &composite, QUERY, None).unwrap();
     let err = run.next().unwrap_err();
-    assert_eq!(err.code, ErrorCode::InvalidRequest, "{err:?}");
-    // A query whose entity's table is keyed so is refused as the
-    // reference's language refuses it, with no key, before anything is
-    // read.
-    let mut composite = shop();
-    composite.tables[1].primary_key = vec!["user_id".into(), "age".into()];
-    composite.links.clear();
-    let mut run = materialize(host(), &composite, QUERY, None).unwrap();
-    let err = run.next().unwrap_err();
-    assert_eq!(err.code, ErrorCode::InvalidRequest, "{err:?}");
-    // One a link refers to is the reference's refusal of a relationship
-    // that cannot join, before anything is read.
-    let mut composite = shop();
-    composite.tables[1].primary_key = vec!["user_id".into(), "country".into()];
-    let mut run = materialize(host(), &composite, QUERY, None).unwrap();
-    let err = run.next().unwrap_err();
-    assert_eq!(err.code, ErrorCode::InvalidRequest, "{err:?}");
-    assert_eq!(err.fields["field"], Detail::text("relationships"));
+    assert_eq!(err.sentence, Sentence::Unresolved, "{err:?}");
 }
 
 /// A link target asked without candidates is refused before anything is

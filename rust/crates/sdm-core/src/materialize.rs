@@ -371,6 +371,10 @@ fn query_schema(description: &SourceDescription) -> QuerySchema {
         // column that is not its table's key names the table of values it
         // goes through by its referenced end (`per-value-entities.md`).
         links: description.links.clone(),
+        // The description a run reads is folded already
+        // ([`sdm_schema::fold::operational`]).
+        composite_keys: Vec::new(),
+        composite_links: Vec::new(),
     }
 }
 
@@ -2610,85 +2614,6 @@ fn nan_rows(array: &ArrayRef) -> BTreeSet<usize> {
     }
 }
 
-/// The prefix of the column the reference's engine folds a key of several
-/// columns into (`composite_key.DERIVED_PREFIX`), and the longest name it
-/// gives one (`MAX_DERIVED_NAME`).
-const FOLDED_NAME_MOST: usize = 200;
-
-/// A schema keyed by several columns somewhere, refused as the reference
-/// refuses it at materialize, after its query resolved: its engine folds
-/// each such key into one identity as the materializer keys its tables, in
-/// table order (`Table._set_composite_primary_key`), refusing a float among
-/// the key's columns (`refuse_unfoldable_dtypes`), a derived name past 200
-/// characters (`encode_identity`) or one a column holds already; then its
-/// SQL samplers refuse every such table, whose folded column is named with
-/// the prefix they reserve (`_reject_reserved_columns`). Each refusal is
-/// `INVALID_REQUEST` naming the table and the key's columns. Between the
-/// two the reference reads the source's fold of the first rows
-/// (`_assert_warehouse_folds_like_pandas`), which chooses only between two
-/// refusals of that code; the core makes no such read, one statement fewer
-///. `Ok` for a schema with no such key.
-fn refuse_composite_keys(description: &SourceDescription) -> Result<(), CoreError> {
-    let refused = |sentence, table: &str, key: &[String], message: &str| {
-        invalid(sentence, message, "schema")
-            .with_field("table", Detail::text(table))
-            .with_field(
-                "columns",
-                Detail::List(key.iter().map(|c| Scalar::Utf8(c.clone())).collect()),
-            )
-    };
-    let mut first = None;
-    for table in &description.tables {
-        let key = table.primary_key.as_slice();
-        if key.len() < 2 {
-            continue;
-        }
-        let float = key.iter().any(|name| {
-            table.columns.iter().any(|c| {
-                &c.name == name && matches!(c.dtype, Dtype::Float | Dtype::Float32 | Dtype::Float64)
-            })
-        });
-        if float {
-            return Err(refused(
-                Sentence::CompositeKeyFloat,
-                &table.name,
-                key,
-                "a float cannot be part of a key of several columns: its text is not reproducible",
-            ));
-        }
-        let name = sdm_engine::graph::folded_name(key);
-        if name.len() > FOLDED_NAME_MOST {
-            return Err(refused(
-                Sentence::CompositeKeyNameLong,
-                &table.name,
-                key,
-                "a key of several columns needs a folded column's name longer than a source takes",
-            ));
-        }
-        if table.columns.iter().any(|c| c.name == name) {
-            return Err(refused(
-                Sentence::CompositeKeyNameTaken,
-                &table.name,
-                key,
-                "a column holds the name a key of several columns is folded into",
-            ));
-        }
-        first.get_or_insert((table.name.clone(), key.to_vec()));
-    }
-    match first {
-        None => Ok(()),
-        Some((table, key)) => Err(sdm_engine::graph::with_reserved(
-            refused(
-                Sentence::ReservedName,
-                &table,
-                &key,
-                "a table keyed by several columns cannot be sampled: the SQL samplers fold its key into a column of the name they reserve",
-            ),
-            description,
-        )),
-    }
-}
-
 /// Refuses a column of the schema named as the wire names a column of its
 /// own (`instance_id`, `__kumo_anchor_time`), as the client refuses it
 /// (`_refuse_a_name_the_wire_reserves`): `INVALID_SCHEMA`, naming each
@@ -3105,6 +3030,9 @@ fn resolved(
     if consistent(&mut description, &inputs.types).is_err() {
         return (None, None, None, false);
     }
+    // Resolved as the run resolves it, each key of several columns folded
+    // (`composite-keys.md`).
+    let description = sdm_schema::fold::operational(&description).description;
     let profile = Profile::resolve(&ProfileSpec {
         name: ProfileName::Relational,
         model: None,
@@ -3333,28 +3261,18 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         sdm_schema::assemble::mark_keys(&mut description);
     }
     kept_checks(&description)?;
-    if description.tables.iter().any(|t| t.primary_key.len() > 1) {
-        // The reference resolves its query against a schema with no key of
-        // several columns (`to_schema_definition`) before its engine folds
-        // one.
-        let resolved = crate::pql::resolve(
-            &query,
-            &query_schema(&description),
-            &Profile::resolve(&ProfileSpec {
-                name: ProfileName::Relational,
-                model: None,
-                capabilities: Default::default(),
-            }),
-            &facts,
-            &*zones,
-        )?;
-        if resolved.query.is_none() {
-            return Err(unresolved(&query, &resolved.diagnostics));
-        }
-        if frames.is_none() {
-            refuse_composite_keys(&description)?;
-        }
+    // Each key of several columns, and each foreign key of several, folded
+    // into one hidden column of its table, which the graph, the query and
+    // the labels read as any other key; a source's rows are read with the
+    // key's columns and folded alike (`composite-keys.md`).
+    let folded = sdm_schema::fold::operational(&description);
+    if frames.is_none() {
+        asker.fold(crate::folding::Folds::new(
+            &folded.folds,
+            &folded.description,
+        ));
     }
+    description = folded.description;
 
     // Normal host admission narrows text that fits small offsets. A retained
     // large physical representation can be described without copying, but is

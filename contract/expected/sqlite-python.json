@@ -172,7 +172,7 @@
     "refuse.unknown-column@sqlite": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "materialize"},
     "rule.composite-foreign-key-declared@sqlite": {"code": null, "error": null, "result": "success", "stage": "predict"},
     "rule.composite-key-declared@sqlite": {"code": null, "error": null, "result": "success", "stage": "predict"},
-    "rule.composite-key-given@sqlite": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "materialize"},
+    "rule.composite-key-given@sqlite": {"code": null, "error": null, "result": "success", "stage": "predict"},
     "rule.key-name-form@sqlite": {"code": null, "error": null, "result": "success", "stage": "predict"},
     "rule.key-tie-entity@sqlite": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "materialize"},
     "rule.key-tie-fact@sqlite": {"code": null, "error": null, "result": "success", "stage": "predict"},

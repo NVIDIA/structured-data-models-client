@@ -67,6 +67,8 @@ fn schema(keys: usize, plain: bool) -> QuerySchema {
             .rev()
             .map(|n| vec![at("users", "user_id"), at("events", n)])
             .collect(),
+        composite_keys: Vec::new(),
+        composite_links: Vec::new(),
     }
 }
 

@@ -163,6 +163,8 @@ pub(crate) fn run(
                 let schema = QuerySchema {
                     tables: vec![],
                     links: vec![],
+                    composite_keys: vec![],
+                    composite_links: vec![],
                 };
                 crate::pql::validate(
                     "PREDICT t.c FOR EACH t.id",

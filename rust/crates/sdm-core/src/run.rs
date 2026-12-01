@@ -182,6 +182,9 @@ struct Shared {
     /// names them by ([`Asker::hold`]): every request naming one is
     /// answered from its rows, never by the host.
     held: BTreeMap<Relation, RecordBatch>,
+    /// The hidden columns the run's schema folds keys of several columns
+    /// into ([`Asker::fold`]), which every request is read through.
+    folds: Option<Arc<crate::folding::Folds>>,
 }
 
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -329,6 +332,51 @@ impl Asker {
     ///; a request the plan refuses, or an operation that names no
     /// provider, is the error.
     pub fn fetch(&self, request: DataRequest) -> Result<Ask, CoreError> {
+        // A request naming a hidden column of a key of several columns is
+        // asked with the key's columns, and its answer folded back
+        // (`composite-keys.md`); a relation the run holds holds the hidden
+        // columns itself.
+        let folds = lock(&self.shared).folds.clone();
+        if let Some(folds) = folds
+            && !self.holds_any(&request)
+            && let Some((asked, unfold)) = crate::folding::rewrite(self, &folds, &request)?
+        {
+            let inner = self.fetch_unfolded(asked)?;
+            return Ok(match unfold {
+                None => inner,
+                Some(unfold) => Ask {
+                    shared: Arc::clone(&self.shared),
+                    state: AskState::Fallback(Box::pin(async move { unfold.apply(inner.await) })),
+                    budget: None,
+                    raw: false,
+                },
+            });
+        }
+        self.fetch_unfolded(request)
+    }
+
+    /// Whether `request` reads a relation the run holds ([`Asker::hold`]).
+    fn holds_any(&self, request: &DataRequest) -> bool {
+        let shared = lock(&self.shared);
+        !shared.held.is_empty()
+            && request
+                .relations()
+                .iter()
+                .any(|(_, relation)| shared.held.contains_key(*relation))
+    }
+
+    /// Reads every later request through `folds`, the hidden columns of the
+    /// run's schema (`composite-keys.md`).
+    pub(crate) fn fold(&self, folds: crate::folding::Folds) {
+        lock(&self.shared).folds = (!folds.is_empty()).then(|| Arc::new(folds));
+    }
+
+    /// The Arrow data attached as `id`, taken from the run.
+    pub(crate) fn taken(&self, id: AttachmentId) -> Result<ArrowData, CoreError> {
+        self.take_attached(id)
+    }
+
+    fn fetch_unfolded(&self, request: DataRequest) -> Result<Ask, CoreError> {
         let Some(data) = &self.data else {
             return Err(internal(
                 "the operation asked for data and names no provider",
@@ -1224,7 +1272,9 @@ impl Run {
             }
             Poll::Ready(Err(err)) => {
                 self.state = State::Finished;
-                Err(err)
+                // No message shows a hidden column of a key of several
+                // columns (`composite-keys.md`, point 10).
+                Err(sdm_schema::fold::shown_error(err))
             }
             Poll::Pending => {
                 let mut shared = lock(&self.shared);
@@ -1385,6 +1435,9 @@ impl Run {
     /// them after every call, whether it succeeded or not.
     pub fn take_warnings(&mut self) -> Vec<CoreWarning> {
         mem::take(&mut lock(&self.shared).warnings)
+            .into_iter()
+            .map(sdm_schema::fold::shown_warning)
+            .collect()
     }
 
     /// Takes an attachment a step names (a key set, a model call's body).

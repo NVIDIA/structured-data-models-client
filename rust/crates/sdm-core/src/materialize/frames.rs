@@ -82,14 +82,6 @@ impl FrameGraph {
                 Some(rows) => rows,
                 None => self.0.snapshot.admitted(&table.name)?,
             };
-            if rows
-                .schema()
-                .fields()
-                .iter()
-                .any(|f| f.name().starts_with(sdm_engine::graph::FOLDED_PREFIX))
-            {
-                return Err(not_yet("values_with_composite_keys"));
-            }
             input.insert(table.name.clone(), rows);
             primary_keys.insert(
                 table.name.clone(),
@@ -307,6 +299,38 @@ impl FrameGraph {
     }
 }
 
+/// `data`, the rows of frame `table`, with each hidden column `folds`
+/// gives the table appended, folded from its parts.
+fn with_folds(
+    data: ArrowData,
+    table: &str,
+    folds: &[sdm_schema::fold::Fold],
+) -> Result<ArrowData, CoreError> {
+    let mine: Vec<&sdm_schema::fold::Fold> = folds.iter().filter(|f| f.table == table).collect();
+    if mine.is_empty() {
+        return Ok(data);
+    }
+    let rows = one_batch(&data)?;
+    let mut fields = rows.schema().fields().to_vec();
+    let mut columns = rows.columns().to_vec();
+    for fold in mine {
+        if fields.iter().any(|f| f.name() == &fold.column) {
+            continue;
+        }
+        let values = sdm_engine::fold::encode(&rows, &fold.parts, &[])?;
+        fields.push(Arc::new(arrow_schema::Field::new(
+            &fold.column,
+            arrow_schema::DataType::Utf8,
+            true,
+        )));
+        columns.push(Arc::new(values));
+    }
+    let schema = Arc::new(arrow_schema::Schema::new(fields));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), columns)
+        .map_err(|_| internal("a folded key does not align with its frame"))?;
+    Ok(ArrowData::new(schema, vec![batch]))
+}
+
 pub(crate) fn prepare(
     asker: &Asker,
     input: sdm_contract::frames::PrepareFrameGraph,
@@ -319,7 +343,11 @@ pub(crate) fn prepare(
         return Err(internal("frame table names and attachments differ"));
     }
     let read = sdm_schema::held::read(held, &BTreeMap::new(), true)?;
-    let description = read.description;
+    // Each key of several columns, and each foreign key of several, folded
+    // into one hidden column of its table, by the codec every route folds
+    // with (`composite-keys.md`): the graph keys and links by it alone.
+    let folded = sdm_schema::fold::operational(&read.description);
+    let description = folded.description;
     let native = sdm_engine::graph::NativeGraph::new(&description)?;
     let graph = native.topology.clone();
     let times = Times::for_frames(crate::describe::text_reader(facts)?);
@@ -329,6 +357,7 @@ pub(crate) fn prepare(
             return Err(internal("frame table is not Arrow"));
         };
         let data = crate::arrow_logical::logical(data)?;
+        let data = with_folds(data, &name, &folded.folds)?;
         let table = graph
             .table(&name)
             .ok_or_else(|| internal("frame table is absent from schema"))?;
@@ -338,41 +367,7 @@ pub(crate) fn prepare(
             return Err(internal("duplicate frame table name"));
         }
     }
-    let identities = native
-        .primary_keys
-        .iter()
-        .filter(|(_, keys)| keys.len() > 1)
-        .map(|(name, keys)| {
-            let rows = tables
-                .get(name)
-                .ok_or_else(|| internal("compound identity table is absent"))?;
-            Ok((
-                name.clone(),
-                sdm_engine::frame_identity::encode(rows, keys, &BTreeMap::new())?,
-            ))
-        })
-        .collect::<Result<BTreeMap<_, _>, CoreError>>()?;
-    // Compound identities are real payload reference columns, not features.
-    // Keep the original components and append the generated identity once.
-    for (name, identity) in &identities {
-        let rows = tables
-            .get_mut(name)
-            .ok_or_else(|| internal("compound table disappeared"))?;
-        let key = graph
-            .table(name)
-            .and_then(|table| table.primary_key.as_ref())
-            .ok_or_else(|| internal("compound key disappeared"))?;
-        let mut fields = rows.schema().fields().to_vec();
-        fields.push(Arc::new(arrow_schema::Field::new(
-            key,
-            identity.values.data_type().clone(),
-            false,
-        )));
-        let mut columns = rows.columns().to_vec();
-        columns.push(identity.values.clone());
-        *rows = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns)
-            .map_err(|_| internal("compound identity does not align with frame"))?;
-    }
+    let identities = BTreeMap::new();
     let snapshot = Snapshot::new_frame(&native, tables, None, identities)?;
     if let Some(summary) = snapshot.dropped_summary() {
         asker.warn(

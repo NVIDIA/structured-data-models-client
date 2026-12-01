@@ -172,7 +172,7 @@
     "refuse.unknown-column": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "materialize"},
     "rule.composite-foreign-key-declared": {"code": null, "error": null, "result": "success", "stage": "predict"},
     "rule.composite-key-declared": {"code": null, "error": null, "result": "success", "stage": "predict"},
-    "rule.composite-key-given": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "materialize"},
+    "rule.composite-key-given": {"code": null, "error": null, "result": "success", "stage": "predict"},
     "rule.float-nan-aggregated": {"code": null, "error": null, "result": "success", "stage": "predict"},
     "rule.float-nan-category-double": {"code": null, "error": null, "result": "success", "stage": "predict"},
     "rule.float-nan-category-float": {"code": null, "error": null, "result": "success", "stage": "predict"},

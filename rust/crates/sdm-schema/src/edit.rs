@@ -28,7 +28,7 @@ use sdm_contract::ops::{
 use sdm_contract::{CoreError, CoreWarning, Detail, Scalar, Sentence};
 
 use crate::assemble::{
-    HostTypes, Link, can_identify, checked, empty_key, invalid, key_cannot_identify,
+    HostTypes, Link, can_identify_part, checked, empty_key, invalid, key_cannot_identify,
     key_is_time_column, key_not_names, mark_keys, meaning_not_carried, name_each_other, no_column,
     no_table, once, read_exact_numbers, sorted_names, time_column_not_a_name, time_is_key,
     two_ways, with_given,
@@ -97,6 +97,19 @@ pub fn edit(
             state.times.remove(table);
         }
         SchemaEdit::AddLink { link } => {
+            if let Some((whole, said)) = crate::fold::whole_key(&description.tables, link) {
+                match crate::fold::settled(&description.tables, &whole) {
+                    Ok(kept) => {
+                        if !state.composite_links.contains(&kept) {
+                            state.composite_links.push(kept);
+                            warnings.push(said);
+                        }
+                    }
+                    Err(Some(left_out)) => warnings.push(left_out),
+                    Err(None) => {}
+                }
+                return finish(description, state, old_links, edit, declared, warnings);
+            }
             checked(&description.tables, link, types)?;
             if !description.links.contains(link) {
                 if description
@@ -152,6 +165,23 @@ pub fn edit(
         SchemaEdit::PrimaryKey { table, key } => {
             primary_key(&mut description, table, key, types)?;
             state.key_declared.insert(table.clone());
+            // A key of several columns is linked to by each table holding
+            // every one of its columns by name (`composite-keys.md`, point
+            // 6), as a schema built with that key is.
+            let mut found = Vec::new();
+            for link in crate::fold::links_by_name(&description.tables) {
+                let (_, referenced) = crate::fold::ends(&link);
+                if &referenced[0].table != table {
+                    continue;
+                }
+                if let Ok(kept) = crate::fold::settled(&description.tables, &link)
+                    && !state.composite_links.contains(&kept)
+                {
+                    state.composite_links.push(kept.clone());
+                    found.push(kept);
+                }
+            }
+            warnings.extend(crate::fold::read(&found));
         }
         SchemaEdit::EndTimeColumn { table, column } => {
             declared = end_time_column(&mut description, table, column, supports, types)?;
@@ -184,7 +214,13 @@ pub fn edit(
         }
         SchemaEdit::LeaveOut { table, column } => leave_out(&mut description, table, column)?,
         SchemaEdit::Relationships { links } => {
-            warnings = relationships(&mut description, links, types)?;
+            let whole;
+            (warnings, whole) = relationships(&mut description, links, types)?;
+            for kept in whole {
+                if !state.composite_links.contains(&kept) {
+                    state.composite_links.push(kept);
+                }
+            }
             state.links = description
                 .links
                 .iter()
@@ -195,6 +231,19 @@ pub fn edit(
                 .collect();
         }
     }
+    finish(description, state, old_links, edit, declared, warnings)
+}
+
+/// The edit's end: the end times held, the inference retained and the
+/// time columns settled where the links changed.
+fn finish(
+    mut description: SourceDescription,
+    mut state: sdm_contract::ops::SchemaInference,
+    old_links: Vec<Link>,
+    edit: &SchemaEdit,
+    declared: Option<ColumnRef>,
+    warnings: Vec<CoreWarning>,
+) -> Result<Edited, CoreError> {
     validate_end_times(&description)?;
     crate::refine::retain(&description, &mut state);
     if old_links != description.links || matches!(edit, SchemaEdit::Infer { .. }) {
@@ -284,7 +333,7 @@ fn primary_key(
         let column = &shape.columns[column_at(shape, name, "primary_key")?];
         // A column named by no data type the old client knows, which its
         // checks let through (`supports_dtype`).
-        if !types.is_unknown(table, name) && !can_identify(column.dtype) {
+        if !types.is_unknown(table, name) && !can_identify_part(column, names.len()) {
             return Err(key_cannot_identify(
                 table,
                 name,
@@ -292,7 +341,9 @@ fn primary_key(
                 "primary_key",
             ));
         }
-        if shape.time_column.as_deref() == Some(name.as_str()) {
+        // One part of a key of several may be the time column
+        // (`composite-keys.md`, point 9).
+        if names.len() == 1 && shape.time_column.as_deref() == Some(name.as_str()) {
             return Err(key_is_time_column(table, name, "primary_key"));
         }
     }
@@ -335,7 +386,7 @@ fn time_column(
     };
     let shape = &description.tables[at];
     column_at(shape, name, "time_column")?;
-    if shape.primary_key.contains(name) {
+    if shape.primary_key == [name.clone()] {
         return Err(time_is_key(table, name, "time_column"));
     }
     assign(
@@ -619,7 +670,7 @@ fn relationships(
     description: &mut SourceDescription,
     links: &[Given<Vec<ColumnRef>>],
     types: &HostTypes,
-) -> Result<Vec<CoreWarning>, CoreError> {
+) -> Result<(Vec<CoreWarning>, Vec<Link>), CoreError> {
     // Each column of exact numbers read as the links given read it, before
     // they are checked; a refusal leaves the schema as it was.
     let readable: Vec<Link> = links
@@ -628,6 +679,8 @@ fn relationships(
         .collect();
     read_exact_numbers(&mut description.tables, &readable);
     let mut given = Vec::with_capacity(links.len());
+    let mut composite = Vec::new();
+    let mut said_whole = Vec::new();
     for link in links {
         let Given::Value(link) = link else {
             let refused = |sentence| {
@@ -643,13 +696,27 @@ fn relationships(
                 None => refused(Sentence::NotARelationship),
             });
         };
+        // A link to one column of a key of several, its table holding the
+        // others, is the link of the whole key (`composite-keys.md`, point 7).
+        if let Some((whole, said)) = crate::fold::whole_key(&description.tables, link) {
+            match crate::fold::settled(&description.tables, &whole) {
+                Ok(kept) => {
+                    said_whole.push(said);
+                    composite.push(kept);
+                }
+                Err(Some(left_out)) => said_whole.push(left_out),
+                Err(None) => {}
+            }
+            continue;
+        }
         checked(&description.tables, link, types)?;
         given.push(link.clone());
     }
     let settled = once(given);
-    let mut warnings = name_each_other(&settled);
+    let mut warnings = said_whole;
+    warnings.extend(name_each_other(&settled));
     warnings.extend(two_ways(&settled));
     description.links = settled;
     mark_keys(description);
-    Ok(warnings)
+    Ok((warnings, composite))
 }

@@ -966,6 +966,15 @@ class Schema:
         # question does not read them again. Set by the first read.
         self._engine_tables: Any = None
         self._conversion_notes: tuple[str, ...] = ()
+        # A link between keys of several columns is no relationship, so a
+        # schema built from tables and relationships finds such links again
+        # by the columns' names, as the core infers them, with no I/O
+        # (``composite-keys.md``, point 6).
+        if any(
+            len(_as_key_tuple(table.primary_key)) > 1
+            for table in self._tables.values()
+        ):
+            self._inference['composite_links'] = _composite_links_by_name(self)
 
     def materialize_examples(
         self,
@@ -1482,7 +1491,22 @@ class Schema:
         )
 
     def link_report(self) -> LinkReport:
-        """Snapshot existing directed relationships."""
+        """Snapshot existing directed relationships.
+
+        A link between keys of several columns, which ``relationships`` does
+        not list, follows them, each end's columns written ``(a, b)``.
+        """
+        composite = []
+        for link in composite_links_of(self):
+            half = len(link) // 2
+            composite.append(
+                LinkMetadata(
+                    link[0]['table'],
+                    _columns_text(end['column'] for end in link[:half]),
+                    link[half]['table'],
+                    _columns_text(end['column'] for end in link[half:]),
+                )
+            )
         return LinkReport(
             tuple(
                 LinkMetadata(
@@ -1493,6 +1517,7 @@ class Schema:
                 )
                 for r in self.relationships
             )
+            + tuple(composite)
         )
 
     def print_metadata(self) -> None:
@@ -2399,15 +2424,6 @@ def _require_joinable(
     columns have to hold comparable values, or the join matches nothing.
     """
     target = tables[link.target_table]
-    key = target.primary_key
-    keys = _as_key_tuple(key)
-    if len(keys) > 1:
-        raise StructuredDataError(
-            f'{link} points at {link.target_table!r}, whose primary key is '
-            f'{list(keys)}. An edge joins one column to one key, so a table '
-            f'with a composite key cannot be the target of a relationship',
-            code='INVALID_REQUEST',
-        )
     source_dtype = tables[link.source_table][link.source_column].dtype
     target_dtype = target[link.target_column].dtype
     if _join_family(source_dtype) != _join_family(target_dtype):
@@ -2568,23 +2584,6 @@ def _key_quality(frame: pd.DataFrame, names: Sequence[str]) -> _KeyQuality:
     return _KeyQuality(duplicates, nulls, example)
 
 
-def say_a_composite_key_is_dropped(name: str, key: Sequence[str]) -> None:
-    r"""Say that table ``name``'s composite ``key`` is not one a query can
-    name, so the query is resolved as though it had none: one place, for
-    the language's schema definition and the core's query schema alike."""
-    warnings.warn(
-        f'table {name!r} has the composite primary key '
-        f'{list(key)}, and a predictive query can only name a single '
-        f'key column, so this query is resolved against {name!r} as '
-        f'though it had no key. The request still carries the '
-        f'composite key; only the query does not see it. Name a '
-        f'single column as the primary key if the query needs to '
-        f'identify a row of {name!r}.',
-        category=SDMWarning,
-        stacklevel=caller_stacklevel(),
-    )
-
-
 #: The data types and meanings the contract's ``QuerySchema`` names, as it
 #: spells them (``sdm_contract::ops::Dtype`` and ``Stype``, the language's
 #: own): a column of another is not one a query can name, and is left out
@@ -2643,10 +2642,11 @@ def query_schema(schema: Schema) -> dict[str, Any]:
     schema reads it, written with no object of the old PQL package (rule 11), the one translation:func:`to_schema_definition` builds the
     language's objects from: each column of a
     data type and meaning a query can name, by the language's names; a
-    single-column key, a composite one said and dropped
-    (func:`say_a_composite_key_is_dropped`); each link
-    a group of its two ends, in order of table and column."""
+    single-column key; each link a group of its two ends, in order of table
+    and column; and each key of several columns and each link between such
+    keys, which the core folds (``composite-keys.md``)."""
     tables = []
+    composite_keys = []
     for name, table in schema.tables.items():
         columns = []
         for column in table.columns.values():
@@ -2659,7 +2659,9 @@ def query_schema(schema: Schema) -> dict[str, Any]:
             )
         key = table.primary_key
         if key is not None and not isinstance(key, str):
-            say_a_composite_key_is_dropped(name, key)
+            composite_keys.append(
+                [{'table': name, 'column': column} for column in key]
+            )
         tables.append(
             {
                 'name': name,
@@ -2674,7 +2676,38 @@ def query_schema(schema: Schema) -> dict[str, Any]:
         sorted(link, key=lambda end: (end['table'], end['column']))
         for link in links_of(schema)
     ]
-    return {'tables': tables, 'links': links}
+    return {
+        'tables': tables,
+        'links': links,
+        'composite_keys': composite_keys,
+        'composite_links': composite_links_of(schema),
+    }
+
+
+def _columns_text(columns: Iterable[str]) -> str:
+    r"""A key of several columns as a person reads it: ``(a, b)``."""
+    return '(' + ', '.join(columns) + ')'
+
+
+def _composite_links_by_name(schema: Schema) -> list[list[dict[str, str]]]:
+    r"""The links between keys of several columns ``schema``'s tables make
+    by their columns' names, as the core infers them."""
+    from sdm_client._rust.direct import _call
+    from sdm_client._rust.spec import held_schema
+
+    links: Any = _call('composite_links_by_name', held_schema(schema))
+    return [[dict(end) for end in link] for link in links]
+
+
+def composite_links_of(schema: Schema) -> list[list[dict[str, str]]]:
+    r"""``schema``'s links between keys of several columns, as the contract
+    writes them: the foreign key's columns, then the referenced key's
+    (``composite-keys.md``). Held privately, never among its
+    ``relationships``."""
+    state = getattr(schema, '_inference', None) or {}
+    return [
+        [dict(end) for end in link] for link in state.get('composite_links', ())
+    ]
 
 
 def language_dtype(dtype: str) -> str:

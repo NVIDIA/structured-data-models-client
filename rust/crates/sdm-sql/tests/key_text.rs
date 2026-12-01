@@ -812,3 +812,87 @@ fn a_request_binding_no_key_set_is_its_plan() {
         .unwrap();
     assert_eq!(bound, BoundRequest::whole(plan, &request));
 }
+
+// --- keys of several columns -------------------------------------------------------
+
+/// A lookup of `offers` keyed by an integer, a decimal with a fraction, a
+/// date and a zone-less timestamp, against seeds of each part's own type.
+fn several_parts(parts: &str) -> (DataRequest, KeyData) {
+    let request = serde_json::from_str(&format!(
+        r#"{{"columns":["offer_id"],"key":["offer_id","price","day","at"],"request":"lookup","seeds":{{"attachment":2,"columns":[{{"name":"key_1","nullable":true,"type":{{"type":"int64"}}}},{{"name":"key_2","nullable":true,"type":{{"type":"decimal128","precision":10,"scale":2}}}},{{"name":"key_3","nullable":true,"type":{{"type":"date32"}}}},{{"name":"key_4","nullable":true,"type":{{"type":"timestamp","unit":"us","zone":null}}}},{{"name":"batch","nullable":false,"type":{{"type":"int64"}}}}]}},"table":{{"source":[{parts}]}}}}"#
+    ))
+    .unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("key_1", DataType::Int64, true),
+        Field::new("key_2", DataType::Decimal128(10, 2), true),
+        Field::new("key_3", DataType::Date32, true),
+        Field::new(
+            "key_4",
+            DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
+            true,
+        ),
+        Field::new("batch", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![7, 8])),
+            Arc::new(
+                arrow_array::Decimal128Array::from(vec![12345, -5])
+                    .with_precision_and_scale(10, 2)
+                    .unwrap(),
+            ),
+            Arc::new(arrow_array::Date32Array::from(vec![19_783, 0])),
+            Arc::new(arrow_array::TimestampMicrosecondArray::from(vec![
+                1_709_251_200_123_456,
+                0,
+            ])),
+            Arc::new(Int64Array::from(vec![0, 1])),
+        ],
+    )
+    .unwrap();
+    (
+        request,
+        KeyData {
+            schema,
+            batches: vec![batch],
+        },
+    )
+}
+
+#[test]
+fn each_part_of_a_key_of_several_columns_is_bound_exactly_on_databricks() {
+    let (request, keys) = several_parts(DATABRICKS_USERS);
+    let (_, bound) = bind_on("databricks", &request, keys);
+    assert_eq!(
+        texts(&bound),
+        [
+            r#"[{"key_1":7,"key_2":"123.45","key_3":"2024-03-01","key_4":"2024-03-01 00:00:00.123456"},{"key_1":8,"key_2":"-0.05","key_3":"1970-01-01","key_4":"1970-01-01 00:00:00"}]"#
+        ]
+    );
+}
+
+#[test]
+fn each_part_of_a_key_of_several_columns_is_bound_exactly_on_snowflake() {
+    let (request, keys) = several_parts(r#""DB","SHOP","OFFERS""#);
+    let (plan, bound) = bind_on("snowflake", &request, keys);
+    assert_eq!(
+        texts(&bound),
+        [
+            r#"[[7, "123.45", "2024-03-01", "2024-03-01 00:00:00.123456"], [8, "-0.05", "1970-01-01", "1970-01-01 00:00:00"]]"#
+        ]
+    );
+    let text = &statements(&plan).last().unwrap().text;
+    assert!(
+        text.starts_with(
+            "WITH TMP as (\n  SELECT\n    f.index as __KUMO_BATCH__,\n    f.value[0]::NUMBER as __KUMO_ID_1__,\n    f.value[1]::VARCHAR::NUMBER(10, 2) as __KUMO_ID_2__,\n    f.value[2]::VARCHAR::DATE as __KUMO_ID_3__,\n    f.value[3]::VARCHAR::TIMESTAMP_NTZ as __KUMO_ID_4__\n  FROM TABLE(FLATTEN(INPUT => PARSE_JSON(?))) f\n)\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "ON \"offer_id\" = TMP.__KUMO_ID_1__\n AND \"price\" = TMP.__KUMO_ID_2__\n AND \"day\" = TMP.__KUMO_ID_3__\n AND \"at\" = TMP.__KUMO_ID_4__"
+        ),
+        "{text}"
+    );
+}

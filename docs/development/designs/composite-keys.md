@@ -1,6 +1,6 @@
 # Keys of several columns
 
-Status: proposed, stage 2 design, revised after review (P1s and owner direction folded in); not implemented.
+Status: approved; implemented, with the deviations listed under "Implementation notes".
 
 Principle (owner, 1 Dec): when the graph allows several answers, pick the best by fixed rules and warn, naming the choice, the alternatives and how to choose another.
 Refuse only when there is no answer at all.
@@ -121,3 +121,13 @@ For a Postgres key `(id, snapshot_date)`, the key is kept whole, and the time-co
 Decimals arrive as float64 or text, so no separate decimal type is added; text decimals go through `read_numbers`.
 A foreign-key read (`materialize.rs:2273`) lists each column once, even when the time column is also a key part.
 Java `hashCode` matches the widened `equals`.
+
+## Implementation notes
+
+The fold is read back from the folded value for a key set: each part is written tagged by its kind, so the core reads a key set's folded values back into typed parts with no memo of the rows it read.
+A date folds as the instant of its midnight, so a date meets a timestamp of that instant with no cast.
+A part of a key of several columns that cannot identify a row alone (a date, a timestamp) keeps its own meaning; only the parts that can are marked identifiers.
+Java has no public constructor from tables and relationships; its edits keep the links, and setting a key of several columns finds the links to it by name, as Python's `Schema(tables, relationships)` does.
+Python's `Schema` compares by identity, so only Java's `equals` holds the links; Python's copies and pickles keep them.
+Snowflake keys are still read from `DESCRIBE TABLE`, whose primary key flags give a key of several columns in column order rather than `key_sequence` order; `SHOW PRIMARY KEYS` and `SHOW UNIQUE KEYS` need recorded answers the offline Snowflake fixtures do not hold yet.
+A foreign key of several columns to a unique constraint other than the primary key is left out with a warning rather than read through a table of values.

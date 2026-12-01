@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/81",
+  "$id": "sdm-contract/82",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -378,6 +378,18 @@
         "CheckColumn.input": {
           "$ref": "#/$defs/CheckColumn"
         },
+        "CompositeLinksByName.input": {
+          "$ref": "#/$defs/HeldSchema"
+        },
+        "DirectValue.composite_links": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/ColumnRef"
+            }
+          }
+        },
         "CheckDirectOption.input": {
           "$ref": "#/$defs/DirectOptionObservation"
         },
@@ -717,6 +729,8 @@
         "DirectValue.native_layout",
         "CheckDirectCell.input",
         "CheckColumn.input",
+        "CompositeLinksByName.input",
+        "DirectValue.composite_links",
         "CheckDirectOption.input",
         "ObserveDirectDtype.input",
         "AssembleFrameSchema.input",
@@ -1728,6 +1742,16 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/LinkOrigin"
+          }
+        },
+        "composite_links": {
+          "description": "The links between keys of several columns (`composite-keys.md`),\neach the foreign key's columns, then the referenced key's, both in\nthe referenced key's order. Kept here, never among the schema's\nlinks of one column; absent on older saved schemas, which hold none.",
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/ColumnRef"
+            }
           }
         }
       },
@@ -11227,6 +11251,26 @@
               "$ref": "#/$defs/ColumnRef"
             }
           }
+        },
+        "composite_keys": {
+          "description": "Each key of several columns, its columns in the key's order\n(`composite-keys.md`); the core folds each into one column of its\nown before the query is resolved.",
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/ColumnRef"
+            }
+          }
+        },
+        "composite_links": {
+          "description": "Each link between keys of several columns, as\n[`SchemaInference::composite_links`] holds it.",
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/ColumnRef"
+            }
+          }
         }
       },
       "additionalProperties": false,
@@ -14179,6 +14223,24 @@
           ]
         },
         {
+          "description": "The links between keys of several columns a schema's tables make\nby their columns' names alone (`composite-keys.md`, point 6): a\n[`HeldSchema`] in, the links as [`SchemaInference::composite_links`]\nholds them out.",
+          "type": "object",
+          "properties": {
+            "input": {
+              "$ref": "#/$defs/AttachmentId"
+            },
+            "op": {
+              "type": "string",
+              "const": "composite_links_by_name"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "input"
+          ]
+        },
+        {
           "description": "An input-sized direct value, carried as typed JSON bytes.",
           "type": "object",
           "properties": {
@@ -16702,6 +16764,10 @@
         "route_chosen_same_last_link_many",
         "route_link_not_used",
         "route_link_not_followed",
+        "composite_links_read",
+        "composite_link_whole",
+        "composite_link_types",
+        "composite_link_not_the_key",
         "values_read_as_now",
         "values_read_as_now_child",
         "values_nulls_left_out",

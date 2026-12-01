@@ -69,24 +69,9 @@ pub struct Graph {
 /// source column may start with.
 pub const RESERVED_PREFIX: &str = "__kumo_";
 
-/// The prefix a key of several columns is folded under (`DERIVED_PREFIX`).
-pub const FOLDED_PREFIX: &str = "__kumo_key_";
-
-/// Maximum complete encoded native/warehouse identity column name.
-pub const FOLDED_NAME_MOST: usize = 200;
-
-/// The column a key of several columns is folded into: the prefix, then
-/// each column's name as the hexadecimal of its UTF-8, joined by `_`
-/// (`composite_key.encode_identity`).
-pub fn folded_name(key: &[String]) -> String {
-    format!(
-        "{FOLDED_PREFIX}{}",
-        key.iter()
-            .map(|c| c.bytes().map(|b| format!("{b:02x}")).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("_")
-    )
-}
+/// The name a key of several columns is folded under, the codec's one
+/// naming, which `sdm-schema` holds (`composite-keys.md`).
+pub use sdm_schema::fold::{FOLDED_NAME_MOST, FOLDED_PREFIX, folded_name};
 
 /// `error`, naming every column of `description` the SQL samplers' check of
 /// the schema's names refuses (`_reject_reserved_columns`), as
@@ -142,33 +127,21 @@ impl Graph {
     /// kept once, and one whose referenced column is not its table's key is
     /// left to the table of that column's values a request adds; a column named
     /// with the samplers' reserved prefix is refused, as their sampler
-    /// refuses it. So is a table keyed by several columns, as the
-    /// reference's SQL samplers refuse every such table: its engine folds
-    /// the key into one column named with that prefix
-    /// (`__kumo_key_<columns>`), which their check of the schema's names
-    /// then refuses (`_reject_reserved_columns`), whatever the query.
+    /// refuses it. A table keyed by several columns is keyed by the column
+    /// its key is folded into ([`folded_name`]), as a run's description
+    /// holds it (`sdm_schema::fold::operational`).
     pub fn new(description: &SourceDescription) -> Result<Graph, CoreError> {
         let mut tables = Vec::with_capacity(description.tables.len());
         for table in &description.tables {
             let primary_key = match table.primary_key.as_slice() {
                 [] => None,
                 [one] => Some(one.clone()),
-                several => {
-                    return Err(with_reserved(invalid(
-                        "a table keyed by several columns cannot be sampled: the SQL samplers fold its key into a column of the name they reserve",
-                        "schema",
-                    )
-                    .with_field("table", Detail::text(&table.name))
-                    .with_field(
-                        "columns",
-                        Detail::List(several.iter().map(|c| Scalar::Utf8(c.clone())).collect()),
-                    ), description));
-                }
+                several => Some(folded_name(several)),
             };
             if table
                 .columns
                 .iter()
-                .any(|c| c.name.starts_with(RESERVED_PREFIX))
+                .any(|c| c.name.starts_with(RESERVED_PREFIX) && !c.name.starts_with(FOLDED_PREFIX))
             {
                 return Err(with_reserved(
                     invalid(
@@ -369,7 +342,7 @@ impl NativeGraph {
             let target = self.topology.table(&edge.dst).ok_or_else(invalid_product)?;
             if !edges.insert(edge)
                 || source.column(&edge.fkey).is_none()
-                || self.primary_keys[&target.name].len() != 1
+                || target.primary_key.is_none()
             {
                 return Err(invalid_product());
             }

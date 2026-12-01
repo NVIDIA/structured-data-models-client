@@ -172,7 +172,7 @@
     "refuse.unknown-column@postgres": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "materialize"},
     "rule.composite-foreign-key-declared@postgres": {"code": null, "error": null, "result": "success", "stage": "predict"},
     "rule.composite-key-declared@postgres": {"code": null, "error": null, "result": "success", "stage": "predict"},
-    "rule.composite-key-given@postgres": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "materialize"},
+    "rule.composite-key-given@postgres": {"code": null, "error": null, "result": "success", "stage": "predict"},
     "rule.float-nan-aggregated@postgres": {"code": null, "error": null, "result": "success", "stage": "predict"},
     "rule.float-nan-category-double@postgres": {"code": null, "error": null, "result": "success", "stage": "predict"},
     "rule.float-nan-category-float@postgres": {"code": null, "error": null, "result": "success", "stage": "predict"},

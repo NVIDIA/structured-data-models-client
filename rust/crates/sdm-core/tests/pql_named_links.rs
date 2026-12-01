@@ -117,6 +117,8 @@ fn schema() -> QuerySchema {
                 at("events", "employee_id"),
             ],
         ],
+        composite_keys: Vec::new(),
+        composite_links: Vec::new(),
     }
 }
 

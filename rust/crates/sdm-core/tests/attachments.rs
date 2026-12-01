@@ -26,6 +26,7 @@ use serde_json::Value;
 /// The attachments the core reads from a `start`, by the lock's names.
 const READ: &[&str] = &[
     "CheckColumn.input",
+    "CompositeLinksByName.input",
     "PlanResultMerge.input",
     "PrepareTimeSeries.input",
     "FeatureImportance.input",

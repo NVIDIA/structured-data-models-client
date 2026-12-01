@@ -588,7 +588,11 @@ fn a_link_that_cannot_join_is_refused_by_the_consistency_check() {
     refused(&|s| s.links[0][1].table = "gone".into());
     refused(&|s| s.links[0].pop().map(|_| ()).unwrap());
     refused(&|s| s.links[0].clear());
-    refused(&|s| s.tables[1].primary_key.push("age".into()));
+    // A link to one column of a key of several goes through a table of
+    // that column's values (`composite-keys.md`, point 7).
+    let mut several = description();
+    several.tables[1].primary_key.push("age".into());
+    assert!(assemble::check_links(&several, &assemble::HostTypes::default()).is_ok());
     // A link to a table with no key goes through a table of its column's
     // values (`per-value-entities.md`, issue 5).
     let mut keyless = description();
@@ -772,15 +776,15 @@ fn keys_and_time_columns_named_are_applied_and_checked() {
     );
     // A key of several columns is applied as the reference's setter takes
     // one: each column an identifier, the key the columns in order; a
-    // column of it that is the time column, or cannot identify a row, is
-    // refused as a key of one is.
+    // column of it that cannot identify a row is refused as a key of one
+    // is. The time column may be one part of it (`composite-keys.md`,
+    // point 9): it stays the table's time column.
     let tables = named(&[("orders", &["user_id", "order_id"])], &[]).unwrap();
     assert_eq!(tables[0].primary_key, ["user_id", "order_id"]);
     assert!(tables[0].columns[..2].iter().all(|c| c.stype == Stype::Id));
-    assert_eq!(
-        rule(named(&[("orders", &["order_id", "ts"])], &[])),
-        invalid("primary_keys")
-    );
+    let timed = named(&[("orders", &["order_id", "ts"])], &[]).unwrap();
+    assert_eq!(timed[0].primary_key, ["order_id", "ts"]);
+    assert_eq!(timed[0].time_column.as_deref(), Some("ts"));
     // A float among them is taken, as the reference's `from_source` takes
     // one (its engine refuses it only as it folds the key).
     assert!(named(&[("orders", &["order_id", "price"])], &[]).is_ok());

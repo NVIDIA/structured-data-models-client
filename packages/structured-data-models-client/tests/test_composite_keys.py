@@ -7,17 +7,20 @@
 `offers` is keyed by `(offer_id, product_id)`, and each line points at one
 offer by both columns together. The client keeps the key the catalog
 declares, reads the foreign key of two columns as a link, and folds both of
-its ends into the one hidden column it already keys in-memory data by. A
-query through `offers` then has the answer a direct computation gives, on
-every route: DuckDB, SQLite, frames in memory and a caller's own source.
+its ends into one hidden column inside the core only. A query through
+`offers` then has the answer a direct computation gives, on every route:
+DuckDB, SQLite, frames in memory and a caller's own source.
 
-`schema.relationships` stays a list of single-column `Relationship`s: the
-link of two columns is in it under the folded column's name, on both ends,
-so a schema rebuilt from its tables and relationships keeps it.
+`schema.relationships` stays a list of single-column `Relationship`s and
+never holds the link of two columns or a hidden name: the schema keeps that
+link privately, prints it by its real columns, and finds it again by name
+when rebuilt from its tables and relationships.
 
-A query `FOR EACH offers.offer_id` names one column of a key of two, and no
-answer is the right one: it is refused, saying so. A declared key of several
-columns is never dropped without a word.
+`FOR EACH offers.offer_id` names one column of the key, and is one
+prediction per distinct `offer_id` (a table of values,
+`per-value-entities.md`). The design is
+`docs/development/designs/composite-keys.md`; `CompositeKeysTest.java` holds
+the same cases.
 """
 
 from __future__ import annotations
@@ -42,7 +45,7 @@ from sdm_client import (
     SQLiteSource,
 )
 from sdm_client import provider as p
-from sdm_client.errors import StructuredDataError
+from sdm_client.core.warnings import SDMWarning
 
 ANCHOR = pd.Timestamp('2024-03-01')
 WINDOW = pd.Timedelta(days=30)
@@ -55,10 +58,8 @@ OFFER_IDS = 6
 LINES = 60
 
 KEY = ('offer_id', 'product_id')
-#: The hidden column a key of several columns is folded into: the prefix,
-#: then each column's name as the hexadecimal of its UTF-8, joined by `_`.
-FOLDED = '__kumo_key_' + '_'.join(c.encode().hex() for c in KEY)
-COMPOSITE_LINK = Relationship('lines', FOLDED, 'offers', FOLDED)
+#: The link of two columns, as a schema prints it.
+COMPOSITE_LINK = 'lines (offer_id, product_id) -> offers (offer_id, product_id)'
 OFFERS_TO_PRODUCTS = Relationship(
     'offers', 'product_id', 'products', 'product_id'
 )
@@ -80,6 +81,9 @@ OFFERS_PER_PRODUCT = (
     'PREDICT SUM(offers.price, 0, 30, days) FOR EACH products.product_id'
 )
 FOR_EACH_OFFER = 'PREDICT COUNT(lines.*, 0, 30, days) FOR EACH offers.offer_id'
+VISITS_PER_OFFER = (
+    'PREDICT COUNT(visits.*, 0, 30, days) FOR EACH offers.offer_id'
+)
 
 
 def _days(n: int) -> pd.Timestamp:
@@ -133,6 +137,17 @@ def lines() -> pd.DataFrame:
             'sold': [
                 _days(OFFSETS[(i // 2) % len(OFFSETS)]) for i in range(LINES)
             ],
+        }
+    )
+
+
+def visits() -> pd.DataFrame:
+    """Visits name an offer id alone: they hold no product."""
+    return pd.DataFrame(
+        {
+            'visit_id': range(30),
+            'offer_id': [i % OFFER_IDS for i in range(30)],
+            'seen': [_days(OFFSETS[i % len(OFFSETS)]) for i in range(30)],
         }
     )
 
@@ -266,7 +281,9 @@ def described(route: str, tmp_path: Path) -> tuple[Schema, list[str]]:
             schema = Schema.from_source(
                 SOURCES[route](tmp_path), time_columns=TIMES
             )
-    return schema, [str(w.message) for w in caught]
+    return schema, [
+        str(w.message) for w in caught if issubclass(w.category, SDMWarning)
+    ]
 
 
 # --- labels and their direct computation ----------------------------------
@@ -303,6 +320,17 @@ def expected(labels: pd.DataFrame, query: str) -> list[float]:
         rows = rows.assign(
             value=1.0, time=rows['sold'], entity=rows['seller_id']
         )
+    elif query == FOR_EACH_OFFER:
+        # A line counts toward the offer id of the offer its two columns
+        # name.
+        rows = lines().merge(offers(), on=list(KEY), suffixes=('', '_offer'))
+        rows = rows.assign(
+            value=1.0, time=rows['sold'], entity=rows['offer_id']
+        )
+    elif query == VISITS_PER_OFFER:
+        rows = visits().assign(
+            value=1.0, time=visits()['seen'], entity=visits()['offer_id']
+        )
     else:
         rows = offers().assign(
             value=offers()['price'],
@@ -329,6 +357,17 @@ def assert_labels_match(query: str, schema: Schema) -> None:
     assert any(want)
 
 
+def links_printed(schema: Schema) -> list[str]:
+    return schema.link_report().to_text().splitlines()
+
+
+def assert_no_hidden_name(schema: Schema, said: list[str]) -> None:
+    for link in schema.relationships:
+        assert '__kumo' not in str(link), link
+    assert not any('__kumo' in text for text in said), said
+    assert not any('__kumo' in text for text in links_printed(schema))
+
+
 # --- a declared key and foreign key of two columns are kept ---------------
 
 ROUTES = ['duckdb', 'sqlite', 'custom', 'frames']
@@ -343,10 +382,13 @@ def test_a_key_of_two_columns_is_kept(route, tmp_path):
 
 
 @pytest.mark.parametrize('route', ROUTES)
-def test_a_foreign_key_of_two_columns_is_a_link(route, tmp_path):
-    """The link is in `relationships` under the folded column's name on
-    both ends; every relationship is still one column to one column."""
-    schema, caught = described(route, tmp_path)
+def test_a_foreign_key_of_two_columns_is_kept_apart_from_relationships(
+    route, tmp_path
+):
+    """Every relationship is one column to one column; the link of two
+    columns is not among them, is printed by its real columns, and is named
+    in the one warning building the schema gives."""
+    schema, said = described(route, tmp_path)
     links = list(schema.relationships)
     assert all(
         isinstance(link, Relationship)
@@ -354,18 +396,39 @@ def test_a_foreign_key_of_two_columns_is_a_link(route, tmp_path):
         and isinstance(link.target_column, str)
         for link in links
     ), links
-    assert COMPOSITE_LINK in links, links
     assert OFFERS_TO_PRODUCTS in links, links
     assert OFFERS_TO_SELLERS in links, links
-    assert caught == []
+    assert not any(link.target_table == 'offers' for link in links), links
+    assert COMPOSITE_LINK in links_printed(schema)
+    assert len(said) == 1, said
+    assert COMPOSITE_LINK in said[0], said
+    assert_no_hidden_name(schema, said)
 
 
 @pytest.mark.parametrize('route', ROUTES)
 def test_a_rebuilt_schema_keeps_the_link_of_two_columns(route, tmp_path):
+    """Rebuilt from its tables and relationships, the schema finds the link
+    of two columns again by name, with no I/O."""
     schema, _ = described(route, tmp_path)
     rebuilt = Schema(schema.tables, schema.relationships, source=schema.source)
-    assert COMPOSITE_LINK in list(rebuilt.relationships)
+    assert list(rebuilt.relationships) == list(schema.relationships)
+    assert COMPOSITE_LINK in links_printed(rebuilt)
     assert_labels_match(THROUGH_OFFERS, rebuilt)
+
+
+def test_a_copied_or_pickled_schema_keeps_the_link_of_two_columns(tmp_path):
+    import copy
+    import pickle
+
+    schema, _ = described('frames', tmp_path)
+    for kept in (
+        copy.copy(schema),
+        copy.deepcopy(schema),
+        pickle.loads(pickle.dumps(schema)),
+    ):
+        assert list(kept.relationships) == list(schema.relationships)
+        assert COMPOSITE_LINK in links_printed(kept)
+        assert_labels_match(THROUGH_OFFERS, kept)
 
 
 # --- labels through a table keyed by two columns ---------------------------
@@ -382,7 +445,7 @@ def test_labels_through_a_table_keyed_by_two_columns(route, query, tmp_path):
     assert_labels_match(query, schema)
 
 
-# --- a table keyed by two columns is a link's target -----------------------
+# --- a link to one column of a key of two ----------------------------------
 
 
 @pytest.mark.parametrize('route', ['frames', 'duckdb'])
@@ -418,68 +481,253 @@ def test_a_link_to_one_column_of_the_key_is_read_as_the_whole_key(
         'offers' in text and 'offer_id' in text and 'product_id' in text
         for text in said
     ), said
-    assert COMPOSITE_LINK in list(schema.relationships)
+    assert list(schema.relationships) == [OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS]
+    assert COMPOSITE_LINK in links_printed(schema)
+    assert_no_hidden_name(schema, said)
     assert_labels_match(THROUGH_OFFERS, schema)
+
+
+def test_a_link_to_one_column_of_the_key_without_the_other_is_a_value():
+    """`visits` holds an offer id and no product, so its link to
+    `offers.offer_id` goes through the table of the offer ids' values, as a
+    link to any column that is not a key does, with its warning."""
+    tables = {**frames(), 'visits': visits()}
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        schema = Schema.from_data(
+            tables,
+            primary_keys={**KEYS, 'visits': 'visit_id'},
+            time_columns={**TIMES, 'visits': 'seen'},
+            relationships=[
+                Relationship('visits', 'offer_id', 'offers', 'offer_id'),
+                Relationship('lines', 'offer_id', 'offers', 'offer_id'),
+                OFFERS_TO_PRODUCTS,
+                OFFERS_TO_SELLERS,
+            ],
+        )
+        PredictiveQuery(VISITS_PER_OFFER, schema).materialize(
+            indices=[0],
+            model=KumoRelational(),
+            anchor_time=_days(90),
+            context_anchor_time=ANCHOR,
+        )
+    said = [str(w.message) for w in caught]
+    labels = context_labels(VISITS_PER_OFFER, schema)
+    assert any('visits.offer_id' in text for text in said), said
+    assert_no_hidden_name(schema, said)
+    assert len(labels)
+    assert labels.label.tolist() == expected(labels, VISITS_PER_OFFER)
+    assert labels.label.any()
 
 
 # --- FOR EACH one column of a key of two -----------------------------------
 
 
 @pytest.mark.parametrize('route', ROUTES)
-def test_for_each_a_table_keyed_by_two_columns_is_refused_clearly(
-    route, tmp_path
-):
-    """No answer is the right one, so it is refused: the message names the
-    table and both of its key's columns, and none of the client's hidden
-    names. The schema itself is accepted."""
+def test_for_each_one_column_of_the_key_predicts_per_value(route, tmp_path):
+    """`FOR EACH offers.offer_id` names one column of the key: one
+    prediction per distinct offer id, each counting the lines of every
+    offer holding it."""
     schema, _ = described(route, tmp_path)
-    with pytest.raises(StructuredDataError) as error:
-        context_labels(FOR_EACH_OFFER, schema)
-    text = str(error.value)
-    assert 'offers' in text, text
-    assert 'offer_id' in text and 'product_id' in text, text
-    assert '__kumo' not in text, text
-    assert 'sampler' not in text.lower(), text
+    labels = context_labels(FOR_EACH_OFFER, schema)
+    assert set(labels.entity) <= set(range(OFFER_IDS))
+    assert len(set(labels.entity)) > 1
+    assert labels.label.tolist() == expected(labels, FOR_EACH_OFFER)
+    assert labels.label.any()
 
 
-# --- a declared key is never dropped without a word ------------------------
+# --- every part of a key folds exactly -------------------------------------
 
-FLOAT_KEY_DDL = (
-    'CREATE TABLE offers (offer_id BIGINT, price DOUBLE, '
-    'PRIMARY KEY (offer_id, price))',
-)
+#: A second key column of each type, with the values each product takes.
+PARTS = {
+    'float': ('DOUBLE', [0.1, 1.5, 2.25, -3.0]),
+    'date': (
+        'DATE',
+        [pd.Timestamp(f'2023-0{q + 1}-1{q}').date() for q in range(4)],
+    ),
+    'timestamp': (
+        'TIMESTAMP',
+        [
+            pd.Timestamp(f'2023-0{q + 1}-1{q} 0{q}:3{q}:1{q}.12345{q}')
+            for q in range(4)
+        ],
+    ),
+    'decimal': (
+        'DECIMAL(10, 2)',
+        [
+            __import__('decimal').Decimal(v)
+            for v in ('0.10', '1.50', '2.25', '-3.00')
+        ],
+    ),
+}
+
+
+def typed_frames(kind: str) -> dict[str, pd.DataFrame]:
+    """The fixture with `product_id` replaced, in `offers` and `lines`,
+    by `part`, a column of `kind` holding each product's value of it."""
+    values = PARTS[kind][1]
+    tables = frames()
+    del tables['products']
+    for name in ('offers', 'lines'):
+        frame = tables[name]
+        frame.insert(1, 'part', [values[q] for q in frame['product_id']])
+        tables[name] = frame.drop(columns=['product_id'])
+    return tables
+
+
+def typed_source(kind: str, tmp_path: Path) -> DuckDBSource:
+    sql = PARTS[kind][0]
+    connection = duckdb.connect(str(tmp_path / f'{kind}.duckdb'))
+    ddl = (
+        DDL[1],
+        f'CREATE TABLE offers (offer_id BIGINT, part {sql}, seller_id BIGINT, '
+        'price DOUBLE, listed TIMESTAMP, PRIMARY KEY (offer_id, part), '
+        'FOREIGN KEY (seller_id) REFERENCES sellers (seller_id))',
+        f'CREATE TABLE lines (line_id BIGINT PRIMARY KEY, offer_id BIGINT, '
+        f'part {sql}, qty BIGINT, sold TIMESTAMP, '
+        'FOREIGN KEY (offer_id, part) REFERENCES offers (offer_id, part))',
+    )
+    for statement in ddl:
+        connection.execute(statement)
+    for name, frame in typed_frames(kind).items():
+        connection.register('frame', pa.Table.from_pandas(frame))
+        connection.execute(f'INSERT INTO {name} BY NAME SELECT * FROM frame')
+        connection.unregister('frame')
+    return DuckDBSource(connection)
+
+
+def typed_expected(labels: pd.DataFrame, kind: str) -> list[float]:
+    tables = typed_frames(kind)
+    rows = tables['lines'].merge(
+        tables['offers'], on=['offer_id', 'part'], suffixes=('', '_offer')
+    )
+    answers = []
+    for entity, anchor in zip(labels.entity, labels.anchor, strict=True):
+        hits = rows[
+            (rows['seller_id'] == entity)
+            & (rows['sold'] > anchor)
+            & (rows['sold'] <= anchor + WINDOW)
+        ]
+        answers.append(float(len(hits)))
+    return answers
+
+
+@pytest.mark.parametrize('route', ['duckdb', 'frames'])
+@pytest.mark.parametrize('kind', sorted(PARTS))
+def test_every_part_of_a_key_folds_exactly(route, kind, tmp_path):
+    """A float, a date, a timestamp or a decimal with a fraction as one
+    part of the key: the key is kept, and lines reach their offers."""
+    keys = {'sellers': 'seller_id', 'offers': ['offer_id', 'part']}
+    keys['lines'] = 'line_id'
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        if route == 'frames':
+            schema = Schema.from_data(
+                typed_frames(kind), primary_keys=keys, time_columns=TIMES
+            )
+        else:
+            schema = Schema.from_source(
+                typed_source(kind, tmp_path), time_columns=TIMES
+            )
+    said = [str(w.message) for w in caught]
+    assert schema['offers'].primary_key == ('offer_id', 'part'), said
+    assert 'lines (offer_id, part) -> offers (offer_id, part)' in links_printed(
+        schema
+    ), said
+    labels = context_labels(THROUGH_OFFERS, schema)
+    assert len(labels)
+    assert labels.label.tolist() == typed_expected(labels, kind)
+    assert labels.label.any()
 
 
 @pytest.mark.parametrize('route', ['duckdb', 'sqlite'])
-@pytest.mark.parametrize('ddl', ['plain', 'float'])
-def test_a_declared_key_of_two_columns_is_kept_or_said(route, ddl, tmp_path):
-    """A key with a float among its columns cannot be folded; it is then
-    dropped with a warning naming the table and the key, never silently."""
-    statements = DDL if ddl == 'plain' else FLOAT_KEY_DDL
-    columns = KEY if ddl == 'plain' else ('offer_id', 'price')
-    if ddl == 'float':
-        build = {'duckdb': duckdb.connect, 'sqlite': sqlite3.connect}[route]
-        path = tmp_path / f'float.{route}'
-        connection = build(str(path))
-        connection.execute(statements[0].replace('DOUBLE', 'REAL'))
-        connection.execute(
-            'INSERT INTO offers VALUES (1, 1.5), (1, 2.5), (2, 1.5)'
-        )
-        connection.commit()
-        connection.close()
-        if route == 'duckdb':
-            source: Any = DuckDBSource(duckdb.connect(str(path)))
-        else:
-            dbapi = pytest.importorskip('adbc_driver_sqlite.dbapi')
-            source = SQLiteSource(dbapi.connect(str(path)))
+def test_a_declared_key_with_a_float_is_kept(route, tmp_path):
+    """A float among a key's columns folds by its value, as any key part
+    does: the key is kept, never dropped."""
+    build = {'duckdb': duckdb.connect, 'sqlite': sqlite3.connect}[route]
+    path = tmp_path / f'float.{route}'
+    connection = build(str(path))
+    connection.execute(
+        'CREATE TABLE offers (offer_id BIGINT, price REAL, '
+        'PRIMARY KEY (offer_id, price))'
+    )
+    connection.execute('INSERT INTO offers VALUES (1, 1.5), (1, 2.5), (2, 1.5)')
+    connection.commit()
+    connection.close()
+    if route == 'duckdb':
+        source: Any = DuckDBSource(duckdb.connect(str(path)))
     else:
-        source = SOURCES[route](tmp_path)
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
-        schema = Schema.from_source(source)
-    if schema['offers'].primary_key == columns:
-        return
-    said = [str(w.message) for w in caught]
-    assert any(
-        'offers' in text and all(c in text for c in columns) for text in said
-    ), (schema['offers'].primary_key, said)
+        dbapi = pytest.importorskip('adbc_driver_sqlite.dbapi')
+        source = SQLiteSource(dbapi.connect(str(path)))
+    schema = Schema.from_source(source)
+    assert schema['offers'].primary_key == ('offer_id', 'price')
+
+
+# --- the time column as one part of the key --------------------------------
+
+
+def snapshots() -> dict[str, pd.DataFrame]:
+    """Accounts in regions, one snapshot of each account every 20 days, and
+    events naming the snapshot they belong to by account and day."""
+    days = [-60, -40, -20, 0, 20, 40]
+    accounts = 6
+    snaps = pd.DataFrame(
+        [
+            (a, _days(d), (a + i) % 3, float(a * 10 + i))
+            for a in range(accounts)
+            for i, d in enumerate(days)
+        ],
+        columns=['account_id', 'snapshot_date', 'region_id', 'balance'],
+    )
+    events = pd.DataFrame(
+        {
+            'event_id': range(48),
+            'account_id': [i % accounts for i in range(48)],
+            'snapshot_date': [
+                _days(days[(i // accounts) % len(days)]) for i in range(48)
+            ],
+        }
+    )
+    events['ts'] = events['snapshot_date'] + pd.Timedelta(days=3)
+    regions = pd.DataFrame({'region_id': range(3), 'name': ['a', 'b', 'c']})
+    return {'regions': regions, 'snapshots': snaps, 'events': events}
+
+
+def test_the_time_column_can_be_one_part_of_the_key():
+    """`snapshots` is keyed by `(account_id, snapshot_date)`, whose second
+    column is also its time column: it orders the rows as ever, and events
+    reach the snapshot they name."""
+    query = 'PREDICT COUNT(events.*, 0, 30, days) FOR EACH regions.region_id'
+    tables = snapshots()
+    schema = Schema.from_data(
+        tables,
+        primary_keys={
+            'regions': 'region_id',
+            'snapshots': ['account_id', 'snapshot_date'],
+            'events': 'event_id',
+        },
+        time_columns={'snapshots': 'snapshot_date', 'events': 'ts'},
+    )
+    assert schema['snapshots'].primary_key == ('account_id', 'snapshot_date')
+    assert schema['snapshots'].time_column == 'snapshot_date'
+    assert (
+        'events (account_id, snapshot_date) -> '
+        'snapshots (account_id, snapshot_date)' in links_printed(schema)
+    )
+    labels = context_labels(query, schema)
+    rows = tables['events'].merge(
+        tables['snapshots'], on=['account_id', 'snapshot_date']
+    )
+    want = [
+        float(
+            (
+                (rows['region_id'] == entity)
+                & (rows['ts'] > anchor)
+                & (rows['ts'] <= anchor + WINDOW)
+            ).sum()
+        )
+        for entity, anchor in zip(labels.entity, labels.anchor, strict=True)
+    ]
+    assert len(labels)
+    assert labels.label.tolist() == want
+    assert any(want)

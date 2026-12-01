@@ -98,6 +98,8 @@ fn attachments_of(operation: &Operation) -> Attachments {
                 json(&QuerySchema {
                     tables: vec![],
                     links: vec![],
+                    composite_keys: Vec::new(),
+                    composite_links: Vec::new(),
                 }),
             ),
         ]),

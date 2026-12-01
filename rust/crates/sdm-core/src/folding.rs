@@ -1,0 +1,569 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+// All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! A run's reads of a table keyed, or linked, by several columns
+//! (`composite-keys.md`, point 4). The run's schema holds each such key as
+//! one hidden column ([`sdm_schema::fold::operational`]), which no source
+//! holds: every request naming one is asked of the provider with the key's
+//! columns in its place, and the rows it answers are folded back into it
+//! here, by `sdm-engine`'s one codec ([`sdm_engine::fold`]). Key sets of
+//! folded values are read back into their parts. So every provider, its
+//! dialect or a host's own, reads only columns it holds, through the
+//! requests it already answers, and the folded values never differ by how
+//! the rows were read.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use arrow_array::cast::AsArray;
+use arrow_array::{Array, ArrayRef, RecordBatch};
+use arrow_schema::{DataType, Field as ArrowField, Schema};
+use sdm_contract::data::{DataRequest, Filter, KeySet, Relation, SEED_KEY, TieBreak, TieTerm};
+use sdm_contract::ops::SourceDescription;
+use sdm_contract::{CoreError, Detail, Sentence};
+use sdm_schema::fold::Fold;
+
+use crate::run::{ArrowData, Asker, FetchResult, Reply, internal};
+
+/// One hidden column of a table: the key's columns it folds, each held as
+/// the exact text of numbers or not, and each part's type as the source
+/// holds it.
+#[derive(Debug, Clone)]
+struct Folded {
+    parts: Vec<String>,
+    exact: Vec<bool>,
+    types: Vec<DataType>,
+}
+
+/// The hidden columns of a run, by the source relation of their table.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Folds {
+    by_source: BTreeMap<Vec<String>, BTreeMap<String, Folded>>,
+}
+
+impl Folds {
+    /// The hidden columns of `folds`, each read off `description`, the
+    /// run's schema.
+    pub(crate) fn new(folds: &[Fold], description: &SourceDescription) -> Folds {
+        let mut out = Folds::default();
+        for fold in folds {
+            let Some(table) = description.tables.iter().find(|t| t.name == fold.table) else {
+                continue;
+            };
+            let column = |name: &str| table.columns.iter().find(|c| c.name == name);
+            let folded = Folded {
+                parts: fold.parts.clone(),
+                exact: fold
+                    .parts
+                    .iter()
+                    .map(|p| {
+                        column(p).is_some_and(|c| {
+                            c.exact_number.is_some() && c.received.to_arrow() == DataType::Utf8
+                        })
+                    })
+                    .collect(),
+                types: fold
+                    .parts
+                    .iter()
+                    .map(|p| column(p).map_or(DataType::Null, |c| c.received.to_arrow()))
+                    .collect(),
+            };
+            out.by_source
+                .entry(table.source.source.clone())
+                .or_default()
+                .insert(fold.column.clone(), folded);
+        }
+        out
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_source.is_empty()
+    }
+
+    fn of(&self, relation: &Relation) -> Option<&BTreeMap<String, Folded>> {
+        if relation.group.is_some() {
+            return None;
+        }
+        self.by_source.get(&relation.source)
+    }
+}
+
+fn unread(what: &str) -> CoreError {
+    CoreError::new(
+        Sentence::NotYetMaterialize,
+        "a key of several columns cannot be read in this request yet",
+    )
+    .with_field("operation", Detail::text("materialize"))
+    .with_field("rule", Detail::text(what.to_owned()))
+}
+
+/// `columns` with each hidden one replaced by its parts, each column once.
+fn expanded(columns: &[String], folds: &BTreeMap<String, Folded>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(columns.len());
+    for column in columns {
+        match folds.get(column) {
+            Some(folded) => {
+                for part in &folded.parts {
+                    if !out.contains(part) {
+                        out.push(part.clone());
+                    }
+                }
+            }
+            None => {
+                if !out.contains(column) {
+                    out.push(column.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn filters(given: &[Filter], folds: &BTreeMap<String, Folded>) -> Result<Vec<Filter>, CoreError> {
+    given.iter().map(|f| filter(f, folds)).collect()
+}
+
+fn filter(given: &Filter, folds: &BTreeMap<String, Folded>) -> Result<Filter, CoreError> {
+    Ok(match given {
+        Filter::NotNull { column } => match folds.get(column) {
+            // A folded key holds a value where every part does.
+            Some(folded) => Filter::AllOf {
+                filters: folded
+                    .parts
+                    .iter()
+                    .map(|part| Filter::NotNull {
+                        column: part.clone(),
+                    })
+                    .collect(),
+            },
+            None => given.clone(),
+        },
+        Filter::IsNull { column }
+        | Filter::Compare { column, .. }
+        | Filter::In { column, .. }
+        | Filter::HasRows { column, .. }
+            if folds.contains_key(column) =>
+        {
+            return Err(unread("composite_key_filter"));
+        }
+        Filter::KeyIn { columns, .. } if columns.iter().any(|c| folds.contains_key(c)) => {
+            return Err(unread("composite_key_filter"));
+        }
+        Filter::AnyOf { filters: inner } => Filter::AnyOf {
+            filters: filters(inner, folds)?,
+        },
+        Filter::AllOf { filters: inner } => Filter::AllOf {
+            filters: filters(inner, folds)?,
+        },
+        other => other.clone(),
+    })
+}
+
+fn order(given: &Option<TieBreak>, folds: &BTreeMap<String, Folded>) -> Option<TieBreak> {
+    given.as_ref().map(|tie| {
+        TieBreak(
+            tie.0
+                .iter()
+                .flat_map(|term| match folds.get(&term.column) {
+                    Some(folded) => folded
+                        .parts
+                        .iter()
+                        .zip(&folded.types)
+                        .map(|(part, data_type)| TieTerm {
+                            column: part.clone(),
+                            string_like: matches!(
+                                data_type,
+                                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                            ),
+                            as_timestamp: false,
+                            ..term.clone()
+                        })
+                        .collect::<Vec<_>>(),
+                    None => vec![term.clone()],
+                })
+                .collect(),
+        )
+    })
+}
+
+/// The key `key` names, as the provider reads it: a hidden column's parts
+/// in its place; and the hidden column it was, if it was one.
+fn key_of<'a>(key: &[String], folds: &'a BTreeMap<String, Folded>) -> Option<&'a Folded> {
+    match key {
+        [one] => folds.get(one),
+        _ => None,
+    }
+}
+
+/// How to fold a request's answer back: its columns as asked, each a
+/// hidden one or the answer's column at a place among those asked of the
+/// provider, after the columns the answer holds before them.
+#[derive(Debug, Clone)]
+pub(crate) struct Unfold {
+    outputs: Vec<(String, Option<Folded>)>,
+    asked: Vec<String>,
+}
+
+impl Unfold {
+    fn new(columns: &[String], asked: &[String], folds: &BTreeMap<String, Folded>) -> Unfold {
+        Unfold {
+            outputs: columns
+                .iter()
+                .map(|c| (c.clone(), folds.get(c).cloned()))
+                .collect(),
+            asked: asked.to_vec(),
+        }
+    }
+
+    /// `reply` with the folded columns in place of their parts.
+    pub(crate) fn apply(&self, reply: Reply) -> Reply {
+        match reply {
+            Reply::Fetch(FetchResult::Data(data)) => match self.data(data) {
+                Ok(data) => Reply::Fetch(FetchResult::Data(data)),
+                Err(error) => Reply::Fetch(FetchResult::Refused(error)),
+            },
+            other => other,
+        }
+    }
+
+    fn data(&self, data: ArrowData) -> Result<ArrowData, CoreError> {
+        let width = data.schema.fields().len();
+        let prefix = width
+            .checked_sub(self.asked.len())
+            .ok_or_else(|| internal("an answer holds fewer columns than were asked"))?;
+        let mut fields: Vec<Arc<ArrowField>> = data.schema.fields()[..prefix].to_vec();
+        for (name, folded) in &self.outputs {
+            match folded {
+                Some(_) => fields.push(Arc::new(ArrowField::new(name, DataType::Utf8, true))),
+                None => {
+                    let at = self.at(name)?;
+                    fields.push(Arc::clone(&data.schema.fields()[prefix + at]));
+                }
+            }
+        }
+        let schema = Arc::new(Schema::new(fields));
+        let mut batches = Vec::with_capacity(data.batches.len());
+        for batch in &data.batches {
+            let mut columns: Vec<ArrayRef> = batch.columns()[..prefix].to_vec();
+            for (name, folded) in &self.outputs {
+                match folded {
+                    Some(folded) => {
+                        let parts = folded
+                            .parts
+                            .iter()
+                            .map(|p| Ok(Arc::clone(batch.column(prefix + self.at(p)?))))
+                            .collect::<Result<Vec<_>, CoreError>>()?;
+                        let values =
+                            sdm_engine::fold::encode_arrays(&parts, &folded.parts, &folded.exact)?;
+                        columns.push(Arc::new(values));
+                    }
+                    None => columns.push(Arc::clone(batch.column(prefix + self.at(name)?))),
+                }
+            }
+            batches.push(
+                RecordBatch::try_new(Arc::clone(&schema), columns)
+                    .map_err(|_| internal("a folded answer does not build"))?,
+            );
+        }
+        Ok(ArrowData::new(schema, batches))
+    }
+
+    fn at(&self, name: &str) -> Result<usize, CoreError> {
+        self.asked
+            .iter()
+            .position(|c| c == name)
+            .ok_or_else(|| internal("a folded answer lacks a column it was asked"))
+    }
+}
+
+/// `seeds`, a key set of the hidden column's folded values, with the
+/// key's parts in its place: each read back and cast to the type the
+/// table holds it in, so the provider compares like with like.
+fn seeds(asker: &Asker, given: &KeySet, folded: &Folded) -> Result<KeySet, CoreError> {
+    let data = asker.taken(given.attachment)?;
+    let names = sdm_contract::data::seed_key_columns(folded.parts.len());
+    let schema = &data.schema;
+    let mut fields: Vec<Arc<ArrowField>> = Vec::new();
+    let mut batches = Vec::with_capacity(data.batches.len());
+    for (at, batch) in data.batches.iter().enumerate() {
+        let mut columns: Vec<ArrayRef> = Vec::new();
+        let mut these: Vec<Arc<ArrowField>> = Vec::new();
+        for (index, field) in schema.fields().iter().enumerate() {
+            if field.name() != SEED_KEY {
+                columns.push(Arc::clone(batch.column(index)));
+                these.push(Arc::clone(field));
+                continue;
+            }
+            let values = batch
+                .column(index)
+                .as_string_opt::<i32>()
+                .ok_or_else(|| internal("a folded key set is not text"))?;
+            let parts = sdm_engine::fold::decode(values, folded.parts.len())?;
+            for ((part, name), data_type) in parts.into_iter().zip(&names).zip(&folded.types) {
+                let part = if data_type == &DataType::Null || part.data_type() == data_type {
+                    part
+                } else {
+                    arrow_cast::cast(&part, data_type).unwrap_or(part)
+                };
+                these.push(Arc::new(ArrowField::new(
+                    name,
+                    part.data_type().clone(),
+                    true,
+                )));
+                columns.push(part);
+            }
+        }
+        if at == 0 {
+            fields = these.clone();
+        }
+        let schema = Arc::new(Schema::new(these));
+        batches.push(
+            RecordBatch::try_new(schema, columns)
+                .map_err(|_| internal("a folded key set does not build"))?,
+        );
+    }
+    let schema = Arc::new(Schema::new(fields));
+    let batch = if batches.is_empty() {
+        RecordBatch::new_empty(schema)
+    } else {
+        arrow_select::concat::concat_batches(&batches[0].schema(), &batches)
+            .map_err(|_| internal("a folded key set does not join"))?
+    };
+    crate::materialize::key_set(asker, batch)
+}
+
+/// `request` as the provider is asked it, and how to fold its answer back;
+/// none where it names no hidden column.
+pub(crate) fn rewrite(
+    asker: &Asker,
+    folds: &Folds,
+    request: &DataRequest,
+) -> Result<Option<(DataRequest, Option<Unfold>)>, CoreError> {
+    let named = |relation: &Relation| folds.of(relation).filter(|f| !f.is_empty());
+    Ok(Some(match request {
+        DataRequest::Scan {
+            table,
+            columns,
+            filters: given,
+            limit,
+        } => {
+            let Some(f) = named(table) else {
+                return Ok(None);
+            };
+            let asked = expanded(columns, f);
+            (
+                DataRequest::Scan {
+                    table: table.clone(),
+                    columns: asked.clone(),
+                    filters: filters(given, f)?,
+                    limit: *limit,
+                },
+                Some(Unfold::new(columns, &asked, f)),
+            )
+        }
+        DataRequest::Preview {
+            table,
+            columns,
+            limit,
+        } => {
+            let Some(f) = named(table) else {
+                return Ok(None);
+            };
+            let asked = expanded(columns, f);
+            (
+                DataRequest::Preview {
+                    table: table.clone(),
+                    columns: asked.clone(),
+                    limit: *limit,
+                },
+                Some(Unfold::new(columns, &asked, f)),
+            )
+        }
+        DataRequest::CountRows {
+            table,
+            filters: given,
+        } => {
+            let Some(f) = named(table) else {
+                return Ok(None);
+            };
+            (
+                DataRequest::CountRows {
+                    table: table.clone(),
+                    filters: filters(given, f)?,
+                },
+                None,
+            )
+        }
+        DataRequest::KeyCounts { keys } => {
+            if !keys.iter().any(|k| named(&k.table).is_some()) {
+                return Ok(None);
+            }
+            let keys = keys
+                .iter()
+                .map(|k| {
+                    let mut k = k.clone();
+                    if let Some(f) = named(&k.table) {
+                        k.columns = expanded(&k.columns, f);
+                    }
+                    k
+                })
+                .collect();
+            (DataRequest::KeyCounts { keys }, None)
+        }
+        DataRequest::RepeatedKey { table, key } => {
+            let Some(f) = named(table) else {
+                return Ok(None);
+            };
+            let asked = expanded(key, f);
+            (
+                DataRequest::RepeatedKey {
+                    table: table.clone(),
+                    key: asked.clone(),
+                },
+                Some(Unfold::new(key, &asked, f)),
+            )
+        }
+        DataRequest::SampleEntities {
+            table,
+            key,
+            n,
+            seed,
+            columns,
+            filters: given,
+            key_dtype,
+            rows,
+        } => {
+            let Some(f) = named(table) else {
+                return Ok(None);
+            };
+            let asked = expanded(columns, f);
+            let folded_key = key_of(key, f).is_some();
+            (
+                DataRequest::SampleEntities {
+                    table: table.clone(),
+                    key: expanded(key, f),
+                    n: *n,
+                    seed: seed.clone(),
+                    columns: asked.clone(),
+                    filters: filters(given, f)?,
+                    key_dtype: if folded_key { None } else { *key_dtype },
+                    rows: *rows,
+                },
+                Some(Unfold::new(columns, &asked, f)),
+            )
+        }
+        DataRequest::Neighbors {
+            table,
+            key,
+            columns,
+            seeds: given,
+            window,
+            per_seed,
+            order: tie,
+        } => {
+            let Some(f) = named(table) else {
+                return Ok(None);
+            };
+            let asked = expanded(columns, f);
+            let keyed = match key_of(key, f) {
+                Some(folded) => seeds(asker, given, folded)?,
+                None => given.clone(),
+            };
+            (
+                DataRequest::Neighbors {
+                    table: table.clone(),
+                    key: expanded(key, f),
+                    columns: asked.clone(),
+                    seeds: keyed,
+                    window: window.clone(),
+                    per_seed: per_seed.clone(),
+                    order: order(tie, f),
+                },
+                Some(Unfold::new(columns, &asked, f)),
+            )
+        }
+        DataRequest::Lookup {
+            table,
+            key,
+            columns,
+            seeds: given,
+        } => {
+            let Some(f) = named(table) else {
+                return Ok(None);
+            };
+            let asked = expanded(columns, f);
+            let keyed = match key_of(key, f) {
+                Some(folded) => seeds(asker, given, folded)?,
+                None => given.clone(),
+            };
+            (
+                DataRequest::Lookup {
+                    table: table.clone(),
+                    key: expanded(key, f),
+                    columns: asked.clone(),
+                    seeds: keyed,
+                },
+                Some(Unfold::new(columns, &asked, f)),
+            )
+        }
+        DataRequest::Describe { .. }
+        | DataRequest::TimeBounds { .. }
+        | DataRequest::ColumnRanges { .. } => return Ok(None),
+    }))
+}
+
+/// Whether a folded answer column's values are what `parts` fold to; for
+/// tests of the module.
+#[cfg(test)]
+fn texts(array: &ArrayRef) -> Vec<Option<String>> {
+    array
+        .as_string::<i32>()
+        .iter()
+        .map(|v| v.map(str::to_owned))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::Int64Array;
+
+    #[test]
+    fn an_answer_is_folded_back_in_the_order_asked() {
+        let folded = Folded {
+            parts: vec!["a".into(), "b".into()],
+            exact: vec![false, false],
+            types: vec![DataType::Int64, DataType::Int64],
+        };
+        let folds = BTreeMap::from([("h".to_owned(), folded)]);
+        let columns = vec!["x".to_owned(), "h".to_owned()];
+        let asked = expanded(&columns, &folds);
+        assert_eq!(asked, vec!["x", "a", "b"]);
+        let unfold = Unfold::new(&columns, &asked, &folds);
+        let schema = Arc::new(Schema::new(vec![
+            ArrowField::new("batch", DataType::Int64, false),
+            ArrowField::new("x", DataType::Int64, true),
+            ArrowField::new("a", DataType::Int64, true),
+            ArrowField::new("b", DataType::Int64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![0, 1])),
+                Arc::new(Int64Array::from(vec![10, 11])),
+                Arc::new(Int64Array::from(vec![Some(1), None])),
+                Arc::new(Int64Array::from(vec![2, 3])),
+            ],
+        )
+        .unwrap();
+        let data = unfold.data(ArrowData::new(schema, vec![batch])).unwrap();
+        let out = &data.batches[0];
+        assert_eq!(out.num_columns(), 3);
+        assert_eq!(out.schema().field(2).name(), "h");
+        assert_eq!(
+            texts(out.column(2)),
+            vec![Some("i1\u{1f}i2".to_owned()), None]
+        );
+    }
+}

@@ -1044,16 +1044,6 @@ fn lookup_retains_typed_seed_attachment_and_field_order() {
                     },
                 ),
             );
-            if supplied.columns.len() == 3 && matches!(dialect, "databricks" | "snowflake") {
-                // Warehouse seed transport currently admits one key only.
-                let error = planned.unwrap_err();
-                assert_eq!(error.code, sdm_contract::ErrorCode::UnsupportedRequest);
-                assert_eq!(
-                    serde_json::to_value(&error).unwrap()["fields"]["field"],
-                    json!({"t": "utf8", "v": "key"})
-                );
-                continue;
-            }
             let SqlPlan { statements, .. } = planned.unwrap();
             let bound: Vec<_> = statements
                 .iter()

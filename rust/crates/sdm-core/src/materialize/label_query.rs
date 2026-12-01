@@ -141,9 +141,16 @@ pub(crate) async fn extract(
         sdm_schema::assemble::mark_keys(&mut inputs.description);
     }
     kept_checks(&inputs.description)?;
+    // Each key of several columns folded into one hidden column, which
+    // every read of a source folds alike (`composite-keys.md`).
+    let folded = sdm_schema::fold::operational(&inputs.description);
     if frames.is_none() {
-        refuse_composite_keys(&inputs.description)?;
+        asker.fold(crate::folding::Folds::new(
+            &folded.folds,
+            &folded.description,
+        ));
     }
+    inputs.description = folded.description;
     let graph = match &frames {
         Some(frame) => frame.graph(),
         None => Graph::new(&inputs.description)?,

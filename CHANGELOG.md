@@ -37,6 +37,16 @@ these packages. The three Python distributions share one version.
   Where the query reads nothing through the link, or a table it aggregates does not reach `orders`, the link is set aside with a `ROUTE_CHOSEN` warning, and the query is answered as for `FOR EACH addresses.address_id`; only a table that reaches neither is refused.
   A primary key that is also a link keeps its meaning.
   Where routes are chosen among and differ at their last link, the warning now offers `FOR EACH <table>.<link column>` for another last link, never the one followed; where they share it, the warning says naming a link cannot choose, and to leave the unwanted links out of the schema for the request.
+- **Keys of several columns.**
+  A primary key of several columns, and a foreign key of several column pairs referring to one, are now kept and followed, where 1.0 dropped such a key at describe or refused it at materialize.
+  DuckDB, SQLite, Postgres, Databricks and Snowflake catalogs, a caller's own source and frames in memory are read alike; Databricks now reads every key and foreign key whole, pairing foreign key columns by their place in the referenced key.
+  A link between keys of several columns is kept privately and never listed in `Schema.relationships`, which still holds links of one column only; `link_report()` and `print_links()` show it by its real columns, such as `lines (offer_id, product_id) -> offers (offer_id, product_id)`, and building the schema says so in one `COMPOSITE_LINKS` warning.
+  Such a link survives copying and pickling, compares in Java's `Schema.equals`, and is found again by the columns' names when a schema is rebuilt from its tables and relationships or a key of several columns is set; a declared link whose columns are named differently is lost in such a rebuild.
+  Every part of a key folds exactly by its value, including floats, dates, timestamps and decimals, and the time column may be one part of a key of several columns; a key of only the time column is still refused.
+  A row missing any part of its key is dropped, and a foreign key missing any part links nothing.
+  A link given to one column of such a key, from a table holding the key's other columns by name, is read as the link of the whole key with a warning; otherwise it goes through the table of that column's values.
+  `FOR EACH offers.offer_id`, naming one column of the key, predicts once per distinct `offer_id`.
+  A pair of columns whose values cannot match leaves the link out with a warning; a foreign key of several columns to columns other than the referenced table's primary key is left out with a warning.
 - **One prediction per distinct value of a column.**
   `FOR EACH customers.city`, where `city` is neither the key of `customers` nor a link, now predicts once per distinct non-null value of the column, where 1.0 refused it.
   Each value's members are the rows holding it, and a target reached through them is aggregated per value: `PREDICT SUM(transactions.amount, 0, 30, days) FOR EACH customers.city` adds up the transactions of each city's customers.

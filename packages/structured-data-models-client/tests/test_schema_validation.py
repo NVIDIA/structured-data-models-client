@@ -321,17 +321,20 @@ def test_a_relationship_joining_incomparable_types_is_refused():
     assert 'cannot match' in str(error.value)
 
 
-def test_a_relationship_into_a_composite_key_is_refused():
-    """An engine edge joins one column to one key; a pair is not expressible."""
+def test_a_relationship_into_one_column_of_a_composite_key_is_a_value_link():
+    """A link to one column of a key of several, from a table that does not
+    hold the key's other columns, goes through the table of that column's
+    values, as a link to any column that is not a key does
+    (``composite-keys.md``, point 7)."""
     frame = pd.DataFrame({'a': [1, 1, 2], 'b': [1, 2, 1], 'v': [1.0, 2.0, 3.0]})
     child = pd.DataFrame({'child_id': [1, 2], 'a': [1, 2]})
-    with pytest.raises(StructuredDataError) as error:
-        Schema.from_data(
-            {'t': frame, 'c': child},
-            primary_keys={'t': ['a', 'b'], 'c': 'child_id'},
-            relationships=[Relationship('c', 'a', 't', 'a')],
-        )
-    assert 'composite key' in str(error.value)
+    link = Relationship('c', 'a', 't', 'a')
+    schema = Schema.from_data(
+        {'t': frame, 'c': child},
+        primary_keys={'t': ['a', 'b'], 'c': 'child_id'},
+        relationships=[link],
+    )
+    assert list(schema.relationships) == [link]
 
 
 def test_a_key_column_that_cannot_identify_a_row_is_refused():

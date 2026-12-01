@@ -81,6 +81,8 @@ fn users() -> QuerySchema {
             end_time_column: None,
         }],
         links: vec![],
+        composite_keys: Vec::new(),
+        composite_links: Vec::new(),
     }
 }
 

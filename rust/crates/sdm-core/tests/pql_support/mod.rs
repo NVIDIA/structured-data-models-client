@@ -144,6 +144,8 @@ pub fn schema(name: &str) -> QuerySchema {
                     ("reviews", "product_id"),
                 ]),
             ],
+            composite_keys: Vec::new(),
+            composite_links: Vec::new(),
         },
         "schema-2" => QuerySchema {
             tables: vec![
@@ -172,6 +174,8 @@ pub fn schema(name: &str) -> QuerySchema {
                 ("Customers", "Customer ID"),
                 ("Order Lines", "Customer ID"),
             ])],
+            composite_keys: Vec::new(),
+            composite_links: Vec::new(),
         },
         "schema-3" => QuerySchema {
             tables: vec![table(
@@ -187,6 +191,8 @@ pub fn schema(name: &str) -> QuerySchema {
                 ],
             )],
             links: vec![],
+            composite_keys: Vec::new(),
+            composite_links: Vec::new(),
         },
         "schema-4" => QuerySchema {
             tables: vec![
@@ -213,6 +219,8 @@ pub fn schema(name: &str) -> QuerySchema {
                 link(&[("people", "person_id"), ("trips", "rider_id")]),
                 link(&[("people", "person_id"), ("trips", "driver_id")]),
             ],
+            composite_keys: Vec::new(),
+            composite_links: Vec::new(),
         },
         "schema-5" => QuerySchema {
             tables: vec![
@@ -252,6 +260,8 @@ pub fn schema(name: &str) -> QuerySchema {
                 link(&[("customers", "customer_id"), ("orders", "customer_id")]),
                 link(&[("items", "order_id"), ("orders", "order_id")]),
             ],
+            composite_keys: Vec::new(),
+            composite_links: Vec::new(),
         },
         "schema-6" => QuerySchema {
             tables: vec![table(
@@ -269,6 +279,8 @@ pub fn schema(name: &str) -> QuerySchema {
                 ("employees", "employee_id"),
                 ("employees", "manager_id"),
             ])],
+            composite_keys: Vec::new(),
+            composite_links: Vec::new(),
         },
         "schema-7" => QuerySchema {
             tables: vec![
@@ -305,6 +317,8 @@ pub fn schema(name: &str) -> QuerySchema {
                 link(&[("likes", "member_id"), ("members", "member_id")]),
                 link(&[("items", "item_id"), ("likes", "item_id")]),
             ],
+            composite_keys: Vec::new(),
+            composite_links: Vec::new(),
         },
         _ => panic!("unknown test schema {name}"),
     }

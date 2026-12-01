@@ -49,7 +49,6 @@ COMMITTED = (
     'empty.indices',
     'key.uint64-above-int64-max',
     'rank.entities-by-candidates.at',
-    'rule.composite-key-given',
     'sample.anchor-entity.context-time',
     'sample.anchor-entity.no-time-column',
     'sample.anchor-entity.temporal',

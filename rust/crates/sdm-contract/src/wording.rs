@@ -1193,6 +1193,18 @@ pub fn template(sentence: Sentence) -> Template {
         S::RouteLinkNotFollowed => said(
             r#"The entity names the link {link}, from table '{linking}' to table '{entity}', and table '{aggregated}' reaches no row of '{linking}' by a route of foreign keys, so the link is not followed: the labels follow a route from '{aggregated}' to '{entity}', as for FOR EACH {entity}.{key}."#,
         ),
+        S::CompositeLinksRead => said(
+            r#"Read {links!a} as link(s) between keys of several columns. A query follows each through all of its columns together; the schema's relationships list links of one column only, so these are not among them."#,
+        ),
+        S::CompositeLinkWhole => said(
+            r#"{source_table}.{source_column} -> {target_table}.{target_column} names one column of the primary key of {target_table!r}, which is {key!l}. {source_table!r} holds every column of that key by name, so the link is read as the whole key: {link}."#,
+        ),
+        S::CompositeLinkTypes => said(
+            r#"{link} is left out: {source_table}.{source_column} holds {source_dtype!r} where {target_table}.{target_column} holds {target_dtype!r}, which cannot match. Store the two as one type if they are the same identifier."#,
+        ),
+        S::CompositeLinkNotTheKey => said(
+            r#"{link} is left out: it refers to {columns!l} of {target_table!r}, and the primary key of {target_table!r} is {key!l}. A link of several columns joins to the whole primary key; make those columns the primary key of {target_table!r} to keep it."#,
+        ),
         S::ValuesReadAsNow => said(
             r#"{column} is read as it is now, so a row whose value changed counts toward its new value at every past date."#,
         ),

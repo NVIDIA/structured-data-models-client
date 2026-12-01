@@ -39,6 +39,9 @@ pub fn retain(schema: &SourceDescription, state: &mut SchemaInference) {
             });
         }
     }
+    // A composite link whose table, column or referenced key is gone goes
+    // with it (`composite-keys.md`).
+    state.composite_links = crate::fold::retained(&schema.tables, &state.composite_links);
     // Follow schema ordering, including idempotent edits and reordered relationships.
     state
         .links
@@ -72,7 +75,7 @@ pub fn settle(schema: &mut SourceDescription, state: &SchemaInference) {
                 choice.column.clone()
             };
             if chosen.as_ref().is_some_and(|c| {
-                table.primary_key.contains(c) || table.end_time_column.as_ref() == Some(c)
+                table.primary_key == [c.clone()] || table.end_time_column.as_ref() == Some(c)
             }) {
                 continue;
             }
@@ -119,6 +122,14 @@ pub fn infer(
             schema.links.push(link.clone());
             state.links.push(LinkOrigin { link, origin });
         }
+        // The composite links by name too, each joining as it stands.
+        for link in crate::fold::links_by_name(&schema.tables) {
+            if let Ok(kept) = crate::fold::settled(&schema.tables, &link)
+                && !state.composite_links.contains(&kept)
+            {
+                state.composite_links.push(kept);
+            }
+        }
     } else {
         for table in &mut schema.tables {
             if state.unknown_tables.contains(&table.name) {
@@ -134,7 +145,9 @@ pub fn infer(
             if table.primary_key.is_empty()
                 && !state.key_declared.contains(&table.name)
                 && !fresh.primary_key.iter().any(|key| {
-                    table.time_column.as_ref() == Some(key)
+                    // A key of several columns may hold the time column
+                    // (`composite-keys.md`, point 9).
+                    (fresh.primary_key.len() == 1 && table.time_column.as_ref() == Some(key))
                         || table.end_time_column.as_ref() == Some(key)
                 })
                 && fresh
