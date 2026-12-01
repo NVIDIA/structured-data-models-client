@@ -35,3 +35,5 @@ On the source path, the start seed is left out and `by_time` is asked for an upp
 `lag.rs` keeps a plain start, unwrapped with a named internal error, since only targets reach it.
 The chain branch from the chain-of-links fix re-maps an optional start the same way as a present one; add a chain case to the tests.
 The target's own `-INF` refusal stays.
+
+`choosing_checks` and `written` in `pushdown.rs` pass the open start through every `AND`, `OR` and `NOT` branch (from `mixed-entity-filter.md`; its tests are part of this fix).
