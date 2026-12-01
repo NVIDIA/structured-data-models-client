@@ -35,12 +35,16 @@ No public API change in Python or Java.
    - `fetched` is keyed by route, not by table name.
 4. **Providers:** no change. A one-statement pushed-down join for warehouses is a later optimisation, only if key lists between steps prove too large.
 
-5. **Routes that meet at a shared parent** (stage two, after the upward-only route lands):
-   - The case: `B.customer_id → customers` and `transactions.customer_id → customers`, then `PREDICT SUM(transactions.amount, 0, 30, days) FOR EACH B.id`. No upward route joins transactions to B; both point up at customers.
-   - Rule: a route may go up from the aggregated table to a shared parent P, and up from the entity to the same P. The label for an entity row is the aggregate over the target rows whose ancestor at P equals the entity row's ancestor at P. Each entity row has exactly one P, so nothing is counted twice within one label. A target row may count toward several entity rows, for example two cards of one customer, which is the intended meaning.
-   - Precedence: a route that goes only upward always beats one that meets at a shared parent. Shared-parent routes are considered only when no upward route exists, and then the tie rules in point 1 apply.
-   - Whenever a shared-parent route is used, a warning names P and says what each label counts, for example "each B row counts the transactions of its customer". The tie warning, when there is one, also lists the alternatives.
-   - Labels: from the entity keys, follow the entity's upward steps to P, then P's downward steps to the target table, using the same unwindowed steps as point 3, with the window on the target table only. The validated query carries both segments.
+5. **Routes that meet at a shared parent** (stage two, after the upward-only route lands). Reviewed; findings folded in.
+   - **The case:** `B.customer_id → customers` and `transactions.customer_id → customers`, then `PREDICT SUM(transactions.amount, 0, 30, days) FOR EACH B.id`. No upward route joins transactions to B; both point up at customers (P).
+   - **Limit:** the entity reaches P in exactly one link, P is the nearest shared parent, and the target side stays within the hop limit. Anything else is refused as today. This keeps tables that merely share a distant parent, such as `countries`, from being joined.
+   - **Precedence:** a route that goes only upward always beats a shared-parent route. Among shared-parent routes the tie rules in point 1 apply. "Fewest links" counts the whole route, and the alphabetical rule reads the target side and then the entity side.
+   - **Meaning:** an entity row's label is the aggregate over the target rows whose ancestor at P is the entity row's P. A target row may count toward several entity rows, for example two cards of one customer, which is the intended meaning. The entity row's own time column does not limit the label; the window applies only to the target table.
+   - **Null or dangling link from the entity to P:** that entity row gets no label (not 0). The warning counts such rows. Both the source path and the in-memory path behave this way.
+   - **Warning:** always emitted. It names P and what each label counts, for example "each B row counts the transactions of its customer". It never suggests `FOR EACH B.customer_id`, because that would change the entity.
+   - **Labels:** walk up from the entity keys to their distinct P keys. Walk down once from those P keys to the target table, with the window on the target table. Copy each P's total to every entity row under it. The upward walk is a new step in both the source and in-memory paths.
+   - **Format:** the validated query carries the entity-side link as its own field, separate from the target-side route (internal format version 4).
+   - **Changelog:** adding a direct link later, such as `transactions.card_id`, switches the label to the upward route. Say so.
 
 ## Behaviour
 
@@ -62,6 +66,8 @@ No public API change in Python or Java.
   - one DuckDB source-path test.
 - Shared parent (stage two), in Python and Java:
   - B points at customers, and transactions point at customers: labels per B row match a direct computation, and a warning names customers;
+  - a B row with a null or dangling customer gets no label, and is counted in the warning;
+  - tables that share only a distant parent (two or more links from the entity): still refused;
   - two B rows with the same customer both get that customer's total;
   - an upward route and a shared-parent route both exist: the upward one is used;
   - no route at all: still refused.
