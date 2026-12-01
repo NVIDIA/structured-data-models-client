@@ -1,6 +1,6 @@
 # Aggregation along a chain of links
 
-Status: reviewed, approved with changes (folded in below). Not yet implemented.
+Status: reviewed, approved with changes (folded in below). Tie handling changed by owner decision: warn, do not refuse.
 
 ## Problem
 
@@ -14,10 +14,10 @@ Failing tests: `test_aggregation_along_a_chain.py` and `AggregationAlongAChainTe
 
 No public API change in Python or Java.
 
-1. **The unique shortest route, or refuse.**
+1. **A deterministic route, with a warning when there is a choice.**
    - Routes are enumerated link by link (foreign-key columns, not just tables), child to parent only, within the client's hop limit.
-   - Accept when exactly one route has the fewest links, and use it. Longer routes are ignored, as 2.0 already does today when a direct link exists alongside a longer route (orders → territories alongside orders → customers → territories). This matches the prototype.
-   - Refuse when two or more routes tie at the fewest links, and name each route by its link columns. A caller who means one of them can name its last link (`FOR EACH orders.territory_id`), as in `ambiguous-links.md`.
+   - Pick the route with the fewest links. Among routes of equal length, pick the alphabetically first by its link names (`table.fk_column`, in order). This is never declaration or internal order, so the same schema always gives the same answer.
+   - When more than one route exists, warn rather than refuse. The warning names the chosen route, lists every route found (capped at 10, with "and N more"), and says that `FOR EACH <table>.<link column>` chooses the last link (see `ambiguous-links.md`). It uses the client's existing warning channel in Python and Java, with the routes as structured data where that channel allows.
    - Child to parent only, so each aggregated row reaches at most one entity per example.
 2. **The validator computes the route once, and the labels read it** (`sdm-pql/src/validator/join.rs`, `sdm-contract/src/pql.rs`):
    - The validated query carries the route as an ordered list of links, in place of the single join key.
@@ -38,7 +38,7 @@ No public API change in Python or Java.
 - **An entity that reaches no rows:** 0 for SUM and COUNT, no label for AVG, MIN and MAX, as with one link.
 - **Filters:** filters inside the aggregation stay on the aggregated table.
 - **Still refused for chains, with a clear message:** list-valued targets and the label-only operation.
-- **Error message:** the old "an aggregation joins on one key" message is replaced by the route messages above.
+- **Messages:** the old "an aggregation joins on one key" refusal goes away; a target with no route at all is still refused.
 - **Change against 1.0,** which refuses these queries: record it in the changelog.
 
 ## Tests
@@ -47,7 +47,7 @@ No public API change in Python or Java.
 - Add:
   - AVG, MIN and MAX with an entity that reaches no rows;
   - a longer alternative route exists, and the shortest is used;
-  - a hop with two foreign keys (refused, naming both link columns);
+  - a tie (the alphabetically first route is used, and a warning lists both), including a hop with two foreign keys;
   - one DuckDB source-path test.
 - Update the one-link refusal tests in `test_aggregation_join_paths.py`.
 - End to end on AdventureWorks against a local NIM: line sales per territory and per subcategory. The labels must match a direct computation.

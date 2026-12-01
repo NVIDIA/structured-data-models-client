@@ -24,11 +24,11 @@ No API change: no new grammar, options, error types or tables.
 
 1. **One route: follow it.** When exactly one shortest route of child-to-parent links joins the target table to the entity, use it. This is shared with the chain-of-links fix.
 2. **Name the link as the entity.** `FOR EACH orders.ShipToAddressID` means the `addresses` rows reached through that link. The entity table is `addresses`, and the labels follow that link and no other. Both links stay in the graph. The same works for self-links, such as `FOR EACH employees.manager_id`.
-3. **Otherwise refuse, in a form an agent can act on.** Keep the `INVALID_REQUEST` code. The message is one sentence that names every candidate, and gives the `FOR EACH <table>.<link column>` form to use. `details` lists the routes as data, which Python's `StructuredDataError.details` and Java's `StructuredDataException.details()` already carry.
+3. **Otherwise pick deterministically and warn.** Use the same rule as `aggregation-along-a-chain.md`: fewest links first, then the alphabetically first by link names. The warning names the link used, lists every candidate (capped at 10), and gives the `FOR EACH <table>.<link column>` form that chooses one. It goes through the existing warning channel, with the candidates as structured data where that channel allows. No refusal, so an agent-built query always runs, and the agent can rerun with the named link if the choice was wrong.
 
 ## Not doing
 
-- Union of links, or picking one automatically.
+- Union of links. Picking a link silently, without a warning.
 - Role tables (copies of a table, one per link): they are slow to build, they add tables the user never defined, and they multiply with each extra link.
 - A per-request option naming the route: it would be an API change.
 
@@ -36,12 +36,12 @@ No API change: no new grammar, options, error types or tables.
 
 - An order whose bill-to and ship-to are equal counts once under either link.
 - A null link value means that row reaches no entity. Report the count of such rows, never drop them silently.
-- Routes are capped by the client's existing six-hop limit, so the list in `details` stays small.
+- Routes are capped by the client's existing six-hop limit, so the list in the warning stays small.
 - Fix the latent bug while here: `fetched` is keyed by table name and must be keyed by (table, link).
 
 ## Tests
 
-- Two links: refused, with every candidate named in both the message and `details`, in Python and Java.
+- Two links: the alphabetically first is used, and a warning names both, in Python and Java.
 - `FOR EACH orders.ShipToAddressID` and `FOR EACH orders.BillToAddressID`: labels match a direct computation for each link.
 - A self-link and a four-link table.
-- A two-hop route with ambiguity at the first hop: refused, listing both routes.
+- A two-hop route with ambiguity at the first hop: deterministic pick, and a warning listing both routes.
