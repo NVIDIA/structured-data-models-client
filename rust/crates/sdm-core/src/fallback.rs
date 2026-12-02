@@ -192,10 +192,18 @@ impl Held<'_> {
         {
             return Ok(());
         }
+        let capabilities = self.asker.capabilities()?;
         if matches!(
-            self.asker.capabilities()?.fallback_text_order,
+            capabilities.fallback_text_order,
             Some(sdm_contract::data::FallbackTextOrder::BinaryUtf8)
         ) {
+            return Ok(());
+        }
+        // The fallback compares text by its bytes. Only a source that
+        // compares text itself, in a request it answers, can compare it
+        // otherwise; one answering none leaves every comparison of the run
+        // to the core, so there is no other order to agree with.
+        if !capabilities.optional.iter().copied().any(compares_text) {
             return Ok(());
         }
         let compared: Vec<&str> = match self.request {
@@ -237,7 +245,8 @@ impl Held<'_> {
         }
         for field in batch.schema().fields() {
             if compared.contains(&field.name().as_str()) && holds_text(field.data_type()) {
-                return Err(refused(
+                return Err(not_kept(
+                    Sentence::FallbackTextOrder,
                     self.request,
                     "fallback_text_order",
                     "fallback text comparisons require declared binary UTF-8 equality and ordering",
@@ -1001,6 +1010,22 @@ fn not_kept(sentence: Sentence, request: &DataRequest, field: &str, message: &st
     CoreError::new(sentence, message)
         .with_field("request", Detail::text(request.name()))
         .with_field("field", Detail::text(field))
+}
+
+/// Whether a source answering `request` itself compares text in it, for
+/// equality or order: every optional request but a preview, a count of
+/// rows and the bounds of a time.
+fn compares_text(request: sdm_contract::data::OptionalRequest) -> bool {
+    use sdm_contract::data::OptionalRequest as R;
+    match request {
+        R::Preview | R::CountRows | R::TimeBounds => false,
+        R::KeyCounts
+        | R::ColumnRanges
+        | R::RepeatedKey
+        | R::SampleEntities
+        | R::Neighbors
+        | R::Lookup => true,
+    }
 }
 
 /// The refusal of a column the fallback does not order, naming the

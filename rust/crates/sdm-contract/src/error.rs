@@ -965,6 +965,7 @@ sentences! {
     FallbackNoColumn = "fallback_no_column", E::UnsupportedRequest, rule "fallback";
     FallbackSeedTypes = "fallback_seed_types", E::UnsupportedRequest, rule "fallback";
     FallbackExpression = "fallback_sql_expression", E::UnsupportedRequest, rule "fallback";
+    FallbackTextOrder = "fallback_text_order", E::UnsupportedRequest, rule "fallback";
     HostClockNotUtc = "host_clock_not_utc", E::InvalidRequest;
     StateVersion = "state_version", E::InvalidRequest;
     StateUnread = "state_unread", E::InvalidRequest;

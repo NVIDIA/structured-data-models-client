@@ -16569,6 +16569,7 @@
         "fallback_no_column",
         "fallback_seed_types",
         "fallback_sql_expression",
+        "fallback_text_order",
         "host_clock_not_utc",
         "state_version",
         "state_unread",

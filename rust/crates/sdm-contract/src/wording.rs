@@ -796,6 +796,9 @@ pub fn template(sentence: Sentence) -> Template {
         S::FallbackExpression => said(
             r#"the in-memory fallback does not execute caller-authored SQL expressions in {field} of a {request} request"#,
         ),
+        S::FallbackTextOrder => said(
+            r#"the in-memory fallback of this data source compares the text of a {request} request by its bytes, and the source, which compares text itself in a request it answers, does not declare that it compares text the same way: declare fallback_text_order binary_utf8, or answer the {request} request too"#,
+        ),
         S::HostClockNotUtc => said(r#"the host's clock must be a timestamp in UTC"#),
         S::StateVersion => said(
             r#"the request's state is of version {version}, and this client reads version {reads}: materialize the request again with this client to predict it"#,

@@ -925,23 +925,32 @@ fn a_range_budget_refusal_can_recover_with_preview_in_the_same_run() {
 }
 
 #[test]
-fn text_comparisons_require_compatible_declared_collation_but_preview_does_not() {
+fn text_comparisons_need_a_declared_order_only_where_the_source_compares_text_itself() {
+    let repeated = || DataRequest::RepeatedKey {
+        table: "events".into(),
+        key: vec!["v".into()],
+    };
+    // A source answering only `describe` and `scan` compares no text
+    // itself: every comparison is the fallback's, by its bytes, so no
+    // order need be declared.
     let mut provider = host(&[], Some(limits(100, 1 << 20)));
-    let ProviderChoice { capabilities } = &mut provider;
-    capabilities.fallback_text_order = None;
-    let rejected = run_with(
-        provider.clone(),
-        DataRequest::RepeatedKey {
-            table: "events".into(),
-            key: vec!["v".into()],
-        },
-        None,
-        scan_of(table()),
-    );
+    provider.capabilities.fallback_text_order = None;
+    let answered = run_with(provider, repeated(), None, scan_of(table()));
+    assert!(answered.answer.is_ok());
+    // One answering a lookup itself compares text its own way: the
+    // fallback compares it by bytes only where the source declares the
+    // same order, and refuses by name otherwise.
+    let mut provider = host(&[OptionalRequest::Lookup], Some(limits(100, 1 << 20)));
+    provider.capabilities.fallback_text_order = None;
+    let rejected = run_with(provider.clone(), repeated(), None, scan_of(table()));
+    let error = refusal(&rejected);
+    assert_eq!(error.code, ErrorCode::UnsupportedRequest);
+    assert_eq!(field(error, "rule"), Some(&Detail::text("fallback")));
     assert_eq!(
-        field(refusal(&rejected), "field"),
+        field(error, "field"),
         Some(&Detail::text("fallback_text_order"))
     );
+    // A preview compares nothing.
     let preview = run_with(
         provider,
         DataRequest::Preview {
@@ -953,14 +962,14 @@ fn text_comparisons_require_compatible_declared_collation_but_preview_does_not()
         scan_of(table()),
     );
     assert_eq!(preview.answer.unwrap().num_rows(), 2);
-    // The fixture explicitly declares exact UTF-8 comparisons: distinct
-    // cases and accents are not silently collapsed like locale collations.
-    let binary = fallback(
-        DataRequest::RepeatedKey {
-            table: "events".into(),
-            key: vec!["v".into()],
-        },
-        None,
+    // Declared exact UTF-8 comparisons: distinct cases and accents are
+    // not silently collapsed like locale collations.
+    let mut provider = host(&[OptionalRequest::Lookup], Some(limits(100, 1 << 20)));
+    provider.capabilities.fallback_text_order =
+        Some(sdm_contract::data::FallbackTextOrder::BinaryUtf8);
+    assert!(
+        run_with(provider, repeated(), None, scan_of(table()))
+            .answer
+            .is_ok()
     );
-    assert!(binary.answer.is_ok());
 }

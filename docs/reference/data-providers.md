@@ -224,7 +224,7 @@ Each default is a plain source of tables, so a source declares only what differs
 | `compares_stored_times` | `comparesStoredTimes` | Compare a window's bounds with the stored text of its column |
 | `nan_is_missing` | `nanIsMissing` | Read a NaN as missing, and `-0.0` as `0.0` |
 | `opaque_vendor` | `opaqueVendor` | The vendor whose opaque Arrow extension types the source hands over |
-| `fallback_text_order` | `fallbackTextOrder` | How the source compares text, where the fallback compares it |
+| `fallback_text_order` | `fallbackTextOrder` | How the source compares text, where the fallback compares it by its bytes; needed only by a source that also answers a request comparing text itself |
 
 A built-in source's `capabilities()` returns what its engine declares, in the same type.
 

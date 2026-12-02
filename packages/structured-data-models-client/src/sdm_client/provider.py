@@ -322,8 +322,12 @@ class Capabilities:
             keeps itself, so a source may return more rows than a value
             filter holds for but never fewer.
         fallback_text_order: How the source compares text, where the core's
-            in-memory fallback compares text for it; ``None``, and such a
-            comparison is refused by name.
+            in-memory fallback compares text for it. The fallback compares
+            text by its bytes; a source that answers a request comparing
+            text itself (any optional request but ``preview``,
+            ``count_rows`` and ``time_bounds``) declares the same order,
+            or the fallback refuses such a comparison by name. A source
+            answering none compares no text, and need not declare it.
         text_times: How the core reads a time the source stores as text;
             ``None``, and it refuses to.
         index_advice: Which indexes serve the sampler's reads; ``None``,

@@ -119,24 +119,6 @@ KNOWN: list[Known] = [
     ),
     Known(
         lambda case: (
-            case.source == 'custom'
-            and case.grown.topology.key in ('text', 'uuid')
-        ),
-        "a source of the caller's own with text keys is refused: the core "
-        'asks it for a key_counts with a fallback_text_order it never '
-        'declared ("this is a defect")',
-        refused=lambda reason: True,
-    ),
-    Known(
-        lambda case: (
-            case.source == 'custom' and case.grown.topology.entity == 'value'
-        ),
-        "a source of the caller's own is refused the values of a text column "
-        'as entities: the core asks it for a neighbors with a '
-        'fallback_text_order it never declared ("this is a defect")',
-    ),
-    Known(
-        lambda case: (
             case.source == 'custom' and case.grown.topology.time == 'text'
         ),
         "a source of the caller's own holding its time as text, and "

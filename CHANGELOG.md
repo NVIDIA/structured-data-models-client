@@ -125,6 +125,10 @@ these packages. The three Python distributions share one version.
 
 ### Fixed
 
+- **A source of your own with text keys.**
+  A `Source` that answers only `describe` and `scan`, as the reference's example does, was refused for a key of text, or a prediction per value of a text column, with a message calling it a defect: the client compared the text in memory and wanted the source to declare `fallback_text_order`.
+  The client compares text by its bytes, and a source that compares no text itself has no other order to agree with, so the request is now answered.
+  A source that answers a request comparing text itself, such as `lookup`, still declares `fallback_text_order` for the client to compare text for it; without it, the refusal is now `UNSUPPORTED_REQUEST`, saying what to declare.
 - **An entity whose link to the aggregated table names no row has no label.**
   With `PREDICT SUM(facts.value, 0, 30, days) FOR EACH returns.returns_id`, where `returns.fid` links each return to a row of `facts`, a return whose `fid` names no row of `facts` was labelled 0, as if it had a row with nothing in the window.
   It now gets no label, as a return whose `fid` is null already did.
