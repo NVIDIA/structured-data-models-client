@@ -10,8 +10,59 @@
 //! reads it to check what a model is asked and to gather. Like the graph, it
 //! never crosses the wire and carries no serialized form.
 
+use crate::CoreWarning;
 use crate::graph::GraphLink;
 use crate::ops::ColumnRef;
+
+/// A checked query's plan: the path each aggregation follows, the tables of
+/// values it is answered with, and what a run that gathers labels says and
+/// chooses about the paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    /// The path each aggregated table follows to the table it is aggregated
+    /// for, one for each pair of the two, in the order the query names the
+    /// aggregations, outer first: the first the rules that need no data
+    /// give, until a run that reads the data chooses another.
+    pub paths: Vec<JoinPath>,
+    /// The tables of a column's values the query is answered with.
+    pub tables: Vec<QueryTable>,
+    /// Where the entity names a link that an aggregation does not follow,
+    /// the warning a run that gathers labels gives for each such
+    /// aggregation.
+    pub link_warnings: Vec<CoreWarning>,
+    /// For each pair whose aggregated table reaches the other by more than
+    /// one path, or by a path that walks a link down, every path found.
+    pub choices: Vec<Choice>,
+}
+
+impl Plan {
+    /// The path the rows of `start` follow to `goal`.
+    pub fn path(&self, start: &str, goal: &str) -> Option<&JoinPath> {
+        self.paths
+            .iter()
+            .find(|p| p.start == start && p.goal == goal)
+    }
+}
+
+/// The paths between one pair of tables a run chooses among, in the order
+/// the rules that need no data put them: the first is the one the plan
+/// holds until a run chooses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    pub paths: Vec<JoinPath>,
+}
+
+/// What a run chose for one [`Choice`]: the path the plan held, the one it
+/// follows instead, and the warning that says so, given at once or, for a
+/// path through a shared parent, once the labels are read and how many
+/// entities reach no parent is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decision {
+    pub validated: PathKey,
+    pub chosen: JoinPath,
+    pub warning: CoreWarning,
+    pub after_labels: bool,
+}
 
 /// The path an aggregated table's rows follow to another table's: its
 /// steps, in the order walked from the aggregated table, `start`, to

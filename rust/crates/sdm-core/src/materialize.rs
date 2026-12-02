@@ -90,6 +90,7 @@ use sdm_contract::ops::{
 };
 use sdm_contract::ops::{ContextReport, ContextStop};
 use sdm_contract::ops::{Dtype, Stype};
+use sdm_contract::plan::{JoinPath, PathKey, Plan};
 use sdm_contract::pql::{Aggregation, ConditionOp, NodeKind, PqlLiteral, PqlNode, ValidatedQuery};
 use sdm_contract::{
     ColumnType, CoreError, CoreWarning, Detail, Field, HostFacts, Scalar, Sentence, Unit,
@@ -348,13 +349,9 @@ struct Windowed {
     aggregation: Option<labels::Aggregation>,
     /// The aggregated table, and its column; none for the table's `*`.
     table: String,
-    /// The links its rows follow to the entity's table, as the query's
-    /// validation found them, in the order walked from the aggregated
-    /// table (`routes-in-any-direction.md`).
-    route: Vec<GraphLink>,
-    /// Whether each link of `route` is walked up, from the table its
-    /// column is in to the table it points at.
-    up: Vec<bool>,
+    /// The path its rows follow to the entity's table, as the query's
+    /// plan holds it (`routes-in-any-direction.md`).
+    path: JoinPath,
     column: Option<String>,
     /// The condition choosing the rows aggregated (`WHERE`), over the
     /// table's columns: a [`Shape`] whose columns are the table's.
@@ -519,7 +516,7 @@ fn column_of(node: &PqlNode) -> Option<&ColumnRef> {
 /// neither prefix, and the entities scored are the call's indices
 /// (`_get_task_table`, a forecast's named entity replaced by the first
 /// index). The query text the payload carries keeps them as written.
-fn asked(query: &ValidatedQuery) -> Result<Asked, CoreError> {
+fn asked(query: &ValidatedQuery, plan: &Plan) -> Result<Asked, CoreError> {
     if query.problem_type.is_some() || query.num_forecasts != 1 || query.top_k.is_some() {
         return Err(not_yet("problem_type"));
     }
@@ -535,13 +532,13 @@ fn asked(query: &ValidatedQuery) -> Result<Asked, CoreError> {
             None,
         ),
     };
-    let operand = |node: &PqlNode| shape(node, &entity.table);
+    let operand = |node: &PqlNode| shape(node, &entity.table, plan);
     let choosing = filter
         .into_iter()
         .chain(query.assuming.as_ref())
         .map(|condition| condition_shape(condition, &operand))
         .collect::<Result<Vec<_>, _>>()?;
-    let target = target_shape(&query.target, &entity.table)?;
+    let target = target_shape(&query.target, &entity.table, plan)?;
     let task = match &target {
         Shape::Condition { .. } | Shape::Not(_) | Shape::Both { .. } => Task::Binary,
         Shape::Aggregated(_) | Shape::Links(_) => Task::Regression,
@@ -583,9 +580,9 @@ enum Invariant {
     FilterInAnAggregation,
     /// The target is not a constant (the type rules).
     TargetNotConstant,
-    /// An aggregation's route joins its links and reaches the entity's
-    /// table (the join validator).
-    RouteReachesEntity,
+    /// An aggregation's table reaches the entity's by the path the plan
+    /// holds for the two (the join validator and the plan).
+    PathReachesEntity,
     /// A filter's operand is a column of its table, or of a table one of its
     /// links points at (the join validator).
     FilterOperandOnItsTable,
@@ -621,11 +618,11 @@ fn assumed(rule: Rule) -> CoreError {
 /// windowed `SUM`, `COUNT`, `AVG`, `MIN` or `MAX` of a column or of the
 /// rows a filter keeps; a comparison or `IN` of either with constants;
 /// `NOT`, `AND` and `OR` of those.
-fn shape(node: &PqlNode, entity_table: &str) -> Result<Shape, CoreError> {
+fn shape(node: &PqlNode, entity_table: &str, plan: &Plan) -> Result<Shape, CoreError> {
     match &node.kind {
         // A join holds an aggregation (`execute_join`).
         NodeKind::Join { target, .. } => match &target.kind {
-            NodeKind::Aggregation { .. } => shape(target, entity_table),
+            NodeKind::Aggregation { .. } => shape(target, entity_table, plan),
             _ => Err(assumed(Rule::ImplicitJoin)),
         },
         NodeKind::Column { column } => {
@@ -639,7 +636,6 @@ fn shape(node: &PqlNode, entity_table: &str) -> Result<Shape, CoreError> {
             aggregation,
             target,
             window,
-            route,
             ..
         } => {
             let aggregation = match aggregation {
@@ -669,12 +665,11 @@ fn shape(node: &PqlNode, entity_table: &str) -> Result<Shape, CoreError> {
                 ),
             };
             let window = window.ok_or_else(|| invariant(Invariant::AggregationHasWindow))?;
-            let (route, up) = steps(route, &column.table, entity_table)?;
+            let path = planned(plan, &column.table, entity_table)?;
             Ok(Shape::Aggregated(Windowed {
                 aggregation: Some(aggregation),
                 table: column.table.clone(),
-                route,
-                up,
+                path,
                 column: (column.column != "*").then(|| column.column.clone()),
                 filter,
                 start: window.start.map(|start| Offset::of(start, window.unit)),
@@ -682,7 +677,7 @@ fn shape(node: &PqlNode, entity_table: &str) -> Result<Shape, CoreError> {
             }))
         }
         NodeKind::Condition { .. } | NodeKind::Logical { .. } => {
-            condition_shape(node, &|node| shape(node, entity_table))
+            condition_shape(node, &|node| shape(node, entity_table, plan))
         }
         NodeKind::Filter { .. } => Err(invariant(Invariant::FilterInAnAggregation)),
         NodeKind::Constant { .. } => Err(invariant(Invariant::TargetNotConstant)),
@@ -690,24 +685,22 @@ fn shape(node: &PqlNode, entity_table: &str) -> Result<Shape, CoreError> {
 }
 
 /// Select scalar or list-valued target semantics independently of the data source.
-fn target_shape(node: &PqlNode, entity: &str) -> Result<Shape, CoreError> {
+fn target_shape(node: &PqlNode, entity: &str, plan: &Plan) -> Result<Shape, CoreError> {
     if let NodeKind::Join { target, .. } = &node.kind {
-        return target_shape(target, entity);
+        return target_shape(target, entity, plan);
     }
     if let NodeKind::Aggregation {
         aggregation: Aggregation::ListDistinct,
         target,
         window,
-        route,
         ..
     } = &node.kind
     {
-        // A list of the rows a chain of links, or a route walking a link
+        // A list of the rows a chain of links, or a path walking a link
         // down, reaches is not one this build gathers.
-        if route.len() > 1
-            || route
-                .first()
-                .is_some_and(|l| l.from.table != column_table(target))
+        if plan
+            .path(column_table(target), entity)
+            .is_some_and(|p| p.len() > 1 || p.turns())
         {
             return Err(not_yet("list_target_along_a_chain"));
         }
@@ -728,57 +721,26 @@ fn target_shape(node: &PqlNode, entity: &str) -> Result<Shape, CoreError> {
             ),
         };
         let window = window.ok_or_else(|| assumed(Rule::StaticLinkPrediction))?;
-        let (route, up) = steps(route, &column.table, entity)?;
+        let path = planned(plan, &column.table, entity)?;
         return Ok(Shape::Links(Windowed {
             aggregation: None,
             table: column.table.clone(),
-            route,
-            up,
+            path,
             column: Some(column.column.clone()),
             filter,
             start: window.start.map(|start| Offset::of(start, window.unit)),
             end: Offset::of(window.end, window.unit),
         }));
     }
-    shape(node, entity)
+    shape(node, entity, plan)
 }
 
-/// An aggregation's route as the graph's edges, in the order walked from
-/// `table`, the aggregated table, and whether each is walked up: a link
-/// leaving the table reached is walked up, one arriving at it down. The
-/// route must join the links in turn and end at `entity_table`.
-fn steps(
-    route: &[sdm_contract::pql::Link],
-    table: &str,
-    entity_table: &str,
-) -> Result<(Vec<GraphLink>, Vec<bool>), CoreError> {
-    if route.is_empty() {
-        return Err(invariant(Invariant::RouteReachesEntity));
-    }
-    let up = crate::pql::route_directions(table, route);
-    let mut at = table;
-    let mut edges = Vec::with_capacity(route.len());
-    for (link, &up) in route.iter().zip(&up) {
-        let (from, to) = if up {
-            (&link.from.table, &link.to.table)
-        } else {
-            (&link.to.table, &link.from.table)
-        };
-        if from != at {
-            return Err(invariant(Invariant::RouteReachesEntity));
-        }
-        edges.push(GraphLink::one(
-            &link.from.table,
-            &link.from.column,
-            &link.to.table,
-            &link.to.column,
-        ));
-        at = to;
-    }
-    if at != entity_table {
-        return Err(invariant(Invariant::RouteReachesEntity));
-    }
-    Ok((edges, up))
+/// The path the plan holds from `table`, the aggregated table, to
+/// `entity_table`.
+fn planned(plan: &Plan, table: &str, entity_table: &str) -> Result<JoinPath, CoreError> {
+    plan.path(table, entity_table)
+        .cloned()
+        .ok_or_else(|| invariant(Invariant::PathReachesEntity))
 }
 
 /// The table a target's column is of.
@@ -3099,9 +3061,9 @@ fn resolved(
     ) {
         Ok(validation) => {
             let facts = validation.facts(&schema);
-            let links = match (&validation.query, &facts) {
-                (Some(query), Some(facts)) => matches!(
-                    target_shape(&query.target, &facts.entity_table),
+            let links = match (&validation.query, &validation.plan, &facts) {
+                (Some(query), Some(plan), Some(facts)) => matches!(
+                    target_shape(&query.target, &facts.entity_table, plan),
                     Ok(Shape::Links(_))
                 ),
                 _ => false,
@@ -3361,14 +3323,11 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // Literal warnings belong to validate_query: a public call validates its query
     // before it materializes it (`PredictiveQuery._resolve`), so this run,
     // which reads the same literals, does not give it again.
-    let (Some(validated), Some(source_query)) = (validation.query, validation.text) else {
+    let (Some(validated), Some(source_query), Some(mut plan)) =
+        (validation.query, validation.text, validation.plan)
+    else {
         return Err(unresolved(&query, &validation.diagnostics));
     };
-    // The routes among which the labels' route is chosen, where an
-    // aggregated table reaches the entity's by more than one.
-    let route_choices = validation.routes;
-    // An aggregation that does not follow the link the entity names.
-    let link_warnings = validation.link_warnings;
     // The tables of a column's values the query was resolved with, each
     // added to the graph with its links (`per-value-entities.md`).
     let value_tables = validated.values.clone();
@@ -3451,15 +3410,18 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         }
         Err(err) => return Err(err),
     };
-    let mut asked = asked(&validated)?;
-    for warning in link_warnings {
+    let mut asked = asked(&validated, &plan)?;
+    // An aggregation that does not follow the link the entity names.
+    for warning in std::mem::take(&mut plan.link_warnings) {
         asker.warn(warning);
     }
+    // The path an aggregated table follows, where it reaches the entity's
+    // by more than one.
     let shared_warnings =
-        routes::choose(asker, frames.as_ref(), &graph, &mut asked, &route_choices).await?;
+        routes::choose(asker, frames.as_ref(), &graph, &mut asked, &mut plan).await?;
     // For each route through a shared parent, how many of the entities the
     // last draw labelled reach no parent.
-    let mut unreached_entities: BTreeMap<RouteKey, usize> = BTreeMap::new();
+    let mut unreached_entities: BTreeMap<PathKey, usize> = BTreeMap::new();
     if let Some(frame) = &frames
         && asked.task == Task::Regression
         && let Shape::Column(column) = &asked.target
@@ -5060,16 +5022,14 @@ async fn empty_sample(
 }
 
 /// One aggregated table's read of the rows the target's aggregations of it
-/// along one route take (`_by_time`): the links by which its rows reach
-/// the entity table, in the order walked from the aggregated table, and
-/// whether each is walked up; the tables the route passes, the aggregated
-/// table first and the entity's last; the window its rows are read over
+/// along one path take (`_by_time`): the path by which its rows reach the
+/// entity table; the tables the path passes, the aggregated table first
+/// and the entity's last; the window its rows are read over
 /// from each example's anchor, pooled over those aggregations; and the
 /// columns they and their filters read, with the table's time column.
 pub(crate) struct Fetch<'g> {
     table: &'g Table,
-    route: Vec<GraphLink>,
-    up: Vec<bool>,
+    path: JoinPath,
     tables: Vec<&'g Table>,
     /// The pooled window; no start where one of its windows has none.
     start: Option<Offset>,
@@ -5088,28 +5048,24 @@ pub(crate) struct Linked<'g> {
     column: String,
 }
 
-/// What the rows read along a route are kept by: the route's links, in
-/// the order walked from the aggregated table, and their directions.
-type RouteKey = (Vec<GraphLink>, Vec<bool>);
-
 impl Windowed {
-    fn key(&self) -> RouteKey {
-        (self.route.clone(), self.up.clone())
+    fn key(&self) -> PathKey {
+        self.path.key()
     }
 }
 
 impl Fetch<'_> {
-    fn key(&self) -> RouteKey {
-        (self.route.clone(), self.up.clone())
+    fn key(&self) -> PathKey {
+        self.path.key()
     }
 
     /// The column a step of the route joins on at the table on its
     /// aggregated side (`near`) or on its entity's side: a link's own
     /// column at its child, the key it points at at its parent.
     fn joined(&self, step: usize, near: bool) -> Result<String, CoreError> {
-        let child_side = self.up[step] == near;
+        let child_side = self.path.steps[step].up == near;
         if child_side {
-            Ok(self.route[step].column()?.to_owned())
+            Ok(self.path.steps[step].link.column()?.to_owned())
         } else {
             graph_key(self.tables[if near { step } else { step + 1 }])
         }
@@ -5133,8 +5089,9 @@ fn fetches<'g>(
         // The route joins its links in turn from the aggregated table and
         // ends at the entity's, every link an edge of the graph.
         let mut tables = vec![windowed.table.as_str()];
-        for (edge, &up) in windowed.route.iter().zip(&windowed.up) {
-            let (from, to) = if up {
+        for step in &windowed.path.steps {
+            let edge = &step.link;
+            let (from, to) = if step.up {
                 (&edge.child, &edge.parent)
             } else {
                 (&edge.parent, &edge.child)
@@ -5146,8 +5103,7 @@ fn fetches<'g>(
             tables.push(to);
         }
         let joined = tables.last() == Some(&entity_table)
-            && windowed.route.len() == windowed.up.len()
-            && windowed.route.iter().all(|e| graph.edges.contains(e));
+            && windowed.path.links().all(|e| graph.edges.contains(e));
         if !joined {
             return Err(invalid(
                 Sentence::NoUniqueForeignKey,
@@ -5155,7 +5111,6 @@ fn fetches<'g>(
                 "query",
             ));
         }
-        let route = windowed.route.clone();
         let key = windowed.key();
         let mut columns = BTreeSet::new();
         if let Some(column) = &windowed.column {
@@ -5217,8 +5172,7 @@ fn fetches<'g>(
                     .collect::<Result<Vec<_>, _>>()?;
                 out.push(Fetch {
                     table,
-                    route,
-                    up: windowed.up.clone(),
+                    path: windowed.path.clone(),
                     tables,
                     start: windowed.start,
                     end: windowed.end,
@@ -5327,7 +5281,7 @@ impl Labelling<'_> {
     /// Each table in `fetches` read for the examples, in order, by name,
     /// which [`Labelling::build`] puts a target or a condition together
     /// from.
-    async fn read(&self, fetches: &[Fetch<'_>]) -> Result<BTreeMap<RouteKey, Fetched>, CoreError> {
+    async fn read(&self, fetches: &[Fetch<'_>]) -> Result<BTreeMap<PathKey, Fetched>, CoreError> {
         let keys = take(self.entity_key, &self.examples.index)?;
         let anchors = &self.examples.anchors;
         let mut fetched = BTreeMap::new();
@@ -5353,7 +5307,7 @@ impl Labelling<'_> {
     fn build(
         &self,
         shape: &Shape,
-        fetched: &BTreeMap<RouteKey, Fetched>,
+        fetched: &BTreeMap<PathKey, Fetched>,
         whole: bool,
     ) -> Result<labels::Target, CoreError> {
         Ok(match shape {
@@ -5433,7 +5387,7 @@ fn autoregressive(target: &Shape) -> Shape {
 /// outside what nanoseconds hold is refused naming `field`.
 fn temporal_target(
     shape: &Shape,
-    fetched: &BTreeMap<RouteKey, Fetched>,
+    fetched: &BTreeMap<PathKey, Fetched>,
     anchors: &[i64],
     examples: usize,
     field: &str,
@@ -5625,7 +5579,7 @@ async fn walk(
     fetch: &Fetch<'_>,
     entities: &ArrayRef,
 ) -> Result<Walked, CoreError> {
-    let last = fetch.route.len() - 1;
+    let last = fetch.path.len() - 1;
     // The keys held at the table each step reaches, of the column the step
     // joins on there, and the (entity, key) pairs.
     let mut current = Arc::clone(entities);
@@ -5655,15 +5609,17 @@ async fn walk(
         let next = fetch.joined(step - 1, false)?;
         // From the entity's side, a step walked up from the aggregated
         // side goes down to its child, one walked down goes up to its parent.
-        let to_child = fetch.up[step];
+        let to_child = fetch.path.steps[step].up;
         climbing &= !to_child;
-        let (found, of) = if names::is_value_table(&table.name) {
+        // A table of values the path passes through, up into it and
+        // straight down out of it.
+        let (found, of) = if fetch.path.steps[step - 1].through_values {
             // A table of values: the value held is its key, and the only
             // column a step joins on there.
             (Arc::clone(&current), (0..current.len()).map(Some).collect())
         } else {
             let by = if to_child {
-                Some(&fetch.route[step])
+                Some(&fetch.path.steps[step].link)
             } else {
                 None
             };
@@ -6057,7 +6013,7 @@ fn big_integers(table: &Table, batch: RecordBatch) -> Result<(RecordBatch, bool)
 fn label_examples(
     asked: &Asked,
     labelling: &Labelling<'_>,
-    fetched: BTreeMap<RouteKey, Fetched>,
+    fetched: BTreeMap<PathKey, Fetched>,
     examples: &sample::Examples,
     nan_key: &BTreeSet<usize>,
 ) -> Result<PreparedLabelled, CoreError> {
@@ -6295,14 +6251,34 @@ mod tests {
         assert_eq!(kept(&member), [false, false, true, true]);
     }
 
+    /// The path of `orders` up its link to `users`.
+    fn orders_to_users() -> JoinPath {
+        JoinPath::new(
+            "orders",
+            "users",
+            vec![GraphLink::one("orders", "user_id", "users", "user_id")],
+            vec![true],
+            &|_| false,
+        )
+    }
+
+    /// A plan holding [`orders_to_users`] alone.
+    fn orders_plan() -> Plan {
+        Plan {
+            paths: vec![orders_to_users()],
+            tables: vec![],
+            link_warnings: vec![],
+            choices: vec![],
+        }
+    }
+
     /// A count over the last 30 days, compared as `op 0`.
     fn counted(op: labels::RelOp) -> Shape {
         Shape::Condition {
             target: Box::new(Shape::Aggregated(Windowed {
                 aggregation: Some(labels::Aggregation::Count),
                 table: "orders".to_owned(),
-                route: vec![GraphLink::one("orders", "user_id", "users", "user_id")],
-                up: vec![true],
+                path: orders_to_users(),
                 column: None,
                 filter: None,
                 start: Some(Offset::of(0, TimeUnit::Days)),
@@ -6435,12 +6411,15 @@ mod tests {
     /// window with no start, never refused as one validation lets through.
     #[test]
     fn a_window_open_to_the_past_shapes_with_no_start() {
-        let Shape::Aggregated(open) = shape(&count_of_orders(None), "users").unwrap() else {
+        let Shape::Aggregated(open) =
+            shape(&count_of_orders(None), "users", &orders_plan()).unwrap()
+        else {
             panic!("not an aggregation")
         };
         assert_eq!(open.start, None);
         assert_eq!(open.end, Offset::of(0, TimeUnit::Days));
-        let Shape::Aggregated(bounded) = shape(&count_of_orders(Some(-30)), "users").unwrap()
+        let Shape::Aggregated(bounded) =
+            shape(&count_of_orders(Some(-30)), "users", &orders_plan()).unwrap()
         else {
             panic!("not an aggregation")
         };
@@ -6554,7 +6533,7 @@ mod lifted {
         query: &str,
         timed: bool,
         lift: fn(&mut Capabilities),
-    ) -> Result<sdm_contract::pql::ValidatedQuery, Vec<String>> {
+    ) -> Result<(sdm_contract::pql::ValidatedQuery, sdm_contract::plan::Plan), Vec<String>> {
         let mut profile = Profile::resolve(&ProfileSpec {
             name: ProfileName::Relational,
             model: None,
@@ -6563,9 +6542,10 @@ mod lifted {
         lift(&mut profile.capabilities);
         let validation =
             crate::pql::resolve(query, &schema(timed), &profile, &facts(), &NoZones).unwrap();
-        validation
-            .query
-            .ok_or_else(|| validation.diagnostics.into_iter().map(|d| d.code).collect())
+        match (validation.query, validation.plan) {
+            (Some(query), Some(plan)) => Ok((query, plan)),
+            _ => Err(validation.diagnostics.into_iter().map(|d| d.code).collect()),
+        }
     }
 
     /// `query` is refused by `rule`'s code for the relational model, and
@@ -6575,7 +6555,7 @@ mod lifted {
         timed: bool,
         rule: Rule,
         lift: fn(&mut Capabilities),
-    ) -> sdm_contract::pql::ValidatedQuery {
+    ) -> (sdm_contract::pql::ValidatedQuery, sdm_contract::plan::Plan) {
         let Code::Pql(code) = rule.entry().code else {
             panic!("{rule:?} is no query diagnostic");
         };
@@ -6600,7 +6580,7 @@ mod lifted {
             Rule::ImplicitJoin,
             |c| c.implicit_joins = true,
         );
-        refused_by(asked(&query), Rule::ImplicitJoin);
+        refused_by(asked(&query.0, &query.1), Rule::ImplicitJoin);
     }
 
     #[test]
@@ -6611,7 +6591,7 @@ mod lifted {
             Rule::FirstLastCountDistinct,
             |c| c.first_last_count_distinct = true,
         );
-        refused_by(asked(&query), Rule::FirstLastCountDistinct);
+        refused_by(asked(&query.0, &query.1), Rule::FirstLastCountDistinct);
     }
 
     #[test]
@@ -6623,7 +6603,7 @@ mod lifted {
             Rule::TextOrder,
             |c| c.text_order = true,
         );
-        refused_by(asked(&query), Rule::TextOrder);
+        refused_by(asked(&query.0, &query.1), Rule::TextOrder);
     }
 
     #[test]
@@ -6635,7 +6615,7 @@ mod lifted {
             |c| c.static_link_prediction = true,
         );
         refused_by(
-            target_shape(&query.target, "users"),
+            target_shape(&query.0.target, "users", &query.1),
             Rule::StaticLinkPrediction,
         );
     }

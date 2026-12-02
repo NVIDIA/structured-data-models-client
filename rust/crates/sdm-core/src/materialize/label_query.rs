@@ -188,18 +188,15 @@ pub(crate) async fn extract(
         target_query.problem_type = None;
         target_query.num_forecasts = 1;
     }
-    let mut asked = asked(&target_query)?;
-    for warning in &validation.link_warnings {
-        asker.warn(warning.clone());
+    let mut plan = validation
+        .plan
+        .clone()
+        .ok_or_else(|| internal("an accepted query has no plan"))?;
+    let mut asked = asked(&target_query, &plan)?;
+    for warning in std::mem::take(&mut plan.link_warnings) {
+        asker.warn(warning);
     }
-    super::routes::choose(
-        asker,
-        frames.as_ref(),
-        &graph,
-        &mut asked,
-        &validation.routes,
-    )
-    .await?;
+    super::routes::choose(asker, frames.as_ref(), &graph, &mut asked, &mut plan).await?;
     let entity = graph
         .table(&asked.entity_table)
         .ok_or_else(|| internal("labels entity absent"))?;
@@ -281,7 +278,7 @@ pub(crate) async fn extract(
     if asked
         .every_windowed()
         .iter()
-        .any(|w| w.route.len() > 1 || w.up.iter().any(|up| !up))
+        .any(|w| w.path.len() > 1 || w.path.turns())
     {
         return Err(not_yet("labels_along_a_chain"));
     }

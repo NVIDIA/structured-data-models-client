@@ -205,12 +205,13 @@ fn answered(windowed: &Windowed, graph: &Graph) -> Option<WindowCheck> {
 fn answered_by(windowed: &Windowed, graph: &Graph, at_least: u64) -> Option<WindowCheck> {
     // A table reached along a chain of links, or through a shared parent,
     // is not checked by one filter.
-    let [edge] = windowed.route.as_slice() else {
+    let [step] = windowed.path.steps.as_slice() else {
         return None;
     };
-    if windowed.up.iter().any(|up| !up) {
+    if windowed.path.turns() {
         return None;
     }
+    let edge = &step.link;
     let table = graph.table(&windowed.table)?;
     let mut filters = Vec::new();
     if let Some(column) = &windowed.column {

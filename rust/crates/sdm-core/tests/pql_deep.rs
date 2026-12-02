@@ -108,7 +108,8 @@ fn work() {
                 let validation = resolve(&query, &shop(), &profile, &facts(), &NoZones).unwrap();
                 on_adapter_stack(move || {
                     let held = validation.query.expect("accepted");
-                    let read = features(&held, &shop());
+                    let plan = validation.plan.expect("planned");
+                    let read = features(&held, &plan.paths, &shop());
                     assert!(read.temporal_target || read.entity_filter);
                     let text = serde_json::to_string(&held).unwrap();
                     assert!(text.len() > 999);

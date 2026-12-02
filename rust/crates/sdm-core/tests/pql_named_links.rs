@@ -13,6 +13,7 @@ mod pql_support;
 use pql_support::{NoZones, facts, profile};
 use sdm_contract::graph::{GraphColumn, GraphLink, GraphTable, SchemaGraph};
 use sdm_contract::ops::{ColumnRef, Dtype, Stype};
+use sdm_contract::plan::Plan;
 use sdm_contract::pql::{NodeKind, PqlNode};
 use sdm_contract::{Detail, Sentence};
 use sdm_core::pql::{Validation, resolve};
@@ -170,19 +171,22 @@ fn followed(validation: &Validation) -> Vec<String> {
 }
 
 fn offered(validation: &Validation) -> Vec<Vec<String>> {
-    let [choice] = validation.routes.as_slice() else {
-        panic!("{:?}", validation.routes);
+    let [choice] = plan(validation).choices.as_slice() else {
+        panic!("{:?}", plan(validation).choices);
     };
     choice
-        .routes
+        .paths
         .iter()
-        .map(|r| {
-            r.links
-                .iter()
-                .map(|l| format!("{}.{}", l.from.table, l.from.column))
+        .map(|p| {
+            p.links()
+                .map(|l| format!("{}.{}", l.child, l.child_columns.join(", ")))
                 .collect()
         })
         .collect()
+}
+
+fn plan(validation: &Validation) -> &Plan {
+    validation.plan.as_ref().expect("planned")
 }
 
 #[test]
@@ -197,8 +201,12 @@ fn a_named_link_predicts_for_the_rows_it_refers_to_and_is_followed_alone() {
         assert_eq!(carried.from, at("orders", link));
         assert_eq!(carried.to, at("addresses", "address_id"));
         assert_eq!(followed(&validation), [format!("orders.{link}")]);
-        assert!(validation.routes.is_empty(), "{:?}", validation.routes);
-        assert!(validation.link_warnings.is_empty());
+        assert!(
+            plan(&validation).choices.is_empty(),
+            "{:?}",
+            plan(&validation).choices
+        );
+        assert!(plan(&validation).link_warnings.is_empty());
         // Written back as the caller wrote it.
         assert_eq!(
             validation.text.as_deref(),
@@ -268,7 +276,11 @@ fn a_self_link_follows_the_link_once() {
         followed(&validation),
         ["events.employee_id", "employees.manager_id"]
     );
-    assert!(validation.routes.is_empty(), "{:?}", validation.routes);
+    assert!(
+        plan(&validation).choices.is_empty(),
+        "{:?}",
+        plan(&validation).choices
+    );
     // Left open, the employee's own events.
     let own = accepted("PREDICT COUNT(events.*, 0, 30, days) FOR EACH employees.employee_id");
     assert_eq!(followed(&own), ["events.employee_id"]);
@@ -279,8 +291,8 @@ fn a_self_link_follows_the_link_once() {
 fn the_link_s_target_table_ignores_the_link_and_warns() {
     let validation = accepted("PREDICT addresses.city FOR EACH orders.ship_to");
     assert_eq!(entity(&validation), at("addresses", "address_id"));
-    let [warning] = validation.link_warnings.as_slice() else {
-        panic!("{:?}", validation.link_warnings);
+    let [warning] = plan(&validation).link_warnings.as_slice() else {
+        panic!("{:?}", plan(&validation).link_warnings);
     };
     assert_eq!(warning.sentence, Sentence::RouteLinkNotUsed);
     assert_eq!(warning.fields["link"], Detail::text("orders.ship_to"));
@@ -296,8 +308,8 @@ fn a_table_that_does_not_reach_the_link_s_table_takes_another_route_and_warns() 
         followed(&validation),
         ["stock.region_id", "addresses.region_id"]
     );
-    let [warning] = validation.link_warnings.as_slice() else {
-        panic!("{:?}", validation.link_warnings);
+    let [warning] = plan(&validation).link_warnings.as_slice() else {
+        panic!("{:?}", plan(&validation).link_warnings);
     };
     // Stock reaches addresses by no route at all, but regions; neither
     // through orders.

@@ -96,13 +96,14 @@ fn followed(validation: &Validation) -> Vec<String> {
 
 /// The columns of each route offered, in order.
 fn offered(validation: &Validation) -> Vec<Vec<String>> {
-    let [choice] = validation.routes.as_slice() else {
-        panic!("{:?}", validation.routes);
+    let choices = &validation.plan.as_ref().expect("planned").choices;
+    let [choice] = choices.as_slice() else {
+        panic!("{choices:?}");
     };
     choice
-        .routes
+        .paths
         .iter()
-        .map(|r| r.links.iter().map(|l| l.from.column.clone()).collect())
+        .map(|p| p.links().map(|l| l.child_columns.join(", ")).collect())
         .collect()
 }
 
@@ -110,7 +111,7 @@ fn offered(validation: &Validation) -> Vec<Vec<String>> {
 fn one_route_offers_no_choice() {
     let validation = read(1, false);
     assert_eq!(followed(&validation), ["k00"]);
-    assert!(validation.routes.is_empty());
+    assert!(validation.plan.unwrap().choices.is_empty());
 }
 
 #[test]

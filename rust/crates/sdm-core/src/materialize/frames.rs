@@ -159,10 +159,11 @@ impl FrameGraph {
         let columns = fetch.table.ordered(&fetch.columns);
         // The route leaves the aggregated table up its link, or down a
         // link pointing at it, where the table is read by its own key.
-        let selected = if fetch.up[0] {
+        let first = &fetch.path.steps[0];
+        let selected = if first.up {
             self.0
                 .snapshot
-                .temporal_rows(&fetch.route[0], keys, &windows, &columns)?
+                .temporal_rows(&first.link, keys, &windows, &columns)?
         } else {
             self.0
                 .snapshot

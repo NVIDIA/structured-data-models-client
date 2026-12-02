@@ -31,7 +31,7 @@ use sdm_contract::ops::{
     ColumnRef, Dtype, PqlDiagnostic, PqlRemedy, QueryColumns, QueryFacts, QueryValidation,
     Severity, Span, Stype,
 };
-use sdm_contract::plan::{EntityPlan, Followed};
+use sdm_contract::plan::{EntityPlan, Followed, JoinPath, Plan};
 use sdm_contract::pql::{
     Aggregation, ConditionOp, EntityClause, Link, LogicalOp, NamedLink, NodeKind, NodeType,
     PqlLiteral, PqlNode, ProblemType, QueryMode, TimeUnit, ValidatedQuery, ValueTable, Window,
@@ -77,77 +77,10 @@ pub struct Validation {
     /// (`str(query.entity_ast.condition)`), which its notices and its
     /// refusal of a sample left empty quote.
     pub entity_filter: Option<String>,
-    /// For each aggregation whose table reaches the entity's by more than
-    /// one route, or only through a parent the two share, every route
-    /// found, in the validator's order ([`routes`]): a run that gathers
-    /// labels chooses among them and says which.
-    pub routes: Vec<RouteChoice>,
-    /// Where the entity names a link that an aggregation does not follow,
-    /// the warning a run that gathers labels gives for each such
-    /// aggregation ([`routes`]).
-    pub link_warnings: Vec<CoreWarning>,
-}
-
-/// The routes by which an aggregated table reaches the entity's, when there
-/// is more than one or the one meets the entity at a shared parent: every
-/// route found, in the order the validator gives them
-/// ([`sdm_plan::Planner::routes`]), the first the one
-/// the validated query carries.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RouteChoice {
-    pub routes: Vec<Route>,
-}
-
-/// One route of a [`RouteChoice`], as the validated query carries it: its
-/// links in the order walked from the aggregated table, and whether each
-/// is walked up, from the table its column is in to the table it points at
-/// (`routes-in-any-direction.md`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Route {
-    pub links: Vec<Link>,
-    pub up: Vec<bool>,
-}
-
-impl Route {
-    /// How many links the whole route follows.
-    pub fn len(&self) -> usize {
-        self.links.len()
-    }
-
-    /// Whether the route follows no link.
-    pub fn is_empty(&self) -> bool {
-        self.links.is_empty()
-    }
-
-    /// How many steps the route takes, a pass through a table of values,
-    /// up into it and straight down out of it, counted as one, as the
-    /// validator counts it.
-    pub fn steps_len(&self) -> usize {
-        let mut steps = 0;
-        let mut at = 0;
-        while at < self.links.len() {
-            let through = self.up[at]
-                && names::is_value_table(&self.links[at].to.table)
-                && self.up.get(at + 1) == Some(&false)
-                && self.links[at + 1].to.table == self.links[at].to.table;
-            steps += 1;
-            at += if through { 2 } else { 1 };
-        }
-        steps
-    }
-
-    /// Whether the route walks any link down.
-    pub fn turns(&self) -> bool {
-        self.up.iter().any(|up| !up)
-    }
-
-    /// The parent the aggregated rows and the entity's share, for a route
-    /// going up then down; none otherwise.
-    pub fn shared_parent(&self) -> Option<&str> {
-        let turn = self.up.iter().position(|up| !up)?;
-        let shaped = turn > 0 && self.up[turn..].iter().all(|up| !up);
-        shaped.then(|| self.links[turn].to.table.as_str())
-    }
+    /// The query's plan, when it has no errors: the path each aggregation
+    /// follows, the tables of values it is answered with, and the choices
+    /// among paths a run that gathers labels makes and says.
+    pub plan: Option<Plan>,
 }
 
 impl Validation {
@@ -160,8 +93,7 @@ impl Validation {
             steps: None,
             ranking: None,
             entity_filter: None,
-            routes: Vec::new(),
-            link_warnings: Vec::new(),
+            plan: None,
         }
     }
 
@@ -182,7 +114,8 @@ impl Validation {
     /// ); `None` when the query was refused.
     pub fn facts(&self, schema: &SchemaGraph) -> Option<QueryFacts> {
         let query = self.query.as_ref()?;
-        let features = features(query, schema);
+        let paths = self.plan.as_ref().map_or(&[][..], |p| &p.paths[..]);
+        let features = features(query, paths, schema);
         Some(QueryFacts {
             columns: match (&query.entity.kind, &query.target.kind) {
                 (NodeKind::Column { column: entity }, NodeKind::Column { column: target }) => {
@@ -399,11 +332,13 @@ fn resolve_here(
     };
     let query = validated_query(&validated).map_err(halted)?;
     let mut found = diagnostics(&validated.validation_response);
-    let refusals = check_capabilities(&features(&query, schema), profile);
+    // The plan, made before the capabilities are checked, which read the
+    // tables its paths pass.
+    let plan = planner.plan(&aggregations(&query));
+    let refusals = check_capabilities(&features(&query, &plan.paths, schema), profile);
     if refusals.is_empty() {
         // A query rewritten onto a table of a column's values is written
-        // back, planned in steps and quoted as the caller wrote it; its
-        // routes are found in the schema the tables were added to.
+        // back, planned in steps and quoted as the caller wrote it.
         let written = parser::ValidatedQuery {
             query: validated
                 .asked
@@ -413,7 +348,6 @@ fn resolve_here(
             ..validated.clone()
         };
         let steps = per_step(&written).map_err(halted)?;
-        let (routes, link_warnings) = routes(&query, &planner);
         return Ok(Validation {
             diagnostics: found,
             query: Some(query),
@@ -422,8 +356,7 @@ fn resolve_here(
             steps,
             ranking: per_candidate(&written),
             entity_filter: entity_filter(&written),
-            routes,
-            link_warnings,
+            plan: Some(plan),
         });
     }
     let later = found.split_off(found.iter().take_while(|d| is_error(d)).count());
@@ -908,19 +841,11 @@ fn span(span: Option<parser::Span>) -> Option<Span> {
     })
 }
 
-/// For each aggregation of `query` whose table reaches the entity's by more
-/// than one route of links, or only through a parent the two share, every
-/// route found, in the validator's order; where the entity names a link
-/// ([`ValidatedQuery::link`]), each route ends with it. And the warning of
-/// each aggregation that does not follow that link.
-fn routes(
-    query: &ValidatedQuery,
-    planner: &sdm_plan::Planner,
-) -> (Vec<RouteChoice>, Vec<CoreWarning>) {
-    let mut choices: Vec<RouteChoice> = Vec::new();
-    let mut warnings: Vec<CoreWarning> = Vec::new();
-    // Whether an aggregation follows the link the entity names.
-    let mut used = false;
+/// Each aggregation of `query` joined to another table, as (the
+/// aggregated table, the table it is joined to), in the order the query
+/// names them, outer first: what the plan finds a path for.
+fn aggregations(query: &ValidatedQuery) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
     for part in [
         Some(&query.entity),
         Some(&query.target),
@@ -930,53 +855,21 @@ fn routes(
     .flatten()
     {
         walk(part, &mut |node| {
-            let NodeKind::Aggregation { route, target, .. } = &node.kind else {
+            let NodeKind::Join {
+                target, lhs_key, ..
+            } = &node.kind
+            else {
                 return;
             };
-            if route.is_empty() {
-                return;
-            }
-            // The aggregated table, and the entity's: where the route,
-            // walked from it, ends.
-            let Some(aggregated) = aggregated_table(target) else {
+            let NodeKind::Aggregation { target, .. } = &target.kind else {
                 return;
             };
-            let entity = route_end(aggregated, route);
-            let (found, followed) = planner.routes(aggregated, &entity);
-            used |= followed == Followed::Named;
-            if let (Some(named), Followed::NotFollowed) = (query.link.as_ref(), followed) {
-                let warning = link_warning(Sentence::RouteLinkNotFollowed, named)
-                    .with_field("aggregated", Detail::text(aggregated));
-                if !warnings.contains(&warning) {
-                    warnings.push(warning);
-                }
-            }
-            // A route that walks a link down is always said, as is a
-            // choice among several.
-            if found.len() < 2 && found.iter().all(|r| !r.turns()) {
-                return;
-            }
-            let choice = RouteChoice {
-                routes: found
-                    .iter()
-                    .map(|r| Route {
-                        links: r.links().map(contract_link).collect(),
-                        up: r.up(),
-                    })
-                    .collect(),
-            };
-            if !choices.contains(&choice) {
-                choices.push(choice);
+            if let Some(aggregated) = aggregated_table(target) {
+                pairs.push((aggregated.to_owned(), lhs_key.table.clone()));
             }
         });
     }
-    if let Some(named) = query.link.as_ref()
-        && !used
-        && warnings.is_empty()
-    {
-        warnings.push(link_warning(Sentence::RouteLinkNotUsed, named));
-    }
-    (choices, warnings)
+    pairs
 }
 
 /// The table an aggregation's rows are of: its column's, or the column a
@@ -987,63 +880,6 @@ fn aggregated_table(target: &PqlNode) -> Option<&str> {
         NodeKind::Filter { target, .. } => aggregated_table(target),
         _ => None,
     }
-}
-
-/// The table `route` ends at, walked from `start`: a link leaving the
-/// table reached is walked up, one arriving at it down.
-pub(crate) fn route_end(start: &str, route: &[Link]) -> String {
-    let mut at = start.to_string();
-    for link in route {
-        at = if link.from.table == at {
-            link.to.table.clone()
-        } else {
-            link.from.table.clone()
-        };
-    }
-    at
-}
-
-/// Whether each link of `route` is walked up, walked from `start`.
-pub(crate) fn route_directions(start: &str, route: &[Link]) -> Vec<bool> {
-    let mut at = start.to_string();
-    route
-        .iter()
-        .map(|link| {
-            let up = link.from.table == at;
-            at = if up {
-                link.to.table.clone()
-            } else {
-                link.from.table.clone()
-            };
-            up
-        })
-        .collect()
-}
-
-/// The warning `sentence` that the link the entity names, `named`, is not
-/// followed: nothing the query reads goes through it
-/// ([`Sentence::RouteLinkNotUsed`]), or an aggregated table reaches no row
-/// of the table it leaves ([`Sentence::RouteLinkNotFollowed`], whose
-/// caller names that table).
-fn link_warning(sentence: Sentence, named: &NamedLink) -> CoreWarning {
-    let message = match sentence {
-        Sentence::RouteLinkNotUsed => {
-            "the query reads nothing through the link the entity names, so it does not apply"
-        }
-        _ => {
-            "the aggregated table does not reach the table the entity's link leaves, so the link \
-             is not followed"
-        }
-    };
-    CoreWarning::new(sentence, message).with_fields([
-        (
-            "link",
-            Detail::text(format!("{}.{}", named.from.table, named.from.column)),
-        ),
-        ("linking", Detail::text(&named.from.table)),
-        ("entity", Detail::text(&named.to.table)),
-        ("key", Detail::text(&named.to.column)),
-    ])
 }
 
 /// `found`, the first refusal of a link that is not unique given how to
@@ -1221,21 +1057,6 @@ fn link(link: &parser::schema::Link) -> Link {
     Link {
         from: column_ref(&link.from),
         to: column_ref(&link.to),
-    }
-}
-
-/// A link of the planner's, of one column, in the validated-query format.
-fn contract_link(link: &GraphLink) -> Link {
-    let (child, parent) = link.single().unwrap_or_default();
-    Link {
-        from: ColumnRef {
-            table: link.child.clone(),
-            column: child.to_owned(),
-        },
-        to: ColumnRef {
-            table: link.parent.clone(),
-            column: parent.to_owned(),
-        },
     }
 }
 
@@ -1487,7 +1308,8 @@ fn through_join(node: &PqlNode) -> &PqlNode {
 }
 
 /// What `query` needs of a model, read off the validated query.
-pub fn features(query: &ValidatedQuery, schema: &SchemaGraph) -> QueryFeatures {
+/// `paths`, the plan's, are the paths its aggregations follow.
+pub fn features(query: &ValidatedQuery, paths: &[JoinPath], schema: &SchemaGraph) -> QueryFeatures {
     let parts = [
         Some(&query.entity),
         Some(&query.target),
@@ -1501,15 +1323,15 @@ pub fn features(query: &ValidatedQuery, schema: &SchemaGraph) -> QueryFeatures {
                 tables.insert(column.table.clone());
             }
             NodeKind::Join { .. } => follows_foreign_key = true,
-            // The tables a route passes through are read too.
-            NodeKind::Aggregation { route, .. } => {
-                for link in route {
-                    tables.insert(link.from.table.clone());
-                    tables.insert(link.to.table.clone());
-                }
-            }
             _ => {}
         });
+    }
+    // The tables a path passes through are read too.
+    for path in paths {
+        for link in path.links() {
+            tables.insert(link.child.clone());
+            tables.insert(link.parent.clone());
+        }
     }
     let entity_column = match &query.entity.kind {
         NodeKind::Filter { target, .. } => target,

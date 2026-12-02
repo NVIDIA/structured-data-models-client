@@ -13,6 +13,7 @@
 
 #![forbid(unsafe_code)]
 
+mod choose;
 mod entity;
 mod search;
 
@@ -21,9 +22,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sdm_contract::graph::{GraphLink, SchemaGraph};
 use sdm_contract::ops::ColumnRef;
-use sdm_contract::plan::{EntityPlan, Followed, JoinPath, QueryTable};
-use sdm_contract::{CoreError, Sentence};
+use sdm_contract::plan::{Choice, EntityPlan, Followed, JoinPath, Plan, QueryTable};
+use sdm_contract::{CoreError, CoreWarning, Detail, Sentence};
 
+pub use choose::{choose, counts_needed};
 pub use search::MOST_LINKS;
 
 /// The routes found between two tables, by the two, and how the link the
@@ -167,4 +169,79 @@ impl Planner {
     pub fn up_path(&self, start: &str, goal: &str) -> Vec<String> {
         self.view.route_between(start, goal)
     }
+
+    /// The plan of the checked query whose aggregations are
+    /// `aggregations`, each (the aggregated table, the table it is
+    /// aggregated for), in the order the query names them, outer first:
+    /// each pair's path; every path of each pair that reaches the other by
+    /// more than one, or by one walking a link down, each once; and, where
+    /// the entity names a link, the warning of each aggregated table that
+    /// cannot follow it, or that no aggregation follows it.
+    pub fn plan(&self, aggregations: &[(String, String)]) -> Plan {
+        let mut paths: Vec<JoinPath> = Vec::new();
+        let mut choices: Vec<Choice> = Vec::new();
+        let mut link_warnings: Vec<CoreWarning> = Vec::new();
+        // Whether an aggregation follows the link the entity names.
+        let mut used = false;
+        for (start, goal) in aggregations {
+            let (found, followed) = self.routes(start, goal);
+            used |= followed == Followed::Named;
+            if let (Some(named), Followed::NotFollowed) = (&self.named, followed) {
+                let warning = link_warning(Sentence::RouteLinkNotFollowed, named)
+                    .with_field("aggregated", Detail::text(start));
+                if !link_warnings.contains(&warning) {
+                    link_warnings.push(warning);
+                }
+            }
+            if let Some(first) = found.first()
+                && !paths.iter().any(|p| p.start == *start && p.goal == *goal)
+            {
+                paths.push(first.clone());
+            }
+            // A path that walks a link down is always said, as is a
+            // choice among several.
+            if found.len() < 2 && found.iter().all(|p| !p.turns()) {
+                continue;
+            }
+            let choice = Choice { paths: found };
+            if !choices.contains(&choice) {
+                choices.push(choice);
+            }
+        }
+        if let Some(named) = &self.named
+            && !used
+            && link_warnings.is_empty()
+        {
+            link_warnings.push(link_warning(Sentence::RouteLinkNotUsed, named));
+        }
+        Plan {
+            paths,
+            tables: self.tables.clone(),
+            link_warnings,
+            choices,
+        }
+    }
+}
+
+/// The warning `sentence` that the link the entity names, `named`, is not
+/// followed: nothing the query reads goes through it
+/// ([`Sentence::RouteLinkNotUsed`]), or an aggregated table reaches no row
+/// of the table it leaves ([`Sentence::RouteLinkNotFollowed`], whose
+/// caller names that table).
+fn link_warning(sentence: Sentence, named: &search::Link) -> CoreWarning {
+    let message = match sentence {
+        Sentence::RouteLinkNotUsed => {
+            "the query reads nothing through the link the entity names, so it does not apply"
+        }
+        _ => {
+            "the aggregated table does not reach the table the entity's link leaves, so the link \
+             is not followed"
+        }
+    };
+    CoreWarning::new(sentence, message).with_fields([
+        ("link", Detail::text(search::text(&named.from))),
+        ("linking", Detail::text(&named.from.table)),
+        ("entity", Detail::text(&named.to.table)),
+        ("key", Detail::text(&named.to.column)),
+    ])
 }
