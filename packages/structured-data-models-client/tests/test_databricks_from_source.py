@@ -1537,7 +1537,8 @@ def test_a_column_the_source_does_not_hold_is_left_out_of_every_read(
     the sampler reserves (``__kumo_``) or like a session word (``user``), is
     never read: the old route leaves it out silently, the core refuses it
     by name, the source holding no such column (plan B, the owner's item
-    1)."""
+    1), or, for a reserved name, as the schema enters the core, before the
+    source is asked anything."""
     from sdm_client import Column
     from sdm_client.errors import StructuredDataError
 
@@ -1549,7 +1550,10 @@ def test_a_column_the_source_does_not_hold_is_left_out_of_every_read(
     mark = len(connection.calls)
     with pytest.raises(StructuredDataError) as refused:
         _materialized(schema)
-    _assert_no_such_column(refused.value, 'users', column)
+    if column.startswith('__kumo_'):
+        assert f'users.{column} uses a name reserved' in str(refused.value)
+    else:
+        _assert_no_such_column(refused.value, 'users', column)
     assert not any(f'`{column}`' in text for text, _ in connection.calls[mark:])
 
 
