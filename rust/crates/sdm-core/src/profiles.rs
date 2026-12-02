@@ -57,7 +57,6 @@ pub struct Capabilities {
     pub list_distinct_anywhere: bool,
     pub nested_aggregation: bool,
     pub key_references: bool,
-    pub long_entity_lists: bool,
 }
 
 impl Capabilities {
@@ -86,7 +85,6 @@ impl Capabilities {
             list_distinct_anywhere: true,
             nested_aggregation: true,
             key_references: true,
-            long_entity_lists: true,
         }
     }
 
@@ -105,7 +103,6 @@ impl Capabilities {
             list_distinct_anywhere: false,
             nested_aggregation: false,
             key_references: false,
-            long_entity_lists: false,
             ..Self::permitting(model)
         }
     }

@@ -20,6 +20,9 @@ these packages. The three Python distributions share one version.
 - **Entity IDs written with the wrong operator are told the query to write.**
   `FOR users.id = (1, 2)` and `FOR users.id IN 5` are not valid PQL, since `=` takes one ID and `IN` a list, and they stay refused with the same codes.
   The refusal now ends with the query to write instead, built from the caller's own column and IDs: "Write FOR users.id IN (1, 2) instead." or "Write FOR users.id = 5 instead."
+- **`FOR t.c IN (...)` takes any number of entity IDs.**
+  A list of more than 1,000 IDs was refused with `PQL_MODEL_ENTITY_ID_LIST_TOO_LONG`, though the list's length bounds nothing: the entities scored are the ones `indices=` names.
+  Such a query is now answered, and the code is gone.
 - **Messages name the core's hidden tables and keys the same way everywhere.**
   A request's errors and warnings now name a table of a column's values as that column, `values of t.c`, as the query's diagnostics already did, and the query's diagnostics now name a key of several columns by its columns, `t.(a, b)`, as a request's errors already did.
   Before, each showed the internal name.

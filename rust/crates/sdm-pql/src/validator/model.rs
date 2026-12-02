@@ -18,7 +18,6 @@ use super::type_validator::typed;
 
 pub const FOR: &str = "FOR";
 pub const FOR_EACH: &str = "FOR EACH";
-pub const MAX_ENTITY_LIST_LENGTH: usize = 1000;
 
 pub struct ModelValidator<'a> {
     pub schema: &'a SchemaDefinition,
@@ -187,31 +186,14 @@ impl ModelValidator<'_> {
                     return response;
                 }
             } else if op == Op::Member(MemberOp::In) {
-                match &entity_ids {
-                    Literal::List(items) => {
-                        if items.len() > MAX_ENTITY_LIST_LENGTH && !self.permits.long_entity_lists {
-                            let shown =
-                                Literal::List(items[..MAX_ENTITY_LIST_LENGTH].to_vec()).to_string();
-                            let shown = format!("{}, ... ]", &shown[..shown.len() - 1]);
-                            response.errors.push(ValidationError::new(
-                                "The entity id list is too long",
-                                format!(
-                                    "{message}: List of entity IDs {shown} has length {} which \
-                                     exceeds maximum allowed length of {MAX_ENTITY_LIST_LENGTH}.",
-                                    items.len()
-                                ),
-                                codes::MODEL_ENTITY_ID_LIST_TOO_LONG,
-                                None,
-                            ));
-                        }
-                    }
-                    other => response.errors.push(structure(
+                if !matches!(entity_ids, Literal::List(_)) {
+                    response.errors.push(structure(
                         format!(
-                            "{message}: Expected a list of entity IDs, but got {other}.{}",
+                            "{message}: Expected a list of entity IDs, but got {entity_ids}.{}",
                             entity_ids_written(ids).unwrap_or_default()
                         ),
                         codes::MODEL_ENTITY_ID_LIST_REQUIRED,
-                    )),
+                    ));
                 }
             } else {
                 response.errors.push(structure(

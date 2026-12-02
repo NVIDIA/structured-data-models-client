@@ -10,13 +10,6 @@ use sdm_core::pql::resolve;
 
 #[test]
 fn diagnostic_rules_return_their_named_errors() {
-    let many_ids = format!(
-        "PREDICT COUNT(orders.*, 0, 30, days) FOR users.user_id IN ({})",
-        (0..=1000)
-            .map(|n| n.to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
     let cases: &[(&str, &str, &str, &[&str])] = &[
         (
             "schema-1",
@@ -412,12 +405,6 @@ fn diagnostic_rules_return_their_named_errors() {
             r###"PREDICT LIST_DISTINCT(orders.product_id WHERE users.age > 3, 0, 30, days) RANK TOP 3 FOR EACH users.user_id"###,
             &["PQL_TARGET_FILTER_REFERENCES_ENTITY"],
         ),
-        (
-            "schema-1",
-            "RELATIONAL",
-            many_ids.as_str(),
-            &["PQL_MODEL_ENTITY_ID_LIST_TOO_LONG"],
-        ),
     ];
     for (which, model, text, expected) in cases {
         let got = resolve(text, &schema(which), &profile(model), &facts(), &NoZones).unwrap();
@@ -430,6 +417,28 @@ fn diagnostic_rules_return_their_named_errors() {
             .collect();
         assert_eq!(&codes, expected, "{text}");
     }
+}
+
+/// Any number of entity IDs is a query: the list's length bounds nothing,
+/// since the entities scored are the call's indices.
+#[test]
+fn a_list_of_any_length_names_its_entities() {
+    let text = format!(
+        "PREDICT COUNT(orders.*, 0, 30, days) FOR users.user_id IN ({})",
+        (0..=1000)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let got = resolve(
+        &text,
+        &schema("schema-1"),
+        &profile("RELATIONAL"),
+        &facts(),
+        &NoZones,
+    )
+    .unwrap();
+    assert!(got.query.is_some(), "{:?}", got.diagnostics);
 }
 
 /// Entity IDs given with the operator the other form takes are not PQL;

@@ -394,7 +394,6 @@ fn permits(can: &crate::profiles::Capabilities) -> parser::Permits {
         list_distinct_anywhere: can.list_distinct_anywhere,
         nested_aggregation: can.nested_aggregation,
         key_references: can.key_references,
-        long_entity_lists: can.long_entity_lists,
     }
 }
 
