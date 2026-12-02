@@ -36,9 +36,11 @@ mod logging;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
-use arrow_array::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
+use arrow_array::ffi::{FFI_ArrowArray, from_ffi_and_data_type};
+use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
-use arrow_schema::ArrowError;
+use arrow_schema::ffi::FFI_ArrowSchema;
+use arrow_schema::{ArrowError, DataType, Schema};
 use jni::errors::ErrorPolicy;
 use jni::objects::{Global, JByteArray, JClass, JIntArray, JLongArray, JObject, JObjectArray};
 use jni::sys::{jboolean, jint, jlong};
@@ -247,20 +249,66 @@ fn read_stream(address: jlong) -> Result<Result<ArrowData, Unreadable>, Failure>
     // module), live for this call; `from_raw` moves the struct out and
     // leaves it marked released, as the C stream interface's move says.
     let stream = unsafe { FFI_ArrowArrayStream::from_raw(address as *mut FFI_ArrowArrayStream) };
-    let reader = match ArrowArrayStreamReader::try_new(stream) {
-        Ok(reader) => reader,
-        Err(_) => return Ok(Err(Unreadable::Producer)),
-    };
-    let schema = reader.schema();
-    let mut batches = Vec::new();
-    for batch in reader {
-        match batch {
-            Ok(batch) => batches.push(batch),
-            Err(ArrowError::CDataInterface(_)) => return Ok(Err(Unreadable::Producer)),
-            Err(_) => return Ok(Err(Unreadable::Declared)),
-        }
+    Ok(read_arrow_stream(stream))
+}
+
+/// Standard C-stream consumption, as the Python binding's: each batch's
+/// typed reads checked before Arrow's importer makes them
+/// ([`sdm_host::arrow_import::preflight`]), then its buffers aligned and
+/// validated before any typed array is built
+/// ([`sdm_host::arrow_import::batch`]). Arrow Java aligns a buffer to 8
+/// bytes, short of a decimal's 16, which Arrow's own stream reader
+/// requires and panics without. The stream and each array are released
+/// through their callbacks on every exit.
+#[allow(
+    unsafe_code,
+    reason = "Arrow's C callbacks and importer require valid owned FFI objects"
+)]
+fn read_arrow_stream(mut stream: FFI_ArrowArrayStream) -> Result<ArrowData, Unreadable> {
+    if stream.release.is_none() {
+        return Err(Unreadable::Producer);
     }
-    Ok(Ok(ArrowData::new(schema, batches)))
+    let Some(get_schema) = stream.get_schema else {
+        return Err(Unreadable::Producer);
+    };
+    let Some(get_next) = stream.get_next else {
+        return Err(Unreadable::Producer);
+    };
+    let mut raw_schema = FFI_ArrowSchema::empty();
+    // SAFETY: the owned live stream supplies its callback and initializes the
+    // empty output according to the C stream ABI, as Arrow's reader requires.
+    if unsafe { get_schema(&mut stream, &mut raw_schema) } != 0 {
+        return Err(Unreadable::Producer);
+    }
+    let schema = Arc::new(Schema::try_from(&raw_schema).map_err(|_| Unreadable::Producer)?);
+    let data_type = DataType::Struct(schema.fields().clone());
+    let mut batches = Vec::new();
+    loop {
+        let mut array = FFI_ArrowArray::empty();
+        // SAFETY: as for get_schema, the live stream initializes an empty owned
+        // FFI output. Its release callback remains attached on every exit path.
+        if unsafe { get_next(&mut stream, &mut array) } != 0 {
+            return Err(Unreadable::Producer);
+        }
+        if array.is_released() {
+            break;
+        }
+        if !sdm_host::arrow_import::preflight(&array, &data_type) {
+            return Err(Unreadable::Declared);
+        }
+        // SAFETY: the producer supplies valid owned C data. Offsets and sizes
+        // the importer dereferences are aligned throughout the array tree.
+        // Other buffers are imported as bytes, aligned and fully validated
+        // before any typed array can read them.
+        let data = unsafe { from_ffi_and_data_type(array, data_type.clone()) }.map_err(
+            |error| match error {
+                ArrowError::CDataInterface(_) => Unreadable::Producer,
+                _ => Unreadable::Declared,
+            },
+        )?;
+        batches.push(sdm_host::arrow_import::batch(data, &schema)?);
+    }
+    Ok(ArrowData::new(schema, batches))
 }
 
 /// The attachments a Java caller sends: bytes, an Arrow stream, or a

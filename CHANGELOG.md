@@ -136,6 +136,11 @@ these packages. The three Python distributions share one version.
 
 ### Fixed
 
+- **A Java source can answer decimal columns.**
+  A `Source` written in Java whose answer held a decimal column failed the operation with `INTERNAL_ERROR`: Arrow Java places a decimal's 16-byte values at 8-byte boundaries, and the Java binding's reader of the answer stopped on them.
+  The Java binding now reads a source's answer as the Python binding does, moving only misaligned values and checking every batch in full before using it.
+  The generated coverage cases now also run in Java through a source of the caller's own that answers `describe` and `scan`, and give the same answers as over tables in memory.
+
 - **The Trino example sources declare how Trino orders text.**
   The Python and Java Trino examples answer `lookup` and `sample_entities` themselves and did not declare `fallback_text_order`, so a table keyed by text or a UUID, or a time stored as text, was refused with `UNSUPPORTED_REQUEST`.
   They now declare `BINARY_UTF8`, the order Trino compares text in, and the guide to your own source says that any source answering a request that compares text must declare its order, and why.
