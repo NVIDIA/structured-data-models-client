@@ -125,6 +125,9 @@ these packages. The three Python distributions share one version.
 
 ### Fixed
 
+- **A label read of more than 4,294,967,295 rows no longer starts again at the first row.**
+  Where gathering labels copied or picked more rows than 32 bits count, the positions past that point wrapped round and named rows near the start, so the labels were wrong without a word.
+  Positions past it are now taken as 64-bit positions, so every row is the one meant.
 - **A filter on a time column held as text.**
   `WHERE facts.at > 2024-02-01`, where `facts.at` is the time column and holds its dates as text (as SQLite holds every date), was refused: "facts.at has type string but constant 2024-02-01 has type time".
   The query check now reads a text column that means a time as a time, as every read of its values already does, so the filter is answered.

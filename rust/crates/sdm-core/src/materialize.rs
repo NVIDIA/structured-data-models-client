@@ -1706,16 +1706,28 @@ fn condition_column(array: &ArrayRef, rows: &[usize]) -> Result<labels::Column, 
     }
 }
 
+/// `rows` as the indices of an Arrow take: 32-bit where every position
+/// fits, else 64-bit, so a position past 4,294,967,295 never wraps.
+pub(crate) fn take_indices(rows: &[usize]) -> ArrayRef {
+    if rows.iter().all(|&r| u32::try_from(r).is_ok()) {
+        Arc::new(UInt32Array::from_iter_values(
+            rows.iter().map(|&r| r as u32),
+        ))
+    } else {
+        Arc::new(arrow_array::UInt64Array::from_iter_values(
+            rows.iter().map(|&r| r as u64),
+        ))
+    }
+}
+
 /// The rows `rows` of `array`, in that order.
 fn take(array: &ArrayRef, rows: &[usize]) -> Result<ArrayRef, CoreError> {
-    let indices = UInt32Array::from_iter_values(rows.iter().map(|r| *r as u32));
-    arrow_select::take::take(array.as_ref(), &indices, None)
+    arrow_select::take::take(array.as_ref(), take_indices(rows).as_ref(), None)
         .map_err(|_| internal("rows could not be taken"))
 }
 
 fn take_batch(batch: &RecordBatch, rows: &[usize]) -> Result<RecordBatch, CoreError> {
-    let indices = UInt32Array::from_iter_values(rows.iter().map(|r| *r as u32));
-    arrow_select::take::take_record_batch(batch, &indices)
+    arrow_select::take::take_record_batch(batch, take_indices(rows).as_ref())
         .map_err(|_| internal("rows could not be taken"))
 }
 
@@ -6147,6 +6159,22 @@ async fn walk_examples(
 
 #[cfg(test)]
 mod tests {
+
+    /// A row position past what 32 bits hold is taken by a 64-bit index,
+    /// never wrapped to a row near the start.
+    #[test]
+    fn a_position_past_32_bits_is_never_wrapped() {
+        use arrow_array::Array;
+        let small = super::take_indices(&[0, 7, u32::MAX as usize]);
+        assert_eq!(small.data_type(), &DataType::UInt32);
+        let past = u32::MAX as usize + 2;
+        let large = super::take_indices(&[3, past]);
+        let large = large
+            .as_any()
+            .downcast_ref::<arrow_array::UInt64Array>()
+            .expect("a 64-bit index");
+        assert_eq!(large.values().to_vec(), vec![3, past as u64]);
+    }
 
     /// An aggregate count is one row of one integer: a second row is the
     /// provider's answer not reading, never its first row taken (

@@ -1079,7 +1079,7 @@ impl Built {
             drawn = ranked.into_iter().take(n).map(|(_, _, row)| row).collect();
             drawn.sort_unstable();
         }
-        let indices = UInt32Array::from_iter_values(drawn.iter().map(|&r| r as u32));
+        let indices = super::take_indices(&drawn);
         let mut fields = Vec::new();
         let mut arrays = Vec::new();
         for name in columns {
@@ -1090,7 +1090,7 @@ impl Built {
                 true,
             ));
             arrays.push(
-                arrow_select::take::take(array.as_ref(), &indices, None)
+                arrow_select::take::take(array.as_ref(), indices.as_ref(), None)
                     .map_err(|_| internal("a draw of values cannot be taken"))?,
             );
         }
