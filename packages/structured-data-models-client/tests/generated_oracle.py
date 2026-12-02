@@ -6,36 +6,97 @@
 and links alone, sharing no code with the client.
 
 Written from `docs/development/designs/generated-coverage.md`, section 2,
-and the designs it cites:
+and `routes-in-any-direction.md`, points 2 to 5, not from the client's
+search:
 
-- Routes run child to parent only (`aggregation-along-a-chain.md`); where
-  none reaches the entity table, through the nearest shared parent. Among
-  several, the rules in order: fewest links; coverage (the product of each
-  link's share of non-null rows), leaving aside a route 10 points or more
-  below the best; fewest role links; first by link names.
-- A row of the aggregated table reaches every row a step's columns match,
-  so a link to a repeated value reaches each holder once; a null at any
-  step reaches nothing.
-- A row counts toward an entity once, inside `(anchor + start, anchor +
-  end]`; a null time or, for an aggregation of a column, a null value is
-  skipped. Empty: 0 for SUM and COUNT, no label otherwise.
-- Through a shared parent, an entity whose own link to it is null or
-  dangling has no label.
+- **Routes.** A route is a list of steps from the aggregated table to the
+  entity's, each a declared link walked up (child to parent) or down
+  (parent to child). A link to a column that repeats in its parent, which
+  is not the parent's key, stands for a table of its values: walked
+  either way it is one step up. Kinds, tried in order, the search
+  stopping at the first that has a route: up only; one step down; one
+  turn (up then down, a shared parent; down then up, a bridge); two turns
+  (up, down, up). Where the entity is the values of a column, the route
+  ends in one more step up, into those values. No table twice, so no
+  cycle; a link from a table to
+  itself only as a whole route of one step up; at most six links.
+- **Choice within the kind,** rules in order until one route is left:
+  fewest links; coverage, the product over its up steps of the share of
+  rows whose walked-from columns hold a value, leaving aside a route 10
+  points or more below the best; fewest role links (a link column not
+  named as the key it points at); first by its steps, `table.column` and
+  then the direction.
+- **A named link** (`FOR EACH T.c`, `c` a link): a route of any kind to
+  `T`, then that link; only where none reaches `T`, a route to the
+  table it points at.
+- **Meaning.** An entity's label aggregates the set of the aggregated
+  table's rows the route joins to it: set semantics over (entity, row)
+  pairs, each row once per entity and possibly toward several. A null or
+  dangling key at any step joins nothing. An entity row whose leading up
+  steps, read from its own side, break has no label (a step into a
+  table of values breaks on a null, not on a value nothing else holds);
+  any other entity joined to no row gets 0 for `SUM`, `COUNT` and `COUNT_DISTINCT` and no
+  label otherwise.
+- **Window** `(anchor + start, anchor + end]` on the aggregated table's
+  time; a null time, or for an aggregation of a column a null value, is
+  skipped.
+- **Targets.** `SUM`, `AVG`, `MIN` and `MAX` read a numerical column;
+  `COUNT` any rows; `COUNT_DISTINCT`, `FIRST` and `LAST` (owner-approved,
+  1 Dec) any column a model can predict; a comparison is a binary class;
+  a static column of the entity table its value (a regression where it is
+  numerical, a class where it is categorical or an ID); a ranking with
+  candidates, per candidate, whether the entity reaches it in the window.
+  A column of free text or a timestamp cannot be predicted; a column of
+  another table cannot be the target; a window ending at the prediction
+  time has nothing to predict; a static target, asked of no moment, takes
+  no filter over a window.
+- **Semantic types** a column may be declared as, by what it holds:
+  numbers are numerical, categorical or IDs; booleans categorical; text
+  categorical, free text, IDs, or timestamps where it reads as dates;
+  timestamps are timestamps.
+
+Labels are typed: a regression's is a float (compared at float32, the
+client's label type, with a tolerance), a binary class's a bool, a
+multiclass's the column's own value.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any
 
+import numpy as np
 import pandas as pd
-
-from sdm_client import Relationship
 
 MOST_LINKS = 6
 CLEARLY = 0.10
+
+#: The semantic types a column may be declared as, by its data type.
+MEANINGS = {
+    'int': {'numerical', 'categorical', 'ID'},
+    'float': {'numerical', 'categorical', 'ID'},
+    'decimal': {'numerical', 'categorical', 'ID'},
+    'bool': {'categorical'},
+    'text': {'categorical', 'text', 'ID', 'timestamp'},
+    'timestamp': {'timestamp'},
+}
+#: Semantic types a model can predict a value of.
+PREDICTABLE = {'numerical', 'categorical', 'ID'}
+
+
+class NoAnswer(Exception):
+    """The oracle finds no answer: the client must refuse. `reason` names
+    the rule (`generated_refusals.py` keys its entries on it)."""
+
+    def __init__(self, reason: str, detail: str = '') -> None:
+        super().__init__(f'{reason}: {detail}')
+        self.reason = reason
+
+
+# --- links and routes ----------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -44,29 +105,9 @@ class Link:
     child_columns: tuple[str, ...]
     parent: str
     parent_columns: tuple[str, ...]
-
-    @staticmethod
-    def of(
-        relationship: Relationship,
-        keys: dict[str, Any],
-        tables: dict[str, pd.DataFrame],
-    ) -> Link:
-        """A declared link; one naming a column of a key of several, from
-        a table holding every column of it, is read as the whole key."""
-        child, parent = relationship.source_table, relationship.target_table
-        key = keys.get(parent)
-        if (
-            isinstance(key, list)
-            and relationship.target_column in key
-            and all(column in tables[child].columns for column in key)
-        ):
-            return Link(child, tuple(key), parent, tuple(key))
-        return Link(
-            child,
-            (relationship.source_column,),
-            parent,
-            (relationship.target_column,),
-        )
+    #: Points at a column that repeats in the parent and is not its key:
+    #: stands for a table of the values.
+    value: bool
 
     @property
     def role(self) -> bool:
@@ -77,234 +118,521 @@ class Link:
         return f'{self.child}.{", ".join(self.child_columns)}'
 
 
-@dataclass(frozen=True)
-class Route:
-    """Links walked up from the aggregated table, then, through a shared
-    parent, links walked down to the entity table."""
+def links_of(grown: Any) -> list[Link]:
+    """The declared links; one naming a column of a key of several, from a
+    table holding every column of it, is read as the whole key."""
+    out = []
+    for relationship in grown.links:
+        child, parent = relationship.source_table, relationship.target_table
+        key = grown.keys.get(parent)
+        key_columns = tuple(key) if isinstance(key, list) else (key,)
+        if (
+            len(key_columns) > 1
+            and relationship.target_column in key_columns
+            and all(c in grown.tables[child].columns for c in key_columns)
+        ):
+            out.append(Link(child, key_columns, parent, key_columns, False))
+            continue
+        column = relationship.target_column
+        held = grown.tables[parent][column].dropna()
+        value = (column,) != key_columns and bool(held.duplicated().any())
+        out.append(
+            Link(
+                child,
+                (relationship.source_column,),
+                parent,
+                (column,),
+                value,
+            )
+        )
+    return out
 
-    up: tuple[Link, ...]
-    down: tuple[Link, ...] = ()
+
+@dataclass(frozen=True)
+class Step:
+    link: Link
+    #: Walked from the child to the parent.
+    forward: bool
 
     @property
-    def links(self) -> tuple[Link, ...]:
-        return self.up + self.down
+    def start(self) -> str:
+        return self.link.child if self.forward else self.link.parent
 
-    def __len__(self) -> int:
-        return len(self.links)
+    @property
+    def end(self) -> str:
+        return self.link.parent if self.forward else self.link.child
+
+    @property
+    def start_columns(self) -> tuple[str, ...]:
+        link = self.link
+        return link.child_columns if self.forward else link.parent_columns
+
+    @property
+    def end_columns(self) -> tuple[str, ...]:
+        link = self.link
+        return link.parent_columns if self.forward else link.child_columns
+
+    @property
+    def up(self) -> bool:
+        """A step up: child to parent, or either way through a table of
+        values."""
+        return self.forward or self.link.value
+
+    @property
+    def shown(self) -> tuple[str, int]:
+        return (self.link.named, 0 if self.forward else 1)
 
 
-def _upward(
-    links: Sequence[Link], start: str, most: int
-) -> list[tuple[Link, ...]]:
-    """Every path of links child to parent from `start`, no table twice."""
-    found: list[tuple[Link, ...]] = []
+Route = tuple[Step, ...]
 
-    def walk(at: str, so_far: tuple[Link, ...], seen: frozenset[str]) -> None:
-        found.append(so_far)
-        if len(so_far) == most:
+
+def kind(route: Route, tail: bool = False) -> int | None:
+    """1 up only, 2 one step down, 3 one turn, 4 two turns; None for a
+    shape no route takes. The empty route, a table to itself, is 0.
+    `tail`: the route ends in a step up into the values of a column, the
+    entity's own (`routes-in-any-direction.md`: the values of a column of
+    a table reached through a shared parent need up, then down, then
+    up)."""
+    if not route and not tail:
+        return 0
+    shape = ''.join('U' if step.up else 'D' for step in route)
+    shape += 'U' if tail else ''
+    if 'DD' in shape:
+        return None
+    turns = sum(a != b for a, b in itertools_pairwise(shape))
+    if 'D' not in shape:
+        return 1
+    if shape == 'D':
+        return 2
+    if turns == 1:
+        return 3
+    if turns == 2 and shape[0] == 'U':
+        return 4
+    return None
+
+
+def itertools_pairwise(text: str) -> Iterator[tuple[str, str]]:
+    return zip(text, text[1:], strict=False)
+
+
+def every_route(
+    links: Sequence[Link], start: str, end: str, tail: bool = False
+) -> list[Route]:
+    """Every route from `start` to `end` of a kind, within the hop limit;
+    `tail` as `kind` takes it."""
+    if start == end:
+        found: list[Route] = [()]
+        found.extend(
+            (Step(link, True),)
+            for link in links
+            if link.child == link.parent == start
+        )
+        return found
+    found = []
+
+    def walk(at: str, so_far: Route, seen: frozenset[str]) -> None:
+        if at == end:
+            if kind(so_far, tail) is not None:
+                found.append(so_far)
+            return
+        if len(so_far) == MOST_LINKS:
             return
         for link in links:
-            if link.child == at and link.parent not in seen:
-                walk(link.parent, (*so_far, link), seen | {link.parent})
+            if link.child == link.parent:
+                continue
+            for forward in (True, False):
+                step = Step(link, forward)
+                if step.start != at or step.end in seen:
+                    continue
+                route = (*so_far, step)
+                shape = ''.join('U' if s.up else 'D' for s in route)
+                if 'DD' in shape or shape.count('D') > 1:
+                    continue
+                walk(step.end, route, seen | {step.end})
 
     walk(start, (), frozenset({start}))
     return found
 
 
-def routes(links: Sequence[Link], fact: str, entity_table: str) -> list[Route]:
-    """Every route from `fact` to `entity_table`: upward ones if any, else
-    those through a shared parent, within the hop limit."""
-    up = [
-        Route(p)
-        for p in _upward(links, fact, MOST_LINKS)
-        if p and p[-1].parent == entity_table
-    ]
-    if fact == entity_table:
-        up.append(Route(()))
-    if up:
-        return up
-    shared = []
-    from_entity = _upward(links, entity_table, MOST_LINKS)
-    for target_side in _upward(links, fact, MOST_LINKS):
-        if not target_side:
-            continue
-        parent = target_side[-1].parent
-        for entity_side in from_entity:
-            if entity_side and entity_side[-1].parent == parent:
-                if len(target_side) + len(entity_side) <= MOST_LINKS:
-                    shared.append(
-                        Route(target_side, tuple(reversed(entity_side)))
-                    )
-    return shared
-
-
-def share(tables: dict[str, pd.DataFrame], link: Link) -> float:
-    frame = tables[link.child]
+def share(tables: dict[str, pd.DataFrame], step: Step) -> float:
+    frame = tables[step.start]
     if not len(frame):
         return 0.0
-    held = frame[list(link.child_columns)].notna().all(axis=1)
+    held = frame[list(step.start_columns)].notna().all(axis=1)
     return float(held.sum()) / len(frame)
 
 
-def choose(tables: dict[str, pd.DataFrame], found: list[Route]) -> Route:
-    fewest = min(len(r) for r in found)
-    left = [r for r in found if len(r) == fewest]
+def choose(
+    tables: dict[str, pd.DataFrame], found: list[Route], tail: bool = False
+) -> Route:
+    best_kind = min(kind(r, tail) for r in found)  # type: ignore[type-var]
+    left = [r for r in found if kind(r, tail) == best_kind]
+    fewest = min(len(r) for r in left)
+    left = [r for r in left if len(r) == fewest]
     if len(left) > 1:
-        covered = {
-            id(r): math.prod(share(tables, link) for link in r.links)
-            for r in left
-        }
-        best = max(covered.values())
-        left = [r for r in left if best - covered[id(r)] < CLEARLY]
+        covered = [math.prod(share(tables, s) for s in r if s.up) for r in left]
+        best = max(covered)
+        left = [
+            r for r, c in zip(left, covered, strict=True) if best - c < CLEARLY
+        ]
     if len(left) > 1:
-        roles = min(sum(link.role for link in r.links) for r in left)
-        left = [r for r in left if sum(link.role for link in r.links) == roles]
-    return min(left, key=lambda r: [link.named for link in r.links])
+        roles = min(sum(s.link.role for s in r) for r in left)
+        left = [r for r in left if sum(s.link.role for s in r) == roles]
+    return min(left, key=lambda r: [s.shown for s in r])
 
 
-def _match(
-    frame: pd.DataFrame, columns: tuple[str, ...], values: tuple[Any, ...]
-) -> list[int]:
-    if any(pd.isna(v) for v in values):
-        return []
-    mask = pd.Series(True, index=frame.index)
-    for column, value in zip(columns, values, strict=True):
-        mask &= frame[column].astype(object) == value
-    return frame.index[mask.fillna(False)].tolist()
+def walk(
+    tables: dict[str, pd.DataFrame], route: Route, start: str
+) -> pd.DataFrame:
+    """Pairs `(row, at)`: each row of `start` and each row of the route's
+    last table it joins, each pair once. A null in a step's columns joins
+    nothing; values match by type, so `1` does not join `'1'`."""
+    pairs = pd.DataFrame(
+        {'row': tables[start].index, 'at': tables[start].index}
+    )
+    for step in route:
+        here = tables[step.start][list(step.start_columns)].astype(object)
+        here = here[here.notna().all(axis=1)]
+        there = tables[step.end][list(step.end_columns)].astype(object)
+        there = there[there.notna().all(axis=1)]
+        keys = [f'k{i}' for i in range(len(step.start_columns))]
+        here = here.set_axis(keys, axis=1).assign(at=here.index)
+        there = there.set_axis(keys, axis=1).assign(to=there.index)
+        here_rows = _typed(here, keys)
+        there_rows = _typed(there, keys)
+        joined = pairs.merge(here_rows, on='at').merge(there_rows, on=keys)
+        pairs = (
+            joined[['row', 'to']]
+            .rename(columns={'to': 'at'})
+            .drop_duplicates()
+            .reset_index(drop=True)
+        )
+    return pairs
 
 
-def reached(
-    tables: dict[str, pd.DataFrame], route: Route, fact: str
-) -> dict[int, set[int]]:
-    """For each row of `fact`, the rows of the route's last table it
-    reaches (indices into that table)."""
-    out: dict[int, set[int]] = {}
-    for row in tables[fact].index:
-        at: set[int] = {row}
-        table = fact
-        for link in route.up:
-            nxt: set[int] = set()
-            for r in at:
-                values = tuple(
-                    tables[table].loc[r, c] for c in link.child_columns
-                )
-                nxt.update(
-                    _match(tables[link.parent], link.parent_columns, values)
-                )
-            at, table = nxt, link.parent
-        for link in route.down:
-            nxt = set()
-            for r in at:
-                values = tuple(
-                    tables[table].loc[r, c] for c in link.parent_columns
-                )
-                nxt.update(
-                    _match(tables[link.child], link.child_columns, values)
-                )
-            at, table = nxt, link.child
-        out[row] = at
+def _typed(frame: pd.DataFrame, keys: list[str]) -> pd.DataFrame:
+    """Keys as text naming the type and the value, so a merge joins only
+    equal values of one type."""
+    out = frame.copy()
+    for key in keys:
+        out[key] = [f'{_kind(v)}:{_plain(v)!r}' for v in out[key]]
     return out
 
 
-@dataclass
-class Answer:
-    """The labels the oracle expects: for each entity, its fact rows, and
-    the entities that have no label at all (a dangling shared link)."""
-
-    members: dict[Any, set[int]]
-    unlabelled: set[Any]
-    route: Route
-
-
-def answer(case: Any) -> Answer:
-    grown = case.grown
-    tables = grown.tables
-    links = [Link.of(r, grown.keys, tables) for r in grown.links]
-    entity_table, entity_column = grown.entity.split('.')
-    named_link = None
-    for link in links:
-        if link.child == entity_table and link.child_columns == (
-            entity_column,
-        ):
-            named_link = link
-    if named_link is not None:
-        # `FOR EACH T.c`, `c` a link: the rows it names, along that link.
-        to_link = routes(links, 'facts', named_link.child)
-        found = [
-            Route(r.up + (named_link,), r.down) for r in to_link if not r.down
-        ]
-        target, column = named_link.parent, named_link.parent_columns[0]
-    else:
-        found = routes(links, 'facts', entity_table)
-        target, column = entity_table, entity_column
-    if not found:
-        raise NoAnswer(f'no route from facts to {target}')
-    route = choose(tables, found)
-    rows = reached(tables, route, 'facts')
-    entity_frame = tables[target]
-    members: dict[Any, set[int]] = {}
-    keyed = column == grown.keys.get(target)
-    for fact_row, hits in rows.items():
-        for hit in hits:
-            value = entity_frame.loc[hit, column]
-            if pd.isna(value):
-                continue
-            members.setdefault(_plain(value), set()).add(fact_row)
-    unlabelled: set[Any] = set()
-    # An entity row whose own way up to a shared parent breaks has no label;
-    # the values of a column have none of their own to break, so a value
-    # joined to no row gets 0 or no label as for one link.
-    if route.down and keyed:
-        # An entity row whose own way up to the shared parent is broken.
-        ups = reached(tables, Route(tuple(reversed(route.down))), target)
-        for row, hits in ups.items():
-            if not hits:
-                unlabelled.add(_plain(entity_frame.loc[row, column]))
-    return Answer(members, unlabelled, route)
-
-
-class NoAnswer(Exception):
-    """The oracle finds no answer: the client must refuse."""
+def _kind(value: Any) -> str:
+    value = _plain(value)
+    if isinstance(value, bool):
+        return 'bool'
+    if isinstance(value, int):
+        return 'int'
+    if isinstance(value, str):
+        return 'str'
+    return type(value).__name__
 
 
 def _plain(value: Any) -> Any:
-    if hasattr(value, 'item'):
+    if isinstance(value, np.generic):
         return value.item()
     return value
 
 
-def label(
-    case: Any, found: Answer, entity: Any, anchor: pd.Timestamp
-) -> float | None:
-    """The label of `entity` at `anchor`, or None where it has none."""
+# --- the answer ----------------------------------------------------------------
+
+
+@dataclass
+class Answer:
+    """What the oracle expects of a case."""
+
+    #: `regression`, `binary_classification`, `multiclass_classification`,
+    #: or `ranking` (a binary class per candidate).
+    task: str
+    #: Every entity, by its value as the client names it.
+    entities: list[Any]
+    #: For each entity, the aggregated table's rows its route joins it to.
+    members: dict[Any, set[int]]
+    #: Entities with no label at all, whatever the window.
+    unlabelled: set[Any]
+    route: Route | None
+    #: A static target's value per entity.
+    static: dict[Any, Any] = field(default_factory=dict)
+
+    def describe(self) -> str:
+        if self.route is None:
+            return 'no route'
+        return ' / '.join(
+            f'{s.link.named}->{s.link.parent} {"up" if s.forward else "down"}'
+            for s in self.route
+        )
+
+
+def answer(case: Any) -> Answer:
+    """The oracle's answer to `case`, or `NoAnswer` naming the rule that
+    leaves none. Rules about the column hold before rules about routes:
+    a schema refuses a declaration before a query is read."""
     question = case.question
-    facts = case.grown.tables['facts']
+    grown = case.grown
+    tables = grown.tables
+    for (table, column), stype in grown.stypes.items():
+        dtype = dtype_of(tables[table][column])
+        if stype not in MEANINGS[dtype]:
+            raise NoAnswer('meaning', f'{dtype} as {stype}')
+    stype = question.stype
+    target = question.target
+    if not question.windowed and question.filter == 'entity':
+        raise NoAnswer('static-filter', 'a window filter on a static target')
+    if target == 'linked-static':
+        raise NoAnswer('linked-target', 'd0.city is not the entity table')
+    if target == 'past':
+        raise NoAnswer('past', 'the window ends at the prediction time')
+    if target in ('SUM', 'AVG', 'MIN', 'MAX') and stype != 'numerical':
+        raise NoAnswer('aggregate', f'{target} of a {stype} column')
+    if target in ('COUNT_DISTINCT', 'FIRST', 'LAST', 'static') and (
+        stype not in PREDICTABLE
+    ):
+        raise NoAnswer('unpredictable', f'{target} of a {stype} column')
+    for (table, column), stype in grown.stypes.items():
+        if stype == 'timestamp' and dtype_of(tables[table][column]) == 'text':
+            held = tables[table][column].dropna()
+            read = pd.to_datetime(held, errors='coerce', format='ISO8601')
+            if held.size and read.isna().all():
+                raise NoAnswer('not-dates', f'{table}.{column} holds no dates')
+    links = links_of(grown)
+    table, column = grown.entity.split('.')
+    named = next(
+        (
+            link
+            for link in links
+            if link.child == table
+            and link.child_columns[0] == column
+            and not link.value
+            and link.child != link.parent
+        ),
+        None,
+    )
+    route: Route | None = None
+    if named is not None:
+        found = every_route(links, 'facts', named.child)
+        if found:
+            route = choose(tables, found)
+            pairs = walk(tables, route, 'facts')
+            values = tables[named.child][column]
+            route = (*route, Step(named, True))
+        else:
+            table, column = named.parent, named.parent_columns[0]
+            named = None
+    if named is None:
+        # The values of a column, not a key: the route ends in a step up
+        # into them.
+        tail = grown.keys.get(table) != column
+        found = every_route(links, 'facts', table, tail)
+        if not found:
+            raise NoAnswer('no-route', f'no route from facts to {table}')
+        route = choose(tables, found, tail)
+        pairs = walk(tables, route, 'facts')
+        values = tables[table][column]
+    key = grown.keys.get(table)
+    keyed = named is None and key == column
+    members: dict[Any, set[int]] = {}
+    for row, at in zip(pairs['row'], pairs['at'], strict=True):
+        value = values.loc[at]
+        if pd.isna(value):
+            continue
+        members.setdefault(_plain(value), set()).add(int(row))
+    unlabelled: set[Any] = set()
+    assert route is not None
+    last = route[-1] if route else None
+    if keyed and last is not None and not last.up:
+        # The entity's own leading up step, the route's last step read
+        # backwards, is broken: a null or dangling link.
+        back = Step(last.link, not last.forward)
+        joined = set(walk(tables, (back,), table)['row'])
+        for row in tables[table].index:
+            if row not in joined:
+                unlabelled.add(_plain(tables[table].loc[row, column]))
+    elif keyed and last is not None and last.link.value:
+        # The entity's own step up into the table of values: a null breaks
+        # it; a value no row on the other side holds is still a value, and
+        # joins no row.
+        held = tables[table][list(last.end_columns)].notna().all(axis=1)
+        for row in tables[table].index[~held]:
+            unlabelled.add(_plain(tables[table].loc[row, column]))
+    entity_frame = tables[named.parent if named is not None else table]
+    entity_column = named.parent_columns[0] if named is not None else column
+    entities = [
+        _plain(v) for v in pd.unique(entity_frame[entity_column].dropna())
+    ]
+    static: dict[Any, Any] = {}
+    if target == 'static':
+        frame = tables[table]
+        for value, label in zip(frame[column], frame['value'], strict=True):
+            if pd.notna(value):
+                static[_plain(value)] = _plain(label)
+    return Answer(
+        task_of(question), entities, members, unlabelled, route, static
+    )
+
+
+def dtype_of(series: pd.Series) -> str:
+    """The kind of values `series` holds, as `MEANINGS` names them."""
+    sample = series.dropna()
+    if pd.api.types.is_bool_dtype(series):
+        return 'bool'
+    if pd.api.types.is_integer_dtype(series):
+        return 'int'
+    if pd.api.types.is_float_dtype(series):
+        return 'float'
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return 'timestamp'
+    if len(sample) and isinstance(sample.iloc[0], Decimal):
+        return 'decimal'
+    return 'text'
+
+
+def task_of(question: Any) -> str:
+    target = question.target
+    if target == 'rank':
+        return 'ranking'
+    if target == 'binary':
+        return 'binary_classification'
+    if target in ('static', 'FIRST', 'LAST'):
+        return (
+            'regression'
+            if question.stype == 'numerical'
+            else 'multiclass_classification'
+        )
+    return 'regression'
+
+
+# --- labels --------------------------------------------------------------------
+
+
+def times(case: Any) -> pd.Series:
+    """The aggregated table's time per row, as a timestamp, read the way
+    its kind is written; a time read through a link, through it."""
+    grown = case.grown
+    facts = grown.tables['facts']
+    kind_ = grown.topology.time
+    if kind_ == 'linked':
+        dates = grown.tables['dates'].set_index('date_id')['date']
+        return (
+            facts['date_id']
+            .map(lambda k: dates.get(k) if pd.notna(k) else pd.NaT)
+            .astype('datetime64[ns]')
+        )
+    column = facts['at']
+    if kind_ == 'yyyymmdd':
+        return pd.to_datetime(column.astype('string'), format='%Y%m%d')
+    if kind_ in ('text', 'date'):
+        return pd.to_datetime(column.astype('string'), format='%Y-%m-%d')
+    return pd.to_datetime(column)
+
+
+def kept(case: Any, rows: pd.DataFrame, at: pd.Series) -> pd.Series:
+    """Whether each of `rows` passes the question's filter: a column of
+    `facts`, or of `d0`, read through `facts.d0_id` (no row, or a null,
+    passes nothing)."""
+    which = case.question.filter
+    true = pd.Series(True, index=rows.index)
+    if which in ('none', 'entity'):
+        return true
+    if which == 'number':
+        held = rows['amount'] > 15
+    elif which == 'text':
+        held = rows['status'] == 'paid'
+    elif which == 'bool':
+        held = rows['flag'] == True  # noqa: E712 - a nullable column
+    elif which == 'time':
+        held = at > pd.Timestamp('2024-02-01')
+    elif which == 'key':
+        held = rows['fid'] > 20
+    else:
+        d0 = case.grown.tables['d0'].set_index('d0_id')
+        column = 'city' if which == 'linked-text' else 'rank'
+        looked = rows['d0_id'].map(
+            lambda k: d0[column].get(k) if pd.notna(k) else None
+        )
+        held = (
+            looked == 'Paris'
+            if which == 'linked-text'
+            else looked.map(lambda v: v is not None and pd.notna(v) and v > 3)
+        )
+    return held.fillna(False).astype(bool)
+
+
+@dataclass(frozen=True)
+class OneOf:
+    """A label any of several values may be: `FIRST` and `LAST` where rows
+    tie on time."""
+
+    values: frozenset[Any]
+
+
+def label(case: Any, found: Answer, entity: Any, anchor: pd.Timestamp) -> Any:
+    """The label of `entity` at `anchor`, or None where it has none; a
+    ranking's is a list, one bool per candidate."""
+    question = case.question
+    if question.target == 'static':
+        held = found.static.get(entity)
+        if held is None or (not isinstance(held, str) and pd.isna(held)):
+            return None
+        return _typed_label(question, held)
     if entity in found.unlabelled:
         return None
+    facts = case.grown.tables['facts']
+    when = times(case)
     rows = facts.loc[sorted(found.members.get(entity, set()))]
-    at = rows['at']
-    inside = at <= anchor + pd.Timedelta(days=question.end)
-    if question.start is not None:
-        inside &= at > anchor + pd.Timedelta(days=question.start)
-    rows = rows[inside.fillna(False)]
-    if question.target_filter:
-        rows = rows[kept(case, rows)]
-    if question.aggregation == 'COUNT':
-        value: float | None = float(len(rows))
+    at = when.loc[rows.index]
+    inside = (at > anchor + pd.Timedelta(days=question.start)) & (
+        at <= anchor + pd.Timedelta(days=question.end)
+    )
+    inside = inside.fillna(False).astype(bool)
+    rows, at = rows[inside], at[inside]
+    held = kept(case, rows, at)
+    rows, at = rows[held], at[held]
+    if question.target == 'rank':
+        reached = set(rows['d0_id'].dropna().map(_plain))
+        return [c in reached for c in case.grown.candidates]
+    aggregation = question.aggregation
+    if aggregation == 'COUNT':
+        value: Any = float(len(rows))
     else:
-        amounts = rows['amount'].dropna().astype(float)
-        if question.aggregation == 'SUM':
-            value = float(amounts.sum())
-        elif amounts.empty:
+        present = rows['value'].notna()
+        column, at = rows['value'][present], at[present]
+        if aggregation == 'SUM':
+            value = float(sum((_exact(v) for v in column), Decimal(0)))
+        elif aggregation == 'COUNT_DISTINCT':
+            value = float(len({(_kind(v), _plain(v)) for v in column}))
+        elif column.empty:
             value = None
-        elif question.aggregation == 'AVG':
-            value = float(amounts.mean())
-        elif question.aggregation == 'MIN':
-            value = float(amounts.min())
+        elif aggregation == 'AVG':
+            value = float(
+                sum((_exact(v) for v in column), Decimal(0)) / len(column)
+            )
+        elif aggregation == 'MIN':
+            value = float(min(_exact(v) for v in column))
+        elif aggregation == 'MAX':
+            value = float(max(_exact(v) for v in column))
         else:
-            value = float(amounts.max())
-    if value is not None and question.threshold:
-        value = float(value > 0)
+            edge = at.min() if aggregation == 'FIRST' else at.max()
+            tied = {_typed_label(question, v) for v in column[at == edge]}
+            return (
+                next(iter(tied)) if len(tied) == 1 else OneOf(frozenset(tied))
+            )
+    if question.target == 'binary':
+        return bool(value is not None and value > question.threshold)
+    return value
+
+
+def _exact(value: Any) -> Decimal:
+    if isinstance(value, Decimal):
+        return value
+    return Decimal(str(_plain(value)))
+
+
+def _typed_label(question: Any, value: Any) -> Any:
+    value = _plain(value)
+    if question.stype == 'numerical':
+        return float(value)
     return value
 
 
@@ -312,22 +640,61 @@ def passes_entity_filter(
     case: Any, found: Answer, entity: Any, anchor: pd.Timestamp
 ) -> bool:
     """`COUNT(facts.*, -INF, 0, days) > 0` at `anchor`."""
-    facts = case.grown.tables['facts']
-    rows = facts.loc[sorted(found.members.get(entity, set()))]
-    return bool(((rows['at'] <= anchor).fillna(False)).any())
+    if case.question.filter != 'entity':
+        return True
+    when = times(case)
+    rows = sorted(found.members.get(entity, set()))
+    return bool((when.loc[rows] <= anchor).fillna(False).any())
 
 
-def kept(case: Any, rows: pd.DataFrame) -> pd.Series:
-    """Whether each of `rows` passes the question's filter, `table.column =
-    'value'`: a column of `facts`, or of a table a link of `facts` points
-    at, read through that link (no row, or a null, passes nothing)."""
-    left, value = case.question.target_filter.split(' = ')
-    table, column = left.split('.')
-    value = value.strip("'")
-    if table == 'facts':
-        return (rows[column] == value).fillna(False).astype(bool)
-    parent = case.grown.tables[table].set_index(f'{table}_id')[column]
-    held = rows[f'{table}_id'].map(
-        lambda key: parent.get(key) if pd.notna(key) else None
-    )
-    return (held == value).fillna(False).astype(bool)
+def labelled(case: Any, found: Answer, anchor: pd.Timestamp) -> dict[Any, Any]:
+    """Every entity that is a context example at `anchor`, with its label:
+    those with a label passing the entity filter, and for a static column
+    only those not asked about."""
+    out = {}
+    asked = set(case.grown.indices)
+    for entity in found.entities:
+        if case.question.target == 'static' and entity in asked:
+            continue
+        if not passes_entity_filter(case, found, entity, anchor):
+            continue
+        value = label(case, found, entity, anchor)
+        if value is not None:
+            out[entity] = value
+    return out
+
+
+def no_context(case: Any, found: Answer, latest: pd.Timestamp) -> bool:
+    """Whether no entity has a label at any anchor up to `latest`, a day
+    apart, back to the first row's time: no example exists to learn
+    from, and the client must say so."""
+    first = times(case).min()
+    if pd.isna(first):
+        return True
+    anchor = latest
+    while anchor >= first - pd.Timedelta(days=case.question.end):
+        if labelled(case, found, anchor):
+            return False
+        anchor -= pd.Timedelta(days=1)
+    return True
+
+
+# --- typed equality ------------------------------------------------------------
+
+
+def same(want: Any, got: Any) -> bool:
+    """Equal and of one type: no `1 == '1'`, `1 == 1.0` or `True == 1`;
+    floats compared at float32 with a tolerance."""
+    if isinstance(want, OneOf):
+        return any(same(v, got) for v in want.values)
+    if isinstance(want, bool) or isinstance(got, bool):
+        return type(want) is type(got) and want == got
+    if isinstance(want, float):
+        if not isinstance(got, float):
+            return False
+        return math.isclose(
+            got, float(np.float32(want)), rel_tol=1e-6, abs_tol=1e-6
+        )
+    if isinstance(want, int):
+        return isinstance(got, int) and want == got
+    return type(want) is type(got) and want == got

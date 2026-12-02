@@ -2,27 +2,38 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Generated cases: schemas grown from topology settings, and queries
-assembled from parts against them.
+"""Generated cases: schemas grown from topology settings, queries
+assembled from parts against them, and the source each is read from.
 
 A `Topology` is a handful of settings (depth, star fan-out, snowflake,
-diamond, shared parent, the kind of the first link, key types, the entity's
-kind); `grow` builds tables, keys and links from it and a seed, with values
-drawn to hit the edges a label is computed over: rows on a window's bounds,
-null and dangling links, null values, rows no link reaches. A chain, a star,
-a snowflake and a diamond are settings of it, not shapes written by hand.
+diamond, how the entity is reached, a hub, a self-link, the kind of the
+first link, key types, the entity's kind, the time column's kind); `grow`
+builds tables, keys and links from it, a `Question` and a seed, with
+values drawn to hit the edges a label is computed over: rows on a
+window's bounds, null and dangling links, null values, rows no link
+reaches. A chain, a star, a snowflake, a diamond, a bridge and a hub are
+settings of it, not shapes written by hand.
 
-`covering` picks topologies so that every pair of settings appears together
-at least once; `cases` asks each of them every question. Nothing here knows
-the client's answer: `generated_oracle.py` computes it from the tables and
-links alone. The design is `docs/development/designs/generated-coverage.md`.
+A `Question` is a target (an aggregation, a class, a static column, a
+ranking, a past window), the column it reads (its data type, its semantic
+type, whether it holds nulls), a window and a filter.
+
+`covering` picks rows of every setting, schema, question and source
+alike, so that every pair of two settings' values appears together at
+least once: a pairwise covering set, not the cross product. Nothing here
+knows the client's answer: `generated_oracle.py` computes it from the
+tables and links alone. The design is
+`docs/development/designs/generated-coverage.md`.
 """
 
 from __future__ import annotations
 
 import itertools
+import os
+import uuid
 from collections.abc import Iterator
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
+from decimal import Decimal
 from typing import Any
 
 import numpy as np
@@ -31,12 +42,17 @@ import pandas as pd
 from sdm_client import Relationship
 
 ANCHOR = pd.Timestamp('2024-03-01')
-#: Days from ANCHOR the aggregated table's rows fall on: the bounds of a
-#: 30-day window at ANCHOR and at a month or two before it, and either side.
-OFFSETS = [-95, -90, -65, -60, -35, -30, -29, -5, 0, 1, 15, 29, 30, 31, 45, 60]
+#: Days from ANCHOR the aggregated table's rows fall on: the bounds of the
+#: windows asked at ANCHOR and at a month or two before it, and either
+#: side.
+OFFSETS = [-95, -90, -65, -60, -35, -30, -29, -5, 0, 1, 10, 15, 29, 30, 31, 40]
 ROWS = 7
 FACTS = 60
 CITIES = ['Paris', 'Lyon', 'Nice', 'paris', 'Rome']
+COLOURS = ['red', 'green', 'blue', 'Red']
+#: Settings of the run beyond the covering set: more seeds, each a
+#: covering set of its own data (nightly).
+SEEDS = range(int(os.environ.get('SDM_GENERATED_SEEDS', '1')))
 
 
 @dataclass(frozen=True)
@@ -45,19 +61,31 @@ class Topology:
 
     - `depth`: links from the aggregated table, `facts`, up to the top of
       its path, `p<depth>`.
-    - `star`: dimensions hung off `facts` beside the path.
+    - `star`: dimensions `d<i>` hung off `facts` beside the path.
     - `snowflake`: each such dimension has a dimension of its own.
     - `diamond`: a second path of the same depth from `facts` to the top.
-    - `shared`: the entity is `cards`, which points at the top, so `facts`
-      reaches it only through that shared parent.
+    - `reach`: how `facts` reaches the entity's table:
+      `up` (the entity is the top of the path), `shared` (`cards`, which
+      points at the top: one turn, up then down), `bridge` (`promos`,
+      many-to-many through `facts_promos`: down then up), `down`
+      (`returns`, a child of `facts`), `two-turn` (`brands`, through
+      `listings`, which points at the top and at `brands`: up, down, up).
+    - `hub`: `countries`, a parent of three rows, of the top of the path
+      and of the entity's table: a shared parent nearly everything points
+      at, so a route through it is always there to be refused.
+    - `self_link`: `p1.prev_p1_id` points at `p1` itself.
     - `first`: the first link of the path: `plain` (one key column),
       `composite` (two columns), `value` (a column that repeats in its
       parent, which is not the parent's key), or `role` (a second link from
-      `facts` into the same table, named as a role).
-    - `key`: `int` or `text` keys.
-    - `entity`: `key` (the top's key), `value` (a plain column of the
-      entity table), or `link` (the link column of the table just below
-      the top, naming that link).
+      `facts` into the same table, named as a role: two links into one
+      parent).
+    - `key`: `int`, `text` or `uuid` (uuid-like text) keys.
+    - `entity`: `key` (the entity table's key), `value` (a plain column of
+      it), `link` (the link column into it from the table before it on
+      the route, naming that link), or `composite` (a key of two columns).
+    - `time`: the aggregated table's time column: a `timestamp`, a `date`,
+      a `yyyymmdd` integer, `text`, or `linked` (read through a link to a
+      table of dates, `facts.date_id.date`).
     - `orphan`: a table nothing links.
     """
 
@@ -65,124 +93,378 @@ class Topology:
     star: int = 0
     snowflake: bool = False
     diamond: bool = False
-    shared: bool = False
+    reach: str = 'up'
+    hub: bool = False
+    self_link: bool = False
     first: str = 'plain'
     key: str = 'int'
     entity: str = 'key'
+    time: str = 'timestamp'
     orphan: bool = False
 
-    def normal(self) -> Topology:
-        """The same settings, where some cannot hold together, made to:
-        a diamond needs two links, a snowflake a star, and a link entity
-        names a link to the top (so neither a shared parent nor a value
-        link at depth one, where that link is the value's)."""
+    def normal(self, question: Question | None = None) -> Topology:
+        """The same settings, where some cannot hold together, made to.
+
+        A diamond needs two links, a snowflake a star; a link entity names
+        a link into the entity's table, which `shared` and `down` have
+        none of; a key of two columns is the top of a one-link path; a
+        question reading a dimension needs one."""
         t = self
         if t.diamond and t.depth < 2:
             t = replace(t, diamond=False)
+        if question is not None and question.needs_dimension and not t.star:
+            t = replace(t, star=1)
         if t.snowflake and not t.star:
             t = replace(t, snowflake=False)
+        if t.first == 'role' and t.diamond:
+            t = replace(t, first='plain')
+        if question is not None and question.target == 'static':
+            # A static column is the entity table's own, asked of its rows
+            # by their key.
+            t = replace(t, entity='key')
+            if t.reach == 'up' and t.depth == 1 and t.first == 'composite':
+                t = replace(t, first='plain')
         if t.entity == 'link' and (
-            t.shared or (t.depth == 1 and t.first in ('value', 'composite'))
+            t.reach in ('shared', 'down')
+            or (
+                t.reach == 'up'
+                and t.depth == 1
+                and t.first in ('value', 'composite')
+            )
         ):
             t = replace(t, entity='key')
         if (
-            t.first == 'composite'
+            t.entity == 'key'
+            and t.reach == 'up'
             and t.depth == 1
-            and t.entity == 'key'
-            and not t.shared
+            and t.first == 'composite'
         ):
-            # A key of two columns is not an entity (owner, 1 Dec).
-            t = replace(t, entity='value')
-        if t.first == 'role' and t.diamond:
-            t = replace(t, first='plain')
+            t = replace(t, entity='composite')
+        if t.entity == 'composite':
+            # `FOR EACH p1.p1_id`, one column of `p1`'s key of two: the
+            # values of that column.
+            t = replace(
+                t, reach='up', depth=1, first='composite', diamond=False
+            )
         return t
 
     @property
     def name(self) -> str:
         parts = [
             f'd{self.depth}',
+            self.reach,
             self.first,
             self.key,
             f'entity-{self.entity}',
+            f'time-{self.time}',
         ]
         if self.star:
             parts.append(
                 f'star{self.star}' + ('-snow' if self.snowflake else '')
             )
-        if self.diamond:
-            parts.append('diamond')
-        if self.shared:
-            parts.append('shared')
-        if self.orphan:
-            parts.append('orphan')
+        for flag in ('diamond', 'hub', 'self_link', 'orphan'):
+            if getattr(self, flag):
+                parts.append(flag.replace('_', '-'))
         return '_'.join(parts)
 
 
-SETTINGS: dict[str, list[Any]] = {
-    'depth': [1, 2, 3, 4],
+@dataclass(frozen=True)
+class Question:
+    """A target assembled from parts, and a filter.
+
+    - `target`: an aggregation (`SUM`, `AVG`, `MIN`, `MAX`, `COUNT`,
+      `COUNT_DISTINCT`, `FIRST`, `LAST`), `binary` (an aggregation over a
+      threshold), `static` (the entity table's own column, no window: a
+      regression or a class by its semantic type), `linked-static` (a
+      column of a dimension of `facts`, which no answer reads), `rank`
+      (`LIST_DISTINCT` of a link, `RANK TOP 2`, with candidates), or
+      `past` (a window ending at the prediction time).
+    - `dtype`: the data type of the column read, `value`: `int`,
+      `float`, `decimal`, `bool`, `text`, `timestamp`.
+    - `stype`: its semantic type, as declared on the schema.
+    - `nulls`: whether it holds nulls.
+    - `window`: the window, in days.
+    - `filter`: inside the aggregation, on a column of `facts` of a kind
+      (`number`, `text`, `bool`, `time`, `key`), on a dimension's column
+      (`linked-text`, `linked-number`); or `entity`, a filter on the
+      entities; or `none`.
+    """
+
+    target: str = 'SUM'
+    dtype: str = 'float'
+    stype: str = 'numerical'
+    nulls: bool = True
+    window: tuple[int, int] = (0, 30)
+    filter: str = 'none'
+
+    def normal(self, topology: Topology) -> Question:
+        """The same question, where a part names a column the schema
+        does not have, made to: a time read through a link leaves `facts`
+        no time column of its own to filter on."""
+        if self.filter == 'time' and topology.time == 'linked':
+            return replace(self, filter='key')
+        return self
+
+    @property
+    def needs_dimension(self) -> bool:
+        return self.target in ('rank', 'linked-static') or self.filter in (
+            'linked-text',
+            'linked-number',
+        )
+
+    @property
+    def aggregation(self) -> str:
+        """The aggregation the target applies, where it applies one."""
+        if self.target == 'binary':
+            return 'SUM' if self.numeric else 'COUNT'
+        if self.target == 'past':
+            return 'COUNT'
+        if self.target == 'rank':
+            return 'LIST_DISTINCT'
+        return self.target
+
+    @property
+    def numeric(self) -> bool:
+        return self.stype == 'numerical' and self.dtype in (
+            'int',
+            'float',
+            'decimal',
+        )
+
+    @property
+    def windowed(self) -> bool:
+        return self.target not in ('static', 'linked-static')
+
+    @property
+    def start(self) -> int:
+        return -30 if self.target == 'past' else self.window[0]
+
+    @property
+    def end(self) -> int:
+        return 0 if self.target == 'past' else self.window[1]
+
+    def condition(self) -> str | None:
+        return {
+            'none': None,
+            'entity': None,
+            'number': 'facts.amount > 15',
+            'text': "facts.status = 'paid'",
+            'bool': 'facts.flag = true',
+            'time': 'facts.at > 2024-02-01',
+            'key': 'facts.fid > 20',
+            'linked-text': "d0.city = 'Paris'",
+            'linked-number': 'd0.rank > 3',
+        }[self.filter]
+
+    def query(self, entity: str, entity_table: str) -> str:
+        if self.target == 'static':
+            target = f'{entity_table}.value'
+        elif self.target == 'linked-static':
+            target = 'd0.city'
+        else:
+            aggregation = self.aggregation
+            column = {
+                'COUNT': 'facts.*',
+                'LIST_DISTINCT': 'facts.d0_id',
+            }.get(aggregation, 'facts.value')
+            condition = self.condition()
+            inner = column + (f' WHERE {condition}' if condition else '')
+            target = f'{aggregation}({inner}, {self.start}, {self.end}, days)'
+            if self.target == 'binary':
+                target += f' > {self.threshold}'
+            if self.target == 'rank':
+                target += ' RANK TOP 2'
+        text = f'PREDICT {target} FOR EACH {entity}'
+        if self.filter == 'entity':
+            text += ' WHERE COUNT(facts.*, -INF, 0, days) > 0'
+        return text
+
+    @property
+    def threshold(self) -> int:
+        return 20 if self.aggregation == 'SUM' else 1
+
+    @property
+    def name(self) -> str:
+        parts = [
+            self.target.lower(),
+            self.dtype,
+            self.stype,
+            'nulls' if self.nulls else 'whole',
+            f'{self.window[0]}..{self.window[1]}',
+        ]
+        if self.filter != 'none':
+            parts.append(f'where-{self.filter}')
+        return '-'.join(parts)
+
+
+SOURCES = ['frames', 'duckdb', 'sqlite', 'postgres', 'custom']
+
+SCHEMA_SETTINGS: dict[str, list[Any]] = {
+    'depth': [1, 2, 3],
     'star': [0, 1, 2],
     'snowflake': [False, True],
     'diamond': [False, True],
-    'shared': [False, True],
+    'reach': ['up', 'shared', 'bridge', 'down', 'two-turn'],
+    'hub': [False, True],
+    'self_link': [False, True],
     'first': ['plain', 'composite', 'value', 'role'],
-    'key': ['int', 'text'],
-    'entity': ['key', 'value', 'link'],
+    'key': ['int', 'text', 'uuid'],
+    'entity': ['key', 'value', 'link', 'composite'],
+    'time': ['timestamp', 'date', 'yyyymmdd', 'text', 'linked'],
     'orphan': [False, True],
 }
+QUESTION_SETTINGS: dict[str, list[Any]] = {
+    'target': [
+        'SUM',
+        'AVG',
+        'MIN',
+        'MAX',
+        'COUNT',
+        'COUNT_DISTINCT',
+        'FIRST',
+        'LAST',
+        'binary',
+        'static',
+        'linked-static',
+        'rank',
+        'past',
+    ],
+    # The column read, `dtype:stype`: every semantic type each data type
+    # may be declared as, and four it may not.
+    'column': [
+        'float:numerical',
+        'int:numerical',
+        'decimal:numerical',
+        'int:categorical',
+        'float:ID',
+        'bool:categorical',
+        'text:categorical',
+        'text:text',
+        'text:ID',
+        'timestamp:timestamp',
+        'bool:numerical',
+        'text:numerical',
+        'timestamp:categorical',
+        'int:text',
+    ],
+    'nulls': [True, False],
+    'window': [(0, 30), (10, 40)],
+    'filter': [
+        'none',
+        'number',
+        'text',
+        'bool',
+        'time',
+        'key',
+        'linked-text',
+        'linked-number',
+        'entity',
+    ],
+}
+SETTINGS: dict[str, list[Any]] = {
+    **SCHEMA_SETTINGS,
+    **QUESTION_SETTINGS,
+    'source': SOURCES,
+}
+#: A second covering set, for routes: every schema setting with every
+#: question a route's labels are read through, over a numerical column
+#: and a time column every source holds today, so each pair of them is
+#: answered and its labels judged, not refused for another reason.
+ROUTE_SETTINGS: dict[str, list[Any]] = {
+    **SETTINGS,
+    'time': ['timestamp', 'date', 'text'],
+    'target': ['SUM', 'AVG', 'MIN', 'MAX', 'COUNT', 'binary', 'rank'],
+    'column': ['float:numerical', 'int:numerical', 'decimal:numerical'],
+}
 
-#: Named topologies always in the set.
-NAMED = {
-    'chain': Topology(depth=3),
-    'star': Topology(depth=1, star=2),
-    'snowflake': Topology(depth=2, star=2, snowflake=True),
-    'diamond': Topology(depth=2, diamond=True),
+#: Settings rows always in the first covering set: the named shapes, each
+#: a plain SUM on frames, and the shapes each known gap of the suite is
+#: held by, so none of them outlives its case.
+NAMED: dict[str, dict[str, Any]] = {
+    'chain': {'depth': 3},
+    'star': {'star': 2},
+    'snowflake': {'depth': 2, 'star': 2, 'snowflake': True},
+    'diamond': {'depth': 2, 'diamond': True},
+    'shared-parent': {'reach': 'shared'},
+    'bridge': {'reach': 'bridge'},
+    'hub-beside-a-bridge': {'reach': 'bridge', 'hub': True},
+    'down-only': {'reach': 'down'},
+    'two-turns': {'reach': 'two-turn', 'depth': 2},
+    'two-turns-beside-a-hub': {'reach': 'two-turn', 'hub': True},
+    'self-link': {'self_link': True, 'depth': 2},
+    'two-links-into-one-parent': {'first': 'role'},
+    'a-static-number': {'target': 'static', 'column': 'int:numerical'},
+    'a-static-class-of-booleans': {
+        'target': 'static',
+        'column': 'bool:categorical',
+    },
+    'text-times-in-a-source-of-ones-own': {'source': 'custom', 'time': 'text'},
+    'text-values-in-a-source-of-ones-own': {
+        'source': 'custom',
+        'entity': 'value',
+    },
 }
 
 
-def covering(settings: dict[str, list[Any]] = SETTINGS) -> list[Topology]:
-    """Topologies in which every pair of two settings' values appears
-    together at least once, chosen greedily; with the named ones."""
+def covering(
+    settings: dict[str, list[Any]] = SETTINGS,
+    seed: int = 0,
+    named: dict[str, dict[str, Any]] = NAMED,
+) -> list[dict[str, Any]]:
+    """Rows of settings in which every pair of two settings' values appears
+    together at least once, chosen greedily; with the named rows. A seed
+    other than 0 shuffles the order values are tried in, so each seed
+    covers the pairs with other rows."""
+    rng = np.random.default_rng(seed)
     names = list(settings)
+    order = {
+        name: (
+            list(values)
+            if not seed
+            else [values[i] for i in rng.permutation(len(values))]
+        )
+        for name, values in settings.items()
+    }
     uncovered = {
-        (a, va, b, vb)
+        (a, repr(va), b, repr(vb))
         for a, b in itertools.combinations(names, 2)
         for va in settings[a]
         for vb in settings[b]
     }
-    chosen: list[Topology] = list(NAMED.values())
+    base = {name: values[0] for name, values in settings.items()}
+    chosen: list[dict[str, Any]] = [{**base, **r} for r in named.values()]
+
+    def pairs(row: dict[str, Any]) -> set[tuple[str, str, str, str]]:
+        return {
+            (x, repr(row[x]), y, repr(row[y]))
+            for x, y in itertools.combinations(names, 2)
+        }
+
+    for row in chosen:
+        uncovered -= pairs(row)
     while uncovered:
-        best, gain = None, -1
-        # Each candidate starts from one uncovered pair and fills the rest
-        # value by value, taking whichever covers the most pairs left.
-        a, va, b, vb = min(uncovered, key=repr)
-        row = {a: va, b: vb}
+        # Each row starts from one uncovered pair and fills the rest value
+        # by value, taking whichever covers the most pairs left.
+        a, va, b, vb = min(uncovered)
+        row = {
+            a: next(v for v in settings[a] if repr(v) == va),
+            b: next(v for v in settings[b] if repr(v) == vb),
+        }
         for name in names:
             if name in row:
                 continue
             row[name] = max(
-                settings[name],
+                order[name],
                 key=lambda v: sum(
-                    (n, row[n], name, v) in uncovered
-                    or (name, v, n, row[n]) in uncovered
+                    (n, repr(row[n]), name, repr(v)) in uncovered
+                    or (name, repr(v), n, repr(row[n])) in uncovered
                     for n in row
                 ),
             )
-        best = row
-        gain = sum(
-            (x, best[x], y, best[y]) in uncovered
-            for x, y in itertools.combinations(names, 2)
-        )
-        uncovered -= {
-            (x, best[x], y, best[y])
-            for x, y in itertools.combinations(names, 2)
-        }
-        if gain:
-            chosen.append(Topology(**best))
-    seen: dict[str, Topology] = {}
-    for topology in chosen:
-        normal = topology.normal()
-        seen.setdefault(normal.name, normal)
-    return list(seen.values())
+        ordered = {name: row[name] for name in names}
+        uncovered -= pairs(ordered)
+        chosen.append(ordered)
+    return chosen
 
 
 # --- growing a schema ----------------------------------------------------------
@@ -196,19 +478,31 @@ class Grown:
     tables: dict[str, pd.DataFrame]
     keys: dict[str, Any]
     links: list[Relationship]
+    #: The time column of each table that has one, as `Schema` takes it.
+    times: dict[str, str]
+    #: Semantic types declared on the schema, by `(table, column)`.
+    stypes: dict[tuple[str, str], str]
     entity: str
+    entity_table: str
     indices: list[Any]
+    candidates: list[Any] | None
 
 
-def _ids(kind: str, table: str, n: int) -> pd.Series:
+def _ids(kind: str, table: str, n: int, rng: np.random.Generator) -> pd.Series:
     if kind == 'int':
         return pd.Series(range(1, n + 1), dtype='Int64')
+    if kind == 'uuid':
+        return pd.Series(
+            [
+                str(uuid.UUID(int=int(rng.integers(2**62)) << 64 | i))
+                for i in range(n)
+            ],
+            dtype='string',
+        )
     return pd.Series([f'{table}{i}' for i in range(1, n + 1)], dtype='string')
 
 
-def _refs(
-    rng: np.random.Generator, kind: str, parent: pd.Series, n: int
-) -> pd.Series:
+def _refs(rng: np.random.Generator, parent: pd.Series, n: int) -> pd.Series:
     """`n` references to `parent`'s values: never its last value, so a row
     no link reaches exists; one in eight null; one dangling."""
     pool = parent.tolist()[:-1]
@@ -216,8 +510,8 @@ def _refs(
     for at in range(0, n, 8):
         drawn[at] = None
     if n > 3:
-        drawn[3] = 999 if kind == 'int' else 'missing'
-    return pd.Series(drawn, dtype='Int64' if kind == 'int' else 'string')
+        drawn[3] = 999 if parent.dtype == 'Int64' else 'missing'
+    return pd.Series(drawn, dtype=parent.dtype)
 
 
 def _table(
@@ -225,46 +519,107 @@ def _table(
 ) -> pd.DataFrame:
     return pd.DataFrame(
         {
-            f'{name}_id': _ids(kind, name, n),
+            f'{name}_id': _ids(kind, name, n, rng),
             'city': pd.Series(
                 [CITIES[int(rng.integers(len(CITIES)))] for _ in range(n)],
                 dtype='string',
+            ),
+            'rank': pd.Series(
+                [int(rng.integers(1, 7)) for _ in range(n)], dtype='Int64'
             ),
         }
     )
 
 
-def grow(topology: Topology, seed: int) -> Grown:
-    t = topology.normal()
+def values(
+    rng: np.random.Generator, dtype: str, n: int, nulls: bool
+) -> pd.Series:
+    """`n` values of `dtype`, with an edge or two: `-0.0`, case variants,
+    repeats (so a distinct count differs from a count); every seventh
+    null where `nulls`."""
+    if dtype == 'int':
+        drawn: list[Any] = [int(rng.integers(-3, 40)) for _ in range(n)]
+        kind = 'Int64'
+    elif dtype == 'float':
+        drawn = [float(rng.integers(-6, 80)) / 2 for _ in range(n)]
+        drawn[1 % n] = -0.0
+        kind = 'Float64'
+    elif dtype == 'decimal':
+        drawn = [Decimal(int(rng.integers(-300, 4000))) / 100 for _ in range(n)]
+        kind = 'object'
+    elif dtype == 'bool':
+        drawn = [bool(rng.integers(2)) for _ in range(n)]
+        kind = 'boolean'
+    elif dtype == 'text':
+        drawn = [COLOURS[int(rng.integers(len(COLOURS)))] for _ in range(n)]
+        kind = 'string'
+    else:
+        drawn = [
+            ANCHOR + pd.Timedelta(days=int(rng.integers(-200, 200)))
+            for _ in range(n)
+        ]
+        kind = 'datetime64[ns]'
+    if nulls:
+        for at in range(5, n, 7):
+            drawn[at] = None
+    return pd.Series(drawn, dtype=kind)
+
+
+def _times(kind: str, stamps: list[pd.Timestamp]) -> pd.Series:
+    if kind in ('timestamp', 'linked'):
+        return pd.Series(stamps, dtype='datetime64[ns]')
+    if kind == 'date':
+        return pd.Series([s.date() for s in stamps], dtype='object')
+    if kind == 'yyyymmdd':
+        return pd.Series(
+            [int(s.strftime('%Y%m%d')) for s in stamps], dtype='Int64'
+        )
+    return pd.Series([s.strftime('%Y-%m-%d') for s in stamps], dtype='string')
+
+
+def grow(topology: Topology, question: Question, seed: int) -> Grown:
+    t = topology.normal(question)
     rng = np.random.default_rng(seed)
     kind = t.key
     tables: dict[str, pd.DataFrame] = {}
     keys: dict[str, Any] = {}
     links: list[Relationship] = []
 
+    def table(name: str, n: int = ROWS) -> None:
+        tables[name] = _table(rng, kind, name, n)
+        keys[name] = f'{name}_id'
+
     def link(child: str, parent: str, column: str | None = None) -> None:
         column = column or f'{parent}_id'
         tables[child][column] = _refs(
-            rng, kind, tables[parent][f'{parent}_id'], len(tables[child])
+            rng, tables[parent][f'{parent}_id'], len(tables[child])
         )
         links.append(Relationship(child, column, parent, f'{parent}_id'))
 
     # The path, top first, so each table's parent exists when it is linked.
     path = [f'p{level}' for level in range(1, t.depth + 1)]
+    top = path[-1]
+    if t.hub:
+        table('countries', 3)
     for at, name in enumerate(reversed(path)):
-        tables[name] = _table(rng, kind, name, ROWS + at)
-        keys[name] = f'{name}_id'
+        table(name, ROWS + at)
         if at:
-            link(name, list(reversed(path))[at - 1])
+            link(name, path[t.depth - at])
+    if t.hub:
+        link(top, 'countries')
+    if t.self_link:
+        link('p1', 'p1', 'prev_p1_id')
     if t.diamond:
         branch = [f'q{level}' for level in range(1, t.depth)]
         for at, name in enumerate(reversed(branch)):
-            tables[name] = _table(rng, kind, name, ROWS + at)
-            keys[name] = f'{name}_id'
-            link(name, path[-1] if at == 0 else list(reversed(branch))[at - 1])
+            table(name, ROWS + at)
+            link(name, top if at == 0 else branch[t.depth - 1 - at])
+    stamps = [
+        ANCHOR + pd.Timedelta(days=int(d)) for d in rng.choice(OFFSETS, FACTS)
+    ]
     facts = pd.DataFrame(
         {
-            'fid': range(FACTS),
+            'fid': pd.Series(range(FACTS), dtype='Int64'),
             'amount': pd.array(
                 [
                     None if i % 13 == 6 else float(rng.integers(1, 40))
@@ -275,12 +630,34 @@ def grow(topology: Topology, seed: int) -> Grown:
             'status': pd.Series(
                 rng.choice(['paid', 'open', 'refunded'], FACTS), dtype='string'
             ),
-            'at': [
-                ANCHOR + pd.Timedelta(days=int(d))
-                for d in rng.choice(OFFSETS, FACTS)
-            ],
+            'flag': pd.array(
+                [
+                    None if i % 11 == 4 else bool(rng.integers(2))
+                    for i in range(FACTS)
+                ],
+                dtype='boolean',
+            ),
+            'value': values(rng, question.dtype, FACTS, question.nulls),
         }
     )
+    times = {'facts': 'at'}
+    if t.time == 'linked':
+        days = sorted({s.normalize() for s in stamps})
+        tables['dates'] = pd.DataFrame(
+            {
+                'date_id': pd.Series(range(1, len(days) + 1), dtype='Int64'),
+                'date': pd.Series(days, dtype='datetime64[ns]'),
+            }
+        )
+        keys['dates'] = 'date_id'
+        number = {day: i + 1 for i, day in enumerate(days)}
+        facts['date_id'] = pd.Series(
+            [number[s.normalize()] for s in stamps], dtype='Int64'
+        )
+        links.append(Relationship('facts', 'date_id', 'dates', 'date_id'))
+        times['facts'] = 'date_id.date'
+    else:
+        facts['at'] = _times(t.time, stamps)
     tables['facts'] = facts
     keys['facts'] = 'fid'
     first = path[0]
@@ -332,126 +709,171 @@ def grow(topology: Topology, seed: int) -> Grown:
         link('facts', 'q1')
     for d in range(t.star):
         name = f'd{d}'
-        tables[name] = _table(rng, kind, name)
-        keys[name] = f'{name}_id'
+        table(name)
         if t.snowflake:
             sub = f'd{d}s'
-            tables[sub] = _table(rng, kind, sub)
-            keys[sub] = f'{sub}_id'
+            table(sub)
             link(name, sub)
         link('facts', name)
-    top = path[-1]
-    if t.shared:
-        tables['cards'] = _table(rng, kind, 'cards', ROWS + 2)
-        keys['cards'] = 'cards_id'
+    entity_table = top
+    before: str | None = path[-2] if t.depth > 1 else 'facts'
+    if t.reach == 'shared':
+        entity_table, before = 'cards', None
+        table('cards', ROWS + 2)
         link('cards', top)
+    elif t.reach == 'bridge':
+        entity_table, before = 'promos', 'facts_promos'
+        table('promos', 6)
+        # Each fact in no promotion, one or two; a few links null or
+        # dangling.
+        rows_of: list[Any] = []
+        promos_of: list[Any] = []
+        pool = tables['promos']['promos_id'].tolist()[:-1]
+        for fid in range(FACTS):
+            for _ in range(int(rng.choice([0, 1, 1, 2]))):
+                rows_of.append(fid)
+                promos_of.append(pool[int(rng.integers(len(pool)))])
+        rows_of[2] = None
+        promos_of[4] = None
+        promos_of[6] = 999 if kind == 'int' else 'missing'
+        rows_of[8] = 999
+        tables['facts_promos'] = pd.DataFrame(
+            {
+                'link_id': pd.Series(range(len(rows_of)), dtype='Int64'),
+                'fid': pd.Series(rows_of, dtype='Int64'),
+                'promos_id': pd.Series(
+                    promos_of, dtype=tables['promos']['promos_id'].dtype
+                ),
+            }
+        )
+        keys['facts_promos'] = 'link_id'
+        links.append(Relationship('facts_promos', 'fid', 'facts', 'fid'))
+        links.append(
+            Relationship('facts_promos', 'promos_id', 'promos', 'promos_id')
+        )
+    elif t.reach == 'down':
+        entity_table, before = 'returns', None
+        table('returns', 12)
+        tables['returns']['fid'] = _refs(rng, facts['fid'], 12)
+        links.append(Relationship('returns', 'fid', 'facts', 'fid'))
+    elif t.reach == 'two-turn':
+        entity_table, before = 'brands', 'listings'
+        table('brands', 5)
+        table('listings', 10)
+        link('listings', top)
+        link('listings', 'brands')
+    if t.hub and entity_table != top:
+        link(entity_table, 'countries')
     if t.orphan:
-        tables['notes'] = _table(rng, kind, 'notes', 3)
-        keys['notes'] = 'notes_id'
-    entity_table = 'cards' if t.shared else top
+        table('notes', 3)
+    entity_frame = tables[entity_table]
+    if question.target == 'static':
+        entity_frame['value'] = values(
+            rng, question.dtype, len(entity_frame), question.nulls
+        )
+    stypes = {('facts', 'value'): question.stype}
+    if question.target == 'static':
+        stypes = {(entity_table, 'value'): question.stype}
     if t.entity == 'value':
         entity = f'{entity_table}.city'
-        indices = sorted(
-            tables[entity_table]['city'].dropna().unique().tolist()
-        )
+        indices = sorted(entity_frame['city'].dropna().unique().tolist())
     elif t.entity == 'link':
-        below = path[-2] if t.depth > 1 else 'facts'
+        assert before is not None
         column = (
             f'ship_{top}_id'
-            if (below == 'facts' and t.first == 'role')
-            else f'{top}_id'
+            if (before == 'facts' and t.first == 'role')
+            else f'{entity_table}_id'
         )
-        entity = f'{below}.{column}'
-        indices = tables[top][f'{top}_id'].tolist()
+        entity = f'{before}.{column}'
+        indices = entity_frame[f'{entity_table}_id'].tolist()
     else:
-        entity = f'{entity_table}.{keys[entity_table]}'
-        indices = tables[entity_table][keys[entity_table]].tolist()
-    return Grown(t, tables, keys, links, entity, indices)
+        entity = f'{entity_table}.{entity_table}_id'
+        indices = entity_frame[f'{entity_table}_id'].dropna().unique().tolist()
+    if question.target == 'static':
+        # The rows asked about are not context for a static column, so
+        # half the entities are asked about and half are context.
+        indices = indices[::2]
+    candidates = (
+        tables['d0']['d0_id'].tolist() if question.target == 'rank' else None
+    )
+    return Grown(
+        t,
+        tables,
+        keys,
+        links,
+        times,
+        stypes,
+        entity,
+        entity_table,
+        [_plain(i) for i in indices],
+        candidates and [_plain(c) for c in candidates],
+    )
 
 
-# --- questions -----------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class Question:
-    """A target assembled from parts, and a filter on the entities."""
-
-    aggregation: str = 'SUM'
-    start: int | None = 0
-    end: int = 30
-    target_filter: str | None = None
-    threshold: str | None = None
-    entity_filter: bool = False
-
-    def query(self, entity: str) -> str:
-        column = '*' if self.aggregation == 'COUNT' else 'amount'
-        inner = f'facts.{column}'
-        if self.target_filter:
-            inner += f' WHERE {self.target_filter}'
-        start = '-INF' if self.start is None else str(self.start)
-        target = f'{self.aggregation}({inner}, {start}, {self.end}, days)'
-        if self.threshold:
-            target += f' {self.threshold}'
-        text = f'PREDICT {target} FOR EACH {entity}'
-        if self.entity_filter:
-            text += ' WHERE COUNT(facts.*, -INF, 0, days) > 0'
-        return text
-
-    @property
-    def name(self) -> str:
-        parts = [self.aggregation.lower(), f'{self.start}..{self.end}']
-        if self.target_filter:
-            linked = 'd0.' in self.target_filter
-            parts.append('linked-filter' if linked else 'target-filter')
-        if self.threshold:
-            parts.append('class')
-        if self.entity_filter:
-            parts.append('entity-filter')
-        return '-'.join(parts)
-
-
-QUESTIONS = [
-    Question('SUM'),
-    Question('COUNT'),
-    Question('AVG'),
-    Question('MIN'),
-    Question('MAX'),
-    Question('SUM', target_filter="facts.status = 'paid'"),
-    Question('COUNT', threshold='> 0'),
-    Question('SUM', start=-30, end=0),
-    # A filter on the table a link of the aggregated rows points at; asked
-    # where `facts` has a dimension.
-    Question('SUM', target_filter="d0.city = 'Paris'"),
-    Question('COUNT', target_filter="d0.city = 'Paris'", threshold='> 0'),
-    Question('SUM', entity_filter=True),
-]
+def _plain(value: Any) -> Any:
+    return value.item() if hasattr(value, 'item') else value
 
 
 @dataclass
 class Case:
     grown: Grown
     question: Question
+    source: str
     seed: int
     name: str = field(default='')
 
     @property
     def query(self) -> str:
-        return self.question.query(self.grown.entity)
+        return self.question.query(self.grown.entity, self.grown.entity_table)
+
+    def settings(self) -> dict[str, Any]:
+        return {
+            **asdict(self.grown.topology),
+            **asdict(self.question),
+            'source': self.source,
+            'seed': self.seed,
+        }
 
 
-def cases(seeds: range = range(1)) -> Iterator[Case]:
-    for topology, question, seed in itertools.product(
-        covering(), QUESTIONS, seeds
-    ):
-        if (
-            'd0.' in (question.target_filter or '')
-            and not topology.normal().star
-        ):
-            continue
-        grown = grow(topology, seed)
-        yield Case(
-            grown,
-            question,
-            seed,
-            f'{grown.topology.name}-{question.name}-s{seed}',
-        )
+def case_of(row: dict[str, Any], seed: int) -> Case:
+    topology = Topology(**{k: row[k] for k in SCHEMA_SETTINGS})
+    dtype, stype = row['column'].split(':')
+    question = Question(
+        target=row['target'],
+        dtype=dtype,
+        stype=stype,
+        nulls=row['nulls'],
+        window=row['window'],
+        filter=row['filter'],
+    ).normal(topology)
+    grown = grow(topology, question, seed)
+    return Case(
+        grown,
+        question,
+        row['source'],
+        seed,
+        f'{grown.topology.name}-{question.name}-{row["source"]}-s{seed}',
+    )
+
+
+def cases(seeds: range = SEEDS) -> Iterator[Case]:
+    seen: set[str] = set()
+    for seed in seeds:
+        rows = covering(SETTINGS, seed) + covering(ROUTE_SETTINGS, seed, {})
+        for row in rows:
+            case = case_of(row, seed)
+            if case.name not in seen:
+                seen.add(case.name)
+                yield case
+
+
+__all__ = [
+    'ANCHOR',
+    'Case',
+    'Grown',
+    'Question',
+    'Topology',
+    'case_of',
+    'cases',
+    'covering',
+]

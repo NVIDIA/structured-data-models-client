@@ -1,0 +1,246 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": [
+  {
+   "type": "str",
+   "value": "d01"
+  },
+  {
+   "type": "str",
+   "value": "d02"
+  },
+  {
+   "type": "str",
+   "value": "d03"
+  },
+  {
+   "type": "str",
+   "value": "d04"
+  },
+  {
+   "type": "str",
+   "value": "d05"
+  },
+  {
+   "type": "str",
+   "value": "d06"
+  },
+  {
+   "type": "str",
+   "value": "d07"
+  }
+ ],
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "task": "ranking"
+ },
+ "indices": [
+  {
+   "type": "str",
+   "value": "promos1"
+  },
+  {
+   "type": "str",
+   "value": "promos2"
+  },
+  {
+   "type": "str",
+   "value": "promos3"
+  },
+  {
+   "type": "str",
+   "value": "promos4"
+  },
+  {
+   "type": "str",
+   "value": "promos5"
+  },
+  {
+   "type": "str",
+   "value": "promos6"
+  }
+ ],
+ "keys": {
+  "countries": [
+   "countries_id"
+  ],
+  "d0": [
+   "d0_id"
+  ],
+  "d0s": [
+   "d0s_id"
+  ],
+  "facts": [
+   "fid"
+  ],
+  "facts_promos": [
+   "link_id"
+  ],
+  "notes": [
+   "notes_id"
+  ],
+  "p1": [
+   "p1_id"
+  ],
+  "p2": [
+   "p2_id"
+  ],
+  "promos": [
+   "promos_id"
+  ],
+  "q1": [
+   "q1_id"
+  ]
+ },
+ "known": "a ranking whose LIST_DISTINCT holds a filter is refused: \"the rows to rank are chosen by a filter ... this cannot write\"",
+ "links": [
+  [
+   "p1",
+   "p2_id",
+   "p2",
+   "p2_id"
+  ],
+  [
+   "p2",
+   "countries_id",
+   "countries",
+   "countries_id"
+  ],
+  [
+   "q1",
+   "p2_id",
+   "p2",
+   "p2_id"
+  ],
+  [
+   "facts",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "facts",
+   "q1_id",
+   "q1",
+   "q1_id"
+  ],
+  [
+   "d0",
+   "d0s_id",
+   "d0s",
+   "d0s_id"
+  ],
+  [
+   "facts",
+   "d0_id",
+   "d0",
+   "d0_id"
+  ],
+  [
+   "facts_promos",
+   "fid",
+   "facts",
+   "fid"
+  ],
+  [
+   "facts_promos",
+   "promos_id",
+   "promos",
+   "promos_id"
+  ],
+  [
+   "promos",
+   "countries_id",
+   "countries",
+   "countries_id"
+  ]
+ ],
+ "name": "d2_bridge_plain_text_entity-key_time-text_star1-snow_diamond_hub_orphan-rank-float-numerical-nulls-0..30-where-number-postgres-s0",
+ "query": "PREDICT LIST_DISTINCT(facts.d0_id WHERE facts.amount > 15, 0, 30, days) RANK TOP 2 FOR EACH promos.promos_id",
+ "settings": {
+  "depth": "2",
+  "diamond": "True",
+  "dtype": "float",
+  "entity": "key",
+  "filter": "number",
+  "first": "plain",
+  "hub": "True",
+  "key": "text",
+  "nulls": "True",
+  "orphan": "True",
+  "reach": "bridge",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "True",
+  "source": "postgres",
+  "star": "1",
+  "stype": "numerical",
+  "target": "rank",
+  "time": "text",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "countries": [
+   0,
+   1200
+  ],
+  "d0": [
+   1200,
+   1600
+  ],
+  "d0s": [
+   2800,
+   1288
+  ],
+  "facts": [
+   4088,
+   7648
+  ],
+  "facts_promos": [
+   11736,
+   3016
+  ],
+  "notes": [
+   14752,
+   1176
+  ],
+  "p1": [
+   15928,
+   1640
+  ],
+  "p2": [
+   17568,
+   1656
+  ],
+  "promos": [
+   19224,
+   1640
+  ],
+  "q1": [
+   20864,
+   1592
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "numerical"
+  ]
+ ],
+ "tables": [
+  "countries",
+  "d0",
+  "d0s",
+  "facts",
+  "facts_promos",
+  "notes",
+  "p1",
+  "p2",
+  "promos",
+  "q1"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}

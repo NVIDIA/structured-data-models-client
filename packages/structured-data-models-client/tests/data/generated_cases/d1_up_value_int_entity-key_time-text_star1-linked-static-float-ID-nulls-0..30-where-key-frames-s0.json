@@ -1,0 +1,123 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "code": "INVALID_REQUEST",
+  "one_of": [
+   "is not reachable through a foreign key",
+   "a query follows one foreign key rather than a path",
+   "There is no foreign key from table"
+  ],
+  "refusal": "linked-target",
+  "says": []
+ },
+ "indices": [
+  {
+   "type": "int",
+   "value": 1
+  },
+  {
+   "type": "int",
+   "value": 2
+  },
+  {
+   "type": "int",
+   "value": 3
+  },
+  {
+   "type": "int",
+   "value": 4
+  },
+  {
+   "type": "int",
+   "value": 5
+  },
+  {
+   "type": "int",
+   "value": 6
+  },
+  {
+   "type": "int",
+   "value": 7
+  }
+ ],
+ "keys": {
+  "d0": [
+   "d0_id"
+  ],
+  "facts": [
+   "fid"
+  ],
+  "p1": [
+   "p1_id"
+  ]
+ },
+ "links": [
+  [
+   "facts",
+   "city",
+   "p1",
+   "city"
+  ],
+  [
+   "facts",
+   "d0_id",
+   "d0",
+   "d0_id"
+  ]
+ ],
+ "name": "d1_up_value_int_entity-key_time-text_star1-linked-static-float-ID-nulls-0..30-where-key-frames-s0",
+ "query": "PREDICT d0.city FOR EACH p1.p1_id",
+ "settings": {
+  "depth": "1",
+  "diamond": "False",
+  "dtype": "float",
+  "entity": "key",
+  "filter": "key",
+  "first": "value",
+  "hub": "False",
+  "key": "int",
+  "nulls": "True",
+  "orphan": "False",
+  "reach": "up",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "frames",
+  "star": "1",
+  "stype": "ID",
+  "target": "linked-static",
+  "time": "text",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "d0": [
+   0,
+   1240
+  ],
+  "facts": [
+   1240,
+   6688
+  ],
+  "p1": [
+   7928,
+   1240
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "ID"
+  ]
+ ],
+ "tables": [
+  "d0",
+  "facts",
+  "p1"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}

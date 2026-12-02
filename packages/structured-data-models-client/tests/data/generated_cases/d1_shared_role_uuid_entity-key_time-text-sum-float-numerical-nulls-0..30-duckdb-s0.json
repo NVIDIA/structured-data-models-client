@@ -1,0 +1,382 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "labels": [
+   {
+    "2023-12-02": [
+     [
+      {
+       "type": "str",
+       "value": "048039af-c851-d760-0000-000000000004"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "08275ef3-51bb-1ac1-0000-000000000002"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "1fc7d4a4-3f10-caf1-0000-000000000007"
+      },
+      {
+       "type": "float",
+       "value": 22.5
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "28949a40-2b0c-ef4f-0000-000000000006"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "379b4f0a-cd7f-4b3f-0000-000000000005"
+      },
+      {
+       "type": "float",
+       "value": 22.5
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "3a94aaf2-7b37-2f27-0000-000000000001"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ]
+    ],
+    "2024-01-01": [
+     [
+      {
+       "type": "str",
+       "value": "048039af-c851-d760-0000-000000000004"
+      },
+      {
+       "type": "float",
+       "value": -0.5
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "08275ef3-51bb-1ac1-0000-000000000002"
+      },
+      {
+       "type": "float",
+       "value": 24.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "1fc7d4a4-3f10-caf1-0000-000000000007"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "28949a40-2b0c-ef4f-0000-000000000006"
+      },
+      {
+       "type": "float",
+       "value": 38.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "379b4f0a-cd7f-4b3f-0000-000000000005"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "3a94aaf2-7b37-2f27-0000-000000000001"
+      },
+      {
+       "type": "float",
+       "value": 24.0
+      }
+     ]
+    ],
+    "2024-01-31": [
+     [
+      {
+       "type": "str",
+       "value": "048039af-c851-d760-0000-000000000004"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "08275ef3-51bb-1ac1-0000-000000000002"
+      },
+      {
+       "type": "float",
+       "value": 74.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "1fc7d4a4-3f10-caf1-0000-000000000007"
+      },
+      {
+       "type": "float",
+       "value": 0.5
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "28949a40-2b0c-ef4f-0000-000000000006"
+      },
+      {
+       "type": "float",
+       "value": 78.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "379b4f0a-cd7f-4b3f-0000-000000000005"
+      },
+      {
+       "type": "float",
+       "value": 0.5
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "3a94aaf2-7b37-2f27-0000-000000000001"
+      },
+      {
+       "type": "float",
+       "value": 74.0
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "str",
+       "value": "048039af-c851-d760-0000-000000000004"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "08275ef3-51bb-1ac1-0000-000000000002"
+      },
+      {
+       "type": "float",
+       "value": 82.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "1fc7d4a4-3f10-caf1-0000-000000000007"
+      },
+      {
+       "type": "float",
+       "value": 75.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "28949a40-2b0c-ef4f-0000-000000000006"
+      },
+      {
+       "type": "float",
+       "value": 62.5
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "379b4f0a-cd7f-4b3f-0000-000000000005"
+      },
+      {
+       "type": "float",
+       "value": 75.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "3a94aaf2-7b37-2f27-0000-000000000001"
+      },
+      {
+       "type": "float",
+       "value": 82.0
+      }
+     ]
+    ]
+   }
+  ],
+  "task": "regression"
+ },
+ "indices": [
+  {
+   "type": "str",
+   "value": "3104c93b-08a4-79e0-0000-000000000000"
+  },
+  {
+   "type": "str",
+   "value": "3a94aaf2-7b37-2f27-0000-000000000001"
+  },
+  {
+   "type": "str",
+   "value": "08275ef3-51bb-1ac1-0000-000000000002"
+  },
+  {
+   "type": "str",
+   "value": "04b54130-2600-f6cb-0000-000000000003"
+  },
+  {
+   "type": "str",
+   "value": "048039af-c851-d760-0000-000000000004"
+  },
+  {
+   "type": "str",
+   "value": "379b4f0a-cd7f-4b3f-0000-000000000005"
+  },
+  {
+   "type": "str",
+   "value": "28949a40-2b0c-ef4f-0000-000000000006"
+  },
+  {
+   "type": "str",
+   "value": "1fc7d4a4-3f10-caf1-0000-000000000007"
+  },
+  {
+   "type": "str",
+   "value": "0a777ece-028f-5a72-0000-000000000008"
+  }
+ ],
+ "keys": {
+  "cards": [
+   "cards_id"
+  ],
+  "facts": [
+   "fid"
+  ],
+  "p1": [
+   "p1_id"
+  ]
+ },
+ "links": [
+  [
+   "facts",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "facts",
+   "ship_p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "cards",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ]
+ ],
+ "name": "d1_shared_role_uuid_entity-key_time-text-sum-float-numerical-nulls-0..30-duckdb-s0",
+ "query": "PREDICT SUM(facts.value, 0, 30, days) FOR EACH cards.cards_id",
+ "settings": {
+  "depth": "1",
+  "diamond": "False",
+  "dtype": "float",
+  "entity": "key",
+  "filter": "none",
+  "first": "role",
+  "hub": "False",
+  "key": "uuid",
+  "nulls": "True",
+  "orphan": "False",
+  "reach": "shared",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "duckdb",
+  "star": "0",
+  "stype": "numerical",
+  "target": "SUM",
+  "time": "text",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "cards": [
+   0,
+   2176
+  ],
+  "facts": [
+   2176,
+   10176
+  ],
+  "p1": [
+   12352,
+   1512
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "numerical"
+  ]
+ ],
+ "tables": [
+  "cards",
+  "facts",
+  "p1"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}

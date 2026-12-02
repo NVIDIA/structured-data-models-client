@@ -1,0 +1,290 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "labels": [
+   {
+    "2023-12-02": [
+     [
+      {
+       "type": "str",
+       "value": "Lyon"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "Nice"
+      },
+      {
+       "type": "float",
+       "value": 1.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "Paris"
+      },
+      {
+       "type": "float",
+       "value": 1.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "paris"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ]
+    ],
+    "2024-01-01": [
+     [
+      {
+       "type": "str",
+       "value": "Lyon"
+      },
+      {
+       "type": "float",
+       "value": 1.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "Nice"
+      },
+      {
+       "type": "float",
+       "value": 1.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "Paris"
+      },
+      {
+       "type": "float",
+       "value": 2.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "paris"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ]
+    ],
+    "2024-01-31": [
+     [
+      {
+       "type": "str",
+       "value": "Lyon"
+      },
+      {
+       "type": "float",
+       "value": 3.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "Nice"
+      },
+      {
+       "type": "float",
+       "value": 1.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "Paris"
+      },
+      {
+       "type": "float",
+       "value": 6.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "paris"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "str",
+       "value": "Lyon"
+      },
+      {
+       "type": "float",
+       "value": 3.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "Nice"
+      },
+      {
+       "type": "float",
+       "value": 4.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "Paris"
+      },
+      {
+       "type": "float",
+       "value": 7.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "paris"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ]
+    ]
+   }
+  ],
+  "task": "regression"
+ },
+ "indices": [
+  {
+   "type": "str",
+   "value": "Lyon"
+  },
+  {
+   "type": "str",
+   "value": "Nice"
+  },
+  {
+   "type": "str",
+   "value": "Paris"
+  },
+  {
+   "type": "str",
+   "value": "paris"
+  }
+ ],
+ "keys": {
+  "brands": [
+   "brands_id"
+  ],
+  "facts": [
+   "fid"
+  ],
+  "listings": [
+   "listings_id"
+  ],
+  "p1": [
+   "p1_id"
+  ]
+ },
+ "links": [
+  [
+   "facts",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "listings",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "listings",
+   "brands_id",
+   "brands",
+   "brands_id"
+  ]
+ ],
+ "name": "d1_two-turn_plain_int_entity-value_time-date-count-float-numerical-nulls-0..30-where-key-duckdb-s0",
+ "query": "PREDICT COUNT(facts.* WHERE facts.fid > 20, 0, 30, days) FOR EACH brands.city",
+ "settings": {
+  "depth": "1",
+  "diamond": "False",
+  "dtype": "float",
+  "entity": "value",
+  "filter": "key",
+  "first": "plain",
+  "hub": "False",
+  "key": "int",
+  "nulls": "True",
+  "orphan": "False",
+  "reach": "two-turn",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "duckdb",
+  "star": "0",
+  "stype": "numerical",
+  "target": "COUNT",
+  "time": "date",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "brands": [
+   0,
+   1192
+  ],
+  "facts": [
+   1192,
+   4872
+  ],
+  "listings": [
+   6064,
+   1944
+  ],
+  "p1": [
+   8008,
+   1240
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "numerical"
+  ]
+ ],
+ "tables": [
+  "brands",
+  "facts",
+  "listings",
+  "p1"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}

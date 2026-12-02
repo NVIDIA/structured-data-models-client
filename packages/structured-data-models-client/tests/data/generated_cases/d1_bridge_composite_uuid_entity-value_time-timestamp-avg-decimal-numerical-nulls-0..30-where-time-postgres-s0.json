@@ -1,0 +1,159 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "labels": [
+   {
+    "2024-01-31": [
+     [
+      {
+       "type": "str",
+       "value": "Nice"
+      },
+      {
+       "type": "float",
+       "value": 15.736666666666666
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "Paris"
+      },
+      {
+       "type": "float",
+       "value": 15.826666666666666
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "str",
+       "value": "Nice"
+      },
+      {
+       "type": "float",
+       "value": 24.831818181818182
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "Paris"
+      },
+      {
+       "type": "float",
+       "value": 27.013333333333332
+      }
+     ]
+    ]
+   }
+  ],
+  "task": "regression"
+ },
+ "indices": [
+  {
+   "type": "str",
+   "value": "Nice"
+  },
+  {
+   "type": "str",
+   "value": "Paris"
+  }
+ ],
+ "keys": {
+  "facts": [
+   "fid"
+  ],
+  "facts_promos": [
+   "link_id"
+  ],
+  "p1": [
+   "p1_id",
+   "part"
+  ],
+  "promos": [
+   "promos_id"
+  ]
+ },
+ "links": [
+  [
+   "facts",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "facts_promos",
+   "fid",
+   "facts",
+   "fid"
+  ],
+  [
+   "facts_promos",
+   "promos_id",
+   "promos",
+   "promos_id"
+  ]
+ ],
+ "name": "d1_bridge_composite_uuid_entity-value_time-timestamp-avg-decimal-numerical-nulls-0..30-where-time-postgres-s0",
+ "query": "PREDICT AVG(facts.value WHERE facts.at > 2024-02-01, 0, 30, days) FOR EACH promos.city",
+ "settings": {
+  "depth": "1",
+  "diamond": "False",
+  "dtype": "decimal",
+  "entity": "value",
+  "filter": "time",
+  "first": "composite",
+  "hub": "False",
+  "key": "uuid",
+  "nulls": "True",
+  "orphan": "False",
+  "reach": "bridge",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "postgres",
+  "star": "0",
+  "stype": "numerical",
+  "target": "AVG",
+  "time": "timestamp",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "facts": [
+   0,
+   8256
+  ],
+  "facts_promos": [
+   8256,
+   4920
+  ],
+  "p1": [
+   13176,
+   2616
+  ],
+  "promos": [
+   15792,
+   1456
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "numerical"
+  ]
+ ],
+ "tables": [
+  "facts",
+  "facts_promos",
+  "p1",
+  "promos"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}

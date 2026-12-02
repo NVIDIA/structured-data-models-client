@@ -1,0 +1,274 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "labels": [
+   {
+    "2023-12-02": [
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "float",
+       "value": 31.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ]
+    ],
+    "2024-01-01": [
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "float",
+       "value": 64.5
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ]
+    ],
+    "2024-01-31": [
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "float",
+       "value": 145.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "float",
+       "value": 66.5
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "float",
+       "value": 66.5
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "float",
+       "value": 199.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "float",
+       "value": 44.5
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "float",
+       "value": 44.5
+      }
+     ]
+    ]
+   }
+  ],
+  "task": "regression"
+ },
+ "indices": [
+  {
+   "type": "int",
+   "value": 1
+  },
+  {
+   "type": "int",
+   "value": 2
+  },
+  {
+   "type": "int",
+   "value": 3
+  },
+  {
+   "type": "int",
+   "value": 4
+  },
+  {
+   "type": "int",
+   "value": 5
+  }
+ ],
+ "keys": {
+  "brands": [
+   "brands_id"
+  ],
+  "countries": [
+   "countries_id"
+  ],
+  "facts": [
+   "fid"
+  ],
+  "listings": [
+   "listings_id"
+  ],
+  "p1": [
+   "p1_id"
+  ]
+ },
+ "links": [
+  [
+   "p1",
+   "countries_id",
+   "countries",
+   "countries_id"
+  ],
+  [
+   "facts",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "listings",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "listings",
+   "brands_id",
+   "brands",
+   "brands_id"
+  ],
+  [
+   "brands",
+   "countries_id",
+   "countries",
+   "countries_id"
+  ]
+ ],
+ "name": "d1_two-turn_plain_int_entity-key_time-timestamp_hub-sum-float-numerical-nulls-0..30-frames-s0",
+ "query": "PREDICT SUM(facts.value, 0, 30, days) FOR EACH brands.brands_id",
+ "settings": {
+  "depth": "1",
+  "diamond": "False",
+  "dtype": "float",
+  "entity": "key",
+  "filter": "none",
+  "first": "plain",
+  "hub": "True",
+  "key": "int",
+  "nulls": "True",
+  "orphan": "False",
+  "reach": "two-turn",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "frames",
+  "star": "0",
+  "stype": "numerical",
+  "target": "SUM",
+  "time": "timestamp",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "brands": [
+   0,
+   1472
+  ],
+  "countries": [
+   1472,
+   1144
+  ],
+  "facts": [
+   2616,
+   5136
+  ],
+  "listings": [
+   7752,
+   1944
+  ],
+  "p1": [
+   9696,
+   1528
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "numerical"
+  ]
+ ],
+ "tables": [
+  "brands",
+  "countries",
+  "facts",
+  "listings",
+  "p1"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}

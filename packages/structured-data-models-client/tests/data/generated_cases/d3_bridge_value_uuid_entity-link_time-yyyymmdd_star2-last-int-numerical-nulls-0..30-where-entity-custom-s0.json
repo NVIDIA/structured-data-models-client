@@ -1,0 +1,183 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "task": "regression"
+ },
+ "indices": [
+  {
+   "type": "str",
+   "value": "2e78cebf-145c-7802-0000-000000000000"
+  },
+  {
+   "type": "str",
+   "value": "11ecdebd-0ce9-6350-0000-000000000001"
+  },
+  {
+   "type": "str",
+   "value": "0c3313fe-fea0-c749-0000-000000000002"
+  },
+  {
+   "type": "str",
+   "value": "373a92a1-7fe0-5519-0000-000000000003"
+  },
+  {
+   "type": "str",
+   "value": "241f56f4-09fc-b973-0000-000000000004"
+  },
+  {
+   "type": "str",
+   "value": "1f0207da-14b8-1292-0000-000000000005"
+  }
+ ],
+ "keys": {
+  "d0": [
+   "d0_id"
+  ],
+  "d1": [
+   "d1_id"
+  ],
+  "facts": [
+   "fid"
+  ],
+  "facts_promos": [
+   "link_id"
+  ],
+  "p1": [
+   "p1_id"
+  ],
+  "p2": [
+   "p2_id"
+  ],
+  "p3": [
+   "p3_id"
+  ],
+  "promos": [
+   "promos_id"
+  ]
+ },
+ "known": "plan item: a YYYYMMDD integer as the time column is refused as meaning_not_carried",
+ "links": [
+  [
+   "p2",
+   "p3_id",
+   "p3",
+   "p3_id"
+  ],
+  [
+   "p1",
+   "p2_id",
+   "p2",
+   "p2_id"
+  ],
+  [
+   "facts",
+   "city",
+   "p1",
+   "city"
+  ],
+  [
+   "facts",
+   "d0_id",
+   "d0",
+   "d0_id"
+  ],
+  [
+   "facts",
+   "d1_id",
+   "d1",
+   "d1_id"
+  ],
+  [
+   "facts_promos",
+   "fid",
+   "facts",
+   "fid"
+  ],
+  [
+   "facts_promos",
+   "promos_id",
+   "promos",
+   "promos_id"
+  ]
+ ],
+ "name": "d3_bridge_value_uuid_entity-link_time-yyyymmdd_star2-last-int-numerical-nulls-0..30-where-entity-custom-s0",
+ "query": "PREDICT LAST(facts.value, 0, 30, days) FOR EACH facts_promos.promos_id WHERE COUNT(facts.*, -INF, 0, days) > 0",
+ "settings": {
+  "depth": "3",
+  "diamond": "False",
+  "dtype": "int",
+  "entity": "link",
+  "filter": "entity",
+  "first": "value",
+  "hub": "False",
+  "key": "uuid",
+  "nulls": "True",
+  "orphan": "False",
+  "reach": "bridge",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "custom",
+  "star": "2",
+  "stype": "numerical",
+  "target": "LAST",
+  "time": "yyyymmdd",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "d0": [
+   0,
+   1512
+  ],
+  "d1": [
+   1512,
+   1512
+  ],
+  "facts": [
+   3024,
+   10472
+  ],
+  "facts_promos": [
+   13496,
+   4120
+  ],
+  "p1": [
+   17616,
+   2168
+  ],
+  "p2": [
+   19784,
+   2096
+  ],
+  "p3": [
+   21880,
+   1512
+  ],
+  "promos": [
+   23392,
+   1456
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "numerical"
+  ]
+ ],
+ "tables": [
+  "d0",
+  "d1",
+  "facts",
+  "facts_promos",
+  "p1",
+  "p2",
+  "p3",
+  "promos"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}
