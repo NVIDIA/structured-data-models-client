@@ -293,13 +293,15 @@ impl FrameGraph {
         let links = walked
             .links
             .into_iter()
-            .map(|link| SampledLink {
-                fkey: link.edge.column().to_owned(),
-                src: link.edge.child,
-                dst: link.edge.parent,
-                pairs: link.pairs,
+            .map(|link| {
+                Ok(SampledLink {
+                    fkey: link.edge.column()?.to_owned(),
+                    src: link.edge.child,
+                    dst: link.edge.parent,
+                    pairs: link.pairs,
+                })
             })
-            .collect();
+            .collect::<Result<_, CoreError>>()?;
         Ok(crate::subgraph::Walked { tables, links })
     }
 }

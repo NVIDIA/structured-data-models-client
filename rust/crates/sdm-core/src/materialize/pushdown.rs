@@ -287,7 +287,7 @@ pub(super) fn has_rows(
     Some(Filter::HasRows {
         column: key.to_owned(),
         table: table.source.clone(),
-        key: edge.column().to_owned(),
+        key: edge.column().ok()?.to_owned(),
         filters,
         at_least: check.at_least,
     })

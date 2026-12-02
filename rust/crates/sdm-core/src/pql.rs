@@ -369,7 +369,7 @@ fn resolve_here(
         key_columns: profile.capabilities.key_columns_in_filters,
         timestamp_columns: profile.capabilities.timestamp_columns_in_filters,
     };
-    let definition = schema_definition(schema);
+    let definition = schema_definition(schema).map_err(halted)?;
     let validated = match parser::resolve(parsed, &definition, mode, filters) {
         parser::Resolved::Accepted(validated) => validated,
         parser::Resolved::Refused(response) => {
@@ -702,9 +702,11 @@ fn name(value: &Option<String>) -> Option<String> {
     value.clone().filter(|v| !v.is_empty())
 }
 
-fn schema_definition(schema: &SchemaGraph) -> parser::SchemaDefinition {
+/// The validator's schema of `schema`, folded: every link is of one
+/// column, and one that is not is the core's own fault.
+fn schema_definition(schema: &SchemaGraph) -> Result<parser::SchemaDefinition, CoreError> {
     use parser::schema::{Column, ColumnKey, TableDefinition};
-    parser::SchemaDefinition {
+    Ok(parser::SchemaDefinition {
         tables: schema
             .tables
             .iter()
@@ -730,14 +732,16 @@ fn schema_definition(schema: &SchemaGraph) -> parser::SchemaDefinition {
         links: schema
             .links
             .iter()
-            .filter_map(|link| {
-                let (child, parent) = link.single()?;
-                Some(parser::schema::Link {
+            .map(|link| {
+                let (child, parent) = link
+                    .single()
+                    .ok_or_else(|| internal("a link of several columns reached the validator unfolded"))?;
+                Ok(parser::schema::Link {
                     from: ColumnKey::new(&link.child, child),
                     to: ColumnKey::new(&link.parent, parent),
                 })
             })
-            .collect(),
+            .collect::<Result<_, CoreError>>()?,
         left_out: schema
             .left_out
             .iter()
@@ -747,7 +751,7 @@ fn schema_definition(schema: &SchemaGraph) -> parser::SchemaDefinition {
                 dtype: l.dtype.clone(),
             })
             .collect(),
-    }
+    })
 }
 
 macro_rules! same_names {

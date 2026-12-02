@@ -59,16 +59,6 @@ impl SchemaGraph {
         self.tables.iter().find(|t| t.name == name)
     }
 
-    /// The links whose child is `table`, in order.
-    pub fn links_from<'a>(&'a self, table: &'a str) -> impl Iterator<Item = &'a GraphLink> + 'a {
-        self.links.iter().filter(move |l| l.child == table)
-    }
-
-    /// The links whose parent is `table`, in order.
-    pub fn links_to<'a>(&'a self, table: &'a str) -> impl Iterator<Item = &'a GraphLink> + 'a {
-        self.links.iter().filter(move |l| l.parent == table)
-    }
-
     /// Whether some link has `table.column` at either end.
     pub fn is_linked(&self, table: &str, column: &str) -> bool {
         self.links.iter().any(|l| {
@@ -110,10 +100,16 @@ impl GraphLink {
         }
     }
 
-    /// The child's column of a link of one column (its first column of any
-    /// other): what a run's graph, folded, joins on.
-    pub fn column(&self) -> &str {
-        self.child_columns.first().map_or("", String::as_str)
+    /// The child's column of a link of one column: what a run's graph,
+    /// folded, joins on. A link of several columns has none, and asking for
+    /// it is the core's own fault.
+    pub fn column(&self) -> Result<&str, crate::CoreError> {
+        self.single().map(|(child, _)| child).ok_or_else(|| {
+            crate::CoreError::new(
+                crate::Sentence::Internal,
+                "a link of several columns was read as a link of one",
+            )
+        })
     }
 
     /// A link of one column: its child column and its parent column.
@@ -125,21 +121,5 @@ impl GraphLink {
             ([child], [parent]) => Some((child, parent)),
             _ => None,
         }
-    }
-
-    /// Whether the parent's columns are the parent's key.
-    pub fn to_key(&self, graph: &SchemaGraph) -> bool {
-        graph
-            .table(&self.parent)
-            .is_some_and(|t| !t.key.is_empty() && t.key == self.parent_columns)
-    }
-
-    /// Whether both ends are their tables' keys: the child extends the
-    /// parent, one row to one.
-    pub fn one_to_one(&self, graph: &SchemaGraph) -> bool {
-        self.to_key(graph)
-            && graph
-                .table(&self.child)
-                .is_some_and(|t| !t.key.is_empty() && t.key == self.child_columns)
     }
 }

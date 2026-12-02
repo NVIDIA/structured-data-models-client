@@ -198,12 +198,13 @@ impl Graph {
         self.tables.iter().find(|t| t.name == name)
     }
 
-    /// `table`'s foreign keys, each with the table it refers to.
+    /// `table`'s foreign keys, each with the table it refers to. Every edge
+    /// is a link of one column: [`Graph::new`] refuses any other.
     pub fn foreign_keys(&self, table: &str) -> Vec<(&str, &str)> {
         self.edges
             .iter()
             .filter(|e| e.child == table)
-            .map(|e| (e.column(), e.parent.as_str()))
+            .filter_map(|e| Some((e.single()?.0, e.parent.as_str())))
             .collect()
     }
 
@@ -212,7 +213,7 @@ impl Graph {
         self.edges
             .iter()
             .filter(|e| e.parent == table)
-            .map(|e| (e.child.as_str(), e.column()))
+            .filter_map(|e| Some((e.child.as_str(), e.single()?.0)))
             .collect()
     }
 
@@ -334,7 +335,7 @@ impl NativeGraph {
                 .table(&edge.parent)
                 .ok_or_else(invalid_product)?;
             if !edges.insert(edge)
-                || source.column(edge.column()).is_none()
+                || source.column(edge.column()?).is_none()
                 || target.primary_key.is_none()
             {
                 return Err(invalid_product());

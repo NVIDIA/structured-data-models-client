@@ -236,7 +236,7 @@ mod tests {
         .unwrap();
         assert_eq!(graph.links.len(), 2);
         assert_eq!(graph.links[1].child, "lines");
-        assert!(graph.links[1].to_key(&graph));
+        assert_eq!(graph.links[1].parent_columns, graph.tables[0].key);
         let folded = folded(&graph);
         let name = folded_name(&["a".into(), "b".into()]);
         assert_eq!(folded.tables[0].key, std::slice::from_ref(&name));

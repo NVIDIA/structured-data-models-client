@@ -2281,14 +2281,15 @@ async fn check_leading_columns(asker: &Asker, graph: &Graph) -> Result<(), CoreE
         let Some(table) = graph.table(&edge.child) else {
             continue;
         };
-        if let Some(column) = table.column(edge.column())
+        let joined = edge.column()?;
+        if let Some(column) = table.column(joined)
             && !column.unique
         {
             let read = match &table.time_column {
                 Some(time) if table.column(time).is_some() => {
-                    vec![edge.column().to_owned(), time.clone()]
+                    vec![joined.to_owned(), time.clone()]
                 }
-                _ => vec![edge.column().to_owned()],
+                _ => vec![joined.to_owned()],
             };
             push_read(&mut wanted, table, read);
         }
@@ -2385,12 +2386,11 @@ async fn check_single_columns(asker: &Asker, graph: &Graph) -> Result<(), CoreEr
         }
     }
     for edge in &graph.edges {
-        if let Some(column) = graph
-            .table(&edge.child)
-            .and_then(|t| t.column(edge.column()))
+        let joined = edge.column()?;
+        if let Some(column) = graph.table(&edge.child).and_then(|t| t.column(joined))
             && !column.unique
         {
-            add(&edge.child, edge.column());
+            add(&edge.child, joined);
         }
     }
     if missing.is_empty() {
@@ -4419,7 +4419,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
                 link_entity: match &asked.target {
                     Shape::Links(window) => graph.edges.iter().find_map(|edge| {
                         (edge.child == window.table
-                            && Some(edge.column()) == window.column.as_deref())
+                            && edge.column().ok() == window.column.as_deref())
                         .then_some(edge.parent.as_str())
                     }),
                     _ => None,
@@ -4513,7 +4513,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
                 let edge = graph
                     .edges
                     .iter()
-                    .find(|edge| edge.child == window.table && edge.column() == column)
+                    .find(|edge| edge.child == window.table && edge.column().ok() == Some(column.as_str()))
                     .ok_or_else(|| internal("link target does not refer to an entity table"))?;
                 if !sampled_payload
                     .tables
@@ -5088,7 +5088,7 @@ impl Fetch<'_> {
     fn joined(&self, step: usize, near: bool) -> Result<String, CoreError> {
         let child_side = self.up[step] == near;
         if child_side {
-            Ok(self.route[step].column().to_owned())
+            Ok(self.route[step].column()?.to_owned())
         } else {
             graph_key(self.tables[if near { step } else { step + 1 }])
         }
@@ -5679,7 +5679,10 @@ async fn step_rows(
         (Some(frames), None) => frames.keyed(table, keys, &columns)?,
         (None, by) => {
             let key = graph_key(table)?;
-            let joined = by.map_or(key.as_str(), |edge| edge.column());
+            let joined = match by {
+                Some(edge) => edge.column()?,
+                None => key.as_str(),
+            };
             let rows = keyed_rows(asker, table, joined, &[column], keys).await?;
             let batch = batches(&rows, keys.len())?;
             (rows, batch)

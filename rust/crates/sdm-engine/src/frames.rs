@@ -486,8 +486,8 @@ impl Snapshot {
             let src = &tables[&edge.child];
             let dst = &tables[&edge.parent];
             let keys = encoded_keys(
-                named(&src.rows, edge.column())?,
-                src.strings.get(edge.column()).copied(),
+                named(&src.rows, edge.column()?)?,
+                src.strings.get(edge.column()?).copied(),
             )?;
             let mut forward = vec![Vec::new(); dst.rows.num_rows()];
             let mut reverse = vec![Vec::new(); src.rows.num_rows()];
@@ -770,8 +770,8 @@ impl Snapshot {
         }
         let selected = take(&source.rows, source_rows, edge.child_columns.as_slice())?;
         let keys = encoded_keys(
-            named(&selected, edge.column())?,
-            source.strings.get(edge.column()).copied(),
+            named(&selected, edge.column()?)?,
+            source.strings.get(edge.column()?).copied(),
         )?;
         Ok(source_rows
             .iter()
