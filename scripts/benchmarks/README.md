@@ -145,3 +145,20 @@ The URL is passed through the child environment and is not written to results.
 Client HTTP counters are unavailable in this mode.
 Keep remote cache/startup state and model CPU/GPU memory separate from client measurements.
 Constant-value assertions apply only to the fixed fixture; real-model runs retain row-count and per-result explanation checks, plus merge consistency checks in non-gradient runs.
+
+## Cost at scale
+
+`client_cost.py scale` measures one client's label reads over the three cost-at-scale shapes of `packages/structured-data-models-client/tests/scale_shapes.py`: a hub, a shared parent, and the values of a column.
+It makes their tables once in a DuckDB file under `--data-dir`, from `tests/data/scale_shapes.sql`, at `--rows` fact rows.
+Each target and window is read in its own process under `/usr/bin/time -v`, which reports the peak RSS and the wall time.
+The coordinator also samples the child's RSS and swap from `/proc`, and kills a child that starts to swap or passes the memory the kernel reported available when it started.
+That guard protects the machine; it is not a product limit.
+`--check` compares every label with a direct DuckDB computation, and each result carries a digest of the labels, so two clients' labels can be compared bit for bit.
+
+```bash
+python scripts/benchmarks/client_cost.py scale --rows 10000000 \
+  --data-dir /private/scale --out /private/scale-10m.json --check
+```
+
+Pass `--python` to measure another environment's client.
+The pull-request suite runs the same shapes at 100,000 rows (`test_cost_at_scale.py`, `CostAtScaleTest.java`) and checks labels only.

@@ -2,7 +2,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Alternate verified client installations against one fixed HTTP fixture."""
+"""Alternate verified client installations against one fixed HTTP fixture.
+
+`client_cost.py scale ...` instead measures one client's label reads over
+the cost-at-scale shapes (`tests/scale_shapes.py`) at a size given in
+fact rows, each read in its own process under `/usr/bin/time -v`.
+"""
 
 import argparse
 import contextlib
@@ -568,7 +573,205 @@ def run(args):
                 )
 
 
+TESTS = HERE.parents[1] / 'packages' / 'structured-data-models-client' / 'tests'
+
+
+def meminfo(field):
+    """A field of `/proc/meminfo`, in bytes."""
+    for line in Path('/proc/meminfo').read_text().splitlines():
+        name, _, value = line.partition(':')
+        if name == field:
+            return int(value.split()[0]) * 1024
+    raise ValueError(f'/proc/meminfo has no {field}')
+
+
+def scale_data(rows, folder):
+    """The DuckDB file of the shapes at `rows` fact rows, made once."""
+    import sys
+
+    import duckdb
+
+    sys.path.insert(0, str(TESTS))
+    import scale_shapes
+
+    path = Path(folder) / f'scale-{rows}.duckdb'
+    if path.exists():
+        return path
+    building = path.with_suffix('.building')
+    if building.exists():
+        raise ValueError(f'{building} is left from a failed build')
+    connection = duckdb.connect(str(building))
+    connection.execute(f"SET temp_directory = '{Path(folder) / 'spill'}'")
+    for statement in scale_shapes.statements(rows):
+        connection.execute(statement)
+    connection.execute('CHECKPOINT')
+    connection.close()
+    building.rename(path)
+    return path
+
+
+def timed_v(stderr):
+    """Peak RSS (bytes) and wall seconds `/usr/bin/time -v` reports."""
+    peak = wall = None
+    for line in stderr.splitlines():
+        line = line.strip()
+        if line.startswith('Maximum resident set size (kbytes):'):
+            peak = int(line.rsplit(':', 1)[1]) * 1024
+        elif line.startswith('Elapsed (wall clock) time'):
+            parts = [float(p) for p in line.rsplit(' ', 1)[1].split(':')]
+            wall = sum(p * 60**i for i, p in enumerate(reversed(parts)))
+    return peak, wall
+
+
+def scale_run(command, timeout, interval):
+    """`command` run under `/usr/bin/time -v`, its process sampled for RSS
+    and swap. It is killed once it swaps at all, or once its RSS passes
+    the memory the kernel reported available when it started
+    (`MemAvailable`): a guard for the machine, not a product limit."""
+
+    def children(pid):
+        try:
+            text = Path(f'/proc/{pid}/task/{pid}/children').read_text()
+        except OSError:
+            return []
+        return [int(child) for child in text.split()]
+
+    available = meminfo('MemAvailable')
+    stop = None
+    peak_sampled = swapped = 0
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        process = subprocess.Popen(
+            ['/usr/bin/time', '-v', *command],
+            stdout=out,
+            stderr=err,
+            env=runtime_environment(),
+        )
+        started = time.perf_counter()
+        try:
+            while process.poll() is None:
+                if time.perf_counter() - started > timeout:
+                    stop = 'timeout'
+                for child in children(process.pid):
+                    try:
+                        status = Path(f'/proc/{child}/status').read_text()
+                    except OSError:
+                        continue
+                    fields = dict(
+                        line.split(':', 1)
+                        for line in status.splitlines()
+                        if ':' in line
+                    )
+                    rss = int(fields.get('VmRSS', '0 kB').split()[0]) * 1024
+                    swap = int(fields.get('VmSwap', '0 kB').split()[0]) * 1024
+                    peak_sampled = max(peak_sampled, rss)
+                    swapped = max(swapped, swap)
+                    if swap > 0:
+                        stop = 'swapping'
+                    elif rss > available:
+                        stop = 'past available memory'
+                if stop:
+                    for child in children(process.pid):
+                        os.kill(child, 9)
+                    break
+                time.sleep(interval)
+        finally:
+            code = process.wait()
+        out.seek(0)
+        err.seek(0)
+        stdout, stderr = out.read().decode(), err.read().decode()
+    peak, wall = timed_v(stderr)
+    result = {
+        'max_rss_bytes': peak,
+        'wall_seconds': wall,
+        'sampled_peak_rss_bytes': peak_sampled,
+        'swap_bytes': swapped,
+        'available_bytes_at_start': available,
+    }
+    if stop:
+        result['status'] = f'killed: {stop}'
+    elif code:
+        result['status'] = 'failed'
+        result['stderr_tail'] = stderr[-2000:]
+    else:
+        result.update(json.loads(stdout.splitlines()[-1]))
+        result.pop('entry_epoch_seconds', None)
+    return result
+
+
+def scale(argv):
+    import sys
+
+    sys.path.insert(0, str(TESTS))
+    import scale_shapes
+
+    parser = argparse.ArgumentParser(prog='client_cost.py scale')
+    parser.add_argument('--rows', type=int, required=True)
+    parser.add_argument('--data-dir', required=True, type=Path)
+    parser.add_argument('--out', required=True, type=Path)
+    parser.add_argument('--python', default=sys.executable)
+    parser.add_argument(
+        '--shapes', nargs='+', default=list(scale_shapes.SHAPES)
+    )
+    parser.add_argument(
+        '--targets', nargs='+', default=list(scale_shapes.TARGETS)
+    )
+    parser.add_argument(
+        '--windows', nargs='+', choices=['w30', 'open'], default=['w30', 'open']
+    )
+    parser.add_argument('--context', type=int, default=None)
+    parser.add_argument('--check', action='store_true')
+    parser.add_argument('--timeout', type=float, default=7200)
+    parser.add_argument('--interval', type=float, default=0.5)
+    args = parser.parse_args(argv)
+    data = scale_data(args.rows, args.data_dir)
+    results = []
+    for shape in args.shapes:
+        for target in args.targets:
+            for window in args.windows:
+                command = [
+                    args.python,
+                    str(HERE / 'python_case.py'),
+                    '--workload',
+                    'relational-duckdb-scale',
+                    '--data',
+                    str(data),
+                    '--tests',
+                    str(TESTS),
+                    '--shape',
+                    shape,
+                    '--target',
+                    target,
+                ]
+                if window == 'open':
+                    command.append('--open')
+                if args.check:
+                    command.append('--check')
+                if args.context:
+                    command += ['--context', str(args.context)]
+                result = scale_run(command, args.timeout, args.interval)
+                result.update(
+                    rows=args.rows, shape=shape, target=target, window=window
+                )
+                results.append(result)
+                args.out.write_text(json.dumps(results, indent=2) + '\n')
+                print(
+                    f'{shape:14} {window:5} {target:34} '
+                    f'{result.get("status", "?"):10} '
+                    f'rss={(result["max_rss_bytes"] or 0) / 2**30:.2f}GiB '
+                    f'wall={result["wall_seconds"] or 0:.1f}s '
+                    f'examples={result.get("examples")} '
+                    f'disagreeing={result.get("disagreeing")} '
+                    f'labels={str(result.get("labels_sha256"))[:12]}',
+                    flush=True,
+                )
+
+
 def main():
+    import sys
+
+    if sys.argv[1:2] == ['scale']:
+        scale(sys.argv[2:])
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     bench = parser
     bench.add_argument('--config', required=True, type=Path)

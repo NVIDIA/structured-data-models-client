@@ -1,0 +1,178 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The cost-at-scale shapes, small: labels over a fact table of 100,000
+rows reached three ways that each multiply what a label read holds (a
+hub, a shared parent, the values of a column; `scale_shapes.py`).
+
+Each label is checked against a direct DuckDB computation over the same
+tables: exactly for `COUNT`, an integer `SUM`, `MIN` and `MAX`, and for a
+float sum within its rounding. The same cases as `CostAtScaleTest.java`;
+`scripts/benchmarks/client_cost.py scale` runs them at 10M and 1B rows.
+"""
+
+from __future__ import annotations
+
+import warnings
+from typing import Any
+
+import pandas as pd
+import pyarrow as pa
+import pytest
+import scale_shapes
+from generated_sources import InMemorySource, opened
+
+from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
+from sdm_client.provider import Scan
+
+duckdb = pytest.importorskip('duckdb')
+
+ROWS = 100_000
+PREDICT_AT = pd.Timestamp('2024-01-01')
+CONTEXT_AT = pd.Timestamp('2023-10-01')
+
+
+@pytest.fixture(scope='module')
+def database() -> Any:
+    connection = duckdb.connect()
+    for statement in scale_shapes.statements(ROWS):
+        connection.execute(statement)
+    yield connection
+    connection.close()
+
+
+def frames(database: Any, shape: str) -> dict[str, pd.DataFrame]:
+    return {
+        name: database.sql(f'SELECT * FROM {name}').df()
+        for name in scale_shapes.SHAPES[shape]['tables']
+    }
+
+
+class CountingSource(InMemorySource):
+    """The minimal source of the caller's own, counting the rows it
+    returns."""
+
+    def __init__(self, tables: dict[str, pa.Table]) -> None:
+        super().__init__(tables)
+        self.returned = 0
+
+    def answer(self, request: Any, expected: Any) -> Any:
+        answered = super().answer(request, expected)
+        if isinstance(request, Scan):
+            self.returned += answered.num_rows
+        return answered
+
+
+def labelled(shape: str, tables: dict[str, Any], db: Any, query: str) -> Any:
+    """The context's examples and labels `query` gathers on `db` (frames
+    where None)."""
+    held = scale_shapes.SHAPES[shape]
+    given = {
+        'primary_keys': held['keys'],
+        'time_columns': {'facts': 'ts'},
+        'relationships': [Relationship(*link) for link in held['links']],
+    }
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        schema = (
+            Schema.from_data(tables, **given)
+            if db is None
+            else Schema.from_source(db, **given)
+        )
+        request = PredictiveQuery(query, schema).materialize(
+            indices=[held['predict']],
+            model=KumoRelational(),
+            anchor_time=PREDICT_AT,
+            context_anchor_time=CONTEXT_AT,
+        )
+    table = request.payloads[0]['context']['instance_table']
+    rows = pd.DataFrame(table['rows'], columns=table['columns'])
+    anchors = pd.to_datetime(rows['__kumo_anchor_time'])
+    if anchors.dt.tz is not None:
+        anchors = anchors.dt.tz_localize(None)
+    return pd.DataFrame(
+        {
+            'entity': rows['__kumo_entity_ref_0'],
+            'anchor': anchors,
+            'label': rows['TARGET'].astype(float),
+        }
+    )
+
+
+def check(database: Any, shape: str, target: str, got: Any) -> None:
+    assert len(got), 'the context holds examples'
+    exact = scale_shapes.TARGETS[target][1]
+    want = scale_shapes.oracle(database, shape, target, got)
+    for (entity, anchor, label), (value, scale) in zip(
+        got.itertuples(index=False), want, strict=True
+    ):
+        assert scale_shapes.agrees(label, value, scale, exact), (
+            entity,
+            anchor,
+            label,
+            value,
+        )
+
+
+@pytest.mark.parametrize('target', list(scale_shapes.TARGETS))
+@pytest.mark.parametrize('shape', list(scale_shapes.SHAPES))
+def test_each_label_is_the_direct_computation_on_duckdb(
+    database, shape, target, tmp_path
+):
+    tables = frames(database, shape)
+    with opened('duckdb', tables, tmp_path) as db:
+        got = labelled(
+            shape, tables, db, scale_shapes.query(shape, target, False)
+        )
+    check(database, shape, target, got)
+
+
+# On SQLite, per value, the context's neighbour sampling reads the top
+# facts of each of 10,000 customers by a scan of the unindexed fact table,
+# about two and a half minutes; the label read is not what it measures.
+@pytest.mark.parametrize(
+    ('shape', 'source'),
+    [
+        (shape, source)
+        for shape in scale_shapes.SHAPES
+        for source in ['frames', 'duckdb', 'sqlite', 'custom']
+        if (shape, source) != ('per value', 'sqlite')
+    ],
+)
+def test_a_window_open_to_the_past_labels_alike_on_every_source(
+    database, shape, source, tmp_path
+):
+    target = 'SUM(facts.amount, 0, 30, days)'
+    tables = frames(database, shape)
+    with opened(source, tables, tmp_path) as db:
+        got = labelled(
+            shape, tables, db, scale_shapes.query(shape, target, True)
+        )
+    check(database, shape, target, got)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason='the in-memory answer to a source of its own scans whole tables '
+    'until its reads send their keys and windows (step 6, commit 7)',
+)
+@pytest.mark.parametrize('shape', list(scale_shapes.SHAPES))
+def test_a_source_of_its_own_returns_no_fact_outside_the_windows(
+    database, shape
+):
+    tables = frames(database, shape)
+    source = CountingSource(
+        {
+            name: pa.Table.from_pandas(frame, preserve_index=False)
+            for name, frame in tables.items()
+        }
+    )
+    labelled(
+        shape,
+        tables,
+        source,
+        scale_shapes.query(shape, 'COUNT(facts.*, 0, 30, days)', False),
+    )
+    others = sum(len(f) for name, f in tables.items() if name != 'facts')
+    assert source.returned < ROWS + others, source.returned

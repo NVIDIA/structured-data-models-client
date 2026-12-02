@@ -333,10 +333,111 @@ def run(args):
     )
 
 
+def scale(args):
+    """One label read of a cost-at-scale shape (`tests/scale_shapes.py`)
+    over the DuckDB file `args.data`, timed, with each label's digest and,
+    with `--check`, its agreement with the direct DuckDB computation."""
+    import struct
+    import sys
+    import warnings
+
+    import duckdb
+    import pandas as pd
+    from sdm_client import (
+        DuckDBSource,
+        KumoRelational,
+        PredictiveQuery,
+        Relationship,
+        Schema,
+    )
+
+    sys.path.insert(0, str(Path(args.tests)))
+    import scale_shapes
+
+    held = scale_shapes.SHAPES[args.shape]
+    connection = duckdb.connect(args.data, read_only=True)
+    started = time.perf_counter()
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        schema = Schema.from_source(
+            DuckDBSource(connection),
+            primary_keys=held['keys'],
+            time_columns={'facts': 'ts'},
+            relationships=[Relationship(*link) for link in held['links']],
+        )
+        described = time.perf_counter()
+        request = PredictiveQuery(
+            scale_shapes.query(args.shape, args.target, args.open), schema
+        ).materialize(
+            indices=[held['predict']],
+            model=KumoRelational(),
+            anchor_time=pd.Timestamp(args.predict_at),
+            num_context_samples=args.context,
+        )
+    finished = time.perf_counter()
+    table = request.payloads[0]['context']['instance_table']
+    rows = pd.DataFrame(table['rows'], columns=table['columns'])
+    anchors = pd.to_datetime(rows['__kumo_anchor_time'])
+    if anchors.dt.tz is not None:
+        anchors = anchors.dt.tz_localize(None)
+    got = pd.DataFrame(
+        {
+            'entity': rows['__kumo_entity_ref_0'],
+            'anchor': anchors,
+            'label': rows['TARGET'].astype(float),
+        }
+    )
+    digest = hashlib.sha256()
+    for entity, anchor, label in got.itertuples(index=False):
+        digest.update(f'{entity}|{anchor.value}|'.encode())
+        digest.update(struct.pack('<f', label))
+    disagreeing = None
+    if args.check:
+        exact = scale_shapes.TARGETS[args.target][1]
+        want = scale_shapes.oracle(connection, args.shape, args.target, got)
+        disagreeing = sum(
+            not scale_shapes.agrees(label, value, magnitude, exact)
+            for label, (value, magnitude) in zip(
+                got['label'], want, strict=True
+            )
+        )
+    import resource
+
+    print(
+        json.dumps(
+            {
+                'entry_epoch_seconds': ENTRY_EPOCH,
+                'status': 'passed',
+                'shape': args.shape,
+                'target': args.target,
+                'open': args.open,
+                'describe_seconds': described - started,
+                'materialize_seconds': finished - described,
+                'examples': len(got),
+                'labels_sha256': digest.hexdigest(),
+                'disagreeing': disagreeing,
+                'process_highwater_rss_bytes': resource.getrusage(
+                    resource.RUSAGE_SELF
+                ).ru_maxrss
+                * 1024,
+            }
+        )
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--probe', action='store_true')
     parser.add_argument('--workload', default='tabular-session')
+    # relational-duckdb-scale only.
+    parser.add_argument('--data')
+    parser.add_argument('--tests')
+    parser.add_argument('--shape')
+    parser.add_argument('--target')
+    parser.add_argument('--open', action='store_true')
+    parser.add_argument('--check', action='store_true')
+    parser.add_argument('--predict-at', default='2024-01-01')
+    parser.add_argument('--context', type=int, default=None)
     for name, default in [
         ('rows', 1000),
         ('scores', 10),
@@ -350,6 +451,8 @@ def main():
     args = parser.parse_args()
     if args.probe:
         print(json.dumps(probe()))
+    elif args.workload == 'relational-duckdb-scale':
+        scale(args)
     else:
         run(args)
 
