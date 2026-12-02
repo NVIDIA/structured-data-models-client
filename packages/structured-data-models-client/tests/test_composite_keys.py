@@ -43,6 +43,7 @@ from sdm_client import (
     Relationship,
     Schema,
     SQLiteSource,
+    StructuredDataError,
 )
 from sdm_client import provider as p
 from sdm_client.core.warnings import SDMWarning
@@ -834,3 +835,25 @@ def test_a_window_through_a_key_of_two_columns_reads_stored_text_times_as_times(
         == history(Schema.from_source(DuckDBSource(duck)))
         == sorted(days)
     )
+
+
+@pytest.mark.parametrize('column', ['a', 'b'])
+def test_a_tabular_question_reads_a_composite_key_as_one(column: str) -> None:
+    r"""A tabular request over a table keyed by several columns resolves
+    its query against the key folded into one column, as the query was
+    validated, not against the key's first column: a query naming one part
+    of the key as its entity is refused alike for every part."""
+    from sdm_client.models import KumoTabular
+
+    frame = pd.DataFrame(
+        {'a': [1, 1, 2, 2], 'b': [1, 2, 1, 2], 'y': [1.0, 2.0, 3.0, 4.0]}
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        schema = Schema.from_data({'t': frame})
+    schema['t'].primary_key = ['a', 'b']
+    with pytest.raises(StructuredDataError) as refused:
+        PredictiveQuery(f'PREDICT t.y FOR EACH t.{column}', schema).materialize(
+            indices=[1], model=KumoTabular()
+        )
+    assert f"for a single 'values of t.{column}'" in str(refused.value)
