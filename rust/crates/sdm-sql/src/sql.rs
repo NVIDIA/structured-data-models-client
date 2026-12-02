@@ -695,6 +695,8 @@ pub(crate) fn grouped(
     };
     let first = rest.first();
     let timed = group.sides.iter().any(|side| side.columns.len() > 1);
+    // Aliases local to this statement, never a column the core reads or a
+    // name a caller is shown.
     let k = d.identifier("__kumo_k");
     let m = d.identifier("__kumo_m");
     let t = d.identifier("__kumo_t");

@@ -95,7 +95,8 @@ const SEEDS: &str = "__sdm_seeds__";
 
 /// The column of a neighbor read with a limit per seed, and of a key
 /// lookup, numbering each row among its seed's: the reference's own name
-/// (`__KUMO_ROW__`, which Postgres folds to lower case).
+/// (`__KUMO_ROW__`, which Postgres folds to lower case). Local to the
+/// statement: never a column the core keeps, nor a name a caller is shown.
 const ROW_COLUMN: &str = "__kumo_row__";
 
 /// The CTE a statement joining `table` reads its seeds by: [`SEEDS`],

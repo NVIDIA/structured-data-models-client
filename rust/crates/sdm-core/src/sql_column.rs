@@ -41,9 +41,7 @@ async fn run(
             "the column name and SQL expression must be nonempty",
         ));
     }
-    if call.name.starts_with(names::RESERVED_PREFIX)
-        || names::WIRE_RESERVED.contains(&call.name.as_str())
-    {
+    if names::is_reserved(&call.name) || names::WIRE_RESERVED.contains(&call.name.as_str()) {
         return Err(invalid(
             "the calculated column name is reserved by the engine",
         ));
@@ -205,7 +203,7 @@ pub(crate) fn project(
     for column in calculated {
         if column.name.is_empty()
             || column.expression.trim().is_empty()
-            || column.name.starts_with(names::RESERVED_PREFIX)
+            || names::is_reserved(&column.name)
             || names::WIRE_RESERVED.contains(&column.name.as_str())
             || relation.columns.iter().any(|c| c.name == column.name)
         {

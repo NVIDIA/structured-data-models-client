@@ -102,9 +102,10 @@ pub fn value_table(table: &str, column: &str) -> String {
     format!("{VALUE_TABLE_PREFIX}{}_{}", hex(table), hex(column))
 }
 
-/// Whether `name` names a table of values ([`value_table`]).
+/// Whether `name` names a table of values ([`value_table`]): read back
+/// whole, as [`decode`] reads it, never by its prefix alone.
 pub fn is_value_table(name: &str) -> bool {
-    name.starts_with(VALUE_TABLE_PREFIX)
+    value_table_parts(name).is_some()
 }
 
 /// The table and column whose values the table of values `name` holds,

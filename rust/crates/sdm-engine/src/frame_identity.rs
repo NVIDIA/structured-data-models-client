@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::frame_strings::StringEncoding;
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, StringArray};
 use arrow_schema::DataType;
-use sdm_contract::{CoreError, Detail, Scalar, Sentence};
+use sdm_contract::{CoreError, Detail, Sentence};
 
 use crate::frame_strings::StringColumn;
 use crate::keys::Key;
@@ -71,17 +71,6 @@ pub fn encode(
             return Err(refusal("approximate_component", "", name)
                 .with_field("dtype", Detail::text("float")));
         }
-    }
-    if sdm_contract::names::folded_key(key).len() > sdm_contract::names::FOLDED_NAME_MOST {
-        return Err(refusal("name_long", "", "")
-            .with_field(
-                "limit",
-                Detail::Scalar(Scalar::UInt64(sdm_contract::names::FOLDED_NAME_MOST as u64)),
-            )
-            .with_field(
-                "columns",
-                Detail::List(key.iter().cloned().map(Scalar::Utf8).collect()),
-            ));
     }
     let mut joined = vec![Vec::new(); rows.num_rows()];
     for (ordinal, (name, array)) in key.iter().zip(columns).enumerate() {
