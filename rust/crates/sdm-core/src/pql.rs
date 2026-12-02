@@ -31,7 +31,7 @@ use sdm_contract::ops::{
     ColumnRef, Dtype, PqlDiagnostic, PqlRemedy, QueryColumns, QueryFacts, QueryValidation,
     Severity, Span, Stype,
 };
-use sdm_contract::plan::EntityPlan;
+use sdm_contract::plan::{EntityPlan, Followed};
 use sdm_contract::pql::{
     Aggregation, ConditionOp, EntityClause, Link, LogicalOp, NamedLink, NodeKind, NodeType,
     PqlLiteral, PqlNode, ProblemType, QueryMode, TimeUnit, ValidatedQuery, ValueTable, Window,
@@ -44,7 +44,6 @@ use sdm_pql as parser;
 use sdm_pql::ast::{self, ConstValue, Kind, NodeRef};
 use sdm_pql::literal::Literal;
 use sdm_pql::types as t;
-use sdm_pql::validator::join::Followed;
 
 use crate::profiles::{
     Mode, Profile, QueryFeatures, check_capabilities, check_parsed_capabilities,
@@ -92,7 +91,7 @@ pub struct Validation {
 /// The routes by which an aggregated table reaches the entity's, when there
 /// is more than one or the one meets the entity at a shared parent: every
 /// route found, in the order the validator gives them
-/// ([`parser::validator::join::JoinValidator::routes`]), the first the one
+/// ([`sdm_plan::Planner::routes`]), the first the one
 /// the validated query carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteChoice {
@@ -387,6 +386,7 @@ fn resolve_here(
                 lifted: Vec::new(),
             })
             .collect(),
+        routes: &PlannedRoutes(&planner),
     };
     let validated = match parser::resolve(parsed, resolving, mode, permits) {
         parser::Resolved::Accepted(validated) => validated,
@@ -413,7 +413,7 @@ fn resolve_here(
             ..validated.clone()
         };
         let steps = per_step(&written).map_err(halted)?;
-        let (routes, link_warnings) = routes(&query, &joined);
+        let (routes, link_warnings) = routes(&query, &planner);
         return Ok(Validation {
             diagnostics: found,
             query: Some(query),
@@ -915,13 +915,8 @@ fn span(span: Option<parser::Span>) -> Option<Span> {
 /// each aggregation that does not follow that link.
 fn routes(
     query: &ValidatedQuery,
-    schema: &parser::SchemaDefinition,
+    planner: &sdm_plan::Planner,
 ) -> (Vec<RouteChoice>, Vec<CoreWarning>) {
-    let named = query.link.as_ref().map(|l| parser::schema::Link {
-        from: parser::schema::ColumnKey::new(&l.from.table, &l.from.column),
-        to: parser::schema::ColumnKey::new(&l.to.table, &l.to.column),
-    });
-    let joins = parser::validator::join::JoinValidator::with_link(schema, named);
     let mut choices: Vec<RouteChoice> = Vec::new();
     let mut warnings: Vec<CoreWarning> = Vec::new();
     // Whether an aggregation follows the link the entity names.
@@ -947,7 +942,7 @@ fn routes(
                 return;
             };
             let entity = route_end(aggregated, route);
-            let (found, followed) = joins.entity_routes(aggregated, &entity);
+            let (found, followed) = planner.routes(aggregated, &entity);
             used |= followed == Followed::Named;
             if let (Some(named), Followed::NotFollowed) = (query.link.as_ref(), followed) {
                 let warning = link_warning(Sentence::RouteLinkNotFollowed, named)
@@ -958,15 +953,15 @@ fn routes(
             }
             // A route that walks a link down is always said, as is a
             // choice among several.
-            if found.len() < 2 && found.iter().all(|r| r.up.iter().all(|up| *up)) {
+            if found.len() < 2 && found.iter().all(|r| !r.turns()) {
                 return;
             }
             let choice = RouteChoice {
                 routes: found
                     .iter()
                     .map(|r| Route {
-                        links: r.links.iter().map(link).collect(),
-                        up: r.up.clone(),
+                        links: r.links().map(contract_link).collect(),
+                        up: r.up(),
                     })
                     .collect(),
             };
@@ -1221,13 +1216,55 @@ fn named_link(named: &parser::validator::links::NamedLink) -> Result<NamedLink, 
     })
 }
 
-/// The parser holds a column's table and column apart, as the contract
-/// does, so neither is ever split on a dot.
 /// A validator's link, in the validated-query format.
 fn link(link: &parser::schema::Link) -> Link {
     Link {
         from: column_ref(&link.from),
         to: column_ref(&link.to),
+    }
+}
+
+/// A link of the planner's, of one column, in the validated-query format.
+fn contract_link(link: &GraphLink) -> Link {
+    let (child, parent) = link.single().unwrap_or_default();
+    Link {
+        from: ColumnRef {
+            table: link.child.clone(),
+            column: child.to_owned(),
+        },
+        to: ColumnRef {
+            table: link.parent.clone(),
+            column: parent.to_owned(),
+        },
+    }
+}
+
+/// The routes the validator asks for, as the planner finds them.
+struct PlannedRoutes<'p>(&'p sdm_plan::Planner);
+
+impl parser::Routes for PlannedRoutes<'_> {
+    fn first(
+        &self,
+        start: &str,
+        goal: &str,
+    ) -> (Option<Vec<parser::schema::Link>>, parser::Followed) {
+        let (path, followed) = self.0.first(start, goal);
+        let links = path.map(|p| p.links().filter_map(|l| parser_link(l).ok()).collect());
+        let followed = match followed {
+            Followed::Unnamed => parser::Followed::Unnamed,
+            Followed::Named => parser::Followed::Named,
+            Followed::NotUsed => parser::Followed::NotUsed,
+            Followed::NotFollowed => parser::Followed::NotFollowed,
+        };
+        (links, followed)
+    }
+
+    fn up_path(&self, start: &str, goal: &str) -> Vec<String> {
+        self.0.up_path(start, goal)
+    }
+
+    fn most_links(&self) -> usize {
+        sdm_plan::MOST_LINKS
     }
 }
 
@@ -1924,318 +1961,5 @@ mod tests {
             let plain = validate(query, &schema, &profile, facts, &NewYork).unwrap_err();
             assert_eq!(plain, err, "{query}");
         }
-    }
-}
-
-/// While the route search moves from the query validator to the planner:
-/// for every schema here, every entity column and every pair of tables, the
-/// planner resolves the entity, joins the tables of values in and finds the
-/// routes, in order, exactly as the validator does. Deleted with the
-/// validator's search.
-#[cfg(test)]
-mod plan_equality {
-    use super::*;
-    use parser::schema::Link;
-    use parser::validator::join::{self, JoinValidator};
-    use sdm_contract::graph::{GraphColumn, GraphLink, GraphTable, SchemaValueTable};
-    use sdm_contract::plan::{EntityPlan, Followed};
-    use sdm_plan::Planner;
-
-    fn text(link: &GraphLink) -> String {
-        let (child, parent) = link.single().unwrap();
-        format!("{}.{}->{}.{}", link.child, child, link.parent, parent)
-    }
-
-    fn link_text(link: &Link) -> String {
-        format!("{}->{}", link.from, link.to)
-    }
-
-    fn followed(old: join::Followed) -> Followed {
-        match old {
-            join::Followed::Unnamed => Followed::Unnamed,
-            join::Followed::Named => Followed::Named,
-            join::Followed::NotUsed => Followed::NotUsed,
-            join::Followed::NotFollowed => Followed::NotFollowed,
-        }
-    }
-
-    /// The planner and the validator agree over `graph`, folded, for the
-    /// entity `entity`: how it resolves, the tables of values and the graph
-    /// they join, and every route between every two tables.
-    fn agree(graph: &SchemaGraph, entity: &ColumnRef) -> usize {
-        let graph = sdm_schema::graph::folded(graph);
-        let planner = Planner::new(&graph, entity).unwrap();
-        let what = format!("{}.{}", entity.table, entity.column);
-        let named = match planner.entity() {
-            EntityPlan::Link(link) => Some(parser_link(link).unwrap()),
-            _ => None,
-        };
-        let resolving = joined_definition(&planner).unwrap();
-        // Every route between every two tables, and the upward route a
-        // refusal names.
-        let joins = JoinValidator::with_link(&resolving, named);
-        let mut pairs = 0;
-        for (start, _) in &resolving.tables {
-            for (goal, _) in &resolving.tables {
-                let (routes, how) = joins.entity_routes(start, goal);
-                let (paths, now) = planner.routes(start, goal);
-                assert_eq!(followed(how), now, "{what}: {start} to {goal}");
-                let old: Vec<(Vec<String>, Vec<bool>)> = routes
-                    .iter()
-                    .map(|r| (r.links.iter().map(link_text).collect(), r.up.clone()))
-                    .collect();
-                let new: Vec<(Vec<String>, Vec<bool>)> = paths
-                    .iter()
-                    .map(|p| (p.links().map(text).collect(), p.up()))
-                    .collect();
-                assert_eq!(old, new, "{what}: {start} to {goal}");
-                for (route, path) in routes.iter().zip(&paths) {
-                    assert_eq!(path.start, *start);
-                    assert_eq!(path.goal, *goal);
-                    assert_eq!(
-                        path.tables().last().copied(),
-                        Some(goal.as_str()),
-                        "{what}: {start} to {goal}"
-                    );
-                    let passes: Vec<bool> = path.steps.iter().map(|s| s.through_values).collect();
-                    let counted = passes.iter().filter(|p| **p).count();
-                    assert_eq!(path.steps_len(), route.len() - counted, "{what}");
-                }
-                assert_eq!(
-                    joins.route_between(start, goal),
-                    planner.up_path(start, goal),
-                    "{what}: {start} to {goal}"
-                );
-                pairs += 1;
-            }
-        }
-        pairs
-    }
-
-    /// `agree` for every column of every table of `graph` as the entity.
-    fn agree_everywhere(graph: &SchemaGraph) -> usize {
-        let mut pairs = 0;
-        for table in &graph.tables {
-            for column in &table.columns {
-                pairs += agree(
-                    graph,
-                    &ColumnRef {
-                        table: table.name.clone(),
-                        column: column.name.clone(),
-                    },
-                );
-            }
-        }
-        pairs += agree(
-            graph,
-            &ColumnRef {
-                table: "nowhere".into(),
-                column: "nothing".into(),
-            },
-        );
-        pairs
-    }
-
-    /// A schema of `tables`, each `(name, key, time, columns)`, every column an
-    /// integer key but those named, and `links`, `child.column -> parent.column`.
-    fn shape(tables: &[(&str, &str, Option<&str>, &[&str])], links: &[&str]) -> SchemaGraph {
-        let column = |name: &str| {
-            let (dtype, stype) = match name {
-                "amount" => (Dtype::Float, Stype::Numerical),
-                "city" | "status" | "name" => (Dtype::String, Stype::Categorical),
-                "tags" => (Dtype::Stringlist, Stype::Multicategorical),
-                "blob" => (Dtype::Binary, Stype::Unsupported),
-                _ => (Dtype::Int, Stype::Id),
-            };
-            GraphColumn {
-                name: name.into(),
-                dtype,
-                stype,
-            }
-        };
-        let split = |text: &str| {
-            let (table, column) = text.split_once('.').unwrap();
-            (table.to_owned(), column.to_owned())
-        };
-        let graph = SchemaGraph {
-            tables: tables
-                .iter()
-                .map(|(name, key, time, columns)| {
-                    let mut all = vec![column(key)];
-                    all.extend(columns.iter().map(|c| column(c)));
-                    if let Some(time) = time {
-                        all.push(GraphColumn {
-                            name: (*time).into(),
-                            dtype: Dtype::Time,
-                            stype: Stype::Timestamp,
-                        });
-                    }
-                    GraphTable {
-                        name: (*name).into(),
-                        columns: all,
-                        key: vec![(*key).into()],
-                        time_column: time.map(Into::into),
-                        end_time_column: None,
-                    }
-                })
-                .collect(),
-            links: links
-                .iter()
-                .map(|l| {
-                    let (from, to) = l.split_once("->").unwrap();
-                    let (child, column) = split(from);
-                    let (parent, parent_column) = split(to);
-                    GraphLink::one(child, column, parent, parent_column)
-                })
-                .collect(),
-            ..SchemaGraph::default()
-        };
-        sdm_schema::graph::with_hidden(graph)
-    }
-
-    /// The shapes routes in any direction take: a chain, a bridge, a shared parent beside a hub, a
-    /// link to a column that is not a key, an extension table, links from a
-    /// table to itself and several links between two tables.
-    fn schemas() -> Vec<SchemaGraph> {
-        let mut all: Vec<SchemaGraph> = Vec::new();
-        all.push(shape(
-            &[
-                ("users", "user_id", None, &["name"]),
-                (
-                    "events",
-                    "event_id",
-                    Some("at"),
-                    &["k01", "k00", "user_id", "amount"],
-                ),
-            ],
-            &[
-                "events.k01->users.user_id",
-                "events.user_id->users.user_id",
-                "events.k00->users.user_id",
-            ],
-        ));
-        all.push(shape(
-            &[
-                ("territories", "tid", None, &["name"]),
-                ("orders", "oid", Some("at"), &["tid", "status"]),
-                ("details", "did", Some("at"), &["oid", "amount"]),
-            ],
-            &["orders.tid->territories.tid", "details.oid->orders.oid"],
-        ));
-        all.push(shape(
-            &[
-                ("countries", "country_id", None, &["name"]),
-                ("customers", "customer_id", None, &["country_id", "city"]),
-                ("cards", "card_id", Some("at"), &["customer_id", "city"]),
-                ("merchants", "merchant_id", None, &["country_id"]),
-                (
-                    "transactions",
-                    "tx_id",
-                    Some("at"),
-                    &["customer_id", "merchant_id", "amount"],
-                ),
-                ("promotions", "promotion_id", Some("at"), &["country_id"]),
-                ("sales", "sale_id", Some("at"), &["amount", "status"]),
-                (
-                    "sale_promotions",
-                    "sp_id",
-                    Some("at"),
-                    &["sale_id", "promotion_id"],
-                ),
-            ],
-            &[
-                "customers.country_id->countries.country_id",
-                "cards.customer_id->customers.customer_id",
-                "merchants.country_id->countries.country_id",
-                "transactions.customer_id->customers.customer_id",
-                "transactions.merchant_id->merchants.merchant_id",
-                "promotions.country_id->countries.country_id",
-                "sale_promotions.sale_id->sales.sale_id",
-                "sale_promotions.promotion_id->promotions.promotion_id",
-            ],
-        ));
-        let mut values = shape(
-            &[
-                ("regions", "region_id", None, &["name"]),
-                ("shops", "shop_id", None, &["city", "region_id"]),
-                (
-                    "facts",
-                    "fact_id",
-                    Some("at"),
-                    &["city", "amount", "tags", "blob"],
-                ),
-            ],
-            &[
-                "shops.region_id->regions.region_id",
-                "facts.city->shops.city",
-            ],
-        );
-        values.value_tables = vec![SchemaValueTable {
-            name: names::value_table("shops", "city"),
-            key: "city".into(),
-            columns: vec![
-                ColumnRef {
-                    table: "facts".into(),
-                    column: "city".into(),
-                },
-                ColumnRef {
-                    table: "shops".into(),
-                    column: "city".into(),
-                },
-            ],
-        }];
-        all.push(values);
-        all.push(shape(
-            &[
-                ("users", "user_id", None, &["name"]),
-                ("profiles", "user_id", None, &["city"]),
-                ("events", "event_id", Some("at"), &["user_id", "amount"]),
-            ],
-            &[
-                "profiles.user_id->users.user_id",
-                "events.user_id->profiles.user_id",
-            ],
-        ));
-        all.push(shape(
-            &[
-                ("addresses", "address_id", None, &["region_id", "city"]),
-                (
-                    "orders",
-                    "order_id",
-                    Some("placed"),
-                    &["bill_to", "ship_to", "status"],
-                ),
-                (
-                    "details",
-                    "detail_id",
-                    Some("at"),
-                    &["a_order_id", "b_order_id", "amount"],
-                ),
-                ("regions", "region_id", Some("opened"), &["name"]),
-                ("stock", "stock_id", Some("at"), &["region_id"]),
-                ("employees", "employee_id", None, &["manager_id"]),
-                ("events", "event_id", Some("at"), &["employee_id"]),
-            ],
-            &[
-                "orders.bill_to->addresses.address_id",
-                "orders.ship_to->addresses.address_id",
-                "details.a_order_id->orders.order_id",
-                "details.b_order_id->orders.order_id",
-                "addresses.region_id->regions.region_id",
-                "stock.region_id->regions.region_id",
-                "employees.manager_id->employees.employee_id",
-                "events.employee_id->employees.employee_id",
-            ],
-        ));
-        all
-    }
-
-    #[test]
-    fn the_planner_finds_the_routes_the_validator_finds() {
-        let mut pairs = 0;
-        for schema in schemas() {
-            pairs += agree_everywhere(&schema);
-        }
-        assert!(pairs > 0);
     }
 }

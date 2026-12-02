@@ -10,8 +10,8 @@
 //! rewritten onto `P.key` ([`rewrite`]), so every check that reads the
 //! entity sees `P`, and the validated query carries `L`. The caller finds
 //! `L` and hands it in ([`crate::Resolving`]). An aggregation
-//! reaching `P` follows a route up to `T` and then `L`
-//! ([`super::join::JoinValidator::entity_routes`]).
+//! reaching `P` follows a route up to `T` and then `L`, as the caller's
+//! routes give it ([`crate::Routes`]).
 
 use crate::ast::NodeRef;
 use crate::query::ParsedQuery;

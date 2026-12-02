@@ -31,6 +31,7 @@ pub mod profiles;
 pub mod pyint;
 pub mod query;
 pub mod response;
+pub mod routes;
 pub mod schema;
 pub mod syntax;
 pub mod types;
@@ -44,4 +45,5 @@ pub use api::{
 pub use profiles::{Mode, Permits};
 pub use query::{ParsedQuery, ValidatedQuery};
 pub use response::{Span, ValidationError, ValidationResponse, ValidationWarning};
+pub use routes::{Followed, Routes};
 pub use schema::SchemaDefinition;

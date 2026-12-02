@@ -17,6 +17,7 @@ use crate::dates::{Held, Reader};
 use crate::profiles::{Mode, Permits};
 use crate::query::{ParsedQuery, ValidatedQuery};
 use crate::response::{ValidationError, ValidationResponse};
+use crate::routes::Routes;
 use crate::schema::{Link, SchemaDefinition};
 use crate::validator::links;
 use crate::validator::predictive_query::PredictiveQueryValidator;
@@ -108,6 +109,8 @@ pub struct Resolving<'a> {
     /// The tables of values, the entity's own, if it is one, naming its
     /// column in [`ValueTable::entity`].
     pub tables: Vec<ValueTable>,
+    /// The routes between the joined schema's tables.
+    pub routes: &'a dyn Routes,
 }
 
 /// `parsed` resolved for `mode`, with what the model validator permits.
@@ -123,6 +126,7 @@ pub fn resolve(parsed: Parsed, resolving: Resolving<'_>, mode: Mode, permits: Pe
         joined,
         link,
         mut tables,
+        routes,
     } = resolving;
     let mut asked = None;
     let mut query = parsed.query;
@@ -144,7 +148,7 @@ pub fn resolve(parsed: Parsed, resolving: Resolving<'_>, mode: Mode, permits: Pe
     }
     let validator = PredictiveQueryValidator {
         link: named.as_ref().map(|n| n.link.clone()),
-        ..PredictiveQueryValidator::new(joined, mode, permits)
+        ..PredictiveQueryValidator::new(joined, routes, mode, permits)
     };
     match validator.validate_predictive_query(query) {
         Err(raised) => Resolved::Refused(ValidationResponse::error(ValidationError::new(

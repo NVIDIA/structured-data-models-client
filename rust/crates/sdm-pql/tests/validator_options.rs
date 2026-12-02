@@ -7,6 +7,7 @@ use sdm_pql::dates::Reader;
 use sdm_pql::schema::{Column, ColumnKey, Link, SchemaDefinition, TableDefinition};
 use sdm_pql::types::{Dtype, Stype};
 use sdm_pql::validator::predictive_query::PredictiveQueryValidator;
+use sdm_pql::{Followed, Routes};
 use sdm_pql::{Mode, Permits, parse};
 
 fn schema() -> SchemaDefinition {
@@ -109,6 +110,29 @@ fn schema() -> SchemaDefinition {
     }
 }
 
+/// Routes of one link each, child to parent, as the schema holds them:
+/// all these queries need.
+struct OneLink<'a>(&'a SchemaDefinition);
+
+impl Routes for OneLink<'_> {
+    fn first(&self, start: &str, goal: &str) -> (Option<Vec<Link>>, Followed) {
+        let link = self
+            .0
+            .links
+            .iter()
+            .find(|l| l.from.table_name == start && l.to.table_name == goal);
+        (link.map(|l| vec![l.clone()]), Followed::Unnamed)
+    }
+
+    fn up_path(&self, _: &str, _: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn most_links(&self) -> usize {
+        1
+    }
+}
+
 // Expected diagnostics are semantic rules, independent of validator execution.
 // Span columns refer to the authored query text below; every span is on row 1.
 type Diagnostic = (&'static str, Option<(usize, usize)>);
@@ -164,6 +188,7 @@ fn expected(kind: &str, training: bool, arrays: bool, timestamps: bool) -> Vec<D
 #[test]
 fn array_options_preserve_all_query_and_mode_combinations() {
     let schema = schema();
+    let routes = OneLink(&schema);
     let queries = [
         ("timestamps", "orders.ordered_at", ""),
         ("timestamps-ranked", "orders.ordered_at", " RANK TOP 3"),
@@ -198,7 +223,7 @@ fn array_options_preserve_all_query_and_mode_combinations() {
                     let validator = PredictiveQueryValidator {
                         allow_array_targets: arrays,
                         allow_timestamp_arrays: timestamps,
-                        ..PredictiveQueryValidator::new(&schema, mode, Permits::default())
+                        ..PredictiveQueryValidator::new(&schema, &routes, mode, Permits::default())
                     };
                     let (resolved, response) =
                         validator.validate_predictive_query(parsed.query).unwrap();

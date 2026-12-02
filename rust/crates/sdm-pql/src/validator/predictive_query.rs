@@ -10,6 +10,7 @@ use crate::codes;
 use crate::profiles::{Mode, Permits};
 use crate::query::{ParsedQuery, ValidatedQuery};
 use crate::response::{Span, ValidationError, ValidationResponse, ValidationWarning};
+use crate::routes::Routes;
 use crate::schema::{ColumnKey, Link, SchemaDefinition};
 use crate::types::{AggregationType, ProblemType, TaskType};
 
@@ -22,6 +23,8 @@ use super::type_validator::TypeValidator;
 
 pub struct PredictiveQueryValidator<'a> {
     pub schema: &'a SchemaDefinition,
+    /// The routes between the schema's tables, as the caller finds them.
+    pub routes: &'a dyn Routes,
     pub allow_array_targets: bool,
     pub allow_timestamp_arrays: bool,
     pub mode: Mode,
@@ -50,9 +53,15 @@ fn span(node: &NodeRef) -> Option<Span> {
 }
 
 impl<'a> PredictiveQueryValidator<'a> {
-    pub fn new(schema: &'a SchemaDefinition, mode: Mode, permits: Permits) -> Self {
+    pub fn new(
+        schema: &'a SchemaDefinition,
+        routes: &'a dyn Routes,
+        mode: Mode,
+        permits: Permits,
+    ) -> Self {
         PredictiveQueryValidator {
             schema,
+            routes,
             allow_array_targets: false,
             allow_timestamp_arrays: true,
             mode,
@@ -110,7 +119,7 @@ impl<'a> PredictiveQueryValidator<'a> {
         if !response.ok() {
             return Ok((None, response));
         }
-        let mut joins = JoinValidator::with_link(self.schema, self.link.clone());
+        let mut joins = JoinValidator::new(self.schema, self.routes, self.link.clone());
         response = response.merge(joins.infer_and_validate_joins(&mut query)?);
         if !response.ok() {
             return Ok((None, response));
