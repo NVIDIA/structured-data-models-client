@@ -873,7 +873,19 @@ fn float_text(value: f64) -> String {
 /// type; the batch as `bigint`; with its trailing line break.
 fn seed_cte(read: &SeedRead<'_>) -> Result<String, CoreError> {
     let (request, key, seeds, window) = (read.request, read.key, read.seeds, read.window);
-    let row_type = &read.table;
+    // The key columns, then the window's, as a table of the source holds
+    // them, whose row type gives each its declared type.
+    let mut typed: Vec<String> = key.to_vec();
+    typed.extend(window.map(|w| w.column.clone()));
+    let (row_relation, typed) = typed_row(read.relation, typed).ok_or_else(|| {
+        sql::not_taken(
+            request,
+            "table",
+            "a key or window column of a relation that reads no column of a table",
+        )
+    })?;
+    let row_type = sql::from(read.dialect, request, "table", &row_relation)?;
+    let (key_columns, window_column) = typed.split_at(key.len());
     let seed_keys = seed_key_columns(key.len());
     let carried = seeds
         .columns
@@ -916,15 +928,15 @@ fn seed_cte(read: &SeedRead<'_>) -> Result<String, CoreError> {
             match key_type(column) {
                 Some(kind) => format!("({})::{kind}", path.text),
                 None => {
-                    built.push(format!("{}, {}", text(&key[at]), path.json));
-                    format!("k.{}", identifier(&key[at]))
+                    built.push(format!("{}, {}", text(&key_columns[at]), path.json));
+                    format!("k.{}", identifier(&key_columns[at]))
                 }
             }
         } else if column.name == SEED_BATCH {
             batch_select(read.offset)
         } else {
             let path = Path::root().field(&fields[column.name.as_str()]);
-            if let Some(window) = window.filter(|w| {
+            if window.is_some_and(|w| {
                 [&w.lower, &w.upper]
                     .into_iter()
                     .flatten()
@@ -933,10 +945,10 @@ fn seed_cte(read: &SeedRead<'_>) -> Result<String, CoreError> {
                 let alias = format!("w{position}");
                 timed.push(format!(
                     "\n  CROSS JOIN LATERAL jsonb_populate_record(b.base, jsonb_build_object({}, {})) AS {alias}",
-                    text(&window.column),
+                    text(&window_column[0]),
                     path.json
                 ));
-                format!("{alias}.{}", identifier(&window.column))
+                format!("{alias}.{}", identifier(&window_column[0]))
             } else {
                 match &column.column_type {
                     sdm_contract::ColumnType::Timestamp { zone: None, .. } => {
@@ -978,6 +990,45 @@ fn seed_cte(read: &SeedRead<'_>) -> Result<String, CoreError> {
         name = identifier(&read.seeds_name),
         selects = selects.join(", "),
     ))
+}
+
+/// The plain table whose row type gives `columns` of `relation` their
+/// declared types, and the name of each there: the relation itself where
+/// it is a table of the source; a derived or masked relation's source
+/// table, each column by the source column it reads; a grouping of values
+/// (`per-value-entities.md`), its first side's, each value column by the
+/// side's column it holds. None where a column reads no column of a table.
+fn typed_row(relation: &Relation, columns: Vec<String>) -> Option<(Relation, Vec<String>)> {
+    if let Some(group) = &relation.group {
+        let side = group.sides.first()?;
+        let named = columns
+            .iter()
+            .map(|name| {
+                let at = group.columns.iter().position(|c| c == name)?;
+                side.columns.get(at).cloned()
+            })
+            .collect::<Option<Vec<_>>>()?;
+        return typed_row(&side.table, named);
+    }
+    if !relation.is_derived() && relation.mask.is_none() {
+        return Some((relation.clone(), columns));
+    }
+    let named = if relation.columns.is_empty() {
+        columns
+    } else {
+        columns
+            .iter()
+            .map(|name| {
+                relation
+                    .columns
+                    .iter()
+                    .find(|c| &c.name == name)?
+                    .column
+                    .clone()
+            })
+            .collect::<Option<Vec<_>>>()?
+    };
+    Some((Relation::of(relation.source.clone()), named))
 }
 
 /// The seed's batch, its position in the JSON array (from 1, as `WITH

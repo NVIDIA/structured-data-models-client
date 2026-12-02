@@ -125,6 +125,10 @@ these packages. The three Python distributions share one version.
 
 ### Fixed
 
+- **A prediction per value on Postgres.**
+  `FOR EACH t.city`, and a key of several columns read one column at a time, failed on Postgres with a syntax error in the SQL the client wrote (`PROVIDER_ERROR`, sqlstate 42601).
+  The lookup typed each value it looked up by the row type of the table it read, and the table of a column's values is a subquery, which has none.
+  Each value is now typed by the column of the source table that holds the values, so the lookup is answered.
 - **A repeated key is shown.**
   A key that repeats in a table in memory was refused saying it repeats `None`; the refusal now shows a value it repeats, when the schema is built and when a key is set, in Python and Java.
 - **A warning is given once a call.**

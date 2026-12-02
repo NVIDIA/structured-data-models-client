@@ -896,3 +896,31 @@ fn each_part_of_a_key_of_several_columns_is_bound_exactly_on_snowflake() {
         "{text}"
     );
 }
+
+#[test]
+fn a_postgres_text_seed_of_a_table_of_values_takes_its_type_from_the_table_holding_the_values() {
+    // `FOR EACH users.city`: the lookup reads the core's grouping of the
+    // city's values, a subquery, which names no row type; the seed takes
+    // the type `users.city` declares, from a row of `users`.
+    let request: DataRequest = serde_json::from_str(
+        r#"{"columns":["city","__kumo_rows"],"key":["city"],"request":"lookup","seeds":{"attachment":2,"columns":[{"name":"key","nullable":true,"type":{"type":"utf8"}},{"name":"batch","nullable":false,"type":{"type":"int64"}}]},"table":{"source":["__kumo_values_city"],"group":{"columns":["city","__kumo_rows"],"sides":[{"table":{"source":["users"]},"columns":["home_city"],"members":true}],"binary_order":true}}}"#,
+    )
+    .unwrap();
+    let (plan, _) = bind_on(
+        "postgres",
+        &request,
+        seeds(Arc::new(StringArray::from(vec!["Paris", "Lyon"]))),
+    );
+    let sql = &statements(&plan).last().unwrap().text;
+    assert!(
+        sql.contains(
+            r#"CROSS JOIN (SELECT ROW(t.*)::"public"."users" AS base FROM "public"."users" AS t LIMIT 1) AS b"#
+        ),
+        "{sql}"
+    );
+    assert!(
+        sql.contains(r#"jsonb_build_object('home_city', r.value)) AS k"#),
+        "{sql}"
+    );
+    assert!(sql.contains(r#"k."home_city" AS "key""#), "{sql}");
+}

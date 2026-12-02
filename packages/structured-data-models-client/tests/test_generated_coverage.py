@@ -206,20 +206,6 @@ KNOWN: list[Known] = [
     ),
     Known(
         lambda case: (
-            case.source == 'postgres'
-            and (
-                case.grown.topology.entity == 'value'
-                or (
-                    case.grown.topology.entity == 'composite'
-                    and case.grown.topology.key != 'int'
-                )
-            )
-        ),
-        'on Postgres, the lookup of a value entity fails in the SQL the '
-        'library writes (sqlstate 42601, a syntax error): PROVIDER_ERROR',
-    ),
-    Known(
-        lambda case: (
             case.grown.topology.reach == 'down'
             and case.grown.topology.entity == 'key'
             and case.question.target in ('SUM', 'COUNT', 'binary', 'rank')

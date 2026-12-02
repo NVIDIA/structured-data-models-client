@@ -891,6 +891,8 @@ pub(crate) struct SeedRead<'a> {
     pub request: &'a DataRequest,
     /// The table read, rendered.
     pub table: String,
+    /// The table read, as the request names it.
+    pub relation: &'a Relation,
     /// The name the key set is read by ([`SqlDialect::seeds_for`]).
     pub seeds_name: String,
     pub key: &'a [String],
@@ -1625,6 +1627,7 @@ fn seed_read<'a>(
         dialect: d,
         request,
         table: from(d, request, "table", table)?,
+        relation: table,
         seeds_name,
         key,
         columns,
