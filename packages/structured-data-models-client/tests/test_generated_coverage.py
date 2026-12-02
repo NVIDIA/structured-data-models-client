@@ -577,11 +577,23 @@ def test_a_saved_case_is_the_generated_one(case: Case, tmp_path: Path):
         question.write_text(text)
         tables.write_bytes(data)
         return
-    assert question.exists() and question.read_text() == text, (
+    # The IPC bytes, and so the spans, differ between pyarrow versions;
+    # the tables they hold do not.
+    assert question.exists(), f'{question.name} is missing'
+    on_file = json.loads(question.read_text())
+    spans_on_file = on_file.pop('spans')
+    held.pop('spans')
+    assert on_file == json.loads(json.dumps(held)), (
         f'{question.name} differs from the generated case: write the cases '
         'again with SDM_WRITE_GENERATED_CASES=1'
     )
-    assert tables.read_bytes() == data, f'{tables.name} differs'
+    assert sorted(spans_on_file) == sorted(case.grown.tables), tables.name
+    stream = tables.read_bytes()
+    for name, (start, length) in spans_on_file.items():
+        read = pa.ipc.open_stream(stream[start : start + length]).read_all()
+        want = arrow(case.grown.tables[name])
+        assert read.schema.equals(want.schema), f'{tables.name}: {name}'
+        assert read.equals(want), f'{tables.name}: {name}'
 
 
 def test_the_saved_cases_are_listed():
