@@ -81,6 +81,7 @@ use sdm_contract::data::{
     MATCHES_COLUMN, NullOrder, OptionalRequest, ProviderChoice, SEED_STORED_TIME, TableColumn,
     TextTimes,
 };
+use sdm_contract::graph::GraphLink;
 use sdm_contract::ops::{
     ColumnRef, ForecastStep, Materialized, MemoBounds, MemoRows, MemoStoredTime, OperationResult,
     ProfileName, ProfileSpec, QueryFacts, RequestBatch, RequestState, SamplerMemo, Seed,
@@ -93,7 +94,7 @@ use sdm_contract::{
     ColumnType, CoreError, CoreWarning, Detail, Field, HostFacts, Scalar, Sentence, Unit,
     WarningCode,
 };
-use sdm_engine::graph::{Edge, Graph, Table};
+use sdm_engine::graph::{Graph, Table};
 use sdm_engine::keys;
 use sdm_engine::labels;
 use sdm_engine::not_yet;
@@ -349,7 +350,7 @@ struct Windowed {
     /// The links its rows follow to the entity's table, as the query's
     /// validation found them, in the order walked from the aggregated
     /// table (`routes-in-any-direction.md`).
-    route: Vec<Edge>,
+    route: Vec<GraphLink>,
     /// Whether each link of `route` is walked up, from the table its
     /// column is in to the table it points at.
     up: Vec<bool>,
@@ -713,7 +714,7 @@ fn steps(
     route: &[sdm_contract::pql::Link],
     table: &str,
     entity_table: &str,
-) -> Result<(Vec<Edge>, Vec<bool>), CoreError> {
+) -> Result<(Vec<GraphLink>, Vec<bool>), CoreError> {
     if route.is_empty() {
         return Err(unvalidated(
             "an aggregation joined to the entity by no link",
@@ -731,11 +732,12 @@ fn steps(
         if from != at {
             return Err(unvalidated("a route whose links do not join"));
         }
-        edges.push(Edge {
-            src: link.from.table.clone(),
-            fkey: link.from.column.clone(),
-            dst: link.to.table.clone(),
-        });
+        edges.push(GraphLink::one(
+            &link.from.table,
+            &link.from.column,
+            &link.to.table,
+            &link.to.column,
+        ));
         at = to;
     }
     if at != entity_table {
@@ -2276,17 +2278,17 @@ async fn check_leading_columns(asker: &Asker, graph: &Graph) -> Result<(), CoreE
         }
     }
     for edge in &graph.edges {
-        let Some(table) = graph.table(&edge.src) else {
+        let Some(table) = graph.table(&edge.child) else {
             continue;
         };
-        if let Some(column) = table.column(&edge.fkey)
+        if let Some(column) = table.column(edge.column())
             && !column.unique
         {
             let read = match &table.time_column {
                 Some(time) if table.column(time).is_some() => {
-                    vec![edge.fkey.clone(), time.clone()]
+                    vec![edge.column().to_owned(), time.clone()]
                 }
-                _ => vec![edge.fkey.clone()],
+                _ => vec![edge.column().to_owned()],
             };
             push_read(&mut wanted, table, read);
         }
@@ -2383,10 +2385,12 @@ async fn check_single_columns(asker: &Asker, graph: &Graph) -> Result<(), CoreEr
         }
     }
     for edge in &graph.edges {
-        if let Some(column) = graph.table(&edge.src).and_then(|t| t.column(&edge.fkey))
+        if let Some(column) = graph
+            .table(&edge.child)
+            .and_then(|t| t.column(edge.column()))
             && !column.unique
         {
-            add(&edge.src, &edge.fkey);
+            add(&edge.child, edge.column());
         }
     }
     if missing.is_empty() {
@@ -2737,7 +2741,7 @@ fn notices(
     let mut queue = vec![asked.entity_table.as_str()];
     while let Some(at) = queue.pop() {
         for edge in &graph.edges {
-            for (from, to) in [(&edge.src, &edge.dst), (&edge.dst, &edge.src)] {
+            for (from, to) in [(&edge.child, &edge.parent), (&edge.parent, &edge.child)] {
                 if from == at && linked.insert(to.as_str()) {
                     queue.push(to.as_str());
                 }
@@ -4414,8 +4418,9 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             crate::subgraph::Walk {
                 link_entity: match &asked.target {
                     Shape::Links(window) => graph.edges.iter().find_map(|edge| {
-                        (edge.src == window.table && Some(&edge.fkey) == window.column.as_ref())
-                            .then_some(edge.dst.as_str())
+                        (edge.child == window.table
+                            && Some(edge.column()) == window.column.as_deref())
+                        .then_some(edge.parent.as_str())
                     }),
                     _ => None,
                 },
@@ -4508,12 +4513,12 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
                 let edge = graph
                     .edges
                     .iter()
-                    .find(|edge| edge.src == window.table && edge.fkey == *column)
+                    .find(|edge| edge.child == window.table && edge.column() == column)
                     .ok_or_else(|| internal("link target does not refer to an entity table"))?;
                 if !sampled_payload
                     .tables
                     .iter()
-                    .any(|table| table.name == edge.dst)
+                    .any(|table| table.name == edge.parent)
                 {
                     return Err(invalid(
                         Sentence::InvalidMessage,
@@ -4524,7 +4529,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
                 payload::build_links(
                     &sampled_payload,
                     &payload::LinkTarget {
-                        table: edge.dst.clone(),
+                        table: edge.parent.clone(),
                         labels: values.clone(),
                     },
                 )?
@@ -5042,7 +5047,7 @@ async fn empty_sample(
 /// columns they and their filters read, with the table's time column.
 pub(crate) struct Fetch<'g> {
     table: &'g Table,
-    route: Vec<Edge>,
+    route: Vec<GraphLink>,
     up: Vec<bool>,
     tables: Vec<&'g Table>,
     /// The pooled window; no start where one of its windows has none.
@@ -5064,7 +5069,7 @@ pub(crate) struct Linked<'g> {
 
 /// What the rows read along a route are kept by: the route's links, in
 /// the order walked from the aggregated table, and their directions.
-type RouteKey = (Vec<Edge>, Vec<bool>);
+type RouteKey = (Vec<GraphLink>, Vec<bool>);
 
 impl Windowed {
     fn key(&self) -> RouteKey {
@@ -5083,7 +5088,7 @@ impl Fetch<'_> {
     fn joined(&self, step: usize, near: bool) -> Result<String, CoreError> {
         let child_side = self.up[step] == near;
         if child_side {
-            Ok(self.route[step].fkey.clone())
+            Ok(self.route[step].column().to_owned())
         } else {
             graph_key(self.tables[if near { step } else { step + 1 }])
         }
@@ -5109,9 +5114,9 @@ fn fetches<'g>(
         let mut tables = vec![windowed.table.as_str()];
         for (edge, &up) in windowed.route.iter().zip(&windowed.up) {
             let (from, to) = if up {
-                (&edge.src, &edge.dst)
+                (&edge.child, &edge.parent)
             } else {
-                (&edge.dst, &edge.src)
+                (&edge.parent, &edge.child)
             };
             if tables.last() != Some(&from.as_str()) {
                 tables.clear();
@@ -5664,7 +5669,7 @@ async fn step_rows(
     asker: &Asker,
     times: &Times,
     table: &Table,
-    by: Option<&Edge>,
+    by: Option<&GraphLink>,
     keys: &ArrayRef,
     column: &str,
 ) -> Result<(ArrayRef, Vec<Option<usize>>), CoreError> {
@@ -5674,7 +5679,7 @@ async fn step_rows(
         (Some(frames), None) => frames.keyed(table, keys, &columns)?,
         (None, by) => {
             let key = graph_key(table)?;
-            let joined = by.map_or(key.as_str(), |edge| edge.fkey.as_str());
+            let joined = by.map_or(key.as_str(), |edge| edge.column());
             let rows = keyed_rows(asker, table, joined, &[column], keys).await?;
             let batch = batches(&rows, keys.len())?;
             (rows, batch)
@@ -6267,11 +6272,7 @@ mod tests {
             target: Box::new(Shape::Aggregated(Windowed {
                 aggregation: Some(labels::Aggregation::Count),
                 table: "orders".to_owned(),
-                route: vec![Edge {
-                    src: "orders".to_owned(),
-                    fkey: "user_id".to_owned(),
-                    dst: "users".to_owned(),
-                }],
+                route: vec![GraphLink::one("orders", "user_id", "users", "user_id")],
                 up: vec![true],
                 column: None,
                 filter: None,

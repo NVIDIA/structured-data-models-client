@@ -24,10 +24,11 @@ use sdm_contract::data::{BATCH_COLUMN, MATCHES_COLUMN};
 use sdm_contract::{CoreError, Detail, Scalar, Sentence};
 
 use crate::frame_identity::IdentityColumn;
-use crate::graph::{Edge, Graph, NativeGraph};
+use crate::graph::{Graph, NativeGraph};
 use crate::keys::{self, Key};
 use crate::random::Mt19937;
 use crate::time::Instant;
+use sdm_contract::graph::GraphLink;
 
 const NANOS_PER_SECOND: i64 = 1_000_000_000;
 
@@ -110,7 +111,7 @@ struct Table {
 }
 
 struct Adjacency {
-    edge: Edge,
+    edge: GraphLink,
     reversed: bool,
     groups: Vec<Vec<usize>>,
 }
@@ -202,7 +203,7 @@ pub struct WalkedTable {
 }
 
 pub struct WalkedLink {
-    pub edge: Edge,
+    pub edge: GraphLink,
     pub pairs: Vec<(usize, usize)>,
 }
 
@@ -223,7 +224,7 @@ pub struct TemporalWindow {
 /// One directed relationship's selection rule at each hop.
 #[derive(Debug, Clone)]
 pub struct FrameHop {
-    pub edge: Edge,
+    pub edge: GraphLink,
     pub reversed: bool,
     pub steps: Vec<FrameNeighbor>,
 }
@@ -311,7 +312,7 @@ impl Snapshot {
             || graph
                 .edges
                 .iter()
-                .any(|edge| !names.contains(&edge.src) || !names.contains(&edge.dst))
+                .any(|edge| !names.contains(&edge.child) || !names.contains(&edge.parent))
         {
             return Err(invalid(
                 "frame graph has duplicate tables or unresolved relationships",
@@ -482,11 +483,11 @@ impl Snapshot {
         }
         let mut adjacency = Vec::new();
         for edge in &graph.edges {
-            let src = &tables[&edge.src];
-            let dst = &tables[&edge.dst];
+            let src = &tables[&edge.child];
+            let dst = &tables[&edge.parent];
             let keys = encoded_keys(
-                named(&src.rows, &edge.fkey)?,
-                src.strings.get(&edge.fkey).copied(),
+                named(&src.rows, edge.column())?,
+                src.strings.get(edge.column()).copied(),
             )?;
             let mut forward = vec![Vec::new(); dst.rows.num_rows()];
             let mut reverse = vec![Vec::new(); src.rows.num_rows()];
@@ -726,7 +727,7 @@ impl Snapshot {
     /// example ownership. No stream is read and no neighborhood is resampled.
     pub fn selected_link_pairs(
         &self,
-        edge: &Edge,
+        edge: &GraphLink,
         source_rows: &[usize],
         source_batch: &[usize],
         target_rows: &[usize],
@@ -739,11 +740,11 @@ impl Snapshot {
         }
         let source = self
             .tables
-            .get(&edge.src)
+            .get(&edge.child)
             .ok_or_else(|| invalid("selected relationship source is absent"))?;
         let target = self
             .tables
-            .get(&edge.dst)
+            .get(&edge.parent)
             .ok_or_else(|| invalid("selected relationship target is absent"))?;
         if source_rows
             .iter()
@@ -767,10 +768,10 @@ impl Snapshot {
                 "selected relationship repeats a source position within one example",
             ));
         }
-        let selected = take(&source.rows, source_rows, std::slice::from_ref(&edge.fkey))?;
+        let selected = take(&source.rows, source_rows, edge.child_columns.as_slice())?;
         let keys = encoded_keys(
-            named(&selected, &edge.fkey)?,
-            source.strings.get(&edge.fkey).copied(),
+            named(&selected, edge.column())?,
+            source.strings.get(edge.column()).copied(),
         )?;
         Ok(source_rows
             .iter()
@@ -928,7 +929,7 @@ impl Snapshot {
     /// order and a native mapper keyed by (example, original source row).
     pub fn temporal_rows(
         &self,
-        edge: &Edge,
+        edge: &GraphLink,
         keys: &ArrayRef,
         windows: &[TemporalWindow],
         columns: &[String],
@@ -941,19 +942,19 @@ impl Snapshot {
             .iter()
             .find(|adjacency| !adjacency.reversed && adjacency.edge == *edge)
             .ok_or_else(|| invalid("frame label read names an absent relationship"))?;
-        let source = &self.tables[&edge.src];
+        let source = &self.tables[&edge.child];
         let time = source
             .time
             .as_ref()
             .ok_or_else(|| invalid("frame label read requires a temporal source"))?;
         let entity = self
             .tables
-            .get(&edge.dst)
+            .get(&edge.parent)
             .ok_or_else(|| invalid("frame label entity is absent"))?;
-        let entities = self.entity_rows_encoded(&edge.dst, &[(keys, entity.key_encoding)])?;
+        let entities = self.entity_rows_encoded(&edge.parent, &[(keys, entity.key_encoding)])?;
         let mut selected = Vec::new();
         let mut seen = BTreeSet::new();
-        if edge.src == edge.dst {
+        if edge.child == edge.parent {
             // The native mapper starts with all entity seeds, even for a
             // self relationship, before appending reached temporal nodes.
             for (batch, &row) in entities.iter().enumerate() {
@@ -973,14 +974,14 @@ impl Snapshot {
             });
             let end = begin + group[begin..].partition_point(|&row| second(row) <= window.upper);
             for &row in &group[begin..end] {
-                if edge.src != edge.dst || seen.insert((batch, row)) {
+                if edge.child != edge.parent || seen.insert((batch, row)) {
                     selected.push((batch, row));
                 }
             }
         }
         let source_rows = selected.iter().map(|&(_, row)| row).collect::<Vec<_>>();
         Ok(WalkedTable {
-            name: edge.src.clone(),
+            name: edge.child.clone(),
             rows: take(&source.rows, &source_rows, columns)?,
             batch: selected.iter().map(|&(batch, _)| batch).collect(),
             source_rows,
@@ -1084,12 +1085,12 @@ impl Snapshot {
     }
 
     /// One step along a chain of links, with no window and no time: every
-    /// row of `edge.src` whose foreign key names a row of `edge.dst` keyed
+    /// row of `edge.child` whose foreign key names a row of `edge.parent` keyed
     /// by one of `keys`, each with the position of its key. A key that
     /// names no row reaches nothing.
     pub fn linked_rows(
         &self,
-        edge: &Edge,
+        edge: &GraphLink,
         keys: &ArrayRef,
         columns: &[String],
     ) -> Result<WalkedTable, CoreError> {
@@ -1098,10 +1099,10 @@ impl Snapshot {
             .iter()
             .find(|adjacency| !adjacency.reversed && adjacency.edge == *edge)
             .ok_or_else(|| invalid("frame link read names an absent relationship"))?;
-        let source = &self.tables[&edge.src];
+        let source = &self.tables[&edge.child];
         let parent = self
             .tables
-            .get(&edge.dst)
+            .get(&edge.parent)
             .ok_or_else(|| invalid("frame link parent is absent"))?;
         let wanted = encoded_keys(keys, parent.key_encoding)?;
         let mut selected = Vec::new();
@@ -1113,7 +1114,7 @@ impl Snapshot {
         }
         let source_rows = selected.iter().map(|&(_, row)| row).collect::<Vec<_>>();
         Ok(WalkedTable {
-            name: edge.src.clone(),
+            name: edge.child.clone(),
             rows: take(&source.rows, &source_rows, columns)?,
             batch: selected.iter().map(|&(batch, _)| batch).collect(),
             source_rows,
@@ -1121,12 +1122,12 @@ impl Snapshot {
     }
 
     /// One step up a link, with no window and no time: for each of `keys`,
-    /// a key of `edge.src`, the row of `edge.dst` its foreign key names,
+    /// a key of `edge.child`, the row of `edge.parent` its foreign key names,
     /// with the position of its key. A key naming no row, a null foreign
-    /// key, and one naming no row of `edge.dst` reach nothing.
+    /// key, and one naming no row of `edge.parent` reach nothing.
     pub fn parent_rows(
         &self,
-        edge: &Edge,
+        edge: &GraphLink,
         keys: &ArrayRef,
         columns: &[String],
     ) -> Result<WalkedTable, CoreError> {
@@ -1137,11 +1138,11 @@ impl Snapshot {
             .ok_or_else(|| invalid("frame link read names an absent relationship"))?;
         let child = self
             .tables
-            .get(&edge.src)
+            .get(&edge.child)
             .ok_or_else(|| invalid("frame link child is absent"))?;
         let parent = self
             .tables
-            .get(&edge.dst)
+            .get(&edge.parent)
             .ok_or_else(|| invalid("frame link parent is absent"))?;
         let wanted = encoded_keys(keys, child.key_encoding)?;
         let mut selected = Vec::new();
@@ -1153,7 +1154,7 @@ impl Snapshot {
         }
         let source_rows = selected.iter().map(|&(_, row)| row).collect::<Vec<_>>();
         Ok(WalkedTable {
-            name: edge.dst.clone(),
+            name: edge.parent.clone(),
             rows: take(&parent.rows, &source_rows, columns)?,
             batch: selected.iter().map(|&(batch, _)| batch).collect(),
             source_rows,
@@ -1239,9 +1240,9 @@ impl Snapshot {
                 return Err(invalid("frame hop repeats a directed relationship"));
             }
             let target = if hop.reversed {
-                &hop.edge.dst
+                &hop.edge.parent
             } else {
-                &hop.edge.src
+                &hop.edge.child
             };
             for step in &hop.steps {
                 if let FrameNeighbor::Window(window) = step
@@ -1285,9 +1286,9 @@ impl Snapshot {
                     continue;
                 }
                 let (from, to) = if adj.reversed {
-                    (&adj.edge.src, &adj.edge.dst)
+                    (&adj.edge.child, &adj.edge.parent)
                 } else {
-                    (&adj.edge.dst, &adj.edge.src)
+                    (&adj.edge.parent, &adj.edge.child)
                 };
                 let (begin, end) = slices[from];
                 for at in begin..end {

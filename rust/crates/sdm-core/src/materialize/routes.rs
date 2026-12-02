@@ -88,11 +88,7 @@ fn edges(route: &Route) -> RouteKey {
     let edges = route
         .links
         .iter()
-        .map(|l| Edge {
-            src: l.from.table.clone(),
-            fkey: l.from.column.clone(),
-            dst: l.to.table.clone(),
-        })
+        .map(|l| GraphLink::one(&l.from.table, &l.from.column, &l.to.table, &l.to.column))
         .collect();
     (edges, route.up.clone())
 }

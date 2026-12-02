@@ -184,7 +184,7 @@ impl FrameGraph {
     pub(super) fn non_null(&self, table: &str, column: &str) -> Result<(usize, usize), CoreError> {
         self.0.snapshot.non_null(table, column)
     }
-    /// One unwindowed step along a chain of links: the rows of `edge.src`
+    /// One unwindowed step along a chain of links: the rows of `edge.child`
     /// each of `keys` reaches, `columns` of them, each with its key's
     /// position.
     /// The rows of `table` keyed by each of `keys`, `columns` of them,
@@ -200,7 +200,7 @@ impl FrameGraph {
     }
     pub(super) fn linked(
         &self,
-        edge: &Edge,
+        edge: &GraphLink,
         keys: &ArrayRef,
         columns: &[String],
     ) -> Result<(RecordBatch, Vec<usize>), CoreError> {
@@ -294,9 +294,9 @@ impl FrameGraph {
             .links
             .into_iter()
             .map(|link| SampledLink {
-                src: link.edge.src,
-                fkey: link.edge.fkey,
-                dst: link.edge.dst,
+                fkey: link.edge.column().to_owned(),
+                src: link.edge.child,
+                dst: link.edge.parent,
                 pairs: link.pairs,
             })
             .collect();

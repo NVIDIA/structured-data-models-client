@@ -10,7 +10,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use sdm_contract::ops::{ColumnRef, DescribedColumn, SourceDescription, Stype};
+use sdm_contract::graph::{GraphLink, SchemaGraph};
+use sdm_contract::ops::{DescribedColumn, SourceDescription, Stype};
 use sdm_contract::{CoreError, Detail, Scalar, Sentence};
 
 /// One table of the graph.
@@ -50,19 +51,13 @@ impl Table {
     }
 }
 
-/// An edge: `src.fkey` refers to the primary key of `dst`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Edge {
-    pub src: String,
-    pub fkey: String,
-    pub dst: String,
-}
-
-/// The tables and edges, in the order the description gives them.
+/// The tables and edges, in the order the description gives them: each
+/// edge a link of the schema's graph ([`SchemaGraph`]) whose child column
+/// refers to the primary key of its parent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Graph {
     pub tables: Vec<Table>,
-    pub edges: Vec<Edge>,
+    pub edges: Vec<GraphLink>,
 }
 
 /// The prefix the SQL samplers' own columns carry (`__kumo_`), which no
@@ -165,22 +160,19 @@ impl Graph {
             tables,
             edges: Vec::new(),
         };
-        graph.add_links(description)?;
+        graph.add_links(&sdm_schema::graph::from_description(description)?)?;
         Ok(graph)
     }
 
-    fn add_links(&mut self, description: &SourceDescription) -> Result<(), CoreError> {
-        for link in &description.links {
-            let [foreign, referenced]: &[ColumnRef; 2] = link
-                .as_slice()
-                .try_into()
-                .map_err(|_| invalid("a link is not a foreign key and its key", "schema"))?;
-            let (Some(src), Some(dst)) =
-                (self.table(&foreign.table), self.table(&referenced.table))
-            else {
+    fn add_links(&mut self, schema: &SchemaGraph) -> Result<(), CoreError> {
+        for link in &schema.links {
+            let Some((foreign, referenced)) = link.single() else {
+                return Err(invalid("a link is not a foreign key and its key", "schema"));
+            };
+            let (Some(src), Some(dst)) = (self.table(&link.child), self.table(&link.parent)) else {
                 return Err(invalid("a link names a table the schema lacks", "schema"));
             };
-            if src.column(&foreign.column).is_none() {
+            if src.column(foreign).is_none() {
                 return Err(invalid("a link names a column its table lacks", "schema"));
             }
             // A link to a column that is not its table's key goes through
@@ -188,19 +180,14 @@ impl Graph {
             // was resolved with it adds with its own links
             // (`per-value-entities.md`, Decision 7); it is no edge of the
             // schema's own graph.
-            if dst.primary_key.as_deref() != Some(referenced.column.as_str()) {
-                if dst.column(&referenced.column).is_none() {
+            if dst.primary_key.as_deref() != Some(referenced) {
+                if dst.column(referenced).is_none() {
                     return Err(invalid("a link names a column its table lacks", "schema"));
                 }
                 continue;
             }
-            let edge = Edge {
-                src: foreign.table.clone(),
-                fkey: foreign.column.clone(),
-                dst: referenced.table.clone(),
-            };
-            if !self.edges.contains(&edge) {
-                self.edges.push(edge);
+            if !self.edges.contains(link) {
+                self.edges.push(link.clone());
             }
         }
         Ok(())
@@ -215,8 +202,8 @@ impl Graph {
     pub fn foreign_keys(&self, table: &str) -> Vec<(&str, &str)> {
         self.edges
             .iter()
-            .filter(|e| e.src == table)
-            .map(|e| (e.fkey.as_str(), e.dst.as_str()))
+            .filter(|e| e.child == table)
+            .map(|e| (e.column(), e.parent.as_str()))
             .collect()
     }
 
@@ -224,8 +211,8 @@ impl Graph {
     pub fn referring(&self, table: &str) -> Vec<(&str, &str)> {
         self.edges
             .iter()
-            .filter(|e| e.dst == table)
-            .map(|e| (e.src.as_str(), e.fkey.as_str()))
+            .filter(|e| e.parent == table)
+            .map(|e| (e.child.as_str(), e.column()))
             .collect()
     }
 
@@ -294,7 +281,7 @@ impl NativeGraph {
             tables,
             edges: Vec::new(),
         };
-        topology.add_links(description)?;
+        topology.add_links(&sdm_schema::graph::from_description(description)?)?;
         let native = Self {
             topology,
             primary_keys,
@@ -338,10 +325,16 @@ impl NativeGraph {
         }
         let mut edges = BTreeSet::new();
         for edge in &self.topology.edges {
-            let source = self.topology.table(&edge.src).ok_or_else(invalid_product)?;
-            let target = self.topology.table(&edge.dst).ok_or_else(invalid_product)?;
+            let source = self
+                .topology
+                .table(&edge.child)
+                .ok_or_else(invalid_product)?;
+            let target = self
+                .topology
+                .table(&edge.parent)
+                .ok_or_else(invalid_product)?;
             if !edges.insert(edge)
-                || source.column(&edge.fkey).is_none()
+                || source.column(edge.column()).is_none()
                 || target.primary_key.is_none()
             {
                 return Err(invalid_product());

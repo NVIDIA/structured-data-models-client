@@ -45,7 +45,7 @@ pub struct GraphColumn {
 
 /// A link: the child's columns hold values of the parent's columns,
 /// aligned by position.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GraphLink {
     pub child: String,
     pub child_columns: Vec<String>,
@@ -94,6 +94,28 @@ impl GraphTable {
 }
 
 impl GraphLink {
+    /// The link of one column: `child.column` holds values of
+    /// `parent.parent_column`.
+    pub fn one(
+        child: impl Into<String>,
+        column: impl Into<String>,
+        parent: impl Into<String>,
+        parent_column: impl Into<String>,
+    ) -> GraphLink {
+        GraphLink {
+            child: child.into(),
+            child_columns: vec![column.into()],
+            parent: parent.into(),
+            parent_columns: vec![parent_column.into()],
+        }
+    }
+
+    /// The child's column of a link of one column (its first column of any
+    /// other): what a run's graph, folded, joins on.
+    pub fn column(&self) -> &str {
+        self.child_columns.first().map_or("", String::as_str)
+    }
+
     /// A link of one column: its child column and its parent column.
     pub fn single(&self) -> Option<(&str, &str)> {
         match (

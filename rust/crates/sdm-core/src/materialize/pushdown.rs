@@ -104,7 +104,7 @@ fn written(shape: &Shape, entity: &Table, negated: bool) -> Option<Filter> {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct WindowCheck {
     /// The one link by which the checked table refers to the entity's.
-    pub edge: Edge,
+    pub edge: GraphLink,
     /// None for a window open to the past.
     pub start: Option<Offset>,
     pub end: Offset,
@@ -250,10 +250,10 @@ pub(super) fn has_rows(
     anchor: i64,
 ) -> Option<Filter> {
     let edge = &check.edge;
-    if edge.dst != entity.name {
+    if edge.parent != entity.name {
         return None;
     }
-    let table = graph.table(&edge.src)?;
+    let table = graph.table(&edge.child)?;
     let time = table.time_column.as_ref()?;
     if !matches!(
         table.column(time)?.received,
@@ -287,7 +287,7 @@ pub(super) fn has_rows(
     Some(Filter::HasRows {
         column: key.to_owned(),
         table: table.source.clone(),
-        key: edge.fkey.clone(),
+        key: edge.column().to_owned(),
         filters,
         at_least: check.at_least,
     })

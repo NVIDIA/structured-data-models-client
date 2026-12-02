@@ -373,11 +373,12 @@ pub(super) fn add(
             end_time_column: None,
         });
         for linked in &table.columns {
-            graph.edges.push(Edge {
-                src: linked.table.clone(),
-                fkey: linked.column.clone(),
-                dst: table.name.clone(),
-            });
+            graph.edges.push(GraphLink::one(
+                &linked.table,
+                &linked.column,
+                &table.name,
+                &table.key,
+            ));
         }
         relations.push(grouped);
     }
@@ -1164,8 +1165,8 @@ impl Built {
         let child = graph
             .edges
             .iter()
-            .find(|e| e.dst == entity.table && e.src != entity.table)
-            .map(|e| e.src.clone());
+            .find(|e| e.parent == entity.table && e.child != entity.table)
+            .map(|e| e.child.clone());
         match child {
             Some(child) => said(
                 Sentence::ValuesReadAsNowChild,
