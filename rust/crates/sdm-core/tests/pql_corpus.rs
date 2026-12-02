@@ -271,7 +271,7 @@ fn diagnostic_rules_return_their_named_errors() {
         (
             "schema-1",
             "RELATIONAL",
-            r###"PREDICT COUNT(orders.* WHERE users.age > 30, 0, 30, days) FOR EACH users.user_id"###,
+            r###"PREDICT users.age FOR EACH orders.order_id"###,
             &["PQL_MODEL_NO_IMPLICIT_JOIN"],
         ),
         (

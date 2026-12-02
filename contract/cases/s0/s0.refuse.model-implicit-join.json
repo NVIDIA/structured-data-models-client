@@ -13,7 +13,7 @@
   "cells": [],
   "input": {
     "base": "shop",
-    "pql": "PREDICT COUNT(orders.* WHERE users.age > 30, 0, 30, days) FOR EACH users.user_id",
+    "pql": "PREDICT users.age FOR EACH orders.order_id",
     "materialize": {
       "indices": [
         0,
@@ -104,6 +104,6 @@
     "error": "StructuredDataError",
     "code": "INVALID_REQUEST"
   },
-  "why": "The model family, what a pretrained model refuses: the entity table's column inside the target's filter (PQL_MODEL_NO_IMPLICIT_JOIN)",
+  "why": "The model family, what a pretrained model refuses: a column of the table a link points at, named as the target (PQL_MODEL_NO_IMPLICIT_JOIN); inside an aggregation's filter it is answered (owner, 1 Dec)",
   "source": "Correctness case s0.refuse.model-implicit-join using the shop fixture."
 }

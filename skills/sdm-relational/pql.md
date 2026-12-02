@@ -224,9 +224,10 @@ not happened.
 
 ## No hop at all, for a plain column
 
-A column reached across a relationship cannot be named directly, as a target
-or in a filter — `PREDICT items.kind FOR EACH orders.order_id` is refused, and
-so is `COUNT(orders.* WHERE items.kind = 'a', 0, 30, days)`:
+A column reached across a relationship cannot be the target:
+`PREDICT items.kind FOR EACH orders.order_id` is refused. Inside an
+aggregation's filter it can be named: `COUNT(orders.* WHERE items.kind = 'a',
+0, 30, days)` reads each order's item and keeps those of kind `a`.
 
 ```
 PREDICT items.kind FOR EACH orders.order_id
@@ -239,7 +240,7 @@ PREDICT items.kind FOR EACH orders.order_id
 
 Aggregating across a relationship is what the language is for, and that is
 fine: `COUNT(orders.*, 0, 30, days) FOR EACH users.user_id` crosses the same
-join. It is naming the far column as a value that is not.
+join. It is naming the far column as the target that is not.
 
 ## Which entities get scored
 

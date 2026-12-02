@@ -288,7 +288,7 @@ def label(
         inside &= at > anchor + pd.Timedelta(days=question.start)
     rows = rows[inside.fillna(False)]
     if question.target_filter:
-        rows = rows[(rows['status'] == 'paid').fillna(False)]
+        rows = rows[kept(case, rows)]
     if question.aggregation == 'COUNT':
         value: float | None = float(len(rows))
     else:
@@ -315,3 +315,19 @@ def passes_entity_filter(
     facts = case.grown.tables['facts']
     rows = facts.loc[sorted(found.members.get(entity, set()))]
     return bool(((rows['at'] <= anchor).fillna(False)).any())
+
+
+def kept(case: Any, rows: pd.DataFrame) -> pd.Series:
+    """Whether each of `rows` passes the question's filter, `table.column =
+    'value'`: a column of `facts`, or of a table a link of `facts` points
+    at, read through that link (no row, or a null, passes nothing)."""
+    left, value = case.question.target_filter.split(' = ')
+    table, column = left.split('.')
+    value = value.strip("'")
+    if table == 'facts':
+        return (rows[column] == value).fillna(False).astype(bool)
+    parent = case.grown.tables[table].set_index(f'{table}_id')[column]
+    held = rows[f'{table}_id'].map(
+        lambda key: parent.get(key) if pd.notna(key) else None
+    )
+    return (held == value).fillna(False).astype(bool)

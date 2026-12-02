@@ -799,9 +799,26 @@ fn column_table(node: &PqlNode) -> &str {
     }
 }
 
-/// A filter's column: one of the aggregated table's, the validation
-/// refusing any other.
+/// A filter's column: one of the aggregated table's, or one of the table
+/// a link of it points at, which the rows read carry once looked up
+/// ([`linked_name`]); the validation refuses any other.
 fn filter_column(node: &PqlNode, table: &str) -> Result<Shape, CoreError> {
+    if let NodeKind::Join {
+        target,
+        lhs_key,
+        rhs_key,
+    } = &node.kind
+        && let Some(column) = column_of(target)
+        && lhs_key.table == table
+        && column.table == rhs_key.table
+        && column.column != "*"
+    {
+        return Ok(Shape::Column(linked_name(
+            &lhs_key.column,
+            &column.table,
+            &column.column,
+        )));
+    }
     match column_of(node) {
         Some(column) if column.table == table && column.column != "*" => {
             Ok(Shape::Column(column.column.clone()))
@@ -810,6 +827,21 @@ fn filter_column(node: &PqlNode, table: &str) -> Result<Shape, CoreError> {
             "a filter's operand that is not the table's column",
         )),
     }
+}
+
+/// What separates the parts of a [`linked_name`]: no column name holds it.
+const LINKED: char = '\u{1f}';
+
+/// The name the rows read give a column of the table a link of theirs
+/// points at: the link's column, that table, and its column.
+fn linked_name(link: &str, table: &str, column: &str) -> String {
+    format!("{LINKED}{link}{LINKED}{table}{LINKED}{column}")
+}
+
+/// The parts of a [`linked_name`]; none for a column of the table's own.
+fn linked_parts(name: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = name.strip_prefix(LINKED)?.split(LINKED);
+    Some((parts.next()?, parts.next()?, parts.next()?))
 }
 
 /// A condition, `NOT`, `AND` or `OR` as a [`Shape`], each condition's
@@ -5059,6 +5091,17 @@ pub(crate) struct Fetch<'g> {
     start: Option<Offset>,
     end: Offset,
     columns: BTreeSet<String>,
+    /// The columns its filters read of tables its links point at: each
+    /// read for the rows, by its [`linked_name`], from the link's column.
+    linked: Vec<Linked<'g>>,
+}
+
+/// A column of the table a link of the aggregated table points at.
+pub(crate) struct Linked<'g> {
+    name: String,
+    link: String,
+    table: &'g Table,
+    column: String,
 }
 
 /// What the rows read along a route are kept by: the route's links, in
@@ -5137,11 +5180,33 @@ fn fetches<'g>(
         if let Some(filter) = &windowed.filter {
             filter.entity_columns(&mut columns);
         }
+        // A column of a table a link points at is read from that table,
+        // by the link's column, which the aggregated table's read holds.
+        let mut linked = Vec::new();
+        for name in columns.clone() {
+            if let Some((link, parent, column)) = linked_parts(&name) {
+                columns.remove(&name);
+                columns.insert(link.to_owned());
+                linked.push(Linked {
+                    name: name.clone(),
+                    link: link.to_owned(),
+                    table: graph
+                        .table(parent)
+                        .ok_or_else(|| internal("a filter's table is not in the graph"))?,
+                    column: column.to_owned(),
+                });
+            }
+        }
         match out.iter_mut().find(|f| f.key() == key) {
             Some(fetch) => {
                 fetch.start = earliest(fetch.start, windowed.start);
                 fetch.end = pooled(fetch.end, windowed.end, false);
                 fetch.columns.extend(columns);
+                for column in linked {
+                    if !fetch.linked.iter().any(|l| l.name == column.name) {
+                        fetch.linked.push(column);
+                    }
+                }
             }
             None => {
                 let table = graph
@@ -5169,6 +5234,7 @@ fn fetches<'g>(
                     start: windowed.start,
                     end: windowed.end,
                     columns,
+                    linked,
                 });
             }
         }
@@ -5490,12 +5556,56 @@ async fn fetch_rows(
             }
         }
     }
+    let kept = take_batch(&read.rows, &rows)?;
     Ok(Fetched {
         times: rows.iter().map(|&row| read.times[row]).collect(),
-        rows: take_batch(&read.rows, &rows)?,
+        rows: with_linked(asker, times, fetch, kept).await?,
         batch,
         unreached,
     })
+}
+
+/// `rows` with each column of `fetch`'s filters that a table its links
+/// point at holds, read from that table by the link's column: null where
+/// the link is null or names no row.
+async fn with_linked(
+    asker: &Asker,
+    times: &Times,
+    fetch: &Fetch<'_>,
+    rows: RecordBatch,
+) -> Result<RecordBatch, CoreError> {
+    if fetch.linked.is_empty() {
+        return Ok(rows);
+    }
+    let mut fields: Vec<arrow_schema::FieldRef> = rows.schema().fields().iter().cloned().collect();
+    let mut columns = rows.columns().to_vec();
+    for linked in &fetch.linked {
+        let (keys, which) = distinct_keys(named(&rows, &linked.link)?)?;
+        let (found, of) =
+            step_rows(asker, times, linked.table, None, &keys, &linked.column).await?;
+        let mut row_of_key: Vec<Option<u32>> = vec![None; keys.len()];
+        for (row, key) in of.iter().enumerate() {
+            if let Some(key) = key {
+                row_of_key[*key] = u32::try_from(row).ok();
+            }
+        }
+        let indices = UInt32Array::from(
+            which
+                .iter()
+                .map(|key| key.and_then(|k| row_of_key[k]))
+                .collect::<Vec<_>>(),
+        );
+        let column = arrow_select::take::take(found.as_ref(), &indices, None)
+            .map_err(|_| internal("a linked column could not be taken"))?;
+        fields.push(Arc::new(arrow_schema::Field::new(
+            &linked.name,
+            column.data_type().clone(),
+            true,
+        )));
+        columns.push(column);
+    }
+    RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns)
+        .map_err(|_| internal("rows with a linked column do not align"))
 }
 
 /// The keys of the aggregated table's joining column that `fetch`'s route
@@ -5558,7 +5668,7 @@ async fn walk(
         // side goes down to its child, one walked down goes up to its parent.
         let to_child = fetch.up[step];
         climbing &= !to_child;
-        let (found, of) = if sdm_pql::validator::values::is_value_table(&table.name) {
+        let (found, of) = if crate::pql::is_value_table(&table.name) {
             // A table of values: the value held is its key, and the only
             // column a step joins on there.
             (Arc::clone(&current), (0..current.len()).map(Some).collect())

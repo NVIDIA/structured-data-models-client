@@ -27,6 +27,10 @@ these packages. The three Python distributions share one version.
   An entity's label aggregates the set of rows the route joins to it: each row counts once per entity and may count toward several, so a sale in two promotions counts toward both, and a sale reaching a category through two of its products counts once.
   Routes are searched by their turns: up only first, then down only, then one turn (a shared parent or a bridge, the shorter winning), then up, down and up; a link to a repeated column counts as one step.
   A route that goes down a link always warns, spelling the route out and offering its last link as the entity, `FOR EACH sale_promotions.promotion_id`, to keep it as the schema grows.
+- **A filter on a column of the table a link points at.**
+  `PREDICT SUM(sales.amount WHERE products.color = 'Red', 0, 30, days) FOR EACH customers.customer_id` is now answered, where 2.0.0 refused it as an implicit join: the client reads each sale's product color and keeps the red ones; a sale with no product, or one naming no product, is not kept.
+  The same holds inside an entity filter, `WHERE COUNT(sales.* WHERE products.color = 'Red', -INF, 0, days) > 0`.
+  A column of another table named as the target, `PREDICT users.age FOR EACH orders.order_id`, is still refused.
 - **Aggregation through a shared parent.**
   Where no route of foreign keys goes only upward from the aggregated table to the entity, an aggregation whose table and entity both point up at a shared parent is now answered, where 1.0 refused it.
   For example, with `cards.customer_id` and `transactions.customer_id` both pointing at `customers`, `PREDICT SUM(transactions.amount, 0, 30, days) FOR EACH cards.card_id` gives each card the total of its customer's transactions, so two cards of one customer get the same label.

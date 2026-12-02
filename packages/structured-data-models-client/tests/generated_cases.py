@@ -401,7 +401,8 @@ class Question:
     def name(self) -> str:
         parts = [self.aggregation.lower(), f'{self.start}..{self.end}']
         if self.target_filter:
-            parts.append('target-filter')
+            linked = 'd0.' in self.target_filter
+            parts.append('linked-filter' if linked else 'target-filter')
         if self.threshold:
             parts.append('class')
         if self.entity_filter:
@@ -418,6 +419,10 @@ QUESTIONS = [
     Question('SUM', target_filter="facts.status = 'paid'"),
     Question('COUNT', threshold='> 0'),
     Question('SUM', start=-30, end=0),
+    # A filter on the table a link of the aggregated rows points at; asked
+    # where `facts` has a dimension.
+    Question('SUM', target_filter="d0.city = 'Paris'"),
+    Question('COUNT', target_filter="d0.city = 'Paris'", threshold='> 0'),
     Question('SUM', entity_filter=True),
 ]
 
@@ -438,6 +443,11 @@ def cases(seeds: range = range(1)) -> Iterator[Case]:
     for topology, question, seed in itertools.product(
         covering(), QUESTIONS, seeds
     ):
+        if (
+            'd0.' in (question.target_filter or '')
+            and not topology.normal().star
+        ):
+            continue
         grown = grow(topology, seed)
         yield Case(
             grown,

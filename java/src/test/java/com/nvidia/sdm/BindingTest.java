@@ -137,12 +137,6 @@ class BindingTest {
                 List<?> diagnostics = (List<?>) result.get("diagnostics");
                 List<String> expectedCodes = diagnostic == null ? List.of() : List.of(diagnostic);
                 List<String> severities = diagnostic == null ? List.of() : List.of("error");
-                if (name.equals("s0.refuse.model-implicit-join")) {
-                    // users.age belongs to the entity, so this also warns that its
-                    // predicate belongs in FOR EACH rather than the target aggregation.
-                    expectedCodes = List.of(diagnostic, "PQL_TARGET_FILTER_ONLY_ENTITY_COLUMNS");
-                    severities = List.of("error", "warning");
-                }
                 assertEquals(expectedCodes, diagnostics.stream().map(d -> Json.object(d).get("code")).toList());
                 assertEquals(severities, diagnostics.stream().map(d -> Json.object(d).get("severity")).toList());
             }
