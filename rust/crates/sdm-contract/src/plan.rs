@@ -153,6 +153,14 @@ impl JoinPath {
         self.steps.iter().map(|s| &s.link)
     }
 
+    /// How many of the path's links, read from the entity's end, lead up
+    /// to a parent before the first that leads down to a child: the climb
+    /// on which a null or dangling link leaves an entity unlabelled. The
+    /// whole path where it never leads down.
+    pub fn climb_len(&self) -> usize {
+        self.steps.iter().rev().take_while(|s| !s.up).count()
+    }
+
     /// Whether each link is walked up.
     pub fn up(&self) -> Vec<bool> {
         self.steps.iter().map(|s| s.up).collect()
@@ -255,4 +263,55 @@ pub enum EntityPlan {
     /// A table or column the schema does not hold, or one no value of
     /// which can key a table: left to the checks that name it.
     Unresolved,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn link(child: &str, parent: &str) -> GraphLink {
+        GraphLink {
+            child: child.to_owned(),
+            child_columns: vec![format!("{parent}_id")],
+            parent: parent.to_owned(),
+            parent_columns: vec![format!("{parent}_id")],
+        }
+    }
+
+    /// The climb is the links read from the entity's end that lead up, up
+    /// to the first leading down: none for a route up to the entity, the
+    /// shared parent's link for a route through one, the whole route for
+    /// one down to the entity.
+    #[test]
+    fn the_climb_is_the_entity_ends_links_up_to_a_parent() {
+        let no = |_: &str| false;
+        let up = JoinPath::new(
+            "facts",
+            "branches",
+            vec![link("facts", "accounts"), link("accounts", "branches")],
+            vec![true, true],
+            &no,
+        );
+        assert_eq!(up.climb_len(), 0);
+        let shared = JoinPath::new(
+            "facts",
+            "cards",
+            vec![
+                link("facts", "accounts"),
+                link("accounts", "branches"),
+                link("cards", "branches"),
+            ],
+            vec![true, true, false],
+            &no,
+        );
+        assert_eq!(shared.climb_len(), 1);
+        let down = JoinPath::new(
+            "accounts",
+            "facts",
+            vec![link("facts", "accounts")],
+            vec![false],
+            &no,
+        );
+        assert_eq!(down.climb_len(), 1);
+    }
 }

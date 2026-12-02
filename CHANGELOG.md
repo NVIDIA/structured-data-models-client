@@ -9,6 +9,10 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **Labels through a shared parent hold each parent's keys once.**
+  For a route through a shared parent, such as `facts -> accounts -> branches <- cards` with `FOR EACH cards.card_id`, gathering labels kept one entry for every card and every account under its branch.
+  It now keeps the accounts once for each branch, which the cards of that branch share, so this part of the work grows with the accounts, not with the cards times the accounts.
+  Labels, requests and warnings are unchanged.
 - **The path each aggregation follows is worked out once.**
   Which links an aggregation's rows follow to the entity, and which tables of a column's values a query uses, are now found in one place, right after the query is read and before it is checked against the model.
   Validating a query, checking what the model is asked and gathering labels all read that one answer, where before each step found it again.

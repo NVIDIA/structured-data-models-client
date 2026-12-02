@@ -5464,9 +5464,15 @@ async fn fetch_rows(
             examples_of[*entity].push(example);
         }
     }
+    let mut examples_of_group: Vec<Vec<usize>> = vec![Vec::new(); walked.groups];
+    for (entity, examples) in examples_of.iter().enumerate() {
+        if let Some(group) = walked.group_of[entity] {
+            examples_of_group[group].extend(examples);
+        }
+    }
     let mut seed_examples: Vec<Vec<usize>> = vec![Vec::new(); walked.keys.len()];
-    for &(entity, key) in &walked.pairs {
-        seed_examples[key].extend(&examples_of[entity]);
+    for &(group, key) in &walked.pairs {
+        seed_examples[key].extend(&examples_of_group[group]);
     }
     let mut seeds = Vec::new();
     let mut seed_starts = Vec::new();
@@ -5578,7 +5584,15 @@ struct Walked {
     /// The distinct keys reached, of the column the aggregated table is
     /// read by.
     keys: ArrayRef,
-    /// Each (entity, key) pair, once.
+    /// The group each entity reaches its keys through, none where it
+    /// reaches none: the key its climb ends at
+    /// ([`JoinPath::climb_len`]), which every entity climbing to it shares;
+    /// the entity itself where the route does not climb, or where an
+    /// entity climbs to more than one key (a repeated key on the way).
+    group_of: Vec<Option<usize>>,
+    /// How many groups there are.
+    groups: usize,
+    /// Each (group, key) pair, once.
     pairs: Vec<(usize, usize)>,
     /// Whether each entity has no label: its own leading steps, read from
     /// its side, go up to a parent, and break on a null or dangling link.
@@ -5592,7 +5606,9 @@ struct Walked {
 /// the aggregated side reads the rows of its child whose link names the
 /// keys held; one walked down reads the parent's rows those keys name. A
 /// table of values costs no read: its key is the value held. A null at
-/// any step reaches nothing.
+/// any step reaches nothing. Past the climb, the keys are walked from the
+/// key each climb ends at, not from each entity, so entities sharing a
+/// parent hold their keys once between them.
 async fn walk(
     asker: &Asker,
     times: &Times,
@@ -5600,11 +5616,14 @@ async fn walk(
     entities: &ArrayRef,
 ) -> Result<Walked, CoreError> {
     let last = fetch.path.len() - 1;
+    let climb = fetch.path.climb_len();
     // The keys held at the table each step reaches, of the column the step
-    // joins on there, and the (entity, key) pairs.
+    // joins on there, and the pairs: (entity, key) on the climb, (group,
+    // key) past it.
     let mut current = Arc::clone(entities);
     let mut pairs: Vec<(usize, usize)> = (0..entities.len()).map(|e| (e, e)).collect();
     let mut unreached = vec![false; entities.len()];
+    let mut grouped: Option<(Vec<Option<usize>>, usize)> = None;
     // At the entity's table, the column the last step joins on: its key,
     // or, where the step arrives down a link the entity's table holds,
     // that link's column, read from the entity's rows.
@@ -5616,15 +5635,16 @@ async fn walk(
         // The entity's own link is null: it reaches no parent.
         unreach(&pairs, &mut unreached);
     }
-    // Leading steps walked up to a parent from the entity's side.
-    let mut climbing = true;
     for step in (1..=last).rev() {
+        let climbing = last - step < climb;
+        if !climbing && grouped.is_none() {
+            grouped = Some(turned(&mut pairs, entities.len(), current.len()));
+        }
         let table = fetch.tables[step];
         let next = fetch.joined(step - 1, false)?;
         // From the entity's side, a step walked up from the aggregated
         // side goes down to its child, one walked down goes up to its parent.
         let to_child = fetch.path.steps[step].up;
-        climbing &= !to_child;
         // A table of values the path passes through, up into it and
         // straight down out of it.
         let (found, of) = if fetch.path.steps[step - 1].through_values {
@@ -5648,17 +5668,49 @@ async fn walk(
     // entity's table, or one it climbs to, is a child of it): a key
     // naming no row of it is a dangling link, which leaves the entity
     // unlabelled as a null one does, whatever rows a window holds.
-    if climbing && !fetch.path.steps[0].up {
+    if climb == fetch.path.len() {
         let key = fetch.joined(0, true)?;
         let (found, of) = step_rows(asker, times, fetch.tables[0], None, &current, &key).await?;
         (current, pairs) = paired(&pairs, &found, &of)?;
         unreach(&pairs, &mut unreached);
     }
+    let (group_of, groups) =
+        grouped.unwrap_or_else(|| turned(&mut pairs, entities.len(), current.len()));
     Ok(Walked {
         keys: current,
+        group_of,
+        groups,
         pairs,
         unreached,
     })
+}
+
+/// Where a route's climb ends: each entity's group, and how many there
+/// are, with `pairs` turned from (entity, key) to (group, key). Where each
+/// entity holds one key of the `keys` held, the key is its group, which
+/// the entities climbing to it share; where one holds more (a key repeated
+/// on the climb), each entity is its own group, as a route that does not
+/// climb has it.
+fn turned(
+    pairs: &mut Vec<(usize, usize)>,
+    entities: usize,
+    keys: usize,
+) -> (Vec<Option<usize>>, usize) {
+    let mut group_of: Vec<Option<usize>> = vec![None; entities];
+    let mut single = true;
+    for &(entity, key) in pairs.iter() {
+        single &= group_of[entity].replace(key).is_none_or(|k| k == key);
+    }
+    if single {
+        *pairs = (0..keys).map(|k| (k, k)).collect();
+        (group_of, keys)
+    } else {
+        let mut group_of: Vec<Option<usize>> = vec![None; entities];
+        for &(entity, _) in pairs.iter() {
+            group_of[entity] = Some(entity);
+        }
+        (group_of, entities)
+    }
 }
 
 /// Marks unreached each entity no pair of `pairs` holds.
