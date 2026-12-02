@@ -383,7 +383,11 @@ public final class Capabilities {
       return this;
     }
 
-    /** The limits within which the core answers undeclared optional requests in memory. */
+    /**
+     * The limits within which the core answers undeclared optional requests in memory: {@code
+     * maxRows} holds each scan, a table's rows, on its own; {@code maxBytes} everything one request
+     * holds at once.
+     */
     public Builder fallback(long maxRows, long maxBytes) {
       fallback = Optional.of(new Fallback(maxRows, maxBytes));
       return this;

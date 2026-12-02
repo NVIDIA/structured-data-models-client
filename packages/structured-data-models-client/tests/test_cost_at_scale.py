@@ -24,6 +24,7 @@ import scale_shapes
 from generated_sources import InMemorySource, opened
 
 from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
+from sdm_client.errors import StructuredDataError
 from sdm_client.provider import KeyIn, Scan, TimeRange
 
 duckdb = pytest.importorskip('duckdb')
@@ -183,3 +184,39 @@ def test_a_source_of_its_own_returns_no_fact_outside_the_windows(
     # the facts before the earliest draw's window are left out.
     assert source.keyed, 'the labels read the facts by keys and windows'
     assert max(source.keyed) < ROWS, source.keyed
+
+
+class LimitedSource(InMemorySource):
+    """A source of its own that lets the client read at most `most` rows of
+    a table in memory."""
+
+    def __init__(self, tables: dict[str, pa.Table], most: int) -> None:
+        super().__init__(tables)
+        self.most = most
+
+    def capabilities(self) -> Any:
+        from sdm_client.provider import Capabilities, Fallback, TextTimes
+
+        return Capabilities(
+            fallback=Fallback(max_rows=self.most, max_bytes=2**31),
+            text_times=TextTimes.CLIENT_RULES,
+        )
+
+
+def test_the_fallback_row_limit_holds_each_table_on_its_own():
+    # Two tables of 40,000 rows each under a limit of 50,000: the schema's
+    # key counts read both, 80,000 rows together, each within the limit.
+    tables = {
+        name: pa.table({'id': list(range(40_000)), 'v': [1] * 40_000})
+        for name in ('left', 'right')
+    }
+    given = {'primary_keys': {'left': 'id', 'right': 'id'}}
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        schema = Schema.from_source(LimitedSource(tables, 50_000), **given)
+        assert set(schema.tables) == {'left', 'right'}
+        # One table past it is still refused, naming the limit.
+        with pytest.raises(StructuredDataError) as refused:
+            Schema.from_source(LimitedSource(tables, 30_000), **given)
+    assert refused.value.code == 'UNSUPPORTED_REQUEST'
+    assert '30,000' in str(refused.value), str(refused.value)

@@ -14,11 +14,12 @@
 //! (`microsecond_time_bounds`) for `time_bounds`.
 //!
 //! Limits fail loudly by name, never by reading on or cutting short: each
-//! scan asks for one row past what is left of `max_rows`, so no scan moves
-//! more than the limit allows, each page of a scan is held to what is left
-//! of both limits as it arrives, so none is asked for past them, and more
-//! rows than the limit, or more bytes of Arrow data held (the seeds, every
-//! scan and the answer) than `max_bytes`, end the run with `UNSUPPORTED_REQUEST` naming the request,
+//! scan asks for one row past `max_rows`, so no scan moves more than the
+//! limit allows, each page of a scan is held to the row limit and to what
+//! is left of the byte limit as it arrives, so none is asked for past them,
+//! and a scan of more rows than the limit (each table a request reads is
+//! held to it on its own), or more bytes of Arrow data held (the seeds,
+//! every scan and the answer) than `max_bytes`, end the run with `UNSUPPORTED_REQUEST` naming the request,
 //! the rule `fallback_limit`, the `limit` and its `most`. A value the fallback does
 //! not read (a time in a column that is neither a zone-less timestamp, a
 //! date nor text the source declares a reading of, a key joined to seeds of another type, a column the row format
@@ -84,7 +85,6 @@ pub(crate) async fn answer(
         asker: &asker,
         request: &request,
         limits,
-        rows: 0,
         bytes: 0,
     };
     match answered(&mut held, seeds).await {
@@ -113,7 +113,6 @@ struct Held<'a> {
     asker: &'a Asker,
     request: &'a DataRequest,
     limits: FallbackLimits,
-    rows: u64,
     bytes: u64,
 }
 
@@ -135,7 +134,11 @@ impl Held<'_> {
         filters: Vec<Filter>,
         most: Option<u64>,
     ) -> Result<Scanned, Failed> {
-        let left = self.limits.max_rows.saturating_sub(self.rows);
+        // The row limit holds each scan, a table's rows, on its own: a
+        // request reading several tables (`key_counts` of every table of
+        // a schema) may read each up to the limit. The byte limit holds
+        // everything the request holds at once.
+        let left = self.limits.max_rows;
         let limit = left.saturating_add(1).min(most.unwrap_or(u64::MAX));
         // Held to what is left of both limits as each page arrives.
         let budget = Budget {
@@ -168,8 +171,7 @@ impl Held<'_> {
         };
         let batch = concat_batches(&data.schema, &data.batches)
             .map_err(|_| internal("a scan's pages do not make one batch"))?;
-        self.rows = self.rows.saturating_add(batch.num_rows() as u64);
-        if self.rows > self.limits.max_rows {
+        if batch.num_rows() as u64 > self.limits.max_rows {
             return Err(over(self.request, "max_rows", self.limits.max_rows).into());
         }
         self.hold(&batch)?;

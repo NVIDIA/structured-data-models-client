@@ -154,6 +154,13 @@ these packages. The three Python distributions share one version.
 
 ### Fixed
 
+- **A source of your own no longer fails to describe once its tables add up past the fallback's row limit.**
+  A `Source` answering only `describe` and `scan`, with `Fallback(max_rows=10_000_000)` as the documentation sets it, failed in `Schema.from_source` once all its tables together held more than 10M rows: the key counts read every table in one request, and the limit counted the rows of all of them.
+  `max_rows` now holds each table scanned on its own; `max_bytes` still holds everything one request holds at once.
+  `docs/reference/data-providers.md` says what each limit counts.
+- **Reads of a table the client holds in memory are held to the source's limits.**
+  A table the client holds for a link named as the entity, its link nulled where the member filter does not hold, was answered with no limit at all.
+  It is now answered within the source's declared fallback limits, or, for a source declaring none, within the memory the process may still take.
 - **The warning naming values that differ only by case lists them in one order.**
   For a prediction per value of a text column, the warning naming values such as `'Paris'` and `'paris'` listed each group in the order the source returned its rows, which a database reading on several threads can change from one run to the next.
   It now lists each group's values in their text's order, so the same data gives the same warning.

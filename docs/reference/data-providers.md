@@ -169,6 +169,9 @@ Each value is written as a literal of its `Value.type`, so a decimal keeps its p
 | `preview`, `count_rows`, `key_counts`, `time_bounds`, `column_ranges`, `repeated_key`, `sample_entities`, `neighbors`, `lookup` | The source, where it declares the request in `Capabilities.optional`; otherwise the client, in memory, from scans, within `Capabilities.fallback` |
 
 Without a fallback, every request the source does not declare fails with `UNSUPPORTED_REQUEST`, so a source answering only `describe` and `scan` declares one.
+`max_rows` holds each scan on its own: a request reading several tables, such as `key_counts` over every table of a schema, may read each table up to it.
+`max_bytes` holds everything one request holds at once: its seeds, the rows of every scan it reads, and its answer.
+Past either, the request fails with `UNSUPPORTED_REQUEST`, rule `fallback_limit`.
 Declaring `sample_entities` lets the source draw samples itself, which matters for a large table: the fallback reads the whole table to sample it.
 
 `expected` is the exact schema the answer must have, for the requests whose answer the client shapes: `describe` and `key_counts`.

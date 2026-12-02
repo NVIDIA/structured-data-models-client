@@ -262,8 +262,9 @@ class ArrowStream(Protocol):
 
 @dataclass(frozen=True)
 class Fallback:
-    r"""The most rows and bytes the core reads to answer a request in
-    memory."""
+    r"""The most rows the core reads of one table, and the most bytes it
+    holds, to answer a request in memory: ``max_rows`` holds each scan on
+    its own, ``max_bytes`` everything one request holds at once."""
 
     max_rows: int
     max_bytes: int

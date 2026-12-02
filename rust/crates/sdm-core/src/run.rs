@@ -495,9 +495,16 @@ impl Asker {
             }
             _ => None,
         };
-        let limits = sdm_contract::data::FallbackLimits {
-            max_rows: u64::MAX,
-            max_bytes: u64::MAX,
+        // The provider's own limits on the fallback where it declares
+        // them; else the memory the process may still take, where the host
+        // read it.
+        let memory = lock(&self.shared).memory;
+        let limits = match self.capabilities()?.fallback {
+            Some(limits) => limits,
+            None => sdm_contract::data::FallbackLimits {
+                max_rows: u64::MAX,
+                max_bytes: memory.map_or(u64::MAX, |memory| memory.available),
+            },
         };
         Ok(Some(Ask {
             shared: Arc::clone(&self.shared),
