@@ -354,7 +354,7 @@ pub(crate) fn prepare(
     // Each key of several columns, and each foreign key of several, folded
     // into one hidden column of its table, by the codec every route folds
     // with (`composite-keys.md`): the graph keys and links by it alone.
-    let folded = sdm_schema::fold::operational(&read.description)?;
+    let folded = sdm_schema::fold::operational(&read.description);
     let description = folded.description;
     let native = sdm_engine::graph::NativeGraph::new(&description)?;
     let graph = native.topology.clone();

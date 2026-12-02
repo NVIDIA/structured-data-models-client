@@ -866,7 +866,8 @@ def test_a_column_named_as_a_folded_key_is_refused_not_read_as_the_key() -> (
     is folded into was taken for that column: the request keyed the table
     by the caller's own values, and the key's columns were never read. Every
     name starting with the core's reserved prefix is now refused, as any
-    other such column is, before the key is folded."""
+    other such column is, as the schema enters the core: here, as it is
+    built from the frames."""
     hidden = '__kumo_key_61_62'
     items = pd.DataFrame(
         {
@@ -876,29 +877,69 @@ def test_a_column_named_as_a_folded_key_is_refused_not_read_as_the_key() -> (
             'price': [5.0, 6.0, 7.0],
         }
     )
-    sales = pd.DataFrame(
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        with pytest.raises(StructuredDataError) as refused:
+            Schema.from_data(
+                {'items': items}, primary_keys={'items': ['a', 'b']}
+            )
+    message = str(refused.value)
+    assert f'items.{hidden}' in message
+    assert 'uses a name reserved' in message
+
+
+def _held_with_a_folded_keys_name(hidden: str) -> Schema:
+    """A schema keyed by ``(a, b)`` whose column ``mine`` the caller renamed,
+    once built, to ``hidden``: past the check made as it was built."""
+    items = pd.DataFrame(
         {
-            'sale_id': range(12),
-            'a': [1, 1, 2, 2, 1, 2] * 2,
-            'b': [10, 20, 10, 10, 10, 10] * 2,
-            'when': pd.date_range('2023-06-01', periods=12, freq='20D'),
+            'a': [1, 1, 2, 2],
+            'b': [10, 20, 10, 20],
+            'mine': ['w', 'x', 'y', 'z'],
+            'price': [5.0, 6.0, 7.0, 8.0],
         }
     )
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         schema = Schema.from_data(
-            {'items': items, 'sales': sales},
-            primary_keys={'items': ['a', 'b'], 'sales': 'sale_id'},
-            time_columns={'sales': 'when'},
+            {'items': items}, primary_keys={'items': ['a', 'b']}
         )
-        with pytest.raises(StructuredDataError) as refused:
-            PredictiveQuery(
-                'PREDICT COUNT(sales.*, 0, 30, days) FOR EACH items.a', schema
-            ).materialize(
-                indices=[1],
-                model=KumoRelational(),
-                anchor_time=pd.Timestamp('2024-01-01'),
-            )
-    message = str(refused.value)
-    assert f'items.{hidden}' in message
-    assert 'uses a name reserved' in message
+    columns = schema.tables['items'].columns
+    mine = columns.pop('mine')
+    columns[hidden] = type(mine)(hidden, dtype=mine.dtype, stype=mine.stype)
+    return schema
+
+
+def test_validating_a_query_refuses_a_column_named_as_a_folded_key() -> None:
+    """The query's validation reads the schema as the host holds it, and
+    refuses the name there, before anything else is read of it."""
+    from sdm_client._rust import s0
+    from sdm_client._rust.spec import held_schema
+
+    hidden = '__kumo_key_61_62'
+    schema = _held_with_a_folded_keys_name(hidden)
+    with pytest.raises(StructuredDataError) as refused:
+        s0.validate(
+            'PREDICT items.price FOR EACH items.a',
+            held_schema(schema),
+            'RELATIONAL',
+        )
+    assert f'items.{hidden}' in str(refused.value)
+    assert 'uses a name reserved' in str(refused.value)
+
+
+@pytest.mark.parametrize('model', ['tabular', 'relational'])
+def test_every_route_refuses_a_column_named_as_a_folded_key(model: str) -> None:
+    """A tabular question read the column as the key's hidden one, keying
+    the table by the caller's values; both models now refuse it."""
+    from sdm_client.models import KumoRelational, KumoTabular
+
+    hidden = '__kumo_key_61_62'
+    schema = _held_with_a_folded_keys_name(hidden)
+    chosen = KumoTabular() if model == 'tabular' else KumoRelational()
+    with pytest.raises(StructuredDataError) as refused:
+        PredictiveQuery(
+            'PREDICT items.price FOR EACH items.a', schema
+        ).materialize(indices=[1], model=chosen)
+    assert f'items.{hidden}' in str(refused.value)
+    assert 'uses a name reserved' in str(refused.value)

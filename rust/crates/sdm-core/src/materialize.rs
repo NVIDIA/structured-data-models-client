@@ -3038,10 +3038,7 @@ fn resolved(
     // (`composite-keys.md`); a frame graph's description was folded as the
     // graph was prepared.
     if inputs.frames.is_none() {
-        let Ok(folded) = sdm_schema::fold::operational(&description) else {
-            return (None, None, None, false);
-        };
-        description = folded.description;
+        description = sdm_schema::fold::operational(&description).description;
     }
     let profile = Profile::resolve(&ProfileSpec {
         name: ProfileName::Relational,
@@ -3277,10 +3274,9 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // into one hidden column of its table, which the graph, the query and
     // the labels read as any other key; a source's rows are read with the
     // key's columns and folded alike (`composite-keys.md`).
-    // A frame graph's description was folded, and its names checked, as
-    // the graph was prepared.
+    // A frame graph's description was folded as the graph was prepared.
     if frames.is_none() {
-        let folded = sdm_schema::fold::operational(&description)?;
+        let folded = sdm_schema::fold::operational(&description);
         asker.fold(crate::folding::Folds::new(
             &folded.folds,
             &folded.description,

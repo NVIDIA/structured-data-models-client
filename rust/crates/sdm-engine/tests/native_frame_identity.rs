@@ -23,14 +23,22 @@ fn description() -> SourceDescription {
         "columns":[
             {"name":"part","dtype":"string","stype":"ID","stype_before_key":null},
             {"name":"number","dtype":"int64","stype":"ID","stype_before_key":null},
-            {"name":"time","dtype":"timestamp[ns]","stype":"timestamp","stype_before_key":null},
-            {"name":"__kumo_existing","dtype":"int64","stype":"numerical","stype_before_key":null}
+            {"name":"time","dtype":"timestamp[ns]","stype":"timestamp","stype_before_key":null}
         ],"primary_key":["part","number"],"time_column":"time"
     }],"links":[]}))
     .unwrap();
-    sdm_schema::held::read(held, &BTreeMap::new(), true)
+    let mut description = sdm_schema::held::read(held, &BTreeMap::new(), true)
         .unwrap()
-        .description
+        .description;
+    // A column named with the core's prefix, which the core refuses as a
+    // host's schema enters it, added past that check: the engine's graphs
+    // take the description as given.
+    let columns = &mut description.tables[0].columns;
+    let mut existing = columns[1].clone();
+    existing.name = "__kumo_existing".into();
+    existing.stype = sdm_contract::ops::Stype::Numerical;
+    columns.push(existing);
+    description
 }
 
 fn rows() -> RecordBatch {
@@ -63,9 +71,9 @@ fn rows() -> RecordBatch {
 #[test]
 fn native_topology_retains_compound_identity_and_source_features_without_sql_refusal() {
     let description = description();
-    // The core refuses the reserved name before it folds the schema, on
-    // every route; the engine's graphs take the description as given.
-    assert!(sdm_schema::fold::operational(&description).is_err());
+    // The core refuses the reserved name as a host's schema enters it
+    // (`sdm_schema::held::refuse_reserved`); the engine's graphs take the
+    // description as given.
     assert!(Graph::new(&description).is_ok());
     let native = NativeGraph::new(&description).unwrap();
     assert_eq!(native.primary_keys["history"], ["part", "number"]);

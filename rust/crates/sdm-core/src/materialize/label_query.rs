@@ -143,10 +143,9 @@ pub(crate) async fn extract(
     kept_checks(&inputs.description)?;
     // Each key of several columns folded into one hidden column, which
     // every read of a source folds alike (`composite-keys.md`). A frame
-    // graph's description was folded, and its names checked, as the graph
-    // was prepared.
+    // graph's description was folded as the graph was prepared.
     if frames.is_none() {
-        let folded = sdm_schema::fold::operational(&inputs.description)?;
+        let folded = sdm_schema::fold::operational(&inputs.description);
         asker.fold(crate::folding::Folds::new(
             &folded.folds,
             &folded.description,

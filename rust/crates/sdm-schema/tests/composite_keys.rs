@@ -251,7 +251,7 @@ fn a_run_folds_each_key_and_link_of_several_columns_into_one_column() {
         tables: shop(Dtype::Int),
         links: Vec::new(),
     };
-    let folded = fold::operational(&description).unwrap();
+    let folded = fold::operational(&description);
     let name = sdm_contract::names::folded_key(&["offer_id".into(), "product_id".into()]);
     assert_eq!(
         folded.description.tables[0].primary_key,
@@ -323,10 +323,11 @@ fn changing_the_key_or_removing_a_table_drops_its_links_of_several_columns() {
 }
 
 #[test]
-fn a_column_named_as_a_folded_key_is_refused_before_the_key_is_folded() {
+fn a_column_named_as_a_folded_key_is_refused_as_the_schema_enters_the_core() {
     // A column of `offers` named as the hidden column its key folds into
     // would otherwise stand in for the key; a table named with the prefix
-    // would stand in for one of the core's own.
+    // would stand in for one of the core's own. Both ways a host's schema
+    // enters the core refuse it: read for a run, and read for a query.
     let name = sdm_contract::names::folded_key(&["offer_id".into(), "product_id".into()]);
     let mut tables = shop(Dtype::Int);
     let mut column = tables[0].columns[0].clone();
@@ -335,12 +336,17 @@ fn a_column_named_as_a_folded_key_is_refused_before_the_key_is_folded() {
     let mut hidden_table = tables[1].clone();
     hidden_table.name = "__kumo_values_74".into();
     tables.push(hidden_table);
-    let refused = fold::operational(&SourceDescription {
-        inference: None,
-        tables: tables.clone(),
-        links: Vec::new(),
-    })
-    .unwrap_err();
+    let held = sdm_schema::held::held(
+        &SourceDescription {
+            inference: None,
+            tables: tables.clone(),
+            links: Vec::new(),
+        },
+        &Default::default(),
+        &BTreeMap::new(),
+    );
+    let refused = sdm_schema::held::read(held.clone(), &BTreeMap::new(), true).unwrap_err();
+    assert_eq!(sdm_schema::graph::from_held(&held).unwrap_err(), refused);
     assert_eq!(refused.sentence, sdm_contract::Sentence::ReservedNames);
     assert_eq!(
         refused.fields["reserved"],

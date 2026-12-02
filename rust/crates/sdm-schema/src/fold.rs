@@ -23,7 +23,7 @@ use sdm_contract::ops::{
     self, ColumnRef, DescribedColumn, DescribedTable, Dtype, SourceDescription, Stype,
 };
 use sdm_contract::types::ColumnType;
-use sdm_contract::{CoreError, CoreWarning, Detail, Scalar, Sentence};
+use sdm_contract::{CoreWarning, Detail, Scalar, Sentence};
 
 /// A link as the contract holds it: `[foreign key, referenced key]` for a
 /// link of one column, or a composite link of `2n` columns.
@@ -365,8 +365,7 @@ fn hidden(name: &str) -> DescribedColumn {
 /// columns at its two ends, the hidden columns added to their tables. A
 /// composite link that no longer joins is left out. A schema with no key
 /// of several columns is as it is.
-pub fn operational(description: &SourceDescription) -> Result<Folded, CoreError> {
-    refuse_reserved(description)?;
+pub fn operational(description: &SourceDescription) -> Folded {
     let links = description
         .inference
         .as_ref()
@@ -416,56 +415,10 @@ pub fn operational(description: &SourceDescription) -> Result<Folded, CoreError>
             out.links.push(folded);
         }
     }
-    Ok(Folded {
+    Folded {
         description: out,
         folds,
-    })
-}
-
-/// Refuses `description`, before it is folded, where a table or a column
-/// of it takes a name the core reserves ([`names::is_reserved`]), but a
-/// column named as the wire names one of its own
-/// ([`names::WIRE_RESERVED`]), which a request refuses with a new name to
-/// take instead: naming
-/// each as `table` or `table.column`, sorted, with the prefix and the
-/// reason, `reserved_name` or `reserved_names` by their count, for the
-/// host's words. The one check of a source's names against the core's
-/// own, on every route a run reads a schema by.
-pub fn refuse_reserved(description: &SourceDescription) -> Result<(), CoreError> {
-    let mut reserved: Vec<String> = Vec::new();
-    for table in &description.tables {
-        if names::is_reserved(&table.name) {
-            reserved.push(table.name.clone());
-        }
-        for column in &table.columns {
-            if names::is_reserved(&column.name)
-                && !names::WIRE_RESERVED.contains(&column.name.as_str())
-            {
-                reserved.push(format!("{}.{}", table.name, column.name));
-            }
-        }
     }
-    if reserved.is_empty() {
-        return Ok(());
-    }
-    reserved.sort_unstable();
-    reserved.dedup();
-    let (reason, sentence) = if reserved.len() > 1 {
-        ("reserved_names", Sentence::ReservedNames)
-    } else {
-        ("reserved_name", Sentence::ReservedName)
-    };
-    Err(CoreError::new(
-        sentence,
-        "a table's or column's name starts with the prefix the core reserves",
-    )
-    .with_field("field", Detail::text("schema"))
-    .with_field("reason", Detail::text(reason))
-    .with_field("prefix", Detail::text(names::RESERVED_PREFIX))
-    .with_field(
-        "reserved",
-        Detail::List(reserved.into_iter().map(Scalar::Utf8).collect()),
-    ))
 }
 
 /// The hidden columns of a schema whose tables are keyed by `keys`, each

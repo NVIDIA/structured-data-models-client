@@ -22,6 +22,7 @@ use crate::held::named_dtype;
 /// `[foreign key, referenced key]` in its order, then each link between
 /// keys of several columns that inference recorded.
 pub fn from_held(held: &HeldSchema) -> Result<SchemaGraph, CoreError> {
+    crate::held::refuse_reserved(held)?;
     let tables = held
         .tables
         .iter()
