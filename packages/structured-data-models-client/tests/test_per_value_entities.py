@@ -339,6 +339,20 @@ def test_case_variants_stay_distinct_and_a_warning_names_them():
     assert mentioning(caught, CITY, 'Paris', 'paris', 'Nice'), caught
 
 
+def test_the_case_variants_are_named_in_one_order_whatever_the_rows_order():
+    # The customers in reverse order: 'paris' is met before 'Paris'. The
+    # warning names each group's values by their text's order, so a
+    # source returning its rows in another order on another run, as a
+    # database reading on several threads does, says the same.
+    reversed_customers = customers().iloc[::-1].reset_index(drop=True)
+    _, caught = materialize(
+        SUM_PER_CITY + CITY, schema(customers=reversed_customers), ['Paris']
+    )
+    near = mentioning(caught, 'differ only by case')
+    assert near, caught
+    assert "'Nice', 'Nice ', 'Paris' and 'paris'" in near[0], near
+
+
 # --- WHERE ------------------------------------------------------------------
 
 RETAIL = f'{SUM_PER_CITY}{CITY} WHERE customers.segment="retail"'

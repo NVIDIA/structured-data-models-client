@@ -133,6 +133,9 @@ these packages. The three Python distributions share one version.
 
 ### Fixed
 
+- **The warning naming values that differ only by case lists them in one order.**
+  For a prediction per value of a text column, the warning naming values such as `'Paris'` and `'paris'` listed each group in the order the source returned its rows, which a database reading on several threads can change from one run to the next.
+  It now lists each group's values in their text's order, so the same data gives the same warning.
 - **Snowflake takes a key set of more than about a million keys.**
   A read on Snowflake sent every key as one bound text, which fails past Snowflake's largest text, 16,777,216 bytes, at about a million keys (for example, every customer of the countries a prediction per country reaches).
   Such a key set now goes as several statements, each within that size, as it already did on Postgres and Databricks under their own limit.

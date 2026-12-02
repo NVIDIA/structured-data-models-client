@@ -1247,10 +1247,15 @@ impl Built {
                     .or_default()
                     .push(value.to_owned());
             }
+            // Each group's values by their text's order, not the order the
+            // source returned its rows in, which may change between runs.
             let near: Vec<Scalar> = folded
                 .into_values()
                 .filter(|values| values.len() > 1)
-                .flatten()
+                .flat_map(|mut values| {
+                    values.sort_unstable();
+                    values
+                })
                 .map(Scalar::Utf8)
                 .collect();
             if !near.is_empty() {
