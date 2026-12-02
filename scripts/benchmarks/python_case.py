@@ -356,6 +356,10 @@ def scale(args):
 
     held = scale_shapes.SHAPES[args.shape]
     connection = duckdb.connect(args.data, read_only=True)
+    if args.threads:
+        # One thread reads the rows in one order on every run, so a float
+        # sum, added in the order the rows arrive, is the same bit for bit.
+        connection.execute(f'SET threads = {args.threads}')
     started = time.perf_counter()
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
@@ -438,6 +442,7 @@ def main():
     parser.add_argument('--check', action='store_true')
     parser.add_argument('--predict-at', default='2024-01-01')
     parser.add_argument('--context', type=int, default=None)
+    parser.add_argument('--threads', type=int, default=None)
     for name, default in [
         ('rows', 1000),
         ('scores', 10),

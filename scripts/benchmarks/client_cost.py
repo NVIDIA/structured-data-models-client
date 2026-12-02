@@ -720,6 +720,12 @@ def scale(argv):
     )
     parser.add_argument('--context', type=int, default=None)
     parser.add_argument('--check', action='store_true')
+    parser.add_argument(
+        '--threads',
+        type=int,
+        help='DuckDB threads; 1 makes the read order, and so float sums, '
+        'the same on every run',
+    )
     parser.add_argument('--timeout', type=float, default=7200)
     parser.add_argument('--interval', type=float, default=0.5)
     args = parser.parse_args(argv)
@@ -748,6 +754,8 @@ def scale(argv):
                     command.append('--check')
                 if args.context:
                     command += ['--context', str(args.context)]
+                if args.threads:
+                    command += ['--threads', str(args.threads)]
                 result = scale_run(command, args.timeout, args.interval)
                 result.update(
                     rows=args.rows, shape=shape, target=target, window=window
