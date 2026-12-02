@@ -12,6 +12,9 @@
 
 use std::collections::BTreeSet;
 
+pub mod unsupported;
+pub use unsupported::{Answer, Code, Rule, Stage, UNSUPPORTED, Unsupported};
+
 use sdm_contract::ops::{Capability, PqlDiagnostic, ProfileName, ProfileSpec, Severity, Span};
 
 /// Whether a query defines a task or asks one.
