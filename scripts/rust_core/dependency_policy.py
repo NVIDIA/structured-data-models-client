@@ -41,6 +41,7 @@ CLASSES: dict[str, str] = {
     'sdm-contract': DOMAIN,
     'sdm-core': DOMAIN,
     'sdm-pql': DOMAIN,
+    'sdm-plan': DOMAIN,
     'sdm-data': DOMAIN,
     'sdm-sql': DOMAIN,
     'sdm-schema': DOMAIN,
@@ -64,6 +65,9 @@ PARSER = 'sdm-pql'
 ALLOWED: dict[str, frozenset[str]] = {
     'sdm-contract': frozenset(),
     'sdm-pql': frozenset(),
+    # The plan reads the schema's graph and nothing else: no data layer, no
+    # SQL, no parser.
+    'sdm-plan': frozenset({'sdm-schema', 'sdm-contract'}),
     'sdm-wire': frozenset({'sdm-contract'}),
     'sdm-schema': frozenset({'sdm-contract'}),
     'sdm-data': frozenset({'sdm-contract'}),
@@ -76,6 +80,7 @@ ALLOWED: dict[str, frozenset[str]] = {
         {
             'sdm-request',
             'sdm-engine',
+            'sdm-plan',
             'sdm-schema',
             'sdm-data',
             # The SQL data layer the core's tests plug in; no shipped edge.

@@ -1651,6 +1651,7 @@ dependencies = [
  "sdm-contract",
  "sdm-data",
  "sdm-engine",
+ "sdm-plan",
  "sdm-pql",
  "sdm-request",
  "sdm-schema",
@@ -1720,6 +1721,13 @@ dependencies = [
  "sdm-contract",
  "sdm-host",
  "serde_json",
+]
+
+[[package]]
+name = "sdm-plan"
+version = "2.0.1-rc.1"
+dependencies = [
+ "sdm-contract",
 ]
 
 [[package]]

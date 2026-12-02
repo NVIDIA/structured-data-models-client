@@ -150,7 +150,7 @@ impl<'a> JoinValidator<'a> {
 
     /// `_route_between`: the shortest route of foreign keys, child to
     /// parent, from one table to another.
-    fn route_between(&self, start: &str, goal: &str) -> Vec<String> {
+    pub fn route_between(&self, start: &str, goal: &str) -> Vec<String> {
         let mut points_at: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for group in &self.groups {
             let tables: BTreeSet<String> =

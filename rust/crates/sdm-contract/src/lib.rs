@@ -31,6 +31,7 @@ pub mod graph;
 pub mod labels;
 pub mod names;
 pub mod ops;
+pub mod plan;
 pub mod pql;
 pub mod rebind;
 pub mod result;
