@@ -30,6 +30,8 @@ pub struct JoinValidator<'a> {
     pub schema: &'a SchemaDefinition,
     /// The schema's links as groups of linked columns, read once.
     groups: Vec<ColumnKeyGroup>,
+    /// The schema's tables of values, by name.
+    values: BTreeSet<String>,
     /// The link the entity names, if it names one
     /// ([`super::links`]): an aggregation reaching the table it points
     /// at follows it last.
@@ -60,6 +62,12 @@ impl<'a> JoinValidator<'a> {
         JoinValidator {
             schema,
             groups: schema.col_groups(),
+            values: schema
+                .tables
+                .iter()
+                .filter(|(_, t)| t.values_of.is_some())
+                .map(|(name, _)| name.clone())
+                .collect(),
             named,
             target_filter_example: None,
             entity_filter_tables: BTreeSet::new(),
@@ -252,9 +260,9 @@ impl<'a> JoinValidator<'a> {
     /// in the order the schema gives the links. What a run reads of the
     /// data may choose among the shortest first.
     pub fn routes(&self, start: &str, goal: &str) -> Vec<Route> {
-        let most = MOST_LINKS + usize::from(super::values::is_value_table(goal));
+        let most = MOST_LINKS + usize::from(self.values.contains(goal));
         let links = self.links(start, goal);
-        first_kind(walks(&links, start, goal, most))
+        first_kind(walks(&links, start, goal, most, &self.values))
     }
 
     /// The routes by which the rows of `start` reach those of `goal`, the
@@ -272,7 +280,7 @@ impl<'a> JoinValidator<'a> {
         };
         let linking = link.from.table_name.as_str();
         let prefixes: Vec<Route> = if start == linking {
-            vec![Route::new(start, Vec::new())]
+            vec![Route::new(start, Vec::new(), &self.values)]
         } else if start == goal {
             return (self.routes(start, goal), Followed::NotUsed);
         } else {
@@ -280,7 +288,7 @@ impl<'a> JoinValidator<'a> {
             // A route to `T` must not pass the entity's table on its way,
             // which `L` reaches last; `T` may be it, for a link from a
             // table to itself.
-            walks(&links, start, linking, MOST_LINKS - 1)
+            walks(&links, start, linking, MOST_LINKS - 1, &self.values)
                 .into_iter()
                 .filter(|r| !r.passed(start).contains(goal))
                 .collect()
@@ -293,7 +301,7 @@ impl<'a> JoinValidator<'a> {
             .map(|prefix| {
                 let mut links = prefix.links;
                 links.push(link.clone());
-                Route::new(start, links)
+                Route::new(start, links, &self.values)
             })
             .collect();
         (first_kind(routes), Followed::Named)
@@ -734,13 +742,24 @@ pub struct Route {
     pub links: Vec<Link>,
     /// Whether each link is walked up.
     pub up: Vec<bool>,
+    /// Whether each link points at a table of values.
+    pub into_values: Vec<bool>,
 }
 
 impl Route {
-    /// The route `links` walked from `start`.
-    pub fn new(start: &str, links: Vec<Link>) -> Self {
+    /// The route `links` walked from `start`, the tables of values among
+    /// the tables it reaches named by `values`.
+    pub fn new(start: &str, links: Vec<Link>, values: &BTreeSet<String>) -> Self {
         let up = directions(start, &links);
-        Route { links, up }
+        let into_values = links
+            .iter()
+            .map(|l| values.contains(&l.to.table_name))
+            .collect();
+        Route {
+            links,
+            up,
+            into_values,
+        }
     }
 
     /// How many links the whole route follows.
@@ -762,7 +781,7 @@ impl Route {
         let mut at = 0;
         while at < self.up.len() {
             let through = self.up[at]
-                && super::values::is_value_table(&self.links[at].to.table_name)
+                && self.into_values[at]
                 && self.up.get(at + 1) == Some(&false)
                 && self.links[at + 1].to.table_name == self.links[at].to.table_name;
             steps.push(self.up[at]);
@@ -842,10 +861,17 @@ pub fn directions(start: &str, links: &[Link]) -> Vec<bool> {
 /// down, no table twice, at most `most` long, of a shape a [`RouteKind`] holds.
 /// A link from `start` to itself is a route of its own where `start` is
 /// `goal`.
-fn walks(links: &[Link], start: &str, goal: &str, most: usize) -> Vec<Route> {
+fn walks(
+    links: &[Link],
+    start: &str,
+    goal: &str,
+    most: usize,
+    values: &BTreeSet<String>,
+) -> Vec<Route> {
     /// A search under way: what it searches, and what it holds so far.
     struct Search<'a> {
         links: &'a [Link],
+        values: &'a BTreeSet<String>,
         goal: &'a str,
         most: usize,
         route: Vec<Link>,
@@ -854,11 +880,20 @@ fn walks(links: &[Link], start: &str, goal: &str, most: usize) -> Vec<Route> {
         found: Vec<Route>,
     }
     impl Search<'_> {
-        fn walk(&mut self, at: &str) {
-            let taken = Route {
+        fn route(&self) -> Route {
+            Route {
                 links: self.route.clone(),
                 up: self.up.clone(),
-            };
+                into_values: self
+                    .route
+                    .iter()
+                    .map(|l| self.values.contains(&l.to.table_name))
+                    .collect(),
+            }
+        }
+
+        fn walk(&mut self, at: &str) {
+            let taken = self.route();
             if taken.steps_len() >= self.most {
                 return;
             }
@@ -875,18 +910,11 @@ fn walks(links: &[Link], start: &str, goal: &str, most: usize) -> Vec<Route> {
                 }
                 self.route.push(link.clone());
                 self.up.push(going_up);
-                let shaped = Route {
-                    links: self.route.clone(),
-                    up: self.up.clone(),
-                }
-                .kind()
-                .is_some();
+                let shaped = self.route().kind().is_some();
                 if shaped {
                     if next == self.goal {
-                        self.found.push(Route {
-                            links: self.route.clone(),
-                            up: self.up.clone(),
-                        });
+                        let found = self.route();
+                        self.found.push(found);
                     } else if self.seen.insert(next.clone()) {
                         self.walk(&next);
                         self.seen.remove(&next);
@@ -901,14 +929,12 @@ fn walks(links: &[Link], start: &str, goal: &str, most: usize) -> Vec<Route> {
         return links
             .iter()
             .filter(|l| l.from.table_name == start && l.to.table_name == start)
-            .map(|link| Route {
-                links: vec![link.clone()],
-                up: vec![true],
-            })
+            .map(|link| Route::new(start, vec![link.clone()], values))
             .collect();
     }
     let mut search = Search {
         links,
+        values,
         goal,
         most,
         route: Vec::new(),

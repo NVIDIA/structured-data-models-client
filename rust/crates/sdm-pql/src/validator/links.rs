@@ -101,6 +101,7 @@ mod tests {
             pkey: Some(key.to_owned()),
             time_col: None,
             end_time_col: None,
+            values_of: None,
         }
     }
 
@@ -127,6 +128,7 @@ mod tests {
                 },
             ],
             left_out: vec![],
+            naming: crate::schema::tests::naming(),
         };
         let ship = ColumnKey::new("orders", "ship");
         assert_eq!(

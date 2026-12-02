@@ -80,7 +80,31 @@ fn folded_columns(name: &str) -> Option<Vec<String>> {
     parts.filter(|p| p.len() > 1)
 }
 
-/// A table of values' size feature: how many member rows hold the value.
+/// The prefix of a table of values' name.
+const VALUE_TABLE_PREFIX: &str = "__kumo_values_";
+
+/// The name of the table of `table.column`'s values: the prefix, then the
+/// hexadecimal of each name's UTF-8, joined by `_`, as a folded key's name
+/// is written.
+pub fn value_table(table: &str, column: &str) -> String {
+    format!("{VALUE_TABLE_PREFIX}{}_{}", hex(table), hex(column))
+}
+
+/// Whether `name` names a table of values ([`value_table`]).
+pub fn is_value_table(name: &str) -> bool {
+    name.starts_with(VALUE_TABLE_PREFIX)
+}
+
+/// The table and column whose values the table of values `name` holds,
+/// read back from its name ([`value_table`]); none for any other table.
+fn value_table_parts(name: &str) -> Option<(String, String)> {
+    let hex = name.strip_prefix(VALUE_TABLE_PREFIX)?;
+    let (table, column) = hex.split_once('_')?;
+    Some((unhex(table)?, unhex(column)?))
+}
+
+/// A table's size feature where it is a table of values: how many member
+/// rows hold the value.
 pub const VALUE_ROWS: &str = "__kumo_rows";
 /// A table of values' time column: the earliest time of a member row
 /// holding the value.
@@ -172,6 +196,8 @@ pub const MATCHES_COLUMN: &str = "__kumo_matches__";
 pub enum Hidden {
     /// A key of several columns, by its columns ([`folded_key`]).
     FoldedKey(Vec<String>),
+    /// A table of the values of `table.column` ([`value_table`]).
+    ValueTable { table: String, column: String },
     /// A column of the table a link points at ([`linked_column`]).
     Linked {
         link: String,
@@ -191,6 +217,9 @@ pub enum Hidden {
 pub fn decode(name: &str) -> Option<Hidden> {
     if let Some(columns) = folded_columns(name) {
         return Some(Hidden::FoldedKey(columns));
+    }
+    if let Some((table, column)) = value_table_parts(name) {
+        return Some(Hidden::ValueTable { table, column });
     }
     if let Some((link, table, column)) = linked_parts(name) {
         return Some(Hidden::Linked {
@@ -215,6 +244,47 @@ pub fn decode(name: &str) -> Option<Hidden> {
     }
     name.strip_prefix(LINK_COPY)
         .map(|column| Hidden::LinkCopy(column.to_owned()))
+}
+
+/// A table as a message names it: a table of values as the values of the
+/// column it holds, never by its internal name; any other as itself.
+pub fn shown_table(name: &str) -> String {
+    match value_table_parts(name) {
+        Some((table, column)) => format!("values of {table}.{column}"),
+        None => name.to_owned(),
+    }
+}
+
+/// `text` with every table of values it names written as [`shown_table`]
+/// writes it, and its key column (`<table of values>.<column>`) as the
+/// column it holds the values of.
+pub fn spoken(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(VALUE_TABLE_PREFIX) {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        let end = VALUE_TABLE_PREFIX.len()
+            + tail[VALUE_TABLE_PREFIX.len()..]
+                .find(|c: char| !(c.is_ascii_hexdigit() || c == '_'))
+                .unwrap_or(tail.len() - VALUE_TABLE_PREFIX.len());
+        let name = &tail[..end];
+        rest = &tail[end..];
+        match value_table_parts(name) {
+            Some((table, column)) => {
+                let key = format!(".{column}");
+                if let Some(after) = rest.strip_prefix(&key) {
+                    out.push_str(&format!("{table}.{column}"));
+                    rest = after;
+                } else {
+                    out.push_str(&format!("values of {table}.{column}"));
+                }
+            }
+            None => out.push_str(name),
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]
@@ -244,7 +314,30 @@ mod tests {
     }
 
     #[test]
+    fn a_message_names_a_table_of_values_by_the_callers_column() {
+        let name = value_table("customers", "city");
+        assert_eq!(name, "__kumo_values_637573746f6d657273_63697479");
+        assert_eq!(shown_table(&name), "values of customers.city");
+        assert_eq!(shown_table("customers"), "customers");
+        assert_eq!(
+            spoken(&format!(
+                "Entity '{name}.city' cannot reach '{name}' from 'orders'."
+            )),
+            "Entity 'customers.city' cannot reach 'values of customers.city' from 'orders'."
+        );
+        assert_eq!(spoken("nothing hidden here"), "nothing hidden here");
+    }
+
+    #[test]
     fn every_made_name_reads_back_as_what_it_was_made_from() {
+        assert_eq!(
+            decode(&value_table("customers", "city")),
+            Some(Hidden::ValueTable {
+                table: "customers".into(),
+                column: "city".into(),
+            })
+        );
+        assert!(is_value_table(&value_table("t", "c")));
         assert_eq!(
             decode(&linked_column("cid", "customers", "city")),
             Some(Hidden::Linked {

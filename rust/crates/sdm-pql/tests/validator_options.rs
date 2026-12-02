@@ -4,7 +4,7 @@
 
 //! Array and timestamp options preserve mode-specific validation contracts.
 use sdm_pql::dates::Reader;
-use sdm_pql::schema::{Column, ColumnKey, Link, SchemaDefinition, TableDefinition};
+use sdm_pql::schema::{Column, ColumnKey, Link, Naming, SchemaDefinition, TableDefinition};
 use sdm_pql::types::{Dtype, Stype};
 use sdm_pql::validator::predictive_query::PredictiveQueryValidator;
 use sdm_pql::{Filters, Mode, parse};
@@ -22,6 +22,7 @@ fn schema() -> SchemaDefinition {
         pkey: Some(key.into()),
         time_col: time.map(str::to_owned),
         end_time_col: None,
+        values_of: None,
     };
     SchemaDefinition {
         tables: [
@@ -105,6 +106,12 @@ fn schema() -> SchemaDefinition {
             },
         ],
         left_out: vec![],
+        // No query here predicts per value, so no table of values is named.
+        naming: Naming {
+            value_table: |table, column| format!("values({table}.{column})"),
+            rows: "rows",
+            first: "first",
+        },
     }
 }
 

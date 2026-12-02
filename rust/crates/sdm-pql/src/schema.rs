@@ -22,7 +22,34 @@ pub struct TableDefinition {
     pub pkey: Option<String>,
     pub time_col: Option<String>,
     pub end_time_col: Option<String>,
+    /// Where the table is a table of values, the column whose values it
+    /// holds; none for a table of the schema's own.
+    pub values_of: Option<ColumnKey>,
 }
+
+/// The names the caller gives the tables of values a query is resolved
+/// with: the parser makes none of its own.
+#[derive(Clone, Copy, Debug)]
+pub struct Naming {
+    /// The name of the table of `table.column`'s values.
+    pub value_table: fn(&str, &str) -> String,
+    /// A table of values' size feature: how many member rows hold the
+    /// value.
+    pub rows: &'static str,
+    /// A table of values' time column: the earliest time of a member row
+    /// holding the value.
+    pub first: &'static str,
+}
+
+impl PartialEq for Naming {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::fn_addr_eq(self.value_table, other.value_table)
+            && self.rows == other.rows
+            && self.first == other.first
+    }
+}
+
+impl Eq for Naming {}
 
 /// A column within a schema, and a column a query names: its table and its
 /// column held apart, so either may hold a dot.
@@ -97,6 +124,7 @@ pub struct SchemaDefinition {
     /// to the key of a table of its values.
     pub links: Vec<Link>,
     pub left_out: Vec<LeftOut>,
+    pub naming: Naming,
 }
 
 impl SchemaDefinition {
@@ -138,6 +166,11 @@ impl SchemaDefinition {
         self.table(name).is_some()
     }
 
+    /// Whether `name` is a table of values the schema holds.
+    pub fn is_value_table(&self, name: &str) -> bool {
+        self.table(name).is_some_and(|t| t.values_of.is_some())
+    }
+
     /// The table, which the caller has already found in the schema.
     pub fn table_or_empty(&self, name: &str) -> TableDefinition {
         self.table(name).cloned().unwrap_or(TableDefinition {
@@ -145,6 +178,7 @@ impl SchemaDefinition {
             pkey: None,
             time_col: None,
             end_time_col: None,
+            values_of: None,
         })
     }
 
@@ -159,7 +193,7 @@ impl SchemaDefinition {
     pub(crate) fn col_groups(&self) -> Vec<ColumnKeyGroup> {
         let mut groups: Vec<ColumnKeyGroup> = Vec::new();
         for link in &self.links {
-            if crate::validator::values::is_value_table(&link.to.table_name)
+            if self.is_value_table(&link.to.table_name)
                 && let Some(group) = groups
                     .iter_mut()
                     .find(|g| g.columns.last() == Some(&link.to))
@@ -189,5 +223,20 @@ impl ColumnKeyGroup {
                 to: to.clone(),
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::Naming;
+
+    /// Names of the tests' own for the tables of values: the parser's
+    /// caller gives the real ones.
+    pub(crate) fn naming() -> Naming {
+        Naming {
+            value_table: |table, column| format!("values({table}.{column})"),
+            rows: "rows",
+            first: "first",
+        }
     }
 }

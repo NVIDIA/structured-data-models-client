@@ -40,84 +40,6 @@ use crate::types::{AggregationType, BoolOp, Dtype, Stype, TimeUnit};
 
 use super::type_validator::TypeValidator;
 
-/// The prefix of a table of values' name.
-pub const PREFIX: &str = "__kumo_values_";
-/// A table of values' size feature: how many member rows hold the value.
-pub const ROWS: &str = "__kumo_rows";
-/// A table of values' time column: the earliest time of a member row
-/// holding the value.
-pub const FIRST: &str = "__kumo_first";
-
-/// The name of the table of `table.column`'s values: the prefix, then the
-/// hexadecimal of each name's UTF-8, joined by `_`, as a folded key's name
-/// is written.
-pub fn table_name(table: &str, column: &str) -> String {
-    let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
-    format!("{PREFIX}{}_{}", hex(table), hex(column))
-}
-
-/// The table and column whose values the table of values `name` holds,
-/// read back from its name ([`table_name`]); `None` for any other table.
-pub fn decoded(name: &str) -> Option<(String, String)> {
-    let hex = name.strip_prefix(PREFIX)?;
-    let (table, column) = hex.split_once('_')?;
-    let text = |hex: &str| -> Option<String> {
-        let bytes: Option<Vec<u8>> = (0..hex.len())
-            .step_by(2)
-            .map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok())
-            .collect();
-        String::from_utf8(bytes?).ok()
-    };
-    Some((text(table)?, text(column)?))
-}
-
-/// A table as a message names it: a table of values as the values of the
-/// column it holds, never by its internal name; any other as itself.
-pub fn shown(name: &str) -> String {
-    match decoded(name) {
-        Some((table, column)) => format!("values of {table}.{column}"),
-        None => name.to_owned(),
-    }
-}
-
-/// `text` with every table of values it names written as [`shown`] writes
-/// it, and its key column (`<table of values>.<column>`) as the column it
-/// holds the values of: the one place an internal name is turned back into
-/// the caller's, for every message that leaves the validator.
-pub fn spoken(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(PREFIX) {
-        out.push_str(&rest[..at]);
-        let tail = &rest[at..];
-        let end = PREFIX.len()
-            + tail[PREFIX.len()..]
-                .find(|c: char| !(c.is_ascii_hexdigit() || c == '_'))
-                .unwrap_or(tail.len() - PREFIX.len());
-        let name = &tail[..end];
-        rest = &tail[end..];
-        match decoded(name) {
-            Some((table, column)) => {
-                let key = format!(".{column}");
-                if let Some(after) = rest.strip_prefix(&key) {
-                    out.push_str(&format!("{table}.{column}"));
-                    rest = after;
-                } else {
-                    out.push_str(&format!("values of {table}.{column}"));
-                }
-            }
-            None => out.push_str(name),
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Whether `name` names a table of values.
-pub fn is_value_table(name: &str) -> bool {
-    name.starts_with(PREFIX)
-}
-
 /// One table of values a request adds to its graph.
 #[derive(Clone, Debug)]
 pub struct ValueTable {
@@ -173,7 +95,7 @@ pub fn resolve_entity(schema: &SchemaDefinition, column: &ColumnKey) -> Entity {
     if table.pkey.as_ref() == Some(&column.col_name) {
         return Entity::Key;
     }
-    if is_value_table(&column.table_name) || element_dtype(held.dtype).is_none() {
+    if table.values_of.is_some() || element_dtype(held.dtype).is_none() {
         return Entity::Unresolved;
     }
     let refers_to_a_key = schema.col_groups().iter().any(|group| {
@@ -211,11 +133,11 @@ fn element_dtype(dtype: Dtype) -> Option<Dtype> {
 fn links_to_a_value(schema: &SchemaDefinition, group: &ColumnKeyGroup) -> bool {
     group.columns.len() > 1
         && group.columns.iter().all(|c| {
-            !is_value_table(&c.table_name)
-                && schema.table(&c.table_name).is_some_and(|t| {
-                    t.pkey.as_ref() != Some(&c.col_name)
-                        && t.cols.iter().any(|h| h.name == c.col_name)
-                })
+            schema.table(&c.table_name).is_some_and(|t| {
+                t.values_of.is_none()
+                    && t.pkey.as_ref() != Some(&c.col_name)
+                    && t.cols.iter().any(|h| h.name == c.col_name)
+            })
         })
 }
 
@@ -238,7 +160,7 @@ pub fn augment(
         let Some(referenced) = group.columns.last() else {
             continue;
         };
-        let name = table_name(&referenced.table_name, &referenced.col_name);
+        let name = (schema.naming.value_table)(&referenced.table_name, &referenced.col_name);
         match tables.iter_mut().find(|t| t.name == name) {
             Some(table) => {
                 for column in &group.columns {
@@ -262,7 +184,7 @@ pub fn augment(
         match tables.iter_mut().find(|t| t.columns.contains(entity)) {
             Some(table) => table.entity = Some(entity.clone()),
             None => tables.push(ValueTable {
-                name: table_name(&entity.table_name, &entity.col_name),
+                name: (schema.naming.value_table)(&entity.table_name, &entity.col_name),
                 key: entity.col_name.clone(),
                 columns: vec![entity.clone()],
                 entity: Some(entity.clone()),
@@ -278,6 +200,7 @@ pub fn augment(
         tables: schema.tables.clone(),
         links,
         left_out: schema.left_out.clone(),
+        naming: schema.naming,
     };
     for table in &tables {
         let holding = table.columns.last().and_then(|c| {
@@ -296,14 +219,14 @@ pub fn augment(
                 dtype: element_dtype(column.dtype).unwrap_or(column.dtype),
             },
             Column {
-                name: ROWS.to_owned(),
+                name: schema.naming.rows.to_owned(),
                 stype: Stype::Numerical,
                 dtype: Dtype::Int,
             },
         ];
         if timed {
             cols.push(Column {
-                name: FIRST.to_owned(),
+                name: schema.naming.first.to_owned(),
                 stype: Stype::Timestamp,
                 dtype: Dtype::Date,
             });
@@ -313,8 +236,9 @@ pub fn augment(
             TableDefinition {
                 cols,
                 pkey: Some(table.key.clone()),
-                time_col: timed.then(|| FIRST.to_owned()),
+                time_col: timed.then(|| schema.naming.first.to_owned()),
                 end_time_col: None,
+                values_of: table.columns.last().cloned(),
             },
         ));
         let mut columns = table.columns.clone();
@@ -328,10 +252,13 @@ pub fn augment(
 /// values' key, or a column linked to one. A query may compare and filter
 /// on it as on any other value.
 pub fn is_value_column(schema: &SchemaDefinition, column: &ColumnKey) -> bool {
-    is_value_table(&column.table_name)
+    schema.is_value_table(&column.table_name)
         || schema.col_groups().iter().any(|group| {
             group.columns.contains(column)
-                && group.columns.iter().any(|c| is_value_table(&c.table_name))
+                && group
+                    .columns
+                    .iter()
+                    .any(|c| schema.is_value_table(&c.table_name))
         })
 }
 
@@ -658,6 +585,7 @@ mod tests {
                         pkey: Some("cid".to_owned()),
                         time_col: Some("joined".to_owned()),
                         end_time_col: None,
+                        values_of: None,
                     },
                 ),
                 (
@@ -667,6 +595,7 @@ mod tests {
                         pkey: Some("oid".to_owned()),
                         time_col: None,
                         end_time_col: None,
+                        values_of: None,
                     },
                 ),
             ],
@@ -675,19 +604,8 @@ mod tests {
                 to: ColumnKey::new("customers", "cid"),
             }],
             left_out: vec![],
+            naming: crate::schema::tests::naming(),
         }
-    }
-
-    #[test]
-    fn a_message_names_a_table_of_values_by_the_callers_column() {
-        let name = table_name("customers", "city");
-        assert_eq!(
-            spoken(&format!(
-                "Entity '{name}.city' cannot reach '{name}' from 'orders'."
-            )),
-            "Entity 'customers.city' cannot reach 'values of customers.city' from 'orders'."
-        );
-        assert_eq!(spoken("nothing hidden here"), "nothing hidden here");
     }
 
     #[test]
@@ -709,10 +627,11 @@ mod tests {
         let [table] = tables.as_slice() else {
             panic!("{tables:?}")
         };
-        assert_eq!(table.name, table_name("customers", "city"));
+        assert_eq!(table.name, (schema.naming.value_table)("customers", "city"));
         let definition = augmented.table(&table.name).unwrap();
         assert_eq!(definition.pkey.as_deref(), Some("city"));
-        assert_eq!(definition.time_col.as_deref(), Some(FIRST));
+        assert_eq!(definition.time_col.as_deref(), Some(schema.naming.first));
+        assert_eq!(definition.values_of.as_ref(), Some(&city));
         assert!(is_value_column(&augmented, &city));
         assert!(!is_value_column(
             &augmented,

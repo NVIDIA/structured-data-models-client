@@ -2718,7 +2718,7 @@ fn notices(
         .tables
         .iter()
         .map(|t| t.name.as_str())
-        .filter(|n| !crate::pql::is_value_table(n) && !sent.contains(*n))
+        .filter(|n| !names::is_value_table(n) && !sent.contains(*n))
         .collect();
     missing.sort_unstable();
     // The tables a path of edges connects to the entity table, read in
@@ -2744,7 +2744,7 @@ fn notices(
                 ("tables".to_owned(), names(unlinked.iter().copied())),
                 (
                     "entity_table".to_owned(),
-                    Detail::text(values::shown(&asked.entity_table)),
+                    Detail::text(names::shown_table(&asked.entity_table)),
                 ),
             ]
             .into(),
@@ -5624,7 +5624,7 @@ async fn walk(
         // side goes down to its child, one walked down goes up to its parent.
         let to_child = fetch.up[step];
         climbing &= !to_child;
-        let (found, of) = if crate::pql::is_value_table(&table.name) {
+        let (found, of) = if names::is_value_table(&table.name) {
             // A table of values: the value held is its key, and the only
             // column a step joins on there.
             (Arc::clone(&current), (0..current.len()).map(Some).collect())

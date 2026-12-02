@@ -26,6 +26,7 @@ use std::collections::BTreeSet;
 
 use sdm_contract::facts::LocalZone;
 use sdm_contract::graph::SchemaGraph;
+use sdm_contract::names;
 use sdm_contract::ops::{
     ColumnRef, Dtype, PqlDiagnostic, PqlRemedy, QueryColumns, QueryFacts, QueryValidation,
     Severity, Span, Stype,
@@ -43,12 +44,6 @@ use sdm_pql::ast::{self, ConstValue, Kind, NodeRef};
 use sdm_pql::literal::Literal;
 use sdm_pql::types as t;
 use sdm_pql::validator::join::Followed;
-/// The prefix a request's table of values is named with, and whether a
-/// table is one (`per-value-entities.md`): the parser's, read through this
-/// adapter, the one module of the core that names the parser.
-pub(crate) use sdm_pql::validator::values::{
-    decoded as value_table_of, is_value_table, shown as value_table_shown,
-};
 
 use crate::profiles::{
     Mode, Profile, QueryFeatures, check_capabilities, check_parsed_capabilities,
@@ -132,7 +127,7 @@ impl Route {
         let mut at = 0;
         while at < self.links.len() {
             let through = self.up[at]
-                && is_value_table(&self.links[at].to.table)
+                && names::is_value_table(&self.links[at].to.table)
                 && self.up.get(at + 1) == Some(&false)
                 && self.links[at + 1].to.table == self.links[at].to.table;
             steps += 1;
@@ -728,6 +723,7 @@ fn schema_definition(schema: &SchemaGraph) -> Result<parser::SchemaDefinition, C
                     pkey: table.single_key().map(str::to_owned),
                     time_col: name(&table.time_column),
                     end_time_col: name(&table.end_time_column),
+                    values_of: None,
                 };
                 (table.name.clone(), definition)
             })
@@ -754,6 +750,11 @@ fn schema_definition(schema: &SchemaGraph) -> Result<parser::SchemaDefinition, C
                 dtype: l.dtype.clone(),
             })
             .collect(),
+        naming: parser::schema::Naming {
+            value_table: names::value_table,
+            rows: names::VALUE_ROWS,
+            first: names::VALUE_FIRST,
+        },
     })
 }
 
@@ -998,7 +999,7 @@ fn with_link_remedy(mut found: Vec<PqlDiagnostic>, schema: &SchemaGraph) -> Vec<
         // between keys of several the schema folds into one.
         let Some((column, _)) = link
             .single()
-            .filter(|(column, _)| !column.starts_with(sdm_contract::names::FOLDED_PREFIX))
+            .filter(|(column, _)| !column.starts_with(names::FOLDED_PREFIX))
         else {
             continue;
         };
@@ -1064,14 +1065,14 @@ fn diagnostics(response: &parser::ValidationResponse) -> Vec<PqlDiagnostic> {
     // their internal names.
     let errors = response.errors.iter().map(|e| PqlDiagnostic {
         code: e.code.to_owned(),
-        message: sdm_pql::validator::values::spoken(&e.message),
+        message: names::spoken(&e.message),
         severity: Severity::Error,
         span: span(e.span),
         remedy: None,
     });
     let warnings = response.warnings.iter().map(|w| PqlDiagnostic {
         code: w.code.to_owned(),
-        message: sdm_pql::validator::values::spoken(&w.message),
+        message: names::spoken(&w.message),
         severity: Severity::Warning,
         span: span(w.span),
         remedy: None,

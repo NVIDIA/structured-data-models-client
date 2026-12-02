@@ -37,16 +37,13 @@ use sdm_contract::ops::DescribedColumn;
 use sdm_contract::pql::{NamedLink, ValueTable};
 use sdm_engine::random::hash;
 
-use sdm_contract::names::{VALUE_FIRST as FIRST, VALUE_ROWS as ROWS};
-
-use crate::pql::value_table_of as decoded;
-pub(super) use crate::pql::value_table_shown as shown;
+use sdm_contract::names::{self, VALUE_FIRST as FIRST, VALUE_ROWS as ROWS};
 
 /// `error`, about the entity table `name`, naming the table whose rows are
 /// the members of a table of values, and their time column, in place of
 /// the table and its own; any other as it is.
 pub(super) fn members_named(error: CoreError, graph: &Graph, name: &str) -> CoreError {
-    let Some((table, _)) = decoded(name) else {
+    let Some(names::Hidden::ValueTable { table, .. }) = names::decode(name) else {
         return error;
     };
     let named = error.fields.contains_key("entity_table");

@@ -109,12 +109,18 @@ fn start(route: &Route) -> &str {
 /// cards.customer_id)`; `sales <- sale_promotions -> promotions
 /// (sale_promotions.sale_id, sale_promotions.promotion_id)`.
 fn route_text(route: &Route) -> String {
-    let mut text = super::values::shown(start(route));
+    let mut text = sdm_contract::names::shown_table(start(route));
     for (link, up) in route.links.iter().zip(&route.up) {
         if *up {
-            text.push_str(&format!(" -> {}", super::values::shown(&link.to.table)));
+            text.push_str(&format!(
+                " -> {}",
+                sdm_contract::names::shown_table(&link.to.table)
+            ));
         } else {
-            text.push_str(&format!(" <- {}", super::values::shown(&link.from.table)));
+            text.push_str(&format!(
+                " <- {}",
+                sdm_contract::names::shown_table(&link.from.table)
+            ));
         }
     }
     let columns: Vec<String> = route
@@ -400,7 +406,10 @@ fn warning(choice: &RouteChoice, chosen: &Route, rule: Rule) -> CoreWarning {
     let entity = crate::pql::route_end(start(chosen), &chosen.links);
     let said = CoreWarning::new(sentence, message).with_fields([
         ("aggregated", Detail::text(start(chosen))),
-        ("entity", Detail::text(super::values::shown(&entity))),
+        (
+            "entity",
+            Detail::text(sdm_contract::names::shown_table(&entity)),
+        ),
         ("chosen", Detail::text(route_text(chosen))),
         ("rule", Detail::text(rule.code())),
         ("decided_by", Detail::text(rule.said())),
@@ -420,7 +429,10 @@ fn warning(choice: &RouteChoice, chosen: &Route, rule: Rule) -> CoreWarning {
     match chosen.shared_parent() {
         // The entity's own link to the parent is never offered as the
         // entity: naming it would change what each label is for.
-        Some(parent) => said.with_field("parent", Detail::text(super::values::shown(parent))),
+        Some(parent) => said.with_field(
+            "parent",
+            Detail::text(sdm_contract::names::shown_table(parent)),
+        ),
         // A route both ways offers its own last link, which makes sure of
         // it however the schema grows.
         None if turned => said.with_field(

@@ -722,7 +722,7 @@ impl Walk<'_> {
             // as the entity's is: its size feature is counted by it.
             let entity = table.name == self.entity.name
                 || self.link_entity == Some(table.name.as_str())
-                || crate::pql::is_value_table(&table.name);
+                || sdm_contract::names::is_value_table(&table.name);
             let features = features(self.graph, table, self.excluded);
             let mut sent: BTreeSet<String> = features.iter().map(|(n, _)| n.clone()).collect();
             if entity && let Some(key) = &table.primary_key {
