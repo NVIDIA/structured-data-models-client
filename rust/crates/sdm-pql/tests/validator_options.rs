@@ -106,6 +106,7 @@ fn schema() -> SchemaDefinition {
             },
         ],
         left_out: vec![],
+        value_tables: vec![],
         // No query here predicts per value, so no table of values is named.
         naming: Naming {
             value_table: |table, column| format!("values({table}.{column})"),

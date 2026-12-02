@@ -127,57 +127,38 @@ fn element_dtype(dtype: Dtype) -> Option<Dtype> {
     }
 }
 
-/// Whether a group of linked columns links to a column that is not its
-/// table's key: no column of it is its table's key, and none is a table
-/// of values'.
-fn links_to_a_value(schema: &SchemaDefinition, group: &ColumnKeyGroup) -> bool {
-    group.columns.len() > 1
-        && group.columns.iter().all(|c| {
-            schema.table(&c.table_name).is_some_and(|t| {
-                t.values_of.is_none()
-                    && t.pkey.as_ref() != Some(&c.col_name)
-                    && t.cols.iter().any(|h| h.name == c.col_name)
-            })
-        })
-}
-
-/// `schema` with a table of values for each link to a column that is not
-/// its table's key, and one for `entity` where the query predicts for each
-/// of its values (shared with such a link's table where the column is one
-/// of its ends), each linked to the columns holding its values; and those
-/// tables. `None` for the schema where it needs none.
+/// `schema` with the tables of values it defines
+/// ([`SchemaDefinition::value_tables`], one for each link to a column that
+/// is not its table's key, made as the schema was described), and one for
+/// `entity` where the query predicts for each of its values (shared with
+/// such a link's table where the column is one of its ends), each linked to
+/// the columns holding its values; and those tables. `None` for the schema
+/// where it needs none.
 pub fn augment(
     schema: &SchemaDefinition,
     entity: Option<&ColumnKey>,
 ) -> (Option<SchemaDefinition>, Vec<ValueTable>) {
-    let mut tables: Vec<ValueTable> = Vec::new();
+    let mut tables: Vec<ValueTable> = schema
+        .value_tables
+        .iter()
+        .map(|t| ValueTable {
+            name: t.name.clone(),
+            key: t.key.clone(),
+            columns: t.columns.clone(),
+            entity: None,
+            member: None,
+            lifted: Vec::new(),
+        })
+        .collect();
     let mut links = Vec::new();
     for group in &schema.col_groups() {
-        if !links_to_a_value(schema, group) {
+        // A link the schema made a table of values for joins through it.
+        let described = tables.iter().any(|t| {
+            t.columns.last() == group.columns.last()
+                && group.columns.iter().all(|c| t.columns.contains(c))
+        });
+        if !described {
             links.extend(group.links());
-            continue;
-        }
-        let Some(referenced) = group.columns.last() else {
-            continue;
-        };
-        let name = (schema.naming.value_table)(&referenced.table_name, &referenced.col_name);
-        match tables.iter_mut().find(|t| t.name == name) {
-            Some(table) => {
-                for column in &group.columns {
-                    if !table.columns.contains(column) {
-                        let at = table.columns.len() - 1;
-                        table.columns.insert(at, column.clone());
-                    }
-                }
-            }
-            None => tables.push(ValueTable {
-                name,
-                key: referenced.col_name.clone(),
-                columns: group.columns.clone(),
-                entity: None,
-                member: None,
-                lifted: Vec::new(),
-            }),
         }
     }
     if let Some(entity) = entity {
@@ -200,6 +181,7 @@ pub fn augment(
         tables: schema.tables.clone(),
         links,
         left_out: schema.left_out.clone(),
+        value_tables: schema.value_tables.clone(),
         naming: schema.naming,
     };
     for table in &tables {
@@ -604,6 +586,7 @@ mod tests {
                 to: ColumnKey::new("customers", "cid"),
             }],
             left_out: vec![],
+            value_tables: vec![],
             naming: crate::schema::tests::naming(),
         }
     }

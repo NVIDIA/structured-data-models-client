@@ -65,7 +65,7 @@ fn table(name: &str, key: &str, time: Option<&str>, columns: Vec<GraphColumn>) -
 /// two links to its order; regions holding addresses; and employees,
 /// each linked to its manager, with their events.
 fn schema() -> SchemaGraph {
-    SchemaGraph {
+    sdm_schema::graph::with_hidden(SchemaGraph {
         tables: vec![
             table(
                 "addresses",
@@ -117,7 +117,8 @@ fn schema() -> SchemaGraph {
             link(("events", "employee_id"), ("employees", "employee_id")),
         ],
         left_out: vec![],
-    }
+        ..SchemaGraph::default()
+    })
 }
 
 fn read(query: &str) -> Validation {

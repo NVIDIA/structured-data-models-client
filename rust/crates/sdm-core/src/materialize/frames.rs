@@ -311,9 +311,10 @@ impl FrameGraph {
 fn with_folds(
     data: ArrowData,
     table: &str,
-    folds: &[sdm_schema::fold::Fold],
+    folds: &[sdm_contract::graph::FoldedKey],
 ) -> Result<ArrowData, CoreError> {
-    let mine: Vec<&sdm_schema::fold::Fold> = folds.iter().filter(|f| f.table == table).collect();
+    let mine: Vec<&sdm_contract::graph::FoldedKey> =
+        folds.iter().filter(|f| f.table == table).collect();
     if mine.is_empty() {
         return Ok(data);
     }

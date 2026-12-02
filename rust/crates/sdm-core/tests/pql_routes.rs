@@ -38,7 +38,7 @@ fn schema(keys: usize, plain: bool) -> SchemaGraph {
         column("amount", Dtype::Float, Stype::Numerical),
     ];
     events.extend(names.iter().map(|n| column(n, Dtype::Int, Stype::Id)));
-    SchemaGraph {
+    sdm_schema::graph::with_hidden(SchemaGraph {
         tables: vec![
             GraphTable {
                 name: "users".into(),
@@ -67,7 +67,8 @@ fn schema(keys: usize, plain: bool) -> SchemaGraph {
             })
             .collect(),
         left_out: vec![],
-    }
+        ..SchemaGraph::default()
+    })
 }
 
 fn read(keys: usize, plain: bool) -> Validation {

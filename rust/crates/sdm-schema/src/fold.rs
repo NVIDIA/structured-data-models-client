@@ -17,6 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use sdm_contract::graph::FoldedKey;
 use sdm_contract::names::{self, columns_text};
 use sdm_contract::ops::{
     self, ColumnRef, DescribedColumn, DescribedTable, Dtype, SourceDescription, Stype,
@@ -333,19 +334,11 @@ pub fn retained(tables: &[DescribedTable], links: &[Link]) -> Vec<Link> {
         .collect()
 }
 
-/// One folded column: `column` of `table`, folded from `parts`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Fold {
-    pub table: String,
-    pub column: String,
-    pub parts: Vec<String>,
-}
-
 /// A schema as a run reads it, and the columns it folded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Folded {
     pub description: SourceDescription,
-    pub folds: Vec<Fold>,
+    pub folds: Vec<FoldedKey>,
 }
 
 /// The hidden column a key of several columns is folded into, as a
@@ -373,50 +366,49 @@ fn hidden(name: &str) -> DescribedColumn {
 /// composite link that no longer joins is left out. A schema with no key
 /// of several columns is as it is.
 pub fn operational(description: &SourceDescription) -> Folded {
-    let mut out = description.clone();
-    let mut folds: Vec<Fold> = Vec::new();
-    let mut add = |tables: &mut Vec<DescribedTable>, name: &str, parts: &[String]| -> String {
-        let column = names::folded_key(parts);
-        if let Some(table) = tables.iter_mut().find(|t| t.name == name)
-            && !table.columns.iter().any(|c| c.name == column)
-        {
-            table.columns.push(hidden(&column));
-        }
-        let fold = Fold {
-            table: name.to_owned(),
-            column: column.clone(),
-            parts: parts.to_vec(),
-        };
-        if !folds.contains(&fold) {
-            folds.push(fold);
-        }
-        column
-    };
     let links = description
         .inference
         .as_ref()
         .map(|state| retained(&description.tables, &state.composite_links))
         .unwrap_or_default();
-    for at in 0..out.tables.len() {
-        let key = out.tables[at].primary_key.clone();
-        if key.len() > 1 {
-            let name = out.tables[at].name.clone();
-            let column = add(&mut out.tables, &name, &key);
-            out.tables[at].primary_key = vec![column];
+    let folds = hidden_columns(
+        description
+            .tables
+            .iter()
+            .map(|t| (t.name.clone(), t.primary_key.clone())),
+        links.iter().map(|link| {
+            let (foreign, referenced) = ends(link);
+            (
+                foreign[0].table.clone(),
+                column_names(foreign),
+                referenced[0].table.clone(),
+                column_names(referenced),
+            )
+        }),
+    );
+    let mut out = description.clone();
+    for fold in &folds {
+        if let Some(table) = out.tables.iter_mut().find(|t| t.name == fold.table)
+            && !table.columns.iter().any(|c| c.name == fold.column)
+        {
+            table.columns.push(hidden(&fold.column));
+        }
+    }
+    for table in &mut out.tables {
+        if table.primary_key.len() > 1 {
+            table.primary_key = vec![names::folded_key(&table.primary_key)];
         }
     }
     for link in links {
         let (foreign, referenced) = ends(&link);
-        let source = add(&mut out.tables, &foreign[0].table, &column_names(foreign));
-        let target = names::folded_key(&column_names(referenced));
         let folded = vec![
             ColumnRef {
                 table: foreign[0].table.clone(),
-                column: source,
+                column: names::folded_key(&column_names(foreign)),
             },
             ColumnRef {
                 table: referenced[0].table.clone(),
-                column: target,
+                column: names::folded_key(&column_names(referenced)),
             },
         ];
         if !out.links.contains(&folded) {
@@ -427,6 +419,43 @@ pub fn operational(description: &SourceDescription) -> Folded {
         description: out,
         folds,
     }
+}
+
+/// The hidden columns of a schema whose tables are keyed by `keys`, each
+/// `(table, key)`, and whose links are `links`, each `(child, its columns,
+/// parent, its columns)`: each key of several columns, in the tables'
+/// order, then the two ends of each link of several columns, in the
+/// links' order, each folded into the column [`names::folded_key`]
+/// names; each once. The one place a schema's hidden columns are chosen,
+/// for a run's description ([`operational`]) and for the graph
+/// ([`crate::graph`]) alike.
+pub fn hidden_columns(
+    keys: impl IntoIterator<Item = (String, Vec<String>)>,
+    links: impl IntoIterator<Item = (String, Vec<String>, String, Vec<String>)>,
+) -> Vec<FoldedKey> {
+    let mut folds: Vec<FoldedKey> = Vec::new();
+    let mut add = |table: String, parts: Vec<String>| {
+        let fold = FoldedKey {
+            table,
+            column: names::folded_key(&parts),
+            parts,
+        };
+        if !folds.contains(&fold) {
+            folds.push(fold);
+        }
+    };
+    for (table, key) in keys {
+        if key.len() > 1 {
+            add(table, key);
+        }
+    }
+    for (child, child_columns, parent, parent_columns) in links {
+        if child_columns.len() > 1 {
+            add(child, child_columns);
+            add(parent, parent_columns);
+        }
+    }
+    folds
 }
 
 /// The composite links `inference` holds, where it holds any.

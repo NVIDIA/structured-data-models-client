@@ -750,6 +750,19 @@ fn schema_definition(schema: &SchemaGraph) -> Result<parser::SchemaDefinition, C
                 dtype: l.dtype.clone(),
             })
             .collect(),
+        value_tables: schema
+            .value_tables
+            .iter()
+            .map(|t| parser::schema::ValueTableDefinition {
+                name: t.name.clone(),
+                key: t.key.clone(),
+                columns: t
+                    .columns
+                    .iter()
+                    .map(|c| ColumnKey::new(&c.table, &c.column))
+                    .collect(),
+            })
+            .collect(),
         naming: parser::schema::Naming {
             value_table: names::value_table,
             rows: names::VALUE_ROWS,

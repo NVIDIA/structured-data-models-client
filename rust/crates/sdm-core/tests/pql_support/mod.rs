@@ -77,7 +77,7 @@ fn link(child: (&str, &str), parent: (&str, &str)) -> GraphLink {
 }
 
 pub fn schema(name: &str) -> SchemaGraph {
-    match name {
+    sdm_schema::graph::with_hidden(match name {
         "schema-1" => SchemaGraph {
             tables: vec![
                 table(
@@ -138,6 +138,7 @@ pub fn schema(name: &str) -> SchemaGraph {
                 link(("reviews", "product_id"), ("products", "product_id")),
             ],
             left_out: vec![],
+            ..SchemaGraph::default()
         },
         "schema-2" => SchemaGraph {
             tables: vec![
@@ -167,6 +168,7 @@ pub fn schema(name: &str) -> SchemaGraph {
                 ("Customers", "Customer ID"),
             )],
             left_out: vec![],
+            ..SchemaGraph::default()
         },
         "schema-3" => SchemaGraph {
             tables: vec![table(
@@ -183,6 +185,7 @@ pub fn schema(name: &str) -> SchemaGraph {
             )],
             links: vec![],
             left_out: vec![],
+            ..SchemaGraph::default()
         },
         "schema-4" => SchemaGraph {
             tables: vec![
@@ -210,6 +213,7 @@ pub fn schema(name: &str) -> SchemaGraph {
                 link(("trips", "driver_id"), ("people", "person_id")),
             ],
             left_out: vec![],
+            ..SchemaGraph::default()
         },
         "schema-5" => SchemaGraph {
             tables: vec![
@@ -250,6 +254,7 @@ pub fn schema(name: &str) -> SchemaGraph {
                 link(("items", "order_id"), ("orders", "order_id")),
             ],
             left_out: vec![],
+            ..SchemaGraph::default()
         },
         "schema-6" => SchemaGraph {
             tables: vec![table(
@@ -268,6 +273,7 @@ pub fn schema(name: &str) -> SchemaGraph {
                 ("employees", "employee_id"),
             )],
             left_out: vec![],
+            ..SchemaGraph::default()
         },
         "schema-7" => SchemaGraph {
             tables: vec![
@@ -305,7 +311,8 @@ pub fn schema(name: &str) -> SchemaGraph {
                 link(("likes", "item_id"), ("items", "item_id")),
             ],
             left_out: vec![],
+            ..SchemaGraph::default()
         },
         _ => panic!("unknown test schema {name}"),
-    }
+    })
 }

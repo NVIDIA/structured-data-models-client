@@ -9,7 +9,7 @@
 //! from a run's description; no host builds or receives it, so it never
 //! crosses the wire and carries no serialized form.
 
-use crate::ops::{Dtype, LeftOutColumn, Stype};
+use crate::ops::{ColumnRef, Dtype, LeftOutColumn, Stype};
 
 /// A schema's tables, in the schema's order, and the links between them.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -21,6 +21,37 @@ pub struct SchemaGraph {
     pub links: Vec<GraphLink>,
     /// The columns the schema left out, so a query naming one is told why.
     pub left_out: Vec<LeftOutColumn>,
+    /// The hidden column each key of several columns, and each end of a
+    /// link between such keys, is folded into, as the graph is described:
+    /// each table's key first, in the tables' order, then each such link's
+    /// two ends, in the links' order; each once.
+    pub folds: Vec<FoldedKey>,
+    /// The tables of values the schema defines, as the graph is described:
+    /// one for each column, other than its table's key, that a link from
+    /// another column that is not its table's key refers to, in the
+    /// links' order, over the graph folded.
+    pub value_tables: Vec<SchemaValueTable>,
+}
+
+/// One hidden column: `column` of `table`, folded from `parts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoldedKey {
+    pub table: String,
+    pub column: String,
+    pub parts: Vec<String>,
+}
+
+/// A table of a column's values the schema defines, named by
+/// [`crate::names::value_table`] after the column it holds the values of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaValueTable {
+    pub name: String,
+    /// The table's key: the values, under the name of the column holding
+    /// them.
+    pub key: String,
+    /// The columns linked to the table, each of whose distinct values is a
+    /// row of it: the links' ends, the referenced column last.
+    pub columns: Vec<ColumnRef>,
 }
 
 /// One table.

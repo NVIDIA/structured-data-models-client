@@ -128,6 +128,7 @@ mod tests {
                 },
             ],
             left_out: vec![],
+            value_tables: vec![],
             naming: crate::schema::tests::naming(),
         };
         let ship = ColumnKey::new("orders", "ship");

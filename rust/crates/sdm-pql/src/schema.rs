@@ -27,6 +27,17 @@ pub struct TableDefinition {
     pub values_of: Option<ColumnKey>,
 }
 
+/// A table of values the schema defines, as the caller described it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValueTableDefinition {
+    pub name: String,
+    /// The table's key: the values, under the name of the column holding
+    /// them.
+    pub key: String,
+    /// The columns linked to the table, the referenced column last.
+    pub columns: Vec<ColumnKey>,
+}
+
 /// The names the caller gives the tables of values a query is resolved
 /// with: the parser makes none of its own.
 #[derive(Clone, Copy, Debug)]
@@ -124,6 +135,12 @@ pub struct SchemaDefinition {
     /// to the key of a table of its values.
     pub links: Vec<Link>,
     pub left_out: Vec<LeftOut>,
+    /// The tables of values the schema defines, made as it was described:
+    /// one for each column, other than its table's key, that a link from
+    /// another such column refers to. Held beside the tables and links,
+    /// which they join only as a query is resolved
+    /// ([`crate::validator::values::augment`]).
+    pub value_tables: Vec<ValueTableDefinition>,
     pub naming: Naming,
 }
 

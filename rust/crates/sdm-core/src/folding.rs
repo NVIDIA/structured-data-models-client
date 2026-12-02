@@ -20,9 +20,9 @@ use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field as ArrowField, Schema};
 use sdm_contract::data::{DataRequest, Filter, KeySet, Relation, SEED_KEY, TieBreak, TieTerm};
+use sdm_contract::graph::FoldedKey as Fold;
 use sdm_contract::ops::SourceDescription;
 use sdm_contract::{CoreError, Detail, Sentence};
-use sdm_schema::fold::Fold;
 
 use crate::run::{ArrowData, Asker, FetchResult, Reply, internal};
 
