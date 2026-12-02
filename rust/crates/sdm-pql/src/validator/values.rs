@@ -6,19 +6,18 @@
 //!
 //! `FOR EACH T.c`, where `c` is neither `T`'s primary key nor a link,
 //! predicts once per distinct value of `c`: the entity is a table of the
-//! values, `V(T.c)`, which this module adds to the schema a query is
+//! values, `V(T.c)`, which joins the schema a query is
 //! resolved against, with a link `T.c -> V`. A link the schema holds to a
 //! column that is not its table's key (issue 5) goes through the same kind
 //! of table: `A.x -> V(B.y)` and `B.y -> V(B.y)`, so a value no row of `B`
-//! holds still has a row of its own. Route enumeration, the carried route
-//! (`aggregation-along-a-chain.md`) and its tie rules see these links like
-//! any other.
+//! holds still has a row of its own.
 //!
-//! [`resolve_entity`] resolves `FOR EACH T.c` once, before routes are
-//! enumerated, in the order of `ambiguous-links.md`, Decision 1: the
-//! primary key first, then a single-column foreign key, which names the
-//! rows it refers to ([`super::links`]), then a table of values, which also
-//! covers a link to a non-unique column.
+//! The caller resolves `FOR EACH T.c` and joins the tables of values into
+//! the schema before the query is resolved (`sdm-plan`), in the order of
+//! `ambiguous-links.md`, Decision 1, and hands both in
+//! ([`crate::Resolving`]): the query is resolved against the joined
+//! schema, whose tables of values name the column they hold
+//! ([`crate::schema::TableDefinition::values_of`]).
 //!
 //! A query on a table of values is rewritten onto it ([`rewrite`]): the
 //! entity is the table's key, and the entity filter splits into its value
@@ -35,8 +34,8 @@ use crate::dates::Reader;
 use crate::dor::DateOffsetRange;
 use crate::query::ParsedQuery;
 use crate::response::{Span, ValidationError, ValidationResponse};
-use crate::schema::{Column, ColumnKey, ColumnKeyGroup, SchemaDefinition, TableDefinition};
-use crate::types::{AggregationType, BoolOp, Dtype, Stype, TimeUnit};
+use crate::schema::{ColumnKey, SchemaDefinition};
+use crate::types::{AggregationType, BoolOp, Dtype, TimeUnit};
 
 use super::type_validator::TypeValidator;
 
@@ -67,167 +66,6 @@ impl ValueTable {
     pub fn key_column(&self) -> ColumnKey {
         ColumnKey::new(&self.name, &self.key)
     }
-}
-
-/// What `FOR EACH T.c` names (`ambiguous-links.md`, Decision 1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Entity {
-    /// (a) `c` is `T`'s primary key: the rows of `T`, as ever.
-    Key,
-    /// (b) `c` is a single-column foreign key: the rows it refers to,
-    /// reached through it alone ([`super::links`]).
-    Link,
-    /// (c) any other column: a table of its values.
-    Values,
-    /// A table or column the schema does not hold, or one no value of
-    /// which can key a table: left to the checks that name it.
-    Unresolved,
-}
-
-/// How the entity `column` resolves against `schema`.
-pub fn resolve_entity(schema: &SchemaDefinition, column: &ColumnKey) -> Entity {
-    let Some(table) = schema.table(&column.table_name) else {
-        return Entity::Unresolved;
-    };
-    let Some(held) = table.cols.iter().find(|c| c.name == column.col_name) else {
-        return Entity::Unresolved;
-    };
-    if table.pkey.as_ref() == Some(&column.col_name) {
-        return Entity::Key;
-    }
-    if table.values_of.is_some() || element_dtype(held.dtype).is_none() {
-        return Entity::Unresolved;
-    }
-    let refers_to_a_key = schema.col_groups().iter().any(|group| {
-        group.columns.contains(column)
-            && group.columns.iter().any(|other| {
-                other != column
-                    && schema
-                        .table(&other.table_name)
-                        .and_then(|t| t.pkey.as_ref())
-                        == Some(&other.col_name)
-            })
-    });
-    if refers_to_a_key {
-        return Entity::Link;
-    }
-    Entity::Values
-}
-
-/// The type of a table of values' key over a column of `dtype`: its own,
-/// or its elements' for a list, each of whose elements is a value; `None`
-/// for a type no value of which keys a table.
-fn element_dtype(dtype: Dtype) -> Option<Dtype> {
-    match dtype {
-        Dtype::Floatlist => Some(Dtype::Float),
-        Dtype::Intlist => Some(Dtype::Int),
-        Dtype::Stringlist => Some(Dtype::String),
-        Dtype::Binary | Dtype::Unsupported | Dtype::Timedelta => None,
-        other => Some(other),
-    }
-}
-
-/// `schema` with the tables of values it defines
-/// ([`SchemaDefinition::value_tables`], one for each link to a column that
-/// is not its table's key, made as the schema was described), and one for
-/// `entity` where the query predicts for each of its values (shared with
-/// such a link's table where the column is one of its ends), each linked to
-/// the columns holding its values; and those tables. `None` for the schema
-/// where it needs none.
-pub fn augment(
-    schema: &SchemaDefinition,
-    entity: Option<&ColumnKey>,
-) -> (Option<SchemaDefinition>, Vec<ValueTable>) {
-    let mut tables: Vec<ValueTable> = schema
-        .value_tables
-        .iter()
-        .map(|t| ValueTable {
-            name: t.name.clone(),
-            key: t.key.clone(),
-            columns: t.columns.clone(),
-            entity: None,
-            member: None,
-            lifted: Vec::new(),
-        })
-        .collect();
-    let mut links = Vec::new();
-    for group in &schema.col_groups() {
-        // A link the schema made a table of values for joins through it.
-        let described = tables.iter().any(|t| {
-            t.columns.last() == group.columns.last()
-                && group.columns.iter().all(|c| t.columns.contains(c))
-        });
-        if !described {
-            links.extend(group.links());
-        }
-    }
-    if let Some(entity) = entity {
-        match tables.iter_mut().find(|t| t.columns.contains(entity)) {
-            Some(table) => table.entity = Some(entity.clone()),
-            None => tables.push(ValueTable {
-                name: (schema.naming.value_table)(&entity.table_name, &entity.col_name),
-                key: entity.col_name.clone(),
-                columns: vec![entity.clone()],
-                entity: Some(entity.clone()),
-                member: None,
-                lifted: Vec::new(),
-            }),
-        }
-    }
-    if tables.is_empty() {
-        return (None, tables);
-    }
-    let mut augmented = SchemaDefinition {
-        tables: schema.tables.clone(),
-        links,
-        left_out: schema.left_out.clone(),
-        value_tables: schema.value_tables.clone(),
-        naming: schema.naming,
-    };
-    for table in &tables {
-        let holding = table.columns.last().and_then(|c| {
-            let definition = schema.table(&c.table_name)?;
-            let column = definition.cols.iter().find(|h| h.name == c.col_name)?;
-            Some((definition, column))
-        });
-        let Some((definition, column)) = holding else {
-            continue;
-        };
-        let timed = table.columns.len() == 1 && definition.time_col.is_some();
-        let mut cols = vec![
-            Column {
-                name: table.key.clone(),
-                stype: Stype::Id,
-                dtype: element_dtype(column.dtype).unwrap_or(column.dtype),
-            },
-            Column {
-                name: schema.naming.rows.to_owned(),
-                stype: Stype::Numerical,
-                dtype: Dtype::Int,
-            },
-        ];
-        if timed {
-            cols.push(Column {
-                name: schema.naming.first.to_owned(),
-                stype: Stype::Timestamp,
-                dtype: Dtype::Date,
-            });
-        }
-        augmented.tables.push((
-            table.name.clone(),
-            TableDefinition {
-                cols,
-                pkey: Some(table.key.clone()),
-                time_col: timed.then(|| schema.naming.first.to_owned()),
-                end_time_col: None,
-                values_of: table.columns.last().cloned(),
-            },
-        ));
-        let mut columns = table.columns.clone();
-        columns.push(table.key_column());
-        augmented.links.extend(ColumnKeyGroup { columns }.links());
-    }
-    (Some(augmented), tables)
 }
 
 /// Whether `column` holds values rather than identities: a table of
@@ -547,78 +385,61 @@ pub fn split(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema::{Column, Link, TableDefinition};
+    use crate::types::Stype;
 
-    fn schema() -> SchemaDefinition {
-        let column = |name: &str, dtype| Column {
+    #[test]
+    fn a_column_linked_to_a_table_of_values_holds_values() {
+        let column = |name: &str, stype| Column {
             name: name.to_owned(),
-            stype: Stype::Categorical,
-            dtype,
+            stype,
+            dtype: Dtype::String,
         };
-        SchemaDefinition {
+        let table = |cols, pkey: &str, values_of| TableDefinition {
+            cols,
+            pkey: Some(pkey.to_owned()),
+            time_col: None,
+            end_time_col: None,
+            values_of,
+        };
+        let city = ColumnKey::new("customers", "city");
+        let schema = SchemaDefinition {
             tables: vec![
                 (
                     "customers".to_owned(),
-                    TableDefinition {
-                        cols: vec![
-                            column("cid", Dtype::Int),
-                            column("city", Dtype::String),
-                            column("joined", Dtype::Date),
-                        ],
-                        pkey: Some("cid".to_owned()),
-                        time_col: Some("joined".to_owned()),
-                        end_time_col: None,
-                        values_of: None,
-                    },
+                    table(
+                        vec![column("cid", Stype::Id), column("city", Stype::Categorical)],
+                        "cid",
+                        None,
+                    ),
                 ),
                 (
                     "orders".to_owned(),
-                    TableDefinition {
-                        cols: vec![column("oid", Dtype::Int), column("cid", Dtype::Int)],
-                        pkey: Some("oid".to_owned()),
-                        time_col: None,
-                        end_time_col: None,
-                        values_of: None,
-                    },
+                    table(
+                        vec![column("oid", Stype::Id), column("cid", Stype::Id)],
+                        "oid",
+                        None,
+                    ),
+                ),
+                (
+                    "cities".to_owned(),
+                    table(vec![column("city", Stype::Id)], "city", Some(city.clone())),
                 ),
             ],
-            links: vec![crate::schema::Link {
-                from: ColumnKey::new("orders", "cid"),
-                to: ColumnKey::new("customers", "cid"),
-            }],
+            links: vec![
+                Link {
+                    from: ColumnKey::new("orders", "cid"),
+                    to: ColumnKey::new("customers", "cid"),
+                },
+                Link {
+                    from: city.clone(),
+                    to: ColumnKey::new("cities", "city"),
+                },
+            ],
             left_out: vec![],
-            value_tables: vec![],
-            naming: crate::schema::tests::naming(),
-        }
-    }
-
-    #[test]
-    fn a_column_resolves_as_a_key_a_link_or_values() {
-        let schema = schema();
-        let at = |t: &str, c: &str| resolve_entity(&schema, &ColumnKey::new(t, c));
-        assert_eq!(at("customers", "cid"), Entity::Key);
-        assert_eq!(at("orders", "cid"), Entity::Link);
-        assert_eq!(at("customers", "city"), Entity::Values);
-        assert_eq!(at("customers", "nowhere"), Entity::Unresolved);
-    }
-
-    #[test]
-    fn a_table_of_values_is_keyed_by_the_column_and_linked_to_it() {
-        let schema = schema();
-        let city = ColumnKey::new("customers", "city");
-        let (augmented, tables) = augment(&schema, Some(&city));
-        let augmented = augmented.unwrap();
-        let [table] = tables.as_slice() else {
-            panic!("{tables:?}")
         };
-        assert_eq!(table.name, (schema.naming.value_table)("customers", "city"));
-        let definition = augmented.table(&table.name).unwrap();
-        assert_eq!(definition.pkey.as_deref(), Some("city"));
-        assert_eq!(definition.time_col.as_deref(), Some(schema.naming.first));
-        assert_eq!(definition.values_of.as_ref(), Some(&city));
-        assert!(is_value_column(&augmented, &city));
-        assert!(!is_value_column(
-            &augmented,
-            &ColumnKey::new("orders", "cid")
-        ));
+        assert!(is_value_column(&schema, &city));
+        assert!(is_value_column(&schema, &ColumnKey::new("cities", "city")));
+        assert!(!is_value_column(&schema, &ColumnKey::new("orders", "cid")));
     }
 }

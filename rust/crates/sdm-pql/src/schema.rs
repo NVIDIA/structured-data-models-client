@@ -27,41 +27,6 @@ pub struct TableDefinition {
     pub values_of: Option<ColumnKey>,
 }
 
-/// A table of values the schema defines, as the caller described it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ValueTableDefinition {
-    pub name: String,
-    /// The table's key: the values, under the name of the column holding
-    /// them.
-    pub key: String,
-    /// The columns linked to the table, the referenced column last.
-    pub columns: Vec<ColumnKey>,
-}
-
-/// The names the caller gives the tables of values a query is resolved
-/// with: the parser makes none of its own.
-#[derive(Clone, Copy, Debug)]
-pub struct Naming {
-    /// The name of the table of `table.column`'s values.
-    pub value_table: fn(&str, &str) -> String,
-    /// A table of values' size feature: how many member rows hold the
-    /// value.
-    pub rows: &'static str,
-    /// A table of values' time column: the earliest time of a member row
-    /// holding the value.
-    pub first: &'static str,
-}
-
-impl PartialEq for Naming {
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::fn_addr_eq(self.value_table, other.value_table)
-            && self.rows == other.rows
-            && self.first == other.first
-    }
-}
-
-impl Eq for Naming {}
-
 /// A column within a schema, and a column a query names: its table and its
 /// column held apart, so either may hold a dot.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -135,13 +100,6 @@ pub struct SchemaDefinition {
     /// to the key of a table of its values.
     pub links: Vec<Link>,
     pub left_out: Vec<LeftOut>,
-    /// The tables of values the schema defines, made as it was described:
-    /// one for each column, other than its table's key, that a link from
-    /// another such column refers to. Held beside the tables and links,
-    /// which they join only as a query is resolved
-    /// ([`crate::validator::values::augment`]).
-    pub value_tables: Vec<ValueTableDefinition>,
-    pub naming: Naming,
 }
 
 impl SchemaDefinition {
@@ -224,36 +182,5 @@ impl SchemaDefinition {
             });
         }
         groups
-    }
-}
-
-impl ColumnKeyGroup {
-    /// The group as links: each column to the last, the column they hold
-    /// values of.
-    pub(crate) fn links(&self) -> Vec<Link> {
-        let Some((to, from)) = self.columns.split_last() else {
-            return Vec::new();
-        };
-        from.iter()
-            .map(|from| Link {
-                from: from.clone(),
-                to: to.clone(),
-            })
-            .collect()
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::Naming;
-
-    /// Names of the tests' own for the tables of values: the parser's
-    /// caller gives the real ones.
-    pub(crate) fn naming() -> Naming {
-        Naming {
-            value_table: |table, column| format!("values({table}.{column})"),
-            rows: "rows",
-            first: "first",
-        }
     }
 }

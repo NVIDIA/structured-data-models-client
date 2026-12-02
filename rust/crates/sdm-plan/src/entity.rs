@@ -234,3 +234,129 @@ pub(crate) fn entity(graph: &SchemaGraph, column: &ColumnRef) -> Entity {
         values,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(name: &str) -> GraphColumn {
+        GraphColumn {
+            name: name.to_owned(),
+            dtype: Dtype::Int,
+            stype: Stype::Id,
+        }
+    }
+
+    fn table(name: &str, columns: Vec<GraphColumn>, key: &str, time: Option<&str>) -> GraphTable {
+        GraphTable {
+            name: name.to_owned(),
+            columns,
+            key: vec![key.to_owned()],
+            time_column: time.map(str::to_owned),
+            end_time_column: None,
+        }
+    }
+
+    fn at(table: &str, column: &str) -> ColumnRef {
+        ColumnRef {
+            table: table.to_owned(),
+            column: column.to_owned(),
+        }
+    }
+
+    /// Customers, their orders, and the customers' cities.
+    fn shop() -> SchemaGraph {
+        let city = GraphColumn {
+            name: "city".to_owned(),
+            dtype: Dtype::String,
+            stype: Stype::Categorical,
+        };
+        let joined = GraphColumn {
+            name: "joined".to_owned(),
+            dtype: Dtype::Date,
+            stype: Stype::Timestamp,
+        };
+        SchemaGraph {
+            tables: vec![
+                table(
+                    "customers",
+                    vec![id("cid"), city, joined],
+                    "cid",
+                    Some("joined"),
+                ),
+                table("orders", vec![id("oid"), id("cid")], "oid", None),
+            ],
+            links: vec![GraphLink::one("orders", "cid", "customers", "cid")],
+            ..SchemaGraph::default()
+        }
+    }
+
+    #[test]
+    fn a_column_resolves_as_a_key_a_link_or_values() {
+        let graph = shop();
+        let resolved = |t: &str, c: &str| entity(&graph, &at(t, c)).entity;
+        assert_eq!(resolved("customers", "cid"), EntityPlan::Key);
+        assert_eq!(
+            resolved("orders", "cid"),
+            EntityPlan::Link(GraphLink::one("orders", "cid", "customers", "cid"))
+        );
+        assert_eq!(
+            resolved("customers", "city"),
+            EntityPlan::Values(names::value_table("customers", "city"))
+        );
+        assert_eq!(resolved("customers", "nowhere"), EntityPlan::Unresolved);
+    }
+
+    #[test]
+    fn a_table_of_values_is_keyed_by_the_column_and_linked_to_it() {
+        let graph = shop();
+        let city = at("customers", "city");
+        let resolved = entity(&graph, &city);
+        let [table] = resolved.tables.as_slice() else {
+            panic!("{:?}", resolved.tables)
+        };
+        assert_eq!(table.name, names::value_table("customers", "city"));
+        assert_eq!(table.entity.as_ref(), Some(&city));
+        let joined = resolved.graph.table(&table.name).unwrap();
+        assert_eq!(joined.single_key(), Some("city"));
+        assert_eq!(joined.time_column.as_deref(), Some(names::VALUE_FIRST));
+        assert_eq!(resolved.values, std::slice::from_ref(&table.name));
+        assert!(resolved.graph.links.contains(&GraphLink::one(
+            "customers",
+            "city",
+            &table.name,
+            "city"
+        )));
+    }
+
+    #[test]
+    fn a_link_column_names_the_key_it_refers_to() {
+        let graph = SchemaGraph {
+            tables: vec![
+                table("addresses", vec![id("aid")], "aid", None),
+                table(
+                    "orders",
+                    vec![id("oid"), id("ship"), id("bill")],
+                    "oid",
+                    None,
+                ),
+                table("employees", vec![id("eid"), id("manager")], "eid", None),
+            ],
+            links: vec![
+                GraphLink::one("orders", "ship", "addresses", "aid"),
+                GraphLink::one("orders", "bill", "addresses", "aid"),
+                GraphLink::one("employees", "manager", "employees", "eid"),
+            ],
+            ..SchemaGraph::default()
+        };
+        assert_eq!(
+            named(&graph, &at("orders", "ship")),
+            Some(GraphLink::one("orders", "ship", "addresses", "aid"))
+        );
+        assert_eq!(
+            named(&graph, &at("employees", "manager")),
+            Some(GraphLink::one("employees", "manager", "employees", "eid"))
+        );
+        assert_eq!(named(&graph, &at("orders", "oid")), None);
+    }
+}

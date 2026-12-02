@@ -17,9 +17,10 @@ use crate::dates::{Held, Reader};
 use crate::profiles::{Mode, Permits};
 use crate::query::{ParsedQuery, ValidatedQuery};
 use crate::response::{ValidationError, ValidationResponse};
-use crate::schema::SchemaDefinition;
+use crate::schema::{Link, SchemaDefinition};
+use crate::validator::links;
 use crate::validator::predictive_query::PredictiveQueryValidator;
-use crate::validator::{links, values};
+use crate::validator::values::{self, ValueTable};
 use crate::visitor::{ParseError, parse_query_held};
 
 pub use crate::visitor::{DateWarning, LiteralWarning};
@@ -90,30 +91,39 @@ pub fn parse_held(text: &str, mode: Mode, reader: Reader, held: Option<Held>) ->
     Parse { outcome, warnings }
 }
 
-/// `parsed` resolved against `schema` for `mode`, with what the model
-/// validator permits. Where the reference raises instead of
+/// What a query is resolved with beside its text, which the caller works
+/// out first: the schema as it holds it, the schema with the tables of a
+/// column's values joined in, the link the entity names, and those tables.
+pub struct Resolving<'a> {
+    /// The schema as the caller holds it: an entity filter's member part
+    /// is checked against it.
+    pub schema: &'a SchemaDefinition,
+    /// `schema` with its tables of values joined in, each naming the
+    /// column it holds the values of ([`crate::schema::TableDefinition::values_of`]),
+    /// in place of the links between the columns holding them: the query
+    /// is resolved against it.
+    pub joined: &'a SchemaDefinition,
+    /// The link `FOR EACH T.c` names, where `c` is a link of one column.
+    pub link: Option<Link>,
+    /// The tables of values, the entity's own, if it is one, naming its
+    /// column in [`ValueTable::entity`].
+    pub tables: Vec<ValueTable>,
+}
+
+/// `parsed` resolved for `mode`, with what the model validator permits.
+/// The entity was resolved and the tables of values joined in by the
+/// caller (`resolving`): the query is rewritten onto the key the named
+/// link refers to, or onto the entity's table of values, and resolved
+/// against the joined schema. Where the reference raises instead of
 /// answering (a window that grows past int32 as it is merged into a join),
 /// the answer is a `PQL_VALUE_INT_OUT_OF_RANGE` error.
-pub fn resolve(
-    parsed: Parsed,
-    schema: &SchemaDefinition,
-    mode: Mode,
-    permits: Permits,
-) -> Resolved {
-    // `FOR EACH T.c` resolved once, before routes are enumerated: the rows
-    // a single-column foreign key refers to, the query rewritten onto
-    // their key and the link carried; or a table of `c`'s values, where
-    // `c` is neither a key nor a link, added to the schema with one for
-    // each link to a column that is not a key, and the query rewritten
-    // onto it.
-    let entity = parsed.query.entity_column();
-    let resolved_as = values::resolve_entity(schema, &entity);
-    let link = match resolved_as {
-        values::Entity::Link => links::named(schema, &entity),
-        _ => None,
-    };
-    let values_entity = resolved_as == values::Entity::Values;
-    let (augmented, mut tables) = values::augment(schema, values_entity.then_some(&entity));
+pub fn resolve(parsed: Parsed, resolving: Resolving<'_>, mode: Mode, permits: Permits) -> Resolved {
+    let Resolving {
+        schema,
+        joined,
+        link,
+        mut tables,
+    } = resolving;
     let mut asked = None;
     let mut query = parsed.query;
     let mut named = None;
@@ -132,10 +142,9 @@ pub fn resolve(
             Err(response) => return Resolved::Refused(response),
         }
     }
-    let resolving = augmented.as_ref().unwrap_or(schema);
     let validator = PredictiveQueryValidator {
         link: named.as_ref().map(|n| n.link.clone()),
-        ..PredictiveQueryValidator::new(resolving, mode, permits)
+        ..PredictiveQueryValidator::new(joined, mode, permits)
     };
     match validator.validate_predictive_query(query) {
         Err(raised) => Resolved::Refused(ValidationResponse::error(ValidationError::new(
@@ -146,7 +155,6 @@ pub fn resolve(
         ))),
         Ok((Some(mut resolved), response)) if response.ok() => {
             resolved.values = tables;
-            resolved.schema = augmented.map(Box::new);
             resolved.asked = asked.map(Box::new);
             resolved.link = named.map(Box::new);
             Resolved::Accepted(resolved)

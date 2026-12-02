@@ -8,7 +8,8 @@
 //! primary key of `P`, predicts for the rows of `P`, and the labels follow
 //! that link and no other: the link `L` is `T.c -> P.key`. The query is
 //! rewritten onto `P.key` ([`rewrite`]), so every check that reads the
-//! entity sees `P`, and the validated query carries `L`. An aggregation
+//! entity sees `P`, and the validated query carries `L`. The caller finds
+//! `L` and hands it in ([`crate::Resolving`]). An aggregation
 //! reaching `P` follows a route up to `T` and then `L`
 //! ([`super::join::JoinValidator::entity_routes`]).
 
@@ -16,33 +17,6 @@ use crate::ast::NodeRef;
 use crate::query::ParsedQuery;
 use crate::response::ValidationResponse;
 use crate::schema::{ColumnKey, Link, SchemaDefinition};
-
-/// The link `column` names, where it is a single-column foreign key: from
-/// the column to the primary key of the table it refers to. The referenced
-/// table is the first in the schema's order whose key the column's group
-/// holds, other than the column itself.
-pub fn named(schema: &SchemaDefinition, column: &ColumnKey) -> Option<Link> {
-    schema
-        .col_groups()
-        .iter()
-        .filter(|group| group.columns.contains(column))
-        .find_map(|group| {
-            group
-                .columns
-                .iter()
-                .find(|other| {
-                    *other != column
-                        && schema
-                            .table(&other.table_name)
-                            .and_then(|t| t.pkey.as_ref())
-                            == Some(&other.col_name)
-                })
-                .map(|key| Link {
-                    from: column.clone(),
-                    to: key.clone(),
-                })
-        })
-}
 
 /// A link named as the entity, as the validated query carries it.
 #[derive(Clone, Debug)]
@@ -80,70 +54,4 @@ pub fn rewrite(
             lifted: split.lifted,
         },
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::schema::{Column, TableDefinition};
-    use crate::types::{Dtype, Stype};
-
-    fn table(columns: &[&str], key: &str) -> TableDefinition {
-        TableDefinition {
-            cols: columns
-                .iter()
-                .map(|name| Column {
-                    name: (*name).to_owned(),
-                    stype: Stype::Id,
-                    dtype: Dtype::Int,
-                })
-                .collect(),
-            pkey: Some(key.to_owned()),
-            time_col: None,
-            end_time_col: None,
-            values_of: None,
-        }
-    }
-
-    #[test]
-    fn a_link_column_names_the_key_it_refers_to() {
-        let schema = SchemaDefinition {
-            tables: vec![
-                ("addresses".to_owned(), table(&["aid"], "aid")),
-                ("orders".to_owned(), table(&["oid", "ship", "bill"], "oid")),
-                ("employees".to_owned(), table(&["eid", "manager"], "eid")),
-            ],
-            links: vec![
-                Link {
-                    from: ColumnKey::new("orders", "ship"),
-                    to: ColumnKey::new("addresses", "aid"),
-                },
-                Link {
-                    from: ColumnKey::new("orders", "bill"),
-                    to: ColumnKey::new("addresses", "aid"),
-                },
-                Link {
-                    from: ColumnKey::new("employees", "manager"),
-                    to: ColumnKey::new("employees", "eid"),
-                },
-            ],
-            left_out: vec![],
-            value_tables: vec![],
-            naming: crate::schema::tests::naming(),
-        };
-        let ship = ColumnKey::new("orders", "ship");
-        assert_eq!(
-            named(&schema, &ship),
-            Some(Link {
-                from: ship,
-                to: ColumnKey::new("addresses", "aid"),
-            })
-        );
-        let manager = ColumnKey::new("employees", "manager");
-        assert_eq!(
-            named(&schema, &manager).map(|l| l.to),
-            Some(ColumnKey::new("employees", "eid"))
-        );
-        assert_eq!(named(&schema, &ColumnKey::new("orders", "oid")), None);
-    }
 }

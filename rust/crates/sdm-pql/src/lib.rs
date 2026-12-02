@@ -38,7 +38,8 @@ pub mod validator;
 pub mod visitor;
 
 pub use api::{
-    DateWarning, LiteralWarning, Parse, Parsed, Resolved, Unparsed, parse, parse_held, resolve,
+    DateWarning, LiteralWarning, Parse, Parsed, Resolved, Resolving, Unparsed, parse, parse_held,
+    resolve,
 };
 pub use profiles::{Mode, Permits};
 pub use query::{ParsedQuery, ValidatedQuery};

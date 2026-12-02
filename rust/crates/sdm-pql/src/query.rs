@@ -203,9 +203,6 @@ pub struct ValidatedQuery {
     /// The tables of values the query was resolved with
     /// ([`crate::validator::values`]); none for most.
     pub values: Vec<crate::validator::values::ValueTable>,
-    /// The schema those tables were added to, where there are any: the
-    /// one `query` was resolved against.
-    pub schema: Option<Box<crate::schema::SchemaDefinition>>,
     /// The query as the caller wrote it, where it was rewritten onto a
     /// table of values or onto the key a named link refers to: what its
     /// text is written back from.

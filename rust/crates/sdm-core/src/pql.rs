@@ -25,12 +25,13 @@
 use std::collections::BTreeSet;
 
 use sdm_contract::facts::LocalZone;
-use sdm_contract::graph::SchemaGraph;
+use sdm_contract::graph::{GraphLink, SchemaGraph};
 use sdm_contract::names;
 use sdm_contract::ops::{
     ColumnRef, Dtype, PqlDiagnostic, PqlRemedy, QueryColumns, QueryFacts, QueryValidation,
     Severity, Span, Stype,
 };
+use sdm_contract::plan::EntityPlan;
 use sdm_contract::pql::{
     Aggregation, ConditionOp, EntityClause, Link, LogicalOp, NamedLink, NodeKind, NodeType,
     PqlLiteral, PqlNode, ProblemType, QueryMode, TimeUnit, ValidatedQuery, ValueTable, Window,
@@ -362,7 +363,32 @@ fn resolve_here(
     }
     let permits = permits(&profile.capabilities);
     let definition = schema_definition(schema).map_err(halted)?;
-    let validated = match parser::resolve(parsed, &definition, mode, permits) {
+    // What the entity names, and the tables of a column's values joined
+    // into the schema, worked out once before the query is resolved.
+    let entity = parsed.query.entity_column();
+    let planner = sdm_plan::Planner::new(schema, &column_ref(&entity)).map_err(halted)?;
+    let joined = joined_definition(&planner).map_err(halted)?;
+    let resolving = parser::Resolving {
+        schema: &definition,
+        joined: &joined,
+        link: match planner.entity() {
+            EntityPlan::Link(link) => Some(parser_link(link).map_err(halted)?),
+            _ => None,
+        },
+        tables: planner
+            .tables()
+            .iter()
+            .map(|t| parser::validator::values::ValueTable {
+                name: t.name.clone(),
+                key: t.key.clone(),
+                columns: t.columns.iter().map(column_key).collect(),
+                entity: t.entity.as_ref().map(column_key),
+                member: None,
+                lifted: Vec::new(),
+            })
+            .collect(),
+    };
+    let validated = match parser::resolve(parsed, resolving, mode, permits) {
         parser::Resolved::Accepted(validated) => validated,
         parser::Resolved::Refused(response) => {
             return Ok(Validation::refused(
@@ -387,8 +413,7 @@ fn resolve_here(
             ..validated.clone()
         };
         let steps = per_step(&written).map_err(halted)?;
-        let (routes, link_warnings) =
-            routes(&query, validated.schema.as_deref().unwrap_or(&definition));
+        let (routes, link_warnings) = routes(&query, &joined);
         return Ok(Validation {
             diagnostics: found,
             query: Some(query),
@@ -734,7 +759,7 @@ fn name(value: &Option<String>) -> Option<String> {
 /// The validator's schema of `schema`, folded: every link is of one
 /// column, and one that is not is the core's own fault.
 fn schema_definition(schema: &SchemaGraph) -> Result<parser::SchemaDefinition, CoreError> {
-    use parser::schema::{Column, ColumnKey, TableDefinition};
+    use parser::schema::{Column, TableDefinition};
     Ok(parser::SchemaDefinition {
         tables: schema
             .tables
@@ -762,15 +787,7 @@ fn schema_definition(schema: &SchemaGraph) -> Result<parser::SchemaDefinition, C
         links: schema
             .links
             .iter()
-            .map(|link| {
-                let (child, parent) = link.single().ok_or_else(|| {
-                    internal("a link of several columns reached the validator unfolded")
-                })?;
-                Ok(parser::schema::Link {
-                    from: ColumnKey::new(&link.child, child),
-                    to: ColumnKey::new(&link.parent, parent),
-                })
-            })
+            .map(parser_link)
             .collect::<Result<_, CoreError>>()?,
         left_out: schema
             .left_out
@@ -781,25 +798,41 @@ fn schema_definition(schema: &SchemaGraph) -> Result<parser::SchemaDefinition, C
                 dtype: l.dtype.clone(),
             })
             .collect(),
-        value_tables: schema
-            .value_tables
-            .iter()
-            .map(|t| parser::schema::ValueTableDefinition {
-                name: t.name.clone(),
-                key: t.key.clone(),
-                columns: t
-                    .columns
-                    .iter()
-                    .map(|c| ColumnKey::new(&c.table, &c.column))
-                    .collect(),
-            })
-            .collect(),
-        naming: parser::schema::Naming {
-            value_table: names::value_table,
-            rows: names::VALUE_ROWS,
-            first: names::VALUE_FIRST,
-        },
     })
+}
+
+/// A link of one column, as the validator holds it; one of several is the
+/// core's own fault.
+fn parser_link(link: &GraphLink) -> Result<parser::schema::Link, CoreError> {
+    let (child, parent) = link
+        .single()
+        .ok_or_else(|| internal("a link of several columns reached the validator unfolded"))?;
+    Ok(parser::schema::Link {
+        from: parser::schema::ColumnKey::new(&link.child, child),
+        to: parser::schema::ColumnKey::new(&link.parent, parent),
+    })
+}
+
+/// The validator's schema of the graph `planner` joined the tables of
+/// values into, each naming the column whose values it holds.
+fn joined_definition(planner: &sdm_plan::Planner) -> Result<parser::SchemaDefinition, CoreError> {
+    let mut joined = schema_definition(planner.graph())?;
+    for (name, table) in &mut joined.tables {
+        if planner.is_value_table(name) {
+            table.values_of = planner
+                .tables()
+                .iter()
+                .find(|t| t.name == *name)
+                .and_then(|t| t.columns.last())
+                .map(column_key);
+        }
+    }
+    Ok(joined)
+}
+
+/// A column, as the validator holds it.
+fn column_key(column: &ColumnRef) -> parser::schema::ColumnKey {
+    parser::schema::ColumnKey::new(&column.table, &column.column)
 }
 
 macro_rules! same_names {
@@ -1902,29 +1935,11 @@ mod tests {
 #[cfg(test)]
 mod plan_equality {
     use super::*;
-    use parser::schema::{ColumnKey, Link, SchemaDefinition};
+    use parser::schema::Link;
     use parser::validator::join::{self, JoinValidator};
-    use parser::validator::{links, values};
     use sdm_contract::graph::{GraphColumn, GraphLink, GraphTable, SchemaValueTable};
     use sdm_contract::plan::{EntityPlan, Followed};
     use sdm_plan::Planner;
-
-    /// The validator's schema of `graph`, as the adapter makes it, each table
-    /// of values naming the column whose values it holds.
-    fn definition(
-        graph: &SchemaGraph,
-        values_of: &dyn Fn(&str) -> Option<ColumnKey>,
-    ) -> SchemaDefinition {
-        let mut definition = schema_definition(graph).unwrap();
-        for (name, table) in &mut definition.tables {
-            table.values_of = values_of(name);
-        }
-        definition
-    }
-
-    fn key(column: &ColumnRef) -> ColumnKey {
-        ColumnKey::new(&column.table, &column.column)
-    }
 
     fn text(link: &GraphLink) -> String {
         let (child, parent) = link.single().unwrap();
@@ -1949,69 +1964,13 @@ mod plan_equality {
     /// they join, and every route between every two tables.
     fn agree(graph: &SchemaGraph, entity: &ColumnRef) -> usize {
         let graph = sdm_schema::graph::folded(graph);
-        let plain = definition(&graph, &|_| None);
-        let at = key(entity);
         let planner = Planner::new(&graph, entity).unwrap();
         let what = format!("{}.{}", entity.table, entity.column);
-        // The entity.
-        let old = values::resolve_entity(&plain, &at);
-        let named = match old {
-            values::Entity::Link => links::named(&plain, &at),
+        let named = match planner.entity() {
+            EntityPlan::Link(link) => Some(parser_link(link).unwrap()),
             _ => None,
         };
-        match (old, planner.entity()) {
-            (values::Entity::Key, EntityPlan::Key)
-            | (values::Entity::Unresolved, EntityPlan::Unresolved)
-            | (values::Entity::Values, EntityPlan::Values(_)) => {}
-            (values::Entity::Link, EntityPlan::Link(link)) => {
-                assert_eq!(named.as_ref().map(link_text), Some(text(link)), "{what}");
-            }
-            (old, new) => panic!("{what}: {old:?} against {new:?}"),
-        }
-        // The tables of values, and the graph they join.
-        let values_entity = old == values::Entity::Values;
-        let (augmented, tables) = values::augment(&plain, values_entity.then_some(&at));
-        let old_tables: Vec<_> = tables
-            .iter()
-            .map(|t| {
-                (
-                    t.name.clone(),
-                    t.key.clone(),
-                    t.columns
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>(),
-                    t.entity.as_ref().map(ToString::to_string),
-                )
-            })
-            .collect();
-        let new_tables: Vec<_> = planner
-            .tables()
-            .iter()
-            .map(|t| {
-                (
-                    t.name.clone(),
-                    t.key.clone(),
-                    t.columns
-                        .iter()
-                        .map(|c| key(c).to_string())
-                        .collect::<Vec<_>>(),
-                    t.entity.as_ref().map(|c| key(c).to_string()),
-                )
-            })
-            .collect();
-        assert_eq!(old_tables, new_tables, "{what}");
-        let resolving = augmented.unwrap_or_else(|| plain.clone());
-        let joined = definition(planner.graph(), &|name| {
-            planner
-                .is_value_table(name)
-                .then(|| planner.tables().iter().find(|t| t.name == name))
-                .flatten()
-                .and_then(|t| t.columns.last())
-                .map(key)
-        });
-        assert_eq!(resolving.tables, joined.tables, "{what}");
-        assert_eq!(resolving.links, joined.links, "{what}");
+        let resolving = joined_definition(&planner).unwrap();
         // Every route between every two tables, and the upward route a
         // refusal names.
         let joins = JoinValidator::with_link(&resolving, named);
