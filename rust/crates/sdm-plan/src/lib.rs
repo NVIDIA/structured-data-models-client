@@ -20,7 +20,7 @@ mod search;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use sdm_contract::graph::{GraphLink, SchemaGraph};
+use sdm_contract::graph::SchemaGraph;
 use sdm_contract::ops::ColumnRef;
 use sdm_contract::plan::{Choice, EntityPlan, Followed, JoinPath, Plan, QueryTable};
 use sdm_contract::{CoreError, CoreWarning, Detail, Sentence};
@@ -136,20 +136,7 @@ impl Planner {
         if let Some(found) = self.routes.borrow().get(&key) {
             return found.clone();
         }
-        let (routes, followed) = self.view.entity_routes(self.named.as_ref(), start, goal);
-        let paths: Vec<JoinPath> = routes
-            .into_iter()
-            .map(|route| {
-                let links = route
-                    .links
-                    .iter()
-                    .map(|l| {
-                        GraphLink::one(&l.from.table, &l.from.column, &l.to.table, &l.to.column)
-                    })
-                    .collect();
-                JoinPath::new(start, goal, links, route.up, &|t| self.values.contains(t))
-            })
-            .collect();
+        let (paths, followed) = self.view.entity_routes(self.named.as_ref(), start, goal);
         self.routes
             .borrow_mut()
             .insert(key, (paths.clone(), followed));

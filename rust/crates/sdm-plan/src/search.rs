@@ -8,7 +8,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use sdm_contract::graph::GraphLink;
 use sdm_contract::ops::ColumnRef;
+use sdm_contract::plan::JoinPath;
 
 /// The most links a route of an aggregation follows: the client's hop
 /// limit (`num_hops` is at most 6), so a route is never longer than the
@@ -194,10 +196,20 @@ impl View {
     /// and their directions, compared as text. Never in the order the
     /// schema gives the links. What a run reads of the data may choose
     /// among the shortest first.
-    pub fn routes(&self, start: &str, goal: &str) -> Vec<Route> {
+    pub fn routes(&self, start: &str, goal: &str) -> Vec<JoinPath> {
         let most = MOST_LINKS + usize::from(self.values.contains(goal));
         let links = self.links(start, goal);
-        first_kind(walks(&links, start, goal, most, &self.values))
+        first_kind(
+            walks(&links, start, goal, most, &self.values)
+                .into_iter()
+                .map(|route| self.path(start, goal, &route))
+                .collect(),
+        )
+    }
+
+    /// The path of `links`, walked from `start` to `goal`.
+    fn path(&self, start: &str, goal: &str, links: &[Link]) -> JoinPath {
+        path(start, goal, links, &self.values)
     }
 
     /// The routes by which the rows of `start` reach those of `goal`, and
@@ -214,13 +226,13 @@ impl View {
         named: Option<&Link>,
         start: &str,
         goal: &str,
-    ) -> (Vec<Route>, Followed) {
+    ) -> (Vec<JoinPath>, Followed) {
         let Some(link) = named.filter(|l| l.to.table == goal) else {
             return (self.routes(start, goal), Followed::Unnamed);
         };
         let linking = link.from.table.as_str();
-        let prefixes: Vec<Route> = if start == linking {
-            vec![Route::new(start, Vec::new(), &self.values)]
+        let prefixes: Vec<Vec<Link>> = if start == linking {
+            vec![Vec::new()]
         } else if start == goal {
             return (self.routes(start, goal), Followed::NotUsed);
         } else {
@@ -230,7 +242,7 @@ impl View {
             // table to itself.
             walks(&links, start, linking, MOST_LINKS - 1, &self.values)
                 .into_iter()
-                .filter(|r| !r.passed(start).contains(goal))
+                .filter(|r| !passed(start, r).contains(goal))
                 .collect()
         };
         if prefixes.is_empty() {
@@ -238,10 +250,9 @@ impl View {
         }
         let routes = prefixes
             .into_iter()
-            .map(|prefix| {
-                let mut links = prefix.links;
+            .map(|mut links| {
                 links.push(link.clone());
-                Route::new(start, links, &self.values)
+                self.path(start, goal, &links)
             })
             .collect();
         (first_kind(routes), Followed::Named)
@@ -262,88 +273,52 @@ pub(crate) enum RouteKind {
     TwoTurns,
 }
 
-/// A route by which an aggregated table's rows reach the entity's: its
-/// links in the order walked from the aggregated table, each up (from the
-/// table its column is in to the table it points at) or down.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Route {
-    /// The links in the order walked from the aggregated table.
-    pub links: Vec<Link>,
-    /// Whether each link is walked up.
-    pub up: Vec<bool>,
-    /// Whether each link points at a table of values.
-    pub into_values: Vec<bool>,
+/// The path of `links` walked from `start` to `goal`, the tables of values
+/// among the tables it reaches named by `values`.
+fn path(start: &str, goal: &str, links: &[Link], values: &BTreeSet<String>) -> JoinPath {
+    let graph_links = links
+        .iter()
+        .map(|l| GraphLink::one(&l.from.table, &l.from.column, &l.to.table, &l.to.column))
+        .collect();
+    JoinPath::new(start, goal, graph_links, directions(start, links), &|t| {
+        values.contains(t)
+    })
 }
 
-impl Route {
-    /// The route `links` walked from `start`, the tables of values among
-    /// the tables it reaches named by `values`.
-    fn new(start: &str, links: Vec<Link>, values: &BTreeSet<String>) -> Self {
-        let up = directions(start, &links);
-        let into_values = links.iter().map(|l| values.contains(&l.to.table)).collect();
-        Route {
-            links,
-            up,
-            into_values,
+/// The kind of `path`; none for a shape no kind holds. A pass through a
+/// table of values, up into it and straight down out of it, is one step
+/// up, as the link to a repeated column it stands for is one link
+/// (`routes-in-any-direction.md`, point 2).
+fn kind(path: &JoinPath) -> Option<RouteKind> {
+    let mut runs: Vec<bool> = Vec::new();
+    for up in path.step_directions() {
+        if runs.last() != Some(&up) {
+            runs.push(up);
         }
     }
+    match runs.as_slice() {
+        [] | [true] => Some(RouteKind::Up),
+        [false] => Some(RouteKind::Down),
+        [true, false] | [false, true] => Some(RouteKind::OneTurn),
+        [true, false, true] => Some(RouteKind::TwoTurns),
+        _ => None,
+    }
+}
 
-    /// The directions the route turns by: each link's, but a pass through
-    /// a table of values, up into it and straight down out of it, is one
-    /// step up, as the link to a repeated column it stands for is one link
-    /// (`routes-in-any-direction.md`, point 2).
-    fn steps(&self) -> Vec<bool> {
-        let mut steps = Vec::with_capacity(self.up.len());
-        let mut at = 0;
-        while at < self.up.len() {
-            let through = self.up[at]
-                && self.into_values[at]
-                && self.up.get(at + 1) == Some(&false)
-                && self.links[at + 1].to.table == self.links[at].to.table;
-            steps.push(self.up[at]);
-            at += if through { 2 } else { 1 };
-        }
-        steps
+/// The tables `links`, walked from `start`, pass before the one they end
+/// at, `start` included.
+fn passed(start: &str, links: &[Link]) -> BTreeSet<String> {
+    let mut at = start.to_string();
+    let mut passed = BTreeSet::new();
+    for (link, up) in links.iter().zip(directions(start, links)) {
+        passed.insert(at.clone());
+        at = if up {
+            link.to.table.clone()
+        } else {
+            link.from.table.clone()
+        };
     }
-
-    /// How many steps the route takes, a pass through a table of values
-    /// counted as one.
-    fn steps_len(&self) -> usize {
-        self.steps().len()
-    }
-
-    /// The route's kind; none for a shape no kind holds.
-    fn kind(&self) -> Option<RouteKind> {
-        let mut runs: Vec<bool> = Vec::new();
-        for up in self.steps() {
-            if runs.last() != Some(&up) {
-                runs.push(up);
-            }
-        }
-        match runs.as_slice() {
-            [] | [true] => Some(RouteKind::Up),
-            [false] => Some(RouteKind::Down),
-            [true, false] | [false, true] => Some(RouteKind::OneTurn),
-            [true, false, true] => Some(RouteKind::TwoTurns),
-            _ => None,
-        }
-    }
-
-    /// The tables the route passes before the one it ends at, walked from
-    /// `start`, `start` included.
-    fn passed(&self, start: &str) -> BTreeSet<String> {
-        let mut at = start.to_string();
-        let mut passed = BTreeSet::new();
-        for (link, up) in self.links.iter().zip(&self.up) {
-            passed.insert(at.clone());
-            at = if *up {
-                link.to.table.clone()
-            } else {
-                link.from.table.clone()
-            };
-        }
-        passed
-    }
+    passed
 }
 
 /// Whether each of `links` is walked up, walked from `start`: a link
@@ -364,9 +339,9 @@ fn directions(start: &str, links: &[Link]) -> Vec<bool> {
     up
 }
 
-/// Every route of `links` from `start` to `goal`, each link walked up or
-/// down, no table twice, at most `most` long, of a shape a [`RouteKind`]
-/// holds. A link from `start` to itself is a route of its own where
+/// Every route of `links` from `start` to `goal`, as its links in the
+/// order walked, each walked up or down, no table twice, at most `most`
+/// steps long, of a shape a [`RouteKind`] holds. A link from `start` to itself is a route of its own where
 /// `start` is `goal`.
 fn walks(
     links: &[Link],
@@ -374,41 +349,33 @@ fn walks(
     goal: &str,
     most: usize,
     values: &BTreeSet<String>,
-) -> Vec<Route> {
+) -> Vec<Vec<Link>> {
     /// A search under way: what it searches, and what it holds so far.
     struct Search<'a> {
         links: &'a [Link],
         values: &'a BTreeSet<String>,
+        start: &'a str,
         goal: &'a str,
         most: usize,
         route: Vec<Link>,
-        up: Vec<bool>,
         seen: BTreeSet<String>,
-        found: Vec<Route>,
+        found: Vec<Vec<Link>>,
     }
     impl Search<'_> {
-        fn route(&self) -> Route {
-            Route {
-                links: self.route.clone(),
-                up: self.up.clone(),
-                into_values: self
-                    .route
-                    .iter()
-                    .map(|l| self.values.contains(&l.to.table))
-                    .collect(),
-            }
+        /// The path taken so far, to `at`.
+        fn taken(&self, at: &str) -> JoinPath {
+            path(self.start, at, &self.route, self.values)
         }
 
         fn walk(&mut self, at: &str) {
-            let taken = self.route();
-            if taken.steps_len() >= self.most {
+            if self.taken(at).steps_len() >= self.most {
                 return;
             }
             for link in self.links {
-                let (next, going_up) = if link.from.table == at {
-                    (link.to.table.clone(), true)
+                let next = if link.from.table == at {
+                    link.to.table.clone()
                 } else if link.to.table == at {
-                    (link.from.table.clone(), false)
+                    link.from.table.clone()
                 } else {
                     continue;
                 };
@@ -416,19 +383,15 @@ fn walks(
                     continue;
                 }
                 self.route.push(link.clone());
-                self.up.push(going_up);
-                let shaped = self.route().kind().is_some();
-                if shaped {
+                if kind(&self.taken(&next)).is_some() {
                     if next == self.goal {
-                        let found = self.route();
-                        self.found.push(found);
+                        self.found.push(self.route.clone());
                     } else if self.seen.insert(next.clone()) {
                         self.walk(&next);
                         self.seen.remove(&next);
                     }
                 }
                 self.route.pop();
-                self.up.pop();
             }
         }
     }
@@ -436,16 +399,16 @@ fn walks(
         return links
             .iter()
             .filter(|l| l.from.table == start && l.to.table == start)
-            .map(|link| Route::new(start, vec![link.clone()], values))
+            .map(|link| vec![link.clone()])
             .collect();
     }
     let mut search = Search {
         links,
         values,
+        start,
         goal,
         most,
         route: Vec::new(),
-        up: Vec::new(),
         seen: BTreeSet::from([start.to_string()]),
         found: Vec::new(),
     };
@@ -455,31 +418,33 @@ fn walks(
 
 /// The routes of the first kind any of `routes` is, in the order the rules
 /// that need no data choose among them.
-fn first_kind(routes: Vec<Route>) -> Vec<Route> {
-    let Some(kind) = routes.iter().filter_map(Route::kind).min() else {
+fn first_kind(routes: Vec<JoinPath>) -> Vec<JoinPath> {
+    let Some(first) = routes.iter().filter_map(kind).min() else {
         return Vec::new();
     };
-    let mut found: Vec<Route> = routes
+    let mut found: Vec<JoinPath> = routes
         .into_iter()
-        .filter(|r| r.kind() == Some(kind))
+        .filter(|r| kind(r) == Some(first))
         .collect();
     found.sort_by_cached_key(|route| {
         let steps: Vec<(String, bool)> = route
-            .links
+            .steps
             .iter()
-            .zip(&route.up)
-            .map(|(l, up)| (text(&l.from), !*up))
+            .map(|s| {
+                let column = s.link.child_columns.join(",");
+                (format!("{}.{column}", s.link.child), !s.up)
+            })
             .collect();
-        (route.steps_len(), role_links(&route.links), steps)
+        (route.steps_len(), role_links(route), steps)
     });
     found
 }
 
 /// How many links of `route` are role links: a column not named as the
 /// key it points to.
-fn role_links(route: &[Link]) -> usize {
+fn role_links(route: &JoinPath) -> usize {
     route
-        .iter()
-        .filter(|l| l.from.column != l.to.column)
+        .links()
+        .filter(|l| l.child_columns != l.parent_columns)
         .count()
 }

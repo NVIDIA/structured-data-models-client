@@ -300,6 +300,10 @@ fn resolve_here(
     let entity = parsed.query.entity_column();
     let planner = sdm_plan::Planner::new(schema, &column_ref(&entity)).map_err(halted)?;
     let joined = joined_definition(&planner).map_err(halted)?;
+    let routes = PlannedRoutes {
+        planner: &planner,
+        failed: std::cell::RefCell::new(None),
+    };
     let resolving = parser::Resolving {
         schema: &definition,
         joined: &joined,
@@ -319,9 +323,15 @@ fn resolve_here(
                 lifted: Vec::new(),
             })
             .collect(),
-        routes: &PlannedRoutes(&planner),
+        routes: &routes,
     };
-    let validated = match parser::resolve(parsed, resolving, mode, permits) {
+    let resolved = parser::resolve(parsed, resolving, mode, permits);
+    // A path the validator could not be given is the core's own fault,
+    // never a query's.
+    if let Some(error) = routes.failed.take() {
+        return Err(halted(error));
+    }
+    let validated = match resolved {
         parser::Resolved::Accepted(validated) => validated,
         parser::Resolved::Refused(response) => {
             return Ok(Validation::refused(
@@ -1069,14 +1079,29 @@ fn named_link(named: &parser::validator::links::NamedLink) -> Result<NamedLink, 
     })
 }
 
-/// The routes the validator asks for, as the planner finds them.
-struct PlannedRoutes<'p>(&'p sdm_plan::Planner);
+/// The routes the validator asks for, as the planner finds them; the
+/// first path whose link the validator could not be given, an internal
+/// error the run ends with.
+struct PlannedRoutes<'p> {
+    planner: &'p sdm_plan::Planner,
+    failed: std::cell::RefCell<Option<CoreError>>,
+}
 
 impl parser::Routes for PlannedRoutes<'_> {
     fn first(&self, start: &str, goal: &str) -> (Option<parser::schema::Link>, parser::Followed) {
-        let (path, followed) = self.0.first(start, goal);
-        // The planner's links are of one column, as the graph it searched.
-        let last = path.and_then(|p| p.links().last().and_then(|l| parser_link(l).ok()));
+        let (path, followed) = self.planner.first(start, goal);
+        // The planner's links are of one column, as the graph it searched;
+        // one that is not is kept as the core's fault, never read as no
+        // route.
+        let last = path
+            .and_then(|p| p.links().last().cloned())
+            .and_then(|link| match parser_link(&link) {
+                Ok(link) => Some(link),
+                Err(error) => {
+                    self.failed.borrow_mut().get_or_insert(error);
+                    None
+                }
+            });
         let followed = match followed {
             Followed::Unnamed => parser::Followed::Unnamed,
             Followed::Named => parser::Followed::Named,
@@ -1087,7 +1112,7 @@ impl parser::Routes for PlannedRoutes<'_> {
     }
 
     fn up_path(&self, start: &str, goal: &str) -> Vec<String> {
-        self.0.up_path(start, goal)
+        self.planner.up_path(start, goal)
     }
 
     fn most_links(&self) -> usize {

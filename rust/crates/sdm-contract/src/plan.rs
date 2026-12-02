@@ -161,10 +161,16 @@ impl JoinPath {
     /// How many steps the path takes, a pass through a table of values, up
     /// into it and straight down out of it, counted as one.
     pub fn steps_len(&self) -> usize {
-        let mut steps = 0;
+        self.step_directions().len()
+    }
+
+    /// Whether each step of the path is walked up, a pass through a table
+    /// of values, up into it and straight down out of it, one step up.
+    pub fn step_directions(&self) -> Vec<bool> {
+        let mut steps = Vec::with_capacity(self.steps.len());
         let mut at = 0;
         while at < self.steps.len() {
-            steps += 1;
+            steps.push(self.steps[at].up);
             at += if self.steps[at].through_values { 2 } else { 1 };
         }
         steps

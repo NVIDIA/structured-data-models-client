@@ -65,9 +65,9 @@ PARSER = 'sdm-pql'
 ALLOWED: dict[str, frozenset[str]] = {
     'sdm-contract': frozenset(),
     'sdm-pql': frozenset(),
-    # The plan reads the schema's graph and nothing else: no data layer, no
-    # SQL, no parser.
-    'sdm-plan': frozenset({'sdm-schema', 'sdm-contract'}),
+    # The plan reads the contract's schema graph and nothing else: no
+    # schema crate, no data layer, no SQL, no parser.
+    'sdm-plan': frozenset({'sdm-contract'}),
     'sdm-wire': frozenset({'sdm-contract'}),
     'sdm-schema': frozenset({'sdm-contract'}),
     'sdm-data': frozenset({'sdm-contract'}),

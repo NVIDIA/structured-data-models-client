@@ -413,6 +413,8 @@ async fn run(
                 link_entity: call.task.link_target_table.as_deref(),
                 asker: &asker,
                 graph: &graph,
+                // The graph of the caller's own tables: no table of values.
+                values: &std::collections::BTreeSet::new(),
                 times: &times,
                 anchors: &anchors,
                 nulls,

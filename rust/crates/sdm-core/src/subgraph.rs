@@ -125,6 +125,8 @@ pub(crate) struct Walk<'a> {
     pub link_entity: Option<&'a str>,
     pub asker: &'a Asker,
     pub graph: &'a Graph,
+    /// The tables of values the run added to the graph, by name.
+    pub values: &'a BTreeSet<String>,
     pub times: &'a Times,
     /// Each example's anchor time, nanoseconds.
     pub anchors: &'a [i64],
@@ -722,7 +724,7 @@ impl Walk<'_> {
             // as the entity's is: its size feature is counted by it.
             let entity = table.name == self.entity.name
                 || self.link_entity == Some(table.name.as_str())
-                || sdm_contract::names::is_value_table(&table.name);
+                || self.values.contains(&table.name);
             let features = features(self.graph, table, self.excluded);
             let mut sent: BTreeSet<String> = features.iter().map(|(n, _)| n.clone()).collect();
             if entity && let Some(key) = &table.primary_key {

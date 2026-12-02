@@ -2701,15 +2701,18 @@ fn names<'a>(names: impl IntoIterator<Item = &'a str>) -> Detail {
 /// them after it gathers, each a code and fields the host words: the
 /// schema's tables the request does not carry, those no edge of the graph
 /// the request was built over connects to the entity table apart from those
-/// linked and reached by no row (`_warn_of_tables_left_out`). The graph, not
+/// linked and reached by no row (`_warn_of_tables_left_out`), less the
+/// tables of values the run added, `values`. The graph, not
 /// the schema's links, since the entity can be a table the run added, a
 /// table of a column's values, linked only there; the columns left out because the
 /// model does not read them, `unread` ([`warn_of_unread_columns`]); and the
 /// context examples that answered the question, taken out
 /// (`_drop_context_that_answers_the_question`).
+#[allow(clippy::too_many_arguments, reason = "each a part of what is noticed")]
 fn notices(
     asker: &Asker,
     graph: &Graph,
+    values: &BTreeSet<String>,
     asked: &Asked,
     sent: &BTreeSet<String>,
     unread: &[(String, String)],
@@ -2722,7 +2725,7 @@ fn notices(
         .tables
         .iter()
         .map(|t| t.name.as_str())
-        .filter(|n| !names::is_value_table(n) && !sent.contains(*n))
+        .filter(|n| !values.contains(*n) && !sent.contains(*n))
         .collect();
     missing.sort_unstable();
     // The tables a path of edges connects to the entity table, read in
@@ -3335,6 +3338,9 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // itself; any other source's rows are read and grouped here.
     let pushdown = frames.is_none() && asker.capabilities()?.grouped_relations;
     let grouped = values::add(&mut graph, &value_tables, pushdown)?;
+    // The tables of values the run added, by name: the graph's tables the
+    // caller never named.
+    let value_names: BTreeSet<String> = value_tables.iter().map(|t| t.name.clone()).collect();
     // The member filter of the link the entity names, written as a mask
     // the provider reads, where it can be.
     let link_pushed = match &validated.link {
@@ -4407,6 +4413,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
                 },
                 asker,
                 graph: &graph,
+                values: &value_names,
                 times: &read_times,
                 anchors: &anchors,
                 nulls,
@@ -4531,6 +4538,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     notices(
         asker,
         &graph,
+        &value_names,
         &asked,
         &sent,
         &unread,
