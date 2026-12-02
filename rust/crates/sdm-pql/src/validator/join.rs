@@ -11,7 +11,7 @@ use crate::ast::{self, Kind, NodeRef};
 use crate::codes;
 use crate::query::ParsedQuery;
 use crate::response::{Span, ValidationError, ValidationResponse};
-use crate::schema::{ColumnKey, Link, SchemaDefinition};
+use crate::schema::{ColumnKey, ColumnKeyGroup, Link, SchemaDefinition};
 
 /// A join could not be built: the merge of two windows overflowed, which
 /// Python raises rather than reports.
@@ -28,6 +28,8 @@ const MOST_LINKS: usize = 6;
 
 pub struct JoinValidator<'a> {
     pub schema: &'a SchemaDefinition,
+    /// The schema's links as groups of linked columns, read once.
+    groups: Vec<ColumnKeyGroup>,
     /// The link the entity names, if it names one
     /// ([`super::links`]): an aggregation reaching the table it points
     /// at follows it last.
@@ -57,6 +59,7 @@ impl<'a> JoinValidator<'a> {
     pub fn with_link(schema: &'a SchemaDefinition, named: Option<Link>) -> Self {
         JoinValidator {
             schema,
+            groups: schema.col_groups(),
             named,
             target_filter_example: None,
             entity_filter_tables: BTreeSet::new(),
@@ -141,7 +144,7 @@ impl<'a> JoinValidator<'a> {
     /// parent, from one table to another.
     fn route_between(&self, start: &str, goal: &str) -> Vec<String> {
         let mut points_at: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for group in &self.schema.col_groups() {
+        for group in &self.groups {
             let tables: BTreeSet<String> =
                 group.columns.iter().map(|c| c.table_name.clone()).collect();
             let parents: Vec<&String> = tables
@@ -191,7 +194,7 @@ impl<'a> JoinValidator<'a> {
     fn links(&self, start: &str, goal: &str) -> Vec<Link> {
         let pkey_of = |t: &str| self.schema.table(t).and_then(|d| d.pkey.clone());
         let mut links: Vec<Link> = Vec::new();
-        for group in &self.schema.col_groups() {
+        for group in &self.groups {
             let parents: Vec<ColumnKey> = group
                 .columns
                 .iter()
@@ -358,7 +361,7 @@ impl<'a> JoinValidator<'a> {
         let pkey_of = |t: &str| self.schema.table(t).and_then(|d| d.pkey.clone());
         let pkey_of_pkey_table = pkey_of(pkey_table);
         let pkey_of_fkey_table = pkey_of(fkey_table);
-        for group in &self.schema.col_groups() {
+        for group in &self.groups {
             let in_group = |t: &str, k: &Option<String>| {
                 k.as_ref()
                     .is_some_and(|k| group.columns.contains(&ColumnKey::new(t, k)))
