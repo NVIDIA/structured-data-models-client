@@ -1576,6 +1576,31 @@ mod tests {
     }
 
     #[test]
+    fn a_runs_error_and_warning_name_tables_of_values_as_the_callers_columns() {
+        // Registered in the CHANGELOG: run errors and warnings name a table
+        // of values as the column whose values it holds, as the query's
+        // diagnostics already did.
+        let values = sdm_contract::names::value_table("customers", "city");
+        let mut run = Run::new(move |asker| async move {
+            asker.warn(sdm_contract::CoreWarning::new(
+                sdm_contract::Sentence::SessionCleanup,
+                format!("a warning about {values}"),
+            ));
+            Err(sdm_contract::CoreError::new(
+                sdm_contract::Sentence::SchemaLinkUnread,
+                format!("an error about {values}"),
+            ))
+        });
+        let err = run.next().unwrap_err();
+        assert_eq!(err.message, "an error about values of customers.city");
+        let warnings = run.take_warnings();
+        assert_eq!(
+            warnings[0].message,
+            "a warning about values of customers.city"
+        );
+    }
+
+    #[test]
     fn running_out_of_reply_ids_is_an_internal_error() {
         let mut run = Run::new(|asker| async move {
             let plan = FetchPlan {

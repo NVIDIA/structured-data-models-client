@@ -1727,6 +1727,26 @@ mod tests {
     use sdm_contract::facts::PlatformFacts;
     use sdm_engine::time::UnknownZone;
 
+    #[test]
+    fn a_diagnostic_names_a_folded_key_by_its_columns() {
+        // Registered in the CHANGELOG: the query's diagnostics name a key
+        // of several columns by its columns, as run errors already did.
+        let key = names::folded_key(&["a".into(), "b".into()]);
+        let response = parser::ValidationResponse {
+            errors: vec![parser::ValidationError::new(
+                "title",
+                format!("a message about t.{key}"),
+                "PQL_SCHEMA_UNKNOWN_COLUMN",
+                None,
+            )],
+            ..Default::default()
+        };
+        assert_eq!(
+            diagnostics(&response)[0].message,
+            "a message about t.(a, b)"
+        );
+    }
+
     /// Zones that hold only New York, from `jiff`'s bundled database.
     struct NewYork;
 

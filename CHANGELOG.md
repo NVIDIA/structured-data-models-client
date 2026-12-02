@@ -9,6 +9,9 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **Messages name the core's hidden tables and keys the same way everywhere.**
+  A request's errors and warnings now name a table of a column's values as that column, `values of t.c`, as the query's diagnostics already did, and the query's diagnostics now name a key of several columns by its columns, `t.(a, b)`, as a request's errors already did.
+  Before, each showed the internal name.
 - **Every name starting with `__kumo_` is refused, tables and keys of several columns included.**
   A column named as the hidden column a key of several columns is folded into, such as `__kumo_key_61_62` for a key `(a, b)`, was taken for that hidden column: the request keyed its table by the caller's own values instead of the key's columns, without a word.
   Such a column, and a table named with the prefix, is now refused with the existing `reserved_name` refusal, which names it as written.
