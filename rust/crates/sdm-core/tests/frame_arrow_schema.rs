@@ -266,6 +266,7 @@ fn frame_float32_survives_description_assembly_and_edits_without_changing_source
         primary_keys: BTreeMap::new(),
         time_columns: BTreeMap::new(),
         relationships: Some(vec![]),
+        observed: BTreeMap::new(),
     };
     let mut assembled = run(
         Operation::AssembleFrameSchema(DirectInput {

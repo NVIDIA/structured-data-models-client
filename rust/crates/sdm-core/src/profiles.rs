@@ -202,6 +202,7 @@ pub fn check_parsed_capabilities(temporal_target: bool, profile: &Profile) -> Ve
             ),
             severity: Severity::Error,
             span: None,
+            remedy: None,
         }];
     }
     Vec::new()
@@ -222,6 +223,7 @@ pub fn check_capabilities(query: &QueryFeatures, profile: &Profile) -> Vec<PqlDi
             message,
             severity: Severity::Error,
             span: query.target_span,
+            remedy: None,
         });
     };
     if !can.multiple_tables && query.tables.len() > 1 {

@@ -165,6 +165,37 @@ def test_historical_schema_preserves_declarations_and_edits(name: str) -> None:
     assert_saved_schema(pickle.loads(pickle.dumps(loaded)), name)
 
 
+@pytest.mark.parametrize('name', ('two-tables', 'edited'))
+def test_a_historical_schema_answers_a_query_as_a_rebuilt_one(
+    name: str,
+) -> None:
+    r"""A schema pickled before the core made a schema's edits validates and
+    materializes a query, and gathers what the same schema built now
+    gathers."""
+    from sdm_client import PredictiveQuery, Schema
+
+    loaded = pickle.loads((PICKLES / f'{name}.pkl').read_bytes())
+    rebuilt = Schema(dict(loaded.tables), list(loaded.relationships))
+    query = (
+        'PREDICT users.score FOR EACH users.age'
+        if name == 'edited'
+        else 'PREDICT COUNT(orders.*, 0, 2, days) FOR EACH users.user_id'
+    )
+
+    users = loaded['users']
+    indices = list(users.data[users.primary_key].iloc[:2])
+
+    def gathered(schema: Any) -> Any:
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            request = PredictiveQuery(query, schema).materialize(
+                indices=indices, anchor_time=pd.Timestamp('2024-01-08')
+            )
+        return request._payloads
+
+    assert gathered(loaded) == gathered(rebuilt)
+
+
 def _described_on_the_core(schema: Any) -> bool:
     from sdm_client.schema import _described_on_the_core as described
 

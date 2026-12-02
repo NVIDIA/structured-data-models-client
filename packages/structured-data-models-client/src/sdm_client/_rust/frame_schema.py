@@ -14,6 +14,7 @@ from sdm_client._rust import (
     direct,
     direct_admission,
     direct_schema,
+    errors,
     spec,
 )
 
@@ -25,7 +26,10 @@ def key_count(frame: Any, names: Sequence[str]) -> dict[str, Any]:
     shows."""
     from sdm_client.schema import _key_quality
 
-    quality = _key_quality(frame, names)
+    return _counted(frame, names, _key_quality(frame, names))
+
+
+def _counted(frame: Any, names: Sequence[str], quality: Any) -> dict[str, Any]:
     return {
         'rows': len(frame),
         'missing': quality.nulls,
@@ -65,6 +69,61 @@ def _example(frame: Any, names: Sequence[str], example: Any) -> Any:
         # then counts the repeats without showing one.
         return None
     return written
+
+
+def _observed(
+    built: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """What the core's advice on a schema of frames reads of their rows, and
+    the values its words show as Python holds them.
+
+    Each column another table also holds is counted as a key of one column,
+    and each text column is asked whether its every value reads as a date.
+    The core decides which advice applies; the date conversion that works
+    and a repeated value are shown as pandas reads them.
+    """
+    from sdm_client.core import dates
+    from sdm_client.schema import _key_quality
+
+    holders: dict[Any, int] = {}
+    for table in built.values():
+        for column in table.columns:
+            holders[column] = holders.get(column, 0) + 1
+    observed: dict[str, Any] = {}
+    conversions: dict[tuple[str, str], str] = {}
+    examples: dict[tuple[str, str], Any] = {}
+    for name, table in built.items():
+        frame = table.data
+        if frame is None or frame.empty:
+            continue
+        shared = {}
+        for column in table.columns:
+            if holders[column] < 2:
+                continue
+            quality = _key_quality(frame, (column,))
+            shared[column] = _counted(frame, (column,), quality)
+            examples[(name, column)] = quality.example
+        dated = []
+        for column, meta in table.columns.items():
+            if meta.dtype != 'string':
+                continue
+            present = frame[column].dropna()
+            if not dates.looks_unambiguous(present):
+                continue
+            how = dates.conversion_that_works(present)
+            if how is None:
+                continue
+            dated.append(column)
+            conversions[(name, column)] = str(how)
+        observed[name] = {'shared': shared, 'dates_as_text': dated}
+    return observed, {
+        'direct_date_arguments': lambda fields: conversions[
+            (fields['table'], fields['column'])
+        ],
+        'frame_key_example': lambda fields: examples[
+            (fields['table'], fields['column'])
+        ],
+    }
 
 
 def infer_tables(tables: Any) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -130,22 +189,25 @@ def assemble(
         ):
             continue
         counts[name] = key_count(frame, names)
-    description = direct._call(
-        'assemble_frame_schema',
-        {
-            'schema': held,
-            'times': times,
-            'key_counts': counts,
-            'primary_keys': {
-                name: encoded for name, (encoded, _) in keys.items()
+    observed, held_values = _observed(built)
+    with errors.holding(**held_values):
+        description = direct._call(
+            'assemble_frame_schema',
+            {
+                'schema': held,
+                'times': times,
+                'key_counts': counts,
+                'primary_keys': {
+                    name: encoded for name, (encoded, _) in keys.items()
+                },
+                'time_columns': {
+                    name: codec.given_name_or_none(value)
+                    for name, value in (time_columns or {}).items()
+                },
+                'relationships': links,
+                'observed': observed,
             },
-            'time_columns': {
-                name: codec.given_name_or_none(value)
-                for name, value in (time_columns or {}).items()
-            },
-            'relationships': links,
-        },
-    )
+        )
     result = cls.__new__(cls)
     rebound = {}
     for definition in description['tables']:
@@ -248,23 +310,5 @@ def from_data(
         time_columns=time_columns,
         relationships=relationships,
     )
-    # Advice sees the final schema, after explicit key/time/link overrides.
-    # Native date parsing and user-facing remedies stay in the host.
-    from sdm_client.schema import (
-        _warn_dates_stored_as_text,
-        _warn_one_key_name_keys_several_tables,
-        _warn_repeats_cost_the_table_its_key,
-        _warn_table_cannot_be_linked_to,
-    )
-
-    dates = {
-        name: named
-        for name, table in result.tables.items()
-        if (named := _warn_dates_stored_as_text(table)) is not None
-    }
-    if relationships is None:
-        spoken_for = _warn_repeats_cost_the_table_its_key(result.tables)
-        _warn_table_cannot_be_linked_to(result.tables, dates, spoken_for)
-        _warn_one_key_name_keys_several_tables(result.tables)
     direct_schema.categorical_advice(result, direct._native_calls)
     return result

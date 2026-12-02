@@ -45,26 +45,27 @@ from sdm_client._rust.codec import spelled as _spelled
 
 
 def _schema_holding(table: Any) -> tuple[Any, str] | None:
-    r"""The core-built schema holding ``table``, and the name it holds it
-    under; ``None`` for a table no core-built schema holds."""
+    r"""The schema holding ``table``, and the name it holds it under: a
+    schema of ``table`` alone where none holds it, and ``None`` for a table
+    still being built, which holds no columns yet."""
     from sdm_client.schema import Schema, Table, _edits_on_the_core
 
     schema = getattr(table, '_schema', None)
-    if schema is None and hasattr(table, 'columns'):
-        # A temporary view owns no object. The table keeps its identity and owner.
-        schema = Schema.__new__(Schema)
-        object.__setattr__(schema, '_tables', {table.name: table})
-        object.__setattr__(schema, 'relationships', [])
-        object.__setattr__(schema, '_transient_edit', True)
-        if isinstance(table, Table):
-            object.__setattr__(schema, '_core_origin', 'frames')
-        return schema, table.name
-    if not _edits_on_the_core(schema):
+    if _edits_on_the_core(schema):
+        for name, held in vars(schema).get('_tables', {}).items():
+            if held is table:
+                return schema, name
+    if not hasattr(table, 'columns'):
         return None
-    for name, held in vars(schema).get('_tables', {}).items():
-        if held is table:
-            return schema, name
-    return None
+    # A table no schema holds is edited on its own. A temporary view owns no
+    # object: the table keeps its identity and owner.
+    schema = Schema.__new__(Schema)
+    object.__setattr__(schema, '_tables', {table.name: table})
+    object.__setattr__(schema, 'relationships', [])
+    object.__setattr__(schema, '_transient_edit', True)
+    if isinstance(table, Table):
+        object.__setattr__(schema, '_core_origin', 'frames')
+    return schema, table.name
 
 
 def check_column(column: Any, stype: Any, *, validate_stype: bool) -> None:
@@ -300,15 +301,13 @@ def leave_out(table: Any, column_name: Any) -> bool:
     return True
 
 
-def relationships(schema: Any, links: Any, into: Any = None) -> bool:
+def relationships(schema: Any, links: Any, into: Any = None) -> None:
     r"""``schema.relationships = links``, or its list edited to ``links``
-    (``into``, the list), made on the core when ``schema`` is core-built;
-    whether it was. Each relationship the answer holds is the caller's own
-    object where the caller gave one equal to it."""
-    from sdm_client.schema import Relationship, _edits_on_the_core, _Links
+    (``into``, the list), made on the core. Each relationship the answer
+    holds is the caller's own object where the caller gave one equal to
+    it."""
+    from sdm_client.schema import Relationship, _Links
 
-    if not _edits_on_the_core(schema):
-        return False
     given = list(links)
     answer = _made(
         schema,
@@ -328,4 +327,3 @@ def relationships(schema: Any, links: Any, into: Any = None) -> bool:
     else:
         list.clear(into)
         list.extend(into, settled)
-    return True

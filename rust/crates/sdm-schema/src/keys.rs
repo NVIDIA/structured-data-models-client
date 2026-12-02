@@ -77,7 +77,7 @@ fn number(n: u64) -> Detail {
 /// A repeated value as a field: a key of one column's scalar, a key of
 /// several's list of them, in the key's order (the reference shows a
 /// tuple); null where none was read.
-fn shown(example: &Option<Vec<Scalar>>) -> Detail {
+pub(crate) fn shown(example: &Option<Vec<Scalar>>) -> Detail {
     match example.as_deref() {
         Some([one]) => Detail::Scalar(one.clone()),
         Some(parts) if !parts.is_empty() => Detail::List(parts.to_vec()),

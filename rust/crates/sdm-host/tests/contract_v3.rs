@@ -326,6 +326,7 @@ fn diagnostics_of(pad: usize) -> OperationResult {
                 ),
                 severity: Severity::Error,
                 span: None,
+                remedy: None,
             })
             .collect(),
         query: None,

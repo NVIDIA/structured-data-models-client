@@ -585,3 +585,36 @@ def test_a_condition_mixing_the_linking_table_and_the_entity_is_lifted():
     ]
     assert len(at_anchor) < len(ADDRESS_IDS), 'the condition kept every address'
     assert labels.label.tolist() == expected(labels, SHIP_TO)
+
+
+def test_a_refused_ambiguous_link_says_how_to_keep_one_in_this_schema():
+    r"""A static target reached through two foreign keys is refused, and the
+    refusal names the two columns of the caller's own schema and the edit
+    that keeps one of them."""
+    from sdm_client import StructuredDataError
+
+    users = pd.DataFrame({'user_id': [1, 2, 3], 'age': [5.0, 6.0, 7.0]})
+    orders = pd.DataFrame(
+        {'oid': [1, 2, 3], 'buyer': [1, 2, 3], 'seller': [2, 3, 1]}
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        schema = Schema.from_data(
+            {'users': users, 'orders': orders},
+            primary_keys={'users': 'user_id', 'orders': 'oid'},
+            relationships=[
+                Relationship('orders', 'seller', 'users', 'user_id'),
+                Relationship('orders', 'buyer', 'users', 'user_id'),
+            ],
+        )
+    with pytest.raises(StructuredDataError) as refused:
+        PredictiveQuery(
+            'PREDICT users.age FOR EACH orders.oid', schema
+        ).materialize(indices=[1], model=KumoRelational())
+    assert str(refused.value).endswith(
+        " In this schema 'orders' reaches 'users' through 'buyer', 'seller';"
+        " to keep 'buyer', schema.relationships = [link for link in"
+        " schema.relationships if not (link.source_table == 'orders' and"
+        " link.target_table == 'users' and link.source_column in"
+        " ['seller'])]."
+    )

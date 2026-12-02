@@ -22,10 +22,6 @@ def forbid_legacy(monkeypatch):
 
     for method in ('_check_stype', '_check_supports_dtype'):
         monkeypatch.setattr(Column, method, fail)
-    for method in ('_check_key', '_adopt_key', '_check_time_column'):
-        monkeypatch.setattr(Table, method, fail)
-        monkeypatch.setattr(SourceTable, method, fail)
-    monkeypatch.setattr(Schema, '_check_relationships', fail)
 
 
 def frame_table():
@@ -172,7 +168,6 @@ def test_source_schema_declarations_and_missing_dtype(
     def fail(*args, **kwargs):
         raise AssertionError('declared source schema reached legacy policy')
 
-    monkeypatch.setattr(Schema, '_settle', fail)
     monkeypatch.setattr(Schema, '_mark_key_columns', fail)
     with duckdb.connect() as connection:
         source = DuckDBSource(connection)

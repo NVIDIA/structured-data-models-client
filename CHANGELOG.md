@@ -98,6 +98,11 @@ these packages. The three Python distributions share one version.
 - **One view of the schema's tables, keys and links inside the core.**
   The core now builds the schema a query is checked against itself, from the schema the client already sends, in one place for Python and Java.
   A primary key given as a one-column tuple, `primary_key=('id',)`, is now checked as the single key `'id'`, as Java and described schemas already were.
+- **The core makes every schema's checks and warnings.**
+  Naming a key or a time column, and every edit of a schema's relationships, are checked by the core for every schema, including one pickled by an earlier client: such a schema now refuses a bad edit in the core's words, as a schema built today does.
+  The advice `Schema.from_data` gives as it infers a schema of frames now comes from the core, in the same words and order: a text column holding dates, a key declined for its repeats, a table nothing can link to, and a key name several tables share.
+  The Java client's `Schema.fromData` now gives the last three of these too, in its own words; it does not read text columns as dates, so it does not give the first.
+  The advice on a query refused for an ambiguous link, naming the edit that keeps one of the links, now comes from the core too, in the same words.
 
 ### Fixed
 

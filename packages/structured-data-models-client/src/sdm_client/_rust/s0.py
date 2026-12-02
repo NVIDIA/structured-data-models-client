@@ -37,8 +37,10 @@ def _profile(profile: str) -> dict[str, Any]:
 
 def validate(
     text: str, schema: dict[str, Any], profile: str
-) -> tuple[bool, list[str], list[dict[str, Any]], QueryFacts | None]:
-    """Return validity, diagnostics, deferred warnings and resolved query facts.
+) -> tuple[bool, list[str], list[dict[str, Any]], QueryFacts | None, str]:
+    """Return validity, diagnostics, deferred warnings, resolved query facts,
+    and the core's remedy of a refusal in this client's words (`` <words>``,
+    or empty where it gives none).
 
     Query text and schema travel as attachments rather than control messages.
     """
@@ -70,9 +72,23 @@ def validate(
         # A refused query has no later result on which to emit warnings.
         errors.warn_held(kept)
         kept = []
-    reasons = [
-        diagnostic.message
+    refusals = [
+        diagnostic
         for diagnostic in result.diagnostics
         if diagnostic.severity == 'error'
     ]
-    return result.accepted, reasons, kept, result.query
+    remedy = next(
+        (
+            f' {errors.said(diagnostic.remedy)}'
+            for diagnostic in refusals
+            if diagnostic.remedy is not None
+        ),
+        '',
+    )
+    return (
+        result.accepted,
+        [diagnostic.message for diagnostic in refusals],
+        kept,
+        result.query,
+        remedy,
+    )

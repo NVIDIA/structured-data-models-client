@@ -413,6 +413,7 @@ pub fn messages() -> Vec<ControlMessage> {
                         end_row: 1,
                         end_col: 17,
                     }),
+                    remedy: None,
                 }],
                 query: None,
             }),

@@ -35,8 +35,6 @@ def forbid_legacy(monkeypatch):
 
     monkeypatch.setattr(Column, '_check_stype', old)
     monkeypatch.setattr(Column, '_check_supports_dtype', old)
-    monkeypatch.setattr(Schema, '_settle', old)
-    monkeypatch.setattr(Schema, '_check_relationships', old)
 
 
 def test_frame_type_edit_uses_core_and_invalid_edit_is_atomic(monkeypatch):

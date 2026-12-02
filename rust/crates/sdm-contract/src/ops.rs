@@ -637,6 +637,20 @@ pub struct PqlDiagnostic {
     pub message: String,
     pub severity: Severity,
     pub span: Option<Span>,
+    /// How to resolve the refusal in the caller's schema, where the core can
+    /// say: a note ([`crate::Code::Note`]) each host words. Left out, none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remedy: Option<PqlRemedy>,
+}
+
+/// A remedy of a query's refusal: its sentence, a note's, and the fields its
+/// template names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PqlRemedy {
+    pub sentence: crate::Sentence,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, crate::Detail>,
 }
 
 #[derive(

@@ -119,6 +119,7 @@ fn done_with_message_of(size: usize) -> ControlMessage {
                 message: "m".repeat(size),
                 severity: Severity::Error,
                 span: None,
+                remedy: None,
             }],
             query: None,
         }),

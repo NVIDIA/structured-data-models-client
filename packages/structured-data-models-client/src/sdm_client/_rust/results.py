@@ -265,6 +265,9 @@ class Diagnostic:
     code: str
     message: str
     severity: str
+    #: How to resolve the refusal in the caller's schema, as a note the
+    #: core words (its ``sentence`` and ``fields``); none where it cannot.
+    remedy: Mapping[str, Any] | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -280,13 +283,20 @@ def _validated(read: dict[str, Any]) -> Validated:
     diagnostics = []
     for each in _list(read['diagnostics'], 'diagnostics'):
         found = _fields(
-            each, 'a diagnostic', ('code', 'message', 'severity'), ('span',)
+            each,
+            'a diagnostic',
+            ('code', 'message', 'severity'),
+            ('span', 'remedy'),
         )
+        remedy = found['remedy']
+        if remedy is not None and not isinstance(remedy, Mapping):
+            raise CodecError('remedy is not an object')
         diagnostics.append(
             Diagnostic(
                 code=_text(found['code'], 'code'),
                 message=_text(found['message'], 'message'),
                 severity=_text(found['severity'], 'severity'),
+                remedy=remedy,
             )
         )
     return Validated(

@@ -89,6 +89,10 @@ public final class Schema {
     return RelBench.load(name, options);
   }
 
+  /** The values a frame schema's advice shows as this host holds them: a repeated key value. */
+  private static final Host.Call FRAME_ADVICE =
+      new Host.Call(null, null, Map.of("frame_key_example", fields -> fields.get("example")));
+
   /** Describe named in-memory Arrow tables, taking owned snapshots before returning. */
   public static Schema fromData(Map<String, org.apache.arrow.vector.table.Table> tables) {
     Objects.requireNonNull(tables, "tables");
@@ -107,7 +111,7 @@ public final class Schema {
     }
     Map<String, Object> operation = Map.of("op", "describe_frame_tables", "names", 1, "tables", ids);
     try (Host.Finished finished = com.nvidia.sdm.internal.ArrowFrames.run(operation,
-        Map.of(1, Host.attachment(new ArrayList<>(data.keySet()))), imports, Host.Call.none())) {
+        Map.of(1, Host.attachment(new ArrayList<>(data.keySet()))), imports, FRAME_ADVICE)) {
       Schema schema = held(com.nvidia.sdm.internal.ArrowTabular.value(finished), null);
       schema.data = java.util.Collections.unmodifiableMap(data);
       return schema;
@@ -358,7 +362,7 @@ public final class Schema {
       }
       try (Host.Finished finished = com.nvidia.sdm.internal.ArrowFrames.run(
           Map.of("op", "describe_frame_tables", "names", 1, "tables", ids),
-          Map.of(1, Host.attachment(names)), imports, Host.Call.none())) {
+          Map.of(1, Host.attachment(names)), imports, FRAME_ADVICE)) {
         candidate = held(com.nvidia.sdm.internal.ArrowTabular.value(finished), null);
       }
     }

@@ -198,6 +198,8 @@ advice! {
     ChooseStatistic = "choose_statistic", [];
     ClearTimeColumn = "clear_time_column", ["table"];
     ContextSamples = "context_samples", ["context_rows_fast"];
+    DeclareRelationship = "declare_relationship", ["table", "key"];
+    DropDuplicates = "drop_duplicates", ["column"];
     EmptyRequest = "empty_request", [];
     GiveAHop = "give_a_hop", [];
     KeepOneLink = "keep_one_link", ["source_table", "target_table", "others"];
@@ -634,6 +636,24 @@ pub fn template(sentence: Sentence) -> Template {
         ),
         S::KeyDeclined => said(
             r#"{table}.{column} is named like a key and another table names it too, but {repeats:,} of {rows:,} rows repeat a value already used, e.g. {example!p}, so it does not identify a row and {table!r} gets no primary key. Nothing can link to a table without one: every relationship pointing at {table!r} is dropped, so nothing is gathered through it, and a question about another table reaches it only where {table!r} names that table itself. Keep one row per {column!r} in the source, or name a column that does identify a row with {advice:name_primary_key(table)}."#,
+        ),
+        S::KeyDeclinedFrame => said(
+            r#"{table}.{column} is named like a key and another table names it too, but {repeats:,} of {rows:,} rows repeat a value already used, e.g. {host.frame_key_example!r}, so it does not identify a row and {table!r} gets no primary key. Nothing can link to a table without one: every relationship pointing at {table!r} is dropped, so nothing is gathered through it, and a question about another table reaches it only where {table!r} names that table itself. Keep one row per {column!r}: {advice:drop_duplicates(column)}, and infer again, or name a column that does identify a row with {advice:name_primary_key(table)}."#,
+        ),
+        S::TableUnlinkable => said(
+            r#"{table!r} has no primary key, and nothing can link to a table without one: every relationship pointing at {table!r} is dropped, so nothing is gathered through it, and a question about another table reaches it only where {table!r} names that table itself. {column!r} identifies every row of {table!r} and is named by another table too, which makes it either a key or a foreign key that happens not to repeat in the rows read. If it identifies {table!r}, say so with {advice:set_primary_key(table, column)}; if it instead names the rows of the table it is shared with, that table is the one that needs the key."#,
+        ),
+        S::TableUnlinkableColumns => said(
+            r#"{table!r} has no primary key, and nothing can link to a table without one: every relationship pointing at {table!r} is dropped, so nothing is gathered through it, and a question about another table reaches it only where {table!r} names that table itself. {columns!l} identify every row of {table!r} and are named by another table too, which makes each of them either a key or a foreign key that happens not to repeat in the rows read. If one of them identifies {table!r}, say so with {advice:name_primary_key(table)}; if they instead name the rows of the table they are shared with, that table is the one that needs the key."#,
+        ),
+        S::TableUnlinkableShared => said(
+            r#"{table!r} has no primary key, and nothing can link to a table without one: every relationship pointing at {table!r} is dropped, so nothing is gathered through it, and a question about another table reaches it only where {table!r} names that table itself. {column!r} identifies every row of {table!r} and is named by other tables too, which makes it either a key or a foreign key that happens not to repeat in the rows read. If it identifies {table!r}, say so with {advice:set_primary_key(table, column)}; if it instead names the rows of the tables it is shared with, those tables are the ones that need the key."#,
+        ),
+        S::TableUnlinkableColumnsShared => said(
+            r#"{table!r} has no primary key, and nothing can link to a table without one: every relationship pointing at {table!r} is dropped, so nothing is gathered through it, and a question about another table reaches it only where {table!r} names that table itself. {columns!l} identify every row of {table!r} and are named by other tables too, which makes each of them either a key or a foreign key that happens not to repeat in the rows read. If one of them identifies {table!r}, say so with {advice:name_primary_key(table)}; if they instead name the rows of the tables they are shared with, those tables are the ones that need the key."#,
+        ),
+        S::KeyNameShared => said(
+            r#"{key!r} is the primary key of {tables!l}, so a column named {key!r} identifies a row in each of them and names a parent in none. No relationship is inferred through an ambiguous name, so nothing can point at any of those tables: none of them is gathered as another table's related rows, and a question about one of them is answered from that table alone. Say what the graph is: {advice:declare_relationship(table, key)}, or give each table a key of its own name, so that the column naming it can be matched to it."#,
         ),
         S::TimeColumnsTakenEarliest => grouped(
             r#"{table}.{column} was taken as the time column because its values start earliest of {among!l}. If another says when a row became true, name it: {advice:name_time_column(table, other)}. If none does, clear it: {advice:clear_time_column(table)}."#,
@@ -1571,6 +1591,9 @@ pub fn template(sentence: Sentence) -> Template {
         ),
         S::ViewTimeColumnNoteRenamed => said(
             r#"Took '{column}' as the time column of table '{table}', since {reasons}. It is the source column '{source}', added under a name of its own because a dimension has its name"#,
+        ),
+        S::LinkAmbiguousRemedy => said(
+            r#"In this schema {source_table!r} reaches {target_table!r} through {columns!j}; to keep {kept!r}, {advice:keep_one_link(source_table, target_table, others)}."#,
         ),
         S::ViewParameterNote => said(
             r#"Read the parameter '{parameter}' as its default '{default}', as a query of the view without arguments does"#,

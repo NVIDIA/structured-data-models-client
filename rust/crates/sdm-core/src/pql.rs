@@ -27,7 +27,7 @@ use std::collections::BTreeSet;
 use sdm_contract::facts::LocalZone;
 use sdm_contract::graph::SchemaGraph;
 use sdm_contract::ops::{
-    ColumnRef, Dtype, PqlDiagnostic, QueryColumns, QueryFacts, QueryValidation, Severity, Span,
+    ColumnRef, Dtype, PqlDiagnostic, PqlRemedy, QueryColumns, QueryFacts, QueryValidation, Severity, Span,
     Stype,
 };
 use sdm_contract::pql::{
@@ -373,7 +373,10 @@ fn resolve_here(
     let validated = match parser::resolve(parsed, &definition, mode, filters) {
         parser::Resolved::Accepted(validated) => validated,
         parser::Resolved::Refused(response) => {
-            return Ok(Validation::refused(diagnostics(&response), warnings));
+            return Ok(Validation::refused(
+                with_link_remedy(diagnostics(&response), schema),
+                warnings,
+            ));
         }
     };
     let query = validated_query(&validated).map_err(halted)?;
@@ -409,7 +412,7 @@ fn resolve_here(
     let later = found.split_off(found.iter().take_while(|d| is_error(d)).count());
     found.extend(refusals);
     found.extend(later);
-    Ok(Validation::refused(found, warnings))
+    Ok(Validation::refused(with_link_remedy(found, schema), warnings))
 }
 
 /// A forecast as the client's `_per_step` splits it, kept compact: how
@@ -963,6 +966,86 @@ fn link_warning(sentence: Sentence, named: &NamedLink) -> CoreWarning {
     ])
 }
 
+/// `found`, the first refusal of a link that is not unique given how to
+/// keep one of the links in the caller's schema: the pair of tables the
+/// refusals name, among those one table reaches another by more than one
+/// column, or the only such pair; nothing where none can be named.
+fn with_link_remedy(mut found: Vec<PqlDiagnostic>, schema: &SchemaGraph) -> Vec<PqlDiagnostic> {
+    let Some(at) = found
+        .iter()
+        .position(|d| is_error(d) && d.message.contains("is not unique"))
+    else {
+        return found;
+    };
+    let reasons: Vec<&str> = found
+        .iter()
+        .filter(|d| is_error(d))
+        .map(|d| d.message.as_str())
+        .collect();
+    let reasons = reasons.join("; ");
+    // Each pair of tables, in the order its first link is held, and the
+    // columns through which one reaches the other.
+    let mut ways: Vec<((&str, &str), Vec<&str>)> = Vec::new();
+    for link in &schema.links {
+        // The caller's relationships: links of one column, not the links
+        // between keys of several the schema folds into one.
+        let Some((column, _)) = link
+            .single()
+            .filter(|(column, _)| !column.starts_with(sdm_schema::fold::FOLDED_PREFIX))
+        else {
+            continue;
+        };
+        let pair = (link.child.as_str(), link.parent.as_str());
+        match ways.iter_mut().find(|(held, _)| *held == pair) {
+            Some((_, columns)) => columns.push(column),
+            None => ways.push((pair, vec![column])),
+        }
+    }
+    let ambiguous: Vec<((&str, &str), Vec<&str>)> = ways
+        .into_iter()
+        .filter(|(_, columns)| columns.len() > 1)
+        .map(|(pair, mut columns)| {
+            columns.sort_unstable();
+            (pair, columns)
+        })
+        .collect();
+    let crossed: Vec<&((&str, &str), Vec<&str>)> = ambiguous
+        .iter()
+        .filter(|((source, target), _)| {
+            reasons.contains(&format!("table {source} "))
+                && reasons.contains(&format!("table {target} "))
+        })
+        .collect();
+    if ambiguous.is_empty() || (ambiguous.len() > 1 && crossed.is_empty()) {
+        return found;
+    }
+    let chosen = if crossed.is_empty() {
+        ambiguous.iter().collect::<Vec<_>>()
+    } else {
+        crossed
+    };
+    let Some(((source, target), columns)) = chosen.into_iter().min() else {
+        return found;
+    };
+    let texts = |names: &[&str]| {
+        Detail::List(names.iter().map(|n| Scalar::Utf8((*n).to_owned())).collect())
+    };
+    found[at].remedy = Some(PqlRemedy {
+        sentence: Sentence::LinkAmbiguousRemedy,
+        fields: [
+            ("source_table", Detail::text(*source)),
+            ("target_table", Detail::text(*target)),
+            ("columns", texts(columns)),
+            ("kept", Detail::text(columns[0])),
+            ("others", texts(&columns[1..])),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value))
+        .collect(),
+    });
+    found
+}
+
 /// A response's errors, then its warnings.
 fn diagnostics(response: &parser::ValidationResponse) -> Vec<PqlDiagnostic> {
     // Messages name tables of values as the caller's columns, never by
@@ -972,12 +1055,14 @@ fn diagnostics(response: &parser::ValidationResponse) -> Vec<PqlDiagnostic> {
         message: sdm_pql::validator::values::spoken(&e.message),
         severity: Severity::Error,
         span: span(e.span),
+        remedy: None,
     });
     let warnings = response.warnings.iter().map(|w| PqlDiagnostic {
         code: w.code.to_owned(),
         message: sdm_pql::validator::values::spoken(&w.message),
         severity: Severity::Warning,
         span: span(w.span),
+        remedy: None,
     });
     errors.chain(warnings).collect()
 }

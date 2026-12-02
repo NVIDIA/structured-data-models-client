@@ -7535,6 +7535,14 @@
               "$ref": "#/$defs/ColumnRef"
             }
           }
+        },
+        "observed": {
+          "description": "What the host read of each table's rows that the schema's advice\nneeds, by table name: a table with none read gets no advice.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/FrameObservations"
+          },
+          "default": {}
         }
       },
       "additionalProperties": false,
@@ -8204,6 +8212,29 @@
           "additionalProperties": false
         }
       ]
+    },
+    "FrameObservations": {
+      "description": "What a host read of one frame's rows for the advice given as its schema\nis assembled. The core decides which advice applies.",
+      "type": "object",
+      "properties": {
+        "shared": {
+          "description": "Each column another table also holds, counted as a key of that one\ncolumn. Only those columns: a name no other table holds links nothing.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/FrameKeyCount"
+          },
+          "default": {}
+        },
+        "dates_as_text": {
+          "description": "The text columns whose every value reads as a date, of a frame that\nholds rows.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      },
+      "additionalProperties": false
     },
     "LabelsCall": {
       "description": "At most `size` labels, from at most `size * max_iterations` candidate examples.\nA forecast selects one entity and returns successive scalar-target anchor rows.",
@@ -16484,6 +16515,12 @@
         "key_repeats_column",
         "key_repeats_columns",
         "key_declined",
+        "key_declined_frame",
+        "table_unlinkable",
+        "table_unlinkable_columns",
+        "table_unlinkable_shared",
+        "table_unlinkable_columns_shared",
+        "key_name_shared",
         "time_columns_taken_earliest",
         "time_columns_taken_instead_of",
         "time_columns_taken_instead_of_many",
@@ -16814,6 +16851,7 @@
         "view_time_column_note_added",
         "view_time_column_note_renamed",
         "view_parameter_note",
+        "link_ambiguous_remedy",
         "no_current_schema",
         "unspecified_schema",
         "no_current_database",
@@ -18222,6 +18260,17 @@
               "type": "null"
             }
           ]
+        },
+        "remedy": {
+          "description": "How to resolve the refusal in the caller's schema, where the core can\nsay: a note ([`crate::Code::Note`]) each host words. Left out, none.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PqlRemedy"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -18269,6 +18318,25 @@
         "start_col",
         "end_row",
         "end_col"
+      ]
+    },
+    "PqlRemedy": {
+      "description": "A remedy of a query's refusal: its sentence, a note's, and the fields its\ntemplate names.",
+      "type": "object",
+      "properties": {
+        "sentence": {
+          "$ref": "#/$defs/Sentence"
+        },
+        "fields": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/Detail"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "sentence"
       ]
     },
     "QueryFacts": {

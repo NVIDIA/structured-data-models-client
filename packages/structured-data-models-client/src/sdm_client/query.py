@@ -608,11 +608,11 @@ class PredictiveQuery:
         from sdm_client._rust.results import CoreQuery
         from sdm_client._rust.spec import held_schema
 
-        accepted, messages, held, resolved = s0.validate(
+        accepted, messages, held, resolved, remedy = s0.validate(
             self.text, held_schema(self.schema), profile
         )
         if not accepted:
-            raise self._refusal(messages, profile)
+            raise self._refusal(messages, profile, remedy)
         errors.warn_held(held)
         return CoreQuery(
             text=str(
@@ -624,7 +624,7 @@ class PredictiveQuery:
         )
 
     def _refusal(
-        self, messages: list[str], profile: str
+        self, messages: list[str], profile: str, remedy: str
     ) -> StructuredDataError:
         r"""The refusal of a query the language does not accept.
 
@@ -643,61 +643,13 @@ class PredictiveQuery:
             f'{self.text!r} is not a query {PROFILE_MODELS[profile]} '
             f'can answer: {_without_a_remedy_this_caller_cannot_run(reasons)}'
             f'{self._why_the_target_is_text(reasons, profile)}'
-            f'{self._how_to_resolve_an_ambiguous_link(reasons)}',
+            f'{remedy}',
             code='INVALID_REQUEST',
         )
         # The refusal the core gives an unresolved query, named alike
         # whichever side words it.
         refused._sentence = 'unresolved'
         return refused
-
-    def _how_to_resolve_an_ambiguous_link(self, reasons: str) -> str:
-        r"""Say how to resolve an ambiguous link, in the words of this object.
-
-        The language advises in its own vocabulary: `schema.unlink(...)`,
-        which is a call on its `SchemaDefinition` and not on the `Schema` a
-        caller holds. So the one instruction that would fix their query names
-        something they cannot do.
-
-        The reasons are read only to recognise the failure. What the competing
-        columns are is taken from the schema, which knows, rather than parsed
-        back out of a sentence that was written to be read.
-        """
-        if 'is not unique' not in reasons:
-            return ''
-        ways: dict[tuple[str, str], list[str]] = {}
-        for link in self.schema.relationships:
-            pair = (link.source_table, link.target_table)
-            ways.setdefault(pair, []).append(link.source_column)
-        ambiguous = {
-            pair: sorted(columns)
-            for pair, columns in ways.items()
-            if len(columns) > 1
-        }
-        if not ambiguous:
-            return ''
-        # Which pair the query crossed is in the refusal and nowhere else, so
-        # the tables are read from it, but only to choose among pairs the
-        # schema already knows about. Advising the first pair found sent a
-        # caller to edit a relationship their query never touched.
-        crossed = [
-            pair
-            for pair in ambiguous
-            if f'table {pair[0]} ' in reasons and f'table {pair[1]} ' in reasons
-        ]
-        if len(ambiguous) > 1 and not crossed:
-            return ''
-        (source, target), columns = sorted(
-            (pair, ambiguous[pair]) for pair in (crossed or ambiguous)
-        )[0]
-        kept, *rest = columns
-        return (
-            f' In this schema {source!r} reaches {target!r} through '
-            f'{", ".join(repr(name) for name in columns)}; to keep {kept!r}, '
-            f'schema.relationships = [link for link in schema.relationships '
-            f'if not (link.source_table == {source!r} and link.target_table '
-            f'== {target!r} and link.source_column in {rest!r})].'
-        )
 
     def _why_the_target_is_text(self, reasons: str, profile: str) -> str:
         r"""Say why a target is `text`, when that is what refused the query.

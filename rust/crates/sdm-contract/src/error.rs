@@ -722,6 +722,8 @@ warning_codes! {
     LinkCannotJoin = "LINK_CANNOT_JOIN",
     TablesNameEachOther = "TABLES_NAME_EACH_OTHER",
     TwoWaysToATable = "TWO_WAYS_TO_A_TABLE",
+    TableUnlinkable = "TABLE_UNLINKABLE",
+    KeyNameShared = "KEY_NAME_SHARED",
     CandidatesUnscored = "CANDIDATES_UNSCORED",
     ContextConstant = "CONTEXT_CONSTANT",
     OutputsAbsent = "OUTPUTS_ABSENT",
@@ -909,6 +911,12 @@ sentences! {
     KeyRepeatsColumn = "key_repeats_column", W::KeyRepeats;
     KeyRepeatsColumns = "key_repeats_columns", W::KeyRepeats;
     KeyDeclined = "key_declined", W::KeyDeclined;
+    KeyDeclinedFrame = "key_declined_frame", W::KeyDeclined;
+    TableUnlinkable = "table_unlinkable", W::TableUnlinkable;
+    TableUnlinkableColumns = "table_unlinkable_columns", W::TableUnlinkable;
+    TableUnlinkableShared = "table_unlinkable_shared", W::TableUnlinkable;
+    TableUnlinkableColumnsShared = "table_unlinkable_columns_shared", W::TableUnlinkable;
+    KeyNameShared = "key_name_shared", W::KeyNameShared;
     TimeColumnsTakenEarliest = "time_columns_taken_earliest", W::TimeColumnsGuessed;
     TimeColumnsTakenInsteadOf = "time_columns_taken_instead_of", W::TimeColumnsGuessed;
     TimeColumnsTakenInsteadOfMany = "time_columns_taken_instead_of_many", W::TimeColumnsGuessed;
@@ -1239,6 +1247,7 @@ sentences! {
     ViewTimeColumnNoteAdded = "view_time_column_note_added", Code::Note;
     ViewTimeColumnNoteRenamed = "view_time_column_note_renamed", Code::Note;
     ViewParameterNote = "view_parameter_note", Code::Note;
+    LinkAmbiguousRemedy = "link_ambiguous_remedy", Code::Note;
     NoCurrentSchema = "no_current_schema", E::InvalidRequest;
     UnspecifiedSchema = "unspecified_schema", E::InvalidRequest;
     NoCurrentDatabase = "no_current_database", E::InvalidRequest;

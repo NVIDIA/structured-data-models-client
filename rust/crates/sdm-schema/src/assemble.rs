@@ -1354,7 +1354,7 @@ pub fn check_edges(description: &SourceDescription) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn texts<S: AsRef<str>>(names: &[S]) -> Detail {
+pub(crate) fn texts<S: AsRef<str>>(names: &[S]) -> Detail {
     Detail::List(
         names
             .iter()
