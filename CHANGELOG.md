@@ -125,6 +125,9 @@ these packages. The three Python distributions share one version.
 
 ### Fixed
 
+- **An entity whose link to the aggregated table names no row has no label.**
+  With `PREDICT SUM(facts.value, 0, 30, days) FOR EACH returns.returns_id`, where `returns.fid` links each return to a row of `facts`, a return whose `fid` names no row of `facts` was labelled 0, as if it had a row with nothing in the window.
+  It now gets no label, as a return whose `fid` is null already did.
 - **A prediction per value on Postgres.**
   `FOR EACH t.city`, and a key of several columns read one column at a time, failed on Postgres with a syntax error in the SQL the client wrote (`PROVIDER_ERROR`, sqlstate 42601).
   The lookup typed each value it looked up by the row type of the table it read, and the table of a column's values is a subquery, which has none.

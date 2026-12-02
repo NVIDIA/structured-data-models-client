@@ -183,16 +183,6 @@ KNOWN: list[Known] = [
         'is refused: "facts.flag has type int but constant true has type '
         'bool"',
     ),
-    Known(
-        lambda case: (
-            case.grown.topology.reach == 'down'
-            and case.grown.topology.entity == 'key'
-            and case.question.target in ('SUM', 'COUNT', 'binary', 'rank')
-        ),
-        'an entity whose own link up to the aggregated table dangles gets a '
-        'label (0); one whose link is null gets none, as the design says '
-        'both should',
-    ),
 ]
 
 

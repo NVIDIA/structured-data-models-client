@@ -5594,13 +5594,7 @@ async fn walk(
         let (found, of) = step_rows(asker, times, entity_table, None, &current, &at_entity).await?;
         (current, pairs) = paired(&pairs, &found, &of)?;
         // The entity's own link is null: it reaches no parent.
-        let mut reached = vec![false; entities.len()];
-        for &(entity, _) in &pairs {
-            reached[entity] = true;
-        }
-        for (entity, flag) in unreached.iter_mut().enumerate() {
-            *flag |= !reached[entity];
-        }
+        unreach(&pairs, &mut unreached);
     }
     // Leading steps walked up to a parent from the entity's side.
     let mut climbing = true;
@@ -5627,20 +5621,35 @@ async fn walk(
         };
         (current, pairs) = paired(&pairs, &found, &of)?;
         if climbing {
-            let mut reached = vec![false; entities.len()];
-            for &(entity, _) in &pairs {
-                reached[entity] = true;
-            }
-            for (entity, flag) in unreached.iter_mut().enumerate() {
-                *flag |= !reached[entity];
-            }
+            unreach(&pairs, &mut unreached);
         }
+    }
+    // The climb ends up a link into the aggregated table itself (the
+    // entity's table, or one it climbs to, is a child of it): a key
+    // naming no row of it is a dangling link, which leaves the entity
+    // unlabelled as a null one does, whatever rows a window holds.
+    if climbing && !fetch.path.steps[0].up {
+        let key = fetch.joined(0, true)?;
+        let (found, of) = step_rows(asker, times, fetch.tables[0], None, &current, &key).await?;
+        (current, pairs) = paired(&pairs, &found, &of)?;
+        unreach(&pairs, &mut unreached);
     }
     Ok(Walked {
         keys: current,
         pairs,
         unreached,
     })
+}
+
+/// Marks unreached each entity no pair of `pairs` holds.
+fn unreach(pairs: &[(usize, usize)], unreached: &mut [bool]) {
+    let mut reached = vec![false; unreached.len()];
+    for &(entity, _) in pairs {
+        reached[entity] = true;
+    }
+    for (flag, reached) in unreached.iter_mut().zip(reached) {
+        *flag |= !reached;
+    }
 }
 
 /// The value of `column` of each row of `table` the keys held reach, and,
