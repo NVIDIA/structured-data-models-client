@@ -41,13 +41,18 @@ class GeneratedCasesTest {
 
   @TestFactory
   Stream<DynamicTest> eachSavedCaseIsAnsweredAsTheOracleSays() throws Exception {
-    List<String> names = Files.readAllLines(SAVED.resolve("cases.txt"), StandardCharsets.UTF_8);
-    assertFalse(names.isEmpty(), "no saved cases");
-    return names.stream().map(name -> DynamicTest.dynamicTest(name, () -> replay(name)));
+    // Each line is "<stem> <name>": the case's files are named by the stem, a hash of its name.
+    List<String> lines = Files.readAllLines(SAVED.resolve("cases.txt"), StandardCharsets.UTF_8);
+    assertFalse(lines.isEmpty(), "no saved cases");
+    return lines.stream().map(line -> {
+      String[] parts = line.split(" ", 2);
+      return DynamicTest.dynamicTest(parts[1], () -> replay(parts[0], parts[1]));
+    });
   }
 
-  static void replay(String name) throws Exception {
-    var held = (Map<String, Object>) Json.read(Files.readAllBytes(SAVED.resolve(name + ".json")));
+  static void replay(String stem, String name) throws Exception {
+    var held = (Map<String, Object>) Json.read(Files.readAllBytes(SAVED.resolve(stem + ".json")));
+    assertEquals(name, held.get("name"), stem);
     Assumptions.assumeFalse(held.containsKey("known"), () -> "known: " + held.get("known"));
     var expected = (Map<String, Object>) held.get("expected");
     String query = (String) held.get("query");
@@ -57,7 +62,7 @@ class GeneratedCasesTest {
     ByteArrayOutputStream written = new ByteArrayOutputStream();
     System.setErr(new PrintStream(written, true, StandardCharsets.UTF_8));
     try {
-      request = materialize(name, held);
+      request = materialize(stem, held);
     } catch (StructuredDataException error) {
       refused = error;
     } finally {
@@ -127,8 +132,8 @@ class GeneratedCasesTest {
     }
   }
 
-  static Request materialize(String name, Map<String, Object> held) throws Exception {
-    byte[] data = Files.readAllBytes(SAVED.resolve(name + ".arrows"));
+  static Request materialize(String stem, Map<String, Object> held) throws Exception {
+    byte[] data = Files.readAllBytes(SAVED.resolve(stem + ".arrows"));
     var spans = (Map<String, List<Object>>) held.get("spans");
     try (RootAllocator allocator = new RootAllocator()) {
       Map<String, Table> tables = new LinkedHashMap<>();

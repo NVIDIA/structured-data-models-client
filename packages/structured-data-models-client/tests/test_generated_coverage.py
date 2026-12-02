@@ -18,10 +18,13 @@ type. The design is `docs/development/designs/generated-coverage.md`.
 now; `GeneratedCasesTest.java` replays them on the Java client. Write them
 again with `SDM_WRITE_GENERATED_CASES=1` (a file of a case no longer
 generated is then named by `test_the_saved_cases_are_listed`, to delete).
+Each case's files are named by a hash of its name (`stem`), which
+`cases.txt` maps back to the name.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import warnings
@@ -559,18 +562,26 @@ def tables_bytes(case: Case) -> tuple[bytes, dict[str, list[int]]]:
 SAVED_CASES = [pytest.param(case, id=case.name) for case in cases(range(1))]
 
 
+def stem(name: str) -> str:
+    """The file name of the case `name`: the first 16 hex digits of the
+    SHA-256 of its name, short and stable."""
+    return hashlib.sha256(name.encode()).hexdigest()[:16]
+
+
 @pytest.mark.parametrize('case', SAVED_CASES)
 def test_a_saved_case_is_the_generated_one(case: Case, tmp_path: Path):
     """Each case file is what the generator and the oracle give now, so
-    Java replays the cases Python runs: `<name>.json`, what to ask and
-    what the answer must be, and `<name>.arrows`, its tables."""
+    Java replays the cases Python runs: `<stem>.json`, the case's name,
+    what to ask and what the answer must be, and `<stem>.arrows`, its
+    tables (`stem`: a case's name is too long for a file name on
+    Windows)."""
     data, spans = tables_bytes(case)
     held = saved(case, tmp_path)
     held['spans'] = spans
     text = json.dumps(held, indent=1, sort_keys=True) + '\n'
     question, tables = (
-        SAVED / f'{case.name}.json',
-        SAVED / f'{case.name}.arrows',
+        SAVED / f'{stem(case.name)}.json',
+        SAVED / f'{stem(case.name)}.arrows',
     )
     if os.environ.get('SDM_WRITE_GENERATED_CASES'):
         SAVED.mkdir(parents=True, exist_ok=True)
@@ -614,11 +625,14 @@ def _comparable(table: pa.Table) -> pa.Table:
 
 
 def test_the_saved_cases_are_listed():
-    """`cases.txt` names every saved case, and no file is left of a case
-    no longer generated."""
-    names = [param.values[0].name for param in SAVED_CASES]
+    """`cases.txt` lists every saved case, `<stem> <name>` a line, and no
+    file is left of a case no longer generated."""
+    names = [stem(param.values[0].name) for param in SAVED_CASES]
     listed = SAVED / 'cases.txt'
-    index = ''.join(f'{name}\n' for name in names)
+    index = ''.join(
+        f'{stem(param.values[0].name)} {param.values[0].name}\n'
+        for param in SAVED_CASES
+    )
     if os.environ.get('SDM_WRITE_GENERATED_CASES'):
         SAVED.mkdir(parents=True, exist_ok=True)
         listed.write_text(index)
