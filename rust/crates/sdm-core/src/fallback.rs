@@ -20,8 +20,8 @@
 //! rows than the limit, or more bytes of Arrow data held (the seeds, every
 //! scan and the answer) than `max_bytes`, end the run with `UNSUPPORTED_REQUEST` naming the request,
 //! the rule `fallback_limit`, the `limit` and its `most`. A value the fallback does
-//! not read (a time in a column that is neither a zone-less timestamp nor a
-//! date, a key joined to seeds of another type, a column the row format
+//! not read (a time in a column that is neither a zone-less timestamp, a
+//! date nor text the source declares a reading of, a key joined to seeds of another type, a column the row format
 //! does not order) ends the run the same way, rule `fallback`, naming the
 //! `field`, never silently answered otherwise. A provider's failure of a scan is the
 //! request's answer, as the provider's own failure of the request would be.
@@ -256,6 +256,38 @@ impl Held<'_> {
         Ok(())
     }
 
+    /// The times of `array`, in microseconds, as [`wall_us`] reads them; a
+    /// time held as text read as the run reads one, by the reading the
+    /// source declares (`ProviderCapabilities::text_times`) and the run's
+    /// reader, a blank value holding no time.
+    fn times_us(&self, field: &str, array: &ArrayRef) -> Result<Vec<Option<i64>>, CoreError> {
+        let text = match array.data_type() {
+            DataType::Utf8 => array.as_string::<i32>().iter().collect::<Vec<_>>(),
+            DataType::LargeUtf8 => array.as_string::<i64>().iter().collect(),
+            _ => return wall_us(self.request, field, array),
+        };
+        let reading = self.asker.capabilities()?.text_times;
+        let (Some(reading), Some(reader)) =
+            (reading, self.asker.data().and_then(|d| d.text_reader()))
+        else {
+            return wall_us(self.request, field, array);
+        };
+        let utc = reading == sdm_contract::data::TextTimes::ClientRules;
+        reader
+            .column(&text, utc)
+            .map_err(crate::materialize::text_unread)?
+            .into_iter()
+            .map(|at| {
+                // Truncated toward zero, as a nanosecond timestamp is.
+                at.map(|at| {
+                    at.to_count(TimeUnit::Nanosecond, field)
+                        .map(|ns| ns / 1_000)
+                })
+                .transpose()
+            })
+            .collect()
+    }
+
     /// Holds `batch`'s Arrow data against the byte limit.
     fn hold(&mut self, batch: &RecordBatch) -> Result<(), CoreError> {
         self.bytes = self
@@ -383,7 +415,7 @@ async fn answered(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<Arrow
                     .scan(&column.table, vec![column.column.clone()], vec![], None)
                     .await?;
                 let index = scanned.index(&column.column)?;
-                let times = wall_us(request, "columns", scanned.batch.column(index))?;
+                let times = held.times_us("columns", scanned.batch.column(index))?;
                 positions.push(i32::try_from(at).map_err(|_| internal("too many columns"))?);
                 lows.push(times.iter().flatten().min().copied());
                 highs.push(times.iter().flatten().max().copied());
@@ -485,10 +517,10 @@ async fn answered(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<Arrow
             let scanned = held.scan(table, unique(&asked), vec![], None).await?;
             let mut pairs = joined(request, &scanned, key, &seeds)?;
             if let Some(window) = window {
-                pairs = within(request, &scanned, &seeds, window, pairs)?;
+                pairs = within(held, &scanned, &seeds, window, pairs)?;
             }
             if let (Some(limit), Some(TieBreak(terms))) = (limit, order) {
-                pairs = first_per_seed(request, &scanned, &seeds, terms, limit, pairs)?;
+                pairs = first_per_seed(held, &scanned, &seeds, terms, limit, pairs)?;
             }
             let mut out = Out::default();
             out.batch(&seeds, &pairs)?;
@@ -693,14 +725,13 @@ fn integers(array: &ArrayRef) -> Option<ArrayRef> {
 /// The pairs whose row's window column, read as a time, is within its
 /// seed's bounds; a null on either side is within none.
 fn within(
-    request: &DataRequest,
+    held: &Held<'_>,
     scanned: &Scanned,
     seeds: &RecordBatch,
     window: &Window,
     pairs: Vec<(u32, u32)>,
 ) -> Result<Vec<(u32, u32)>, CoreError> {
-    let times = wall_us(
-        request,
+    let times = held.times_us(
         "window",
         scanned.batch.column(scanned.index(&window.column)?),
     )?;
@@ -745,13 +776,14 @@ fn within(
 /// (`order`'s terms over the pair's row, each read as a time where it says
 /// so), the scan's order breaking ties, ordered by batch, then that order.
 fn first_per_seed(
-    request: &DataRequest,
+    held: &Held<'_>,
     scanned: &Scanned,
     seeds: &RecordBatch,
     terms: &[sdm_contract::data::TieTerm],
     limit: u64,
     pairs: Vec<(u32, u32)>,
 ) -> Result<Vec<(u32, u32)>, CoreError> {
+    let request = held.request;
     let seed_at = UInt32Array::from(pairs.iter().map(|&(seed, _)| seed).collect::<Vec<_>>());
     let row_at = UInt32Array::from(pairs.iter().map(|&(_, row)| row).collect::<Vec<_>>());
     let taken = |array: &ArrayRef, at: &UInt32Array| {
@@ -764,7 +796,7 @@ fn first_per_seed(
     for term in terms {
         let column = scanned.batch.column(scanned.index(&term.column)?);
         let values = if term.as_timestamp {
-            let times = wall_us(request, "order", column)?;
+            let times = held.times_us("order", column)?;
             let times: ArrayRef = Arc::new(TimestampMicrosecondArray::from(times));
             taken(&times, &row_at)?
         } else {

@@ -44,7 +44,9 @@ pub(crate) fn source(
         crate::attached::take_json(&mut attachments, request.schema)?;
     let call: sdm_contract::labels::LabelsCall =
         crate::attached::take_json(&mut attachments, request.input)?;
-    let access = root.data_access(&request.provider)?;
+    let access = root
+        .data_access(&request.provider)?
+        .reading_text_by(crate::describe::text_reader(&facts)?);
     Ok(crate::run::Run::with_data(
         access,
         move |asker| async move {

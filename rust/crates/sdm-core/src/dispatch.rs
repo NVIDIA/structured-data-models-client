@@ -454,7 +454,9 @@ pub fn start(
         }
         Operation::DescribeSource(request) => {
             let source: SourceSpec = take_json(&mut attachments, request.source)?;
-            let access = root.data_access(&request.provider)?;
+            let access = root
+                .data_access(&request.provider)?
+                .reading_text_by(crate::describe::text_reader(&facts)?);
             let check_keys = request.check_keys;
             let zones = Arc::clone(&zones);
             Run::with_data(access, move |asker| async move {
@@ -771,7 +773,9 @@ pub(crate) fn materialize(
                     })?)
                 }
             };
-            let access = root.data_access(&request.provider)?;
+            let access = root
+                .data_access(&request.provider)?
+                .reading_text_by(crate::describe::text_reader(&facts)?);
             let provider = request.provider;
             // The run's inputs, once the schema is read (below) and its
             // fingerprint taken: the memo is read only if it was made under

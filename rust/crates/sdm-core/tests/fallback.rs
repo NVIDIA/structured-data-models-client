@@ -27,6 +27,7 @@ use sdm_contract::data::{
 use sdm_contract::ops::{OperationResult, QueryValidation};
 use sdm_contract::{ColumnType, CoreError, Detail, ErrorCode, ErrorKind, Scalar, Step, Unit};
 use sdm_core::{ArrowData, Asker, Attachment, CompositionRoot, FetchResult, Reply, Run};
+use sdm_engine::time::text::Reader;
 
 const US: i64 = 1_000_000;
 
@@ -134,7 +135,9 @@ fn run_with(
     let kept: Arc<Mutex<Option<ArrowData>>> = Arc::default();
     let into = Arc::clone(&kept);
     let mut run = Run::with_data(
-        root.data_access(&provider).unwrap(),
+        root.data_access(&provider)
+            .unwrap()
+            .reading_text_by(Reader::new(2024)),
         move |asker: Asker| async move {
             let mut request = request;
             if let Some(seeds) = seeds {
@@ -748,6 +751,35 @@ fn a_time_the_fallback_does_not_read_fails_by_name() {
     assert_eq!(error.code, ErrorCode::UnsupportedRequest);
     assert_eq!(field(error, "rule"), Some(&Detail::text("fallback")));
     assert_eq!(field(error, "field"), Some(&Detail::text("columns")));
+}
+
+#[test]
+fn a_time_held_as_text_is_read_by_the_reading_the_source_declares() {
+    // `day` holds dates as text; a source declaring how its text times
+    // read has them read so, as every other read of them is.
+    let mut provider = host(&[], Some(limits(1_000, 1 << 30)));
+    provider.capabilities.text_times = Some(sdm_contract::data::TextTimes::ClientRules);
+    let ran = run_with(
+        provider,
+        DataRequest::TimeBounds {
+            columns: vec![TableColumn {
+                table: "events".into(),
+                column: "day".into(),
+            }],
+        },
+        None,
+        scan_of(table()),
+    );
+    let answer = ran.answer.unwrap();
+    // 2024-01-01 at midnight, in microseconds.
+    let midnight = 1_704_067_200_000_000;
+    for column in [1, 2] {
+        let bound = answer
+            .column(column)
+            .as_primitive::<TimestampMicrosecondType>()
+            .value(0);
+        assert_eq!(bound, midnight);
+    }
 }
 
 #[test]

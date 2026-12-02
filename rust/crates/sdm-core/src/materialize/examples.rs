@@ -19,7 +19,9 @@ pub(crate) fn start(
 ) -> Result<Run, CoreError> {
     match &request.source {
         ExampleSource::Sql { provider, .. } => {
-            let data = root.data_access(provider)?;
+            let data = root
+                .data_access(provider)?
+                .reading_text_by(crate::describe::text_reader(&facts)?);
             Ok(Run::with_data(data, move |asker| async move {
                 run(asker, request, attachments, facts).await
             }))

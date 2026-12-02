@@ -24,7 +24,9 @@ pub(crate) fn start(
 ) -> Result<Run, CoreError> {
     let held: HeldSchema = crate::attached::take_json(&mut attachments, request.schema)?;
     let call: SqlColumnCall = crate::attached::take_json(&mut attachments, request.input)?;
-    let data = root.data_access(&request.provider)?;
+    let data = root
+        .data_access(&request.provider)?
+        .reading_text_by(crate::describe::text_reader(&facts)?);
     Ok(Run::with_data(data, move |asker| async move {
         run(asker, held, call, facts).await
     }))

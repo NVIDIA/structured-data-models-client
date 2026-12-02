@@ -119,15 +119,6 @@ KNOWN: list[Known] = [
     ),
     Known(
         lambda case: (
-            case.source == 'custom' and case.grown.topology.time == 'text'
-        ),
-        "a source of the caller's own holding its time as text, and "
-        'declaring how it reads, is refused: "the in-memory fallback ... '
-        'reads a time in columns of a time_bounds request only from a '
-        'timestamp with no zone or a date"',
-    ),
-    Known(
-        lambda case: (
             case.question.target == 'rank'
             and case.question.filter not in ('none', 'entity')
         ),

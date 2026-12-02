@@ -785,7 +785,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"the in-memory fallback of this data source cannot read a time in {field} of a {request} request: it is past what microseconds hold"#,
         ),
         S::FallbackTimeType => said(
-            r#"the in-memory fallback of this data source reads a time in {field} of a {request} request only from a timestamp with no zone or a date"#,
+            r#"the in-memory fallback of this data source reads a time in {field} of a {request} request only from a timestamp with no zone, a date, or text whose reading the source declares (text_times)"#,
         ),
         S::FallbackNoColumn => said(
             r#"the in-memory fallback of this data source cannot count the rows of a table with no column"#,

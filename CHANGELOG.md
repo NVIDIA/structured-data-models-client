@@ -125,6 +125,9 @@ these packages. The three Python distributions share one version.
 
 ### Fixed
 
+- **A source of your own holding its times as text.**
+  A `Source` that stores its time column as text and declares how that text reads (`text_times`) was refused with `UNSUPPORTED_REQUEST` whenever the client worked out the earliest and latest time itself, which it does for a source that does not answer `time_bounds`.
+  The client now reads those times by the reading the source declares, as it reads them everywhere else, so the request is answered.
 - **A source of your own with text keys.**
   A `Source` that answers only `describe` and `scan`, as the reference's example does, was refused for a key of text, or a prediction per value of a text column, with a message calling it a defect: the client compared the text in memory and wanted the source to declare `fallback_text_order`.
   The client compares text by its bytes, and a source that compares no text itself has no other order to agree with, so the request is now answered.

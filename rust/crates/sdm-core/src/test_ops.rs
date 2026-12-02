@@ -47,6 +47,7 @@ pub(crate) fn run(
                     None,
                     Some(
                         root.data_access(provider)?
+                            .reading_text_by(crate::describe::text_reader(&facts)?)
                             .declaring(&fetch.undeclared, fetch.fallback),
                     ),
                 ),
