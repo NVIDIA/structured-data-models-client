@@ -12,6 +12,7 @@ use sdm_contract::direct::storage::{
     DIRECT_STORAGE_KEY, DirectStorage, StorageOwner, TimestampUnit,
 };
 use sdm_contract::direct::*;
+use sdm_contract::names::INSTANCE_TABLE;
 use sdm_contract::ops::{HeldSchema, OperationResult};
 use sdm_contract::tabular_arrow::*;
 use sdm_contract::{CoreError, Detail, HostFacts, Sentence};
@@ -539,7 +540,7 @@ async fn fit(
     };
     let encoded = policy::select_encoded_rows(encoded, &selection.retained_rows)?;
     let mut payload = policy::pinned_metadata(&prepared.bound, &prepared.columns, &prepared.keys)?;
-    payload.set("context", object([("instance_table", encoded)]));
+    payload.set("context", object([(INSTANCE_TABLE, encoded)]));
     payload.set(
         "metadata",
         object([("request_id", Value::Text(input.prediction.request_id))]),
@@ -680,7 +681,7 @@ async fn score(
         );
     }
     let payload = object([
-        ("predict", object([("instance_table", encoded)])),
+        ("predict", object([(INSTANCE_TABLE, encoded)])),
         (
             "output",
             object([(

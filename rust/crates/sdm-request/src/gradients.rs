@@ -5,6 +5,7 @@
 //! Validated model gradients interpreted against the exact request that produced them.
 //! Hosts only turn these semantic records into their own containers and table views.
 use crate::predict::{self, Entity, Row};
+use sdm_contract::names::{INSTANCE_ID, INSTANCE_TABLE};
 use sdm_contract::{
     CoreError,
     result::{
@@ -104,7 +105,7 @@ impl<'a> Decoder<'a> {
                 .ok_or_else(|| bad("missing_predict"))?;
             let instance = Table::read(
                 predict
-                    .get("instance_table")
+                    .get(INSTANCE_TABLE)
                     .ok_or_else(|| bad("missing_predict"))?,
             )?;
             let mut tables = BTreeMap::new();
@@ -211,7 +212,7 @@ impl<'a> Decoder<'a> {
             return Err(bad("invalid_row_index"));
         }
         let block = details
-            .get("instance_table")
+            .get(INSTANCE_TABLE)
             .ok_or_else(|| bad("missing_instance"))?;
         let (positions, columns, gradients) =
             block_data(block, outputs.len(), instance.rows.len())?;
@@ -257,7 +258,7 @@ impl<'a> Decoder<'a> {
                 let (positions, columns, gradients) =
                     block_data(block, outputs.len(), table.rows.len())?;
                 if let (Some(scope), Some(instance_scope)) =
-                    (table.at("instance_id"), instance.at("instance_id"))
+                    (table.at(INSTANCE_ID), instance.at(INSTANCE_ID))
                 {
                     let owner = &instance.rows[row][instance_scope];
                     if positions.iter().any(|&at| table.rows[at][scope] != *owner) {
@@ -285,7 +286,7 @@ impl<'a> Decoder<'a> {
                                             .iter()
                                             .zip(table.rows[at])
                                             .filter(|(column, _)| {
-                                                column.as_str() != "instance_id"
+                                                column.as_str() != INSTANCE_ID
                                                     && Some(column.as_str()) != generated
                                             })
                                             .map(|(column, value)| (column.clone(), value.clone()))
@@ -341,14 +342,14 @@ impl<'a> Decoder<'a> {
 fn key_columns(described: &Value) -> Result<Vec<&str>, CoreError> {
     match described.get("primary_key") {
         None | Some(Value::Null) => Ok(vec![]),
-        Some(Value::Text(v)) => Ok((v != "instance_id")
+        Some(Value::Text(v)) => Ok((v != INSTANCE_ID)
             .then_some(v.as_str())
             .into_iter()
             .collect()),
         Some(Value::Array(v)) => v
             .iter()
             .map(|v| text(Some(v)))
-            .filter(|v| !matches!(v, Ok("instance_id")))
+            .filter(|v| !matches!(v, Ok(INSTANCE_ID)))
             .collect(),
         _ => Err(bad("invalid_key")),
     }
@@ -428,7 +429,7 @@ impl<'a> Table<'a> {
         if at.is_empty() {
             return Err(bad("relationship_column"));
         }
-        let scope = self.at("instance_id");
+        let scope = self.at(INSTANCE_ID);
         Ok(self
             .rows
             .iter()
@@ -454,7 +455,7 @@ pub(crate) fn context_hops<'a>(
 ) -> Result<BTreeMap<&'a str, Vec<Option<usize>>>, CoreError> {
     let instance = Table::read(
         context
-            .get("instance_table")
+            .get(INSTANCE_TABLE)
             .ok_or_else(|| bad("request_shape"))?,
     )?;
     let tables = members(

@@ -160,15 +160,8 @@ pub const SEED_KEY_TYPE: &str = "sdm:key_declared_type";
 /// of a `neighbors` or `lookup` result, under [`BATCH_COLUMN`], that names
 /// the seed a row answers.
 pub const SEED_BATCH: &str = "batch";
-/// The column of a `neighbors` or `lookup` result naming the seed each row
-/// answers, by its batch position: the reference's own name.
-pub const BATCH_COLUMN: &str = "__kumo_batch__";
-/// The column of a `lookup` result counting the rows that hold the seed's
-/// key: the reference's own name. A dialect may leave it out of an answer
-/// whose seeds say the count is not read ([`SEED_COUNT_UNREAD`]) or that
-/// the source enforces the key unique ([`SEED_KEY_UNIQUE`]), each key then
-/// held by one row.
-pub const MATCHES_COLUMN: &str = "__kumo_matches__";
+/// The columns of a `neighbors` or `lookup` result the core names itself.
+pub use crate::names::{BATCH_COLUMN, MATCHES_COLUMN};
 /// The metadata key, on a `lookup`'s seed [`SEED_KEY`] column, saying the
 /// source enforces the looked-up key unique (the described column's
 /// `unique`), with the value [`MARKED`]: set by the core so a SQL layer

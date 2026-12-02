@@ -27,8 +27,8 @@ use std::collections::BTreeSet;
 use sdm_contract::facts::LocalZone;
 use sdm_contract::graph::SchemaGraph;
 use sdm_contract::ops::{
-    ColumnRef, Dtype, PqlDiagnostic, PqlRemedy, QueryColumns, QueryFacts, QueryValidation, Severity, Span,
-    Stype,
+    ColumnRef, Dtype, PqlDiagnostic, PqlRemedy, QueryColumns, QueryFacts, QueryValidation,
+    Severity, Span, Stype,
 };
 use sdm_contract::pql::{
     Aggregation, ConditionOp, EntityClause, Link, LogicalOp, NamedLink, NodeKind, NodeType,
@@ -412,7 +412,10 @@ fn resolve_here(
     let later = found.split_off(found.iter().take_while(|d| is_error(d)).count());
     found.extend(refusals);
     found.extend(later);
-    Ok(Validation::refused(with_link_remedy(found, schema), warnings))
+    Ok(Validation::refused(
+        with_link_remedy(found, schema),
+        warnings,
+    ))
 }
 
 /// A forecast as the client's `_per_step` splits it, kept compact: how
@@ -733,9 +736,9 @@ fn schema_definition(schema: &SchemaGraph) -> Result<parser::SchemaDefinition, C
             .links
             .iter()
             .map(|link| {
-                let (child, parent) = link
-                    .single()
-                    .ok_or_else(|| internal("a link of several columns reached the validator unfolded"))?;
+                let (child, parent) = link.single().ok_or_else(|| {
+                    internal("a link of several columns reached the validator unfolded")
+                })?;
                 Ok(parser::schema::Link {
                     from: ColumnKey::new(&link.child, child),
                     to: ColumnKey::new(&link.parent, parent),
@@ -995,7 +998,7 @@ fn with_link_remedy(mut found: Vec<PqlDiagnostic>, schema: &SchemaGraph) -> Vec<
         // between keys of several the schema folds into one.
         let Some((column, _)) = link
             .single()
-            .filter(|(column, _)| !column.starts_with(sdm_schema::fold::FOLDED_PREFIX))
+            .filter(|(column, _)| !column.starts_with(sdm_contract::names::FOLDED_PREFIX))
         else {
             continue;
         };
@@ -1032,7 +1035,12 @@ fn with_link_remedy(mut found: Vec<PqlDiagnostic>, schema: &SchemaGraph) -> Vec<
         return found;
     };
     let texts = |names: &[&str]| {
-        Detail::List(names.iter().map(|n| Scalar::Utf8((*n).to_owned())).collect())
+        Detail::List(
+            names
+                .iter()
+                .map(|n| Scalar::Utf8((*n).to_owned()))
+                .collect(),
+        )
     };
     found[at].remedy = Some(PqlRemedy {
         sentence: Sentence::LinkAmbiguousRemedy,

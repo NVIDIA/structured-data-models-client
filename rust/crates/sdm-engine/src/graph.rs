@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sdm_contract::graph::{GraphLink, SchemaGraph};
+use sdm_contract::names::{FOLDED_PREFIX, RESERVED_PREFIX, folded_key};
 use sdm_contract::ops::{DescribedColumn, SourceDescription, Stype};
 use sdm_contract::{CoreError, Detail, Scalar, Sentence};
 
@@ -60,14 +61,6 @@ pub struct Graph {
     pub edges: Vec<GraphLink>,
 }
 
-/// The prefix the SQL samplers' own columns carry (`__kumo_`), which no
-/// source column may start with.
-pub const RESERVED_PREFIX: &str = "__kumo_";
-
-/// The name a key of several columns is folded under, the codec's one
-/// naming, which `sdm-schema` holds (`composite-keys.md`).
-pub use sdm_schema::fold::{FOLDED_NAME_MOST, FOLDED_PREFIX, folded_name};
-
 /// `error`, naming every column of `description` the SQL samplers' check of
 /// the schema's names refuses (`_reject_reserved_columns`), as
 /// `table.column`, sorted: each column named with [`RESERVED_PREFIX`], and
@@ -78,11 +71,7 @@ pub fn with_reserved(error: CoreError, description: &SourceDescription) -> CoreE
     let mut reserved: Vec<String> = Vec::new();
     for table in &description.tables {
         if table.primary_key.len() > 1 {
-            reserved.push(format!(
-                "{}.{}",
-                table.name,
-                folded_name(&table.primary_key)
-            ));
+            reserved.push(format!("{}.{}", table.name, folded_key(&table.primary_key)));
         }
         for column in &table.columns {
             if column.name.starts_with(RESERVED_PREFIX) {
@@ -123,7 +112,7 @@ impl Graph {
     /// left to the table of that column's values a request adds; a column named
     /// with the samplers' reserved prefix is refused, as their sampler
     /// refuses it. A table keyed by several columns is keyed by the column
-    /// its key is folded into ([`folded_name`]), as a run's description
+    /// its key is folded into ([`folded_key`]), as a run's description
     /// holds it (`sdm_schema::fold::operational`).
     pub fn new(description: &SourceDescription) -> Result<Graph, CoreError> {
         let mut tables = Vec::with_capacity(description.tables.len());
@@ -131,7 +120,7 @@ impl Graph {
             let primary_key = match table.primary_key.as_slice() {
                 [] => None,
                 [one] => Some(one.clone()),
-                several => Some(folded_name(several)),
+                several => Some(folded_key(several)),
             };
             if table
                 .columns
@@ -266,7 +255,7 @@ impl NativeGraph {
             let primary_key = match table.primary_key.as_slice() {
                 [] => None,
                 [one] => Some(one.clone()),
-                many => Some(folded_name(many)),
+                many => Some(folded_key(many)),
             };
             tables.push(Table {
                 name: table.name.clone(),
@@ -318,7 +307,7 @@ impl NativeGraph {
             let operational = match key.as_slice() {
                 [] => None,
                 [one] => Some(one.clone()),
-                many => Some(folded_name(many)),
+                many => Some(folded_key(many)),
             };
             if table.primary_key != operational {
                 return Err(invalid_product());

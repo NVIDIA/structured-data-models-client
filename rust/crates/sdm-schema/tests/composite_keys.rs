@@ -252,7 +252,7 @@ fn a_run_folds_each_key_and_link_of_several_columns_into_one_column() {
         links: Vec::new(),
     };
     let folded = fold::operational(&description);
-    let name = fold::folded_name(&["offer_id".into(), "product_id".into()]);
+    let name = sdm_contract::names::folded_key(&["offer_id".into(), "product_id".into()]);
     assert_eq!(
         folded.description.tables[0].primary_key,
         std::slice::from_ref(&name)

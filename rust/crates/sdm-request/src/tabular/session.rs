@@ -6,6 +6,7 @@
 //! There is no session registry, native callback or transport here.
 
 use sdm_contract::direct::{BoundDirectCall, TabularColumns};
+use sdm_contract::names::INSTANCE_TABLE;
 use sdm_contract::session::{
     SessionHoldoutSelection, SessionKey, SessionKeyPart, SessionQuestion,
     SessionQuestionDifference, SessionQuestionField, TABULAR_SESSION_VERSION, TabularSessionState,
@@ -136,10 +137,7 @@ pub fn pinned_metadata(
         ),
         (
             "schema",
-            super::object([(
-                "instance_table",
-                super::instance_schema(columns, primary_key),
-            )]),
+            super::object([(INSTANCE_TABLE, super::instance_schema(columns, primary_key))]),
         ),
     ]))
 }
@@ -186,7 +184,7 @@ pub fn observe_pinned(
     let target = member(task, "target")?;
     let target_name = text_member(target, "column_name")?.to_owned();
     let target_dtype = text_member(target, "dtype")?;
-    let schema = member(member(observed, "schema")?, "instance_table")?;
+    let schema = member(member(observed, "schema")?, INSTANCE_TABLE)?;
     let Value::Object(observed_columns) = member(schema, "columns")? else {
         return Err(malformed("post-send session columns are not an object"));
     };
@@ -266,7 +264,7 @@ pub fn observe_pinned(
             .collect::<Result<Vec<_>, _>>()?,
         _ => return Err(malformed("post-send session primary key has invalid shape")),
     };
-    let context = member(member(observed, "context")?, "instance_table")?;
+    let context = member(member(observed, "context")?, INSTANCE_TABLE)?;
     let keys = encoded_keys(context, &primary_key)?;
     for key in &keys.rows {
         canonical_key(key)?;

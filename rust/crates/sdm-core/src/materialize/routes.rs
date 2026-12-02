@@ -264,10 +264,11 @@ fn decide<'c>(choice: &'c RouteChoice, share: &dyn Fn(&Link) -> f64) -> (&'c Rou
     // key of several columns is ordered by its real columns, never by the
     // hidden column it is folded into (`composite-keys.md`, point 10).
     let folded = |route: &&Route| {
-        route
-            .links
-            .iter()
-            .any(|l| l.from.column.starts_with(sdm_schema::fold::FOLDED_PREFIX))
+        route.links.iter().any(|l| {
+            l.from
+                .column
+                .starts_with(sdm_contract::names::FOLDED_PREFIX)
+        })
     };
     if left.iter().any(folded) {
         left.sort_by_key(|route| {
@@ -508,7 +509,7 @@ mod tests {
         // `(ab, c)`'s, comes first by its real columns
         // (`composite-keys.md`, point 10).
         let folded = |columns: &[&str]| {
-            sdm_schema::fold::folded_name(
+            sdm_contract::names::folded_key(
                 &columns.iter().map(|c| (*c).to_owned()).collect::<Vec<_>>(),
             )
         };

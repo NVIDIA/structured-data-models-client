@@ -1,0 +1,272 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+// All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Every name the core makes for a column or table of its own, and how
+//! each reads back as the caller's.
+//!
+//! A schema's hidden columns are made as it is described (a key of several
+//! columns folded into one, [`folded_key`]); a query's while it is planned
+//! (a linked filter's column, [`linked_column`]; a lagged target,
+//! [`lag`]); a request's as it is written (its instance table's columns);
+//! and a read's by the provider protocol ([`BATCH_COLUMN`],
+//! [`MATCHES_COLUMN`]). [`decode`] reads each made name back as what it
+//! was made from.
+
+/// The prefix the core's own columns and tables carry, which no column of
+/// a source may start with.
+pub const RESERVED_PREFIX: &str = "__kumo_";
+
+// --- Schema: made as the schema is described ---------------------------------
+
+/// The prefix a key of several columns is folded under.
+pub const FOLDED_PREFIX: &str = "__kumo_key_";
+
+/// The longest name a folded column is given by its columns' names; a
+/// longer one is named by a fixed digest of that name instead.
+pub const FOLDED_NAME_MOST: usize = 200;
+
+/// The column a key of several columns is folded into: the prefix, then
+/// each column's name as the hexadecimal of its UTF-8, joined by `_`; past
+/// [`FOLDED_NAME_MOST`] characters, the prefix, `digest_` and that name's
+/// 128-bit FNV-1a digest, so the length never refuses a key.
+pub fn folded_key(columns: &[String]) -> String {
+    let name = format!(
+        "{FOLDED_PREFIX}{}",
+        columns.iter().map(|c| hex(c)).collect::<Vec<_>>().join("_")
+    );
+    if name.len() <= FOLDED_NAME_MOST {
+        return name;
+    }
+    format!("{FOLDED_PREFIX}digest_{:032x}", fnv1a(name.as_bytes()))
+}
+
+/// The 128-bit FNV-1a digest of `bytes`: fixed, and the same on every
+/// platform and in every release.
+fn fnv1a(bytes: &[u8]) -> u128 {
+    const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    bytes.iter().fold(OFFSET, |hash, b| {
+        (hash ^ u128::from(*b)).wrapping_mul(PRIME)
+    })
+}
+
+fn hex(text: &str) -> String {
+    text.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The text whose UTF-8 `hex` is, two digits a byte; none for any other.
+fn unhex(hex: &str) -> Option<String> {
+    let bytes: Option<Vec<u8>> = (0..hex.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok())
+        .collect();
+    String::from_utf8(bytes?).ok()
+}
+
+/// The columns a folded name was made of, where it was made of their
+/// names ([`folded_key`]); none for a digest or any other name.
+fn folded_columns(name: &str) -> Option<Vec<String>> {
+    let rest = name.strip_prefix(FOLDED_PREFIX)?;
+    let parts: Option<Vec<String>> = rest
+        .split('_')
+        .map(|part| {
+            if part.is_empty() || part.len() % 2 != 0 {
+                return None;
+            }
+            unhex(part)
+        })
+        .collect();
+    parts.filter(|p| p.len() > 1)
+}
+
+/// A table of values' size feature: how many member rows hold the value.
+pub const VALUE_ROWS: &str = "__kumo_rows";
+/// A table of values' time column: the earliest time of a member row
+/// holding the value.
+pub const VALUE_FIRST: &str = "__kumo_first";
+
+// --- Query: made as a query is planned ----------------------------------------
+
+/// What separates the parts of a [`linked_column`]: no column name holds it.
+const LINKED: char = '\u{1f}';
+
+/// The name the rows read give a column of the table a link of theirs
+/// points at: the link's column, that table, and its column.
+pub fn linked_column(link: &str, table: &str, column: &str) -> String {
+    format!("{LINKED}{link}{LINKED}{table}{LINKED}{column}")
+}
+
+/// The parts of a [`linked_column`]; none for a column of the table's own.
+fn linked_parts(name: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = name.strip_prefix(LINKED)?.split(LINKED);
+    Some((parts.next()?, parts.next()?, parts.next()?))
+}
+
+const LAG_PREFIX: &str = "__kumo_arl";
+const LAG_SUFFIX: &str = "__";
+
+/// The column of a lagged target `k` windows before the one just before
+/// the anchor: `__kumo_arl0__` that window itself.
+pub fn lag(k: u64) -> String {
+    format!("{LAG_PREFIX}{k}{LAG_SUFFIX}")
+}
+
+// --- Request: made as a request is written ------------------------------------
+
+/// The column of every table that names the example a row belongs to.
+pub const INSTANCE_ID: &str = "instance_id";
+/// The name the request's table of examples goes by, as a refusal of one
+/// of its cells names it (the reference's `_serialize_frame`).
+pub const INSTANCE_TABLE: &str = "instance_table";
+/// The instance table's label column, whatever the question was.
+pub const TARGET: &str = "TARGET";
+/// The key a related table without one of its own is given.
+pub const NODE_ID: &str = "__node_id";
+/// The instance table's column holding each example's anchor time.
+pub const ANCHOR_TIME: &str = "__kumo_anchor_time";
+/// The prefix of the instance table's columns naming each example's
+/// entity ([`entity_reference`]).
+const ENTITY_REFERENCE: &str = "__kumo_entity_ref";
+/// The prefix of the copy of a table's key a request writes where that key
+/// is also the table's link to another (a one-to-one extension table).
+const LINK_COPY: &str = "__kumo_link_";
+/// The names the wire gives its own columns, which a column of the data
+/// may not take (the client's `_RESERVED`).
+pub const WIRE_RESERVED: [&str; 2] = [INSTANCE_ID, ANCHOR_TIME];
+
+/// The instance table's `n`th column naming each example's entity.
+pub fn entity_reference(n: usize) -> String {
+    format!("{ENTITY_REFERENCE}_{n}")
+}
+
+/// Whether `name` is a column naming each example's entity, numbered or
+/// made unique ([`entity_reference`]).
+pub fn is_entity_reference(name: &str) -> bool {
+    name.starts_with(ENTITY_REFERENCE)
+}
+
+/// The copy of the key `column` a request writes where that key is also
+/// its table's link to another.
+pub fn link_copy(column: &str) -> String {
+    format!("{LINK_COPY}{column}")
+}
+
+// --- Read: the provider protocol -------------------------------------------
+
+/// The column of a `neighbors` or `lookup` result naming the seed each row
+/// answers, by its batch position: the reference's own name.
+pub const BATCH_COLUMN: &str = "__kumo_batch__";
+/// The column of a `lookup` result counting the rows that hold the seed's
+/// key: the reference's own name. A dialect may leave it out of an answer
+/// whose seeds say the count is not read
+/// ([`crate::data::SEED_COUNT_UNREAD`]) or that the source enforces the
+/// key unique ([`crate::data::SEED_KEY_UNIQUE`]), each key then held by
+/// one row.
+pub const MATCHES_COLUMN: &str = "__kumo_matches__";
+
+// --- Back to the caller's names --------------------------------------------
+
+/// What a name the core made was made from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Hidden {
+    /// A key of several columns, by its columns ([`folded_key`]).
+    FoldedKey(Vec<String>),
+    /// A column of the table a link points at ([`linked_column`]).
+    Linked {
+        link: String,
+        table: String,
+        column: String,
+    },
+    /// A lagged target ([`lag`]).
+    Lag(u64),
+    /// A column naming each example's entity ([`entity_reference`]).
+    EntityReference(usize),
+    /// The copy of a key that is also a link ([`link_copy`]).
+    LinkCopy(String),
+}
+
+/// What `name` was made from, where the core made it and it still reads
+/// back; none for any other name, and for a folded key named by its digest.
+pub fn decode(name: &str) -> Option<Hidden> {
+    if let Some(columns) = folded_columns(name) {
+        return Some(Hidden::FoldedKey(columns));
+    }
+    if let Some((link, table, column)) = linked_parts(name) {
+        return Some(Hidden::Linked {
+            link: link.to_owned(),
+            table: table.to_owned(),
+            column: column.to_owned(),
+        });
+    }
+    if let Some(k) = name
+        .strip_prefix(LAG_PREFIX)
+        .and_then(|rest| rest.strip_suffix(LAG_SUFFIX))
+        .and_then(|k| k.parse().ok())
+    {
+        return Some(Hidden::Lag(k));
+    }
+    if let Some(n) = name
+        .strip_prefix(ENTITY_REFERENCE)
+        .and_then(|rest| rest.strip_prefix('_'))
+        .and_then(|n| n.parse().ok())
+    {
+        return Some(Hidden::EntityReference(n));
+    }
+    name.strip_prefix(LINK_COPY)
+        .map(|column| Hidden::LinkCopy(column.to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn texts(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| (*n).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_folded_key_reads_back_as_its_columns() {
+        let key = texts(&["offer_id", "product_id"]);
+        let name = folded_key(&key);
+        assert_eq!(name, "__kumo_key_6f666665725f6964_70726f647563745f6964");
+        assert_eq!(decode(&name), Some(Hidden::FoldedKey(key)));
+    }
+
+    #[test]
+    fn a_long_folded_key_is_a_digest_and_reads_back_as_nothing() {
+        let key = vec!["a".repeat(60), "b".repeat(60)];
+        let name = folded_key(&key);
+        assert!(name.len() <= FOLDED_NAME_MOST);
+        assert!(name.starts_with("__kumo_key_digest_"));
+        assert_eq!(folded_key(&key), name);
+        assert_eq!(decode(&name), None);
+    }
+
+    #[test]
+    fn every_made_name_reads_back_as_what_it_was_made_from() {
+        assert_eq!(
+            decode(&linked_column("cid", "customers", "city")),
+            Some(Hidden::Linked {
+                link: "cid".into(),
+                table: "customers".into(),
+                column: "city".into(),
+            })
+        );
+        assert_eq!(lag(0), "__kumo_arl0__");
+        assert_eq!(decode(&lag(12)), Some(Hidden::Lag(12)));
+        assert_eq!(entity_reference(1), "__kumo_entity_ref_1");
+        assert_eq!(
+            decode(&entity_reference(1)),
+            Some(Hidden::EntityReference(1))
+        );
+        assert!(is_entity_reference(&entity_reference(0)));
+        assert_eq!(link_copy("id"), "__kumo_link_id");
+        assert_eq!(
+            decode(&link_copy("id")),
+            Some(Hidden::LinkCopy("id".into()))
+        );
+        assert_eq!(decode("city"), None);
+        assert_eq!(decode(BATCH_COLUMN), None);
+    }
+}

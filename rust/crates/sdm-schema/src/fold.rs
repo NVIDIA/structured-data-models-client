@@ -10,13 +10,14 @@
 //! key's order, [`ops::SchemaInference::composite_links`]). Only a run sees
 //! either folded: each key of several columns, and each foreign key of
 //! several columns, becomes one hidden column of its table
-//! ([`folded_name`]), so the graph, the query and the labels see one column
+//! ([`names::folded_key`]), so the graph, the query and the labels see one column
 //! at each end of every link ([`operational`], and [`crate::graph::folded`]). The
 //! values are folded by `sdm-engine` alone; this module names the columns,
 //! and decides which links are kept.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use sdm_contract::names::{self, FOLDED_PREFIX, Hidden};
 use sdm_contract::ops::{
     self, ColumnRef, DescribedColumn, DescribedTable, Dtype, SourceDescription, Stype,
 };
@@ -26,62 +27,6 @@ use sdm_contract::{CoreWarning, Detail, Scalar, Sentence};
 /// A link as the contract holds it: `[foreign key, referenced key]` for a
 /// link of one column, or a composite link of `2n` columns.
 pub type Link = Vec<ColumnRef>;
-
-/// The prefix a key of several columns is folded under.
-pub const FOLDED_PREFIX: &str = "__kumo_key_";
-
-/// The longest name a folded column is given by its columns' names; a
-/// longer one is named by a fixed digest of that name instead.
-pub const FOLDED_NAME_MOST: usize = 200;
-
-/// The column a key of several columns is folded into: the prefix, then
-/// each column's name as the hexadecimal of its UTF-8, joined by `_`; past
-/// [`FOLDED_NAME_MOST`] characters, the prefix, `digest_` and that name's
-/// 128-bit FNV-1a digest, so the length never refuses a key.
-pub fn folded_name(key: &[String]) -> String {
-    let name = format!(
-        "{FOLDED_PREFIX}{}",
-        key.iter().map(|c| hex(c)).collect::<Vec<_>>().join("_")
-    );
-    if name.len() <= FOLDED_NAME_MOST {
-        return name;
-    }
-    format!("{FOLDED_PREFIX}digest_{:032x}", fnv1a(name.as_bytes()))
-}
-
-/// The 128-bit FNV-1a digest of `bytes`: fixed, and the same on every
-/// platform and in every release.
-fn fnv1a(bytes: &[u8]) -> u128 {
-    const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
-    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
-    bytes.iter().fold(OFFSET, |hash, b| {
-        (hash ^ u128::from(*b)).wrapping_mul(PRIME)
-    })
-}
-
-fn hex(text: &str) -> String {
-    text.bytes().map(|b| format!("{b:02x}")).collect()
-}
-
-/// The columns a folded name was made of, where it was made of their
-/// names ([`folded_name`]); none for a digest or any other name.
-pub fn columns_of(name: &str) -> Option<Vec<String>> {
-    let rest = name.strip_prefix(FOLDED_PREFIX)?;
-    let parts: Option<Vec<String>> = rest
-        .split('_')
-        .map(|part| {
-            if part.is_empty() || part.len() % 2 != 0 {
-                return None;
-            }
-            let bytes: Option<Vec<u8>> = (0..part.len())
-                .step_by(2)
-                .map(|at| u8::from_str_radix(part.get(at..at + 2)?, 16).ok())
-                .collect();
-            String::from_utf8(bytes?).ok()
-        })
-        .collect();
-    parts.filter(|p| p.len() > 1)
-}
 
 /// `columns` as a person reads a key of several columns: `(a, b)`.
 pub fn columns_text<S: AsRef<str>>(columns: &[S]) -> String {
@@ -111,12 +56,12 @@ pub fn shown(text: &str) -> String {
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .map_or(after.len(), |e| e + FOLDED_PREFIX.len());
         let name = after[..end].trim_end_matches('_');
-        match columns_of(name) {
-            Some(columns) => {
+        match names::decode(name) {
+            Some(Hidden::FoldedKey(columns)) => {
                 out.push_str(&columns_text(&columns));
                 rest = &after[name.len()..];
             }
-            None => {
+            _ => {
                 out.push_str(FOLDED_PREFIX);
                 rest = &after[FOLDED_PREFIX.len()..];
             }
@@ -242,7 +187,7 @@ fn alike(a: &str, b: &str) -> bool {
     a == "unknown" || b == "unknown" || (a == b && a != "other")
 }
 
-fn names(columns: &[ColumnRef]) -> Vec<String> {
+fn column_names(columns: &[ColumnRef]) -> Vec<String> {
     columns.iter().map(|c| c.column.clone()).collect()
 }
 
@@ -297,7 +242,7 @@ fn ordered(
             vec![
                 ("link", Detail::text(link_text(link))),
                 ("target_table", Detail::text(&target.name)),
-                ("columns", texts(&names(referenced))),
+                ("columns", texts(&column_names(referenced))),
                 ("key", texts(key)),
             ],
         )));
@@ -509,7 +454,7 @@ pub fn operational(description: &SourceDescription) -> Folded {
     let mut out = description.clone();
     let mut folds: Vec<Fold> = Vec::new();
     let mut add = |tables: &mut Vec<DescribedTable>, name: &str, parts: &[String]| -> String {
-        let column = folded_name(parts);
+        let column = names::folded_key(parts);
         if let Some(table) = tables.iter_mut().find(|t| t.name == name)
             && !table.columns.iter().any(|c| c.name == column)
         {
@@ -540,8 +485,8 @@ pub fn operational(description: &SourceDescription) -> Folded {
     }
     for link in links {
         let (foreign, referenced) = ends(&link);
-        let source = add(&mut out.tables, &foreign[0].table, &names(foreign));
-        let target = folded_name(&names(referenced));
+        let source = add(&mut out.tables, &foreign[0].table, &column_names(foreign));
+        let target = names::folded_key(&column_names(referenced));
         let folded = vec![
             ColumnRef {
                 table: foreign[0].table.clone(),
@@ -572,27 +517,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_folded_name_reads_back_as_its_columns() {
-        let key = vec!["offer_id".to_owned(), "product_id".to_owned()];
-        let name = folded_name(&key);
-        assert_eq!(
-            name,
-            "__kumo_key_6f666665725f6964_70726f647563745f6964".to_owned()
-        );
-        assert_eq!(columns_of(&name), Some(key));
+    fn a_message_shows_a_folded_key_by_its_columns_and_a_digest_as_it_is() {
+        let name = names::folded_key(&["offer_id".into(), "product_id".into()]);
         assert_eq!(
             shown(&format!("route lines.{name} -> offers.{name}.")),
             "route lines.(offer_id, product_id) -> offers.(offer_id, product_id)."
         );
-    }
-
-    #[test]
-    fn a_long_name_is_a_digest_and_shown_as_it_is() {
-        let key = vec!["a".repeat(60), "b".repeat(60)];
-        let name = folded_name(&key);
-        assert!(name.len() <= FOLDED_NAME_MOST);
-        assert!(name.starts_with("__kumo_key_digest_"));
-        assert_eq!(folded_name(&key), name);
-        assert_eq!(shown(&name), name);
+        let digest = names::folded_key(&["a".repeat(60), "b".repeat(60)]);
+        assert_eq!(shown(&digest), digest);
     }
 }

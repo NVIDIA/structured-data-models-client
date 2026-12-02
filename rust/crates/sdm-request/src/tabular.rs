@@ -14,6 +14,7 @@ use sdm_contract::direct::{
     ColumnFlags, DirectInference, EncodedDirectBody, EncodedTableShape, FloatStorage,
     PrimitiveOption, TabularColumn, TabularColumns,
 };
+use sdm_contract::names::INSTANCE_TABLE;
 use sdm_contract::ops::{DescribedTable, Dtype, SourceDescription, Stype};
 use sdm_contract::{CoreError, CoreWarning, Detail, Scalar, Sentence};
 use sdm_wire::json::Value;
@@ -748,14 +749,14 @@ pub fn body(
                 ),
             ]),
         ),
-        ("schema", object([("instance_table", instance)])),
+        ("schema", object([(INSTANCE_TABLE, instance)])),
         (
             "context",
-            object([("instance_table", encode_table(plan, context, float_text)?)]),
+            object([(INSTANCE_TABLE, encode_table(plan, context, float_text)?)]),
         ),
         (
             "predict",
-            object([("instance_table", encode_table(plan, scoring, float_text)?)]),
+            object([(INSTANCE_TABLE, encode_table(plan, scoring, float_text)?)]),
         ),
         (
             "output",
@@ -817,7 +818,7 @@ pub fn check_body(
         || payload.get("task") != Some(&task)
         || payload.get("schema")
             != Some(&object([(
-                "instance_table",
+                INSTANCE_TABLE,
                 instance_schema(&body.columns, &body.primary_key),
             )]))
         || payload.get("output")
@@ -838,7 +839,7 @@ pub fn check_body(
     let table = |half: &str, shape: &EncodedTableShape| -> Result<(), CoreError> {
         let table = payload
             .get(half)
-            .and_then(|v| v.get("instance_table"))
+            .and_then(|v| v.get(INSTANCE_TABLE))
             .ok_or_else(protocol)?;
         if !matches!(payload.get(half),Some(Value::Object(fields)) if fields.len()==1)
             || !matches!(table,Value::Object(fields) if fields.len()==3)

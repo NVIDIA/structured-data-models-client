@@ -191,10 +191,15 @@ fn unlinkable(
             .filter(|c| {
                 table.time_column.as_deref() != Some(c.name.as_str())
                     && (c.dtype == Dtype::String
-                        || matches!(c.dtype, Dtype::Int | Dtype::Int16 | Dtype::Int32 | Dtype::Int64))
+                        || matches!(
+                            c.dtype,
+                            Dtype::Int | Dtype::Int16 | Dtype::Int32 | Dtype::Int64
+                        ))
                     && counted(observed, &table.name, &c.name)
                         .is_some_and(|count| count.missing == 0 && repeats(count) == 0)
-                    && named.get(c.name.as_str()).is_some_and(|holders| holders.len() > 1)
+                    && named
+                        .get(c.name.as_str())
+                        .is_some_and(|holders| holders.len() > 1)
                     && !keyed_by.contains(c.name.as_str())
                     && dates.get(table.name.as_str()) != Some(&c.name.as_str())
             })

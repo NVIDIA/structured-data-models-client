@@ -9,10 +9,11 @@
 //! (`composite-keys.md`).
 
 use sdm_contract::graph::{GraphColumn, GraphLink, GraphTable, SchemaGraph};
+use sdm_contract::names::folded_key;
 use sdm_contract::ops::{ColumnRef, Dtype, HeldSchema, SourceDescription, Stype};
 use sdm_contract::{CoreError, Detail, Sentence};
 
-use crate::fold::{ends, folded_name, is_composite};
+use crate::fold::{ends, is_composite};
 use crate::held::named_dtype;
 
 /// The graph of the schema a host holds: each column whose data type a
@@ -106,7 +107,7 @@ pub fn from_description(description: &SourceDescription) -> Result<SchemaGraph, 
 }
 
 /// `graph` as a query is resolved against it: each key of several columns
-/// keyed by the one column it is folded into ([`folded_name`]), and each
+/// keyed by the one column it is folded into ([`folded_key`]), and each
 /// link between such keys a link between the folded columns at its two
 /// ends, where it stands; each folded column added last to its table. A
 /// graph with neither is as it is.
@@ -119,7 +120,7 @@ pub fn folded(graph: &SchemaGraph) -> SchemaGraph {
     }
     let mut out = graph.clone();
     let add = |out: &mut SchemaGraph, name: &str, parts: &[String]| -> String {
-        let column = folded_name(parts);
+        let column = folded_key(parts);
         if let Some(table) = out.tables.iter_mut().find(|t| t.name == name)
             && table.column(&column).is_none()
         {
@@ -238,7 +239,7 @@ mod tests {
         assert_eq!(graph.links[1].child, "lines");
         assert_eq!(graph.links[1].parent_columns, graph.tables[0].key);
         let folded = folded(&graph);
-        let name = folded_name(&["a".into(), "b".into()]);
+        let name = folded_key(&["a".into(), "b".into()]);
         assert_eq!(folded.tables[0].key, std::slice::from_ref(&name));
         assert!(folded.tables[1].column(&name).is_some());
         assert_eq!(

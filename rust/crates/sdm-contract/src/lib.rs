@@ -29,6 +29,7 @@ pub mod facts;
 pub mod frames;
 pub mod graph;
 pub mod labels;
+pub mod names;
 pub mod ops;
 pub mod pql;
 pub mod rebind;

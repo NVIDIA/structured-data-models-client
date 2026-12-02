@@ -82,6 +82,7 @@ use sdm_contract::data::{
     TextTimes,
 };
 use sdm_contract::graph::GraphLink;
+use sdm_contract::names;
 use sdm_contract::ops::{
     ColumnRef, ForecastStep, Materialized, MemoBounds, MemoRows, MemoStoredTime, OperationResult,
     ProfileName, ProfileSpec, QueryFacts, RequestBatch, RequestState, SamplerMemo, Seed,
@@ -104,7 +105,7 @@ use sdm_engine::time::Instant;
 use sdm_engine::time::offset::{Offset, timeframe};
 use sdm_engine::time::text::{Reader, Unread};
 use sdm_request::options::{self, AskedAnchor, AskedSeed, Kind as Task};
-use sdm_request::payload::{self, RESERVED, Sampled};
+use sdm_request::payload::{self, Sampled};
 
 use crate::describe::{ask, describe};
 use crate::profiles::Profile;
@@ -759,7 +760,7 @@ fn column_table(node: &PqlNode) -> &str {
 
 /// A filter's column: one of the aggregated table's, or one of the table
 /// a link of it points at, which the rows read carry once looked up
-/// ([`linked_name`]); the validation refuses any other.
+/// ([`names::linked_column`]); the validation refuses any other.
 fn filter_column(node: &PqlNode, table: &str) -> Result<Shape, CoreError> {
     if let NodeKind::Join {
         target,
@@ -771,7 +772,7 @@ fn filter_column(node: &PqlNode, table: &str) -> Result<Shape, CoreError> {
         && column.table == rhs_key.table
         && column.column != "*"
     {
-        return Ok(Shape::Column(linked_name(
+        return Ok(Shape::Column(names::linked_column(
             &lhs_key.column,
             &column.table,
             &column.column,
@@ -785,21 +786,6 @@ fn filter_column(node: &PqlNode, table: &str) -> Result<Shape, CoreError> {
             "a filter's operand that is not the table's column",
         )),
     }
-}
-
-/// What separates the parts of a [`linked_name`]: no column name holds it.
-const LINKED: char = '\u{1f}';
-
-/// The name the rows read give a column of the table a link of theirs
-/// points at: the link's column, that table, and its column.
-fn linked_name(link: &str, table: &str, column: &str) -> String {
-    format!("{LINKED}{link}{LINKED}{table}{LINKED}{column}")
-}
-
-/// The parts of a [`linked_name`]; none for a column of the table's own.
-fn linked_parts(name: &str) -> Option<(&str, &str, &str)> {
-    let mut parts = name.strip_prefix(LINKED)?.split(LINKED);
-    Some((parts.next()?, parts.next()?, parts.next()?))
 }
 
 /// A condition, `NOT`, `AND` or `OR` as a [`Shape`], each condition's
@@ -2641,7 +2627,7 @@ fn reserved(description: &SourceDescription) -> Result<(), CoreError> {
         .flat_map(|t| {
             t.columns
                 .iter()
-                .filter(|c| RESERVED.contains(&c.name.as_str()))
+                .filter(|c| names::WIRE_RESERVED.contains(&c.name.as_str()))
                 .map(move |c| (t.name.as_str(), c.name.as_str()))
         })
         .collect();
@@ -2661,7 +2647,7 @@ fn reserved(description: &SourceDescription) -> Result<(), CoreError> {
     // not need (`_unreserved`), for the host's words.
     let unreserved = |column: &str| {
         let suggested = format!("{}_from_the_data", column.trim_start_matches('_'));
-        if RESERVED.contains(&suggested.as_str()) {
+        if names::WIRE_RESERVED.contains(&suggested.as_str()) {
             format!("{column}_")
         } else {
             suggested
@@ -4513,7 +4499,9 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
                 let edge = graph
                     .edges
                     .iter()
-                    .find(|edge| edge.child == window.table && edge.column().ok() == Some(column.as_str()))
+                    .find(|edge| {
+                        edge.child == window.table && edge.column().ok() == Some(column.as_str())
+                    })
                     .ok_or_else(|| internal("link target does not refer to an entity table"))?;
                 if !sampled_payload
                     .tables
@@ -5055,7 +5043,7 @@ pub(crate) struct Fetch<'g> {
     end: Offset,
     columns: BTreeSet<String>,
     /// The columns its filters read of tables its links point at: each
-    /// read for the rows, by its [`linked_name`], from the link's column.
+    /// read for the rows, by its [`names::linked_column`], from the link's column.
     linked: Vec<Linked<'g>>,
 }
 
@@ -5147,16 +5135,21 @@ fn fetches<'g>(
         // by the link's column, which the aggregated table's read holds.
         let mut linked = Vec::new();
         for name in columns.clone() {
-            if let Some((link, parent, column)) = linked_parts(&name) {
+            if let Some(names::Hidden::Linked {
+                link,
+                table: parent,
+                column,
+            }) = names::decode(&name)
+            {
                 columns.remove(&name);
-                columns.insert(link.to_owned());
+                columns.insert(link.clone());
                 linked.push(Linked {
                     name: name.clone(),
-                    link: link.to_owned(),
+                    link,
                     table: graph
-                        .table(parent)
+                        .table(&parent)
                         .ok_or_else(|| internal("a filter's table is not in the graph"))?,
-                    column: column.to_owned(),
+                    column,
                 });
             }
         }

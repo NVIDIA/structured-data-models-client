@@ -5,6 +5,7 @@
 //! Admit one provider-computed column without re-inferring existing declarations.
 use crate::run::{Asker, Attachment, Attachments, Run, internal};
 use sdm_contract::data::{DataRequest, RelationColumn};
+use sdm_contract::names;
 use sdm_contract::ops::{
     DescribedColumn, DescribedSource, HeldSchema, NamedTable, OperationResult,
 };
@@ -40,8 +41,8 @@ async fn run(
             "the column name and SQL expression must be nonempty",
         ));
     }
-    if call.name.starts_with(sdm_engine::graph::RESERVED_PREFIX)
-        || sdm_request::payload::RESERVED.contains(&call.name.as_str())
+    if call.name.starts_with(names::RESERVED_PREFIX)
+        || names::WIRE_RESERVED.contains(&call.name.as_str())
     {
         return Err(invalid(
             "the calculated column name is reserved by the engine",
@@ -204,8 +205,8 @@ pub(crate) fn project(
     for column in calculated {
         if column.name.is_empty()
             || column.expression.trim().is_empty()
-            || column.name.starts_with(sdm_engine::graph::RESERVED_PREFIX)
-            || sdm_request::payload::RESERVED.contains(&column.name.as_str())
+            || column.name.starts_with(names::RESERVED_PREFIX)
+            || names::WIRE_RESERVED.contains(&column.name.as_str())
             || relation.columns.iter().any(|c| c.name == column.name)
         {
             return Err(invalid(

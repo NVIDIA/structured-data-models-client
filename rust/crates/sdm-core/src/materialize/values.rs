@@ -37,10 +37,7 @@ use sdm_contract::ops::DescribedColumn;
 use sdm_contract::pql::{NamedLink, ValueTable};
 use sdm_engine::random::hash;
 
-/// A table of values' size feature.
-pub(super) const ROWS: &str = "__kumo_rows";
-/// A table of values' time column.
-pub(super) const FIRST: &str = "__kumo_first";
+use sdm_contract::names::{VALUE_FIRST as FIRST, VALUE_ROWS as ROWS};
 
 use crate::pql::value_table_of as decoded;
 pub(super) use crate::pql::value_table_shown as shown;

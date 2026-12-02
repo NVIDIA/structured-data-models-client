@@ -72,11 +72,11 @@ pub fn encode(
                 .with_field("dtype", Detail::text("float")));
         }
     }
-    if crate::graph::folded_name(key).len() > crate::graph::FOLDED_NAME_MOST {
+    if sdm_contract::names::folded_key(key).len() > sdm_contract::names::FOLDED_NAME_MOST {
         return Err(refusal("name_long", "", "")
             .with_field(
                 "limit",
-                Detail::Scalar(Scalar::UInt64(crate::graph::FOLDED_NAME_MOST as u64)),
+                Detail::Scalar(Scalar::UInt64(sdm_contract::names::FOLDED_NAME_MOST as u64)),
             )
             .with_field(
                 "columns",
