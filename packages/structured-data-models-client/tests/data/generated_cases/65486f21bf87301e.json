@@ -3,6 +3,32 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
+  "labels": [
+   {
+    "2024-03-01": [
+     [
+      {
+       "type": "str",
+       "value": "Nice"
+      },
+      {
+       "type": "float",
+       "value": 4.5
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "Paris"
+      },
+      {
+       "type": "float",
+       "value": 37.5
+      }
+     ]
+    ]
+   }
+  ],
   "task": "regression"
  },
  "indices": [
@@ -51,7 +77,6 @@
    "q1_id"
   ]
  },
- "known": "a filter on a time column held as text is refused: \"facts.at has type string but constant 2024-02-01 has type time\"",
  "links": [
   [
    "p1",

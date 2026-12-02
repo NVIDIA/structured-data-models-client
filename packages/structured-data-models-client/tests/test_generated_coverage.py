@@ -143,14 +143,6 @@ KNOWN: list[Known] = [
         refused=lambda reason: reason == 'aggregate',
     ),
     Known(
-        lambda case: (
-            case.question.filter == 'time'
-            and (case.grown.topology.time == 'text' or case.source == 'sqlite')
-        ),
-        'a filter on a time column held as text is refused: "facts.at has '
-        'type string but constant 2024-02-01 has type time"',
-    ),
-    Known(
         lambda case: case.question.filter == 'bool' and case.source == 'sqlite',
         'on SQLite, which holds a boolean as 0 or 1, a filter `= true` on it '
         'is refused: "facts.flag has type int but constant true has type '

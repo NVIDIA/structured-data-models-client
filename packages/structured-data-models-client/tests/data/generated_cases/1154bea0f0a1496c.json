@@ -3,6 +3,258 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
+  "labels": [
+   {
+    "2023-12-02": [
+     [
+      {
+       "type": "str",
+       "value": "cards2"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "cards3"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "cards5"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "cards6"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "cards7"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "cards8"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-01-01": [
+     [
+      {
+       "type": "str",
+       "value": "cards2"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "cards3"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "cards5"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "cards6"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "cards7"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "cards8"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-01-31": [
+     [
+      {
+       "type": "str",
+       "value": "cards2"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "cards3"
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "cards5"
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "cards6"
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "cards7"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "cards8"
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "str",
+       "value": "cards2"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "cards3"
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "cards5"
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "cards6"
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "cards7"
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "cards8"
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ]
+    ]
+   }
+  ],
   "task": "binary_classification"
  },
  "indices": [
@@ -54,7 +306,6 @@
    "p1_id"
   ]
  },
- "known": "a filter on a time column held as text is refused: \"facts.at has type string but constant 2024-02-01 has type time\"",
  "links": [
   [
    "facts",

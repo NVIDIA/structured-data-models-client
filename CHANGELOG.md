@@ -125,6 +125,9 @@ these packages. The three Python distributions share one version.
 
 ### Fixed
 
+- **A filter on a time column held as text.**
+  `WHERE facts.at > 2024-02-01`, where `facts.at` is the time column and holds its dates as text (as SQLite holds every date), was refused: "facts.at has type string but constant 2024-02-01 has type time".
+  The query check now reads a text column that means a time as a time, as every read of its values already does, so the filter is answered.
 - **A source of your own holding its times as text.**
   A `Source` that stores its time column as text and declares how that text reads (`text_times`) was refused with `UNSUPPORTED_REQUEST` whenever the client worked out the earliest and latest time itself, which it does for a source that does not answer `time_bounds`.
   The client now reads those times by the reading the source declares, as it reads them everywhere else, so the request is answered.

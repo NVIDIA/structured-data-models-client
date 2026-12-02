@@ -704,7 +704,7 @@ fn schema_definition(schema: &SchemaGraph) -> Result<parser::SchemaDefinition, C
                     .map(|c| Column {
                         name: c.name.clone(),
                         stype: parser_stype(c.stype),
-                        dtype: parser_dtype(c.dtype),
+                        dtype: validated_dtype(c.dtype, c.stype),
                     })
                     .collect();
                 let definition = TableDefinition {
@@ -732,6 +732,18 @@ fn schema_definition(schema: &SchemaGraph) -> Result<parser::SchemaDefinition, C
             })
             .collect(),
     })
+}
+
+/// A column's data type as the validator reads it: a column of text that
+/// means a time is read as a time wherever the core reads it (`Times`), so
+/// the validator types it as one, and a comparison of it with a date is
+/// one of two times, as the reference reads such a column once its tables
+/// are loaded.
+fn validated_dtype(dtype: Dtype, stype: Stype) -> t::Dtype {
+    match (dtype, stype) {
+        (Dtype::String, Stype::Timestamp) => t::Dtype::Time,
+        _ => parser_dtype(dtype),
+    }
 }
 
 /// A link of one column, as the validator holds it; one of several is the
