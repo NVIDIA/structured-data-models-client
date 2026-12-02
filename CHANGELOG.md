@@ -23,6 +23,11 @@ these packages. The three Python distributions share one version.
 - **`FOR t.c IN (...)` takes any number of entity IDs.**
   A list of more than 1,000 IDs was refused with `PQL_MODEL_ENTITY_ID_LIST_TOO_LONG`, though the list's length bounds nothing: the entities scored are the ones `indices=` names.
   Such a query is now answered, and the code is gone.
+- **A SQLite column declared `BOOLEAN` is read as a boolean.**
+  SQLite stores a boolean as 0 or 1, and a column declared `BOOLEAN` (or any type naming `BOOL`) was read as an integer, so `WHERE facts.flag = true` was refused: "facts.flag has type int but constant true has type bool".
+  Such a column is now a boolean, its 0 read as false and any other number as true, so `facts.flag = true` is answered as on every other source.
+  On such a column `facts.flag = 1` is now refused as comparing a boolean with a number, as it is elsewhere; write `= true`.
+  A column declared `INTEGER` is still an integer, whatever it holds.
 - **Messages name the core's hidden tables and keys the same way everywhere.**
   A request's errors and warnings now name a table of a column's values as that column, `values of t.c`, as the query's diagnostics already did, and the query's diagnostics now name a key of several columns by its columns, `t.(a, b)`, as a request's errors already did.
   Before, each showed the internal name.

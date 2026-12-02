@@ -8,9 +8,10 @@ the caller's own, `InMemorySource`, written against the public `Source`
 interface alone (`docs/reference/data-providers.md`).
 
 `stored` is each table as the source holds it, which is what the oracle
-reads: SQLite has no boolean, decimal or time type, so a boolean is held
-as 0 or 1, a decimal as a float, and a date or a timestamp as ISO text,
-as SQLite's own date functions write them.
+reads: SQLite has no decimal or time type, so a decimal is held as a
+float, and a date or a timestamp as ISO text, as SQLite's own date
+functions write them. A boolean is stored as 0 or 1 in a column declared
+`BOOLEAN`, which the client reads as a boolean.
 """
 
 from __future__ import annotations
@@ -55,9 +56,7 @@ def stored(source: str, frame: pd.DataFrame) -> pd.DataFrame:
     for column in out.columns:
         series = out[column]
         sample = series.dropna()
-        if pd.api.types.is_bool_dtype(series):
-            out[column] = series.astype('Int64')
-        elif len(sample) and isinstance(sample.iloc[0], Decimal):
+        if len(sample) and isinstance(sample.iloc[0], Decimal):
             out[column] = series.map(
                 lambda v: None if v is None else float(v)
             ).astype('Float64')
@@ -190,6 +189,19 @@ def postgres_dsn() -> str | None:
     return dsn
 
 
+def _declared(kind: pa.DataType) -> str:
+    """The SQLite type a column of `kind` is declared with."""
+    if pa.types.is_boolean(kind):
+        return 'BOOLEAN'
+    if pa.types.is_integer(kind):
+        return 'INTEGER'
+    if pa.types.is_floating(kind):
+        return 'REAL'
+    if pa.types.is_string(kind) or pa.types.is_large_string(kind):
+        return 'TEXT'
+    raise TypeError(f'no SQLite declaration for {kind}')
+
+
 @contextmanager
 def opened(
     source: str, tables: dict[str, pd.DataFrame], scratch: Path
@@ -221,10 +233,15 @@ def opened(
         lite = dbapi.connect(str(scratch / f'{uuid.uuid4().hex}.sqlite'))
         try:
             for name, frame in tables.items():
+                table = arrow(stored('sqlite', frame))
                 with lite.cursor() as cursor:
-                    cursor.adbc_ingest(
-                        name, arrow(stored('sqlite', frame)), mode='create'
+                    # Declared as a SQLite table is written by hand: the
+                    # driver's own table would declare a boolean INTEGER.
+                    columns = ', '.join(
+                        f'"{f.name}" {_declared(f.type)}' for f in table.schema
                     )
+                    cursor.execute(f'CREATE TABLE "{name}" ({columns})')
+                    cursor.adbc_ingest(name, table, mode='append')
             lite.commit()
             yield SQLiteSource(lite)
         finally:
