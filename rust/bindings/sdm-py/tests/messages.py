@@ -71,13 +71,13 @@ def validate(query: str) -> tuple[bytes, dict[int, bytes]]:
         'tables': [
             {
                 'name': 'users',
+                'source': {'source': ['users']},
                 'columns': [
                     {'name': 'id', 'stype': 'ID', 'dtype': 'int'},
                     {'name': 'age', 'stype': 'numerical', 'dtype': 'float'},
                 ],
-                'primary_key': 'id',
+                'primary_key': ['id'],
                 'time_column': None,
-                'end_time_column': None,
             }
         ],
         'links': [],

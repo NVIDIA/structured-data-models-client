@@ -590,10 +590,27 @@ def test_a_saved_case_is_the_generated_one(case: Case, tmp_path: Path):
     assert sorted(spans_on_file) == sorted(case.grown.tables), tables.name
     stream = tables.read_bytes()
     for name, (start, length) in spans_on_file.items():
-        read = pa.ipc.open_stream(stream[start : start + length]).read_all()
-        want = arrow(case.grown.tables[name])
+        read = _comparable(
+            pa.ipc.open_stream(stream[start : start + length]).read_all()
+        )
+        want = _comparable(arrow(case.grown.tables[name]))
         assert read.schema.equals(want.schema), f'{tables.name}: {name}'
         assert read.equals(want), f'{tables.name}: {name}'
+
+
+def _comparable(table: pa.Table) -> pa.Table:
+    """`table` with the storage choices pandas versions differ on made
+    alike: pandas 2 gives `string` and nanosecond times, pandas 3
+    `large_string` and microsecond times, for the same values."""
+    fields = []
+    for field in table.schema:
+        kind = field.type
+        if pa.types.is_large_string(kind):
+            kind = pa.string()
+        elif pa.types.is_timestamp(kind):
+            kind = pa.timestamp('us', kind.tz)
+        fields.append(pa.field(field.name, kind, field.nullable))
+    return table.cast(pa.schema(fields))
 
 
 def test_the_saved_cases_are_listed():
