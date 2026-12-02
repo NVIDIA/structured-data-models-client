@@ -133,3 +133,14 @@ fn every_listed_code_is_still_emitted() {
         assert!(made, "{:?} is listed and no longer emitted", u.rule);
     }
 }
+
+#[test]
+fn every_rule_has_its_own_name_and_a_gathered_refusal_is_named_by_its_code() {
+    let names: BTreeSet<&str> = UNSUPPORTED.iter().map(|u| u.rule.name()).collect();
+    assert_eq!(names.len(), UNSUPPORTED.len(), "two rules share a name");
+    for u in UNSUPPORTED {
+        if let Code::NotYet(code) = u.code {
+            assert_eq!(u.rule.name(), code);
+        }
+    }
+}

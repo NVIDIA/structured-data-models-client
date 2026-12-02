@@ -131,6 +131,63 @@ pub enum Rule {
 }
 
 impl Rule {
+    /// The rule's name, as a `not_yet_materialize` refusal names it: an
+    /// entry refused as gathering meets it is named by its code.
+    pub const fn name(self) -> &'static str {
+        match self {
+            R::TabularManyTables => "tabular_many_tables",
+            R::TabularRelationships => "tabular_relationships",
+            R::SampledSource => "sampled_source",
+            R::TemporalTarget => "temporal_target",
+            R::TimestampAggregation => "timestamp_aggregation",
+            R::TemporalAggregationInFilter => "temporal_aggregation_in_filter",
+            R::PastWindow => "past_window",
+            R::MixedStaticAndTemporal => "mixed_static_and_temporal",
+            R::StaticListDistinctClassify => "static_list_distinct_classify",
+            R::FirstLastOfForeignKey => "first_last_of_foreign_key",
+            R::ForWhenTraining => "for_when_training",
+            R::EntitiesWhenTraining => "entities_when_training",
+            R::StaticMultilabel => "static_multilabel",
+            R::Multilabel => "multilabel",
+            R::StaticLinkPrediction => "static_link_prediction",
+            R::ImplicitJoin => "implicit_join",
+            R::TextOrder => "text_order",
+            R::KeyColumnFilter => "key_column_filter",
+            R::ColumnOperation => "column_operation",
+            R::FirstLastCountDistinct => "first_last_count_distinct",
+            R::NonNumericAggregation => "non_numeric_aggregation",
+            R::ListDistinctOutsideTarget => "list_distinct_outside_target",
+            R::NestedAggregation => "nested_aggregation",
+            R::KeyReference => "key_reference",
+            R::ForWithoutEntities => "for_without_entities",
+            R::EntityListWithEquals => "entity_list_with_equals",
+            R::LongEntityList => "long_entity_list",
+            R::EntityListRequired => "entity_list_required",
+            R::EntityOperator => "entity_operator",
+            R::EntitiesWithForEach => "entities_with_for_each",
+            R::SingleTable => "single_table",
+            R::Relationships => "relationships",
+            R::StaticTarget => "static_target",
+            R::DerivedTarget => "derived_target",
+            R::EntityFilter => "entity_filter",
+            R::Counterfactual => "counterfactual",
+            R::RankForeignKey => "rank_foreign_key",
+            R::Forecasting => "forecasting",
+            R::TopK => "top_k",
+            R::Classes => "classes",
+            R::OpenWindow => "open_window",
+            R::ListTargetAlongChain => "list_target_along_a_chain",
+            R::LabelsAlongChain => "labels_along_a_chain",
+            R::RankingLabels => "ranking_labels",
+            R::LinkPredictionStatistic => "link_prediction_statistic",
+            R::LinkPredictionLags => "link_prediction_lags",
+            R::ListDistinctOperand => "aggregation",
+            R::TargetStype => "target_stype",
+            R::ProblemType => "problem_type",
+            R::LinkLabelsOnly => "link_labels_only",
+        }
+    }
+
     /// This rule's entry.
     pub fn entry(self) -> &'static Unsupported {
         UNSUPPORTED

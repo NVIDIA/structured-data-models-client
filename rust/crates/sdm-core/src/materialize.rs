@@ -108,7 +108,7 @@ use sdm_request::options::{self, AskedAnchor, AskedSeed, Kind as Task};
 use sdm_request::payload::{self, Sampled};
 
 use crate::describe::{ask, describe};
-use crate::profiles::Profile;
+use crate::profiles::{Profile, Rule};
 use crate::run::{ArrowData, Asker, Attachment, internal};
 
 /// The warning that indices the sampler's reads would use are missing.
@@ -527,11 +527,11 @@ fn asked(query: &ValidatedQuery) -> Result<Asked, CoreError> {
     // (`execute_filter` over the entity's row and its aggregations).
     let (entity, filter) = match &query.entity.kind {
         NodeKind::Filter { target, condition } => (
-            column_of(target).ok_or_else(|| unvalidated("an entity filter of no column"))?,
+            column_of(target).ok_or_else(|| invariant(Invariant::EntityIsColumn))?,
             Some(condition.as_ref()),
         ),
         _ => (
-            column_of(&query.entity).ok_or_else(|| unvalidated("an entity that is no column"))?,
+            column_of(&query.entity).ok_or_else(|| invariant(Invariant::EntityIsColumn))?,
             None,
         ),
     };
@@ -569,16 +569,52 @@ fn asked(query: &ValidatedQuery) -> Result<Asked, CoreError> {
     })
 }
 
-/// A target the query's validation refuses for the relational model before
-/// it reaches here (`COUNT_DISTINCT`, `FIRST` and `LAST`; a column of another table than the
-/// entity's, outside an aggregation, or of another than the aggregated
-/// table's in a filter; a table's `*` or a constant as the target; an
-/// operator other than a comparison and `IN`; a condition of a condition):
-/// a fault of this build, never the caller's.
-fn unvalidated(what: &str) -> CoreError {
+/// What the query's validation guarantees a query that reaches gathering,
+/// which no profile lifts: one variant per guarantee a site relies on.
+#[derive(Debug, Clone, Copy)]
+enum Invariant {
+    /// The entity, filtered or not, is a column (the grammar).
+    EntityIsColumn,
+    /// An aggregation, filtered or not, aggregates a column (the grammar).
+    AggregatesAColumn,
+    /// Every aggregation has a window (`PQL_TIME_AGGREGATION_NEEDS_RANGE`).
+    AggregationHasWindow,
+    /// A filter is inside an aggregation (the grammar).
+    FilterInAnAggregation,
+    /// The target is not a constant (the type rules).
+    TargetNotConstant,
+    /// An aggregation's route joins its links and reaches the entity's
+    /// table (the join validator).
+    RouteReachesEntity,
+    /// A filter's operand is a column of its table, or of a table one of its
+    /// links points at (the join validator).
+    FilterOperandOnItsTable,
+    /// A condition tests a column or an aggregation, and `AND` and `OR`
+    /// have two sides (the grammar and the type rules).
+    WellFormedCondition,
+    /// A condition compares with constants, and `IN` with a list of them
+    /// (the type rules).
+    ComparedWithConstants,
+    /// A filter of rows holds no aggregation: a filter's operand is a
+    /// column ([`filter_column`]).
+    FilterHoldsColumns,
+    /// A time literal validation read reads as a date (the date reader).
+    TimeLiteralReads,
+}
+
+/// A query gathering cannot read although its validation guarantees it
+/// can ([`Invariant`]): a fault of this build, never the caller's.
+fn invariant(broken: Invariant) -> CoreError {
     internal(&format!(
-        "the query's validation let through what it refuses for the relational model: {what}"
+        "the query's validation let through what it guarantees gathering: {broken:?}"
     ))
+}
+
+/// A query gathering does not answer, which the unsupported list's `rule`
+/// refuses before gathering for every named profile: refused by the
+/// rule's name, should a profile lift the rule.
+fn assumed(rule: Rule) -> CoreError {
+    not_yet(rule.name())
 }
 
 /// The target `node` as a [`Shape`]: a column of the entity's row; a
@@ -590,13 +626,13 @@ fn shape(node: &PqlNode, entity_table: &str) -> Result<Shape, CoreError> {
         // A join holds an aggregation (`execute_join`).
         NodeKind::Join { target, .. } => match &target.kind {
             NodeKind::Aggregation { .. } => shape(target, entity_table),
-            _ => Err(unvalidated("a join to a table's column")),
+            _ => Err(assumed(Rule::ImplicitJoin)),
         },
         NodeKind::Column { column } => {
             if column.table == entity_table && column.column != "*" {
                 Ok(Shape::Column(column.column.clone()))
             } else {
-                Err(unvalidated("a column of another table, or a table's *"))
+                Err(assumed(Rule::ImplicitJoin))
             }
         }
         NodeKind::Aggregation {
@@ -615,24 +651,24 @@ fn shape(node: &PqlNode, entity_table: &str) -> Result<Shape, CoreError> {
                 // List-valued targets use target_shape; a scalar operand
                 // cannot consume an entire set of related identifiers.
                 Aggregation::ListDistinct => return Err(not_yet("aggregation")),
-                _ => return Err(unvalidated("an aggregation the model does not take")),
+                _ => return Err(assumed(Rule::FirstLastCountDistinct)),
             };
             // A column of the aggregated table, or its rows a filter
             // chooses (`execute_filter`).
             let (column, filter) = match &target.kind {
                 NodeKind::Filter { target, condition } => {
                     let column =
-                        column_of(target).ok_or_else(|| unvalidated("a filter of no column"))?;
+                        column_of(target).ok_or_else(|| invariant(Invariant::AggregatesAColumn))?;
                     let filter =
                         condition_shape(condition, &|node| filter_column(node, &column.table))?;
                     (column, Some(Box::new(filter)))
                 }
                 _ => (
-                    column_of(target).ok_or_else(|| unvalidated("an aggregation of no column"))?,
+                    column_of(target).ok_or_else(|| invariant(Invariant::AggregatesAColumn))?,
                     None,
                 ),
             };
-            let window = window.ok_or_else(|| unvalidated("an aggregation with no window"))?;
+            let window = window.ok_or_else(|| invariant(Invariant::AggregationHasWindow))?;
             let (route, up) = steps(route, &column.table, entity_table)?;
             Ok(Shape::Aggregated(Windowed {
                 aggregation: Some(aggregation),
@@ -648,8 +684,8 @@ fn shape(node: &PqlNode, entity_table: &str) -> Result<Shape, CoreError> {
         NodeKind::Condition { .. } | NodeKind::Logical { .. } => {
             condition_shape(node, &|node| shape(node, entity_table))
         }
-        NodeKind::Filter { .. } => Err(unvalidated("a filter outside an aggregation")),
-        NodeKind::Constant { .. } => Err(unvalidated("a constant target")),
+        NodeKind::Filter { .. } => Err(invariant(Invariant::FilterInAnAggregation)),
+        NodeKind::Constant { .. } => Err(invariant(Invariant::TargetNotConstant)),
     }
 }
 
@@ -678,7 +714,7 @@ fn target_shape(node: &PqlNode, entity: &str) -> Result<Shape, CoreError> {
         let (column, filter) = match &target.kind {
             NodeKind::Filter { target, condition } => {
                 let column =
-                    column_of(target).ok_or_else(|| unvalidated("link filter without a column"))?;
+                    column_of(target).ok_or_else(|| invariant(Invariant::AggregatesAColumn))?;
                 (
                     column,
                     Some(Box::new(condition_shape(condition, &|node| {
@@ -687,11 +723,11 @@ fn target_shape(node: &PqlNode, entity: &str) -> Result<Shape, CoreError> {
                 )
             }
             _ => (
-                column_of(target).ok_or_else(|| unvalidated("link target without a column"))?,
+                column_of(target).ok_or_else(|| invariant(Invariant::AggregatesAColumn))?,
                 None,
             ),
         };
-        let window = window.ok_or_else(|| unvalidated("link target without a window"))?;
+        let window = window.ok_or_else(|| assumed(Rule::StaticLinkPrediction))?;
         let (route, up) = steps(route, &column.table, entity)?;
         return Ok(Shape::Links(Windowed {
             aggregation: None,
@@ -717,9 +753,7 @@ fn steps(
     entity_table: &str,
 ) -> Result<(Vec<GraphLink>, Vec<bool>), CoreError> {
     if route.is_empty() {
-        return Err(unvalidated(
-            "an aggregation joined to the entity by no link",
-        ));
+        return Err(invariant(Invariant::RouteReachesEntity));
     }
     let up = crate::pql::route_directions(table, route);
     let mut at = table;
@@ -731,7 +765,7 @@ fn steps(
             (&link.to.table, &link.from.table)
         };
         if from != at {
-            return Err(unvalidated("a route whose links do not join"));
+            return Err(invariant(Invariant::RouteReachesEntity));
         }
         edges.push(GraphLink::one(
             &link.from.table,
@@ -742,9 +776,7 @@ fn steps(
         at = to;
     }
     if at != entity_table {
-        return Err(unvalidated(
-            "a route that does not reach the entity's table",
-        ));
+        return Err(invariant(Invariant::RouteReachesEntity));
     }
     Ok((edges, up))
 }
@@ -782,9 +814,7 @@ fn filter_column(node: &PqlNode, table: &str) -> Result<Shape, CoreError> {
         Some(column) if column.table == table && column.column != "*" => {
             Ok(Shape::Column(column.column.clone()))
         }
-        _ => Err(unvalidated(
-            "a filter's operand that is not the table's column",
-        )),
+        _ => Err(invariant(Invariant::FilterOperandOnItsTable)),
     }
 }
 
@@ -800,7 +830,7 @@ fn condition_shape(
         } => {
             let target = operand(target)?;
             if !matches!(target, Shape::Column(_) | Shape::Aggregated(_)) {
-                return Err(unvalidated("a condition of a condition"));
+                return Err(invariant(Invariant::WellFormedCondition));
             }
             Ok(Shape::Condition {
                 target: Box::new(target),
@@ -816,16 +846,14 @@ fn condition_shape(
             };
             let right = right
                 .as_ref()
-                .ok_or_else(|| unvalidated("AND or OR with one side"))?;
+                .ok_or_else(|| invariant(Invariant::WellFormedCondition))?;
             Ok(Shape::Both {
                 op,
                 left,
                 right: Box::new(condition_shape(right, operand)?),
             })
         }
-        _ => Err(unvalidated(
-            "a logical operation of something not a condition",
-        )),
+        _ => Err(invariant(Invariant::WellFormedCondition)),
     }
 }
 
@@ -833,9 +861,7 @@ fn condition_shape(
 /// a constant, or a list of them for `IN`.
 fn test_of(op: ConditionOp, value: &PqlNode) -> Result<Test, CoreError> {
     let NodeKind::Constant { literal } = &value.kind else {
-        return Err(unvalidated(
-            "a condition compared with something not a constant",
-        ));
+        return Err(invariant(Invariant::ComparedWithConstants));
     };
     let rel = match op {
         ConditionOp::Eq => labels::RelOp::Eq,
@@ -846,20 +872,19 @@ fn test_of(op: ConditionOp, value: &PqlNode) -> Result<Test, CoreError> {
         ConditionOp::Ge => labels::RelOp::Ge,
         ConditionOp::In => {
             let PqlLiteral::Array { items } = literal else {
-                return Err(unvalidated("IN with no list"));
+                return Err(invariant(Invariant::ComparedWithConstants));
             };
             let values = items
                 .iter()
                 .map(|item| match &item.kind {
-                    NodeKind::Constant { literal } => {
-                        constant(literal)?.ok_or_else(|| unvalidated("NULL in an IN list"))
-                    }
-                    _ => Err(unvalidated("an IN list of something not a constant")),
+                    NodeKind::Constant { literal } => constant(literal)?
+                        .ok_or_else(|| invariant(Invariant::ComparedWithConstants)),
+                    _ => Err(invariant(Invariant::ComparedWithConstants)),
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             return Ok(Test::In(values));
         }
-        _ => return Err(unvalidated("an operator other than a comparison and IN")),
+        _ => return Err(assumed(Rule::TextOrder)),
     };
     Ok(Test::Compare(rel, constant(literal)?))
 }
@@ -880,8 +905,25 @@ fn constant(literal: &PqlLiteral) -> Result<Option<labels::Constant>, CoreError>
         PqlLiteral::Bool { value } => Constant::Bool(*value),
         PqlLiteral::String { value } => Constant::Text(value.clone()),
         PqlLiteral::Time { value, offset, .. } => Constant::Time(time_constant(value, *offset)?),
-        PqlLiteral::Array { .. } => return Err(unvalidated("a list compared with one value")),
+        PqlLiteral::Array { .. } => return Err(invariant(Invariant::ComparedWithConstants)),
     }))
+}
+
+/// The window a target spans, as its start and end; none for a target
+/// with no window. A window with no start looks back from the prediction
+/// time, which validation refuses ([`Rule::PastWindow`]).
+fn target_span(
+    range: Option<&sdm_contract::pql::Window>,
+) -> Result<Option<(Offset, Offset)>, CoreError> {
+    range
+        .map(|range| {
+            let start = range.start.ok_or_else(|| assumed(Rule::PastWindow))?;
+            Ok((
+                Offset::of(start, range.unit),
+                Offset::of(range.end, range.unit),
+            ))
+        })
+        .transpose()
 }
 
 /// A date literal's time, `YYYY-MM-DDTHH:MM:SS` as validation reads it, in
@@ -912,7 +954,7 @@ fn time_constant(value: &str, offset: Option<i32>) -> Result<i64, CoreError> {
         let second: u8 = time.next()?.parse().ok()?;
         sdm_engine::time::Civil::new(year, month, day, hour, minute, second, 0)
     })()
-    .ok_or_else(|| internal("a time constant validation read does not read as a date"))?;
+    .ok_or_else(|| invariant(Invariant::TimeLiteralReads))?;
     i64::try_from(Instant::from_civil(&civil, 0).nanos())
         .ok()
         .filter(|nanos| *nanos != i64::MIN)
@@ -3535,18 +3577,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // The window the target spans (`target_ast.date_offset_range`), whose
     // end steps the context's anchor back and whose length steps the
     // examples back.
-    let span = match &asked.range {
-        None => None,
-        Some(range) => Some((
-            Offset::of(
-                range
-                    .start
-                    .ok_or_else(|| unvalidated("a window with no start"))?,
-                range.unit,
-            ),
-            Offset::of(range.end, range.unit),
-        )),
-    };
+    let span = target_span(asked.range.as_ref())?;
 
     // An anchor at each entity's own time (`anchor_time='entity'`) is a
     // static query's only, of an entity table with a time column, with the
@@ -4076,9 +4107,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             for fetch in &fetches {
                 // Only the target's windows are lagged, and validation
                 // refuses a target's window with no start.
-                let start = fetch
-                    .start
-                    .ok_or_else(|| unvalidated("a lagged target's window with no start"))?;
+                let start = fetch.start.ok_or_else(|| assumed(Rule::PastWindow))?;
                 let (starts, ends) = crate::lag::reach(steps, start, fetch.end, &back)?;
                 let rows = fetch_rows(
                     asker,
@@ -5428,7 +5457,7 @@ fn temporal_target(
             right: Box::new(part(right)?),
         },
         Shape::Links(_) => return Err(not_yet("link_prediction_lags")),
-        Shape::Column(_) => return Err(unvalidated("a static column in a temporal target")),
+        Shape::Column(_) => return Err(assumed(Rule::MixedStaticAndTemporal)),
     })
 }
 
@@ -5923,7 +5952,7 @@ fn row_condition(filter: &Shape, rows: &RecordBatch) -> Result<labels::Target, C
             right: Box::new(row_condition(right, rows)?),
         },
         Shape::Aggregated(_) | Shape::Links(_) => {
-            return Err(unvalidated("an aggregation in a filter"));
+            return Err(invariant(Invariant::FilterHoldsColumns));
         }
     })
 }
@@ -6429,6 +6458,206 @@ mod tests {
         assert_eq!(
             earliest(Some(of(-30, TimeUnit::Days)), Some(of(-7, TimeUnit::Days))),
             Some(of(-30, TimeUnit::Days))
+        );
+    }
+}
+
+#[cfg(test)]
+mod lifted {
+    //! Each rule of the unsupported list a gathered query assumes: refused
+    //! by every named profile before gathering, and, lifted, refused by
+    //! gathering by that rule's name, never as a fault of this build.
+
+    use std::collections::BTreeMap;
+
+    use sdm_contract::facts::PlatformFacts;
+    use sdm_contract::ops::{HeldSchema, ProfileName, ProfileSpec};
+    use sdm_contract::pql::{TimeUnit, Window};
+    use sdm_contract::{Detail, HostFacts, Scalar, Sentence, Unit};
+
+    use super::{CoreError, Rule, Shape, asked, target_shape, target_span, temporal_target};
+    use crate::profiles::{Capabilities, Code, Profile};
+
+    struct NoZones;
+    impl sdm_engine::time::Zones for NoZones {
+        fn zone(&self, _: &str) -> Result<jiff::tz::TimeZone, sdm_engine::time::UnknownZone> {
+            Err(sdm_engine::time::UnknownZone)
+        }
+    }
+
+    /// Users who order, with a time, and like items, with none; or, with no
+    /// times at all, only the likes.
+    fn schema(timed: bool) -> sdm_contract::graph::SchemaGraph {
+        let id = |name: &str| serde_json::json!({"name": name, "dtype": "int", "stype": "ID"});
+        let table = |name: &str, key: &str, time: Option<&str>, columns: Vec<serde_json::Value>| {
+            serde_json::json!({"name": name, "source": {"source": [name]}, "primary_key": [key],
+                "time_column": time, "end_time_column": null, "columns": columns})
+        };
+        let link = |child: &str, column: &str, parent: &str| serde_json::json!([{"table": child, "column": column}, {"table": parent, "column": column}]);
+        let mut tables = vec![
+            table(
+                "users",
+                "user_id",
+                None,
+                vec![
+                    id("user_id"),
+                    serde_json::json!({"name": "age", "dtype": "int", "stype": "numerical"}),
+                ],
+            ),
+            table("items", "item", None, vec![id("item")]),
+            table(
+                "likes",
+                "like_id",
+                None,
+                vec![id("like_id"), id("user_id"), id("item")],
+            ),
+        ];
+        let mut links = vec![
+            link("likes", "user_id", "users"),
+            link("likes", "item", "items"),
+        ];
+        if timed {
+            tables.push(table("orders", "order_id", Some("ordered_at"), vec![
+                id("order_id"),
+                id("user_id"),
+                serde_json::json!({"name": "amount", "dtype": "float", "stype": "numerical"}),
+                serde_json::json!({"name": "status", "dtype": "string", "stype": "categorical"}),
+                serde_json::json!({"name": "ordered_at", "dtype": "time", "stype": "timestamp"}),
+            ]));
+            links.push(link("orders", "user_id", "users"));
+        }
+        let held: HeldSchema =
+            serde_json::from_value(serde_json::json!({"tables": tables, "links": links})).unwrap();
+        sdm_schema::graph::from_held(&held).unwrap()
+    }
+
+    fn facts() -> HostFacts {
+        HostFacts {
+            now: Scalar::Timestamp {
+                unit: Unit::Us,
+                zone: Some("UTC".into()),
+                value: 0,
+            },
+            local_zone: None,
+            zone_roots: vec![],
+            platform: PlatformFacts {
+                os: "linux".into(),
+                strftime_pads_year: false,
+            },
+            date_literal_range: None,
+        }
+    }
+
+    /// `query` validated for the relational model, its capabilities with
+    /// `lift` applied: the validated query, or the codes it is refused by.
+    fn validated(
+        query: &str,
+        timed: bool,
+        lift: fn(&mut Capabilities),
+    ) -> Result<sdm_contract::pql::ValidatedQuery, Vec<String>> {
+        let mut profile = Profile::resolve(&ProfileSpec {
+            name: ProfileName::Relational,
+            model: None,
+            capabilities: Default::default(),
+        });
+        lift(&mut profile.capabilities);
+        let validation =
+            crate::pql::resolve(query, &schema(timed), &profile, &facts(), &NoZones).unwrap();
+        validation
+            .query
+            .ok_or_else(|| validation.diagnostics.into_iter().map(|d| d.code).collect())
+    }
+
+    /// `query` is refused by `rule`'s code for the relational model, and
+    /// validated with `lift`.
+    fn lifted(
+        query: &str,
+        timed: bool,
+        rule: Rule,
+        lift: fn(&mut Capabilities),
+    ) -> sdm_contract::pql::ValidatedQuery {
+        let Code::Pql(code) = rule.entry().code else {
+            panic!("{rule:?} is no query diagnostic");
+        };
+        let refused = validated(query, timed, |_| ()).unwrap_err();
+        assert!(refused.iter().any(|c| c == code), "{query}: {refused:?}");
+        validated(query, timed, lift).unwrap_or_else(|codes| panic!("{query}: {codes:?}"))
+    }
+
+    fn refused_by(result: Result<impl Sized, CoreError>, rule: Rule) {
+        let Err(error) = result else {
+            panic!("{rule:?} was answered");
+        };
+        assert_eq!(error.sentence, Sentence::NotYetMaterialize, "{error:?}");
+        assert_eq!(error.fields["rule"], Detail::text(rule.name()));
+    }
+
+    #[test]
+    fn a_column_of_another_table_is_refused_by_its_rule() {
+        let query = lifted(
+            "PREDICT users.age FOR EACH orders.order_id",
+            true,
+            Rule::ImplicitJoin,
+            |c| c.implicit_joins = true,
+        );
+        refused_by(asked(&query), Rule::ImplicitJoin);
+    }
+
+    #[test]
+    fn first_last_and_count_distinct_are_refused_by_their_rule() {
+        let query = lifted(
+            "PREDICT FIRST(orders.amount, 0, 30, days) FOR EACH users.user_id",
+            true,
+            Rule::FirstLastCountDistinct,
+            |c| c.first_last_count_distinct = true,
+        );
+        refused_by(asked(&query), Rule::FirstLastCountDistinct);
+    }
+
+    #[test]
+    fn a_text_operator_is_refused_by_its_rule() {
+        let query = lifted(
+            "PREDICT COUNT(orders.* WHERE orders.status STARTS WITH 'a', 0, 30, days) \
+             FOR EACH users.user_id",
+            true,
+            Rule::TextOrder,
+            |c| c.text_order = true,
+        );
+        refused_by(asked(&query), Rule::TextOrder);
+    }
+
+    #[test]
+    fn a_list_with_no_window_is_refused_by_its_rule() {
+        let query = lifted(
+            "PREDICT LIST_DISTINCT(likes.item) RANK TOP 5 FOR EACH users.user_id",
+            false,
+            Rule::StaticLinkPrediction,
+            |c| c.static_link_prediction = true,
+        );
+        refused_by(
+            target_shape(&query.target, "users"),
+            Rule::StaticLinkPrediction,
+        );
+    }
+
+    // No profile lifts the time rules: their sites are read directly.
+
+    #[test]
+    fn a_window_with_no_start_is_refused_by_its_rule() {
+        let window = Window {
+            start: None,
+            end: 30,
+            unit: TimeUnit::Days,
+        };
+        refused_by(target_span(Some(&window)), Rule::PastWindow);
+    }
+
+    #[test]
+    fn a_static_column_in_a_temporal_target_is_refused_by_its_rule() {
+        let column = Shape::Column("age".into());
+        refused_by(
+            temporal_target(&column, &BTreeMap::new(), &[], 0, "lag_timesteps"),
+            Rule::MixedStaticAndTemporal,
         );
     }
 }
