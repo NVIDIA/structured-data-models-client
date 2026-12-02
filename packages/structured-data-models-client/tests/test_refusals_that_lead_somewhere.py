@@ -342,6 +342,26 @@ def test_a_large_top_k_asks_only_for_the_candidates():
 
 
 @pytest.mark.parametrize(
+    ('entities', 'written'),
+    [
+        ('users.USERID = (1, 2)', 'FOR users.USERID IN (1, 2)'),
+        ('users.USERID IN 5', 'FOR users.USERID = 5'),
+    ],
+)
+def test_entity_ids_with_the_other_operator_say_what_to_write(
+    entities, written
+):
+    """`=` takes one ID and `IN` a list; written the other way round the
+    query is not PQL, and the refusal says exactly what to write."""
+    message = refuse(
+        f'PREDICT COUNT(ratings.*, 0, 30, days) FOR {entities}',
+        graph(timed=True),
+        KumoRelational(),
+    )
+    assert message.endswith(f'Write {written} instead.'), message
+
+
+@pytest.mark.parametrize(
     'said', ['a classification needs two classes', 'it was refused.']
 )
 def test_the_failed_part_is_named_in_its_own_sentence(said):

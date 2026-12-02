@@ -34,6 +34,30 @@ fn span(node: &NodeRef) -> Option<Span> {
     Span::at(ast::get_location(node))
 }
 
+/// What to write instead of `FOR` entity IDs given with the wrong
+/// operator, as a sentence that starts with a space: a list after `=` is
+/// written with `IN`, one ID after `IN` with `=`. None for any other.
+pub(super) fn entity_ids_written(ids: &NodeRef) -> Option<String> {
+    let (target, op, value) = match &ids.borrow().kind {
+        Kind::Condition {
+            target, op, value, ..
+        } => (target.clone(), *op, value.clone()),
+        _ => return None,
+    };
+    let column = ast::to_string(&target);
+    let written = match (op, typed(&value)) {
+        (Op::Rel(RelOp::Eq), list @ Literal::List(_)) => {
+            let list = list.to_string().replace('[', "(").replace(']', ")");
+            format!("FOR {column} IN {list}")
+        }
+        (Op::Member(MemberOp::In), one) if !matches!(one, Literal::List(_)) => {
+            format!("FOR {column} = {one}")
+        }
+        _ => return None,
+    };
+    Some(format!(" Write {written} instead."))
+}
+
 fn structure(message: String, code: &'static str) -> ValidationError {
     ValidationError::new("Invalid query structure", message, code, None)
 }
@@ -152,8 +176,12 @@ impl ModelValidator<'_> {
             if op == Op::Rel(RelOp::Eq) {
                 if let Literal::List(_) = entity_ids {
                     let text = entity_ids.to_string().replace('[', "(").replace(']', ")");
+                    let instead = entity_ids_written(ids).unwrap_or_default();
                     response.errors.push(structure(
-                        format!("{message}: Expected a single entity ID, but got a list: {text}"),
+                        format!(
+                            "{message}: Expected a single entity ID, but got a list: \
+                             {text}.{instead}"
+                        ),
                         codes::MODEL_ENTITY_ID_LIST_NOT_ALLOWED,
                     ));
                     return response;
@@ -179,8 +207,8 @@ impl ModelValidator<'_> {
                     }
                     other => response.errors.push(structure(
                         format!(
-                            "{message}: Expected a list of entity IDs, but got {}.",
-                            other
+                            "{message}: Expected a list of entity IDs, but got {other}.{}",
+                            entity_ids_written(ids).unwrap_or_default()
                         ),
                         codes::MODEL_ENTITY_ID_LIST_REQUIRED,
                     )),

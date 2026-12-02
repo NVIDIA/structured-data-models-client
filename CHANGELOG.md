@@ -17,6 +17,9 @@ these packages. The three Python distributions share one version.
   The refusals of queries this client cannot answer no longer end in "train a new model", which no caller of a pretrained model can do.
   Where a refusal did not already say what to ask instead, it now ends with one plain sentence that does, for example "Compare text with = or IN." for text compared by order, or "Use the relational model, which ranks foreign keys." for a model that does not rank them.
   Codes, and the order refusals come in, are unchanged; only the message text of these refusals changed.
+- **Entity IDs written with the wrong operator are told the query to write.**
+  `FOR users.id = (1, 2)` and `FOR users.id IN 5` are not valid PQL, since `=` takes one ID and `IN` a list, and they stay refused with the same codes.
+  The refusal now ends with the query to write instead, built from the caller's own column and IDs: "Write FOR users.id IN (1, 2) instead." or "Write FOR users.id = 5 instead."
 - **Messages name the core's hidden tables and keys the same way everywhere.**
   A request's errors and warnings now name a table of a column's values as that column, `values of t.c`, as the query's diagnostics already did, and the query's diagnostics now name a key of several columns by its columns, `t.(a, b)`, as a request's errors already did.
   Before, each showed the internal name.

@@ -432,6 +432,50 @@ fn diagnostic_rules_return_their_named_errors() {
     }
 }
 
+/// Entity IDs given with the operator the other form takes are not PQL;
+/// the refusal keeps its code and says exactly what to write.
+#[test]
+fn entity_ids_with_the_wrong_operator_say_what_to_write() {
+    for (text, code, instead) in [
+        (
+            "PREDICT COUNT(orders.*, 0, 30, days) FOR users.user_id = (1, 2)",
+            "PQL_TYPE_OPERATOR_ON_ARRAY",
+            "Write FOR users.user_id IN (1, 2) instead.",
+        ),
+        (
+            "PREDICT COUNT(orders.*, 0, 30, days) FOR users.user_id IN 5",
+            "PQL_TYPE_OPERATOR_NEEDS_ARRAY",
+            "Write FOR users.user_id = 5 instead.",
+        ),
+        (
+            "PREDICT COUNT(orders.*, 0, 30, days) FOR users.user_id IN 'a'",
+            "PQL_TYPE_OPERATOR_NEEDS_ARRAY",
+            "Write FOR users.user_id = 'a' instead.",
+        ),
+    ] {
+        let got = resolve(
+            text,
+            &schema("schema-1"),
+            &profile("RELATIONAL"),
+            &facts(),
+            &NoZones,
+        )
+        .unwrap();
+        let errors: Vec<_> = got
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .collect();
+        assert_eq!(errors.len(), 1, "{text}: {errors:?}");
+        assert_eq!(errors[0].code, code, "{text}");
+        assert!(
+            errors[0].message.ends_with(instead),
+            "{text}: {}",
+            errors[0].message
+        );
+    }
+}
+
 #[test]
 fn selected_errors_point_at_what_they_name() {
     use sdm_contract::ops::Span;

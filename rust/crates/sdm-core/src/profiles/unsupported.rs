@@ -423,10 +423,9 @@ pub const UNSUPPORTED: &[Unsupported] = &[
         R::EntityListWithEquals,
         Pql("PQL_MODEL_ENTITY_ID_LIST_NOT_ALLOWED"),
         Validator,
-        "FOR t.c = takes one entity",
-        Decide,
-    )
-    .instead("To name several entities, write FOR t.c IN (1, 2)."),
+        "FOR t.c = takes one entity; the refusal says to write FOR t.c IN (1, 2)",
+        NoAnswer,
+    ),
     entry(
         R::LongEntityList,
         Pql("PQL_MODEL_ENTITY_ID_LIST_TOO_LONG"),
@@ -438,10 +437,9 @@ pub const UNSUPPORTED: &[Unsupported] = &[
         R::EntityListRequired,
         Pql("PQL_MODEL_ENTITY_ID_LIST_REQUIRED"),
         Validator,
-        "FOR t.c IN takes a list",
-        Decide,
-    )
-    .instead("Write FOR t.c IN (5), or FOR t.c = 5."),
+        "FOR t.c IN takes a list; the refusal says to write FOR t.c = 5",
+        NoAnswer,
+    ),
     entry(
         R::EntityOperator,
         Pql("PQL_MODEL_ENTITY_ID_OPERATOR"),
