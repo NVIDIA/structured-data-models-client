@@ -6,13 +6,12 @@
 //! by more than one: the planner chooses (`sdm_plan::choose`), by rules
 //! that read each link's share of rows holding a key. This module reads
 //! those shares, once per request, for the links the plan names alone
-//! (`sdm_plan::counts_needed`): by one `key_counts` request on a source, or
+//! (`sdm_plan::counts_needed`): by counts of rows asked together of a source, or
 //! from the frames in memory. It then makes each windowed aggregation
 //! follow the path chosen, and gives each choice's warning: at once, or,
 //! for a path through a shared parent, once the labels are read and how
 //! many of the entity's rows reach no parent is known ([`SharedWarning`]).
 
-use sdm_contract::data::TableKey;
 use sdm_contract::plan::{PathKey, Plan};
 
 use super::*;
@@ -75,7 +74,8 @@ pub(super) async fn choose(
 }
 
 /// The share of each of `links`' table's rows that hold a value of its
-/// column: from the frames, or by one `key_counts` request of the source.
+/// column: from the frames, or by counts of the source's rows, all asked
+/// in one step.
 async fn coverage(
     asker: &Asker,
     frames: Option<&FrameGraph>,
@@ -101,40 +101,51 @@ async fn coverage(
             })
             .collect();
     }
-    let keys = links
-        .iter()
-        .map(|l| {
-            let table = graph
-                .table(&l.child)
-                .ok_or_else(|| internal("a table of a route is not in the graph"))?;
-            Ok(TableKey {
-                table: table.source.clone(),
-                columns: vec![l.column()?.to_owned()],
-                label: None,
-                unique: false,
-            })
-        })
-        .collect::<Result<Vec<_>, CoreError>>()?;
-    let answered = ask(asker, DataRequest::KeyCounts { keys }).await?;
-    let counts = sdm_schema::catalog::key_counts(&answered.batches)?;
-    let mut shares = vec![None; links.len()];
-    for count in counts {
-        let at = usize::try_from(count.position)
-            .ok()
-            .filter(|at| *at < links.len())
-            .ok_or_else(|| {
-                crate::run::schema_mismatch("expected", None, "a key count names no key asked")
-            })?;
-        let rows = u64::try_from(count.rows).unwrap_or(0);
-        let missing = u64::try_from(count.missing).unwrap_or(0);
-        shares[at] = Some(share(rows, rows.saturating_sub(missing)));
+    // Each table's rows and each link's rows holding a value, counted
+    // together in one step: `COUNT(*)` and `COUNT(column)`, never the
+    // distinct values a key count reads, which no share needs.
+    let mut tables: Vec<&str> = Vec::new();
+    for link in links {
+        if !tables.contains(&link.child.as_str()) {
+            tables.push(&link.child);
+        }
     }
-    shares
-        .into_iter()
-        .map(|s| {
-            s.ok_or_else(|| {
-                crate::run::schema_mismatch("expected", None, "a key asked was not counted")
-            })
+    let source = |name: &str| {
+        graph
+            .table(name)
+            .map(|table| table.source.clone())
+            .ok_or_else(|| internal("a table of a route is not in the graph"))
+    };
+    let mut requests = Vec::with_capacity(tables.len() + links.len());
+    for table in &tables {
+        requests.push(DataRequest::CountRows {
+            table: source(table)?,
+            filters: vec![],
+        });
+    }
+    for link in links {
+        requests.push(DataRequest::CountRows {
+            table: source(&link.child)?,
+            filters: vec![sdm_contract::data::Filter::NotNull {
+                column: link.column()?.to_owned(),
+            }],
+        });
+    }
+    let counts = crate::describe::ask_all_vec(asker, requests)
+        .await?
+        .iter()
+        .map(row_count)
+        .collect::<Result<Vec<u64>, CoreError>>()?;
+    let (rows, present) = counts.split_at(tables.len());
+    links
+        .iter()
+        .zip(present)
+        .map(|(link, &present)| {
+            let at = tables
+                .iter()
+                .position(|t| *t == link.child)
+                .ok_or_else(|| internal("a link's table was not counted"))?;
+            Ok(share(rows[at], present))
         })
         .collect()
 }

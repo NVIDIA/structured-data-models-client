@@ -9,6 +9,10 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **Choosing among several routes counts rows, not distinct keys.**
+  Where an aggregated table reaches the entity by more than one route, the client chooses by the share of each link's rows that hold a key.
+  It counted that share with a key count, which also counted the link's distinct values, a full sort on a warehouse's largest tables that the choice never read.
+  It now counts each table's rows and each link's rows holding a value, asked together, so the same route is chosen with the same warning.
 - **Gathering labels stays within the memory the machine has.**
   Before reading an aggregated table's rows for the labels, the client now reads how much memory its process may still take: its control group's limit less its use where it runs under one, else the machine's available memory (`MemAvailable`), on Linux.
   The rows are held to that as they arrive, counting what the labels go on to hold for each row.

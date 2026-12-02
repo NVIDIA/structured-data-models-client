@@ -2102,7 +2102,7 @@ async fn drawn(
 }
 
 /// One aggregate row whose first column holds a nonnegative integer count.
-fn row_count(answer: &ArrowData) -> Result<u64, CoreError> {
+pub(super) fn row_count(answer: &ArrowData) -> Result<u64, CoreError> {
     let batch = one_batch(answer)?;
     let unread =
         || crate::run::schema_mismatch("expected", None, "a row count is not one row of one count");
