@@ -153,7 +153,7 @@ impl Route {
 impl Validation {
     fn refused(diagnostics: Vec<PqlDiagnostic>, warnings: Vec<CoreWarning>) -> Self {
         Validation {
-            diagnostics,
+            diagnostics: diagnostics.into_iter().map(with_instead).collect(),
             query: None,
             text: None,
             warnings,
@@ -428,6 +428,20 @@ fn permits(can: &crate::profiles::Capabilities) -> parser::Permits {
         key_references: can.key_references,
         long_entity_lists: can.long_entity_lists,
     }
+}
+
+/// `diagnostic`, an error of the unsupported list's, saying what to ask
+/// instead where its entry says it ([`crate::profiles::UNSUPPORTED`]).
+fn with_instead(mut diagnostic: PqlDiagnostic) -> PqlDiagnostic {
+    if is_error(&diagnostic)
+        && let Some(instead) = crate::profiles::UNSUPPORTED
+            .iter()
+            .find(|u| matches!(u.code, crate::profiles::Code::Pql(code) if code == diagnostic.code))
+            .and_then(|u| u.instead)
+    {
+        diagnostic.message = format!("{} {instead}", diagnostic.message);
+    }
+    diagnostic
 }
 
 /// A forecast as the client's `_per_step` splits it, kept compact: how

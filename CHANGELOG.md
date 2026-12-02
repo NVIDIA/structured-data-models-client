@@ -9,6 +9,10 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **A refused query says what to ask instead, and never to train a new model.**
+  The refusals of queries this client cannot answer no longer end in "train a new model", which no caller of a pretrained model can do.
+  Where a refusal did not already say what to ask instead, it now ends with one plain sentence that does, for example "Compare text with = or IN." for text compared by order, or "Use the relational model, which ranks foreign keys." for a model that does not rank them.
+  Codes, and the order refusals come in, are unchanged; only the message text of these refusals changed.
 - **Messages name the core's hidden tables and keys the same way everywhere.**
   A request's errors and warnings now name a table of a column's values as that column, `values of t.c`, as the query's diagnostics already did, and the query's diagnostics now name a key of several columns by its columns, `t.(a, b)`, as a request's errors already did.
   Before, each showed the internal name.

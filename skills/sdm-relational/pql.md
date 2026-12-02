@@ -36,8 +36,9 @@ not answer at all. The other two are refused for being multilabel — as a
 ```
 PREDICT LIST_DISTINCT(orders.item, 0, 30, days) CLASSIFY FOR EACH users.user_id
 → Foundation Model queries do not support multilabel tasks. Use
-  `LIST_DISTINCT` on a foreign key column to make a link prediction query. To
-  make predictions with this query, train a new model.
+  `LIST_DISTINCT` on a foreign key column to make a link prediction query. Or
+  ask about one value at a time, as in COUNT(t.* WHERE t.c = 'v', 0, 30, days)
+  > 0.
 ```
 
 or as a column declared multicategorical:
@@ -45,7 +46,8 @@ or as a column declared multicategorical:
 ```
 PREDICT users.segment CLASSIFY FOR EACH users.user_id
 → Foundation Model queries do not support static multilabel classification.
-  To make predictions with this query, train a new model.
+  To predict one class, drop CLASSIFY; to predict over time, give the target a
+  window.
 ```
 
 Drop the clause. If what you wanted was several answers, rank a
@@ -233,8 +235,9 @@ PREDICT items.kind FOR EACH orders.order_id
 → Static references to columns from other tables that implicitly contain a
   foreign key to primary key connection are not supported in foundation model
   queries. Your query implicitly requires a join orders.item -> items.item.
-  Please remove the reference to table items and retry, or train a new model
-  instead of the foundation model.
+  Please remove the reference to table items and retry. To filter on another
+  table's column, filter inside an aggregation, as in COUNT(t.* WHERE other.c =
+  'x', 0, 30, days).
 ```
 
 Aggregating across a relationship is what the language is for, and that is

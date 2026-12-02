@@ -144,3 +144,22 @@ fn every_rule_has_its_own_name_and_a_gathered_refusal_is_named_by_its_code() {
         }
     }
 }
+
+#[test]
+fn no_refusal_tells_the_caller_to_train_a_new_model() {
+    for u in UNSUPPORTED {
+        if let Some(instead) = u.instead {
+            assert!(!instead.contains("train"), "{:?}: {instead}", u.rule);
+        }
+    }
+    for (path, text) in EMITTERS {
+        assert!(
+            !text.contains("train a new model"),
+            "{path} says to train a new model"
+        );
+        assert!(
+            !text.contains("train a \\\n"),
+            "{path} says to train a new model"
+        );
+    }
+}

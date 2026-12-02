@@ -197,6 +197,16 @@ impl Rule {
     }
 }
 
+impl Unsupported {
+    /// This entry, saying `text` of what to ask instead.
+    const fn instead(self, text: &'static str) -> Self {
+        Unsupported {
+            instead: Some(text),
+            ..self
+        }
+    }
+}
+
 const fn entry(
     rule: Rule,
     code: Code,
@@ -252,14 +262,16 @@ pub const UNSUPPORTED: &[Unsupported] = &[
         Validator,
         "an aggregation of a timestamp column on one source",
         Decide,
-    ),
+    )
+    .instead("Aggregate a column that is not a timestamp."),
     entry(
         R::TemporalAggregationInFilter,
         Pql("PQL_TIME_TEMPORAL_AGGREGATION_NOT_ALLOWED"),
         Validator,
         "a windowed aggregation where the query reads a static value",
         NoAnswer,
-    ),
+    )
+    .instead("Filter on a column of the entity table, or give the target a window."),
     entry(
         R::PastWindow,
         Pql("PQL_TIME_PAST_NOT_ALLOWED"),
@@ -273,14 +285,16 @@ pub const UNSUPPORTED: &[Unsupported] = &[
         Validator,
         "a static column read at past anchors leaks today's value",
         NoAnswer,
-    ),
+    )
+    .instead("Move the static condition into the entity filter, as in FOR EACH t.id WHERE t.c = 1."),
     entry(
         R::StaticListDistinctClassify,
         Pql("PQL_TARGET_LIST_DISTINCT_CLASSIFY_STATIC"),
         Validator,
         "LIST_DISTINCT or CLASSIFY with no window",
         Planned(8),
-    ),
+    )
+    .instead("Give LIST_DISTINCT a time range, such as (0, 30, days)."),
     entry(
         R::FirstLastOfForeignKey,
         Pql("PQL_TARGET_AGGREGATION_ON_FOREIGN_KEY"),
@@ -301,21 +315,24 @@ pub const UNSUPPORTED: &[Unsupported] = &[
         Validator,
         "training defines a task over every entity",
         NoAnswer,
-    ),
+    )
+    .instead("Train with FOR EACH, and name the entities when you predict."),
     entry(
         R::StaticMultilabel,
         Pql("PQL_MODEL_NO_STATIC_MULTILABEL"),
         Validator,
         "several classes of a column with no window",
         Planned(8),
-    ),
+    )
+    .instead("To predict one class, drop CLASSIFY; to predict over time, give the target a window."),
     entry(
         R::Multilabel,
         Pql("PQL_MODEL_NO_MULTILABEL"),
         Validator,
         "several classes at once",
         Planned(8),
-    ),
+    )
+    .instead("Or ask about one value at a time, as in COUNT(t.* WHERE t.c = 'v', 0, 30, days) > 0."),
     entry(
         R::StaticLinkPrediction,
         Pql("PQL_MODEL_NO_STATIC_LINK_PREDICTION"),
@@ -329,63 +346,72 @@ pub const UNSUPPORTED: &[Unsupported] = &[
         Validator,
         "a column of another table outside an aggregation's filter",
         Planned(5),
-    ),
+    )
+    .instead("To filter on another table's column, filter inside an aggregation, as in COUNT(t.* WHERE other.c = 'x', 0, 30, days)."),
     entry(
         R::TextOrder,
         Pql("PQL_MODEL_NO_STRING_COMPARISON"),
         Validator,
         "text compared by order, or by a text operator",
         Planned(8),
-    ),
+    )
+    .instead("Compare text with = or IN."),
     entry(
         R::KeyColumnFilter,
         Pql("PQL_MODEL_NO_KEY_COLUMN_FILTER"),
         Validator,
         "a filter on a key column, where a profile refuses it",
         Planned(8),
-    ),
+    )
+    .instead("Filter on a column that is not a key."),
     entry(
         R::ColumnOperation,
         Pql("PQL_MODEL_UNSUPPORTED_COLUMN_OPERATION"),
         Validator,
         "a filter on a text or time column",
         Planned(8),
-    ),
+    )
+    .instead("Filter on a numerical or categorical column, or declare the column categorical."),
     entry(
         R::FirstLastCountDistinct,
         Pql("PQL_MODEL_UNSUPPORTED_AGGREGATION"),
         Validator,
         "FIRST, LAST or COUNT_DISTINCT",
         Planned(8),
-    ),
+    )
+    .instead("Use COUNT, SUM, AVG, MIN or MAX."),
     entry(
         R::NonNumericAggregation,
         Pql("PQL_MODEL_UNSUPPORTED_AGGREGATION_COLUMN"),
         Validator,
         "an aggregation of a column that is not a number",
         Planned(8),
-    ),
+    )
+    .instead("Aggregate a numerical column, or count the rows with COUNT(t.*)."),
     entry(
         R::ListDistinctOutsideTarget,
         Pql("PQL_MODEL_AGGREGATION_NEEDS_FOREIGN_KEY"),
         Validator,
         "LIST_DISTINCT anywhere but the target",
         Planned(8),
-    ),
+    )
+    .instead("Use LIST_DISTINCT only as the target, over a foreign key."),
     entry(
         R::NestedAggregation,
         Pql("PQL_MODEL_NO_NESTED_AGGREGATION"),
         Validator,
         "an aggregation inside an aggregation",
         Planned(8),
-    ),
+    )
+    .instead("Ask the inner aggregation as its own query."),
     entry(
         R::KeyReference,
         Pql("PQL_MODEL_NO_KEY_COLUMN_REFERENCE"),
         Validator,
         "a key column outside COUNT and LIST_DISTINCT",
         Planned(8),
-    ),
+    )
+    .instead("Count the rows with COUNT(t.*), or rank the key with LIST_DISTINCT."),
     entry(
         R::ForWithoutEntities,
         Pql("PQL_MODEL_FOR_REQUIRES_ENTITY_IDS"),
@@ -399,7 +425,8 @@ pub const UNSUPPORTED: &[Unsupported] = &[
         Validator,
         "FOR t.c = takes one entity",
         Decide,
-    ),
+    )
+    .instead("To name several entities, write FOR t.c IN (1, 2)."),
     entry(
         R::LongEntityList,
         Pql("PQL_MODEL_ENTITY_ID_LIST_TOO_LONG"),
@@ -413,21 +440,24 @@ pub const UNSUPPORTED: &[Unsupported] = &[
         Validator,
         "FOR t.c IN takes a list",
         Decide,
-    ),
+    )
+    .instead("Write FOR t.c IN (5), or FOR t.c = 5."),
     entry(
         R::EntityOperator,
         Pql("PQL_MODEL_ENTITY_ID_OPERATOR"),
         Validator,
         "FOR names entities with = or IN",
         NoAnswer,
-    ),
+    )
+    .instead("To choose entities by a condition, write FOR EACH t.c WHERE t.d = 1."),
     entry(
         R::EntitiesWithForEach,
         Pql("PQL_MODEL_ENTITY_IDS_WITH_FOR_EACH"),
         Validator,
         "FOR EACH names no entities",
         NoAnswer,
-    ),
+    )
+    .instead("Write FOR t.c = 1, or FOR EACH t.c WHERE t.c = 1."),
     entry(
         R::SingleTable,
         Pql("PQL_MODEL_SINGLE_TABLE_ONLY"),
@@ -441,7 +471,8 @@ pub const UNSUPPORTED: &[Unsupported] = &[
         Capability,
         "the model reads no relationships",
         ModelLimit,
-    ),
+    )
+    .instead("Use the relational model, which reads relationships."),
     entry(
         R::StaticTarget,
         Pql("PQL_MODEL_NO_STATIC_TARGET"),
@@ -476,14 +507,16 @@ pub const UNSUPPORTED: &[Unsupported] = &[
         Capability,
         "the model does not do link prediction",
         ModelLimit,
-    ),
+    )
+    .instead("Use the relational model, which ranks foreign keys."),
     entry(
         R::Forecasting,
         Pql("PQL_MODEL_NO_FORECASTING"),
         Capability,
         "the model does not forecast",
         ModelLimit,
-    ),
+    )
+    .instead("Ask for one timeframe, or use the relational model."),
     entry(
         R::TopK,
         Refusal(Sentence::TopKOutOfRange),

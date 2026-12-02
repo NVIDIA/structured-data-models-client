@@ -74,8 +74,7 @@ impl ModelValidator<'_> {
         {
             response.errors.push(ValidationError::new(
                 "Unsupported query structure",
-                "Foundation Model queries do not support static multilabel classification. To \
-                 make predictions with this query, train a new model.",
+                "Foundation Model queries do not support static multilabel classification.",
                 codes::MODEL_NO_STATIC_MULTILABEL,
                 None,
             ));
@@ -90,8 +89,8 @@ impl ModelValidator<'_> {
                     response.errors.push(ValidationError::new(
                         "Unsupported query structure",
                         "Foundation Model queries do not support multilabel tasks. Use \
-                     `LIST_DISTINCT` on a foreign key column to make a link prediction query. To \
-                     make predictions with this query, train a new model.",
+                         `LIST_DISTINCT` on a foreign key column to make a link prediction \
+                         query.",
                         codes::MODEL_NO_MULTILABEL,
                         None,
                     ));
@@ -102,8 +101,7 @@ impl ModelValidator<'_> {
                         "Static Link Prediction not supported",
                         "LIST_DISTINCT without a time range is not supported by the foundation \
                          model. Give it a time range such as (0, 30, days), which needs a time \
-                         column on the aggregated table. To make predictions with this query as \
-                         written, train a new model.",
+                         column on the aggregated table.",
                         codes::MODEL_NO_STATIC_LINK_PREDICTION,
                         None,
                     ));
@@ -246,8 +244,7 @@ impl ModelValidator<'_> {
                     "{}: Static references to columns from other tables that implicitly contain \
                      a foreign key to primary key connection are not supported in foundation \
                      model queries. Your query implicitly requires a join {lhs_key} -> \
-                     {rhs_key}. Please remove the reference to table {} and retry, or train a \
-                     new model instead of the foundation model.",
+                     {rhs_key}. Please remove the reference to table {} and retry.",
                     loc_start(node),
                     rhs_key.table_name
                 ),
