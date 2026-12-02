@@ -188,7 +188,7 @@ pub(crate) fn bind(
     let separator = dialect.key_separator();
     let mut fetches = Vec::new();
     let mut offset = 0;
-    for chunk in chunks(&rows, dialect.key_budget()) {
+    for chunk in chunks(&rows, dialect.key_budget(), separator) {
         // A later chunk's statements rendered with its seeds' first batch.
         let rendered;
         let statements = if offset == 0 {
@@ -237,15 +237,16 @@ fn chunked(statement: &SqlStatement, attachment: AttachmentId, after: &[SqlParam
 }
 
 /// `rows` split as the old client splits a key set (the module's
-/// documentation): all of them in one chunk where there is no budget.
-fn chunks(rows: &[String], budget: Option<usize>) -> Vec<&[String]> {
+/// documentation), each row counted with one `separator` after it: all of
+/// them in one chunk where there is no budget.
+fn chunks<'a>(rows: &'a [String], budget: Option<usize>, separator: &str) -> Vec<&'a [String]> {
     let Some(budget) = budget else {
         return vec![rows];
     };
     let mut found = Vec::new();
     let (mut start, mut size) = (0, 2);
     for (at, row) in rows.iter().enumerate() {
-        let more = row.len() + 1;
+        let more = row.len() + separator.len();
         if at > start && size + more > budget {
             found.push(&rows[start..at]);
             (start, size) = (at, 2);
@@ -732,16 +733,24 @@ mod tests {
     fn a_chunk_closes_before_the_seed_that_would_take_it_past_the_budget() {
         // [aaaa,bbbb] is 2 + 5 + 5 = 12 bytes; a third row takes it to 17.
         let rows = rows(&[4, 4, 4, 4, 4]);
-        assert_eq!(lengths(&chunks(&rows, Some(12))), [2, 2, 1]);
-        assert_eq!(lengths(&chunks(&rows, Some(11))), [1, 1, 1, 1, 1]);
-        assert_eq!(lengths(&chunks(&rows, None)), [5]);
+        assert_eq!(lengths(&chunks(&rows, Some(12), ",")), [2, 2, 1]);
+        assert_eq!(lengths(&chunks(&rows, Some(11), ",")), [1, 1, 1, 1, 1]);
+        assert_eq!(lengths(&chunks(&rows, None, ",")), [5]);
+    }
+
+    #[test]
+    fn a_separator_of_two_bytes_counts_two() {
+        // ["aaaa", "bbbb"] is 2 + 6 + 6 = 14 bytes with ", " counted twice.
+        let rows = rows(&[4, 4, 4]);
+        assert_eq!(lengths(&chunks(&rows, Some(14), ", ")), [2, 1]);
+        assert_eq!(lengths(&chunks(&rows, Some(13), ", ")), [1, 1, 1]);
     }
 
     #[test]
     fn one_seed_past_the_budget_is_a_chunk_of_its_own_and_none_is_one_empty() {
         let rows = rows(&[1, 50, 1]);
-        assert_eq!(lengths(&chunks(&rows, Some(10))), [1, 1, 1]);
-        assert_eq!(lengths(&chunks(&[], Some(10))), [0]);
+        assert_eq!(lengths(&chunks(&rows, Some(10), ",")), [1, 1, 1]);
+        assert_eq!(lengths(&chunks(&[], Some(10), ",")), [0]);
     }
 
     #[test]

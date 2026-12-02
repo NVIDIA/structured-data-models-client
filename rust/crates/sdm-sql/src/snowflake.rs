@@ -295,6 +295,13 @@ impl SqlDialect for Snowflake {
         ", "
     }
 
+    /// The largest text Snowflake binds: a `VARCHAR`'s documented maximum
+    /// length, 16,777,216 bytes. A key set past it, about a million keys,
+    /// goes as several statements, one per chunk, instead of failing.
+    fn key_budget(&self) -> Option<usize> {
+        Some(16_777_216)
+    }
+
     fn key_rows(
         &self,
         request: &DataRequest,

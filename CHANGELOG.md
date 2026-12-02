@@ -133,6 +133,9 @@ these packages. The three Python distributions share one version.
 
 ### Fixed
 
+- **Snowflake takes a key set of more than about a million keys.**
+  A read on Snowflake sent every key as one bound text, which fails past Snowflake's largest text, 16,777,216 bytes, at about a million keys (for example, every customer of the countries a prediction per country reaches).
+  Such a key set now goes as several statements, each within that size, as it already did on Postgres and Databricks under their own limit.
 - **A label read of more than 4,294,967,295 rows no longer starts again at the first row.**
   Where gathering labels copied or picked more rows than 32 bits count, the positions past that point wrapped round and named rows near the start, so the labels were wrong without a word.
   Positions past it are now taken as 64-bit positions, so every row is the one meant.

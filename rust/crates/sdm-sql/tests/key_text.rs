@@ -872,6 +872,41 @@ fn each_part_of_a_key_of_several_columns_is_bound_exactly_on_databricks() {
     );
 }
 
+/// Snowflake's largest bound text, a `VARCHAR`'s documented maximum.
+const SNOWFLAKE_BUDGET: usize = 16_777_216;
+
+#[test]
+fn a_snowflake_key_set_past_its_largest_text_is_split_into_statements_that_each_fit() {
+    let request = lookup(r#"{"type":"int64"}"#, r#""DB","SHOP","USERS""#);
+    // Seven digits and ", " each: about 18.9 MB in one text.
+    let keys = Int64Array::from_iter_values((0..2_100_000).map(|i| 1_000_000 + i));
+    let rows: Vec<String> = keys.values().iter().map(i64::to_string).collect();
+    let (plan, bound) = bind_on("snowflake", &request, seeds(Arc::new(keys)));
+    let sent = texts(&bound);
+    assert_eq!(sent.len(), 2);
+    assert!(sent.iter().all(|t| t.len() <= SNOWFLAKE_BUDGET));
+    // Every key once, in order.
+    let back: Vec<String> = sent
+        .iter()
+        .flat_map(|t| {
+            t.trim_start_matches('[')
+                .trim_end_matches(']')
+                .split(", ")
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(back, rows);
+    // The second statement's batches continue from the first's.
+    let first = sent[0].matches(", ").count() + 1;
+    let original = &statements(&plan).last().unwrap().text;
+    let later = &statements(&bound.fetches[1].plan).last().unwrap().text;
+    assert_eq!(
+        later.replacen(&format!("f.index + {first}"), "f.index", 1),
+        *original
+    );
+}
+
 #[test]
 fn each_part_of_a_key_of_several_columns_is_bound_exactly_on_snowflake() {
     let (request, keys) = several_parts(r#""DB","SHOP","OFFERS""#);
