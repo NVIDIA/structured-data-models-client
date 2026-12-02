@@ -606,10 +606,10 @@ class PredictiveQuery:
         """Validate and resolve the query with the shared Rust implementation."""
         from sdm_client._rust import errors, s0
         from sdm_client._rust.results import CoreQuery
-        from sdm_client._rust.spec import query_schema
+        from sdm_client._rust.spec import held_schema
 
         accepted, messages, held, resolved = s0.validate(
-            self.text, query_schema(self.schema), profile
+            self.text, held_schema(self.schema), profile
         )
         if not accepted:
             raise self._refusal(messages, profile)

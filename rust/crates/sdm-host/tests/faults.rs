@@ -29,7 +29,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use sdm_contract::data::{AttachmentId, DataRequest, ExpectedSchema, FetchPlan};
 use sdm_contract::facts::PlatformFacts;
 use sdm_contract::ops::{
-    Operation, Predict, ProfileName, ProfileSpec, QuerySchema, REQUEST_STATE_VERSION, RequestState,
+    HeldSchema, Operation, Predict, ProfileName, ProfileSpec, REQUEST_STATE_VERSION, RequestState,
     ValidateQuery,
 };
 use sdm_contract::run::{FetchOutcome, FetchReply, ModelOutcome, ModelReply, ReplyId, StartRun};
@@ -444,12 +444,10 @@ fn an_unreadable_attachment_s_message_is_checked_before_the_run_changes() {
         (AttachmentId(1), json(&"PREDICT t.c FOR EACH t.id")),
         (
             AttachmentId(2),
-            json(&QuerySchema {
+            json(&HeldSchema {
+                inference: None,
                 tables: vec![],
                 links: vec![],
-                composite_keys: Vec::new(),
-                composite_links: Vec::new(),
-                left_out: vec![],
             }),
         ),
     ]);
@@ -549,12 +547,10 @@ fn canaries_reach_no_error() {
         },
     });
     let good = String::from_utf8(start_message(validate.clone())).unwrap();
-    let query_schema = json(&QuerySchema {
+    let query_schema = json(&HeldSchema {
+        inference: None,
         tables: vec![],
         links: vec![],
-        composite_keys: Vec::new(),
-        composite_links: Vec::new(),
-        left_out: vec![],
     });
     let attachments = || {
         Attachments::from([

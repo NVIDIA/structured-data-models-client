@@ -12,7 +12,7 @@
 //!
 //! The control cap bounds a message's envelope only. A field
 //! whose size grows with what the user hands in (query text, a
-//! [`QuerySchema`], a [`SourceDescription`], the tables a source is
+//! [`HeldSchema`], a [`SourceDescription`], the tables a source is
 //! described by) travels as a bytes attachment holding the UTF-8 JSON of the
 //! same serde type, which the message names by [`AttachmentId`]; the field's
 //! documentation names the type. No inline field grows with column, table or
@@ -474,32 +474,11 @@ pub struct CheckColumn {
 pub struct ValidateQuery {
     /// The query text: a bytes attachment of a JSON string.
     pub query: AttachmentId,
-    /// A bytes attachment of a [`QuerySchema`] as JSON.
+    /// A bytes attachment of a [`HeldSchema`] as JSON: the schema the
+    /// host holds, as it sends `materialize` and `edit_schema`, which the
+    /// core reads as the query's graph (`sdm_schema::graph::from_held`).
     pub schema: AttachmentId,
     pub profile: ProfileSpec,
-}
-
-/// The schema a query is resolved against: names and types, no rows.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct QuerySchema {
-    /// The tables, in order.
-    pub tables: Vec<QueryTable>,
-    /// Groups of linked columns, such as a primary key and its foreign keys.
-    pub links: Vec<Vec<ColumnRef>>,
-    /// Each key of several columns, its columns in the key's order
-    /// (`composite-keys.md`); the core folds each into one column of its
-    /// own before the query is resolved.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub composite_keys: Vec<Vec<ColumnRef>>,
-    /// Each link between keys of several columns, as
-    /// [`SchemaInference::composite_links`] holds it.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub composite_links: Vec<Vec<ColumnRef>>,
-    /// The columns the schema left out, as [`SchemaInference::left_out`]
-    /// holds them, so a query naming one is told why it is absent.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub left_out: Vec<LeftOutColumn>,
 }
 
 /// A column a schema left out of its table, whose values have no scalar
@@ -511,24 +490,6 @@ pub struct LeftOutColumn {
     pub column: String,
     /// The column's data type, as the contract names it.
     pub dtype: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct QueryTable {
-    pub name: String,
-    pub columns: Vec<QueryColumn>,
-    pub primary_key: Option<String>,
-    pub time_column: Option<String>,
-    pub end_time_column: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct QueryColumn {
-    pub name: String,
-    pub dtype: Dtype,
-    pub stype: Stype,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
@@ -2241,7 +2202,7 @@ pub struct Attachments {
     #[schemars(rename = "ValidateQuery.query")]
     pub validate_query_query: String,
     #[schemars(rename = "ValidateQuery.schema")]
-    pub validate_query_schema: QuerySchema,
+    pub validate_query_schema: HeldSchema,
     #[schemars(rename = "DescribeSource.source")]
     pub describe_source_source: SourceSpec,
     #[schemars(rename = "DescribedSource.description")]

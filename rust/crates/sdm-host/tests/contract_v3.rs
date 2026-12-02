@@ -20,8 +20,8 @@ use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use sdm_contract::data::{AttachmentId, DataRequest, ExpectedSchema, FetchPlan, ProviderError};
 use sdm_contract::facts::{LocalZone, PlatformFacts};
 use sdm_contract::ops::{
-    Dtype, Operation, OperationResult, PqlDiagnostic, ProfileName, ProfileSpec, QueryColumn,
-    QuerySchema, QueryTable, QueryValidation, Severity, Stype, ValidateQuery,
+    HeldSchema, Operation, OperationResult, PqlDiagnostic, ProfileName, ProfileSpec,
+    QueryValidation, Severity, ValidateQuery,
 };
 use sdm_contract::run::{FetchOutcome, FetchReply, FetchStep, ReplyId, StartRun};
 use sdm_contract::test_ops::{TestFetch, TestOperation, TestResult};
@@ -116,30 +116,16 @@ fn validate(model: Option<String>) -> Operation {
 }
 
 /// A users table with `extra` numeric columns `c0`, `c1`,... beside its key.
-fn wide_schema(extra: usize) -> QuerySchema {
-    let mut columns = vec![QueryColumn {
-        name: "user_id".into(),
-        dtype: Dtype::Int,
-        stype: Stype::Id,
-    }];
-    columns.extend((0..extra).map(|i| QueryColumn {
-        name: format!("c{i}"),
-        dtype: Dtype::Float,
-        stype: Stype::Numerical,
-    }));
-    QuerySchema {
-        tables: vec![QueryTable {
-            name: "users".into(),
-            columns,
-            primary_key: Some("user_id".into()),
-            time_column: None,
-            end_time_column: None,
-        }],
-        links: vec![],
-        composite_keys: Vec::new(),
-        composite_links: Vec::new(),
-        left_out: vec![],
-    }
+fn wide_schema(extra: usize) -> HeldSchema {
+    let column = |name: String, dtype: &str, stype: &str| serde_json::json!({"name": name, "dtype": dtype, "stype": stype, "stype_before_key": null});
+    let mut columns = vec![column("user_id".into(), "int", "ID")];
+    columns.extend((0..extra).map(|i| column(format!("c{i}"), "float", "numerical")));
+    serde_json::from_value(serde_json::json!({
+        "tables": [{"name": "users", "source": {"source": ["users"]}, "columns": columns,
+         "primary_key": ["user_id"], "time_column": null}],
+        "links": [],
+    }))
+    .unwrap()
 }
 
 fn validation(run: &HostRun) -> QueryValidation {

@@ -612,38 +612,6 @@ public final class Schema {
     return schema;
   }
 
-  @SuppressWarnings("unchecked")
-  Map<String, Object> queryShape() {
-    Map<String, String> dtypeNames = (Map<String, String>) NativeCore.load().get("dtype_names");
-    List<Object> named = new ArrayList<>();
-    List<Object> compositeKeys = new ArrayList<>();
-    for (Table table : tables) {
-      Map<String, Object> value = new LinkedHashMap<>();
-      value.put("name", table.name());
-      value.put("columns", table.columns().stream().filter(c -> dtypeNames.containsKey(c.dtype())).map(c ->
-          Map.of("name", c.name(), "dtype", dtypeNames.get(c.dtype()), "stype", c.stype())).toList());
-      value.put("primary_key", table.primaryKey().size() == 1 ? table.primaryKey().get(0) : null);
-      value.put("time_column", table.timeColumn().orElse(null));
-      value.put("end_time_column", table.endTimeColumn().orElse(null));
-      named.add(value);
-      if (table.primaryKey().size() > 1) {
-        compositeKeys.add(table.primaryKey().stream()
-            .map(column -> (Object) Map.of("table", table.name(), "column", column)).toList());
-      }
-    }
-    // Each key of several columns and each link between such keys, which the core folds
-    // (composite-keys.md).
-    // And the columns describing the source left out, so a query naming one is told why.
-    return Map.of("tables", named, "links", links(relationships), "composite_keys", compositeKeys,
-        "composite_links", compositeLinks(), "left_out", leftOut());
-  }
-
-  /** The columns describing the source left out, as the core recorded them; none on older schemas. */
-  private List<Object> leftOut() {
-    if (inference == null || !(inference.get("left_out") instanceof List<?> columns)) return List.of();
-    return List.copyOf(columns);
-  }
-
   /** Relationships as the contract writes links, each {@code [foreign key, referenced key]}. */
   static List<List<Object>> links(List<Relationship> relationships) {
     List<List<Object>> links = new ArrayList<>();

@@ -36,10 +36,9 @@ use duckdb::arrow::datatypes::{Field, Schema};
 use sdm_contract::data::{AttachmentId, ProviderChoice};
 use sdm_contract::facts::PlatformFacts;
 use sdm_contract::ops::{
-    DescribeSource, Dtype, EditSchema, ForecastStep, GivenCandidate, HeldSchema, Materialize,
-    Operation, OperationResult, Predict, ProfileSpec, QueryColumn, QuerySchema, QueryTable,
-    Ranking, RankingPart, RequestBatch, RequestState, SamplerState, Seed, SourceDescription,
-    SourceSpec, ValidateQuery,
+    DescribeSource, EditSchema, ForecastStep, GivenCandidate, HeldSchema, Materialize, Operation,
+    OperationResult, Predict, ProfileSpec, Ranking, RankingPart, RequestBatch, RequestState,
+    SamplerState, Seed, SourceDescription, SourceSpec, ValidateQuery,
 };
 use sdm_contract::run::{FetchReply, ModelOutcome, ModelReply, StartRun};
 use sdm_contract::{
@@ -378,65 +377,13 @@ fn written_back(pql: &str) -> String {
     sdm_host::normalized_query(pql).unwrap_or_else(|| pql.to_owned())
 }
 
-/// The query schema of `description`, as the core reads a description for
-/// a query (`sdm-core`'s materialize) and the Python host builds one from a
-/// schema it described: each table's columns with their data and semantic
-/// types, its key where it has one column, its time column, and each link
-/// its columns in order.
-fn query_schema(description: &SourceDescription) -> QuerySchema {
-    QuerySchema {
-        tables: description
-            .tables
-            .iter()
-            .map(|t| QueryTable {
-                name: t.name.clone(),
-                columns: t
-                    .columns
-                    .iter()
-                    .map(|c| QueryColumn {
-                        name: c.name.clone(),
-                        dtype: query_dtype(c.dtype),
-                        stype: c.stype,
-                    })
-                    .collect(),
-                primary_key: match t.primary_key.as_slice() {
-                    [one] => Some(one.clone()),
-                    _ => None,
-                },
-                time_column: t.time_column.clone(),
-                end_time_column: None,
-            })
-            .collect(),
-        links: description
-            .links
-            .iter()
-            .map(|link| {
-                let mut group = link.clone();
-                group.sort();
-                group
-            })
-            .collect(),
-        composite_keys: Vec::new(),
-        composite_links: Vec::new(),
-        left_out: description
-            .inference
-            .as_ref()
-            .map(|state| state.left_out.clone())
-            .unwrap_or_default(),
-    }
-}
-
-/// A described column's data type as the Python host writes it in a query
-/// schema: through the wire's name of it, which the language spells
-/// differently for a few (`sdm_client.schema`'s `_WIRE_TO_PQL_DTYPE`):
-/// every integer `int`, every float `float`, a date or a time `time`; any
-/// other as described.
-fn query_dtype(dtype: Dtype) -> Dtype {
-    match dtype {
-        Dtype::Int | Dtype::Int64 | Dtype::Byte | Dtype::Int16 | Dtype::Int32 => Dtype::Int,
-        Dtype::Float | Dtype::Float64 | Dtype::Float32 => Dtype::Float,
-        Dtype::Date | Dtype::Time => Dtype::Time,
-        other => other,
+/// The schema this host holds ([`edits::held`]) with what inference
+/// recorded of it, as the Python host sends `validate_query` the schema it
+/// holds: the core reads the query's graph from it.
+fn held_for_query(description: &SourceDescription) -> HeldSchema {
+    HeldSchema {
+        inference: description.inference.clone(),
+        ..edits::held(description)
     }
 }
 
@@ -581,9 +528,9 @@ fn validate(
             case.id
         )
     })?;
-    let schema: QuerySchema = serde_json::from_value(spec.schema.clone()).map_err(|_| {
+    let schema: HeldSchema = serde_json::from_value(spec.schema.clone()).map_err(|_| {
         anyhow!(
-            "{}: core.validate_query.schema is not a QuerySchema",
+            "{}: core.validate_query.schema is not a HeldSchema",
             case.id
         )
     })?;
@@ -1217,7 +1164,7 @@ fn describe_on(
     {
         Some(ValidateQueryInput {
             profile: json!({"name": "RELATIONAL", "model": null}),
-            schema: serde_json::to_value(query_schema(&schema))?,
+            schema: serde_json::to_value(held_for_query(&schema))?,
         })
     } else {
         None
@@ -1227,7 +1174,7 @@ fn describe_on(
         let given = if off_duckdb {
             described = ValidateQueryInput {
                 profile: validating.profile.clone(),
-                schema: serde_json::to_value(query_schema(&schema))?,
+                schema: serde_json::to_value(held_for_query(&schema))?,
             };
             &described
         } else {
@@ -2356,31 +2303,6 @@ fn predict(
         },
     };
     Ok(())
-}
-
-#[cfg(test)]
-mod query_dtype_tests {
-    use super::*;
-
-    /// As the Python host writes a query schema's data types: the S0 cases'
-    /// pinned schemas (`int`, `float`, `time`, `string`) from the
-    /// description's (`int64`, `float64`, `date`, `string`).
-    #[test]
-    fn a_query_schema_names_a_type_as_the_python_host_does() {
-        for (described, written) in [
-            (Dtype::Int64, Dtype::Int),
-            (Dtype::Int32, Dtype::Int),
-            (Dtype::Byte, Dtype::Int),
-            (Dtype::Float32, Dtype::Float),
-            (Dtype::Float64, Dtype::Float),
-            (Dtype::Date, Dtype::Time),
-            (Dtype::Time, Dtype::Time),
-            (Dtype::String, Dtype::String),
-            (Dtype::Bool, Dtype::Bool),
-        ] {
-            assert_eq!(query_dtype(described), written, "{described:?}");
-        }
-    }
 }
 
 #[cfg(test)]

@@ -52,20 +52,14 @@
         "name": "RELATIONAL"
       },
       "schema": {
-        "links": [
-          [
-            {
-              "column": "user_id",
-              "table": "orders"
-            },
-            {
-              "column": "user_id",
-              "table": "users"
-            }
-          ]
-        ],
         "tables": [
           {
+            "name": "orders",
+            "source": {
+              "source": [
+                "orders"
+              ]
+            },
             "columns": [
               {
                 "dtype": "int",
@@ -88,12 +82,18 @@
                 "stype": "timestamp"
               }
             ],
-            "end_time_column": null,
-            "name": "orders",
-            "primary_key": "order_id",
+            "primary_key": [
+              "order_id"
+            ],
             "time_column": "ts"
           },
           {
+            "name": "users",
+            "source": {
+              "source": [
+                "users"
+              ]
+            },
             "columns": [
               {
                 "dtype": "int",
@@ -111,11 +111,23 @@
                 "stype": "categorical"
               }
             ],
-            "end_time_column": null,
-            "name": "users",
-            "primary_key": "user_id",
+            "primary_key": [
+              "user_id"
+            ],
             "time_column": null
           }
+        ],
+        "links": [
+          [
+            {
+              "column": "user_id",
+              "table": "orders"
+            },
+            {
+              "column": "user_id",
+              "table": "users"
+            }
+          ]
         ]
       }
     }

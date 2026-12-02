@@ -2584,10 +2584,9 @@ def _key_quality(frame: pd.DataFrame, names: Sequence[str]) -> _KeyQuality:
     return _KeyQuality(duplicates, nulls, example)
 
 
-#: The data types and meanings the contract's ``QuerySchema`` names, as it
-#: spells them (``sdm_contract::ops::Dtype`` and ``Stype``, the language's
-#: own): a column of another is not one a query can name, and is left out
-#: of the query's schema, as the language's own schema leaves it out.
+#: The data types and meanings the contract names, as it spells them
+#: (``sdm_contract::ops::Dtype`` and ``Stype``, the language's own):
+#: :func:`supports_dtype` checks only a pair of these.
 DTYPES = frozenset(
     {
         'bool',
@@ -2635,61 +2634,6 @@ def links_of(schema: Schema) -> list[list[dict[str, str]]]:
         ]
         for link in schema.relationships
     ]
-
-
-def query_schema(schema: Schema) -> dict[str, Any]:
-    r"""``schema`` as the contract's ``QuerySchema``, as the language's own
-    schema reads it, written with no object of the old PQL package (rule 11), the one translation:func:`to_schema_definition` builds the
-    language's objects from: each column of a
-    data type and meaning a query can name, by the language's names; a
-    single-column key; each link its two ends, the foreign key first; and
-    each key of several columns and each link between such
-    keys, which the core folds (``composite-keys.md``)."""
-    tables = []
-    composite_keys = []
-    for name, table in schema.tables.items():
-        columns = []
-        for column in table.columns.values():
-            dtype = language_dtype(column.dtype)
-            stype = str(column.stype)
-            if dtype not in DTYPES or stype not in STYPES:
-                continue
-            columns.append(
-                {'name': column.name, 'dtype': dtype, 'stype': stype}
-            )
-        key = table.primary_key
-        if key is not None and not isinstance(key, str):
-            composite_keys.append(
-                [{'table': name, 'column': column} for column in key]
-            )
-        tables.append(
-            {
-                'name': name,
-                'columns': columns,
-                # An empty name is none, as the language's table reads it.
-                'primary_key': key if isinstance(key, str) and key else None,
-                'time_column': table.time_column or None,
-                'end_time_column': getattr(table, 'end_time_column', None),
-            }
-        )
-    # Each link as `[foreign key, referenced key]`, as Java and the core
-    # write it: where both ends are keys (a one-to-one extension table), the
-    # order is the only thing that says which table extends which.
-    links = links_of(schema)
-    return {
-        'tables': tables,
-        'links': links,
-        'composite_keys': composite_keys,
-        'composite_links': composite_links_of(schema),
-        # The columns describing the source left out, so a query naming one
-        # is told why it is absent.
-        'left_out': [
-            dict(column)
-            for column in (getattr(schema, '_inference', None) or {}).get(
-                'left_out', ()
-            )
-        ],
-    }
 
 
 def _columns_text(columns: Iterable[str]) -> str:

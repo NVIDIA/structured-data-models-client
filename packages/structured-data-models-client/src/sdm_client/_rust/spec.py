@@ -15,9 +15,8 @@ earlier is merged in: a schema built by hand, unpickled, copied or
 described on the old route is written as it stands, and the core reads
 from the source the facts of a column that carries none.
 
-:func:`query_schema` writes the contract's ``QuerySchema`` that
-``validate_query`` takes, from the same schema, with no object of the old
-PQL package (the structure design's rule 11).
+``validate_query`` takes the same ``HeldSchema``: the core builds the
+query's graph of tables, keys and links from it.
 """
 
 from __future__ import annotations
@@ -78,13 +77,3 @@ def _links(schema: Schema) -> list[list[dict[str, str]]]:
     from sdm_client.schema import links_of
 
     return links_of(schema)
-
-
-def query_schema(schema: Schema) -> dict[str, Any]:
-    r"""``schema`` as the contract's ``QuerySchema``
-    (func:`sdm_client.schema.query_schema`, the one translation of a schema
-    into the query language's, which the old route's definition is built
-    from too)."""
-    from sdm_client.schema import query_schema as written
-
-    return written(schema)

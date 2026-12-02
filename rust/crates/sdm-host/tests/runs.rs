@@ -16,11 +16,9 @@ use arrow_schema::{DataType, IntervalUnit};
 use sdm_contract::data::{AttachmentId, DataRequest, ProviderError};
 use sdm_contract::data::{Determinism, ProviderCapabilities, ProviderChoice};
 use sdm_contract::facts::{PlatformFacts, ZoneRootFact};
-use sdm_contract::ops::Dtype;
 use sdm_contract::ops::{
-    Materialize, Materialized, Operation, OperationResult, Predict, ProfileName, ProfileSpec,
-    QueryColumn, QuerySchema, QueryTable, QueryValidation, RequestState, SourceDescription, Stype,
-    ValidateQuery,
+    HeldSchema, Materialize, Materialized, Operation, OperationResult, Predict, ProfileName,
+    ProfileSpec, QueryValidation, RequestState, SourceDescription, ValidateQuery,
 };
 use sdm_contract::run::{
     Endpoint, FetchOutcome, FetchReply, ModelOutcome, ModelReply, ReplyId, StartRun,
@@ -60,31 +58,15 @@ fn start_message(operation: Operation, zone_roots: Vec<ZoneRootFact>) -> Vec<u8>
     .unwrap()
 }
 
-fn users() -> QuerySchema {
-    QuerySchema {
-        tables: vec![QueryTable {
-            name: "users".into(),
-            columns: vec![
-                QueryColumn {
-                    name: "user_id".into(),
-                    dtype: Dtype::Int,
-                    stype: Stype::Id,
-                },
-                QueryColumn {
-                    name: "age".into(),
-                    dtype: Dtype::Int,
-                    stype: Stype::Numerical,
-                },
-            ],
-            primary_key: Some("user_id".into()),
-            time_column: None,
-            end_time_column: None,
-        }],
-        links: vec![],
-        composite_keys: Vec::new(),
-        composite_links: Vec::new(),
-        left_out: vec![],
-    }
+fn users() -> HeldSchema {
+    serde_json::from_value(serde_json::json!({
+        "tables": [{"name": "users", "source": {"source": ["users"]}, "columns": [
+            {"name": "user_id", "dtype": "int", "stype": "ID", "stype_before_key": null},
+            {"name": "age", "dtype": "int", "stype": "numerical", "stype_before_key": null}],
+         "primary_key": ["user_id"], "time_column": null}],
+        "links": [],
+    }))
+    .unwrap()
 }
 
 /// A bytes attachment of `value` as JSON.
@@ -105,7 +87,7 @@ fn validate_op() -> Operation {
 }
 
 /// The attachments of a `validate_query` start for `query` over `schema`.
-fn validate_attachments(query: &str, schema: &QuerySchema) -> Attachments {
+fn validate_attachments(query: &str, schema: &HeldSchema) -> Attachments {
     BTreeMap::from([
         (AttachmentId(1), json(&query)),
         (AttachmentId(2), json(schema)),

@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/84",
+  "$id": "sdm-contract/85",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -601,7 +601,7 @@
           "type": "string"
         },
         "ValidateQuery.schema": {
-          "$ref": "#/$defs/QuerySchema"
+          "$ref": "#/$defs/HeldSchema"
         },
         "DescribeSource.source": {
           "$ref": "#/$defs/SourceSpec"
@@ -11260,118 +11260,6 @@
         "attributed"
       ]
     },
-    "QuerySchema": {
-      "description": "The schema a query is resolved against: names and types, no rows.",
-      "type": "object",
-      "properties": {
-        "tables": {
-          "description": "The tables, in order.",
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/QueryTable"
-          }
-        },
-        "links": {
-          "description": "Groups of linked columns, such as a primary key and its foreign keys.",
-          "type": "array",
-          "items": {
-            "type": "array",
-            "items": {
-              "$ref": "#/$defs/ColumnRef"
-            }
-          }
-        },
-        "composite_keys": {
-          "description": "Each key of several columns, its columns in the key's order\n(`composite-keys.md`); the core folds each into one column of its\nown before the query is resolved.",
-          "type": "array",
-          "items": {
-            "type": "array",
-            "items": {
-              "$ref": "#/$defs/ColumnRef"
-            }
-          }
-        },
-        "composite_links": {
-          "description": "Each link between keys of several columns, as\n[`SchemaInference::composite_links`] holds it.",
-          "type": "array",
-          "items": {
-            "type": "array",
-            "items": {
-              "$ref": "#/$defs/ColumnRef"
-            }
-          }
-        },
-        "left_out": {
-          "description": "The columns the schema left out, as [`SchemaInference::left_out`]\nholds them, so a query naming one is told why it is absent.",
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/LeftOutColumn"
-          }
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "tables",
-        "links"
-      ]
-    },
-    "QueryTable": {
-      "type": "object",
-      "properties": {
-        "name": {
-          "type": "string"
-        },
-        "columns": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/QueryColumn"
-          }
-        },
-        "primary_key": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "time_column": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "end_time_column": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "name",
-        "columns"
-      ]
-    },
-    "QueryColumn": {
-      "type": "object",
-      "properties": {
-        "name": {
-          "type": "string"
-        },
-        "dtype": {
-          "$ref": "#/$defs/Dtype"
-        },
-        "stype": {
-          "$ref": "#/$defs/Stype"
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "name",
-        "dtype",
-        "stype"
-      ]
-    },
     "SourceSpec": {
       "description": "The tables a source is described by, and what the caller declared of\nthem.",
       "type": "object",
@@ -13555,7 +13443,7 @@
               "$ref": "#/$defs/AttachmentId"
             },
             "schema": {
-              "description": "A bytes attachment of a [`QuerySchema`] as JSON.",
+              "description": "A bytes attachment of a [`HeldSchema`] as JSON: the schema the\nhost holds, as it sends `materialize` and `edit_schema`, which the\ncore reads as the query's graph (`sdm_schema::graph::from_held`).",
               "$ref": "#/$defs/AttachmentId"
             },
             "profile": {

@@ -13,8 +13,8 @@ use sdm_contract::data::{
 };
 use sdm_contract::facts::PlatformFacts;
 use sdm_contract::ops::{
-    Capability, DescribeSource, Materialize, NamedTable, Operation, OperationResult, ProfileName,
-    ProfileSpec, QuerySchema, Seed, SourceDescription, SourceSpec, Span, ValidateQuery,
+    Capability, DescribeSource, HeldSchema, Materialize, NamedTable, Operation, OperationResult,
+    ProfileName, ProfileSpec, Seed, SourceDescription, SourceSpec, Span, ValidateQuery,
 };
 use sdm_contract::run::StartRun;
 use sdm_contract::{
@@ -95,12 +95,10 @@ fn attachments_of(operation: &Operation) -> Attachments {
             (v.query, json(&"PREDICT t.c FOR EACH t.id")),
             (
                 v.schema,
-                json(&QuerySchema {
+                json(&HeldSchema {
+                    inference: None,
                     tables: vec![],
                     links: vec![],
-                    composite_keys: Vec::new(),
-                    composite_links: Vec::new(),
-                    left_out: vec![],
                 }),
             ),
         ]),
@@ -747,12 +745,12 @@ fn tables_named_wrongly_are_refused_before_anything_is_fetched() {
 /// A `validate_query` run of `query` over one table `t` with a time column,
 /// under `facts`.
 fn validate_run(query: &str, facts: HostFacts) -> Result<sdm_core::Run, CoreError> {
-    let schema: QuerySchema = serde_json::from_value(serde_json::json!({
-        "tables": [{"name": "t", "columns": [
-            {"name": "id", "dtype": "int", "stype": "ID"},
-            {"name": "c", "dtype": "int", "stype": "categorical"},
-            {"name": "ts", "dtype": "time", "stype": "timestamp"}],
-         "primary_key": "id", "time_column": "ts", "end_time_column": null}],
+    let schema: HeldSchema = serde_json::from_value(serde_json::json!({
+        "tables": [{"name": "t", "source": {"source": ["t"]}, "columns": [
+            {"name": "id", "dtype": "int", "stype": "ID", "stype_before_key": null},
+            {"name": "c", "dtype": "int", "stype": "categorical", "stype_before_key": null},
+            {"name": "ts", "dtype": "time", "stype": "timestamp", "stype_before_key": null}],
+         "primary_key": ["id"], "time_column": "ts"}],
         "links": [],
     }))
     .unwrap();
