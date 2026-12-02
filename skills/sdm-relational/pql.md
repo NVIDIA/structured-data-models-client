@@ -56,11 +56,12 @@ and each is narrower than it looks:
 
 | Clause | Least | Most |
 |---|---|---|
-| `RANK TOP k` | `1` | `20` |
+| `RANK TOP k` | `1` | the candidates |
 | `FORECAST n TIMEFRAMES` | `1` | `10000` |
 
 `k` is how many candidates come back ranked, not how many are considered: you
-may rank the top 2 of two hundred. **What costs is the fan-out.** A ranking is
+may rank the top 2 of two hundred, or the top 30 of fifty; a `k` past the
+candidates ranks them all. **What costs is the fan-out.** A ranking is
 one call per *candidate* and a forecast one call per *step*, and the client
 refuses past 200 of them rather than spend the afternoon:
 
@@ -74,11 +75,9 @@ is what you want.
 So in practice a forecast runs to 200 steps and a ranking over 200 candidates,
 whatever `k` is, unless you say otherwise.
 
-Past the top of either range the refusal names the bound:
+Past the top of the forecast's range the refusal names the bound:
 
 ```
-Top k 21 exceeds maximum foundation model supported value of 20. To list more
-candidates, train a new model.
 FORECAST 10001 TIMEFRAMES exceeds the maximum of 10000.
 ```
 

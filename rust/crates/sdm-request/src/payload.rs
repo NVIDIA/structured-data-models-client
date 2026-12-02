@@ -74,6 +74,9 @@ pub const INSTANCE_TABLE: &str = "instance_table";
 /// The names the wire gives its own columns, which a column of the data
 /// may not take (the client's `_RESERVED`).
 pub const RESERVED: [&str; 2] = [INSTANCE_ID, ANCHOR_TIME];
+/// The prefix of the copy of a table's key a request writes where that key
+/// is also the table's link to another (a one-to-one extension table).
+pub const LINK_COPY: &str = "__kumo_link_";
 /// `pd.Timestamp.min` in nanoseconds: an anchor every example has at this
 /// value is no anchor at all.
 const NO_ANCHOR: i64 = -9_223_372_036_854_775_807;
@@ -1258,11 +1261,19 @@ fn build_mode(
             .into_iter()
             .map(|v| v.unwrap_or(Value::Null))
             .collect();
+        // A link whose column is its own table's key (a one-to-one
+        // extension table) is written as a copy of that column, since one
+        // column cannot be both a table's key and a link in the request.
+        let fkey = if link.fkey == frames[src].2 {
+            format!("{LINK_COPY}{}", link.fkey)
+        } else {
+            link.fkey.clone()
+        };
         // A float32 key's foreign key is a float64, as pandas types the
         // column the reference fills with the keys as Python floats (
         // each value is written widened either way).
         let column = FrameColumn {
-            name: link.fkey.clone(),
+            name: fkey.clone(),
             dtype: if key_dtype == Dtype::Float32 {
                 Dtype::Float64
             } else {
@@ -1271,14 +1282,14 @@ fn build_mode(
             cells,
         };
         let frame = &mut frames[src].1;
-        match frame.columns.iter_mut().find(|c| c.name == link.fkey) {
+        match frame.columns.iter_mut().find(|c| c.name == fkey) {
             Some(slot) => *slot = column,
             None => frame.columns.push(column),
         }
-        frames[src].3.push((link.fkey.clone(), Stype::Id));
+        frames[src].3.push((fkey.clone(), Stype::Id));
         relationships.push(Relationship {
             source_table: Some(link.src.clone()),
-            source_columns: vec![link.fkey.clone()],
+            source_columns: vec![fkey],
             target_table: link.dst.clone(),
             target_columns: vec![dst_key.clone()],
         });

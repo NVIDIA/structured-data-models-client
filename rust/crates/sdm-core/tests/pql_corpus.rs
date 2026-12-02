@@ -342,12 +342,6 @@ fn diagnostic_rules_return_their_named_errors() {
         ),
         (
             "schema-1",
-            "RELATIONAL",
-            r###"PREDICT LIST_DISTINCT(orders.product_id, 0, 30, days) RANK TOP 21 FOR EACH users.user_id"###,
-            &["PQL_MODEL_TOP_K_TOO_LARGE"],
-        ),
-        (
-            "schema-1",
             "FINE_TUNING",
             r###"PREDICT COUNT(orders.* WHERE orders.quantity > NULL, 0, 30, days) FOR EACH users.user_id"###,
             &["PQL_TYPE_NULL_COMPARISON"],

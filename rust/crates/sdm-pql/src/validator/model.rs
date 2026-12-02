@@ -19,7 +19,6 @@ use super::type_validator::typed;
 pub const FOR: &str = "FOR";
 pub const FOR_EACH: &str = "FOR EACH";
 pub const MAX_ENTITY_LIST_LENGTH: usize = 1000;
-pub const MAX_TOP_K: i64 = 20;
 
 pub struct ModelValidator<'a> {
     pub schema: &'a SchemaDefinition,
@@ -104,20 +103,10 @@ impl ModelValidator<'_> {
                         None,
                     ));
                 }
-                if query.problem_type == Some(ProblemType::Rank)
-                    && let Some(top_k) = &query.top_k
-                    && top_k.gt(MAX_TOP_K)
-                {
-                    response.errors.push(ValidationError::new(
-                        "Top k is too large",
-                        format!(
-                            "Top k {top_k} exceeds maximum foundation model supported value of \
-                             {MAX_TOP_K}. To list more candidates, train a new model."
-                        ),
-                        codes::MODEL_TOP_K_TOO_LARGE,
-                        None,
-                    ));
-                }
+                // `RANK TOP k` is answered only by ranking the call's
+                // candidates, which the client does itself, so `k` is any
+                // number of them (owner, 1 Dec); the model's own limit binds
+                // a ranking the model makes.
             }
         }
         let parts: Vec<NodeRef> = std::iter::once(query.entity_ast.clone())

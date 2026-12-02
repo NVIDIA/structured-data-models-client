@@ -548,6 +548,7 @@ def given_link(link: Any) -> list[dict[str, str]]:
             f'Relationship(source_table, source_column, target_table, '
             f'target_column)',
             code='INVALID_REQUEST',
+            details={'field': 'relationships'},
         )
     named = {
         'source_table': link.source_table,
@@ -572,6 +573,7 @@ def given_link(link: Any) -> list[dict[str, str]]:
             f'{link.source_table!r} holds every column of that key, the link '
             f'is read as the whole key, and a warning says so',
             code='INVALID_REQUEST',
+            details={'field': 'relationships'},
         )
     for field, value in named.items():
         if not isinstance(value, str):
@@ -579,6 +581,7 @@ def given_link(link: Any) -> list[dict[str, str]]:
                 f'a Relationship names its tables and columns as text; its '
                 f'{field} is {type(value).__name__}: {value!r}',
                 code='INVALID_REQUEST',
+                details={'field': 'relationships'},
             )
     return [
         {

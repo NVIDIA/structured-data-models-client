@@ -205,6 +205,16 @@ impl<'a> JoinValidator<'a> {
                         to: parent.clone(),
                     });
                 }
+            } else if let [from, to] = group.columns.as_slice()
+                && parents.len() == 2
+            {
+                // Both ends are keys, a one-to-one extension table: the
+                // link as declared, its foreign key first, says which table
+                // extends which.
+                links.push(Link {
+                    from: from.clone(),
+                    to: to.clone(),
+                });
             }
             let Some(goal_key) = pkey_of(goal).map(|k| ColumnKey::new(goal, &k)) else {
                 continue;

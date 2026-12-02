@@ -1147,11 +1147,13 @@ def clause_table() -> dict[str, tuple[int, int]]:
     assert shown['Clause'] == ['Least', 'Most'], (
         f'pql.md heads the clause table Clause, {shown["Clause"]}'
     )
+
+    def bound(cell: str) -> int | str:
+        # A number in a code span, or words where the bound is not one.
+        return int(only(cell).replace(',', '')) if '`' in cell else cell.strip()
+
     return {
-        only(row): (
-            int(only(cells[0]).replace(',', '')),
-            int(only(cells[1]).replace(',', '')),
-        )
+        only(row): (bound(cells[0]), bound(cells[1]))
         for row, cells in shown.items()
         if row != 'Clause'
     }
@@ -1190,6 +1192,16 @@ def test_a_clause_is_refused_outside_the_range_the_skill_gives(clause, schema):
     assert f'at least {low}' in refused(low - 1), (
         f'{clause} does not say {low} is its least'
     )
+    if clause == 'RANK TOP k':
+        # Bounded by the candidates given, not a number: a `k` past them
+        # ranks them all (owner, 1 Dec).
+        assert high == 'the candidates', f'pql.md gives {high!r}'
+        resolve(
+            f'PREDICT {target.format(30)} FOR EACH users.user_id',
+            schema,
+            **extra,
+        )
+        return
     said = refused(high + 1)
     assert re.search(rf'maximum[^.]*\b{high}\b', said), (
         f'{clause} does not say {high} is its most; it says {said!r}, which '
@@ -1590,22 +1602,17 @@ def test_a_text_column_cannot_be_compared_at_all(schema_with_text):
             )
 
 
-def test_a_rankings_top_k_is_capped(schema):
-    """The cap pql.md quotes on ``k``, which is how many come back ranked.
-
-    Not on how many candidates are considered; that is the fan-out, and it is
-    checked separately.
-    """
+def test_a_rankings_top_k_is_any_number_of_candidates(schema):
+    """``k`` is how many come back ranked, any number of the candidates
+    given; the fan-out over candidates is checked separately."""
     pd = pytest.importorskip('pandas')
-    from sdm_client.errors import StructuredDataError
 
-    with pytest.raises(StructuredDataError, match='maximum foundation model'):
-        resolve(
-            'PREDICT LIST_DISTINCT(orders.item, 0, 30, days) RANK TOP 21 '
-            'FOR EACH users.user_id',
-            schema,
-            candidates=pd.Series(range(4)),
-        )
+    resolve(
+        'PREDICT LIST_DISTINCT(orders.item, 0, 30, days) RANK TOP 21 '
+        'FOR EACH users.user_id',
+        schema,
+        candidates=pd.Series(range(4)),
+    )
 
 
 def test_a_window_in_the_past_is_refused(schema):

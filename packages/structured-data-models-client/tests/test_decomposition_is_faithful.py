@@ -497,6 +497,22 @@ def test_the_number_written_in_the_query_is_used_when_nothing_overrides_it():
     assert request._decomposition.top == 2
 
 
+def test_a_ranking_of_candidates_keeps_more_than_twenty():
+    """The client ranks the candidates itself, so `RANK TOP k` and `top_k`
+    keep any number of them, not the 20 a ranking the model makes keeps
+    (owner, 1 Dec)."""
+    candidates = list(range(100, 130))
+    query = 'PREDICT LIST_DISTINCT(buys.iid, 0, 30, days) RANK TOP 25 FOR EACH users.uid'
+    request = PredictiveQuery(query, shop()).materialize(
+        indices=[1, 2, 3], candidates=candidates
+    )
+    assert request._decomposition.top == 25
+    request = PredictiveQuery(query, shop()).materialize(
+        indices=[1, 2, 3], candidates=candidates, top_k=28
+    )
+    assert request._decomposition.top == 28
+
+
 def test_a_forecast_refuses_top_k_rather_than_dropping_it():
     """A forecast ranks nothing, so `top_k` describes nothing about it. It was
     quietly discarded, which is how a caller ends up believing an option they

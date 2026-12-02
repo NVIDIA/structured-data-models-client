@@ -2642,8 +2642,8 @@ def query_schema(schema: Schema) -> dict[str, Any]:
     schema reads it, written with no object of the old PQL package (rule 11), the one translation:func:`to_schema_definition` builds the
     language's objects from: each column of a
     data type and meaning a query can name, by the language's names; a
-    single-column key; each link a group of its two ends, in order of table
-    and column; and each key of several columns and each link between such
+    single-column key; each link its two ends, the foreign key first; and
+    each key of several columns and each link between such
     keys, which the core folds (``composite-keys.md``)."""
     tables = []
     composite_keys = []
@@ -2672,10 +2672,10 @@ def query_schema(schema: Schema) -> dict[str, Any]:
                 'end_time_column': getattr(table, 'end_time_column', None),
             }
         )
-    links = [
-        sorted(link, key=lambda end: (end['table'], end['column']))
-        for link in links_of(schema)
-    ]
+    # Each link as `[foreign key, referenced key]`, as Java and the core
+    # write it: where both ends are keys (a one-to-one extension table), the
+    # order is the only thing that says which table extends which.
+    links = links_of(schema)
     return {
         'tables': tables,
         'links': links,

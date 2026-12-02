@@ -401,8 +401,27 @@ pub fn values(given: Option<&Value>) -> Result<Asked, CoreError> {
     Ok(asked)
 }
 
-/// The most candidates a ranking keeps (the language's `MAX_TOP_K`).
+/// The most candidates a ranking the model makes keeps.
 pub const MAX_TOP_K: u32 = 20;
+
+/// How many of its candidates a ranking the client makes keeps: a whole
+/// number (`numbers.Integral`, a boolean not one) of at least 1, else
+/// `INVALID_REQUEST` naming `top_k` and `most`, the candidates it can rank;
+/// one past the candidates keeps them all.
+pub fn ranked_top_k(given: &Value, most: u32) -> Result<u32, CoreError> {
+    let (negative, digits) = integer("top_k", given)?;
+    match digits.parse::<u32>() {
+        Ok(k) if !negative && k >= 1 => Ok(k),
+        _ => Err(CoreError::new(
+            Sentence::TopKOutOfRange,
+            "top_k is not a number of candidates to keep",
+        )
+        .with_field("field", Detail::text("top_k"))
+        .with_field("given", given_text(given))
+        .with_field("reason", Detail::text("out_of_range"))
+        .with_field("limit", Detail::Scalar(Scalar::UInt32(most)))),
+    }
+}
 
 /// How many candidates to keep, as the client's `_candidates_to_rank` reads
 /// the call's `top_k`: a whole number (`numbers.Integral`, a boolean not

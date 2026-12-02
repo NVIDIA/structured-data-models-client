@@ -161,7 +161,7 @@ pub(crate) async fn materialize(
     }
     // `_candidates_to_rank`: the call's `top_k`, else the query's.
     let top_k = match given(&inputs, "top_k") {
-        Some(value) => Some(sdm_request::options::top_k(value)?),
+        Some(value) => Some(sdm_request::options::ranked_top_k(value, most)?),
         None => plan
             .top_k
             .as_deref()

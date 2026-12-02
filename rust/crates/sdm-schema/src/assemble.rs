@@ -1319,21 +1319,9 @@ pub fn check_edges(description: &SourceDescription) -> Result<(), CoreError> {
         let [foreign, referenced] = link.as_slice() else {
             continue;
         };
-        let keyed = description
-            .tables
-            .iter()
-            .find(|t| t.name == foreign.table)
-            .is_some_and(|t| t.primary_key == [foreign.column.clone()]);
-        if keyed {
-            return Err(named_link(
-                invalid(
-                    Sentence::PrimaryKeyAsForeignKey,
-                    "a relationship's foreign key is its table's primary key",
-                    "relationships",
-                ),
-                link,
-            ));
-        }
+        // A link whose column is its own table's key (a one-to-one
+        // extension table) is followed like any other; the request writes it
+        // as a copy of the key (owner, 1 Dec).
         let (Some(source), Some(target)) = (
             column(&description.tables, foreign),
             column(&description.tables, referenced),

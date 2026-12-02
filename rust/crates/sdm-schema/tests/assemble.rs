@@ -603,10 +603,9 @@ fn a_link_that_cannot_join_is_refused_by_the_consistency_check() {
     let mut widened = description();
     widened.tables[0].columns[1].dtype = Dtype::Float;
     assert!(assemble::check_links(&widened, &assemble::HostTypes::default()).is_ok());
-    // A link whose foreign key is its own table's primary key, which the
-    // reference's engine refuses (`Graph._edge_error`), is refused naming
-    // the link once the tables are read (`check_edges`, fix
-    // 11); the same key on another column of it is not.
+    // A link whose foreign key is its own table's primary key, a
+    // one-to-one extension table, is followed like any other (owner,
+    // 1 Dec); the request writes it as a copy of the key.
     assert!(assemble::check_edges(&description()).is_ok());
     let mut keyed = description();
     let foreign = keyed.links[0][0].clone();
@@ -617,10 +616,7 @@ fn a_link_that_cannot_join_is_refused_by_the_consistency_check() {
         .unwrap();
     table.primary_key = vec![foreign.column.clone()];
     assert!(assemble::check_links(&keyed, &assemble::HostTypes::default()).is_ok());
-    let err = assemble::check_edges(&keyed).unwrap_err();
-    assert_eq!(err.code, ErrorCode::InvalidRequest);
-    assert_eq!(err.fields["field"], Detail::text("relationships"));
-    assert_eq!(err.fields["source_column"], Detail::text(&foreign.column));
+    assert!(assemble::check_edges(&keyed).is_ok());
 }
 
 #[test]

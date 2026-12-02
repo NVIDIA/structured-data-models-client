@@ -31,6 +31,11 @@ these packages. The three Python distributions share one version.
   `PREDICT SUM(sales.amount WHERE products.color = 'Red', 0, 30, days) FOR EACH customers.customer_id` is now answered, where 2.0.0 refused it as an implicit join: the client reads each sale's product color and keeps the red ones; a sale with no product, or one naming no product, is not kept.
   The same holds inside an entity filter, `WHERE COUNT(sales.* WHERE products.color = 'Red', -INF, 0, days) > 0`.
   A column of another table named as the target, `PREDICT users.age FOR EACH orders.order_id`, is still refused.
+- **A one-to-one extension table.**
+  A table whose key is also its link to the table it extends, such as `customer_details.customer_id` pointing at `customers.customer_id`, is now followed like any other link, where 2.0.0 refused every query on such a schema; the request writes the link as a copy of the key.
+  The declared link says which table extends which, so both tables are entities: `FOR EACH customer_details.customer_id` gets the sales of the customer it extends.
+- **A ranking of candidates keeps any number of them.**
+  `RANK TOP k` and `top_k` were capped at 20; with `candidates=` the client ranks the candidates itself, so `k` is any number of them, and a `k` past the candidates ranks them all.
 - **Aggregation through a shared parent.**
   Where no route of foreign keys goes only upward from the aggregated table to the entity, an aggregation whose table and entity both point up at a shared parent is now answered, where 1.0 refused it.
   For example, with `cards.customer_id` and `transactions.customer_id` both pointing at `customers`, `PREDICT SUM(transactions.amount, 0, 30, days) FOR EACH cards.card_id` gives each card the total of its customer's transactions, so two cards of one customer get the same label.
