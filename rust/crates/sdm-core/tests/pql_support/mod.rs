@@ -31,6 +31,7 @@ pub fn facts() -> HostFacts {
             strftime_pads_year: false,
         },
         date_literal_range: None,
+        memory: None,
     }
 }
 

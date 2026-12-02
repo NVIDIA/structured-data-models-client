@@ -9,6 +9,12 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **Gathering labels stays within the memory the machine has.**
+  Before reading an aggregated table's rows for the labels, the client now reads how much memory its process may still take: its control group's limit less its use where it runs under one, else the machine's available memory (`MemAvailable`), on Linux.
+  The rows are held to that as they arrive, counting what the labels go on to hold for each row.
+  Where they would pass it, the entities, or the shared parents they reach, are read in halves, each half's labels added up and its rows dropped before the next half is read, so the labels are the same as one read gives.
+  Where the rows of a single entity or shared parent would pass it, the request is refused with `UNSUPPORTED_REQUEST` (rule `step_rows`), naming the table, the link it is read by and the memory, and suggesting a narrower link with `FOR EACH`, an entity filter, a shorter window, or more memory.
+  On a platform with no `/proc`, nothing is read and the rows are read at once, as before.
 - **A step up to a parent table is read by a lookup of its key.**
   Gathering labels along a route read each step up to a parent, such as from cards to their branch, as a read of neighbours by the parent's key.
   It now asks for the one row each key names, which a database answers by its key, and reads every row of a key only where the source's key repeats.

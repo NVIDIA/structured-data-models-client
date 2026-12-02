@@ -178,6 +178,9 @@ struct Shared {
     /// The time since the run started as the host last told it
     /// ([`Run::tell_elapsed`]); the core reads no clock of its own.
     elapsed: std::time::Duration,
+    /// The memory the host's process may still take, as the host read it
+    /// when the run started ([`Run::held_to`]); none where it cannot tell.
+    memory: Option<sdm_contract::facts::MemoryFact>,
     /// The relations the run holds in memory, by the relation a request
     /// names them by ([`Asker::hold`]): every request naming one is
     /// answered from its rows, never by the host.
@@ -757,6 +760,12 @@ impl Asker {
         lock(&self.shared).elapsed
     }
 
+    /// The memory the host's process may still take, as the host read it
+    /// when the run started; none where it cannot tell.
+    pub fn memory(&self) -> Option<sdm_contract::facts::MemoryFact> {
+        lock(&self.shared).memory
+    }
+
     /// Gives a warning, after every warning given before it.
     /// Gives `warning`, once a run: a call made of parts, such as a
     /// ranking's question per candidate, says each thing it notices once,
@@ -845,6 +854,11 @@ pub struct Ask {
 pub(crate) struct Budget {
     pub(crate) rows: u64,
     pub(crate) bytes: u64,
+    /// What the answer holds, in bytes, counted as its Arrow data's bytes
+    /// times `copies`, and `per_row` for each row: the memory its reader
+    /// goes on to hold for it. 1 and 0 hold the Arrow data alone.
+    pub(crate) copies: u64,
+    pub(crate) per_row: u64,
     pub(crate) past_rows: CoreError,
     pub(crate) past_bytes: CoreError,
 }
@@ -860,7 +874,12 @@ impl Budget {
             crate::memory::batch_bytes(batch).map(|size| bytes.saturating_add(size))
         });
         match bytes {
-            Ok(bytes) => (bytes > self.bytes).then(|| self.past_bytes.clone()),
+            Ok(bytes) => {
+                let held = bytes
+                    .saturating_mul(self.copies)
+                    .saturating_add((rows as u64).saturating_mul(self.per_row));
+                (held > self.bytes).then(|| self.past_bytes.clone())
+            }
             Err(error) => Some(error),
         }
     }
@@ -1333,6 +1352,13 @@ impl Run {
     /// does; nothing is dropped, relabelled or filled. Each page of a paged
     /// answer is held to it as it arrives, as a whole answer is. A
     /// discovery request takes the schema the data declares.
+    /// The run, its reads held to `memory`, the memory the host read its
+    /// process may still take when the run started (`HostFacts::memory`).
+    pub fn held_to(self, memory: Option<sdm_contract::facts::MemoryFact>) -> Run {
+        lock(&self.shared).memory = memory;
+        self
+    }
+
     /// The time since the run started, in nanoseconds by the host's
     /// monotonic clock, as the host reads it with a reply: the core reads
     /// no clock. A time earlier than one told before leaves it as it was.

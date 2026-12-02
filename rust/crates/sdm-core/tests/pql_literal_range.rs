@@ -60,6 +60,7 @@ fn facts(range: Option<InstantRange>) -> HostFacts {
             strftime_pads_year: false,
         },
         date_literal_range: range,
+        memory: None,
     }
 }
 

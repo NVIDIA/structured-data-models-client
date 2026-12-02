@@ -95,6 +95,7 @@ fn check(query: &str, profile: &Profile, expected: &[&str]) {
             strftime_pads_year: false,
         },
         date_literal_range: None,
+        memory: None,
     };
     let got = resolve(query, &schema, profile, &facts, &NoZones).unwrap();
     let result = got.to_result(&schema);

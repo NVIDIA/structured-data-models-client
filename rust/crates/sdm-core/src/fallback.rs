@@ -140,6 +140,8 @@ impl Held<'_> {
         let budget = Budget {
             rows: left,
             bytes: self.limits.max_bytes.saturating_sub(self.bytes),
+            copies: 1,
+            per_row: 0,
             past_rows: over(self.request, "max_rows", self.limits.max_rows),
             past_bytes: over(self.request, "max_bytes", self.limits.max_bytes),
         };

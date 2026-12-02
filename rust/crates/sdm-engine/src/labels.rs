@@ -384,6 +384,11 @@ impl Groups {
         self.group_of.len()
     }
 
+    /// Whether `example` takes the rows of a group held here.
+    pub fn takes(&self, example: usize) -> bool {
+        self.group_of[example].is_some()
+    }
+
     /// The rows of `example`'s group after `start`, when given, and not
     /// after `end`, by time.
     fn window(&self, example: usize, start: Option<i64>, end: i64) -> &[u32] {

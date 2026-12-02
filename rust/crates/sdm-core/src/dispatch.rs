@@ -60,7 +60,8 @@ pub fn start(
     check_attachments(&start.operation.attachments(), &attachments)?;
     let mut attachments = attachments;
     let facts = start.facts;
-    Ok(match start.operation {
+    let memory = facts.memory;
+    let run = match start.operation {
         Operation::AnalyzeColumns(request) => {
             Run::new(move |asker| async move { crate::columns::run(&asker, request, attachments) })
         }
@@ -536,7 +537,8 @@ pub fn start(
         Operation::Test(operation) => {
             crate::test_ops::run(root, operation, &mut attachments, facts, zones)?
         }
-    })
+    };
+    Ok(run.held_to(memory))
 }
 
 /// What `state`, the request state `materialize` answered, asks of

@@ -775,6 +775,9 @@ pub fn template(sentence: Sentence) -> Template {
         S::TestOperationRefused => {
             said(r#"a test-only operation was given an input it does not take"#)
         }
+        S::StepTooLarge => said(
+            r#"The rows of {table} that one {entity} reaches through {column} need more memory than this process has: {available:,} bytes, as {read_from} reads it. Name a narrower link with FOR EACH, filter the entities with WHERE, shorten the window, or run with more memory."#,
+        ),
         S::FallbackLimit => said(
             r#"the {request} request is past the {limit} the in-memory fallback of this data source declares, {most:,}"#,
         ),

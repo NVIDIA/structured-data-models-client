@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/85",
+  "$id": "sdm-contract/86",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -13030,6 +13030,17 @@
               "type": "null"
             }
           ]
+        },
+        "memory": {
+          "description": "The memory the host's process may still take, as the host read it\nwhen the operation started; none where the host cannot read it,\nand then no read is held to it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryFact"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -13125,6 +13136,41 @@
       "required": [
         "min_ns",
         "max_ns"
+      ]
+    },
+    "MemoryFact": {
+      "description": "The memory a host's process may still take, and where the host read it.",
+      "type": "object",
+      "properties": {
+        "available": {
+          "description": "Bytes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "read_from": {
+          "$ref": "#/$defs/MemoryReading"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "available",
+        "read_from"
+      ]
+    },
+    "MemoryReading": {
+      "description": "Where a host read the memory its process may still take.",
+      "oneOf": [
+        {
+          "description": "The process's control group: its limit less its use\n(`memory.max` less `memory.current`), where that is less than what\nthe machine has available.",
+          "type": "string",
+          "const": "cgroup"
+        },
+        {
+          "description": "The machine's available memory (`MemAvailable` of `/proc/meminfo`).",
+          "type": "string",
+          "const": "meminfo"
+        }
       ]
     },
     "Operation": {
@@ -16563,6 +16609,7 @@
         "unknown_zone",
         "test_operation_refused",
         "fallback_limit",
+        "step_too_large",
         "fallback_unordered",
         "fallback_time_past",
         "fallback_time_type",

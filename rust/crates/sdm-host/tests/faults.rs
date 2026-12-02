@@ -57,6 +57,7 @@ fn start_message(operation: Operation) -> Vec<u8> {
                 strftime_pads_year: false,
             },
             date_literal_range: None,
+            memory: None,
         },
         operation,
     })))
@@ -853,6 +854,7 @@ fn a_test_only_panic_s_payload_is_the_canary() {
                     strftime_pads_year: false,
                 },
                 date_literal_range: None,
+                memory: None,
             },
             operation: Operation::Test(TestOperation::Panic {
                 at: PanicAt::Body,

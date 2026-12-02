@@ -170,6 +170,7 @@ pub fn facts() -> Result<HostFacts> {
             strftime_pads_year: cfg!(target_os = "macos"),
         },
         date_literal_range: None,
+        memory: None,
     })
 }
 

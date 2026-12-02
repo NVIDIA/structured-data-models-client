@@ -496,7 +496,7 @@ pub(crate) async fn extract(
         entity_key: &entity_key,
         examples: &examples,
     };
-    let fetched = labelling.read(&all_fetches).await?;
+    let fetched = labelling.read(&all_fetches, &asked).await?;
     let labelled = label_examples(
         &asked,
         &labelling,

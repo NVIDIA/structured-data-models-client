@@ -37,6 +37,7 @@ fn run(operation: Operation, attached: Attachments) -> Run {
                 local_zone: None,
                 zone_roots: vec![],
                 date_literal_range: None,
+                memory: None,
                 platform: PlatformFacts {
                     os: "linux".into(),
                     strftime_pads_year: false,

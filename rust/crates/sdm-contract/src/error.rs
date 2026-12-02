@@ -959,6 +959,7 @@ sentences! {
     UnknownZone = "unknown_zone", E::InvalidRequest;
     TestOperationRefused = "test_operation_refused", E::InvalidRequest;
     FallbackLimit = "fallback_limit", E::UnsupportedRequest, rule "fallback_limit";
+    StepTooLarge = "step_too_large", E::UnsupportedRequest, rule "step_rows";
     FallbackUnordered = "fallback_unordered", E::UnsupportedRequest, rule "fallback";
     FallbackTimePast = "fallback_time_past", E::UnsupportedRequest, rule "fallback";
     FallbackTimeType = "fallback_time_type", E::UnsupportedRequest, rule "fallback";

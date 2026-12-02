@@ -110,7 +110,7 @@ use sdm_request::payload::{self, Sampled};
 
 use crate::describe::{ask, describe};
 use crate::profiles::{Profile, Rule};
-use crate::run::{ArrowData, Asker, Attachment, internal};
+use crate::run::{ArrowData, Asker, Attachment, Budget, internal};
 
 /// The warning that indices the sampler's reads would use are missing.
 pub const MISSING_INDICES: &str = WarningCode::MissingIndices.as_str();
@@ -3939,7 +3939,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             entity_key: &entity_key,
             examples: &examples,
         };
-        let fetched = labelling.read(&labelled_fetches).await?;
+        let fetched = labelling.read(&labelled_fetches, &asked).await?;
         for (key, rows) in &fetched {
             if key.1.iter().any(|up| !up) {
                 let unreached: Vec<usize> =
@@ -5297,6 +5297,40 @@ struct Fetched {
     unreached: Vec<usize>,
 }
 
+/// One aggregated table's labels for the examples: each aggregation of
+/// its rows the query asks, by its form (`Debug`), and the link target's
+/// labels, one for each example, none where it has none; and the examples
+/// whose entity reaches no row of a shared parent.
+struct Folded {
+    aggregated: BTreeMap<String, labels::Aggregated>,
+    links: Option<Vec<Option<Vec<sdm_engine::frame_labels::LinkValue>>>>,
+    unreached: Vec<usize>,
+}
+
+impl Folded {
+    /// The labels of the examples `groups` holds rows for taken from
+    /// `part`, the fold of their rows alone.
+    fn merge(&mut self, part: Folded, groups: &labels::Groups) {
+        for (name, aggregated) in part.aggregated {
+            if let Some(whole) = self.aggregated.get_mut(&name) {
+                for example in 0..whole.values.len() {
+                    if groups.takes(example) {
+                        whole.values[example] = aggregated.values[example];
+                        whole.present[example] = aggregated.present[example];
+                    }
+                }
+            }
+        }
+        if let (Some(whole), Some(links)) = (&mut self.links, part.links) {
+            for (example, labels) in links.into_iter().enumerate() {
+                if groups.takes(example) {
+                    whole[example] = labels;
+                }
+            }
+        }
+    }
+}
+
 /// The rows of an aggregated table one read returns: each row, the seed it
 /// was read for, and its time.
 pub(crate) struct Read {
@@ -5307,27 +5341,117 @@ pub(crate) struct Read {
 
 impl Labelling<'_> {
     /// Each table in `fetches` read for the examples, in order, by name,
+    /// and folded into the aggregations and link labels `asked` asks of it,
     /// which [`Labelling::build`] puts a target or a condition together
-    /// from.
-    async fn read(&self, fetches: &[Fetch<'_>]) -> Result<BTreeMap<PathKey, Fetched>, CoreError> {
+    /// from. Where its rows are past the memory the run may take, the
+    /// entities and shared parents are read in halves, each half folded and
+    /// dropped before the next is read; each example's labels come from
+    /// the one half its rows are in, so they are the same as one read
+    /// gives. Where one entity's or shared parent's rows alone are past
+    /// it, refused ([`too_large`]).
+    async fn read(
+        &self,
+        fetches: &[Fetch<'_>],
+        asked: &Asked,
+    ) -> Result<BTreeMap<PathKey, Folded>, CoreError> {
         let keys = take(self.entity_key, &self.examples.index)?;
         let anchors = &self.examples.anchors;
-        let mut fetched = BTreeMap::new();
+        let mut wanted = Vec::new();
+        for shape in std::iter::once(&asked.target).chain(&asked.choosing) {
+            shape.windowed(&mut wanted);
+        }
+        let mut folded = BTreeMap::new();
         for fetch in fetches {
             let starts = shifted_start(anchors, fetch.start, "anchor_time")?;
             let ends = shifted(anchors, fetch.end, "anchor_time")?;
-            let rows = fetch_rows(
-                self.asker,
-                self.times,
-                fetch,
-                Arc::clone(&keys),
-                starts,
-                ends,
-            )
-            .await?;
-            fetched.insert(fetch.key(), rows);
+            let mine: Vec<&Windowed> = wanted
+                .iter()
+                .copied()
+                .filter(|w| w.key() == fetch.key())
+                .collect();
+            if let Some(whole) = path_query(self.asker, fetch, &mine).await? {
+                folded.insert(fetch.key(), whole);
+                continue;
+            }
+            let seeded = seeded(self.asker, self.times, fetch, &keys).await?;
+            let mut pending = vec![(0..seeded.walked.groups).collect::<Vec<usize>>()];
+            let mut whole: Option<Folded> = None;
+            while let Some(chosen) = pending.pop() {
+                let read = chunk_rows(
+                    self.asker,
+                    self.times,
+                    fetch,
+                    &seeded,
+                    &chosen,
+                    starts.as_deref(),
+                    &ends,
+                )
+                .await?;
+                let Some(rows) = read else {
+                    if chosen.len() < 2 {
+                        return Err(too_large(self.asker, fetch));
+                    }
+                    let (first, second) = chosen.split_at(chosen.len() / 2);
+                    pending.push(second.to_vec());
+                    pending.push(first.to_vec());
+                    continue;
+                };
+                let part = self.fold(&mine, &rows)?;
+                match &mut whole {
+                    None => whole = Some(part),
+                    Some(whole) => whole.merge(part, &rows.groups),
+                }
+            }
+            let whole = whole.ok_or_else(|| internal("a fetch's rows were not read"))?;
+            folded.insert(fetch.key(), whole);
         }
-        Ok(fetched)
+        Ok(folded)
+    }
+
+    /// Each of `wanted`, aggregations of one fetch's rows and its link
+    /// target, over `fetched`.
+    fn fold(&self, wanted: &[&Windowed], fetched: &Fetched) -> Result<Folded, CoreError> {
+        let mut aggregated = BTreeMap::new();
+        let mut links = None;
+        for windowed in wanted {
+            match windowed.aggregation {
+                Some(_) => {
+                    if let Some(column) = &windowed.column
+                        && float32_overflows(named(&fetched.rows, column)?)
+                    {
+                        warn_float32_overflow(self.asker);
+                    }
+                    // The columns its filter reads, which the executor
+                    // casts to float32 too (`execute_column`).
+                    if let Some(filter) = &windowed.filter {
+                        let mut read = BTreeSet::new();
+                        filter.entity_columns(&mut read);
+                        for column in read {
+                            if float32_overflows(named(&fetched.rows, &column)?) {
+                                warn_float32_overflow(self.asker);
+                                break;
+                            }
+                        }
+                    }
+                    aggregated.insert(
+                        format!("{windowed:?}"),
+                        aggregate(
+                            windowed,
+                            fetched,
+                            &self.examples.anchors,
+                            self.examples.index.len(),
+                            "anchor_time",
+                        )?,
+                    );
+                }
+                None => links = Some(link_labels(windowed, fetched, &self.examples.anchors)?),
+            }
+        }
+        Ok(Folded {
+            aggregated,
+            links,
+            unreached: fetched.unreached.clone(),
+        })
     }
 
     /// `shape` over the examples, from the rows read; `whole` where it is
@@ -5335,7 +5459,7 @@ impl Labelling<'_> {
     fn build(
         &self,
         shape: &Shape,
-        fetched: &BTreeMap<PathKey, Fetched>,
+        fetched: &BTreeMap<PathKey, Folded>,
         whole: bool,
     ) -> Result<labels::Target, CoreError> {
         Ok(match shape {
@@ -5353,35 +5477,13 @@ impl Labelling<'_> {
                     condition_column(array, self.entity_rows)?
                 })
             }
-            Shape::Aggregated(windowed) => labels::Target::Aggregated(aggregate(
-                windowed,
-                {
-                    let rows = fetched
-                        .get(&windowed.key())
-                        .ok_or_else(|| internal("an aggregation's table was not read"))?;
-                    if let Some(column) = &windowed.column
-                        && float32_overflows(named(&rows.rows, column)?)
-                    {
-                        warn_float32_overflow(self.asker);
-                    }
-                    // The columns its filter reads, which the executor casts
-                    // to float32 too (`execute_column`).
-                    if let Some(filter) = &windowed.filter {
-                        let mut read = BTreeSet::new();
-                        filter.entity_columns(&mut read);
-                        for column in read {
-                            if float32_overflows(named(&rows.rows, &column)?) {
-                                warn_float32_overflow(self.asker);
-                                break;
-                            }
-                        }
-                    }
-                    rows
-                },
-                &self.examples.anchors,
-                self.examples.index.len(),
-                "anchor_time",
-            )?),
+            Shape::Aggregated(windowed) => labels::Target::Aggregated(
+                fetched
+                    .get(&windowed.key())
+                    .and_then(|folded| folded.aggregated.get(&format!("{windowed:?}")))
+                    .cloned()
+                    .ok_or_else(|| internal("an aggregation's table was not read"))?,
+            ),
             Shape::Condition { target, test } => tested(self.build(target, fetched, false)?, test),
             Shape::Not(inner) => labels::Target::Not(Box::new(self.build(inner, fetched, false)?)),
             Shape::Both { op, left, right } => labels::Target::Both {
@@ -5443,16 +5545,11 @@ fn temporal_target(
     })
 }
 
-/// `fetch`'s rows: each example's rows of the aggregated table its route
-/// leads up to the example's entity (`keys`, one per example), after its
-/// `starts` (where the window has a start) and not after its `ends`.
-/// Each entity is first followed along the route ([`walk`]), once for
-/// each distinct entity; the rows are read from each distinct key once
-/// over the widest window of its examples, and each row is held once,
-/// with the examples whose windows draw on it ([`labels::Groups`]), never
-/// copied for each. An example whose entity reaches no row of a shared
-/// parent, by a null or a dangling key, reads nothing and is left
-/// unlabelled.
+/// `fetch`'s rows, read for the examples whose entities are `keys` (one
+/// per example), after their `starts` (where the window has a start) and
+/// not after their `ends`, all at once: the lags' read, which their target
+/// reads at other anchors. Past the memory the run may take, refused
+/// ([`too_large`]).
 async fn fetch_rows(
     asker: &Asker,
     times: &Times,
@@ -5461,11 +5558,32 @@ async fn fetch_rows(
     starts: Option<Vec<i64>>,
     ends: Vec<i64>,
 ) -> Result<Fetched, CoreError> {
+    let seeded = seeded(asker, times, fetch, &keys).await?;
+    let all: Vec<usize> = (0..seeded.walked.groups).collect();
+    chunk_rows(asker, times, fetch, &seeded, &all, starts.as_deref(), &ends)
+        .await?
+        .ok_or_else(|| too_large(asker, fetch))
+}
+
+/// A fetch's route walked from the examples' entities once: each entity
+/// followed along it ([`walk`]), the examples of each group, each
+/// example's group, and the examples left unlabelled.
+struct Seeded {
+    walked: Walked,
+    examples_of_group: Vec<Vec<usize>>,
+    group_of_example: Vec<Option<usize>>,
+    unreached: Vec<usize>,
+}
+
+async fn seeded(
+    asker: &Asker,
+    times: &Times,
+    fetch: &Fetch<'_>,
+    keys: &ArrayRef,
+) -> Result<Seeded, CoreError> {
     // The distinct entities, and which each example is.
-    let (entities, of_example) = distinct_keys(&keys)?;
+    let (entities, of_example) = distinct_keys(keys)?;
     let walked = walk(asker, times, fetch, &entities).await?;
-    // One seed for each key the route reaches at the aggregated table,
-    // read once over the widest window any of its examples asks.
     let mut examples_of: Vec<Vec<usize>> = vec![Vec::new(); entities.len()];
     for (example, entity) in of_example.iter().enumerate() {
         if let Some(entity) = entity {
@@ -5478,9 +5596,46 @@ async fn fetch_rows(
             examples_of_group[group].extend(examples);
         }
     }
+    let mut unreached: Vec<usize> = Vec::new();
+    let mut group_of_example: Vec<Option<usize>> = vec![None; of_example.len()];
+    for (example, entity) in of_example.iter().enumerate() {
+        if entity.is_none_or(|e| walked.unreached[e]) {
+            unreached.push(example);
+        }
+        group_of_example[example] = entity.and_then(|e| walked.group_of[e]);
+    }
+    Ok(Seeded {
+        walked,
+        examples_of_group,
+        group_of_example,
+        unreached,
+    })
+}
+
+/// The rows of the groups `chosen` of `seeded`: one seed for each key
+/// their route reaches at the aggregated table, read once over the
+/// widest window any of its examples asks, and each row some example's
+/// window holds kept once, with the examples whose windows draw on it
+/// ([`labels::Groups`]), never copied for each; the examples of other
+/// groups take no row. None where the rows are past the memory the run may
+/// take ([`windowed_rows`]).
+async fn chunk_rows(
+    asker: &Asker,
+    times: &Times,
+    fetch: &Fetch<'_>,
+    seeded: &Seeded,
+    chosen: &[usize],
+    starts: Option<&[i64]>,
+    ends: &[i64],
+) -> Result<Option<Fetched>, CoreError> {
+    let walked = &seeded.walked;
+    let mut taken = vec![false; walked.groups];
+    for &group in chosen {
+        taken[group] = !seeded.examples_of_group[group].is_empty();
+    }
     let mut groups_of_key: Vec<Vec<usize>> = vec![Vec::new(); walked.keys.len()];
     for &(group, key) in &walked.pairs {
-        if !examples_of_group[group].is_empty() {
+        if taken[group] {
             groups_of_key[key].push(group);
         }
     }
@@ -5493,22 +5648,19 @@ async fn fetch_rows(
             continue;
         }
         seeds.push(key);
-        let examples = || groups.iter().flat_map(|&g| &examples_of_group[g]);
-        if let Some(starts) = &starts {
+        let examples = || groups.iter().flat_map(|&g| &seeded.examples_of_group[g]);
+        if let Some(starts) = starts {
             seed_starts.push(examples().map(|&e| starts[e]).min().unwrap_or(i64::MIN));
         }
         seed_ends.push(examples().map(|&e| ends[e]).max().unwrap_or(i64::MIN));
         seed_groups.push(groups);
     }
-    let mut unreached: Vec<usize> = Vec::new();
-    let mut group_of_example: Vec<Option<usize>> = vec![None; of_example.len()];
-    for (example, entity) in of_example.iter().enumerate() {
-        if entity.is_none_or(|e| walked.unreached[e]) {
-            unreached.push(example);
-        }
-        group_of_example[example] = entity.and_then(|e| walked.group_of[e]);
-    }
-    let read = windowed_rows(
+    let group_of_example: Vec<Option<usize>> = seeded
+        .group_of_example
+        .iter()
+        .map(|group| group.filter(|&g| taken[g]))
+        .collect();
+    let Some(read) = windowed_rows(
         asker,
         times,
         fetch,
@@ -5516,11 +5668,11 @@ async fn fetch_rows(
         starts.is_some().then_some(seed_starts),
         seed_ends,
     )
-    .await?;
-    let bounds = labels::Bounds {
-        starts: starts.as_deref(),
-        ends: &ends,
+    .await?
+    else {
+        return Ok(None);
     };
+    let bounds = labels::Bounds { starts, ends };
     // The rows some example's window holds, each once, in the order read.
     let timed: Vec<usize> = (0..read.times.len())
         .filter(|&row| read.times[row].is_some())
@@ -5547,11 +5699,54 @@ async fn fetch_rows(
     let groups = held(&kept)?;
     let rows = take_batch(&read.rows, &kept)?;
     drop(read);
-    Ok(Fetched {
+    Ok(Some(Fetched {
         rows: with_linked(asker, times, fetch, rows).await?,
         groups,
-        unreached,
-    })
+        unreached: seeded.unreached.clone(),
+    }))
+}
+
+/// `wanted`, the aggregations and link target of `fetch`, asked of the
+/// source as one statement along the fetch's whole path, before its rows
+/// are read step by step and, past the memory the run may take, in parts.
+/// No source answers such a statement yet: none, always, so the rows are
+/// read step by step. This is where the path statement (`PathRows`,
+/// `PathTotals`) is to be asked.
+async fn path_query(
+    _asker: &Asker,
+    _fetch: &Fetch<'_>,
+    _wanted: &[&Windowed],
+) -> Result<Option<Folded>, CoreError> {
+    Ok(None)
+}
+
+/// The refusal of `fetch`'s rows past the memory the run may take, even
+/// for the examples of one entity or shared parent alone.
+fn too_large(asker: &Asker, fetch: &Fetch<'_>) -> CoreError {
+    let entity = fetch.tables.last().map_or("", |table| table.name.as_str());
+    let column = fetch.joined(0, true).unwrap_or_default();
+    let (available, read_from) = match asker.memory() {
+        Some(memory) => (
+            memory.available,
+            match memory.read_from {
+                sdm_contract::facts::MemoryReading::Cgroup => "the process's control group",
+                sdm_contract::facts::MemoryReading::Meminfo => "the machine's available memory",
+            },
+        ),
+        None => (0, "the host"),
+    };
+    CoreError::new(
+        Sentence::StepTooLarge,
+        "the rows one entity reaches need more memory than the process has",
+    )
+    .with_field("table", Detail::text(&fetch.table.name))
+    .with_field(
+        "column",
+        Detail::text(format!("{}.{column}", fetch.table.name)),
+    )
+    .with_field("entity", Detail::text(entity))
+    .with_field("available", Detail::Scalar(Scalar::UInt64(available)))
+    .with_field("read_from", Detail::text(read_from))
 }
 
 /// `rows` with each column of `fetch`'s filters that a table its links
@@ -5882,9 +6077,11 @@ async fn windowed_rows(
     keys: ArrayRef,
     starts: Option<Vec<i64>>,
     ends: Vec<i64>,
-) -> Result<Read, CoreError> {
+) -> Result<Option<Read>, CoreError> {
     if let Some(frames) = &times.frames {
-        return frames.fetch(fetch, &keys, starts.as_deref(), &ends);
+        return frames
+            .fetch(fetch, &keys, starts.as_deref(), &ends)
+            .map(Some);
     }
     let seeds_asked = keys.len();
     let table = fetch.table;
@@ -5897,35 +6094,66 @@ async fn windowed_rows(
     seed_times.extend(starts.map(|starts| (SEED_START, starts)));
     let seeds = sample::seeds(keys, seed_times)?;
     let joined = fetch.joined(0, true)?;
-    let rows = times.read(
-        asker,
-        table,
-        one_batch(
-            &ask(
-                asker,
-                times
-                    .windowed(
-                        asker,
-                        table,
-                        sample::by_time(
-                            table,
-                            &joined,
-                            table.ordered(&fetch.columns),
-                            key_set(asker, seeds)?,
-                            bounded,
-                        )?,
-                    )
-                    .await?,
-            )
-            .await?,
-        )?,
-    )?;
-    Ok(Read {
+    let request = times
+        .windowed(
+            asker,
+            table,
+            sample::by_time(
+                table,
+                &joined,
+                table.ordered(&fetch.columns),
+                key_set(asker, seeds)?,
+                bounded,
+            )?,
+        )
+        .await?;
+    let answered = match asker.memory() {
+        None => ask(asker, request).await?,
+        Some(memory) => {
+            // Held, as its pages arrive, to the memory the run may take,
+            // counting what the label read goes on to hold for each row.
+            let past = CoreError::new(Sentence::StepTooLarge, "past the memory the run may take");
+            let budget = Budget {
+                rows: u64::MAX,
+                bytes: memory.available,
+                copies: HELD_COPIES,
+                per_row: HELD_PER_ROW,
+                past_rows: past.clone(),
+                past_bytes: past,
+            };
+            let name = request.name();
+            match crate::describe::data(asker.fetch_within(request, budget)?.await, name) {
+                Err(error) if error.sentence == Sentence::StepTooLarge => return Ok(None),
+                answered => answered?,
+            }
+        }
+    };
+    let rows = times.read(asker, table, one_batch(&answered)?)?;
+    Ok(Some(Read {
         seed: batches(&rows, seeds_asked)?,
         times: times_ns(named(&rows, &time_column)?, &time_column)?,
         rows,
-    })
+    }))
 }
+
+/// How many times a label read holds its rows' Arrow data: as read, and
+/// once more as the rows some window holds are kept ([`chunk_rows`]),
+/// before the read is dropped.
+const HELD_COPIES: u64 = 2;
+
+/// The bytes a label read holds for each row read beyond its Arrow data,
+/// by the vectors [`chunk_rows`] and [`labels::Groups::new`] build: the
+/// row's seed and time as read (`usize`, `Option<i64>`), its position
+/// among the timed rows (`usize`), the times and seeds `Groups::new` is
+/// handed (`i64`, `usize`), its entry in the groups' order and their times
+/// (`u32`, `i64`), whether a window holds it (`bool`), and its position
+/// among the rows kept (`usize`).
+const HELD_PER_ROW: u64 = (3 * std::mem::size_of::<usize>()
+    + std::mem::size_of::<Option<i64>>()
+    + 2 * std::mem::size_of::<i64>()
+    + std::mem::size_of::<u32>()
+    + std::mem::size_of::<bool>()
+    + std::mem::size_of::<usize>()) as u64;
 
 /// The distinct non-null values of `keys`, in the order first met, and
 /// which of them each value is; none for a null.
@@ -6015,6 +6243,47 @@ fn aggregate(
         aggregated.present[example] = false;
     }
     Ok(aggregated)
+}
+
+/// The link target `window`'s labels over `fetched`, one for each example
+/// anchored at `anchors`: the distinct values of its column in the rows
+/// its window holds and its filter keeps, in row order; none where there
+/// are none.
+fn link_labels(
+    window: &Windowed,
+    fetched: &Fetched,
+    anchors: &[i64],
+) -> Result<Vec<Option<Vec<sdm_engine::frame_labels::LinkValue>>>, CoreError> {
+    let column = window
+        .column
+        .as_ref()
+        .ok_or_else(|| internal("link target has no column"))?;
+    let values = named(&fetched.rows, column)?;
+    let kept = window
+        .filter
+        .as_ref()
+        .map(|filter| labels::truth(&row_condition(filter, &fetched.rows)?).map(|v| v.values))
+        .transpose()?;
+    let starts = shifted_start(anchors, window.start, "anchor_time")?;
+    let ends = shifted(anchors, window.end, "anchor_time")?;
+    if fetched.groups.examples() != anchors.len() {
+        return Err(internal("link target rows were read for other examples"));
+    }
+    let linked = sdm_engine::frame_labels::distinct_identifiers(
+        &fetched.groups,
+        values,
+        labels::Bounds {
+            starts: starts.as_deref(),
+            ends: &ends,
+        },
+        kept.as_deref(),
+    )?;
+    let mut labels = linked.labels.into_iter();
+    Ok(linked
+        .mask
+        .into_iter()
+        .map(|has| if has { labels.next() } else { None })
+        .collect())
 }
 
 /// `target` tested as `test` asks.
@@ -6153,7 +6422,7 @@ fn big_integers(table: &Table, batch: RecordBatch) -> Result<(RecordBatch, bool)
 fn label_examples(
     asked: &Asked,
     labelling: &Labelling<'_>,
-    fetched: BTreeMap<PathKey, Fetched>,
+    fetched: BTreeMap<PathKey, Folded>,
     examples: &sample::Examples,
     nan_key: &BTreeSet<usize>,
 ) -> Result<PreparedLabelled, CoreError> {
@@ -6168,36 +6437,13 @@ fn label_examples(
         });
     }
     let mut labelled = if let Shape::Links(window) = &asked.target {
-        let rows = fetched
+        let linked = fetched
             .get(&window.key())
+            .and_then(|folded| folded.links.as_ref())
             .ok_or_else(|| internal("link target rows were not read"))?;
-        let column = window
-            .column
-            .as_ref()
-            .ok_or_else(|| internal("link target has no column"))?;
-        let values = named(&rows.rows, column)?;
-        let kept = window
-            .filter
-            .as_ref()
-            .map(|filter| labels::truth(&row_condition(filter, &rows.rows)?).map(|v| v.values))
-            .transpose()?;
-        let starts = shifted_start(&examples.anchors, window.start, "anchor_time")?;
-        let ends = shifted(&examples.anchors, window.end, "anchor_time")?;
-        if rows.groups.examples() != examples.index.len() {
-            return Err(internal("link target rows were read for other examples"));
-        }
-        let linked = sdm_engine::frame_labels::distinct_identifiers(
-            &rows.groups,
-            values,
-            labels::Bounds {
-                starts: starts.as_deref(),
-                ends: &ends,
-            },
-            kept.as_deref(),
-        )?;
         PreparedLabelled {
-            mask: linked.mask,
-            labels: PreparedLabels::Links(linked.labels),
+            mask: linked.iter().map(Option::is_some).collect(),
+            labels: PreparedLabels::Links(linked.iter().flatten().cloned().collect()),
         }
     } else {
         let target = labelling.build(&asked.target, &fetched, true)?;
@@ -6677,6 +6923,7 @@ mod lifted {
                 strftime_pads_year: false,
             },
             date_literal_range: None,
+            memory: None,
         }
     }
 
