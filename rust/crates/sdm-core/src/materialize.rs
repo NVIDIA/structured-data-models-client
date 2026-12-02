@@ -5760,13 +5760,19 @@ async fn step_rows(
     let (rows, batch) = match (&times.frames, by) {
         (Some(frames), Some(edge)) => frames.linked(edge, keys, &columns)?,
         (Some(frames), None) => frames.keyed(table, keys, &columns)?,
-        (None, by) => {
-            let key = graph_key(table)?;
-            let joined = match by {
-                Some(edge) => edge.column()?,
-                None => key.as_str(),
+        (None, Some(edge)) => {
+            let rows = keyed_rows(asker, table, edge.column()?, &[column], keys).await?;
+            let batch = batches(&rows, keys.len())?;
+            (rows, batch)
+        }
+        (None, None) => {
+            // A step up to a parent: one row per key, by a lookup of the
+            // table's key; where a key the source does not enforce unique
+            // is held by more than one row, every row holding it instead.
+            let rows = match looked_up_rows(asker, table, column, keys).await? {
+                Some(rows) => rows,
+                None => keyed_rows(asker, table, &graph_key(table)?, &[column], keys).await?,
             };
-            let rows = keyed_rows(asker, table, joined, &[column], keys).await?;
             let batch = batches(&rows, keys.len())?;
             (rows, batch)
         }
@@ -5805,6 +5811,37 @@ fn graph_key(table: &Table) -> Result<String, CoreError> {
         .primary_key
         .clone()
         .ok_or_else(|| internal("a table of a route has no key"))
+}
+
+/// `column` of the row of `table` keyed by each of `keys`, by one lookup
+/// of the table's key, each with its key's position ([`batches`]); none
+/// where some key is held by more than one row, which a lookup answers
+/// with its first row alone.
+async fn looked_up_rows(
+    asker: &Asker,
+    table: &Table,
+    column: &str,
+    keys: &ArrayRef,
+) -> Result<Option<RecordBatch>, CoreError> {
+    let seeds = sample::seeds(Arc::clone(keys), vec![])?;
+    let rows = one_batch(
+        &ask(
+            asker,
+            sample::by_pkey(table, vec![column.to_owned()], key_set(asker, seeds)?, true)?,
+        )
+        .await?,
+    )?;
+    let repeated = match rows.column_by_name(MATCHES_COLUMN) {
+        None => false,
+        Some(matches) => matches
+            .as_primitive_opt::<Int64Type>()
+            .ok_or_else(|| {
+                crate::run::schema_mismatch("expected", Some(MATCHES_COLUMN), "not int64")
+            })?
+            .iter()
+            .any(|count| count.is_some_and(|count| count > 1)),
+    };
+    Ok((!repeated).then_some(rows))
 }
 
 /// The rows of `table` whose `key` is one of `keys`, `columns` of them, by

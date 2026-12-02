@@ -9,6 +9,10 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **A step up to a parent table is read by a lookup of its key.**
+  Gathering labels along a route read each step up to a parent, such as from cards to their branch, as a read of neighbours by the parent's key.
+  It now asks for the one row each key names, which a database answers by its key, and reads every row of a key only where the source's key repeats.
+  Labels and warnings are unchanged.
 - **Gathering labels no longer copies a row for each example that takes it.**
   A row of the aggregated table that several examples' windows hold, such as a fact of a country many examples predict for, or every past fact under a window open to the past, was copied once for each of those examples before the labels were added up.
   Each row is now held once, sorted by time for each entity or shared parent, and each example's window is found in it by its two ends, so memory grows with the rows read rather than with the rows times the examples.
