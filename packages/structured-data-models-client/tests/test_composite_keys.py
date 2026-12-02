@@ -857,3 +857,48 @@ def test_a_tabular_question_reads_a_composite_key_as_one(column: str) -> None:
             indices=[1], model=KumoTabular()
         )
     assert f"for a single 'values of t.{column}'" in str(refused.value)
+
+
+def test_a_column_named_as_a_folded_key_is_refused_not_read_as_the_key() -> (
+    None
+):
+    """A source column named as the hidden column a key of several columns
+    is folded into was taken for that column: the request keyed the table
+    by the caller's own values, and the key's columns were never read. Every
+    name starting with the core's reserved prefix is now refused, as any
+    other such column is, before the key is folded."""
+    hidden = '__kumo_key_61_62'
+    items = pd.DataFrame(
+        {
+            'a': [1, 1, 2],
+            'b': [10, 20, 10],
+            hidden: ['mine-1', 'mine-2', 'mine-3'],
+            'price': [5.0, 6.0, 7.0],
+        }
+    )
+    sales = pd.DataFrame(
+        {
+            'sale_id': range(12),
+            'a': [1, 1, 2, 2, 1, 2] * 2,
+            'b': [10, 20, 10, 10, 10, 10] * 2,
+            'when': pd.date_range('2023-06-01', periods=12, freq='20D'),
+        }
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        schema = Schema.from_data(
+            {'items': items, 'sales': sales},
+            primary_keys={'items': ['a', 'b'], 'sales': 'sale_id'},
+            time_columns={'sales': 'when'},
+        )
+        with pytest.raises(StructuredDataError) as refused:
+            PredictiveQuery(
+                'PREDICT COUNT(sales.*, 0, 30, days) FOR EACH items.a', schema
+            ).materialize(
+                indices=[1],
+                model=KumoRelational(),
+                anchor_time=pd.Timestamp('2024-01-01'),
+            )
+    message = str(refused.value)
+    assert f'items.{hidden}' in message
+    assert 'uses a name reserved' in message

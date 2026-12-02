@@ -9,6 +9,11 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **Every name starting with `__kumo_` is refused, tables and keys of several columns included.**
+  A column named as the hidden column a key of several columns is folded into, such as `__kumo_key_61_62` for a key `(a, b)`, was taken for that hidden column: the request keyed its table by the caller's own values instead of the key's columns, without a word.
+  Such a column, and a table named with the prefix, is now refused with the existing `reserved_name` refusal, which names it as written.
+  The check now runs once on every route a run reads a schema by, before any key is folded, so a schema built from frames in memory is refused as a source's already was.
+  A column the wire names for its own (`instance_id`, `__kumo_anchor_time`) keeps its own refusal, which suggests a new name.
 - **Aggregation along a chain of links.**
   An aggregation over a table more than one link away from the entity is now answered, where 1.0 refused it.
   For example, `PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.id` follows details to orders to territories.

@@ -11,9 +11,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sdm_contract::graph::{GraphLink, SchemaGraph};
-use sdm_contract::names::{FOLDED_PREFIX, RESERVED_PREFIX, folded_key};
+use sdm_contract::names::folded_key;
 use sdm_contract::ops::{DescribedColumn, SourceDescription, Stype};
-use sdm_contract::{CoreError, Detail, Scalar, Sentence};
+use sdm_contract::{CoreError, Detail, Sentence};
 
 /// One table of the graph.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,46 +61,6 @@ pub struct Graph {
     pub edges: Vec<GraphLink>,
 }
 
-/// `error`, naming every column of `description` the SQL samplers' check of
-/// the schema's names refuses (`_reject_reserved_columns`), as
-/// `table.column`, sorted: each column named with [`RESERVED_PREFIX`], and
-/// each key of several columns as the column it is folded into; with the
-/// prefix and the reason, `reserved_name` or `reserved_names` by their
-/// count, for the host's words.
-pub fn with_reserved(error: CoreError, description: &SourceDescription) -> CoreError {
-    let mut reserved: Vec<String> = Vec::new();
-    for table in &description.tables {
-        if table.primary_key.len() > 1 {
-            reserved.push(format!("{}.{}", table.name, folded_key(&table.primary_key)));
-        }
-        for column in &table.columns {
-            if column.name.starts_with(RESERVED_PREFIX) {
-                reserved.push(format!("{}.{}", table.name, column.name));
-            }
-        }
-    }
-    reserved.sort_unstable();
-    reserved.dedup();
-    let reason = if reserved.len() > 1 {
-        "reserved_names"
-    } else {
-        "reserved_name"
-    };
-    let sentence = if reserved.len() > 1 {
-        Sentence::ReservedNames
-    } else {
-        Sentence::ReservedName
-    };
-    error
-        .saying(sentence)
-        .with_field("reason", Detail::text(reason))
-        .with_field("prefix", Detail::text(RESERVED_PREFIX))
-        .with_field(
-            "reserved",
-            Detail::List(reserved.into_iter().map(Scalar::Utf8).collect()),
-        )
-}
-
 fn invalid(message: &str, field: &str) -> CoreError {
     CoreError::new(Sentence::SchemaLinkUnread, message).with_field("field", Detail::text(field))
 }
@@ -109,9 +69,9 @@ impl Graph {
     /// The graph of `description`. A link names a foreign key and the
     /// primary key it refers to, `[foreign, referenced]`; one repeated is
     /// kept once, and one whose referenced column is not its table's key is
-    /// left to the table of that column's values a request adds; a column named
-    /// with the samplers' reserved prefix is refused, as their sampler
-    /// refuses it. A table keyed by several columns is keyed by the column
+    /// left to the table of that column's values a request adds. A name the
+    /// core reserves was refused before the description was folded
+    /// (`sdm_schema::fold::operational`). A table keyed by several columns is keyed by the column
     /// its key is folded into ([`folded_key`]), as a run's description
     /// holds it (`sdm_schema::fold::operational`).
     pub fn new(description: &SourceDescription) -> Result<Graph, CoreError> {
@@ -122,19 +82,6 @@ impl Graph {
                 [one] => Some(one.clone()),
                 several => Some(folded_key(several)),
             };
-            if table
-                .columns
-                .iter()
-                .any(|c| c.name.starts_with(RESERVED_PREFIX) && !c.name.starts_with(FOLDED_PREFIX))
-            {
-                return Err(with_reserved(
-                    invalid(
-                        "a column's name starts with the prefix the SQL samplers reserve",
-                        "schema",
-                    ),
-                    description,
-                ));
-            }
             tables.push(Table {
                 name: table.name.clone(),
                 source: table.source.clone(),

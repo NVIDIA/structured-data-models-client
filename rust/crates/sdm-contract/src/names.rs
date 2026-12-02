@@ -16,9 +16,18 @@
 
 use crate::{CoreError, CoreWarning, Detail, Scalar};
 
-/// The prefix the core's own columns and tables carry, which no column of
-/// a source may start with.
+/// The prefix the core's own columns and tables carry, which no table or
+/// column of a source may start with ([`is_reserved`]).
 pub const RESERVED_PREFIX: &str = "__kumo_";
+
+/// Whether a source's table or column named `name` would take a name the
+/// core makes for its own: every name starting with [`RESERVED_PREFIX`],
+/// as the reference's samplers refuse every such column
+/// (`_reject_reserved_columns`), so no name of the caller's is ever read
+/// as a hidden one.
+pub fn is_reserved(name: &str) -> bool {
+    name.starts_with(RESERVED_PREFIX)
+}
 
 // --- Schema: made as the schema is described ---------------------------------
 
@@ -363,8 +372,17 @@ pub fn shown_warning(mut warning: CoreWarning) -> CoreWarning {
 }
 
 /// `error`, and the errors it was raised from, with every hidden name it
-/// holds shown as the caller's ([`shown`]).
+/// holds shown as the caller's ([`shown`]); but a refusal of the caller's
+/// own names for taking the core's prefix, which names only the caller's
+/// and is shown as they wrote them, so `__kumo_key_61_62` is never read as
+/// a key `(a, b)`.
 pub fn shown_error(mut error: CoreError) -> CoreError {
+    if matches!(
+        error.sentence,
+        crate::Sentence::ReservedName | crate::Sentence::ReservedNames
+    ) {
+        return error;
+    }
     error.message = shown(&error.message);
     shown_fields(&mut error.fields);
     if let Some(cause) = error.cause.take() {
@@ -423,6 +441,16 @@ mod tests {
         );
         let digest = folded_key(&["a".repeat(60), "b".repeat(60)]);
         assert_eq!(shown(&digest), digest);
+    }
+
+    #[test]
+    fn a_refusal_of_the_callers_reserved_name_shows_it_as_written() {
+        let name = folded_key(&["a".into(), "b".into()]);
+        let error = CoreError::new(crate::Sentence::ReservedName, "reserved").with_field(
+            "reserved",
+            Detail::List(vec![Scalar::Utf8(format!("t.{name}"))]),
+        );
+        assert_eq!(shown_error(error.clone()), error);
     }
 
     #[test]

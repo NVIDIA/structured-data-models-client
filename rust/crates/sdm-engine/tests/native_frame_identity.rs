@@ -63,7 +63,10 @@ fn rows() -> RecordBatch {
 #[test]
 fn native_topology_retains_compound_identity_and_source_features_without_sql_refusal() {
     let description = description();
-    assert!(Graph::new(&description).is_err());
+    // The core refuses the reserved name before it folds the schema, on
+    // every route; the engine's graphs take the description as given.
+    assert!(sdm_schema::fold::operational(&description).is_err());
+    assert!(Graph::new(&description).is_ok());
     let native = NativeGraph::new(&description).unwrap();
     assert_eq!(native.primary_keys["history"], ["part", "number"]);
     assert_eq!(

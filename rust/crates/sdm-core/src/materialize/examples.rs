@@ -200,9 +200,11 @@ async fn run(
         ExampleSource::Sql { schema, .. } => {
             frames = None;
             let held = crate::attached::take_json(&mut attachments, schema)?;
-            crate::describe::initialize(&asker, Some(&held), &facts)
+            let description = crate::describe::initialize(&asker, Some(&held), &facts)
                 .await?
-                .ok_or_else(|| internal("example source not initialized"))?
+                .ok_or_else(|| internal("example source not initialized"))?;
+            sdm_schema::fold::refuse_reserved(&description)?;
+            description
         }
     };
     let _lease = frames.as_ref().map(frames::FrameGraph::lease).transpose()?;
