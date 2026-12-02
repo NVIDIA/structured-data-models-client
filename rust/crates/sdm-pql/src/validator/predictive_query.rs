@@ -7,7 +7,7 @@
 
 use crate::ast::{self, Kind, NodeRef};
 use crate::codes;
-use crate::profiles::{Filters, Mode};
+use crate::profiles::{Mode, Permits};
 use crate::query::{ParsedQuery, ValidatedQuery};
 use crate::response::{Span, ValidationError, ValidationResponse, ValidationWarning};
 use crate::schema::{ColumnKey, Link, SchemaDefinition};
@@ -25,7 +25,7 @@ pub struct PredictiveQueryValidator<'a> {
     pub allow_array_targets: bool,
     pub allow_timestamp_arrays: bool,
     pub mode: Mode,
-    pub filters: Filters,
+    pub permits: Permits,
     /// The link the entity names, if it names one: each aggregation
     /// reaching the entity's table follows it last.
     pub link: Option<Link>,
@@ -50,13 +50,13 @@ fn span(node: &NodeRef) -> Option<Span> {
 }
 
 impl<'a> PredictiveQueryValidator<'a> {
-    pub fn new(schema: &'a SchemaDefinition, mode: Mode, filters: Filters) -> Self {
+    pub fn new(schema: &'a SchemaDefinition, mode: Mode, permits: Permits) -> Self {
         PredictiveQueryValidator {
             schema,
             allow_array_targets: false,
             allow_timestamp_arrays: true,
             mode,
-            filters,
+            permits,
             link: None,
         }
     }
@@ -70,7 +70,7 @@ impl<'a> PredictiveQueryValidator<'a> {
         let model = ModelValidator {
             schema: self.schema,
             mode: self.mode,
-            filters: self.filters,
+            permits: self.permits,
         };
         model.update_location_interval(&query);
         let mut response = ValidationResponse::default()

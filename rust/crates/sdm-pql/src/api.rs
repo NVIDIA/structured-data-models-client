@@ -14,7 +14,7 @@
 use crate::ast;
 use crate::codes;
 use crate::dates::{Held, Reader};
-use crate::profiles::{Filters, Mode};
+use crate::profiles::{Mode, Permits};
 use crate::query::{ParsedQuery, ValidatedQuery};
 use crate::response::{ValidationError, ValidationResponse};
 use crate::schema::SchemaDefinition;
@@ -90,15 +90,15 @@ pub fn parse_held(text: &str, mode: Mode, reader: Reader, held: Option<Held>) ->
     Parse { outcome, warnings }
 }
 
-/// `parsed` resolved against `schema` for `mode`, with the filter
-/// capabilities resolution consults. Where the reference raises instead of
+/// `parsed` resolved against `schema` for `mode`, with what the model
+/// validator permits. Where the reference raises instead of
 /// answering (a window that grows past int32 as it is merged into a join),
 /// the answer is a `PQL_VALUE_INT_OUT_OF_RANGE` error.
 pub fn resolve(
     parsed: Parsed,
     schema: &SchemaDefinition,
     mode: Mode,
-    filters: Filters,
+    permits: Permits,
 ) -> Resolved {
     // `FOR EACH T.c` resolved once, before routes are enumerated: the rows
     // a single-column foreign key refers to, the query rewritten onto
@@ -135,7 +135,7 @@ pub fn resolve(
     let resolving = augmented.as_ref().unwrap_or(schema);
     let validator = PredictiveQueryValidator {
         link: named.as_ref().map(|n| n.link.clone()),
-        ..PredictiveQueryValidator::new(resolving, mode, filters)
+        ..PredictiveQueryValidator::new(resolving, mode, permits)
     };
     match validator.validate_predictive_query(query) {
         Err(raised) => Resolved::Refused(ValidationResponse::error(ValidationError::new(

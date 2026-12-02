@@ -360,12 +360,9 @@ fn resolve_here(
     if !refused.is_empty() {
         return Ok(Validation::refused(refused, warnings));
     }
-    let filters = parser::Filters {
-        key_columns: profile.capabilities.key_columns_in_filters,
-        timestamp_columns: profile.capabilities.timestamp_columns_in_filters,
-    };
+    let permits = permits(&profile.capabilities);
     let definition = schema_definition(schema).map_err(halted)?;
-    let validated = match parser::resolve(parsed, &definition, mode, filters) {
+    let validated = match parser::resolve(parsed, &definition, mode, permits) {
         parser::Resolved::Accepted(validated) => validated,
         parser::Resolved::Refused(response) => {
             return Ok(Validation::refused(
@@ -411,6 +408,26 @@ fn resolve_here(
         with_link_remedy(found, schema),
         warnings,
     ))
+}
+
+/// What the query validator permits of a model with `can`.
+fn permits(can: &crate::profiles::Capabilities) -> parser::Permits {
+    parser::Permits {
+        key_columns: can.key_columns_in_filters,
+        timestamp_columns: can.timestamp_columns_in_filters,
+        static_multilabel: can.static_multilabel,
+        multilabel: can.multilabel,
+        static_link_prediction: can.static_link_prediction,
+        implicit_joins: can.implicit_joins,
+        text_order: can.text_order,
+        any_column_in_filters: can.any_column_in_filters,
+        first_last_count_distinct: can.first_last_count_distinct,
+        non_numeric_aggregation: can.non_numeric_aggregation,
+        list_distinct_anywhere: can.list_distinct_anywhere,
+        nested_aggregation: can.nested_aggregation,
+        key_references: can.key_references,
+        long_entity_lists: can.long_entity_lists,
+    }
 }
 
 /// A forecast as the client's `_per_step` splits it, kept compact: how

@@ -7,7 +7,7 @@ use sdm_pql::dates::Reader;
 use sdm_pql::schema::{Column, ColumnKey, Link, Naming, SchemaDefinition, TableDefinition};
 use sdm_pql::types::{Dtype, Stype};
 use sdm_pql::validator::predictive_query::PredictiveQueryValidator;
-use sdm_pql::{Filters, Mode, parse};
+use sdm_pql::{Mode, Permits, parse};
 
 fn schema() -> SchemaDefinition {
     let table = |key: &str, time: Option<&str>, cols: &[(&str, &str, &str)]| TableDefinition {
@@ -205,7 +205,7 @@ fn array_options_preserve_all_query_and_mode_combinations() {
                     let validator = PredictiveQueryValidator {
                         allow_array_targets: arrays,
                         allow_timestamp_arrays: timestamps,
-                        ..PredictiveQueryValidator::new(&schema, mode, Filters::default())
+                        ..PredictiveQueryValidator::new(&schema, mode, Permits::default())
                     };
                     let (resolved, response) =
                         validator.validate_predictive_query(parsed.query).unwrap();
