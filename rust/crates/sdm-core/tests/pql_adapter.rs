@@ -18,7 +18,8 @@
 use std::collections::BTreeMap;
 
 use sdm_contract::facts::PlatformFacts;
-use sdm_contract::ops::{Capability, ProfileName, ProfileSpec, QuerySchema};
+use sdm_contract::graph::SchemaGraph;
+use sdm_contract::ops::{Capability, HeldSchema, ProfileName, ProfileSpec};
 use sdm_contract::pql::{Aggregation, EntityClause, NodeKind, PqlLiteral, QueryMode};
 use sdm_contract::{CoreError, CoreWarning, Detail, ErrorCode, ErrorKind, HostFacts, Scalar, Unit};
 use sdm_core::pql::{DATE_LITERAL_DAY_FIRST, resolve, validate};
@@ -52,23 +53,24 @@ fn facts() -> HostFacts {
 }
 
 /// The inventory's `shop` tables, as the reference describes them.
-fn shop() -> QuerySchema {
-    serde_json::from_value(json!({
+fn shop() -> SchemaGraph {
+    let held: HeldSchema = serde_json::from_value(json!({
         "tables": [
-            {"name": "orders", "columns": [
+            {"name": "orders", "source": {"source": ["orders"]}, "columns": [
                 {"name": "order_id", "dtype": "int", "stype": "ID"},
                 {"name": "user_id", "dtype": "int", "stype": "ID"},
                 {"name": "price", "dtype": "float", "stype": "numerical"},
                 {"name": "ts", "dtype": "time", "stype": "timestamp"}],
-             "primary_key": "order_id", "time_column": "ts", "end_time_column": null},
-            {"name": "users", "columns": [
+             "primary_key": ["order_id"], "time_column": "ts", "end_time_column": null},
+            {"name": "users", "source": {"source": ["users"]}, "columns": [
                 {"name": "user_id", "dtype": "int", "stype": "ID"},
                 {"name": "age", "dtype": "int", "stype": "numerical"},
                 {"name": "country", "dtype": "string", "stype": "categorical"}],
-             "primary_key": "user_id", "time_column": null, "end_time_column": null}],
+             "primary_key": ["user_id"], "time_column": null, "end_time_column": null}],
         "links": [[{"table": "orders", "column": "user_id"}, {"table": "users", "column": "user_id"}]],
     }))
-    .unwrap()
+    .unwrap();
+    sdm_schema::graph::from_held(&held).unwrap()
 }
 
 fn profile(name: ProfileName, capabilities: &[(Capability, bool)]) -> Profile {
@@ -525,22 +527,23 @@ fn an_accepted_query_is_handed_on_in_the_validated_query_format() {
 /// The `shop` tables with `name` as a column of each: the users' key,
 /// and an orders' number, which the query names as entity, filter, target
 /// and aggregated column.
-fn shop_naming(name: &str) -> QuerySchema {
-    serde_json::from_value(json!({
+fn shop_naming(name: &str) -> SchemaGraph {
+    let held: HeldSchema = serde_json::from_value(json!({
         "tables": [
-            {"name": "orders", "columns": [
+            {"name": "orders", "source": {"source": ["orders"]}, "columns": [
                 {"name": "order_id", "dtype": "int", "stype": "ID"},
                 {"name": "user_id", "dtype": "int", "stype": "ID"},
                 {"name": name, "dtype": "float", "stype": "numerical"},
                 {"name": "ts", "dtype": "time", "stype": "timestamp"}],
-             "primary_key": "order_id", "time_column": "ts", "end_time_column": null},
-            {"name": "users", "columns": [
+             "primary_key": ["order_id"], "time_column": "ts", "end_time_column": null},
+            {"name": "users", "source": {"source": ["users"]}, "columns": [
                 {"name": name, "dtype": "int", "stype": "ID"},
                 {"name": "age", "dtype": "int", "stype": "numerical"}],
-             "primary_key": name, "time_column": null, "end_time_column": null}],
+             "primary_key": [name], "time_column": null, "end_time_column": null}],
         "links": [[{"table": "orders", "column": "user_id"}, {"table": "users", "column": name}]],
     }))
-    .unwrap()
+    .unwrap();
+    sdm_schema::graph::from_held(&held).unwrap()
 }
 
 /// Every column the validated query names, as table and column.

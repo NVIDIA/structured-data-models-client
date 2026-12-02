@@ -25,9 +25,10 @@
 use std::collections::BTreeSet;
 
 use sdm_contract::facts::LocalZone;
+use sdm_contract::graph::SchemaGraph;
 use sdm_contract::ops::{
-    ColumnRef, Dtype, PqlDiagnostic, QueryColumns, QueryFacts, QuerySchema, QueryValidation,
-    Severity, Span, Stype,
+    ColumnRef, Dtype, PqlDiagnostic, QueryColumns, QueryFacts, QueryValidation, Severity, Span,
+    Stype,
 };
 use sdm_contract::pql::{
     Aggregation, ConditionOp, EntityClause, Link, LogicalOp, NamedLink, NodeKind, NodeType,
@@ -171,7 +172,7 @@ impl Validation {
 
     /// The answer `validate_query` gives over `schema`: an accepted
     /// query's facts and its text as written back with it.
-    pub fn to_result(&self, schema: &QuerySchema) -> QueryValidation {
+    pub fn to_result(&self, schema: &SchemaGraph) -> QueryValidation {
         QueryValidation {
             accepted: self.query.is_some(),
             diagnostics: self.diagnostics.clone(),
@@ -184,22 +185,15 @@ impl Validation {
 
     /// The facts of the accepted query a host reads ([`QueryFacts`],
     /// ); `None` when the query was refused.
-    pub fn facts(&self, schema: &QuerySchema) -> Option<QueryFacts> {
+    pub fn facts(&self, schema: &SchemaGraph) -> Option<QueryFacts> {
         let query = self.query.as_ref()?;
         let features = features(query, schema);
         Some(QueryFacts {
             columns: match (&query.entity.kind, &query.target.kind) {
                 (NodeKind::Column { column: entity }, NodeKind::Column { column: target }) => {
                     schema
-                        .tables
-                        .iter()
-                        .find(|table| table.name == target.table)
-                        .and_then(|table| {
-                            table
-                                .columns
-                                .iter()
-                                .find(|column| column.name == target.column)
-                        })
+                        .table(&target.table)
+                        .and_then(|table| table.column(&target.column))
                         .map(|column| {
                             Box::new(QueryColumns {
                                 entity: entity.clone(),
@@ -227,7 +221,7 @@ impl Validation {
 /// any size.
 pub fn validate(
     query: &str,
-    schema: &QuerySchema,
+    schema: &SchemaGraph,
     profile: &Profile,
     facts: &HostFacts,
     zones: &dyn Zones,
@@ -243,14 +237,14 @@ pub fn validate(
 /// reference's reader gives each as it reads it (carried row U1).
 pub fn validate_warned(
     query: &str,
-    schema: &QuerySchema,
+    schema: &SchemaGraph,
     profile: &Profile,
     facts: &HostFacts,
     zones: &dyn Zones,
 ) -> (Result<QueryValidation, CoreError>, Vec<CoreWarning>) {
     // Each key of several columns folded into its one column, as a run reads
     // the schema (`composite-keys.md`).
-    let schema = &sdm_schema::fold::query_schema(schema);
+    let schema = &sdm_schema::graph::folded(schema);
     on_adapter_stack(|| {
         let resolved = resolve_here(query, schema, profile, facts, zones);
         match resolved {
@@ -315,18 +309,18 @@ pub fn on_adapter_stack<R>(f: impl FnOnce() -> R) -> R {
 /// too, as [`validate`] does.
 pub fn resolve(
     query: &str,
-    schema: &QuerySchema,
+    schema: &SchemaGraph,
     profile: &Profile,
     facts: &HostFacts,
     zones: &dyn Zones,
 ) -> Result<Validation, CoreError> {
-    let schema = &sdm_schema::fold::query_schema(schema);
+    let schema = &sdm_schema::graph::folded(schema);
     on_adapter_stack(|| resolve_here(query, schema, profile, facts, zones).map_err(|h| *h.error))
 }
 
 fn resolve_here(
     query: &str,
-    schema: &QuerySchema,
+    schema: &SchemaGraph,
     profile: &Profile,
     facts: &HostFacts,
     zones: &dyn Zones,
@@ -705,7 +699,7 @@ fn name(value: &Option<String>) -> Option<String> {
     value.clone().filter(|v| !v.is_empty())
 }
 
-fn schema_definition(schema: &QuerySchema) -> parser::SchemaDefinition {
+fn schema_definition(schema: &SchemaGraph) -> parser::SchemaDefinition {
     use parser::schema::{Column, ColumnKey, ColumnKeyGroup, TableDefinition};
     parser::SchemaDefinition {
         tables: schema
@@ -723,7 +717,7 @@ fn schema_definition(schema: &QuerySchema) -> parser::SchemaDefinition {
                     .collect();
                 let definition = TableDefinition {
                     cols,
-                    pkey: name(&table.primary_key),
+                    pkey: table.single_key().map(str::to_owned),
                     time_col: name(&table.time_column),
                     end_time_col: name(&table.end_time_column),
                 };
@@ -733,11 +727,17 @@ fn schema_definition(schema: &QuerySchema) -> parser::SchemaDefinition {
         col_groups: schema
             .links
             .iter()
-            .map(|group| ColumnKeyGroup {
-                columns: group
+            .map(|link| ColumnKeyGroup {
+                columns: (link
+                    .child_columns
                     .iter()
-                    .map(|c| ColumnKey::new(&c.table, &c.column))
-                    .collect(),
+                    .map(|c| ColumnKey::new(&link.child, c)))
+                .chain(
+                    link.parent_columns
+                        .iter()
+                        .map(|c| ColumnKey::new(&link.parent, c)),
+                )
+                .collect(),
             })
             .collect(),
         left_out: schema
@@ -1280,7 +1280,7 @@ fn through_join(node: &PqlNode) -> &PqlNode {
 }
 
 /// What `query` needs of a model, read off the validated query.
-pub fn features(query: &ValidatedQuery, schema: &QuerySchema) -> QueryFeatures {
+pub fn features(query: &ValidatedQuery, schema: &SchemaGraph) -> QueryFeatures {
     let parts = [
         Some(&query.entity),
         Some(&query.target),
@@ -1335,7 +1335,7 @@ pub fn features(query: &ValidatedQuery, schema: &QuerySchema) -> QueryFeatures {
 
 /// Whether `target` is a `LIST_DISTINCT` over a linked column that is not
 /// its table's primary key.
-fn ranks_foreign_key(target: &PqlNode, schema: &QuerySchema) -> bool {
+fn ranks_foreign_key(target: &PqlNode, schema: &SchemaGraph) -> bool {
     let NodeKind::Aggregation {
         aggregation: Aggregation::ListDistinct,
         target: aggregated,
@@ -1352,13 +1352,13 @@ fn ranks_foreign_key(target: &PqlNode, schema: &QuerySchema) -> bool {
         },
         _ => return false,
     };
-    let Some(table) = schema.tables.iter().find(|t| t.name == column.table) else {
+    let Some(table) = schema.table(&column.table) else {
         return false;
     };
-    if name(&table.primary_key).as_deref() == Some(column.column.as_str()) {
+    if table.single_key() == Some(column.column.as_str()) {
         return false;
     }
-    schema.links.iter().flatten().any(|c| c == column)
+    schema.is_linked(&column.table, &column.column)
 }
 
 /// A name as the query language spells it, in backticks where a bare name
@@ -1671,15 +1671,16 @@ mod tests {
     /// read, as the reference's reader stops there too.
     #[test]
     fn a_day_first_literal_read_before_an_error_keeps_its_warning() {
-        let schema: QuerySchema = serde_json::from_value(serde_json::json!({
-            "tables": [{"name": "t", "columns": [
-                {"name": "id", "dtype": "int", "stype": "ID"},
-                {"name": "c", "dtype": "int", "stype": "categorical"},
-                {"name": "ts", "dtype": "time", "stype": "timestamp"}],
-             "primary_key": "id", "time_column": "ts", "end_time_column": null}],
+        let held: sdm_contract::ops::HeldSchema = serde_json::from_value(serde_json::json!({
+            "tables": [{"name": "t", "source": {"source": ["t"]}, "columns": [
+                {"name": "id", "dtype": "int", "stype": "ID", "stype_before_key": null},
+                {"name": "c", "dtype": "int", "stype": "categorical", "stype_before_key": null},
+                {"name": "ts", "dtype": "time", "stype": "timestamp", "stype_before_key": null}],
+             "primary_key": ["id"], "time_column": "ts"}],
             "links": [],
         }))
         .unwrap();
+        let schema = sdm_schema::graph::from_held(&held).unwrap();
         let profile = Profile::resolve(&sdm_contract::ops::ProfileSpec {
             name: sdm_contract::ops::ProfileName::Relational,
             model: None,

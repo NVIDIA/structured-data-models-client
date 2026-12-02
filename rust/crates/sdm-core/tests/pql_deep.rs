@@ -17,7 +17,8 @@
 use std::process::Command;
 
 use sdm_contract::facts::PlatformFacts;
-use sdm_contract::ops::{ProfileName, ProfileSpec, QuerySchema};
+use sdm_contract::graph::SchemaGraph;
+use sdm_contract::ops::{HeldSchema, ProfileName, ProfileSpec};
 use sdm_contract::{HostFacts, Scalar, Unit};
 use sdm_core::pql::{features, on_adapter_stack, resolve, validate};
 use sdm_core::profiles::Profile;
@@ -53,21 +54,22 @@ fn facts() -> HostFacts {
     }
 }
 
-fn shop() -> QuerySchema {
-    serde_json::from_value(json!({
+fn shop() -> SchemaGraph {
+    let held: HeldSchema = serde_json::from_value(json!({
         "tables": [
-            {"name": "orders", "columns": [
+            {"name": "orders", "source": {"source": ["orders"]}, "columns": [
                 {"name": "order_id", "dtype": "int", "stype": "ID"},
                 {"name": "user_id", "dtype": "int", "stype": "ID"},
                 {"name": "ts", "dtype": "time", "stype": "timestamp"}],
-             "primary_key": "order_id", "time_column": "ts", "end_time_column": null},
-            {"name": "users", "columns": [
+             "primary_key": ["order_id"], "time_column": "ts", "end_time_column": null},
+            {"name": "users", "source": {"source": ["users"]}, "columns": [
                 {"name": "user_id", "dtype": "int", "stype": "ID"},
                 {"name": "age", "dtype": "int", "stype": "numerical"}],
-             "primary_key": "user_id", "time_column": null, "end_time_column": null}],
+             "primary_key": ["user_id"], "time_column": null, "end_time_column": null}],
         "links": [[{"table": "orders", "column": "user_id"}, {"table": "users", "column": "user_id"}]],
     }))
-    .unwrap()
+    .unwrap();
+    sdm_schema::graph::from_held(&held).unwrap()
 }
 
 /// 999 nested `NOT`s around the target, and 999 nested parentheses around

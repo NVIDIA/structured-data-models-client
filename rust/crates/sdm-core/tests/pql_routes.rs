@@ -11,29 +11,23 @@
 )]
 mod pql_support;
 use pql_support::{NoZones, facts, profile, schema as named_schema};
-use sdm_contract::ops::{ColumnRef, Dtype, QueryColumn, QuerySchema, QueryTable, Stype};
+use sdm_contract::graph::{GraphColumn, GraphLink, GraphTable, SchemaGraph};
+use sdm_contract::ops::{Dtype, Stype};
 use sdm_contract::pql::NodeKind;
 use sdm_core::pql::{Validation, resolve};
 
-fn column(name: &str, dtype: Dtype, stype: Stype) -> QueryColumn {
-    QueryColumn {
+fn column(name: &str, dtype: Dtype, stype: Stype) -> GraphColumn {
+    GraphColumn {
         name: name.into(),
         dtype,
         stype,
     }
 }
 
-fn at(table: &str, column: &str) -> ColumnRef {
-    ColumnRef {
-        table: table.into(),
-        column: column.into(),
-    }
-}
-
 /// `events` holding `keys` foreign keys into `users`, named `k00`, `k01`,
 /// and so on, and `user_id` where `plain`, each its own link: as many
 /// routes of one link.
-fn schema(keys: usize, plain: bool) -> QuerySchema {
+fn schema(keys: usize, plain: bool) -> SchemaGraph {
     let mut names: Vec<String> = (0..keys).map(|k| format!("k{k:02}")).collect();
     if plain {
         names.push("user_id".into());
@@ -44,18 +38,18 @@ fn schema(keys: usize, plain: bool) -> QuerySchema {
         column("amount", Dtype::Float, Stype::Numerical),
     ];
     events.extend(names.iter().map(|n| column(n, Dtype::Int, Stype::Id)));
-    QuerySchema {
+    SchemaGraph {
         tables: vec![
-            QueryTable {
+            GraphTable {
                 name: "users".into(),
-                primary_key: Some("user_id".into()),
+                key: vec!["user_id".into()],
                 time_column: None,
                 end_time_column: None,
                 columns: vec![column("user_id", Dtype::Int, Stype::Id)],
             },
-            QueryTable {
+            GraphTable {
                 name: "events".into(),
-                primary_key: Some("event_id".into()),
+                key: vec!["event_id".into()],
                 time_column: Some("at".into()),
                 end_time_column: None,
                 columns: events,
@@ -65,10 +59,13 @@ fn schema(keys: usize, plain: bool) -> QuerySchema {
             .iter()
             // Declared last first: the order chosen is not the schema's.
             .rev()
-            .map(|n| vec![at("users", "user_id"), at("events", n)])
+            .map(|n| GraphLink {
+                child: "events".into(),
+                child_columns: vec![n.clone()],
+                parent: "users".into(),
+                parent_columns: vec!["user_id".into()],
+            })
             .collect(),
-        composite_keys: Vec::new(),
-        composite_links: Vec::new(),
         left_out: vec![],
     }
 }

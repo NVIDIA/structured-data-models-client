@@ -15,7 +15,8 @@
 use std::path::{Path, PathBuf};
 
 use sdm_contract::facts::PlatformFacts;
-use sdm_contract::ops::{ProfileName, ProfileSpec, QuerySchema};
+use sdm_contract::graph::SchemaGraph;
+use sdm_contract::ops::{HeldSchema, ProfileName, ProfileSpec};
 use sdm_contract::pql::{
     LogicalOp, MAX_JSON_DEPTH, NodeKind, PqlNode, ReadError, ValidatedQuery, read_validated_query,
 };
@@ -50,22 +51,23 @@ fn facts() -> HostFacts {
     }
 }
 
-fn shop() -> QuerySchema {
-    serde_json::from_value(json!({
+fn shop() -> SchemaGraph {
+    let held: HeldSchema = serde_json::from_value(json!({
         "tables": [
-            {"name": "orders", "columns": [
+            {"name": "orders", "source": {"source": ["orders"]}, "columns": [
                 {"name": "order_id", "dtype": "int", "stype": "ID"},
                 {"name": "user_id", "dtype": "int", "stype": "ID"},
                 {"name": "price", "dtype": "float", "stype": "numerical"},
                 {"name": "ts", "dtype": "time", "stype": "timestamp"}],
-             "primary_key": "order_id", "time_column": "ts", "end_time_column": null},
-            {"name": "users", "columns": [
+             "primary_key": ["order_id"], "time_column": "ts", "end_time_column": null},
+            {"name": "users", "source": {"source": ["users"]}, "columns": [
                 {"name": "user_id", "dtype": "int", "stype": "ID"},
                 {"name": "age", "dtype": "int", "stype": "numerical"}],
-             "primary_key": "user_id", "time_column": null, "end_time_column": null}],
+             "primary_key": ["user_id"], "time_column": null, "end_time_column": null}],
         "links": [[{"table": "orders", "column": "user_id"}, {"table": "users", "column": "user_id"}]],
     }))
-    .unwrap()
+    .unwrap();
+    sdm_schema::graph::from_held(&held).unwrap()
 }
 
 /// The source files of a crate of this workspace.

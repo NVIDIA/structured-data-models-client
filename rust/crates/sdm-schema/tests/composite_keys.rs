@@ -11,8 +11,8 @@
 use std::collections::BTreeMap;
 
 use sdm_contract::ops::{
-    self, ColumnRef, DescribedColumn, DescribedTable, Dtype, Given, QueryColumn, QuerySchema,
-    QueryTable, SchemaEdit, SourceDescription, Stype,
+    self, ColumnRef, DescribedColumn, DescribedTable, Dtype, Given, SchemaEdit, SourceDescription,
+    Stype,
 };
 use sdm_contract::{ColumnType, Sentence, Unit};
 use sdm_schema::assemble::{self, HostTypes};
@@ -268,42 +268,24 @@ fn a_run_folds_each_key_and_link_of_several_columns_into_one_column() {
         [vec![at("lines", &name), at("offers", &name)]]
     );
     assert_eq!(folded.folds.len(), 2);
-    // The query schema folds alike.
-    let query = QuerySchema {
-        tables: description
-            .tables
-            .iter()
-            .map(|t| QueryTable {
-                name: t.name.clone(),
-                columns: t
-                    .columns
-                    .iter()
-                    .map(|c| QueryColumn {
-                        name: c.name.clone(),
-                        dtype: c.dtype,
-                        stype: c.stype,
-                    })
-                    .collect(),
-                primary_key: None,
-                time_column: None,
-                end_time_column: None,
-            })
-            .collect(),
-        links: Vec::new(),
-        composite_keys: vec![vec![at("offers", "offer_id"), at("offers", "product_id")]],
-        composite_links: vec![composite()],
-        left_out: vec![],
-    };
-    let resolved = fold::query_schema(&query);
+    // The graph a query is resolved against, built from the schema a host
+    // holds, folds alike.
+    let held = sdm_schema::held::held(&description, &Default::default(), &BTreeMap::new());
+    let graph = sdm_schema::graph::folded(&sdm_schema::graph::from_held(&held).unwrap());
+    assert_eq!(graph.tables[0].key, std::slice::from_ref(&name));
+    assert!(graph.tables[1].column(&name).is_some());
+    assert_eq!(graph.links.len(), 1);
     assert_eq!(
-        resolved.tables[0].primary_key.as_deref(),
-        Some(name.as_str())
+        graph.links[0].single(),
+        Some((name.as_str(), name.as_str()))
     );
     assert_eq!(
-        resolved.links,
-        [vec![at("lines", &name), at("offers", &name)]]
+        (
+            graph.links[0].child.as_str(),
+            graph.links[0].parent.as_str()
+        ),
+        ("lines", "offers")
     );
-    assert!(resolved.composite_keys.is_empty() && resolved.composite_links.is_empty());
 }
 
 #[test]

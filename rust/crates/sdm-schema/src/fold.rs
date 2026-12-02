@@ -11,15 +11,14 @@
 //! either folded: each key of several columns, and each foreign key of
 //! several columns, becomes one hidden column of its table
 //! ([`folded_name`]), so the graph, the query and the labels see one column
-//! at each end of every link ([`operational`], [`query_schema`]). The
+//! at each end of every link ([`operational`], and [`crate::graph::folded`]). The
 //! values are folded by `sdm-engine` alone; this module names the columns,
 //! and decides which links are kept.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use sdm_contract::ops::{
-    self, ColumnRef, DescribedColumn, DescribedTable, Dtype, QueryColumn, QuerySchema,
-    SourceDescription, Stype,
+    self, ColumnRef, DescribedColumn, DescribedTable, Dtype, SourceDescription, Stype,
 };
 use sdm_contract::types::ColumnType;
 use sdm_contract::{CoreWarning, Detail, Scalar, Sentence};
@@ -561,62 +560,6 @@ pub fn operational(description: &SourceDescription) -> Folded {
         description: out,
         folds,
     }
-}
-
-/// `schema` as a query is resolved against it: each key of several
-/// columns, and each composite link, folded as [`operational`] folds them.
-pub fn query_schema(schema: &QuerySchema) -> QuerySchema {
-    if schema.composite_keys.is_empty() && schema.composite_links.is_empty() {
-        return schema.clone();
-    }
-    let mut out = schema.clone();
-    out.composite_keys.clear();
-    out.composite_links.clear();
-    let add = |out: &mut QuerySchema, name: &str, parts: &[String]| -> String {
-        let column = folded_name(parts);
-        if let Some(table) = out.tables.iter_mut().find(|t| t.name == name)
-            && !table.columns.iter().any(|c| c.name == column)
-        {
-            table.columns.push(QueryColumn {
-                name: column.clone(),
-                dtype: Dtype::String,
-                stype: Stype::Id,
-            });
-        }
-        column
-    };
-    for key in &schema.composite_keys {
-        let Some(first) = key.first() else {
-            continue;
-        };
-        let column = add(&mut out, &first.table, &names(key));
-        if let Some(table) = out.tables.iter_mut().find(|t| t.name == first.table) {
-            table.primary_key = Some(column);
-        }
-    }
-    for link in schema.composite_links.iter().filter(|l| is_composite(l)) {
-        let (foreign, referenced) = ends(link);
-        let source = add(&mut out, &foreign[0].table, &names(foreign));
-        let target = add(&mut out, &referenced[0].table, &names(referenced));
-        if let Some(table) = out
-            .tables
-            .iter_mut()
-            .find(|t| t.name == referenced[0].table)
-        {
-            table.primary_key.get_or_insert_with(|| target.clone());
-        }
-        out.links.push(vec![
-            ColumnRef {
-                table: foreign[0].table.clone(),
-                column: source,
-            },
-            ColumnRef {
-                table: referenced[0].table.clone(),
-                column: target,
-            },
-        ]);
-    }
-    out
 }
 
 /// The composite links `inference` holds, where it holds any.

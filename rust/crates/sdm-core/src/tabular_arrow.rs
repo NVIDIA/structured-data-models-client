@@ -781,7 +781,7 @@ fn materialize(
     facts: &HostFacts,
     zones: &dyn Zones,
 ) -> Result<OperationResult, CoreError> {
-    use sdm_contract::ops::{ProfileName, QueryColumn, QuerySchema, QueryTable};
+    use sdm_contract::ops::ProfileName;
     use sdm_contract::pql::{NodeKind, ProblemType};
     use sdm_contract::tabular::{DecideTabularTask, TabularTaskDecision};
     if input.schema.tables.len() != 1 || !input.schema.links.is_empty() {
@@ -790,32 +790,7 @@ fn materialize(
         ));
     }
     let read = crate::direct::schema(&input.schema)?;
-    let schema = QuerySchema {
-        tables: read
-            .description
-            .tables
-            .iter()
-            .map(|t| QueryTable {
-                name: t.name.clone(),
-                columns: t
-                    .columns
-                    .iter()
-                    .map(|c| QueryColumn {
-                        name: c.name.clone(),
-                        dtype: c.dtype,
-                        stype: c.stype,
-                    })
-                    .collect(),
-                primary_key: t.primary_key.first().cloned(),
-                time_column: t.time_column.clone(),
-                end_time_column: None,
-            })
-            .collect(),
-        links: vec![],
-        composite_keys: vec![],
-        composite_links: vec![],
-        left_out: vec![],
-    };
+    let schema = sdm_schema::graph::from_description(&read.description)?;
     let validation = crate::pql::resolve(
         &input.query,
         &schema,

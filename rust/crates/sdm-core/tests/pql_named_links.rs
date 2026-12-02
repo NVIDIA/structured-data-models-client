@@ -11,20 +11,21 @@
 )]
 mod pql_support;
 use pql_support::{NoZones, facts, profile};
-use sdm_contract::ops::{ColumnRef, Dtype, QueryColumn, QuerySchema, QueryTable, Stype};
+use sdm_contract::graph::{GraphColumn, GraphLink, GraphTable, SchemaGraph};
+use sdm_contract::ops::{ColumnRef, Dtype, Stype};
 use sdm_contract::pql::{NodeKind, PqlNode};
 use sdm_contract::{Detail, Sentence};
 use sdm_core::pql::{Validation, resolve};
 
-fn column(name: &str, dtype: Dtype, stype: Stype) -> QueryColumn {
-    QueryColumn {
+fn column(name: &str, dtype: Dtype, stype: Stype) -> GraphColumn {
+    GraphColumn {
         name: name.into(),
         dtype,
         stype,
     }
 }
 
-fn id(name: &str) -> QueryColumn {
+fn id(name: &str) -> GraphColumn {
     column(name, Dtype::Int, Stype::Id)
 }
 
@@ -35,15 +36,25 @@ fn at(table: &str, column: &str) -> ColumnRef {
     }
 }
 
-fn table(name: &str, key: &str, time: Option<&str>, columns: Vec<QueryColumn>) -> QueryTable {
+/// A link: `child.column` holds values of `parent`'s key column.
+fn link(child: (&str, &str), parent: (&str, &str)) -> GraphLink {
+    GraphLink {
+        child: child.0.into(),
+        child_columns: vec![child.1.into()],
+        parent: parent.0.into(),
+        parent_columns: vec![parent.1.into()],
+    }
+}
+
+fn table(name: &str, key: &str, time: Option<&str>, columns: Vec<GraphColumn>) -> GraphTable {
     let mut all = vec![id(key)];
     all.extend(columns);
     if let Some(time) = time {
         all.push(column(time, Dtype::Time, Stype::Timestamp));
     }
-    QueryTable {
+    GraphTable {
         name: name.into(),
-        primary_key: Some(key.into()),
+        key: vec![key.into()],
         time_column: time.map(Into::into),
         end_time_column: None,
         columns: all,
@@ -53,8 +64,8 @@ fn table(name: &str, key: &str, time: Option<&str>, columns: Vec<QueryColumn>) -
 /// Orders billed to and shipped to addresses; order details, each with
 /// two links to its order; regions holding addresses; and employees,
 /// each linked to its manager, with their events.
-fn schema() -> QuerySchema {
-    QuerySchema {
+fn schema() -> SchemaGraph {
+    SchemaGraph {
         tables: vec![
             table(
                 "addresses",
@@ -96,29 +107,15 @@ fn schema() -> QuerySchema {
             table("events", "event_id", Some("at"), vec![id("employee_id")]),
         ],
         links: vec![
-            vec![
-                at("addresses", "address_id"),
-                at("orders", "bill_to"),
-                at("orders", "ship_to"),
-            ],
-            vec![
-                at("orders", "order_id"),
-                at("details", "a_order_id"),
-                at("details", "b_order_id"),
-            ],
-            vec![
-                at("regions", "region_id"),
-                at("addresses", "region_id"),
-                at("stock", "region_id"),
-            ],
-            vec![
-                at("employees", "employee_id"),
-                at("employees", "manager_id"),
-                at("events", "employee_id"),
-            ],
+            link(("orders", "bill_to"), ("addresses", "address_id")),
+            link(("orders", "ship_to"), ("addresses", "address_id")),
+            link(("details", "a_order_id"), ("orders", "order_id")),
+            link(("details", "b_order_id"), ("orders", "order_id")),
+            link(("addresses", "region_id"), ("regions", "region_id")),
+            link(("stock", "region_id"), ("regions", "region_id")),
+            link(("employees", "manager_id"), ("employees", "employee_id")),
+            link(("events", "employee_id"), ("employees", "employee_id")),
         ],
-        composite_keys: Vec::new(),
-        composite_links: Vec::new(),
         left_out: vec![],
     }
 }
@@ -219,7 +216,10 @@ fn a_key_that_is_also_a_link_keeps_its_meaning() {
         None,
         vec![column("note", Dtype::String, Stype::Categorical)],
     ));
-    schema.links[0].push(at("profiles", "address_id"));
+    schema.links.insert(
+        2,
+        link(("profiles", "address_id"), ("addresses", "address_id")),
+    );
     let validation = resolve(
         "PREDICT COUNT(orders.*, 0, 30, days) FOR EACH addresses.address_id",
         &schema,

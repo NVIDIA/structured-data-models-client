@@ -160,7 +160,7 @@ pub(crate) async fn extract(
         model: None,
         capabilities: Default::default(),
     });
-    let schema = query_schema(&inputs.description);
+    let schema = sdm_schema::graph::from_description(&inputs.description)?;
     let validation = crate::pql::resolve(
         &inputs.query,
         &schema,

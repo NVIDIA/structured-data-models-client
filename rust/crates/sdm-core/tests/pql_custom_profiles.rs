@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Model capabilities govern queries, not unused tables in the schema.
-use sdm_contract::ops::{Capability, ProfileName, ProfileSpec, QuerySchema};
+use sdm_contract::graph::SchemaGraph;
+use sdm_contract::ops::{Capability, HeldSchema, ProfileName, ProfileSpec};
 use sdm_contract::pql::{EntityClause, NodeKind, PqlLiteral, ProblemType, QueryMode};
 use sdm_contract::{HostFacts, Scalar, Unit};
 use sdm_core::pql::resolve;
@@ -17,15 +18,15 @@ impl sdm_core::Zones for NoZones {
     }
 }
 
-fn schema() -> QuerySchema {
+fn schema() -> SchemaGraph {
     let column = |name: &str, dtype: &str, stype: &str| json!({"name": name, "dtype": dtype, "stype": stype});
     let table = |name: &str, key: &str, time: Option<&str>, columns: Vec<serde_json::Value>| {
         json!({
-            "name": name, "primary_key": key, "time_column": time, "end_time_column": null, "columns": columns
+            "name": name, "source": {"source": [name]}, "primary_key": [key], "time_column": time, "end_time_column": null, "columns": columns
         })
     };
     let id = |name| column(name, "int", "ID");
-    serde_json::from_value(json!({
+    let held: HeldSchema = serde_json::from_value(json!({
         "tables": [
             table("users", "user_id", None, vec![id("user_id"), column("age", "int", "numerical")]),
             table("products", "product_id", None, vec![id("product_id")]),
@@ -37,7 +38,8 @@ fn schema() -> QuerySchema {
             [{"table": "orders", "column": "product_id"}, {"table": "products", "column": "product_id"}],
             [{"table": "reviews", "column": "user_id"}, {"table": "users", "column": "user_id"}]
         ]
-    })).unwrap()
+    })).unwrap();
+    sdm_schema::graph::from_held(&held).unwrap()
 }
 
 const FLAGS: [Capability; 11] = [

@@ -95,6 +95,9 @@ these packages. The three Python distributions share one version.
   A relationship pointing at a column that is not its table's primary key is now accepted, where 1.0 refused it, and goes through a table of the values the two columns hold: each row reaches every row of the other table holding its value, once.
   A value only one side holds still has a row of its own, so an aggregate over the other side gives it 0 rather than no label; a row holding null reaches none.
   A `VALUE_ENTITY` warning names the relationship.
+- **One view of the schema's tables, keys and links inside the core.**
+  The core now builds the schema a query is checked against itself, from the schema the client already sends, in one place for Python and Java.
+  A primary key given as a one-column tuple, `primary_key=('id',)`, is now checked as the single key `'id'`, as Java and described schemas already were.
 
 ### Fixed
 

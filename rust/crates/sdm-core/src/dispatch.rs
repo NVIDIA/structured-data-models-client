@@ -438,6 +438,7 @@ pub fn start(
         Operation::ValidateQuery(request) => {
             let query: String = take_json(&mut attachments, request.query)?;
             let schema: QuerySchema = take_json(&mut attachments, request.schema)?;
+            let schema = from_query_schema(&schema)?;
             let zones = Arc::clone(&zones);
             Run::new(move |asker| async move {
                 let profile = Profile::resolve(&request.profile);
@@ -849,4 +850,72 @@ pub(crate) fn materialize(
         }
         _ => Err(internal("a materialize run of another operation")),
     }
+}
+
+/// The graph of a host's query schema. Temporary: `validate_query` takes the
+/// schema the host holds instead in the next change, and this goes.
+fn from_query_schema(schema: &QuerySchema) -> Result<sdm_contract::graph::SchemaGraph, CoreError> {
+    use sdm_contract::graph::{GraphColumn, GraphLink, GraphTable, SchemaGraph};
+    let columns = |end: &[sdm_contract::ops::ColumnRef]| -> Vec<String> {
+        end.iter().map(|c| c.column.clone()).collect()
+    };
+    let mut tables: Vec<GraphTable> = schema
+        .tables
+        .iter()
+        .map(|t| GraphTable {
+            name: t.name.clone(),
+            columns: t
+                .columns
+                .iter()
+                .map(|c| GraphColumn {
+                    name: c.name.clone(),
+                    dtype: c.dtype,
+                    stype: c.stype,
+                })
+                .collect(),
+            key: t.primary_key.iter().cloned().collect(),
+            time_column: t.time_column.clone(),
+            end_time_column: t.end_time_column.clone(),
+        })
+        .collect();
+    for key in &schema.composite_keys {
+        if let Some(first) = key.first()
+            && let Some(table) = tables.iter_mut().find(|t| t.name == first.table)
+        {
+            table.key = columns(key);
+        }
+    }
+    let mut links = Vec::new();
+    for link in &schema.links {
+        let [child, parent] = link.as_slice() else {
+            return Err(CoreError::new(
+                sdm_contract::Sentence::SchemaLinkUnread,
+                "a link is not a foreign key and its key",
+            ));
+        };
+        links.push(GraphLink {
+            child: child.table.clone(),
+            child_columns: vec![child.column.clone()],
+            parent: parent.table.clone(),
+            parent_columns: vec![parent.column.clone()],
+        });
+    }
+    for link in schema
+        .composite_links
+        .iter()
+        .filter(|l| sdm_schema::fold::is_composite(l))
+    {
+        let (foreign, referenced) = sdm_schema::fold::ends(link);
+        links.push(GraphLink {
+            child: foreign[0].table.clone(),
+            child_columns: columns(foreign),
+            parent: referenced[0].table.clone(),
+            parent_columns: columns(referenced),
+        });
+    }
+    Ok(SchemaGraph {
+        tables,
+        links,
+        left_out: schema.left_out.clone(),
+    })
 }

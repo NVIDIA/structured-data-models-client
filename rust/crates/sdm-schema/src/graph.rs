@@ -1,0 +1,250 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+// All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! The one place a [`SchemaGraph`] is built: from the schema a host holds
+//! ([`from_held`]), or from a run's description ([`from_description`]); and
+//! [`folded`], the graph as a query is resolved against it, each key of
+//! several columns and each link between such keys folded into one column
+//! (`composite-keys.md`).
+
+use sdm_contract::graph::{GraphColumn, GraphLink, GraphTable, SchemaGraph};
+use sdm_contract::ops::{ColumnRef, Dtype, HeldSchema, SourceDescription, Stype};
+use sdm_contract::{CoreError, Detail, Sentence};
+
+use crate::fold::{ends, folded_name, is_composite};
+use crate::held::named_dtype;
+
+/// The graph of the schema a host holds: each column whose data type a
+/// query can name ([`named_dtype`]; another is left out, as the query
+/// language leaves it out), each table's key as it holds it, and each link
+/// `[foreign key, referenced key]` in its order, then each link between
+/// keys of several columns that inference recorded.
+pub fn from_held(held: &HeldSchema) -> Result<SchemaGraph, CoreError> {
+    let tables = held
+        .tables
+        .iter()
+        .map(|table| GraphTable {
+            name: table.name.clone(),
+            columns: table
+                .columns
+                .iter()
+                .filter_map(|column| {
+                    let dtype = named_dtype(column.dtype.as_deref()?)?;
+                    Some(GraphColumn {
+                        name: column.name.clone(),
+                        dtype,
+                        stype: column.stype,
+                    })
+                })
+                .collect(),
+            key: table.primary_key.clone(),
+            time_column: table.time_column.clone(),
+            end_time_column: table.end_time_column.clone(),
+        })
+        .collect();
+    let mut links = held
+        .links
+        .iter()
+        .map(|link| single(link))
+        .collect::<Result<Vec<_>, _>>()?;
+    if let Some(inference) = &held.inference {
+        links.extend(
+            inference
+                .composite_links
+                .iter()
+                .filter(|link| is_composite(link))
+                .map(|link| composite(link)),
+        );
+    }
+    Ok(SchemaGraph {
+        tables,
+        links,
+        left_out: held
+            .inference
+            .as_ref()
+            .map(|state| state.left_out.clone())
+            .unwrap_or_default(),
+    })
+}
+
+/// The graph of a run's description, which is folded already
+/// ([`crate::fold::operational`]): every column with the data type the
+/// description gives it, each table's key, and each link in its order.
+pub fn from_description(description: &SourceDescription) -> Result<SchemaGraph, CoreError> {
+    Ok(SchemaGraph {
+        tables: description
+            .tables
+            .iter()
+            .map(|table| GraphTable {
+                name: table.name.clone(),
+                columns: table
+                    .columns
+                    .iter()
+                    .map(|column| GraphColumn {
+                        name: column.name.clone(),
+                        dtype: column.dtype,
+                        stype: column.stype,
+                    })
+                    .collect(),
+                key: table.primary_key.clone(),
+                time_column: table.time_column.clone(),
+                end_time_column: table.end_time_column.clone(),
+            })
+            .collect(),
+        links: description
+            .links
+            .iter()
+            .map(|link| single(link))
+            .collect::<Result<_, _>>()?,
+        left_out: description
+            .inference
+            .as_ref()
+            .map(|state| state.left_out.clone())
+            .unwrap_or_default(),
+    })
+}
+
+/// `graph` as a query is resolved against it: each key of several columns
+/// keyed by the one column it is folded into ([`folded_name`]), and each
+/// link between such keys a link between the folded columns at its two
+/// ends, where it stands; each folded column added last to its table. A
+/// graph with neither is as it is.
+pub fn folded(graph: &SchemaGraph) -> SchemaGraph {
+    let several = |columns: &[String]| columns.len() > 1;
+    if !graph.tables.iter().any(|t| several(&t.key))
+        && !graph.links.iter().any(|l| several(&l.child_columns))
+    {
+        return graph.clone();
+    }
+    let mut out = graph.clone();
+    let add = |out: &mut SchemaGraph, name: &str, parts: &[String]| -> String {
+        let column = folded_name(parts);
+        if let Some(table) = out.tables.iter_mut().find(|t| t.name == name)
+            && table.column(&column).is_none()
+        {
+            table.columns.push(GraphColumn {
+                name: column.clone(),
+                dtype: Dtype::String,
+                stype: Stype::Id,
+            });
+        }
+        column
+    };
+    for at in 0..graph.tables.len() {
+        let key = &graph.tables[at].key;
+        if several(key) {
+            let column = add(&mut out, &graph.tables[at].name, key);
+            out.tables[at].key = vec![column];
+        }
+    }
+    for at in 0..graph.links.len() {
+        let link = &graph.links[at];
+        if !several(&link.child_columns) {
+            continue;
+        }
+        let source = add(&mut out, &link.child, &link.child_columns);
+        let target = add(&mut out, &link.parent, &link.parent_columns);
+        if let Some(table) = out.tables.iter_mut().find(|t| t.name == link.parent)
+            && table.key.is_empty()
+        {
+            table.key = vec![target.clone()];
+        }
+        out.links[at] = GraphLink {
+            child: link.child.clone(),
+            child_columns: vec![source],
+            parent: link.parent.clone(),
+            parent_columns: vec![target],
+        };
+    }
+    out
+}
+
+/// A link of one column, `[foreign key, referenced key]`.
+fn single(link: &[ColumnRef]) -> Result<GraphLink, CoreError> {
+    let [child, parent] = link else {
+        return Err(CoreError::new(
+            Sentence::SchemaLinkUnread,
+            "a link is not a foreign key and its key",
+        )
+        .with_field("field", Detail::text("schema")));
+    };
+    Ok(GraphLink {
+        child: child.table.clone(),
+        child_columns: vec![child.column.clone()],
+        parent: parent.table.clone(),
+        parent_columns: vec![parent.column.clone()],
+    })
+}
+
+/// A link between keys of several columns: the foreign key's columns, then
+/// the referenced key's ([`ends`]).
+fn composite(link: &[ColumnRef]) -> GraphLink {
+    let (foreign, referenced) = ends(link);
+    GraphLink {
+        child: foreign[0].table.clone(),
+        child_columns: foreign.iter().map(|c| c.column.clone()).collect(),
+        parent: referenced[0].table.clone(),
+        parent_columns: referenced.iter().map(|c| c.column.clone()).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn held(value: serde_json::Value) -> HeldSchema {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn a_held_column_of_a_type_no_query_names_is_left_out() {
+        let graph = from_held(&held(serde_json::json!({
+            "tables": [{"name": "t", "source": {"source": ["t"]}, "columns": [
+                {"name": "id", "dtype": "int64", "stype": "ID", "stype_before_key": null},
+                {"name": "odd", "dtype": "int8", "stype": "numerical", "stype_before_key": null},
+                {"name": "none", "dtype": null, "stype": "numerical", "stype_before_key": null}],
+             "primary_key": ["id"], "time_column": null}],
+            "links": [],
+        })))
+        .unwrap();
+        let table = graph.table("t").unwrap();
+        assert_eq!(table.columns.len(), 1);
+        assert_eq!(table.columns[0].dtype, Dtype::Int);
+        assert_eq!(table.single_key(), Some("id"));
+    }
+
+    #[test]
+    fn a_link_keeps_its_direction_and_a_composite_link_folds_in_place() {
+        let graph = from_held(&held(serde_json::json!({
+            "tables": [
+                {"name": "offers", "source": {"source": ["offers"]}, "columns": [
+                    {"name": "a", "dtype": "int64", "stype": "ID", "stype_before_key": null},
+                    {"name": "b", "dtype": "int64", "stype": "ID", "stype_before_key": null}],
+                 "primary_key": ["a", "b"], "time_column": null},
+                {"name": "lines", "source": {"source": ["lines"]}, "columns": [
+                    {"name": "id", "dtype": "int64", "stype": "ID", "stype_before_key": null},
+                    {"name": "a", "dtype": "int64", "stype": "ID", "stype_before_key": null},
+                    {"name": "b", "dtype": "int64", "stype": "ID", "stype_before_key": null}],
+                 "primary_key": ["id"], "time_column": null}],
+            "links": [[{"table": "lines", "column": "id"}, {"table": "lines", "column": "id"}]],
+            "inference": {"unknown_tables": [], "key_declared": [], "time_declared": [],
+                "times": {}, "links": [], "composite_links": [[
+                    {"table": "lines", "column": "a"}, {"table": "lines", "column": "b"},
+                    {"table": "offers", "column": "a"}, {"table": "offers", "column": "b"}]]},
+        })))
+        .unwrap();
+        assert_eq!(graph.links.len(), 2);
+        assert_eq!(graph.links[1].child, "lines");
+        assert!(graph.links[1].to_key(&graph));
+        let folded = folded(&graph);
+        let name = folded_name(&["a".into(), "b".into()]);
+        assert_eq!(folded.tables[0].key, std::slice::from_ref(&name));
+        assert!(folded.tables[1].column(&name).is_some());
+        assert_eq!(
+            folded.links[1].single(),
+            Some((name.as_str(), name.as_str()))
+        );
+        assert_eq!(folded.links[0], graph.links[0]);
+    }
+}

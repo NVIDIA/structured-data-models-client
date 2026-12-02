@@ -27,6 +27,7 @@ pub mod error;
 pub mod examples;
 pub mod facts;
 pub mod frames;
+pub mod graph;
 pub mod labels;
 pub mod ops;
 pub mod pql;

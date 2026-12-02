@@ -83,8 +83,8 @@ use sdm_contract::data::{
 };
 use sdm_contract::ops::{
     ColumnRef, ForecastStep, Materialized, MemoBounds, MemoRows, MemoStoredTime, OperationResult,
-    ProfileName, ProfileSpec, QueryColumn, QueryFacts, QuerySchema, QueryTable, RequestBatch,
-    RequestState, SamplerMemo, Seed, SourceDescription,
+    ProfileName, ProfileSpec, QueryFacts, RequestBatch, RequestState, SamplerMemo, Seed,
+    SourceDescription,
 };
 use sdm_contract::ops::{ContextReport, ContextStop};
 use sdm_contract::ops::{Dtype, Stype};
@@ -337,50 +337,6 @@ pub fn seed_scalar(seed: &Seed) -> Result<Scalar, CoreError> {
             value: value as i128,
         },
     })
-}
-
-/// The schema PQL resolves the query against, as the client's
-/// `to_schema_definition` writes it from the schema the description is:
-/// a table's key where it has one column, its time column, and a group of
-/// the two columns of each link, the foreign key first.
-fn query_schema(description: &SourceDescription) -> QuerySchema {
-    QuerySchema {
-        tables: description
-            .tables
-            .iter()
-            .map(|t| QueryTable {
-                name: t.name.clone(),
-                columns: t
-                    .columns
-                    .iter()
-                    .map(|c| QueryColumn {
-                        name: c.name.clone(),
-                        dtype: c.dtype,
-                        stype: c.stype,
-                    })
-                    .collect(),
-                primary_key: match t.primary_key.as_slice() {
-                    [one] => Some(one.clone()),
-                    _ => None,
-                },
-                time_column: t.time_column.clone(),
-                end_time_column: t.end_time_column.clone(),
-            })
-            .collect(),
-        // Each link `[foreign, referenced]`, in that order, so a link to a
-        // column that is not its table's key names the table of values it
-        // goes through by its referenced end (`per-value-entities.md`).
-        links: description.links.clone(),
-        // The description a run reads is folded already
-        // ([`sdm_schema::fold::operational`]).
-        composite_keys: Vec::new(),
-        composite_links: Vec::new(),
-        left_out: description
-            .inference
-            .as_ref()
-            .map(|state| state.left_out.clone())
-            .unwrap_or_default(),
-    }
 }
 
 /// A windowed aggregation of a table referring to the entity's.
@@ -3096,7 +3052,9 @@ fn resolved(
         model: None,
         capabilities: Default::default(),
     });
-    let schema = query_schema(&description);
+    let Ok(schema) = sdm_schema::graph::from_description(&description) else {
+        return (None, None, None, false);
+    };
     match crate::pql::resolve(
         &inputs.query,
         &schema,
@@ -3359,7 +3317,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     });
     let validation = crate::pql::resolve(
         &query,
-        &query_schema(&description),
+        &sdm_schema::graph::from_description(&description)?,
         &profile,
         &facts,
         &*zones,
