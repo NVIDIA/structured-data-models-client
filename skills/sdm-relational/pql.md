@@ -157,8 +157,10 @@ refused:
 ```
 PREDICT FIRST(orders.channel, 0, 30, days) FOR EACH users.user_id
 → Aggregation FIRST type is not supported in the foundation model queries.
+  Use COUNT, SUM, AVG, MIN or MAX.
 → Aggregations of categorical columns are not supported in the foundation
-  model queries.
+  model queries. Aggregate a numerical column, or count the rows with
+  COUNT(t.*).
 ```
 
 The second line of that refusal is a rule of its own: **aggregate a number, not
