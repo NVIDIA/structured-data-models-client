@@ -11,7 +11,10 @@
 //! [`lag`]); a request's as it is written (its instance table's columns);
 //! and a read's by the provider protocol ([`BATCH_COLUMN`],
 //! [`MATCHES_COLUMN`]). [`decode`] reads each made name back as what it
-//! was made from.
+//! was made from, and [`shown`] writes every one a message holds as the
+//! caller's.
+
+use crate::{CoreError, CoreWarning, Detail, Scalar};
 
 /// The prefix the core's own columns and tables carry, which no column of
 /// a source may start with.
@@ -255,10 +258,30 @@ pub fn shown_table(name: &str) -> String {
     }
 }
 
-/// `text` with every table of values it names written as [`shown_table`]
-/// writes it, and its key column (`<table of values>.<column>`) as the
-/// column it holds the values of.
-pub fn spoken(text: &str) -> String {
+/// `columns` as a person reads a key of several columns: `(a, b)`.
+pub fn columns_text<S: AsRef<str>>(columns: &[S]) -> String {
+    format!(
+        "({})",
+        columns
+            .iter()
+            .map(AsRef::as_ref)
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+/// `text` with every hidden name it holds written as the caller's, so no
+/// message shows one: each table of values as [`shown_table`] writes it,
+/// and its key column (`<table of values>.<column>`) as the column it
+/// holds the values of; then each folded key as its columns, `(a, b)`
+/// (`composite-keys.md`, point 10), so a table of values over a folded
+/// key reads `t.(a, b)`. A folded key named by its digest is shown as it
+/// is.
+pub fn shown(text: &str) -> String {
+    folded_keys_shown(&value_tables_shown(text))
+}
+
+fn value_tables_shown(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find(VALUE_TABLE_PREFIX) {
@@ -285,6 +308,69 @@ pub fn spoken(text: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+fn folded_keys_shown(text: &str) -> String {
+    if !text.contains(FOLDED_PREFIX) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(FOLDED_PREFIX) {
+        out.push_str(&rest[..at]);
+        let after = &rest[at..];
+        let end = after[FOLDED_PREFIX.len()..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map_or(after.len(), |e| e + FOLDED_PREFIX.len());
+        let name = after[..end].trim_end_matches('_');
+        match folded_columns(name) {
+            Some(columns) => {
+                out.push_str(&columns_text(&columns));
+                rest = &after[name.len()..];
+            }
+            None => {
+                out.push_str(FOLDED_PREFIX);
+                rest = &after[FOLDED_PREFIX.len()..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn shown_fields(fields: &mut std::collections::BTreeMap<String, Detail>) {
+    for value in fields.values_mut() {
+        match value {
+            Detail::Scalar(Scalar::Utf8(text)) => *text = shown(text),
+            Detail::List(items) => {
+                for item in items {
+                    if let Scalar::Utf8(text) = item {
+                        *text = shown(text);
+                    }
+                }
+            }
+            Detail::Scalar(_) => {}
+        }
+    }
+}
+
+/// `warning` with every hidden name it holds shown as the caller's
+/// ([`shown`]).
+pub fn shown_warning(mut warning: CoreWarning) -> CoreWarning {
+    warning.message = shown(&warning.message);
+    shown_fields(&mut warning.fields);
+    warning
+}
+
+/// `error`, and the errors it was raised from, with every hidden name it
+/// holds shown as the caller's ([`shown`]).
+pub fn shown_error(mut error: CoreError) -> CoreError {
+    error.message = shown(&error.message);
+    shown_fields(&mut error.fields);
+    if let Some(cause) = error.cause.take() {
+        error.cause = Some(Box::new(shown_error(*cause)));
+    }
+    error
 }
 
 #[cfg(test)]
@@ -320,12 +406,31 @@ mod tests {
         assert_eq!(shown_table(&name), "values of customers.city");
         assert_eq!(shown_table("customers"), "customers");
         assert_eq!(
-            spoken(&format!(
+            shown(&format!(
                 "Entity '{name}.city' cannot reach '{name}' from 'orders'."
             )),
             "Entity 'customers.city' cannot reach 'values of customers.city' from 'orders'."
         );
-        assert_eq!(spoken("nothing hidden here"), "nothing hidden here");
+        assert_eq!(shown("nothing hidden here"), "nothing hidden here");
+    }
+
+    #[test]
+    fn a_message_shows_a_folded_key_by_its_columns_and_a_digest_as_it_is() {
+        let name = folded_key(&["offer_id".into(), "product_id".into()]);
+        assert_eq!(
+            shown(&format!("route lines.{name} -> offers.{name}.")),
+            "route lines.(offer_id, product_id) -> offers.(offer_id, product_id)."
+        );
+        let digest = folded_key(&["a".repeat(60), "b".repeat(60)]);
+        assert_eq!(shown(&digest), digest);
+    }
+
+    #[test]
+    fn a_table_of_values_over_a_folded_key_shows_the_keys_columns() {
+        let key = folded_key(&["a".into(), "b".into()]);
+        let table = value_table("lines", &key);
+        assert_eq!(shown(&format!("'{table}'")), "'values of lines.(a, b)'");
+        assert_eq!(shown(&format!("'{table}.{key}'")), "'lines.(a, b)'");
     }
 
     #[test]

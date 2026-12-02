@@ -281,7 +281,7 @@ fn decide<'c>(choice: &'c RouteChoice, share: &dyn Fn(&Link) -> f64) -> (&'c Rou
             route
                 .links
                 .iter()
-                .map(|l| sdm_schema::fold::shown(&format!("{}.{}", l.from.table, l.from.column)))
+                .map(|l| sdm_contract::names::shown(&format!("{}.{}", l.from.table, l.from.column)))
                 .collect::<Vec<_>>()
         });
     }

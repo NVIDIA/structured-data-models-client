@@ -1065,14 +1065,14 @@ fn diagnostics(response: &parser::ValidationResponse) -> Vec<PqlDiagnostic> {
     // their internal names.
     let errors = response.errors.iter().map(|e| PqlDiagnostic {
         code: e.code.to_owned(),
-        message: names::spoken(&e.message),
+        message: names::shown(&e.message),
         severity: Severity::Error,
         span: span(e.span),
         remedy: None,
     });
     let warnings = response.warnings.iter().map(|w| PqlDiagnostic {
         code: w.code.to_owned(),
-        message: names::spoken(&w.message),
+        message: names::shown(&w.message),
         severity: Severity::Warning,
         span: span(w.span),
         remedy: None,

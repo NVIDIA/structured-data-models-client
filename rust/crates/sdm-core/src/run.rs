@@ -1280,7 +1280,7 @@ impl Run {
                 self.state = State::Finished;
                 // No message shows a hidden column of a key of several
                 // columns (`composite-keys.md`, point 10).
-                Err(sdm_schema::fold::shown_error(err))
+                Err(sdm_contract::names::shown_error(err))
             }
             Poll::Pending => {
                 let mut shared = lock(&self.shared);
@@ -1442,7 +1442,7 @@ impl Run {
     pub fn take_warnings(&mut self) -> Vec<CoreWarning> {
         mem::take(&mut lock(&self.shared).warnings)
             .into_iter()
-            .map(sdm_schema::fold::shown_warning)
+            .map(sdm_contract::names::shown_warning)
             .collect()
     }
 

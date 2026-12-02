@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use sdm_contract::names::{self, FOLDED_PREFIX, Hidden};
+use sdm_contract::names::{self, columns_text};
 use sdm_contract::ops::{
     self, ColumnRef, DescribedColumn, DescribedTable, Dtype, SourceDescription, Stype,
 };
@@ -27,84 +27,6 @@ use sdm_contract::{CoreWarning, Detail, Scalar, Sentence};
 /// A link as the contract holds it: `[foreign key, referenced key]` for a
 /// link of one column, or a composite link of `2n` columns.
 pub type Link = Vec<ColumnRef>;
-
-/// `columns` as a person reads a key of several columns: `(a, b)`.
-pub fn columns_text<S: AsRef<str>>(columns: &[S]) -> String {
-    format!(
-        "({})",
-        columns
-            .iter()
-            .map(AsRef::as_ref)
-            .collect::<Vec<_>>()
-            .join(", ")
-    )
-}
-
-/// `text` with each folded column's name it holds written as its columns,
-/// `(a, b)`, so no message shows a hidden name (`composite-keys.md`, point
-/// 10): `lines.__kumo_key_…` reads `lines.(offer_id, product_id)`.
-pub fn shown(text: &str) -> String {
-    if !text.contains(FOLDED_PREFIX) {
-        return text.to_owned();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(FOLDED_PREFIX) {
-        out.push_str(&rest[..at]);
-        let after = &rest[at..];
-        let end = after[FOLDED_PREFIX.len()..]
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .map_or(after.len(), |e| e + FOLDED_PREFIX.len());
-        let name = after[..end].trim_end_matches('_');
-        match names::decode(name) {
-            Some(Hidden::FoldedKey(columns)) => {
-                out.push_str(&columns_text(&columns));
-                rest = &after[name.len()..];
-            }
-            _ => {
-                out.push_str(FOLDED_PREFIX);
-                rest = &after[FOLDED_PREFIX.len()..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-fn shown_fields(fields: &mut BTreeMap<String, Detail>) {
-    for value in fields.values_mut() {
-        match value {
-            Detail::Scalar(Scalar::Utf8(text)) => *text = shown(text),
-            Detail::List(items) => {
-                for item in items {
-                    if let Scalar::Utf8(text) = item {
-                        *text = shown(text);
-                    }
-                }
-            }
-            Detail::Scalar(_) => {}
-        }
-    }
-}
-
-/// `warning` with every hidden name it holds shown by its columns
-/// ([`shown`]).
-pub fn shown_warning(mut warning: CoreWarning) -> CoreWarning {
-    warning.message = shown(&warning.message);
-    shown_fields(&mut warning.fields);
-    warning
-}
-
-/// `error`, and the errors it was raised from, with every hidden name
-/// shown by its columns ([`shown`]).
-pub fn shown_error(mut error: sdm_contract::CoreError) -> sdm_contract::CoreError {
-    error.message = shown(&error.message);
-    shown_fields(&mut error.fields);
-    if let Some(cause) = error.cause.take() {
-        error.cause = Some(Box::new(shown_error(*cause)));
-    }
-    error
-}
 
 /// Whether `link` is a composite link: `2n` columns, `n` at least two.
 pub fn is_composite(link: &[ColumnRef]) -> bool {
@@ -510,20 +432,4 @@ pub fn operational(description: &SourceDescription) -> Folded {
 /// The composite links `inference` holds, where it holds any.
 pub fn composite_links(inference: Option<&ops::SchemaInference>) -> &[Link] {
     inference.map_or(&[], |state| state.composite_links.as_slice())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_message_shows_a_folded_key_by_its_columns_and_a_digest_as_it_is() {
-        let name = names::folded_key(&["offer_id".into(), "product_id".into()]);
-        assert_eq!(
-            shown(&format!("route lines.{name} -> offers.{name}.")),
-            "route lines.(offer_id, product_id) -> offers.(offer_id, product_id)."
-        );
-        let digest = names::folded_key(&["a".repeat(60), "b".repeat(60)]);
-        assert_eq!(shown(&digest), digest);
-    }
 }
