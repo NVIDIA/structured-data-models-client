@@ -4,7 +4,7 @@
 
 //! Array and timestamp options preserve mode-specific validation contracts.
 use sdm_pql::dates::Reader;
-use sdm_pql::schema::{Column, ColumnKey, ColumnKeyGroup, SchemaDefinition, TableDefinition};
+use sdm_pql::schema::{Column, ColumnKey, Link, SchemaDefinition, TableDefinition};
 use sdm_pql::types::{Dtype, Stype};
 use sdm_pql::validator::predictive_query::PredictiveQueryValidator;
 use sdm_pql::{Filters, Mode, parse};
@@ -86,20 +86,22 @@ fn schema() -> SchemaDefinition {
         ]
         .into_iter()
         .collect(),
-        col_groups: vec![
-            ColumnKeyGroup {
-                columns: vec![
-                    ColumnKey::new("orders", "user_id"),
-                    ColumnKey::new("reviews", "user_id"),
-                    ColumnKey::new("users", "user_id"),
-                ],
+        links: vec![
+            Link {
+                from: ColumnKey::new("orders", "user_id"),
+                to: ColumnKey::new("users", "user_id"),
             },
-            ColumnKeyGroup {
-                columns: vec![
-                    ColumnKey::new("orders", "product_id"),
-                    ColumnKey::new("products", "product_id"),
-                    ColumnKey::new("reviews", "product_id"),
-                ],
+            Link {
+                from: ColumnKey::new("reviews", "user_id"),
+                to: ColumnKey::new("users", "user_id"),
+            },
+            Link {
+                from: ColumnKey::new("orders", "product_id"),
+                to: ColumnKey::new("products", "product_id"),
+            },
+            Link {
+                from: ColumnKey::new("reviews", "product_id"),
+                to: ColumnKey::new("products", "product_id"),
             },
         ],
         left_out: vec![],

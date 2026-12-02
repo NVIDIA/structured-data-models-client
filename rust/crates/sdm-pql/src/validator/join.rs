@@ -141,7 +141,7 @@ impl<'a> JoinValidator<'a> {
     /// parent, from one table to another.
     fn route_between(&self, start: &str, goal: &str) -> Vec<String> {
         let mut points_at: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for group in &self.schema.col_groups {
+        for group in &self.schema.col_groups() {
             let tables: BTreeSet<String> =
                 group.columns.iter().map(|c| c.table_name.clone()).collect();
             let parents: Vec<&String> = tables
@@ -191,7 +191,7 @@ impl<'a> JoinValidator<'a> {
     fn links(&self, start: &str, goal: &str) -> Vec<Link> {
         let pkey_of = |t: &str| self.schema.table(t).and_then(|d| d.pkey.clone());
         let mut links: Vec<Link> = Vec::new();
-        for group in &self.schema.col_groups {
+        for group in &self.schema.col_groups() {
             let parents: Vec<ColumnKey> = group
                 .columns
                 .iter()
@@ -358,7 +358,7 @@ impl<'a> JoinValidator<'a> {
         let pkey_of = |t: &str| self.schema.table(t).and_then(|d| d.pkey.clone());
         let pkey_of_pkey_table = pkey_of(pkey_table);
         let pkey_of_fkey_table = pkey_of(fkey_table);
-        for group in &self.schema.col_groups {
+        for group in &self.schema.col_groups() {
             let in_group = |t: &str, k: &Option<String>| {
                 k.as_ref()
                     .is_some_and(|k| group.columns.contains(&ColumnKey::new(t, k)))

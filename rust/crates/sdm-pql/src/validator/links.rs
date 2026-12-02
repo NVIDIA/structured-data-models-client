@@ -23,7 +23,7 @@ use crate::schema::{ColumnKey, Link, SchemaDefinition};
 /// holds, other than the column itself.
 pub fn named(schema: &SchemaDefinition, column: &ColumnKey) -> Option<Link> {
     schema
-        .col_groups
+        .col_groups()
         .iter()
         .filter(|group| group.columns.contains(column))
         .find_map(|group| {
@@ -85,7 +85,7 @@ pub fn rewrite(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::{Column, ColumnKeyGroup, TableDefinition};
+    use crate::schema::{Column, TableDefinition};
     use crate::types::{Dtype, Stype};
 
     fn table(columns: &[&str], key: &str) -> TableDefinition {
@@ -112,19 +112,18 @@ mod tests {
                 ("orders".to_owned(), table(&["oid", "ship", "bill"], "oid")),
                 ("employees".to_owned(), table(&["eid", "manager"], "eid")),
             ],
-            col_groups: vec![
-                ColumnKeyGroup {
-                    columns: vec![
-                        ColumnKey::new("orders", "ship"),
-                        ColumnKey::new("orders", "bill"),
-                        ColumnKey::new("addresses", "aid"),
-                    ],
+            links: vec![
+                Link {
+                    from: ColumnKey::new("orders", "ship"),
+                    to: ColumnKey::new("addresses", "aid"),
                 },
-                ColumnKeyGroup {
-                    columns: vec![
-                        ColumnKey::new("employees", "manager"),
-                        ColumnKey::new("employees", "eid"),
-                    ],
+                Link {
+                    from: ColumnKey::new("orders", "bill"),
+                    to: ColumnKey::new("addresses", "aid"),
+                },
+                Link {
+                    from: ColumnKey::new("employees", "manager"),
+                    to: ColumnKey::new("employees", "eid"),
                 },
             ],
             left_out: vec![],

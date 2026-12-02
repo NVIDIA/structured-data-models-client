@@ -176,7 +176,7 @@ pub fn resolve_entity(schema: &SchemaDefinition, column: &ColumnKey) -> Entity {
     if is_value_table(&column.table_name) || element_dtype(held.dtype).is_none() {
         return Entity::Unresolved;
     }
-    let refers_to_a_key = schema.col_groups.iter().any(|group| {
+    let refers_to_a_key = schema.col_groups().iter().any(|group| {
         group.columns.contains(column)
             && group.columns.iter().any(|other| {
                 other != column
@@ -229,10 +229,10 @@ pub fn augment(
     entity: Option<&ColumnKey>,
 ) -> (Option<SchemaDefinition>, Vec<ValueTable>) {
     let mut tables: Vec<ValueTable> = Vec::new();
-    let mut groups = Vec::new();
-    for group in &schema.col_groups {
+    let mut links = Vec::new();
+    for group in &schema.col_groups() {
         if !links_to_a_value(schema, group) {
-            groups.push(group.clone());
+            links.extend(group.links());
             continue;
         }
         let Some(referenced) = group.columns.last() else {
@@ -276,7 +276,7 @@ pub fn augment(
     }
     let mut augmented = SchemaDefinition {
         tables: schema.tables.clone(),
-        col_groups: groups,
+        links,
         left_out: schema.left_out.clone(),
     };
     for table in &tables {
@@ -319,7 +319,7 @@ pub fn augment(
         ));
         let mut columns = table.columns.clone();
         columns.push(table.key_column());
-        augmented.col_groups.push(ColumnKeyGroup { columns });
+        augmented.links.extend(ColumnKeyGroup { columns }.links());
     }
     (Some(augmented), tables)
 }
@@ -329,7 +329,7 @@ pub fn augment(
 /// on it as on any other value.
 pub fn is_value_column(schema: &SchemaDefinition, column: &ColumnKey) -> bool {
     is_value_table(&column.table_name)
-        || schema.col_groups.iter().any(|group| {
+        || schema.col_groups().iter().any(|group| {
             group.columns.contains(column)
                 && group.columns.iter().any(|c| is_value_table(&c.table_name))
         })
@@ -670,11 +670,9 @@ mod tests {
                     },
                 ),
             ],
-            col_groups: vec![ColumnKeyGroup {
-                columns: vec![
-                    ColumnKey::new("orders", "cid"),
-                    ColumnKey::new("customers", "cid"),
-                ],
+            links: vec![crate::schema::Link {
+                from: ColumnKey::new("orders", "cid"),
+                to: ColumnKey::new("customers", "cid"),
             }],
             left_out: vec![],
         }

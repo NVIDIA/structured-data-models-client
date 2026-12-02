@@ -54,9 +54,11 @@ impl std::fmt::Display for ColumnKey {
     }
 }
 
-/// Columns linked together, such as a primary key and its foreign keys.
+/// Columns linked together, such as a primary key and its foreign keys:
+/// the validator's working view of [`SchemaDefinition::links`], read
+/// through [`SchemaDefinition::col_groups`] and never stored.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ColumnKeyGroup {
+pub(crate) struct ColumnKeyGroup {
     pub columns: Vec<ColumnKey>,
 }
 
@@ -85,12 +87,15 @@ pub struct LeftOut {
     pub dtype: String,
 }
 
-/// A schema: its tables, in the order given, the groups linking them, and
+/// A schema: its tables, in the order given, the links between them, and
 /// the columns it left out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaDefinition {
     pub tables: Vec<(String, TableDefinition)>,
-    pub col_groups: Vec<ColumnKeyGroup>,
+    /// Each link from a column to the column it holds values of, in the
+    /// schema's order: a foreign key to the key it refers to, or a column
+    /// to the key of a table of its values.
+    pub links: Vec<Link>,
     pub left_out: Vec<LeftOut>,
 }
 
@@ -143,11 +148,46 @@ impl SchemaDefinition {
         })
     }
 
-    /// Every column of every group, in order.
+    /// Every column at either end of a link.
     pub fn all_keys(&self) -> Vec<&ColumnKey> {
-        self.col_groups
-            .iter()
-            .flat_map(|g| g.columns.iter())
+        self.links.iter().flat_map(|l| [&l.from, &l.to]).collect()
+    }
+
+    /// The links as groups of linked columns, in order: each link its two
+    /// ends, but the links into one table of values' key, which make one
+    /// group of every column holding its values, the key last.
+    pub(crate) fn col_groups(&self) -> Vec<ColumnKeyGroup> {
+        let mut groups: Vec<ColumnKeyGroup> = Vec::new();
+        for link in &self.links {
+            if crate::validator::values::is_value_table(&link.to.table_name)
+                && let Some(group) = groups
+                    .iter_mut()
+                    .find(|g| g.columns.last() == Some(&link.to))
+            {
+                let at = group.columns.len() - 1;
+                group.columns.insert(at, link.from.clone());
+                continue;
+            }
+            groups.push(ColumnKeyGroup {
+                columns: vec![link.from.clone(), link.to.clone()],
+            });
+        }
+        groups
+    }
+}
+
+impl ColumnKeyGroup {
+    /// The group as links: each column to the last, the column they hold
+    /// values of.
+    pub(crate) fn links(&self) -> Vec<Link> {
+        let Some((to, from)) = self.columns.split_last() else {
+            return Vec::new();
+        };
+        from.iter()
+            .map(|from| Link {
+                from: from.clone(),
+                to: to.clone(),
+            })
             .collect()
     }
 }

@@ -700,7 +700,7 @@ fn name(value: &Option<String>) -> Option<String> {
 }
 
 fn schema_definition(schema: &SchemaGraph) -> parser::SchemaDefinition {
-    use parser::schema::{Column, ColumnKey, ColumnKeyGroup, TableDefinition};
+    use parser::schema::{Column, ColumnKey, TableDefinition};
     parser::SchemaDefinition {
         tables: schema
             .tables
@@ -724,20 +724,15 @@ fn schema_definition(schema: &SchemaGraph) -> parser::SchemaDefinition {
                 (table.name.clone(), definition)
             })
             .collect(),
-        col_groups: schema
+        links: schema
             .links
             .iter()
-            .map(|link| ColumnKeyGroup {
-                columns: (link
-                    .child_columns
-                    .iter()
-                    .map(|c| ColumnKey::new(&link.child, c)))
-                .chain(
-                    link.parent_columns
-                        .iter()
-                        .map(|c| ColumnKey::new(&link.parent, c)),
-                )
-                .collect(),
+            .filter_map(|link| {
+                let (child, parent) = link.single()?;
+                Some(parser::schema::Link {
+                    from: ColumnKey::new(&link.child, child),
+                    to: ColumnKey::new(&link.parent, parent),
+                })
             })
             .collect(),
         left_out: schema

@@ -34,7 +34,7 @@ pub fn get_rhs_lp_table(
         .get_final_target_aggregation()
         .ok_or("the target is not an aggregation")?;
     let key = ast::get_target_column_name(&aggr).unwrap_or_else(|| ColumnKey::new("", ""));
-    for group in &schema.col_groups {
+    for group in &schema.col_groups() {
         if !group.columns.contains(&key) {
             continue;
         }

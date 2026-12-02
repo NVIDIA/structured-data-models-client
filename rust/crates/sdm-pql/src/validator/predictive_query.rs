@@ -331,7 +331,7 @@ impl<'a> PredictiveQueryValidator<'a> {
         };
         if rhs_key.as_ref() == Some(&target_key) {
             let mut valid_entities = Vec::new();
-            for group in &self.schema.col_groups {
+            for group in &self.schema.col_groups() {
                 if group.columns.contains(&target_key) {
                     continue;
                 }
