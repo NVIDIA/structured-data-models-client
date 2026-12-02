@@ -1326,8 +1326,11 @@ fn identifiers(d: &dyn SqlDialect, names: &[String]) -> String {
 
 /// The `WHERE` clause of `filters`, opened by `lead` (a space or a line
 /// break), or nothing for none: each not-null filter as the reference's
-/// sampler writes one, and each value filter ([`value_condition`]), joined
-/// by `AND`; a key or time filter is not taken.
+/// sampler writes one, each time range and each value filter
+/// ([`value_condition`]), joined by `AND`. A key filter, which only the
+/// core's in-memory fallback sends with a scan, binds no key set here: it
+/// is left out, and the fallback keeps only the rows whose key a seed
+/// holds.
 pub(crate) fn conditions(
     d: &dyn SqlDialect,
     request: &DataRequest,
@@ -1340,13 +1343,7 @@ pub(crate) fn conditions(
             Filter::NotNull { column } => {
                 conditions.push(format!("{} IS NOT NULL", d.identifier(column)));
             }
-            Filter::KeyIn { .. } | Filter::TimeRange { .. } => {
-                return Err(not_taken(
-                    request,
-                    "filters",
-                    "this rendering takes not-null and value filters only",
-                ));
-            }
+            Filter::KeyIn { .. } => {}
             _ => {
                 if let Some(condition) = value_condition(d, request, filter) {
                     conditions.push(condition);
@@ -1446,8 +1443,7 @@ pub(crate) fn value_condition(
                 within.join("\n    AND "),
             ))
         }
-        // A time range, written only inside `has_rows`: each bound the
-        // dialect writes a literal of ([`SqlDialect::time_literal`]); one it
+        // A time range: each bound the dialect writes a literal of ([`SqlDialect::time_literal`]); one it
         // does not is left out, widening the range.
         Filter::TimeRange {
             column,

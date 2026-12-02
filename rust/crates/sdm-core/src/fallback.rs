@@ -60,10 +60,11 @@ use arrow_select::concat::concat_batches;
 use arrow_select::take::take;
 use sdm_contract::catalog::CatalogAnswer;
 use sdm_contract::data::{
-    BATCH_COLUMN, DataRequest, DescribePart, ExpectedSchema, FallbackLimits, Filter,
-    MATCHES_COLUMN, ProviderError, Relation, SEED_BATCH, TieBreak, Window, refused, seed_integer,
-    seed_key_columns,
+    BATCH_COLUMN, Bound, DataRequest, DescribePart, ExpectedSchema, FallbackLimits, Filter,
+    MATCHES_COLUMN, ProviderError, Relation, SEED_BATCH, SeedBound, TieBreak, Window, refused,
+    seed_integer, seed_key_columns,
 };
+use sdm_contract::types::Unit;
 use sdm_contract::{CoreError, Detail, Scalar, Sentence};
 use sdm_engine::random::{Entropy, default_rng};
 
@@ -516,7 +517,13 @@ async fn answered(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<Arrow
             if let Some(TieBreak(terms)) = order {
                 asked.extend(terms.iter().map(|t| t.column.clone()));
             }
-            let scanned = held.scan(table, unique(&asked), vec![], None).await?;
+            let mut filters = vec![key_in(held, key, &seeds)?];
+            if let Some(window) = window
+                && let Some(range) = time_range(held, window, &seeds)?
+            {
+                filters.push(range);
+            }
+            let scanned = held.scan(table, unique(&asked), filters, None).await?;
             let mut pairs = joined(request, &scanned, key, &seeds)?;
             if let Some(window) = window {
                 pairs = within(held, &scanned, &seeds, window, pairs)?;
@@ -540,7 +547,8 @@ async fn answered(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<Arrow
             let seeds = seeds_of(held, seeds)?;
             let mut asked = key.clone();
             asked.extend(columns.iter().cloned());
-            let scanned = held.scan(table, unique(&asked), vec![], None).await?;
+            let filters = vec![key_in(held, key, &seeds)?];
+            let scanned = held.scan(table, unique(&asked), filters, None).await?;
             let pairs = joined(request, &scanned, key, &seeds)?;
             // One row per batch holding a match, with the count of matches
             // over the batch, in the order the batches first match.
@@ -623,6 +631,93 @@ async fn first_column(held: &Held<'_>, table: &Relation) -> Result<String, Faile
             }),
         _ => Err(internal("a describe of columns answered another part").into()),
     }
+}
+
+/// The scan's filter to the rows whose `key` one of `seeds` holds, which
+/// every provider applies, so a scan for a few keys returns their rows,
+/// not the whole table; [`joined`] still pairs each row with its seeds.
+/// A key set past the provider's keys per request is asked in parts.
+fn key_in(held: &Held<'_>, key: &[String], seeds: &RecordBatch) -> Result<Filter, CoreError> {
+    let names = seed_key_columns(key.len());
+    let mut fields = Vec::with_capacity(key.len());
+    let mut arrays = Vec::with_capacity(key.len());
+    for (column, name) in key.iter().zip(&names) {
+        let array = seed_column(seeds, name)?;
+        fields.push(Field::new(column, array.data_type().clone(), true));
+        arrays.push(array);
+    }
+    let keys = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
+        .map_err(|_| internal("the seeds' keys do not make one batch"))?;
+    Ok(Filter::KeyIn {
+        columns: key.to_vec(),
+        keys: crate::materialize::key_set(held.asker, keys)?,
+    })
+}
+
+/// A day, in nanoseconds: how far a scan's time range is widened past the
+/// seeds' bounds, so a date column, or a timestamp the source holds in a
+/// zone, compares on the safe side ([`within`] keeps each seed's rows
+/// exactly).
+const DAY_NS: i64 = 86_400_000_000_000;
+
+/// The scan's filter to the rows whose window column is within the
+/// widest of `seeds`' windows, widened by a day each way; none where both
+/// bounds are open, or where the column may hold its times as text, which
+/// a time range does not compare: where the source declares a reading of
+/// text times and the column's declared type names no time or date.
+fn time_range(
+    held: &Held<'_>,
+    window: &Window,
+    seeds: &RecordBatch,
+) -> Result<Option<Filter>, CoreError> {
+    let timed = window.source_type.as_deref().is_some_and(|declared| {
+        let declared = declared.to_ascii_lowercase();
+        declared.contains("timestamp") || declared.contains("date")
+    });
+    if held.asker.capabilities()?.text_times.is_some() && !timed {
+        return Ok(None);
+    }
+    let widest = |bound: &Option<SeedBound>, lower: bool| -> Result<Option<i64>, CoreError> {
+        let Some(bound) = bound else { return Ok(None) };
+        let column = seed_column(seeds, &bound.seed_column)?;
+        let DataType::Timestamp(TimeUnit::Nanosecond, None) = column.data_type() else {
+            return Err(internal(
+                "a window bound's seed column is not a timestamp[ns]",
+            ));
+        };
+        let values = column.as_primitive::<TimestampNanosecondType>();
+        Ok(if lower {
+            values
+                .iter()
+                .flatten()
+                .min()
+                .map(|at| at.saturating_sub(DAY_NS))
+        } else {
+            values
+                .iter()
+                .flatten()
+                .max()
+                .map(|at| at.saturating_add(DAY_NS))
+        })
+    };
+    let bound = |at: i64| Bound {
+        value: Scalar::Timestamp {
+            unit: Unit::Ns,
+            zone: None,
+            value: at,
+        },
+        inclusive: true,
+    };
+    let lower = widest(&window.lower, true)?;
+    let upper = widest(&window.upper, false)?;
+    if lower.is_none() && upper.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(Filter::TimeRange {
+        column: window.column.clone(),
+        lower: lower.map(bound),
+        upper: upper.map(bound),
+    }))
 }
 
 /// A request's seeds, as one batch, held against the byte limit.

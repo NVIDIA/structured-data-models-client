@@ -24,7 +24,7 @@ import scale_shapes
 from generated_sources import InMemorySource, opened
 
 from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
-from sdm_client.provider import Scan
+from sdm_client.provider import KeyIn, Scan, TimeRange
 
 duckdb = pytest.importorskip('duckdb')
 
@@ -50,17 +50,26 @@ def frames(database: Any, shape: str) -> dict[str, pd.DataFrame]:
 
 
 class CountingSource(InMemorySource):
-    """The minimal source of the caller's own, counting the rows it
-    returns."""
+    """The minimal source of the caller's own, counting the facts each scan
+    for keys and a window bounded at both ends (the in-memory answer to the
+    labels' read) returns."""
 
     def __init__(self, tables: dict[str, pa.Table]) -> None:
         super().__init__(tables)
-        self.returned = 0
+        self.keyed: list[int] = []
 
     def answer(self, request: Any, expected: Any) -> Any:
         answered = super().answer(request, expected)
-        if isinstance(request, Scan):
-            self.returned += answered.num_rows
+        if (
+            isinstance(request, Scan)
+            and request.table.table == 'facts'
+            and any(isinstance(f, KeyIn) for f in request.filters)
+            and any(
+                isinstance(f, TimeRange) and f.lower and f.upper
+                for f in request.filters
+            )
+        ):
+            self.keyed.append(answered.num_rows)
         return answered
 
 
@@ -152,11 +161,6 @@ def test_a_window_open_to_the_past_labels_alike_on_every_source(
     check(database, shape, target, got)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason='the in-memory answer to a source of its own scans whole tables '
-    'until its reads send their keys and windows (step 6, commit 7)',
-)
 @pytest.mark.parametrize('shape', list(scale_shapes.SHAPES))
 def test_a_source_of_its_own_returns_no_fact_outside_the_windows(
     database, shape
@@ -174,5 +178,8 @@ def test_a_source_of_its_own_returns_no_fact_outside_the_windows(
         source,
         scale_shapes.query(shape, 'COUNT(facts.*, 0, 30, days)', False),
     )
-    others = sum(len(f) for name, f in tables.items() if name != 'facts')
-    assert source.returned < ROWS + others, source.returned
+    # The labels' facts are read for the keys the route reaches, within the
+    # windows of every example drawn pooled, never the whole table: here
+    # the facts before the earliest draw's window are left out.
+    assert source.keyed, 'the labels read the facts by keys and windows'
+    assert max(source.keyed) < ROWS, source.keyed

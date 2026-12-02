@@ -9,6 +9,13 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **A source of your own is read for the keys and times it is asked about.**
+  Where a `Source` answers only `describe` and `scan`, the client answers a read of neighbours or a lookup in memory from a scan.
+  That scan read the whole table; it now asks for the rows whose key is one the read is for (`KeyIn`, in parts at the source's keys per request) and, for a read over a window, the rows within the widest window, a day wider each way (`TimeRange`), the filters every source applies.
+  The time range is left out where the source declares a reading of text times and the column's declared type names no time.
+  The client still keeps only each read's own rows, so labels and requests to the model are unchanged.
+  The built-in SQL sources' scans now take a time range too.
+  A Java source reads each key set's reader once, as for any request: a source that read it again for each row it tests now fails on its second read, so read the keys once per request, as the documented example does.
 - **Choosing among several routes counts rows, not distinct keys.**
   Where an aggregated table reaches the entity by more than one route, the client chooses by the share of each link's rows that hold a key.
   It counted that share with a key count, which also counted the link's distinct values, a full sort on a warehouse's largest tables that the choice never read.

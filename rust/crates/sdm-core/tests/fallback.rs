@@ -218,9 +218,10 @@ fn scan_of(rows: RecordBatch) -> impl Fn(&DataRequest) -> FetchResult {
                     let column = rows.column_by_name(column).unwrap();
                     kept.retain(|&row| column.is_valid(row as usize));
                 }
-                // A value filter may return more rows than it holds for:
-                // this host applies none.
+                // A value, key or time filter may return more rows than
+                // it holds for: this host applies none.
                 other if other.kind().is_some() => {}
+                Filter::KeyIn { .. } | Filter::TimeRange { .. } => {}
                 other => panic!("{other:?}"),
             }
         }
@@ -364,11 +365,44 @@ fn neighbors_keep_each_seeds_latest_rows_within_its_window() {
         text(&answer, "v"),
         ["b", "a", "d", "c", "b"].map(|v| Some(v.to_owned()))
     );
-    // One scan of the columns the request reads, each once.
-    let [DataRequest::Scan { columns, .. }] = ran.asked.as_slice() else {
+    // One scan of the columns the request reads, each once, of the rows
+    // whose key a seed holds, within the widest window, a day wider each
+    // way.
+    let [
+        DataRequest::Scan {
+            columns, filters, ..
+        },
+    ] = ran.asked.as_slice()
+    else {
         panic!("{:?}", ran.asked)
     };
     assert_eq!(columns, &["user", "v", "at"]);
+    let [
+        Filter::KeyIn { columns: keyed, .. },
+        Filter::TimeRange {
+            column,
+            lower,
+            upper,
+        },
+    ] = filters.as_slice()
+    else {
+        panic!("{filters:?}")
+    };
+    assert_eq!(keyed, &["user"]);
+    assert_eq!(column, "at");
+    let day = 86_400_000_000_000_i64;
+    assert_eq!(lower, &None);
+    assert_eq!(
+        upper,
+        &Some(sdm_contract::data::Bound {
+            value: sdm_contract::Scalar::Timestamp {
+                unit: sdm_contract::types::Unit::Ns,
+                zone: None,
+                value: 100_000_000_000 + day,
+            },
+            inclusive: true,
+        })
+    );
 }
 
 #[test]

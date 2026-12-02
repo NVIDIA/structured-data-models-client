@@ -521,7 +521,9 @@ fn the_shared_builder_refuses_for_every_dialect_alike() {
         field_of(deep, "most"),
         Some(Detail::Scalar(Scalar::UInt64(1)))
     );
-    // A filter the renderings do not take, and a read of no columns.
+    // A time range of no bounds writes none, and a key filter, which the
+    // in-memory fallback re-checks, binds no key set; a read of no
+    // columns is refused.
     let filtered = plain(&DataRequest::Scan {
         table: relation(&["t"]),
         columns: names(&["a"]),
@@ -532,8 +534,8 @@ fn the_shared_builder_refuses_for_every_dialect_alike() {
         }],
         limit: None,
     })
-    .unwrap_err();
-    assert_eq!(field_of(filtered, "field"), Some(Detail::text("filters")));
+    .unwrap();
+    assert_eq!(filtered, ["SELECT `a` FROM `t`"]);
     let empty = plain(&DataRequest::Preview {
         table: relation(&["t"]),
         columns: vec![],

@@ -1482,8 +1482,16 @@ fn catalog_scope_is_explicit_for_each_dialect() {
 }
 
 #[test]
-fn renderer_refuses_filters_it_cannot_preserve() {
+fn a_scan_writes_its_time_range_and_leaves_its_key_filter_to_the_fallback() {
     for dialect in RENDERED {
+        let at = sdm_contract::data::Bound {
+            value: sdm_contract::Scalar::Timestamp {
+                unit: sdm_contract::types::Unit::Ns,
+                zone: None,
+                value: 86_400_000_000_000,
+            },
+            inclusive: true,
+        };
         let request = DataRequest::Scan {
             table: relation(&["t"]),
             columns: names(&["at"]),
@@ -1491,17 +1499,17 @@ fn renderer_refuses_filters_it_cannot_preserve() {
             filters: vec![Filter::TimeRange {
                 column: "at".into(),
                 lower: None,
-                upper: None,
+                upper: Some(at),
             }],
         };
-        let error = Sql::new()
+        let plan = Sql::new()
             .plan(&request, &settled_provider(dialect))
-            .unwrap_err();
-        assert_eq!(error.code, sdm_contract::ErrorCode::UnsupportedRequest);
-        assert_eq!(
-            serde_json::to_value(error).unwrap()["fields"]["field"],
-            json!({"t":"utf8","v":"filters"})
-        );
+            .unwrap();
+        let text = &plan.statements.last().unwrap().text;
+        // SQLite writes no time literal: its bound is left out, widening
+        // the range, and the fallback keeps each seed's rows exactly.
+        let written = text.contains("WHERE") && text.contains("<=");
+        assert_eq!(written, dialect != "sqlite", "{dialect}: {text}");
     }
 }
 

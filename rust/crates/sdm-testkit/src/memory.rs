@@ -24,7 +24,7 @@
 //! reads anything (`time_bounds`, `sample_entities`), and `column_ranges`,
 //! over every row, so the core chooses a time column on a table bigger
 //! than its preview from the whole table, as on a SQL source (P2--2).
-//! Its only filter is the not-null filter the core writes.
+//! Its filters are the ones every provider applies: not-null, key and time.
 //! A sample keeps the table's order: every row where `n` covers them, else
 //! its own seeded draw ([`drawn`]). Values are compared
 //! as the SQL pushdowns compare them: a key's parts must all be present to
@@ -60,13 +60,14 @@ use arrow_schema::{DataType, Field, Schema, SortOptions, TimeUnit};
 use arrow_select::concat::concat_batches;
 use arrow_select::filter::filter_record_batch;
 use arrow_select::take::take;
-use sdm_contract::ErrorKind;
 use sdm_contract::data::{
     AttachmentId, BATCH_COLUMN, DataRequest, DescribePart, Determinism, EXACT_NUMBER_MARKED,
     EXACT_NUMBER_MARKER, Filter, KeySet, MATCHES_COLUMN, NullOrder, OptionalRequest,
     ProviderCapabilities, ProviderError, Relation, SEED_BATCH, TieTerm, Window,
     catalog_columns as c, results, seed_integer, seed_key_columns,
 };
+use sdm_contract::types::Unit;
+use sdm_contract::{ErrorKind, Scalar};
 
 /// A DuckDB constraint as [`Memory::from_duckdb`] reads it: its type, its
 /// columns as JSON, its number, and what a foreign key refers to.
@@ -241,7 +242,7 @@ impl Memory {
                 filters,
                 limit,
             } => {
-                let rows = project(&filtered(&self.table(table)?.rows, filters)?, columns)?;
+                let rows = project(&filtered(&self.table(table)?.rows, filters, keys)?, columns)?;
                 Ok(match limit {
                     Some(limit) => first(&rows, *limit),
                     None => rows,
@@ -253,7 +254,7 @@ impl Memory {
                 limit,
             } => Ok(first(&project(&self.table(table)?.rows, columns)?, *limit)),
             DataRequest::CountRows { table, filters } => {
-                let rows = filtered(&self.table(table)?.rows, filters)?;
+                let rows = filtered(&self.table(table)?.rows, filters, keys)?;
                 counts(&[("rows", vec![count(rows.num_rows())])])
             }
             DataRequest::KeyCounts { keys: asked } => {
@@ -401,7 +402,7 @@ impl Memory {
                 filters,
                 ..
             } => {
-                let rows = project(&filtered(&self.table(table)?.rows, filters)?, columns)?;
+                let rows = project(&filtered(&self.table(table)?.rows, filters, keys)?, columns)?;
                 let seed = seed_integer(seed)
                     .and_then(|seed| u64::try_from(seed).ok())
                     .ok_or_else(not_read)?;
@@ -729,18 +730,72 @@ fn taken(rows: &RecordBatch, at: &[u32]) -> Result<RecordBatch, ProviderError> {
     RecordBatch::try_new(rows.schema(), arrays).map_err(arrow_failed)
 }
 
-/// The rows of `rows` meeting every filter: each a not-null filter, the
-/// one kind the core writes (as the SQL dialects take only it); another
-/// kind is not read.
-fn filtered(rows: &RecordBatch, filters: &[Filter]) -> Result<RecordBatch, ProviderError> {
+/// The rows of `rows` meeting every filter: a not-null filter, a key
+/// filter (the rows whose columns are one of the key set's rows, compared
+/// as a join compares them) and a time range (the column read as
+/// `CAST(column AS TIMESTAMP)` reads it, against bounds of zone-less
+/// times), the filters every provider applies; a value filter is not
+/// read.
+fn filtered(
+    rows: &RecordBatch,
+    filters: &[Filter],
+    key_sets: &BTreeMap<AttachmentId, RecordBatch>,
+) -> Result<RecordBatch, ProviderError> {
     let mut kept = vec![true; rows.num_rows()];
     for filter in filters {
-        let Filter::NotNull { column } = filter else {
-            return Err(not_read());
-        };
-        let column = &named(rows, std::slice::from_ref(column))?[0];
-        for (at, kept) in kept.iter_mut().enumerate() {
-            *kept &= column.is_valid(at);
+        match filter {
+            Filter::NotNull { column } => {
+                let column = &named(rows, std::slice::from_ref(column))?[0];
+                for (at, kept) in kept.iter_mut().enumerate() {
+                    *kept &= column.is_valid(at);
+                }
+            }
+            Filter::KeyIn { columns, keys } => {
+                let held = key_sets.get(&keys.attachment).ok_or_else(not_held)?;
+                let mut found = vec![false; rows.num_rows()];
+                for (_, row) in pairs(&named(rows, columns)?, held.columns())? {
+                    found[row as usize] = true;
+                }
+                for (kept, found) in kept.iter_mut().zip(found) {
+                    *kept &= found;
+                }
+            }
+            Filter::TimeRange {
+                column,
+                lower,
+                upper,
+            } => {
+                let times = wall_us(&named(rows, std::slice::from_ref(column))?[0])?;
+                let bound = |bound: &sdm_contract::data::Bound| match bound.value {
+                    Scalar::Timestamp {
+                        unit: Unit::Ns,
+                        zone: None,
+                        value,
+                    } => Ok((value.div_euclid(1_000), bound.inclusive)),
+                    Scalar::Timestamp {
+                        unit: Unit::Us,
+                        zone: None,
+                        value,
+                    } => Ok((value, bound.inclusive)),
+                    _ => Err(not_read()),
+                };
+                let lower = lower.as_ref().map(bound).transpose()?;
+                let upper = upper.as_ref().map(bound).transpose()?;
+                for (kept, time) in kept.iter_mut().zip(times) {
+                    *kept &= time.is_some_and(|time| {
+                        lower.is_none_or(
+                            |(at, inclusive)| {
+                                if inclusive { time >= at } else { time > at }
+                            },
+                        ) && upper.is_none_or(
+                            |(at, inclusive)| {
+                                if inclusive { time <= at } else { time < at }
+                            },
+                        )
+                    });
+                }
+            }
+            _ => return Err(not_read()),
         }
     }
     filter_record_batch(rows, &BooleanArray::from(kept)).map_err(arrow_failed)
