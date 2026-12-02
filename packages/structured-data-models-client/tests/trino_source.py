@@ -16,9 +16,15 @@ one Trino query:
 - ``sample_entities``: the rows ordered by a hash of each key and the seed,
   so the same seed draws the same rows.
 - ``lookup``: the seeds' key set joined to the table, one row per seed.
+- ``neighbors``: the seeds' key set joined to the table within each seed's
+  window, with, where asked, the first rows of each seed by a window
+  function.
+- ``time_bounds`` and ``column_ranges``: the smallest and largest values,
+  by ``min`` and ``max``.
 
-Every other request (``neighbors`` among them) is answered by the client
-in memory, from scans, within the declared fallback. :meth:`failure` reads
+The few requests left (``key_counts`` and ``repeated_key``, read once a
+schema is built) are answered by the client in memory, from scans, within
+the declared fallback. :meth:`failure` reads
 Trino's error names into what they mean to the client, such as a table
 that does not exist.
 
@@ -50,11 +56,14 @@ from sdm_client.provider import (
     MATCHES_COLUMN,
     SEED_BATCH,
     SEED_KEY,
+    AllBut,
     AllOf,
     AnyOf,
     Capabilities,
+    ColumnRanges,
     Compare,
     CompareOp,
+    Count,
     CountRows,
     DataRequest,
     Describe,
@@ -70,6 +79,8 @@ from sdm_client.provider import (
     KeyIn,
     KeySet,
     Lookup,
+    NeighborLimit,
+    Neighbors,
     NotNull,
     OptionalRequest,
     Preview,
@@ -78,6 +89,8 @@ from sdm_client.provider import (
     SampleEntities,
     Scan,
     TextOrder,
+    TieTerm,
+    TimeBounds,
     TimeRange,
     Unusable,
     Value,
@@ -136,6 +149,9 @@ class TrinoSource(Source):
                     OptionalRequest.COUNT_ROWS,
                     OptionalRequest.SAMPLE_ENTITIES,
                     OptionalRequest.LOOKUP,
+                    OptionalRequest.NEIGHBORS,
+                    OptionalRequest.TIME_BOUNDS,
+                    OptionalRequest.COLUMN_RANGES,
                 }
             ),
             filters=frozenset(filters),
@@ -193,6 +209,12 @@ class TrinoSource(Source):
             )
         if isinstance(request, Lookup):
             return self._lookup(request)
+        if isinstance(request, Neighbors):
+            return self._neighbors(request)
+        if isinstance(request, TimeBounds):
+            return self._time_bounds(request)
+        if isinstance(request, ColumnRanges):
+            return self._column_ranges(request)
         # The client sends no request this source did not declare.
         raise NotImplementedError(request.name)
 
@@ -251,23 +273,6 @@ class TrinoSource(Source):
         r"""One row per seed whose key the table holds: the seed's batch
         position, the rows holding the key, and the columns of one of them."""
         seeds = request.seeds.reader.read_all()
-        width = len(request.key)
-        # The seed key set's columns: the key's (key, or key_1, key_2, ...)
-        # and each seed's batch position.
-        keys = (
-            [SEED_KEY]
-            if width == 1
-            else [f'{SEED_KEY}_{i}' for i in range(1, width + 1)]
-        )
-        # A VALUES list of no row is no SQL: no seed, an empty seed table.
-        rows = (
-            ', '.join(
-                '(' + ', '.join(map(_literal, row)) + ')'
-                for row in _key_rows(request.seeds, [*keys, SEED_BATCH], seeds)
-            )
-            or '(' + ', '.join(['NULL'] * (width + 1)) + ')'
-        )
-        seeded = ', '.join(f'k{i}' for i in range(width))
         on = ' AND '.join(
             f't.{_quoted(k)} = s.k{i}' for i, k in enumerate(request.key)
         )
@@ -277,12 +282,128 @@ class TrinoSource(Source):
         )
         answer = self._query(
             f'SELECT s.batch AS {_quoted(BATCH_COLUMN)}, count(*) AS {_quoted(MATCHES_COLUMN)}'
-            f'{picked} FROM (VALUES {rows}) AS s({seeded}, batch) '
+            f'{picked} FROM {_seeds(request.seeds, seeds, len(request.key), [])} '
             f'JOIN {self._table(request.table)} AS t ON {on} GROUP BY s.batch ORDER BY s.batch'
         )
         # The batch column is of the seed key set's batch type.
         batch = seeds.schema.field(SEED_BATCH).type
         return answer.set_column(0, BATCH_COLUMN, answer.column(0).cast(batch))
+
+    # --- neighbors -------------------------------------------------------------
+
+    def _neighbors(self, request: Neighbors) -> pa.Table:
+        r"""The rows of the table each seed's key and window hold, after the
+        seed's batch position; with ``per_seed``, at most that many of each
+        batch, the first in ``order``, the answer ordered by batch and then
+        that order, as the client's own answer is."""
+        seeds = request.seeds.reader.read_all()
+        # The seed columns the window's bounds read, each once.
+        times = list(
+            dict.fromkeys(
+                bound.seed_column
+                for bound in (
+                    (request.window.lower, request.window.upper)
+                    if request.window is not None
+                    else ()
+                )
+                if bound is not None
+            )
+        )
+        within = [f't.{_quoted(k)} = s.k{i}' for i, k in enumerate(request.key)]
+        declared = self._types(request.table) if _reads_times(request) else {}
+        if request.window is not None:
+            # A row whose time is null, or a seed whose bound is, keeps none.
+            time = _as_time(
+                f't.{_quoted(request.window.column)}',
+                declared[request.window.column],
+            )
+            for bound, op in (
+                (request.window.lower, '>'),
+                (request.window.upper, '<'),
+            ):
+                if bound is not None:
+                    seed = f'w{times.index(bound.seed_column)}'
+                    equal = '=' if bound.inclusive else ''
+                    within.append(f'{time} {op}{equal} s.{seed}')
+        projected = ''.join(f', t.{_quoted(c)}' for c in request.columns)
+        rank = ''
+        if request.per_seed is not None:
+            order = ', '.join(_order_term(t, declared) for t in request.order)
+            rank = f', row_number() OVER (PARTITION BY s.batch ORDER BY {order}) AS "__rank"'
+        joined = (
+            f'SELECT s.batch AS {_quoted(BATCH_COLUMN)}{projected}{rank}'
+            f' FROM {_seeds(request.seeds, seeds, len(request.key), times)}'
+            f' JOIN {self._table(request.table)} AS t ON {" AND ".join(within)}'
+        )
+        if request.per_seed is None:
+            answer = self._query(joined)
+        else:
+            answer = self._query(
+                f'SELECT {_names([BATCH_COLUMN, *request.columns])} FROM ({joined})'
+                f' WHERE "__rank" <= {_limit(request.per_seed)}'
+                f' ORDER BY {_quoted(BATCH_COLUMN)}, "__rank"'
+            )
+        batch = seeds.schema.field(SEED_BATCH).type
+        return answer.set_column(
+            0,
+            pa.field(BATCH_COLUMN, batch, nullable=False),
+            answer.column(0).cast(batch),
+        )
+
+    # --- time bounds and column ranges ------------------------------------------
+
+    def _time_bounds(self, request: TimeBounds) -> pa.Table:
+        r"""For each column, in order, its position and its smallest and
+        largest time, each as a time of day's wall clock, as the client reads
+        it: a date at its midnight, a time with a zone at its UTC instant."""
+        declared = {
+            table: self._types(column.table)
+            for table, column in {
+                c.table.parts: c for c in request.columns
+            }.items()
+        }
+        selects = []
+        for at, column in enumerate(request.columns):
+            time = _as_time(
+                _quoted(column.column),
+                declared[column.table.parts][column.column],
+            )
+            selects.append(
+                f'SELECT {at} AS table_index, min({time}) AS min_date,'
+                f' max({time}) AS max_date FROM {self._table(column.table)}'
+            )
+        answer = self._query(
+            ' UNION ALL '.join(selects) + ' ORDER BY table_index'
+        )
+        return pa.table(
+            {
+                'table_index': answer.column(0).cast(pa.int32()),
+                'min_date': answer.column(1).cast(pa.timestamp('us')),
+                'max_date': answer.column(2).cast(pa.timestamp('us')),
+            }
+        )
+
+    def _column_ranges(self, request: ColumnRanges) -> pa.Table:
+        r"""One row: the table's rows, then each column's smallest value,
+        largest value and rows holding a value, in order."""
+        ranged = ''.join(
+            f', min({c}) AS "min", max({c}) AS "max", count({c}) AS "count"'
+            for c in map(_quoted, request.columns)
+        )
+        return self._query(
+            f'SELECT count(*) AS "count"{ranged} FROM {self._table(request.table)}'
+        )
+
+    def _types(self, relation: Relation) -> dict[str, str]:
+        r"""Each column of a table and the type Trino declares it, from the
+        catalog, which says how to read a time."""
+        table = relation.parts[-1]
+        rows = self._rows(
+            f'SELECT column_name, data_type FROM '
+            f'{_quoted(self._catalog)}.information_schema.columns '
+            f'WHERE table_schema = {_text(self._schema)} AND table_name = {_text(table)}'
+        )
+        return dict((name, kind) for name, kind in rows)
 
     # --- filters ---------------------------------------------------------------
 
@@ -497,6 +618,29 @@ def _arrow_value(value: Any, kind: pa.DataType) -> Any:
     return value
 
 
+def _seeds(keys: KeySet, table: pa.Table, width: int, times: list[str]) -> str:
+    r"""A seed key set as a Trino relation ``s``: its key's columns as
+    ``k0``, ``k1``, ..., ``batch``, and the seed time columns ``times`` as
+    ``w0``, ``w1``, ...; a VALUES list of no row is no SQL, so no seed is
+    one row of nulls, which joins nothing."""
+    named = [
+        *(
+            [SEED_KEY]
+            if width == 1
+            else [f'{SEED_KEY}_{i}' for i in range(1, width + 1)]
+        ),
+        SEED_BATCH,
+        *times,
+    ]
+    rows = ', '.join(
+        '(' + ', '.join(map(_literal, row)) + ')'
+        for row in _key_rows(keys, named, table)
+    ) or ('(' + ', '.join(['NULL'] * len(named)) + ')')
+    aliases = [f'k{i}' for i in range(width)] + ['batch']
+    aliases += [f'w{i}' for i in range(len(times))]
+    return f'(VALUES {rows}) AS s({", ".join(aliases)})'
+
+
 def _key_rows(
     keys: KeySet, columns: Iterable[str], table: pa.Table
 ) -> Iterable[tuple[Value, ...]]:
@@ -520,6 +664,44 @@ _OPERATORS = {
     CompareOp.GT: '>',
     CompareOp.GE: '>=',
 }
+
+
+def _as_time(column: str, declared: str) -> str:
+    r"""A time column as the client reads its values: a wall clock to the
+    microsecond, a time with a zone at its UTC instant, a date at its
+    midnight."""
+    if 'with time zone' in declared:
+        column = f"{column} AT TIME ZONE 'UTC'"
+    return f'CAST({column} AS TIMESTAMP(6))'
+
+
+def _reads_times(request: Neighbors) -> bool:
+    return request.window is not None or any(
+        term.as_timestamp for term in request.order
+    )
+
+
+def _order_term(term: TieTerm, declared: dict[str, str]) -> str:
+    column = f't.{_quoted(term.column)}'
+    value = (
+        _as_time(column, declared[term.column]) if term.as_timestamp else column
+    )
+    return (
+        f'{value} {"DESC" if term.descending else "ASC"}'
+        f' NULLS {"LAST" if term.nulls_last else "FIRST"}'
+    )
+
+
+def _limit(per_seed: NeighborLimit) -> str:
+    r"""The bound on a row's rank within its seed: a count; a negative
+    number as written, which no rank meets, so it keeps no row, as the
+    client's own answer keeps none; an expression in Trino's SQL as the
+    caller wrote it."""
+    if isinstance(per_seed, Count):
+        return str(per_seed.count)
+    if isinstance(per_seed, AllBut):
+        return per_seed.value
+    return f'({per_seed.expression})'
 
 
 def _quoted(name: str) -> str:

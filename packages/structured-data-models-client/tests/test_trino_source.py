@@ -139,6 +139,41 @@ def test_each_query_keeps_exactly_the_examples_the_source_holds(
     assert drawn(materialize(source, scenario)) == expected(scenario, declared)
 
 
+_ANSWERED_HERE = frozenset(
+    {
+        p.OptionalRequest.NEIGHBORS,
+        p.OptionalRequest.TIME_BOUNDS,
+        p.OptionalRequest.COLUMN_RANGES,
+    }
+)
+
+
+class _LeftToTheClient(TrinoSource):
+    r"""The example source with ``neighbors``, ``time_bounds`` and
+    ``column_ranges`` left to the client's in-memory fallback."""
+
+    def capabilities(self) -> p.Capabilities:
+        declared = super().capabilities()
+        return dataclasses.replace(
+            declared, optional=declared.optional - _ANSWERED_HERE
+        )
+
+
+@pytest.mark.parametrize(('scenario', 'declared'), CASES)
+def test_the_source_s_own_answers_are_the_client_s(
+    url: str, shop: str, scenario: dict[str, object], declared: str
+) -> None:
+    """Answered by Trino, `neighbors`, `time_bounds` and `column_ranges`
+    give the request the client's fallback gives, byte for byte."""
+    own = _Recording(url, CATALOG, shop, filters=kinds(declared))
+    left = _LeftToTheClient(url, CATALOG, shop, filters=kinds(declared))
+    assert materialize(own, scenario).payloads == (
+        materialize(left, scenario).payloads
+    )
+    asked = {r.name for r in own.asked}
+    assert 'neighbors' in asked, asked
+
+
 def test_a_key_set_past_the_key_limit_reaches_the_source_in_lookups_of_it(
     url: str, shop: str
 ) -> None:

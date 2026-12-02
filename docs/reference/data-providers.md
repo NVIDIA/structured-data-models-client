@@ -154,10 +154,13 @@ Each uses only the public API, and turns every request it declares into one Trin
 - `count_rows` is a `count(*)`, which writes every filter, since a count is exact.
 - `sample_entities` orders the rows by a hash of each key and the seed, so the same seed draws the same rows.
 - `lookup` joins the seeds' key set to the table, with a key limit, so a large key set reaches it as several lookups.
+- `neighbors` joins the seeds' key set to the table within each seed's window, and keeps the first rows of each seed with `row_number()` where the request limits them.
+- `time_bounds` and `column_ranges` are `min`, `max` and `count`, one query each.
+- Where a request reads a column as a time (`time_bounds`, and `neighbors` with a window or a time order), the source first reads the column's type from `information_schema`, which says how to read it: a timestamp with a zone at its UTC instant, any other at its wall clock.
 - `fallback_text_order` is `BINARY_UTF8`, since Trino compares text by its bytes, as the fallback does; without it, a text or UUID key was refused.
 - `failure` reads Trino's error codes into the `FailureFacts` they mean, such as a table that does not exist.
 
-Every other request, `neighbors` among them, is answered by the client from scans within the declared fallback.
+The two requests left, `key_counts` and `repeated_key`, are answered by the client from scans within the declared fallback.
 Each value is written as a literal of its `Value.type`, so a decimal keeps its precision and a timestamp its unit.
 [`test_trino_source.py`](../../packages/structured-data-models-client/tests/test_trino_source.py) and [`TrinoProviderTest.java`](../../java/src/test/java/com/nvidia/sdm/TrinoProviderTest.java) run them against a Trino server named by `SDM_TRINO_TEST_URL`: they build a schema, materialize queries keeping exactly the examples the data holds, split a key set past the key limit, and fail an operation over a dropped table with `PROVIDER_ERROR`.
 
@@ -189,6 +192,49 @@ The client reads a timestamp with a zone at its UTC instant, a date at its midni
 The client reads `capabilities()` once at the start of each operation, before any request of it, so a source may keep what it learns within one operation, as the built-in sources keep the namespace they settle.
 
 A `scan` or `preview` with a `limit` asks for at most that many rows, any of them.
+
+### The `neighbors` answer
+
+A `neighbors` request asks, for each seed, for the rows of `table` that hold the seed's key.
+The seeds come as a key set (`seeds`): the key's columns (`key`, or `key_1`, `key_2`, ... for a key of several columns), `batch`, each seed's position, and any time columns the window reads.
+The answer has one row for each pair of a seed and a row of the table holding its key, every part of the key present and equal.
+Its first column is `__kumo_batch__` (`BATCH_COLUMN`), the seed's `batch` value, of the key set's `batch` type and never null.
+The columns the request names follow, in order, each of the column's own type.
+A seed whose key no row holds gives no row, and a key held by several seeds gives its rows once for each of them.
+
+`window`, where given, keeps a row for a seed only if the row's `window.column`, read as a time, lies within the seed's bounds.
+Each bound is a seed column, a `timestamp[ns]` without a zone, inclusive or not as the bound says.
+The row's time is read as the client reads it: a timestamp at its wall clock, a timestamp with a zone at its UTC instant, a date at its midnight.
+A row whose time is null, or a seed whose bound is null, keeps nothing.
+
+`per_seed`, where given, keeps at most that many rows for each `batch` value, the first in `order`, and the answer is then sorted by `batch` and that order.
+`order` is a list of terms, each a column, ascending or descending, with nulls first or last; a term with `as_timestamp` orders by the column read as a time, as the window reads it.
+The client builds the terms so that they order the rows completely.
+`per_seed` is a count (`Count`), a negative number (`AllBut`), which keeps no row, or an expression in the source's own SQL (`SqlLimit`), which a source over SQL may write as the bound on each row's rank.
+Without `per_seed` there is no `order`, and the rows may come in any order.
+In SQL, the answer is the seeds joined to the table on the key and the window, with `row_number() OVER (PARTITION BY batch ORDER BY ...)` kept to the limit where one is given, as [`trino_source.py`](../../packages/structured-data-models-client/tests/trino_source.py) writes it.
+
+A `column_ranges` answer is one row: `count`, the table's rows, then for each column asked, in order, `min` and `max`, its smallest and largest value of the column's own type (null where no row holds one), and `count`, the rows holding a value.
+
+## Making a source fast
+
+A source that answers only `describe` and `scan` is complete: the client answers every other request in memory, from scans.
+Each of those scans reads every row of the table the request names, so on a large table the reads, not the model, take most of the time.
+Declaring an optional request in `Capabilities.optional` and answering it moves that work to the engine, which reads only what the answer needs:
+
+| Request | What declaring it saves |
+|---|---|
+| `neighbors` | The rows related to each seed are read by a join, where the fallback reads the whole table for each request. It is asked for every table a query aggregates, once per hop, so it matters most. |
+| `lookup` | The row of each seed's key is read by a join, where the fallback reads the whole table. |
+| `sample_entities` | The sample is drawn by the engine, where the fallback reads the whole table to draw it. |
+| `time_bounds` | One `min` and `max` per time column, where the fallback reads the whole column. |
+| `column_ranges` | One `min`, `max` and `count` per column, where the fallback reads the whole columns. |
+| `count_rows`, `preview` | A count, or a few rows, where the fallback reads the whole table. |
+
+Measured on one machine, over tables of 10 million rows, the Trino example declaring `neighbors`, `time_bounds` and `column_ranges` took a query aggregating over several hops from 76 s to 37 s, and a query whose entities are the values of a column from 128 s to 40 s.
+The built-in DuckDB source took 25 s to 51 s on the same queries.
+A source that declares a request must answer it exactly as the client would: the same rows, and, with `per_seed`, the same order.
+Running the same queries with and without the request declared, and comparing the requests they make, checks that, as [`test_trino_source.py`](../../packages/structured-data-models-client/tests/test_trino_source.py) does.
 
 ## Describe answers
 

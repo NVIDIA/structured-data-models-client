@@ -28,6 +28,9 @@ these packages. The three Python distributions share one version.
   Such a column is now a boolean, its 0 read as false and any other number as true, so `facts.flag = true` is answered as on every other source.
   On such a column `facts.flag = 1` is now refused as comparing a boolean with a number, as it is elsewhere; write `= true`.
   A column declared `INTEGER` is still an integer, whatever it holds.
+- **The Trino example sources answer `neighbors`, `time_bounds` and `column_ranges` themselves.**
+  Each is one Trino query, and each gives exactly the answer the client's in-memory fallback gives, which their tests check by comparing the requests a query makes with and without them declared.
+  The guide to your own source now describes the `neighbors` answer in full and has a section on making a source fast: what each optional request saves, with timings measured on one machine at 10 million rows (a query over several hops from 76 s to 37 s, a query over a column's values from 128 s to 40 s, against 25 s to 51 s on DuckDB).
 - **Messages name the core's hidden tables and keys the same way everywhere.**
   A request's errors and warnings now name a table of a column's values as that column, `values of t.c`, as the query's diagnostics already did, and the query's diagnostics now name a key of several columns by its columns, `t.(a, b)`, as a request's errors already did.
   Before, each showed the internal name.
