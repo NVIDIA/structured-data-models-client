@@ -5,11 +5,11 @@
 //! The validated-query format round-trips through JSON, and unknown fields
 //! and tags are refused.
 
-use sdm_contract::ValidatedQuery;
+use sdm_contract::CheckedQuery;
 use sdm_contract::ops::{ColumnRef, Dtype, Span, Stype};
 use sdm_contract::pql::{
-    Aggregation, ConditionOp, EntityClause, Link, LogicalOp, NamedLink, NodeKind, NodeType,
-    PqlLiteral, PqlNode, ProblemType, QueryMode, TimeUnit, Window,
+    Aggregation, ConditionOp, EntityClause, LogicalOp, NamedLink, NodeKind, NodeType, PqlLiteral,
+    PqlNode, ProblemType, QueryMode, TimeUnit, ValueEntity, Window,
 };
 
 fn span(start: u32, end: u32) -> Option<Span> {
@@ -51,7 +51,7 @@ fn constant(literal: PqlLiteral) -> PqlNode {
 }
 
 /// A query that uses every kind of node and literal.
-fn sample() -> ValidatedQuery {
+fn sample() -> CheckedQuery {
     let window = Window {
         start: None,
         end: 30,
@@ -100,16 +100,6 @@ fn sample() -> ValidatedQuery {
                 },
             )),
             window: Some(window),
-            route: vec![Link {
-                from: ColumnRef {
-                    table: "orders".into(),
-                    column: "user_id".into(),
-                },
-                to: ColumnRef {
-                    table: "users".into(),
-                    column: "user_id".into(),
-                },
-            }],
             time_column: Some(ColumnRef {
                 table: "orders".into(),
                 column: "ts".into(),
@@ -145,7 +135,7 @@ fn sample() -> ValidatedQuery {
             from_like: true,
         },
     );
-    ValidatedQuery {
+    CheckedQuery {
         entity: column("users", "user_id"),
         target: PqlNode {
             range: Some(window),
@@ -173,7 +163,15 @@ fn sample() -> ValidatedQuery {
         mode: QueryMode::Inference,
         evaluate: false,
         explain: true,
-        values: Vec::new(),
+        value_entity: Some(ValueEntity {
+            table: "values".into(),
+            entity: ColumnRef {
+                table: "users".into(),
+                column: "city".into(),
+            },
+            member: Some(column("users", "age")),
+            lifted: vec![],
+        }),
         link: Some(NamedLink {
             from: ColumnRef {
                 table: "orders".into(),
@@ -196,10 +194,7 @@ fn sample() -> ValidatedQuery {
 fn a_validated_query_round_trips() {
     let query = sample();
     let text = serde_json::to_string(&query).unwrap();
-    assert_eq!(
-        serde_json::from_str::<ValidatedQuery>(&text).unwrap(),
-        query
-    );
+    assert_eq!(serde_json::from_str::<CheckedQuery>(&text).unwrap(), query);
 }
 
 #[test]
@@ -211,11 +206,16 @@ fn unknown_fields_and_tags_are_refused() {
     tag["entity"]["kind"]["node"] = "python_object".into();
     let mut literal = good.clone();
     literal["entity_ids"]["kind"]["value"]["kind"]["literal"]["type"] = "decimal".into();
+    let mut route = good.clone();
+    // Format 7's route on an aggregation: the plan holds it now.
+    route["target"]["kind"]["target"]["kind"]["route"] = serde_json::json!([]);
+    let mut values = good.clone();
+    values["values"] = serde_json::json!([]);
     let mut top = good;
     top["rfm_query"] = true.into();
-    for bad in [extra, tag, literal, top] {
+    for bad in [extra, tag, literal, route, values, top] {
         assert!(
-            serde_json::from_value::<ValidatedQuery>(bad.clone()).is_err(),
+            serde_json::from_value::<CheckedQuery>(bad.clone()).is_err(),
             "{bad} was accepted"
         );
     }

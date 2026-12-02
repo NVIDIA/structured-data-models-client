@@ -91,7 +91,7 @@ use sdm_contract::ops::{
 use sdm_contract::ops::{ContextReport, ContextStop};
 use sdm_contract::ops::{Dtype, Stype};
 use sdm_contract::plan::{JoinPath, PathKey, Plan};
-use sdm_contract::pql::{Aggregation, ConditionOp, NodeKind, PqlLiteral, PqlNode, ValidatedQuery};
+use sdm_contract::pql::{Aggregation, CheckedQuery, ConditionOp, NodeKind, PqlLiteral, PqlNode};
 use sdm_contract::{
     ColumnType, CoreError, CoreWarning, Detail, Field, HostFacts, Scalar, Sentence, Unit,
     WarningCode,
@@ -516,7 +516,7 @@ fn column_of(node: &PqlNode) -> Option<&ColumnRef> {
 /// neither prefix, and the entities scored are the call's indices
 /// (`_get_task_table`, a forecast's named entity replaced by the first
 /// index). The query text the payload carries keeps them as written.
-fn asked(query: &ValidatedQuery, plan: &Plan) -> Result<Asked, CoreError> {
+fn asked(query: &CheckedQuery, plan: &Plan) -> Result<Asked, CoreError> {
     if query.problem_type.is_some() || query.num_forecasts != 1 || query.top_k.is_some() {
         return Err(not_yet("problem_type"));
     }
@@ -3330,7 +3330,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     };
     // The tables of a column's values the query was resolved with, each
     // added to the graph with its links (`per-value-entities.md`).
-    let value_tables = validated.values.clone();
+    let value_tables = values::tables(&plan.tables, validated.value_entity.as_ref());
     // A provider reading the core's grouped relations builds each table
     // itself; any other source's rows are read and grouped here.
     let pushdown = frames.is_none() && asker.capabilities()?.grouped_relations;
@@ -6399,10 +6399,6 @@ mod tests {
                 end: 0,
                 unit: TimeUnit::Days,
             }),
-            route: vec![sdm_contract::pql::Link {
-                from: column("orders", "user_id"),
-                to: column("users", "user_id"),
-            }],
             time_column: Some(column("orders", "ts")),
         })
     }
@@ -6533,7 +6529,7 @@ mod lifted {
         query: &str,
         timed: bool,
         lift: fn(&mut Capabilities),
-    ) -> Result<(sdm_contract::pql::ValidatedQuery, sdm_contract::plan::Plan), Vec<String>> {
+    ) -> Result<(sdm_contract::pql::CheckedQuery, sdm_contract::plan::Plan), Vec<String>> {
         let mut profile = Profile::resolve(&ProfileSpec {
             name: ProfileName::Relational,
             model: None,
@@ -6555,7 +6551,7 @@ mod lifted {
         timed: bool,
         rule: Rule,
         lift: fn(&mut Capabilities),
-    ) -> (sdm_contract::pql::ValidatedQuery, sdm_contract::plan::Plan) {
+    ) -> (sdm_contract::pql::CheckedQuery, sdm_contract::plan::Plan) {
         let Code::Pql(code) = rule.entry().code else {
             panic!("{rule:?} is no query diagnostic");
         };

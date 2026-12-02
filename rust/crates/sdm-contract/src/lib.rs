@@ -54,7 +54,7 @@ pub use error::{
     WarningCode,
 };
 pub use facts::HostFacts;
-pub use pql::{VALIDATED_QUERY_VERSION, ValidatedQuery, validated_query_schema_json};
+pub use pql::{CheckedQuery, VALIDATED_QUERY_VERSION, validated_query_schema_json};
 pub use run::{ControlMessage, Step};
 pub use scalar::Scalar;
 pub use types::{ColumnType, Field, Unit};

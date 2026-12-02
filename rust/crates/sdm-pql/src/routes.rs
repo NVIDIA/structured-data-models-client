@@ -26,10 +26,10 @@ pub enum Followed {
 
 /// The routes between a query's tables, as the caller finds them.
 pub trait Routes {
-    /// The links of the route an aggregation of `start` follows to `goal`,
-    /// in the order walked from `start`; none where no route reaches it.
+    /// The last link of the route an aggregation of `start` follows to
+    /// `goal`, the one that reaches it; none where no route reaches it.
     /// And how the link the entity names was used.
-    fn first(&self, start: &str, goal: &str) -> (Option<Vec<Link>>, Followed);
+    fn first(&self, start: &str, goal: &str) -> (Option<Link>, Followed);
 
     /// The shortest route of links followed child to parent from `start`
     /// to `goal`, however long, as the tables it passes; empty where there

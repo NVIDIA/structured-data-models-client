@@ -18,7 +18,7 @@ use sdm_contract::facts::PlatformFacts;
 use sdm_contract::graph::SchemaGraph;
 use sdm_contract::ops::{HeldSchema, ProfileName, ProfileSpec};
 use sdm_contract::pql::{
-    LogicalOp, MAX_JSON_DEPTH, NodeKind, PqlNode, ReadError, ValidatedQuery, read_validated_query,
+    CheckedQuery, LogicalOp, MAX_JSON_DEPTH, NodeKind, PqlNode, ReadError, read_validated_query,
 };
 use sdm_contract::{HostFacts, Scalar, Unit};
 use sdm_core::pql::{on_adapter_stack, resolve};
@@ -169,7 +169,7 @@ fn deepest_queries() -> Vec<String> {
     ]
 }
 
-fn validated(query: &str) -> ValidatedQuery {
+fn validated(query: &str) -> CheckedQuery {
     let profile = Profile::resolve(&ProfileSpec {
         name: ProfileName::Relational,
         model: None,
@@ -218,7 +218,7 @@ fn the_deepest_validated_query_round_trips_and_one_level_deeper_is_refused() {
         // serde_json's own recursion limit.
         assert_eq!(deepest, MAX_JSON_DEPTH);
         let text = serde_json::to_string(deepest_query.as_ref().unwrap()).unwrap();
-        assert!(serde_json::from_str::<ValidatedQuery>(&text).is_err());
+        assert!(serde_json::from_str::<CheckedQuery>(&text).is_err());
 
         // One tree level deeper (a NOT around the deepest target): refused
         // before anything is built.

@@ -34,10 +34,49 @@ use crate::fallback;
 use arrow_row::{OwnedRow, RowConverter, SortField};
 use sdm_contract::data::Relation;
 use sdm_contract::ops::DescribedColumn;
-use sdm_contract::pql::{NamedLink, ValueTable};
+use sdm_contract::plan::QueryTable;
+use sdm_contract::pql::{NamedLink, PqlNode, ValueEntity};
 use sdm_engine::random::hash;
 
 use sdm_contract::names::{self, VALUE_FIRST as FIRST, VALUE_ROWS as ROWS};
+
+/// A table of a column's values as a run builds it: its definition, the
+/// plan's, and, for the one the query predicts for, what the query reads of
+/// the rows of its column's table.
+#[derive(Debug, Clone)]
+pub(super) struct ValueTable {
+    pub name: String,
+    /// The key: the values, under the name of the column holding them.
+    pub key: String,
+    /// The columns linked to the table, the referenced column last.
+    pub columns: Vec<ColumnRef>,
+    /// The entity's column, where the query predicts for each value.
+    pub entity: Option<ColumnRef>,
+    /// The member part of the entity filter, over the entity's table.
+    pub member: Option<PqlNode>,
+    /// The member columns a condition mixing both parts read at the
+    /// value's level.
+    pub lifted: Vec<ColumnRef>,
+}
+
+/// The tables of values a run adds to its graph: the plan's `tables`, the
+/// one the query predicts for (`entity`) with what the query reads of it.
+pub(super) fn tables(tables: &[QueryTable], entity: Option<&ValueEntity>) -> Vec<ValueTable> {
+    tables
+        .iter()
+        .map(|t| {
+            let read = entity.filter(|e| e.table == t.name);
+            ValueTable {
+                name: t.name.clone(),
+                key: t.key.clone(),
+                columns: t.columns.clone(),
+                entity: t.entity.clone(),
+                member: read.and_then(|e| e.member.clone()),
+                lifted: read.map(|e| e.lifted.clone()).unwrap_or_default(),
+            }
+        })
+        .collect()
+}
 
 /// `error`, about the entity table `name`, naming the table whose rows are
 /// the members of a table of values, and their time column, in place of

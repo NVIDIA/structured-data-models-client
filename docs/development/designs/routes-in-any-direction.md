@@ -25,6 +25,7 @@ No public API change in Python or Java.
 
 1. **A route is a list of steps**, each a link followed up (child to parent) or down (parent to child), read from the aggregated table to the entity's.
    The validated query carries the steps in place of `target_side` and `entity_side`; the internal validated-query format and contract versions bump.
+   Since the internal format's version 8 the query's plan (`rust/crates/sdm-plan`) carries the steps, and the checked query does not.
 2. **Kinds**, searched in this order, stopping at the first kind that has a route, so a schema with an upward route lists, warns and validates as it does now:
    1. Up only.
    2. Down only (the entity's table is a child of the aggregated one).

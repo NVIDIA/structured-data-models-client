@@ -9,6 +9,10 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **The path each aggregation follows is worked out once.**
+  Which links an aggregation's rows follow to the entity, and which tables of a column's values a query uses, are now found in one place, right after the query is read and before it is checked against the model.
+  Validating a query, checking what the model is asked and gathering labels all read that one answer, where before each step found it again.
+  Nothing a caller sees changes: the same queries are accepted and refused with the same messages, the same warnings are given, and the same data is read.
 - **A refused query says what to ask instead, and never to train a new model.**
   The refusals of queries this client cannot answer no longer end in "train a new model", which no caller of a pretrained model can do.
   Where a refusal did not already say what to ask instead, it now ends with one plain sentence that does, for example "Compare text with = or IN." for text compared by order, or "Use the relational model, which ranks foreign keys." for a model that does not rank them.

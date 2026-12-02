@@ -33,8 +33,8 @@ use sdm_contract::ops::{
 };
 use sdm_contract::plan::{EntityPlan, Followed, JoinPath, Plan};
 use sdm_contract::pql::{
-    Aggregation, ConditionOp, EntityClause, Link, LogicalOp, NamedLink, NodeKind, NodeType,
-    PqlLiteral, PqlNode, ProblemType, QueryMode, TimeUnit, ValidatedQuery, ValueTable, Window,
+    Aggregation, CheckedQuery, ConditionOp, EntityClause, LogicalOp, NamedLink, NodeKind, NodeType,
+    PqlLiteral, PqlNode, ProblemType, QueryMode, TimeUnit, ValueEntity, Window,
 };
 use sdm_contract::{
     CoreError, CoreWarning, Detail, HostFacts, Scalar, Sentence, Unit, WarningCode,
@@ -58,7 +58,7 @@ pub struct Validation {
     /// Errors first, then warnings, each in the order PQL gave them.
     pub diagnostics: Vec<PqlDiagnostic>,
     /// The query, when it has no errors.
-    pub query: Option<ValidatedQuery>,
+    pub query: Option<CheckedQuery>,
     /// The query, when it has no errors, written back as the reference's
     /// `ValidatedPredictiveQuery.to_string` writes it.
     pub text: Option<String>,
@@ -330,7 +330,7 @@ fn resolve_here(
             ));
         }
     };
-    let query = validated_query(&validated).map_err(halted)?;
+    let query = checked_query(&validated).map_err(halted)?;
     let mut found = diagnostics(&validated.validation_response);
     // The plan, made before the capabilities are checked, which read the
     // tables its paths pass.
@@ -844,7 +844,7 @@ fn span(span: Option<parser::Span>) -> Option<Span> {
 /// Each aggregation of `query` joined to another table, as (the
 /// aggregated table, the table it is joined to), in the order the query
 /// names them, outer first: what the plan finds a path for.
-fn aggregations(query: &ValidatedQuery) -> Vec<(String, String)> {
+fn aggregations(query: &CheckedQuery) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
     for part in [
         Some(&query.entity),
@@ -988,12 +988,12 @@ fn diagnostics(response: &parser::ValidationResponse) -> Vec<PqlDiagnostic> {
     errors.chain(warnings).collect()
 }
 
-// --- The validated query -----------------------------------------------------
+// --- The checked query -------------------------------------------------------
 
-fn validated_query(validated: &parser::ValidatedQuery) -> Result<ValidatedQuery, CoreError> {
+fn checked_query(validated: &parser::ValidatedQuery) -> Result<CheckedQuery, CoreError> {
     let q = &validated.query;
     let optional = |n: &Option<NodeRef>| n.as_ref().map(node).transpose();
-    Ok(ValidatedQuery {
+    Ok(CheckedQuery {
         entity: node(&q.entity_ast)?,
         target: node(&q.target_ast)?,
         assuming: optional(&q.whatif_ast)?,
@@ -1021,22 +1021,27 @@ fn validated_query(validated: &parser::ValidatedQuery) -> Result<ValidatedQuery,
         },
         evaluate: q.evaluate,
         explain: q.explain,
-        values: validated
+        value_entity: validated
             .values
             .iter()
-            .map(value_table)
-            .collect::<Result<_, _>>()?,
+            .find(|t| t.entity.is_some())
+            .map(value_entity)
+            .transpose()?,
         link: validated.link.as_deref().map(named_link).transpose()?,
     })
 }
 
-/// A table of a column's values, in the validated-query format.
-fn value_table(table: &parser::validator::values::ValueTable) -> Result<ValueTable, CoreError> {
-    Ok(ValueTable {
-        name: table.name.clone(),
-        key: table.key.clone(),
-        columns: table.columns.iter().map(column_ref).collect(),
-        entity: table.entity.as_ref().map(column_ref),
+/// The table of a column's values the query predicts for, in the
+/// checked-query format: what the query reads of it, its definition being
+/// the plan's.
+fn value_entity(table: &parser::validator::values::ValueTable) -> Result<ValueEntity, CoreError> {
+    Ok(ValueEntity {
+        table: table.name.clone(),
+        entity: table
+            .entity
+            .as_ref()
+            .map(column_ref)
+            .ok_or_else(|| internal("a table of values predicted for names no column"))?,
         member: table.member.as_ref().map(node).transpose()?,
         lifted: table.lifted.iter().map(column_ref).collect(),
     })
@@ -1052,32 +1057,21 @@ fn named_link(named: &parser::validator::links::NamedLink) -> Result<NamedLink, 
     })
 }
 
-/// A validator's link, in the validated-query format.
-fn link(link: &parser::schema::Link) -> Link {
-    Link {
-        from: column_ref(&link.from),
-        to: column_ref(&link.to),
-    }
-}
-
 /// The routes the validator asks for, as the planner finds them.
 struct PlannedRoutes<'p>(&'p sdm_plan::Planner);
 
 impl parser::Routes for PlannedRoutes<'_> {
-    fn first(
-        &self,
-        start: &str,
-        goal: &str,
-    ) -> (Option<Vec<parser::schema::Link>>, parser::Followed) {
+    fn first(&self, start: &str, goal: &str) -> (Option<parser::schema::Link>, parser::Followed) {
         let (path, followed) = self.0.first(start, goal);
-        let links = path.map(|p| p.links().filter_map(|l| parser_link(l).ok()).collect());
+        // The planner's links are of one column, as the graph it searched.
+        let last = path.and_then(|p| p.links().last().and_then(|l| parser_link(l).ok()));
         let followed = match followed {
             Followed::Unnamed => parser::Followed::Unnamed,
             Followed::Named => parser::Followed::Named,
             Followed::NotUsed => parser::Followed::NotUsed,
             Followed::NotFollowed => parser::Followed::NotFollowed,
         };
-        (links, followed)
+        (last, followed)
     }
 
     fn up_path(&self, start: &str, goal: &str) -> Vec<String> {
@@ -1216,7 +1210,6 @@ fn node(n: &NodeRef) -> Result<PqlNode, CoreError> {
             target,
             aggr,
             aggr_time_range,
-            route,
             time_col,
         } => NodeKind::Aggregation {
             aggregation: aggregation(*aggr),
@@ -1225,7 +1218,6 @@ fn node(n: &NodeRef) -> Result<PqlNode, CoreError> {
                 .as_ref()
                 .map(|r| window(&r.borrow()))
                 .transpose()?,
-            route: route.iter().map(link).collect(),
             time_column: time_col.as_ref().map(column_ref),
         },
         Kind::Join {
@@ -1309,7 +1301,7 @@ fn through_join(node: &PqlNode) -> &PqlNode {
 
 /// What `query` needs of a model, read off the validated query.
 /// `paths`, the plan's, are the paths its aggregations follow.
-pub fn features(query: &ValidatedQuery, paths: &[JoinPath], schema: &SchemaGraph) -> QueryFeatures {
+pub fn features(query: &CheckedQuery, paths: &[JoinPath], schema: &SchemaGraph) -> QueryFeatures {
     let parts = [
         Some(&query.entity),
         Some(&query.target),
@@ -1340,11 +1332,10 @@ pub fn features(query: &ValidatedQuery, paths: &[JoinPath], schema: &SchemaGraph
     // A table of a column's values stands for the table holding the column.
     let entity_table = match &entity_column.kind {
         NodeKind::Column { column } => query
-            .values
-            .iter()
-            .find(|v| v.name == column.table)
-            .and_then(|v| v.entity.as_ref())
-            .map_or_else(|| column.table.clone(), |held| held.table.clone()),
+            .value_entity
+            .as_ref()
+            .filter(|v| v.table == column.table)
+            .map_or_else(|| column.table.clone(), |v| v.entity.table.clone()),
         _ => String::new(),
     };
     let target = through_join(&query.target);

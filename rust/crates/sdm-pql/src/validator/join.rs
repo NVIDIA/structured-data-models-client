@@ -133,7 +133,7 @@ impl<'a> JoinValidator<'a> {
         Some(ast::to_string(&query.target_ast).replacen(&target_column, &filtered, 1))
     }
 
-    /// The links of the route an aggregation of `fkey_table` follows to
+    /// The last link of the route an aggregation of `fkey_table` follows to
     /// `pkey_table` ([`Routes::first`]), which a run may replace by another
     /// as short where the data decides; with none, the error `_find_keys`
     /// reports, or, where the entity names a link, an error naming the
@@ -143,7 +143,7 @@ impl<'a> JoinValidator<'a> {
         node: &NodeRef,
         fkey_table: &str,
         pkey_table: &str,
-    ) -> (Option<Vec<Link>>, ValidationResponse) {
+    ) -> (Option<Link>, ValidationResponse) {
         let (route, followed) = self.routes.first(fkey_table, pkey_table);
         match route {
             Some(route) => (Some(route), ValidationResponse::default()),
@@ -460,15 +460,9 @@ impl<'a> JoinValidator<'a> {
                 if !response.ok() {
                     return Ok((node.clone(), response));
                 }
-                let route = route
-                    .ok_or_else(|| JoinFailure("an aggregation joined by no route".to_string()))?;
                 let last = route
-                    .last()
-                    .map(|link| link.from.clone())
-                    .ok_or_else(|| JoinFailure("an aggregation joined by no link".to_string()))?;
-                if let Kind::Aggregation { route: slot, .. } = &mut node.borrow_mut().kind {
-                    *slot = route;
-                }
+                    .map(|link| link.from)
+                    .ok_or_else(|| JoinFailure("an aggregation joined by no route".to_string()))?;
                 let lhs_pkey = self
                     .schema
                     .table(source_table)

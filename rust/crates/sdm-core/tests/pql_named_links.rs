@@ -155,19 +155,37 @@ fn entity(validation: &Validation) -> ColumnRef {
 
 /// The links, `table.column`, of the target's aggregation's route.
 fn followed(validation: &Validation) -> Vec<String> {
-    fn find(node: &PqlNode) -> Option<Vec<String>> {
+    /// The aggregated table and the table it is joined to.
+    fn find(node: &PqlNode) -> Option<(String, String)> {
         match &node.kind {
-            NodeKind::Aggregation { route, .. } => Some(
-                route
-                    .iter()
-                    .map(|l| format!("{}.{}", l.from.table, l.from.column))
-                    .collect(),
-            ),
-            NodeKind::Join { target, .. } => find(target),
+            NodeKind::Join {
+                target, lhs_key, ..
+            } => match &target.kind {
+                NodeKind::Aggregation { target, .. } => {
+                    let column = match &target.kind {
+                        NodeKind::Filter { target, .. } => target,
+                        _ => target,
+                    };
+                    match &column.kind {
+                        NodeKind::Column { column } => {
+                            Some((column.table.clone(), lhs_key.table.clone()))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => find(target),
+            },
             _ => None,
         }
     }
-    find(&validation.query.as_ref().unwrap().target).expect("the target aggregates")
+    let (start, goal) =
+        find(&validation.query.as_ref().unwrap().target).expect("the target aggregates");
+    plan(validation)
+        .path(&start, &goal)
+        .expect("a path to the joined table")
+        .links()
+        .map(|l| format!("{}.{}", l.child, l.child_columns.join(", ")))
+        .collect()
 }
 
 fn offered(validation: &Validation) -> Vec<Vec<String>> {

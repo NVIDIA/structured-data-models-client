@@ -19,7 +19,7 @@ use crate::escapes::unescape;
 use crate::literal::{Literal, read_float};
 use crate::names;
 use crate::pyint::PyInt;
-use crate::schema::{ColumnKey, Link};
+use crate::schema::ColumnKey;
 use crate::types::{AggregationType, BoolOp, Dtype, Op, RelOp, StrOp, Stype};
 
 pub type NodeRef = Rc<RefCell<Node>>;
@@ -243,11 +243,6 @@ pub enum Kind {
         target: NodeRef,
         aggr: AggregationType,
         aggr_time_range: Option<DorRef>,
-        /// The links the aggregated rows follow to the table the
-        /// aggregation is joined to, in the order walked from the
-        /// aggregated table, each up or down (`routes-in-any-direction.md`);
-        /// empty until joined.
-        route: Vec<Link>,
         time_col: Option<ColumnKey>,
     },
     Join {
@@ -500,7 +495,6 @@ pub fn aggregation(
             target,
             aggr,
             aggr_time_range,
-            route: Vec::new(),
             time_col: None,
         },
     ))

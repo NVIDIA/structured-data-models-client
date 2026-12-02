@@ -115,13 +115,13 @@ fn schema() -> SchemaDefinition {
 struct OneLink<'a>(&'a SchemaDefinition);
 
 impl Routes for OneLink<'_> {
-    fn first(&self, start: &str, goal: &str) -> (Option<Vec<Link>>, Followed) {
+    fn first(&self, start: &str, goal: &str) -> (Option<Link>, Followed) {
         let link = self
             .0
             .links
             .iter()
             .find(|l| l.from.table_name == start && l.to.table_name == goal);
-        (link.map(|l| vec![l.clone()]), Followed::Unnamed)
+        (link.cloned(), Followed::Unnamed)
     }
 
     fn up_path(&self, _: &str, _: &str) -> Vec<String> {

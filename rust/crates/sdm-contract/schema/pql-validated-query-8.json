@@ -1,7 +1,7 @@
 {
-  "$id": "sdm-pql-validated-query/7",
+  "$id": "sdm-pql-validated-query/8",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "ValidatedQuery",
+  "title": "CheckedQuery",
   "description": "A query PQL accepted.",
   "type": "object",
   "properties": {
@@ -73,15 +73,19 @@
       "description": "The query started with `EXPLAIN`.",
       "type": "boolean"
     },
-    "values": {
-      "description": "The tables of a column's values the query was resolved with\n(`per-value-entities.md`): one where it predicts for each value of\na column that is neither a key nor a link, its entity that table's\nkey; one for each link to a column that is not its table's key.\nEach is added to the request's graph; none is a table of the\ncaller's.",
-      "type": "array",
-      "items": {
-        "$ref": "#/$defs/ValueTable"
-      }
+    "value_entity": {
+      "description": "Where the query predicts for each value of a column that is neither\na key nor a link (`per-value-entities.md`): the table of its values\nthe entity is the key of, and what the query reads of its rows. The\ntable is defined in the query's plan.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ValueEntity"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "link": {
-      "description": "The link the entity names (`ambiguous-links.md`): for\n`FOR EACH T.c`, where `c` is a single-column foreign key, the link\nfrom `T.c` to the key it refers to. `entity` is then that key, and\neach aggregation reaching its table follows a route up to `T`, then\nthis link, as its `route` holds.",
+      "description": "The link the entity names (`ambiguous-links.md`): for\n`FOR EACH T.c`, where `c` is a single-column foreign key, the link\nfrom `T.c` to the key it refers to. `entity` is then that key, and\neach aggregation reaching its table follows a path up to `T`, then\nthis link, as the query's plan holds it.",
       "anyOf": [
         {
           "$ref": "#/$defs/NamedLink"
@@ -104,7 +108,7 @@
   ],
   "$defs": {
     "PqlNode": {
-      "description": "One node of a validated query.",
+      "description": "One node of a checked query.",
       "type": "object",
       "properties": {
         "dtype": {
@@ -448,13 +452,6 @@
                 }
               ]
             },
-            "route": {
-              "description": "The links the aggregated rows follow to the entity's table, in\nthe order walked from the aggregated table: each walked up,\nwhere it leaves the table reached, or down, where it arrives at\nit (`routes-in-any-direction.md`). Empty where the aggregation\nis not joined.",
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/Link"
-              }
-            },
             "time_column": {
               "description": "The time column of the aggregated table, for a windowed\naggregation.",
               "anyOf": [
@@ -475,8 +472,7 @@
           "required": [
             "node",
             "aggregation",
-            "target",
-            "route"
+            "target"
           ]
         },
         {
@@ -701,23 +697,6 @@
         "list_distinct"
       ]
     },
-    "Link": {
-      "description": "One foreign key followed from a child table up to its parent: `from`, a\ncolumn of the child, holds values of the parent's primary key `to`.",
-      "type": "object",
-      "properties": {
-        "from": {
-          "$ref": "#/$defs/ColumnRef"
-        },
-        "to": {
-          "$ref": "#/$defs/ColumnRef"
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "from",
-        "to"
-      ]
-    },
     "ProblemType": {
       "type": "string",
       "enum": [
@@ -741,34 +720,17 @@
         "inference"
       ]
     },
-    "ValueTable": {
-      "description": "A table of the distinct non-null values of the columns linked to it,\nkeyed by the value.",
+    "ValueEntity": {
+      "description": "The table of a column's values a query predicts for, and the rows of\nthe column's table that count toward each value.",
       "type": "object",
       "properties": {
-        "name": {
+        "table": {
+          "description": "The table of values, by its name in the query's plan.",
           "type": "string"
-        },
-        "key": {
-          "description": "The key: the values, under the name of the column holding them.",
-          "type": "string"
-        },
-        "columns": {
-          "description": "The columns linked to the table, each of whose distinct values is a\nrow of it: the entity's column alone, or both ends of a link to a\ncolumn that is not unique, the referenced end last. The last\ncolumn's rows are the members its size feature counts.",
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/ColumnRef"
-          }
         },
         "entity": {
-          "description": "The entity's column, where the query predicts for each value.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ColumnRef"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "description": "The column whose values the query predicts for.",
+          "$ref": "#/$defs/ColumnRef"
         },
         "member": {
           "description": "The member part of the entity filter, over the entity's table:\nwhich of its rows count toward a value.",
@@ -791,9 +753,8 @@
       },
       "additionalProperties": false,
       "required": [
-        "name",
-        "key",
-        "columns"
+        "table",
+        "entity"
       ]
     },
     "NamedLink": {

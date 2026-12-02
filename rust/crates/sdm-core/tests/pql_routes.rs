@@ -82,16 +82,27 @@ fn read(keys: usize, plain: bool) -> Validation {
     .unwrap()
 }
 
-/// The links the validated query's aggregation follows.
+/// The links the checked query's aggregation follows: the plan's path from
+/// the aggregated table to the table it is joined to.
 fn followed(validation: &Validation) -> Vec<String> {
     let query = validation.query.as_ref().expect("the query is accepted");
-    let NodeKind::Join { target, .. } = &query.target.kind else {
+    let NodeKind::Join {
+        target, lhs_key, ..
+    } = &query.target.kind
+    else {
         panic!("the target is not joined: {:?}", query.target.kind);
     };
-    let NodeKind::Aggregation { route, .. } = &target.kind else {
+    let NodeKind::Aggregation { target, .. } = &target.kind else {
         panic!("the join holds no aggregation");
     };
-    route.iter().map(|l| l.from.column.clone()).collect()
+    let NodeKind::Column { column } = &target.kind else {
+        panic!("the aggregation is not of a column");
+    };
+    let plan = validation.plan.as_ref().expect("planned");
+    let path = plan
+        .path(&column.table, &lhs_key.table)
+        .expect("a path to the joined table");
+    path.links().map(|l| l.child_columns.join(", ")).collect()
 }
 
 /// The columns of each route offered, in order.
