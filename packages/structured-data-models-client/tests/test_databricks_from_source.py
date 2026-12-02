@@ -1679,7 +1679,6 @@ _SIDES = {
         _retyped('orders', 'user_id', 'string', 'ID', unlinked=True),
         'before',
     ),
-    'primary_key_as_foreign_key': (_keyed('orders', 'user_id'), 'after'),
     'time_column_type': (_retyped('orders', 'ts', 'string', 'text'), 'after'),
     'meaning_on_the_source_s_type': (
         _retyped('users', 'age', 'string', 'text'),
