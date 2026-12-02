@@ -5286,15 +5286,23 @@ struct Labelling<'a> {
     examples: &'a sample::Examples,
 }
 
-/// One aggregated table's rows read for the examples: the rows, the
-/// example each is for, and its time; and, along a route through a shared
-/// parent, the examples whose entity reaches no row of the parent, which
-/// get no label.
+/// One aggregated table's rows read for the examples: the rows some
+/// example's window holds, each once, in the order read, and which of
+/// them each example's windows draw on; and, along a route through a
+/// shared parent, the examples whose entity reaches no row of the parent,
+/// which get no label.
 struct Fetched {
     rows: RecordBatch,
-    batch: Vec<usize>,
-    times: Vec<Option<i64>>,
+    groups: labels::Groups,
     unreached: Vec<usize>,
+}
+
+/// The rows of an aggregated table one read returns: each row, the seed it
+/// was read for, and its time.
+pub(crate) struct Read {
+    pub(crate) rows: RecordBatch,
+    pub(crate) seed: Vec<usize>,
+    pub(crate) times: Vec<Option<i64>>,
 }
 
 impl Labelling<'_> {
@@ -5437,14 +5445,14 @@ fn temporal_target(
 
 /// `fetch`'s rows: each example's rows of the aggregated table its route
 /// leads up to the example's entity (`keys`, one per example), after its
-/// `starts` (where the window has a start) and not after its `ends`, each row with its example's
-/// position ([`fetch_down`]). Along a route that meets the entity's rows
-/// at a shared parent, each entity is first followed up to the parent's
-/// key ([`climb`]), once for each distinct entity; the rows are read down
-/// from each distinct parent key once for each window, and each parent's
-/// rows given to every example of an entity under it. An example whose
-/// entity reaches no row of the parent, by a null or a dangling key, reads
-/// nothing and is left unlabelled.
+/// `starts` (where the window has a start) and not after its `ends`.
+/// Each entity is first followed along the route ([`walk`]), once for
+/// each distinct entity; the rows are read from each distinct key once
+/// over the widest window of its examples, and each row is held once,
+/// with the examples whose windows draw on it ([`labels::Groups`]), never
+/// copied for each. An example whose entity reaches no row of a shared
+/// parent, by a null or a dangling key, reads nothing and is left
+/// unlabelled.
 async fn fetch_rows(
     asker: &Asker,
     times: &Times,
@@ -5470,36 +5478,35 @@ async fn fetch_rows(
             examples_of_group[group].extend(examples);
         }
     }
-    let mut seed_examples: Vec<Vec<usize>> = vec![Vec::new(); walked.keys.len()];
+    let mut groups_of_key: Vec<Vec<usize>> = vec![Vec::new(); walked.keys.len()];
     for &(group, key) in &walked.pairs {
-        seed_examples[key].extend(&examples_of_group[group]);
+        if !examples_of_group[group].is_empty() {
+            groups_of_key[key].push(group);
+        }
     }
     let mut seeds = Vec::new();
     let mut seed_starts = Vec::new();
     let mut seed_ends = Vec::new();
-    let mut kept: Vec<&Vec<usize>> = Vec::new();
-    for (key, examples) in seed_examples.iter().enumerate() {
-        if examples.is_empty() {
+    let mut seed_groups: Vec<Vec<usize>> = Vec::new();
+    for (key, groups) in groups_of_key.into_iter().enumerate() {
+        if groups.is_empty() {
             continue;
         }
         seeds.push(key);
+        let examples = || groups.iter().flat_map(|&g| &examples_of_group[g]);
         if let Some(starts) = &starts {
-            seed_starts.push(
-                examples
-                    .iter()
-                    .map(|&e| starts[e])
-                    .min()
-                    .unwrap_or(i64::MIN),
-            );
+            seed_starts.push(examples().map(|&e| starts[e]).min().unwrap_or(i64::MIN));
         }
-        seed_ends.push(examples.iter().map(|&e| ends[e]).max().unwrap_or(i64::MIN));
-        kept.push(examples);
+        seed_ends.push(examples().map(|&e| ends[e]).max().unwrap_or(i64::MIN));
+        seed_groups.push(groups);
     }
     let mut unreached: Vec<usize> = Vec::new();
+    let mut group_of_example: Vec<Option<usize>> = vec![None; of_example.len()];
     for (example, entity) in of_example.iter().enumerate() {
         if entity.is_none_or(|e| walked.unreached[e]) {
             unreached.push(example);
         }
+        group_of_example[example] = entity.and_then(|e| walked.group_of[e]);
     }
     let read = windowed_rows(
         asker,
@@ -5510,26 +5517,39 @@ async fn fetch_rows(
         seed_ends,
     )
     .await?;
-    // Each row read, for each example of its seed whose own window holds it.
-    let mut rows = Vec::new();
-    let mut batch = Vec::new();
-    for (row, &seed) in read.batch.iter().enumerate() {
-        let Some(at) = read.times[row] else {
-            continue;
-        };
-        for &example in kept[seed] {
-            let after = starts.as_ref().is_none_or(|starts| at > starts[example]);
-            if after && at <= ends[example] {
-                rows.push(row);
-                batch.push(example);
-            }
-        }
-    }
-    let kept = take_batch(&read.rows, &rows)?;
+    let bounds = labels::Bounds {
+        starts: starts.as_deref(),
+        ends: &ends,
+    };
+    // The rows some example's window holds, each once, in the order read.
+    let timed: Vec<usize> = (0..read.times.len())
+        .filter(|&row| read.times[row].is_some())
+        .collect();
+    let held = |rows: &[usize]| -> Result<labels::Groups, CoreError> {
+        labels::Groups::new(
+            &rows
+                .iter()
+                .map(|&r| read.times[r].unwrap_or(i64::MIN))
+                .collect::<Vec<_>>(),
+            &rows.iter().map(|&r| read.seed[r]).collect::<Vec<_>>(),
+            &seed_groups,
+            &group_of_example,
+            walked.groups,
+        )
+    };
+    let used = held(&timed)?.used(bounds)?;
+    let kept: Vec<usize> = timed
+        .iter()
+        .zip(&used)
+        .filter(|(_, used)| **used)
+        .map(|(&row, _)| row)
+        .collect();
+    let groups = held(&kept)?;
+    let rows = take_batch(&read.rows, &kept)?;
+    drop(read);
     Ok(Fetched {
-        times: rows.iter().map(|&row| read.times[row]).collect(),
-        rows: with_linked(asker, times, fetch, kept).await?,
-        batch,
+        rows: with_linked(asker, times, fetch, rows).await?,
+        groups,
         unreached,
     })
 }
@@ -5825,7 +5845,7 @@ async fn windowed_rows(
     keys: ArrayRef,
     starts: Option<Vec<i64>>,
     ends: Vec<i64>,
-) -> Result<Fetched, CoreError> {
+) -> Result<Read, CoreError> {
     if let Some(frames) = &times.frames {
         return frames.fetch(fetch, &keys, starts.as_deref(), &ends);
     }
@@ -5863,9 +5883,8 @@ async fn windowed_rows(
             .await?,
         )?,
     )?;
-    Ok(Fetched {
-        unreached: Vec::new(),
-        batch: batches(&rows, seeds_asked)?,
+    Ok(Read {
+        seed: batches(&rows, seeds_asked)?,
         times: times_ns(named(&rows, &time_column)?, &time_column)?,
         rows,
     })
@@ -5936,14 +5955,17 @@ fn aggregate(
         None => None,
         Some(filter) => Some(labels::truth(&row_condition(filter, &fetched.rows)?)?.values),
     };
-    let mut aggregated = labels::aggregate_kept(
+    if fetched.groups.examples() != examples {
+        return Err(internal(
+            "an aggregation's rows were read for other examples",
+        ));
+    }
+    let mut aggregated = labels::fold(
         windowed
             .aggregation
             .ok_or_else(|| internal("a link target reached scalar aggregation"))?,
-        examples,
-        &fetched.batch,
+        &fetched.groups,
         &values,
-        &fetched.times,
         labels::Bounds {
             starts: starts.as_deref(),
             ends: &ends,
@@ -6124,11 +6146,12 @@ fn label_examples(
             .transpose()?;
         let starts = shifted_start(&examples.anchors, window.start, "anchor_time")?;
         let ends = shifted(&examples.anchors, window.end, "anchor_time")?;
+        if rows.groups.examples() != examples.index.len() {
+            return Err(internal("link target rows were read for other examples"));
+        }
         let linked = sdm_engine::frame_labels::distinct_identifiers(
-            examples.index.len(),
-            &rows.batch,
+            &rows.groups,
             values,
-            &rows.times,
             labels::Bounds {
                 starts: starts.as_deref(),
                 ends: &ends,

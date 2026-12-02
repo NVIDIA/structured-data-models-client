@@ -146,7 +146,7 @@ impl FrameGraph {
         keys: &ArrayRef,
         starts: Option<&[i64]>,
         ends: &[i64],
-    ) -> Result<Fetched, CoreError> {
+    ) -> Result<Read, CoreError> {
         let seconds = |at: i64| i128::from(at.div_euclid(1_000_000_000));
         let windows = ends
             .iter()
@@ -174,11 +174,10 @@ impl FrameGraph {
             .time_column
             .as_deref()
             .ok_or_else(|| internal("temporal frame has no time column"))?;
-        Ok(Fetched {
+        Ok(Read {
             times: times_ns(named(&selected.rows, time)?, time)?,
             rows: selected.rows,
-            batch: selected.batch,
-            unreached: Vec::new(),
+            seed: selected.batch,
         })
     }
     /// How many of `table`'s rows there are, and how many hold `column`.

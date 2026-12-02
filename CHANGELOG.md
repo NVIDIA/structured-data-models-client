@@ -9,6 +9,10 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **Gathering labels no longer copies a row for each example that takes it.**
+  A row of the aggregated table that several examples' windows hold, such as a fact of a country many examples predict for, or every past fact under a window open to the past, was copied once for each of those examples before the labels were added up.
+  Each row is now held once, sorted by time for each entity or shared parent, and each example's window is found in it by its two ends, so memory grows with the rows read rather than with the rows times the examples.
+  A float sum still adds its rows in the order they were read, so every label is the same to the last bit, and so are requests and warnings.
 - **Labels through a shared parent hold each parent's keys once.**
   For a route through a shared parent, such as `facts -> accounts -> branches <- cards` with `FOR EACH cards.card_id`, gathering labels kept one entry for every card and every account under its branch.
   It now keeps the accounts once for each branch, which the cards of that branch share, so this part of the work grows with the accounts, not with the cards times the accounts.
