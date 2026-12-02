@@ -22,6 +22,7 @@ import warnings
 from collections.abc import Iterator
 from typing import Any
 
+import pandas as pd
 import pyarrow as pa
 import pytest
 from context_scenarios import (
@@ -152,6 +153,54 @@ def test_a_key_set_past_the_key_limit_reaches_the_source_in_lookups_of_it(
     assert len(parts.lookup_keys) > len(whole.lookup_keys)
     # Answered in parts, a lookup is answered as one.
     assert split.payloads == single.payloads
+
+
+def test_text_keys_are_answered_since_the_source_declares_its_text_order(
+    url: str, shop: str
+) -> None:
+    """The source answers lookup and sample_entities, which compare text,
+    so it declares how Trino orders text; without that, a text key was
+    refused as UNSUPPORTED_REQUEST before anything was read."""
+    source = _Recording(url, CATALOG, shop)
+    people, visits = (f'{CATALOG}.{shop}."{t}"' for t in ('people', 'visits'))
+    try:
+        source._run(f'CREATE TABLE {people} (pid VARCHAR, age BIGINT)')
+        source._run(
+            f'CREATE TABLE {visits} '
+            '(vid BIGINT, pid VARCHAR, spent DOUBLE, at TIMESTAMP(6))'
+        )
+        source._run(
+            f'INSERT INTO {people} VALUES '
+            + ', '.join(f"('p{i:02d}', {20 + i})" for i in range(30))
+        )
+        source._run(
+            f'INSERT INTO {visits} VALUES '
+            + ', '.join(
+                f"({i}, 'p{i % 30:02d}', {i % 7}.5, "
+                f"TIMESTAMP '2024-01-01 00:00:00' + INTERVAL '{i % 120}' DAY)"
+                for i in range(600)
+            )
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            schema = Schema.from_source(
+                source,
+                {'people': 'people', 'visits': 'visits'},
+                primary_keys={'people': 'pid', 'visits': 'vid'},
+                time_columns={'visits': 'at'},
+                relationships=[Relationship('visits', 'pid', 'people', 'pid')],
+            )
+            request = PredictiveQuery(
+                'PREDICT SUM(visits.spent, 0, 30, days) FOR EACH people.pid',
+                schema,
+            ).materialize(
+                indices=['p01', 'p02'], anchor_time=pd.Timestamp('2024-04-01')
+            )
+        assert request.context_report.status == 'available'
+        assert source.lookup_keys, 'text seeds reach the source'
+    finally:
+        source._run(f'DROP TABLE IF EXISTS {people}')
+        source._run(f'DROP TABLE IF EXISTS {visits}')
 
 
 def test_a_count_and_a_preview_answer_as_a_scan_does(

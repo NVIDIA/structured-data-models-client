@@ -136,6 +136,10 @@ these packages. The three Python distributions share one version.
 
 ### Fixed
 
+- **The Trino example sources declare how Trino orders text.**
+  The Python and Java Trino examples answer `lookup` and `sample_entities` themselves and did not declare `fallback_text_order`, so a table keyed by text or a UUID, or a time stored as text, was refused with `UNSUPPORTED_REQUEST`.
+  They now declare `BINARY_UTF8`, the order Trino compares text in, and the guide to your own source says that any source answering a request that compares text must declare its order, and why.
+
 - **A filter on a time column held as text.**
   `WHERE facts.at > 2024-02-01`, where `facts.at` is the time column and holds its dates as text (as SQLite holds every date), was refused: "facts.at has type string but constant 2024-02-01 has type time".
   The query check now reads a text column that means a time as a time, as every read of its values already does, so the filter is answered.

@@ -157,6 +157,9 @@ public final class TrinoSource implements Source {
             .maxKeysPerRequest(maxKeysPerRequest)
             // The client answers every other request from scans, within these limits.
             .fallback(10_000_000, 1L << 31)
+            // Trino compares VARCHAR by its UTF-8 bytes, with no collation, as the fallback does; a
+            // source that answers a request comparing text (here lookup and sample_entities) says so.
+            .fallbackTextOrder(Capabilities.TextOrder.BINARY_UTF8)
             .namespace(List.of(catalog, schema))
             .build();
   }

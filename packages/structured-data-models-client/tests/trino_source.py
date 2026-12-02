@@ -77,6 +77,7 @@ from sdm_client.provider import (
     Relation,
     SampleEntities,
     Scan,
+    TextOrder,
     TimeRange,
     Unusable,
     Value,
@@ -142,6 +143,10 @@ class TrinoSource(Source):
             # The client answers every other request from scans, within
             # these limits.
             fallback=Fallback(max_rows=10_000_000, max_bytes=2**31),
+            # Trino compares VARCHAR by its UTF-8 bytes, with no collation,
+            # as the fallback does; a source that answers a request
+            # comparing text (here lookup and sample_entities) says so.
+            fallback_text_order=TextOrder.BINARY_UTF8,
             namespace=(catalog, schema),
         )
 

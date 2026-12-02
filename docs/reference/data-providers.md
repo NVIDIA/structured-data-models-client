@@ -154,6 +154,7 @@ Each uses only the public API, and turns every request it declares into one Trin
 - `count_rows` is a `count(*)`, which writes every filter, since a count is exact.
 - `sample_entities` orders the rows by a hash of each key and the seed, so the same seed draws the same rows.
 - `lookup` joins the seeds' key set to the table, with a key limit, so a large key set reaches it as several lookups.
+- `fallback_text_order` is `BINARY_UTF8`, since Trino compares text by its bytes, as the fallback does; without it, a text or UUID key was refused.
 - `failure` reads Trino's error codes into the `FailureFacts` they mean, such as a table that does not exist.
 
 Every other request, `neighbors` among them, is answered by the client from scans within the declared fallback.
@@ -170,6 +171,12 @@ Each value is written as a literal of its `Value.type`, so a decimal keeps its p
 
 Without a fallback, every request the source does not declare fails with `UNSUPPORTED_REQUEST`, so a source answering only `describe` and `scan` declares one.
 Declaring `sample_entities` lets the source draw samples itself, which matters for a large table: the fallback reads the whole table to sample it.
+
+A source that declares any request comparing text must also declare its text order, `fallback_text_order` (Java `fallbackTextOrder`).
+Every optional request but `preview`, `count_rows` and `time_bounds` can compare text: a text key, a UUID key, a key of a column's values, or a time stored as text.
+Within one operation some of these requests reach the source and others the fallback, which compares text by its UTF-8 bytes, and the two must agree on which text comes first, or one request would read rows another skips.
+So a source that answers such a request and declares no text order is refused with `UNSUPPORTED_REQUEST` as soon as the fallback would compare text for it.
+Declare `BINARY_UTF8` where the engine compares text by its bytes, as Trino does with no collation; an engine comparing by a locale's collation answers every such request itself, and so declares every one of them, or none.
 
 `expected` is the exact schema the answer must have, for the requests whose answer the client shapes: `describe` and `key_counts`.
 For the others it is empty, and the answer holds the columns the request names, in order, typed as the source stores them.

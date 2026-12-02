@@ -262,6 +262,52 @@ class TrinoProviderTest {
     assertEquals(Optional.empty(), source.failure(new IllegalStateException("down")).facts());
   }
 
+  /**
+   * The source answers lookup and sample_entities, which compare text, so it declares how Trino
+   * orders text; without that, a text key was refused as UNSUPPORTED_REQUEST before anything was
+   * read.
+   */
+  @Test
+  void textKeysAreAnsweredSinceTheSourceDeclaresItsTextOrder() throws Exception {
+    Recording source = new Recording(new TrinoSource(trino, CATALOG, schemaName));
+    try {
+      run("CREATE TABLE " + qualified("people") + " (pid VARCHAR, age BIGINT)");
+      run("CREATE TABLE " + qualified("visits") + " (vid BIGINT, pid VARCHAR, spent DOUBLE, at TIMESTAMP(6))");
+      List<String> people = new ArrayList<>(), visits = new ArrayList<>();
+      for (int i = 0; i < 30; i++) people.add(String.format("('p%02d', %d)", i, 20 + i));
+      for (int i = 0; i < 600; i++)
+        visits.add(String.format(
+            "(%d, 'p%02d', %d.5, TIMESTAMP '2024-01-01 00:00:00' + INTERVAL '%d' DAY)",
+            i, i % 30, i % 7, i % 120));
+      run("INSERT INTO " + qualified("people") + " VALUES " + String.join(", ", people));
+      run("INSERT INTO " + qualified("visits") + " VALUES " + String.join(", ", visits));
+      var schema =
+          com.nvidia.sdm.Schema.fromSource(
+                  source,
+                  FromSourceOptions.builder()
+                      .table("people")
+                      .table("visits")
+                      .primaryKey("people", "pid")
+                      .primaryKey("visits", "vid")
+                      .timeColumn("visits", "at")
+                      .build())
+              .withRelationships(List.of(new Relationship("visits", "pid", "people", "pid")));
+      Request request =
+          PredictiveQuery.parse("PREDICT SUM(visits.spent, 0, 30, days) FOR EACH people.pid")
+              .materialize(
+                  schema,
+                  MaterializeOptions.builder()
+                      .indices(List.of("p01", "p02"))
+                      .anchorTime(LocalDate.of(2024, 4, 1))
+                      .build());
+      assertEquals("available", request.contextReport().status());
+      assertFalse(source.lookupKeys.isEmpty(), "text seeds reach the source");
+    } finally {
+      run("DROP TABLE IF EXISTS " + qualified("people"));
+      run("DROP TABLE IF EXISTS " + qualified("visits"));
+    }
+  }
+
   @Test
   void aTableDroppedAfterTheSchemaFailsTheOperationByName() throws Exception {
     TrinoSource source = new TrinoSource(trino, CATALOG, schemaName);
