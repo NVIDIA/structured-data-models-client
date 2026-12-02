@@ -1,0 +1,131 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "code": "INVALID_REQUEST",
+  "one_of": [],
+  "refusal": "meaning",
+  "says": [
+   "which cannot mean"
+  ]
+ },
+ "indices": [
+  {
+   "type": "str",
+   "value": "Lyon"
+  },
+  {
+   "type": "str",
+   "value": "Nice"
+  },
+  {
+   "type": "str",
+   "value": "Paris"
+  },
+  {
+   "type": "str",
+   "value": "Rome"
+  }
+ ],
+ "keys": {
+  "cards": [
+   "cards_id"
+  ],
+  "d0": [
+   "d0_id"
+  ],
+  "facts": [
+   "fid"
+  ],
+  "notes": [
+   "notes_id"
+  ],
+  "p1": [
+   "p1_id"
+  ]
+ },
+ "links": [
+  [
+   "facts",
+   "city",
+   "p1",
+   "city"
+  ],
+  [
+   "facts",
+   "d0_id",
+   "d0",
+   "d0_id"
+  ],
+  [
+   "cards",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ]
+ ],
+ "name": "d1_shared_value_uuid_entity-value_time-timestamp_star1_orphan-min-bool-numerical-nulls-0..30-duckdb-s0",
+ "query": "PREDICT MIN(facts.value, 0, 30, days) FOR EACH cards.city",
+ "settings": {
+  "depth": "1",
+  "diamond": "False",
+  "dtype": "bool",
+  "entity": "value",
+  "filter": "none",
+  "first": "value",
+  "hub": "False",
+  "key": "uuid",
+  "nulls": "True",
+  "orphan": "True",
+  "reach": "shared",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "duckdb",
+  "star": "1",
+  "stype": "numerical",
+  "target": "MIN",
+  "time": "timestamp",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "cards": [
+   0,
+   2176
+  ],
+  "d0": [
+   2176,
+   1512
+  ],
+  "facts": [
+   3688,
+   7456
+  ],
+  "notes": [
+   11144,
+   1264
+  ],
+  "p1": [
+   12408,
+   1512
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "numerical"
+  ]
+ ],
+ "tables": [
+  "cards",
+  "d0",
+  "facts",
+  "notes",
+  "p1"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}

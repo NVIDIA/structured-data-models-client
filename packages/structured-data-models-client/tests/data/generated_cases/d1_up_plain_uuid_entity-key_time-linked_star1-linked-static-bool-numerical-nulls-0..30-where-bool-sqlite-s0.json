@@ -1,0 +1,136 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "code": "INVALID_REQUEST",
+  "one_of": [],
+  "refusal": "meaning",
+  "says": [
+   "which cannot mean"
+  ]
+ },
+ "indices": [
+  {
+   "type": "str",
+   "value": "28c3faf3-f670-a097-0000-000000000000"
+  },
+  {
+   "type": "str",
+   "value": "11442f7e-20b6-75c8-0000-000000000001"
+  },
+  {
+   "type": "str",
+   "value": "029f4f6a-53b3-7a2e-0000-000000000002"
+  },
+  {
+   "type": "str",
+   "value": "010ec9ed-84d0-bc07-0000-000000000003"
+  },
+  {
+   "type": "str",
+   "value": "340c9e9e-0b37-944e-0000-000000000004"
+  },
+  {
+   "type": "str",
+   "value": "3a6a965e-6990-0713-0000-000000000005"
+  },
+  {
+   "type": "str",
+   "value": "26d31edc-603b-6c9f-0000-000000000006"
+  }
+ ],
+ "keys": {
+  "d0": [
+   "d0_id"
+  ],
+  "dates": [
+   "date_id"
+  ],
+  "facts": [
+   "fid"
+  ],
+  "p1": [
+   "p1_id"
+  ]
+ },
+ "known": "plan item: a time column read through a link (time_columns={'facts': 'date_id.date'}) is refused as no column",
+ "links": [
+  [
+   "facts",
+   "date_id",
+   "dates",
+   "date_id"
+  ],
+  [
+   "facts",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "facts",
+   "d0_id",
+   "d0",
+   "d0_id"
+  ]
+ ],
+ "name": "d1_up_plain_uuid_entity-key_time-linked_star1-linked-static-bool-numerical-nulls-0..30-where-bool-sqlite-s0",
+ "query": "PREDICT d0.city FOR EACH p1.p1_id",
+ "settings": {
+  "depth": "1",
+  "diamond": "False",
+  "dtype": "bool",
+  "entity": "key",
+  "filter": "bool",
+  "first": "plain",
+  "hub": "False",
+  "key": "uuid",
+  "nulls": "True",
+  "orphan": "False",
+  "reach": "up",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "sqlite",
+  "star": "1",
+  "stype": "numerical",
+  "target": "linked-static",
+  "time": "linked",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "d0": [
+   0,
+   1512
+  ],
+  "dates": [
+   1512,
+   1064
+  ],
+  "facts": [
+   2576,
+   9080
+  ],
+  "p1": [
+   11656,
+   1512
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "numerical"
+  ]
+ ],
+ "tables": [
+  "d0",
+  "dates",
+  "facts",
+  "p1"
+ ],
+ "times": {
+  "facts": "date_id.date"
+ }
+}

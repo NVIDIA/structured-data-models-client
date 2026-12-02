@@ -1,0 +1,139 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "code": "INVALID_REQUEST",
+  "one_of": [
+   "which cannot be predicted",
+   "Aggregations of text columns are not supported",
+   "Aggregations of timestamp columns are not supported"
+  ],
+  "refusal": "unpredictable",
+  "says": []
+ },
+ "indices": [
+  {
+   "type": "int",
+   "value": 1
+  },
+  {
+   "type": "int",
+   "value": 3
+  },
+  {
+   "type": "int",
+   "value": 5
+  },
+  {
+   "type": "int",
+   "value": 7
+  },
+  {
+   "type": "int",
+   "value": 9
+  },
+  {
+   "type": "int",
+   "value": 11
+  }
+ ],
+ "keys": {
+  "d0": [
+   "d0_id"
+  ],
+  "facts": [
+   "fid"
+  ],
+  "p1": [
+   "p1_id"
+  ],
+  "returns": [
+   "returns_id"
+  ]
+ },
+ "links": [
+  [
+   "facts",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "facts",
+   "ship_p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "facts",
+   "d0_id",
+   "d0",
+   "d0_id"
+  ],
+  [
+   "returns",
+   "fid",
+   "facts",
+   "fid"
+  ]
+ ],
+ "name": "d1_down_role_int_entity-key_time-text_star1-static-text-text-nulls-0..30-where-linked-number-postgres-s0",
+ "query": "PREDICT returns.value FOR EACH returns.returns_id",
+ "settings": {
+  "depth": "1",
+  "diamond": "False",
+  "dtype": "text",
+  "entity": "key",
+  "filter": "linked-number",
+  "first": "role",
+  "hub": "False",
+  "key": "int",
+  "nulls": "True",
+  "orphan": "False",
+  "reach": "down",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "postgres",
+  "star": "1",
+  "stype": "text",
+  "target": "static",
+  "time": "text",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "d0": [
+   0,
+   1240
+  ],
+  "facts": [
+   1240,
+   7344
+  ],
+  "p1": [
+   8584,
+   1240
+  ],
+  "returns": [
+   9824,
+   2072
+  ]
+ },
+ "stypes": [
+  [
+   "returns",
+   "value",
+   "text"
+  ]
+ ],
+ "tables": [
+  "d0",
+  "facts",
+  "p1",
+  "returns"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}

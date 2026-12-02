@@ -1,0 +1,126 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "code": "INVALID_REQUEST",
+  "one_of": [
+   "can only operate on integers and floats",
+   "categorical columns are not supported",
+   "ID columns are not supported",
+   "not intended to operate on foreign keys and ID-type columns",
+   "which cannot be predicted"
+  ],
+  "refusal": "aggregate",
+  "says": []
+ },
+ "indices": [
+  {
+   "type": "int",
+   "value": 1
+  },
+  {
+   "type": "int",
+   "value": 2
+  },
+  {
+   "type": "int",
+   "value": 3
+  },
+  {
+   "type": "int",
+   "value": 4
+  },
+  {
+   "type": "int",
+   "value": 5
+  },
+  {
+   "type": "int",
+   "value": 6
+  },
+  {
+   "type": "int",
+   "value": 7
+  }
+ ],
+ "keys": {
+  "d0": [
+   "d0_id"
+  ],
+  "facts": [
+   "fid"
+  ],
+  "p1": [
+   "p1_id",
+   "part"
+  ]
+ },
+ "links": [
+  [
+   "facts",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "facts",
+   "d0_id",
+   "d0",
+   "d0_id"
+  ]
+ ],
+ "name": "d1_up_composite_int_entity-composite_time-text_star1-avg-text-ID-nulls-0..30-where-linked-number-postgres-s0",
+ "query": "PREDICT AVG(facts.value WHERE d0.rank > 3, 0, 30, days) FOR EACH p1.p1_id",
+ "settings": {
+  "depth": "1",
+  "diamond": "False",
+  "dtype": "text",
+  "entity": "composite",
+  "filter": "linked-number",
+  "first": "composite",
+  "hub": "False",
+  "key": "int",
+  "nulls": "True",
+  "orphan": "False",
+  "reach": "up",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "postgres",
+  "star": "1",
+  "stype": "ID",
+  "target": "AVG",
+  "time": "text",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "d0": [
+   0,
+   1248
+  ],
+  "facts": [
+   1248,
+   7328
+  ],
+  "p1": [
+   8576,
+   2064
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "ID"
+  ]
+ ],
+ "tables": [
+  "d0",
+  "facts",
+  "p1"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}

@@ -1,0 +1,194 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "task": "multiclass_classification"
+ },
+ "indices": [
+  {
+   "type": "str",
+   "value": "cards1"
+  },
+  {
+   "type": "str",
+   "value": "cards2"
+  },
+  {
+   "type": "str",
+   "value": "cards3"
+  },
+  {
+   "type": "str",
+   "value": "cards4"
+  },
+  {
+   "type": "str",
+   "value": "cards5"
+  },
+  {
+   "type": "str",
+   "value": "cards6"
+  },
+  {
+   "type": "str",
+   "value": "cards7"
+  },
+  {
+   "type": "str",
+   "value": "cards8"
+  },
+  {
+   "type": "str",
+   "value": "cards9"
+  }
+ ],
+ "keys": {
+  "cards": [
+   "cards_id"
+  ],
+  "countries": [
+   "countries_id"
+  ],
+  "facts": [
+   "fid"
+  ],
+  "notes": [
+   "notes_id"
+  ],
+  "p1": [
+   "p1_id",
+   "part"
+  ],
+  "p2": [
+   "p2_id"
+  ],
+  "q1": [
+   "q1_id"
+  ]
+ },
+ "known": "plan item: FIRST and LAST are refused as not supported",
+ "links": [
+  [
+   "p1",
+   "p2_id",
+   "p2",
+   "p2_id"
+  ],
+  [
+   "p2",
+   "countries_id",
+   "countries",
+   "countries_id"
+  ],
+  [
+   "p1",
+   "prev_p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "q1",
+   "p2_id",
+   "p2",
+   "p2_id"
+  ],
+  [
+   "facts",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "facts",
+   "q1_id",
+   "q1",
+   "q1_id"
+  ],
+  [
+   "cards",
+   "p2_id",
+   "p2",
+   "p2_id"
+  ],
+  [
+   "cards",
+   "countries_id",
+   "countries",
+   "countries_id"
+  ]
+ ],
+ "name": "d2_shared_composite_text_entity-key_time-date_diamond_hub_self-link_orphan-first-float-ID-whole-10..40-where-entity-sqlite-s0",
+ "query": "PREDICT FIRST(facts.value, 10, 40, days) FOR EACH cards.cards_id WHERE COUNT(facts.*, -INF, 0, days) > 0",
+ "settings": {
+  "depth": "2",
+  "diamond": "True",
+  "dtype": "float",
+  "entity": "key",
+  "filter": "entity",
+  "first": "composite",
+  "hub": "True",
+  "key": "text",
+  "nulls": "False",
+  "orphan": "True",
+  "reach": "shared",
+  "seed": "0",
+  "self_link": "True",
+  "snowflake": "False",
+  "source": "sqlite",
+  "star": "0",
+  "stype": "ID",
+  "target": "FIRST",
+  "time": "date",
+  "window": "(10, 40)"
+ },
+ "spans": {
+  "cards": [
+   0,
+   2112
+  ],
+  "countries": [
+   2112,
+   1200
+  ],
+  "facts": [
+   3312,
+   6592
+  ],
+  "notes": [
+   9904,
+   1176
+  ],
+  "p1": [
+   11080,
+   3256
+  ],
+  "p2": [
+   14336,
+   1656
+  ],
+  "q1": [
+   15992,
+   1592
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "ID"
+  ]
+ ],
+ "tables": [
+  "cards",
+  "countries",
+  "facts",
+  "notes",
+  "p1",
+  "p2",
+  "q1"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}

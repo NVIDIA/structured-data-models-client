@@ -1,0 +1,167 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "code": "INVALID_REQUEST",
+  "one_of": [
+   "is not reachable through a foreign key",
+   "a query follows one foreign key rather than a path",
+   "There is no foreign key from table"
+  ],
+  "refusal": "linked-target",
+  "says": []
+ },
+ "indices": [
+  {
+   "type": "str",
+   "value": "returns1"
+  },
+  {
+   "type": "str",
+   "value": "returns2"
+  },
+  {
+   "type": "str",
+   "value": "returns3"
+  },
+  {
+   "type": "str",
+   "value": "returns4"
+  },
+  {
+   "type": "str",
+   "value": "returns5"
+  },
+  {
+   "type": "str",
+   "value": "returns6"
+  },
+  {
+   "type": "str",
+   "value": "returns7"
+  },
+  {
+   "type": "str",
+   "value": "returns8"
+  },
+  {
+   "type": "str",
+   "value": "returns9"
+  },
+  {
+   "type": "str",
+   "value": "returns10"
+  },
+  {
+   "type": "str",
+   "value": "returns11"
+  },
+  {
+   "type": "str",
+   "value": "returns12"
+  }
+ ],
+ "keys": {
+  "d0": [
+   "d0_id"
+  ],
+  "facts": [
+   "fid"
+  ],
+  "notes": [
+   "notes_id"
+  ],
+  "p1": [
+   "p1_id",
+   "part"
+  ],
+  "returns": [
+   "returns_id"
+  ]
+ },
+ "known": "plan item: a YYYYMMDD integer as the time column is refused as meaning_not_carried",
+ "links": [
+  [
+   "facts",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "facts",
+   "d0_id",
+   "d0",
+   "d0_id"
+  ],
+  [
+   "returns",
+   "fid",
+   "facts",
+   "fid"
+  ]
+ ],
+ "name": "d1_down_composite_text_entity-key_time-yyyymmdd_star1_orphan-linked-static-float-numerical-whole-10..40-where-bool-custom-s0",
+ "query": "PREDICT d0.city FOR EACH returns.returns_id",
+ "settings": {
+  "depth": "1",
+  "diamond": "False",
+  "dtype": "float",
+  "entity": "key",
+  "filter": "bool",
+  "first": "composite",
+  "hub": "False",
+  "key": "text",
+  "nulls": "False",
+  "orphan": "True",
+  "reach": "down",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "custom",
+  "star": "1",
+  "stype": "numerical",
+  "target": "linked-static",
+  "time": "yyyymmdd",
+  "window": "(10, 40)"
+ },
+ "spans": {
+  "d0": [
+   0,
+   1288
+  ],
+  "facts": [
+   1288,
+   6856
+  ],
+  "notes": [
+   8144,
+   1176
+  ],
+  "p1": [
+   9320,
+   2152
+  ],
+  "returns": [
+   11472,
+   1816
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "numerical"
+  ]
+ ],
+ "tables": [
+  "d0",
+  "facts",
+  "notes",
+  "p1",
+  "returns"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}

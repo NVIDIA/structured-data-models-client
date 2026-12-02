@@ -1,0 +1,212 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "code": "INVALID_REQUEST",
+  "one_of": [
+   "is not reachable through a foreign key",
+   "a query follows one foreign key rather than a path",
+   "There is no foreign key from table"
+  ],
+  "refusal": "linked-target",
+  "says": []
+ },
+ "indices": [
+  {
+   "type": "str",
+   "value": "Lyon"
+  },
+  {
+   "type": "str",
+   "value": "Nice"
+  },
+  {
+   "type": "str",
+   "value": "Paris"
+  },
+  {
+   "type": "str",
+   "value": "Rome"
+  },
+  {
+   "type": "str",
+   "value": "paris"
+  }
+ ],
+ "keys": {
+  "cards": [
+   "cards_id"
+  ],
+  "countries": [
+   "countries_id"
+  ],
+  "d0": [
+   "d0_id"
+  ],
+  "d0s": [
+   "d0s_id"
+  ],
+  "facts": [
+   "fid"
+  ],
+  "notes": [
+   "notes_id"
+  ],
+  "p1": [
+   "p1_id",
+   "part"
+  ],
+  "p2": [
+   "p2_id"
+  ],
+  "q1": [
+   "q1_id"
+  ]
+ },
+ "links": [
+  [
+   "p1",
+   "p2_id",
+   "p2",
+   "p2_id"
+  ],
+  [
+   "p2",
+   "countries_id",
+   "countries",
+   "countries_id"
+  ],
+  [
+   "p1",
+   "prev_p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "q1",
+   "p2_id",
+   "p2",
+   "p2_id"
+  ],
+  [
+   "facts",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "facts",
+   "q1_id",
+   "q1",
+   "q1_id"
+  ],
+  [
+   "d0",
+   "d0s_id",
+   "d0s",
+   "d0s_id"
+  ],
+  [
+   "facts",
+   "d0_id",
+   "d0",
+   "d0_id"
+  ],
+  [
+   "cards",
+   "p2_id",
+   "p2",
+   "p2_id"
+  ],
+  [
+   "cards",
+   "countries_id",
+   "countries",
+   "countries_id"
+  ]
+ ],
+ "name": "d2_shared_composite_text_entity-value_time-date_star1-snow_diamond_hub_self-link_orphan-linked-static-int-numerical-whole-10..40-where-bool-duckdb-s0",
+ "query": "PREDICT d0.city FOR EACH cards.city",
+ "settings": {
+  "depth": "2",
+  "diamond": "True",
+  "dtype": "int",
+  "entity": "value",
+  "filter": "bool",
+  "first": "composite",
+  "hub": "True",
+  "key": "text",
+  "nulls": "False",
+  "orphan": "True",
+  "reach": "shared",
+  "seed": "0",
+  "self_link": "True",
+  "snowflake": "True",
+  "source": "duckdb",
+  "star": "1",
+  "stype": "numerical",
+  "target": "linked-static",
+  "time": "date",
+  "window": "(10, 40)"
+ },
+ "spans": {
+  "cards": [
+   0,
+   2112
+  ],
+  "countries": [
+   2112,
+   1200
+  ],
+  "d0": [
+   3312,
+   1600
+  ],
+  "d0s": [
+   4912,
+   1288
+  ],
+  "facts": [
+   6200,
+   7464
+  ],
+  "notes": [
+   13664,
+   1176
+  ],
+  "p1": [
+   14840,
+   3256
+  ],
+  "p2": [
+   18096,
+   1656
+  ],
+  "q1": [
+   19752,
+   1592
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "numerical"
+  ]
+ ],
+ "tables": [
+  "cards",
+  "countries",
+  "d0",
+  "d0s",
+  "facts",
+  "notes",
+  "p1",
+  "p2",
+  "q1"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}

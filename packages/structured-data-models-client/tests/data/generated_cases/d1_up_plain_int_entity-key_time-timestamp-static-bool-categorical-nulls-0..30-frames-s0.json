@@ -1,0 +1,91 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "task": "multiclass_classification"
+ },
+ "indices": [
+  {
+   "type": "int",
+   "value": 1
+  },
+  {
+   "type": "int",
+   "value": 3
+  },
+  {
+   "type": "int",
+   "value": 5
+  },
+  {
+   "type": "int",
+   "value": 7
+  }
+ ],
+ "keys": {
+  "facts": [
+   "fid"
+  ],
+  "p1": [
+   "p1_id"
+  ]
+ },
+ "known": "a static class over booleans is labelled with the text 'True' and 'False', not booleans",
+ "links": [
+  [
+   "facts",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ]
+ ],
+ "name": "d1_up_plain_int_entity-key_time-timestamp-static-bool-categorical-nulls-0..30-frames-s0",
+ "query": "PREDICT p1.value FOR EACH p1.p1_id",
+ "settings": {
+  "depth": "1",
+  "diamond": "False",
+  "dtype": "bool",
+  "entity": "key",
+  "filter": "none",
+  "first": "plain",
+  "hub": "False",
+  "key": "int",
+  "nulls": "True",
+  "orphan": "False",
+  "reach": "up",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "frames",
+  "star": "0",
+  "stype": "categorical",
+  "target": "static",
+  "time": "timestamp",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "facts": [
+   0,
+   4648
+  ],
+  "p1": [
+   4648,
+   1456
+  ]
+ },
+ "stypes": [
+  [
+   "p1",
+   "value",
+   "categorical"
+  ]
+ ],
+ "tables": [
+  "facts",
+  "p1"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}
