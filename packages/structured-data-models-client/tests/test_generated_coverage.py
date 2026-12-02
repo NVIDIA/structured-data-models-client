@@ -171,27 +171,6 @@ KNOWN: list[Known] = [
     ),
     Known(
         lambda case: (
-            case.question.target == 'static'
-            and case.question.stype == 'numerical'
-            and (
-                case.question.dtype == 'int'
-                or (case.question.dtype == 'bool' and case.source == 'sqlite')
-            )
-        ),
-        'a static numerical target over integers is labelled with integers, '
-        'not the float labels a regression has',
-    ),
-    Known(
-        lambda case: (
-            case.question.target == 'static'
-            and case.question.dtype == 'bool'
-            and case.source != 'sqlite'
-        ),
-        "a static class over booleans is labelled with the text 'True' and "
-        "'False', not booleans",
-    ),
-    Known(
-        lambda case: (
             case.question.filter == 'time'
             and (case.grown.topology.time == 'text' or case.source == 'sqlite')
         ),

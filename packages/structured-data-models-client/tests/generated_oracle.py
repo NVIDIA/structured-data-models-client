@@ -57,7 +57,9 @@ search:
 
 Labels are typed: a regression's is a float (compared at float32, the
 client's label type, with a tolerance), a binary class's a bool, a
-multiclass's the column's own value.
+multiclass's the column's own value. A static target is labelled as the
+old client labels it: a regression over integers with the integers, a
+class over booleans with their text, `'True'` and `'False'`.
 """
 
 from __future__ import annotations
@@ -575,7 +577,7 @@ def label(case: Any, found: Answer, entity: Any, anchor: pd.Timestamp) -> Any:
         held = found.static.get(entity)
         if held is None or (not isinstance(held, str) and pd.isna(held)):
             return None
-        return _typed_label(question, held)
+        return _static_label(question, held)
     if entity in found.unlabelled:
         return None
     facts = case.grown.tables['facts']
@@ -634,6 +636,20 @@ def _typed_label(question: Any, value: Any) -> Any:
     if question.stype == 'numerical':
         return float(value)
     return value
+
+
+def _static_label(question: Any, value: Any) -> Any:
+    """A static target's label, typed as the client sends it, which is
+    as the old client sent it: an integer column's regression keeps its
+    integers (an `int64` target), and a class of booleans is its text,
+    `'True'` or `'False'`, since a multiclass target's classes are text
+    on the wire."""
+    value = _plain(value)
+    if isinstance(value, bool) and question.stype != 'numerical':
+        return str(value)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return _typed_label(question, value)
 
 
 def passes_entity_filter(

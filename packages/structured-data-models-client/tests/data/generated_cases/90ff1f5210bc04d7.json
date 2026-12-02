@@ -3,6 +3,32 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
+  "labels": [
+   {
+    "2024-03-01": [
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "str",
+       "value": "True"
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 4
+      },
+      {
+       "type": "str",
+       "value": "False"
+      }
+     ]
+    ]
+   }
+  ],
   "task": "multiclass_classification"
  },
  "indices": [
@@ -31,7 +57,6 @@
    "p1_id"
   ]
  },
- "known": "a static class over booleans is labelled with the text 'True' and 'False', not booleans",
  "links": [
   [
    "facts",

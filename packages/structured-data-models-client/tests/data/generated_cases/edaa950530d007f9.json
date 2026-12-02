@@ -3,6 +3,32 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
+  "labels": [
+   {
+    "2024-03-01": [
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "int",
+       "value": 21
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 4
+      },
+      {
+       "type": "int",
+       "value": 1
+      }
+     ]
+    ]
+   }
+  ],
   "task": "regression"
  },
  "indices": [
@@ -31,7 +57,6 @@
    "p1_id"
   ]
  },
- "known": "a static numerical target over integers is labelled with integers, not the float labels a regression has",
  "links": [
   [
    "facts",
