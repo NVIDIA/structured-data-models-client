@@ -29,9 +29,9 @@ PREDICT COUNT(orders.*, 0, 30, days) CLASSIFY FOR EACH users.user_id
   'LIST_DISTINCT' aggregation.
 ```
 
-Two of the targets it suggests are `FIRST` and `LAST`, which this model does
-not answer at all. The other two are refused for being multilabel — as a
-`LIST_DISTINCT`:
+Two of the targets it suggests are `FIRST` and `LAST` of a multicategorical
+column, which are multicategorical too, and refused as it is. The other two
+are refused for being multilabel — as a `LIST_DISTINCT`:
 
 ```
 PREDICT LIST_DISTINCT(orders.item, 0, 30, days) CLASSIFY FOR EACH users.user_id
@@ -65,8 +65,8 @@ and each is narrower than it looks:
 may rank the top 2 of two hundred, or the top 30 of fifty; a `k` past the
 candidates ranks them all. **What costs is the fan-out.** A ranking is
 one call per *candidate* and a forecast one call per *step*. A ranking is
-asked over every candidate named, however many; a forecast is refused past
-200 steps rather than spend the afternoon:
+asked over every candidate named, however many; a forecast is refused
+past 200 of them rather than spend the afternoon:
 
 ```
 201 forecast steps means 201 calls, one for each, because the model has no
@@ -146,27 +146,27 @@ whether, not how many, and that is usually the question worth asking.
 
 ## Aggregations
 
-The language has nine. **The foundation model answers six of them**, which is
-the distinction that matters, because the other three parse and are then
-refused:
+The language has nine, and **the foundation model answers all nine**, each
+over the rows an entity's window holds:
 
 | Aggregation | |
 |---|---|
-| Answered | `SUM`, `AVG`, `MIN`, `MAX`, `COUNT`, `LIST_DISTINCT` |
-| Parsed, then refused | `COUNT_DISTINCT`, `FIRST`, `LAST` |
+| Answered | `SUM`, `AVG`, `MIN`, `MAX`, `COUNT`, `LIST_DISTINCT`, `COUNT_DISTINCT`, `FIRST`, `LAST` |
+
+`COUNT_DISTINCT` counts the distinct values (0 with no row), and `FIRST` and
+`LAST` take the value of the earliest and the latest row, the least and the
+greatest of rows at the same time. A number's `FIRST` or `LAST` is a
+regression, a category's or a key's a class of its values.
 
 ```
-PREDICT FIRST(orders.channel, 0, 30, days) FOR EACH users.user_id
-→ Aggregation FIRST type is not supported in the foundation model queries.
-  Use COUNT, SUM, AVG, MIN or MAX.
-→ Aggregations of categorical columns are not supported in the foundation
-  model queries. Aggregate a numerical column, or count the rows with
-  COUNT(t.*).
+PREDICT SUM(orders.channel, 0, 30, days) FOR EACH users.user_id
+→ Aggregation SUM can only operate on integers and floats, but
+  orders.channel has data type string.
 ```
 
-The second line of that refusal is a rule of its own: **aggregate a number, not
-a category.** The one way to ask about a category is `LIST_DISTINCT` over a
-foreign key.
+That is a rule of its own: **`SUM`, `AVG`, `MIN` and `MAX` aggregate a number,
+not a category.** A category is asked about with `FIRST`, `LAST`,
+`COUNT_DISTINCT`, or `LIST_DISTINCT` over a foreign key.
 
 **Give that one `RANK TOP k`.** Without the clause it is a temporal link
 prediction, which no released model serves, so the client refuses it before

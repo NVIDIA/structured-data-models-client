@@ -925,9 +925,7 @@ def test_a_single_question_is_one_part(schema):
     assert request.parts is None
 
 
-ANSWERED, REFUSED = split_table(
-    'Aggregation', 'Answered', 'Parsed, then refused'
-)
+(ANSWERED,) = split_table('Aggregation', 'Answered')
 
 ANY_VALUE, ORDERED, REFUSED_OPS = split_table(
     'Comparison',
@@ -953,18 +951,6 @@ def test_an_aggregation_the_skill_promises_is_answered(aggregation, schema):
         extra, kind = {}, 'regression'
     query = f'PREDICT {target} FOR EACH users.user_id'
     assert resolve(query, schema, **extra).task.kind == kind
-
-
-@pytest.mark.parametrize('aggregation', REFUSED)
-def test_an_aggregation_the_skill_warns_about_is_refused(aggregation, schema):
-    from sdm_client.errors import StructuredDataError
-
-    query = (
-        f'PREDICT {aggregation}(orders.price, 0, 30, days) '
-        f'FOR EACH users.user_id'
-    )
-    with pytest.raises(StructuredDataError, match='not supported'):
-        resolve(query, schema)
 
 
 #: A condition using each comparison, against a number, a time and a string.
@@ -1213,11 +1199,9 @@ def test_a_fan_out_past_the_quoted_number_of_calls_is_refused(schema):
     """The cap a reader meets before either clause's own bound.
 
     A forecast of 10,000 steps is inside the language's range and is refused
-    for what it would cost. A ranking costs a call per candidate, not per
-    ``k``, so both are asked here: the number is read out of the prose rather
-    than written twice.
+    for what it would cost; the number is read out of the prose rather than
+    written twice. A ranking is asked over every candidate named (step 8).
     """
-    pd = pytest.importorskip('pandas')
     from sdm_client.decompose import MOST_PARTS
     from sdm_client.errors import StructuredDataError
 
@@ -1231,13 +1215,6 @@ def test_a_fan_out_past_the_quoted_number_of_calls_is_refused(schema):
             f'PREDICT COUNT(orders.*, 0, 30, days) FORECAST '
             f'{MOST_PARTS + 1} TIMEFRAMES FOR EACH users.user_id',
             schema,
-        )
-    with pytest.raises(StructuredDataError, match=str(MOST_PARTS)):
-        resolve(
-            'PREDICT LIST_DISTINCT(orders.item, 0, 30, days) RANK TOP 2 '
-            'FOR EACH users.user_id',
-            schema,
-            candidates=pd.Series(range(MOST_PARTS + 1)),
         )
 
 
@@ -2399,7 +2376,7 @@ def spelled_in_the_grammar(token: str) -> set[str]:
 @pytest.mark.parametrize(
     'token, answered, refused',
     [
-        ('AGGR', ANSWERED, REFUSED),
+        ('AGGR', ANSWERED, []),
         ('REL_OP', ANY_VALUE + ORDERED, REFUSED_OPS),
     ],
 )
