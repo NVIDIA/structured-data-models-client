@@ -139,7 +139,10 @@ pub fn resolve(
 /// Whether a column of `dtype` holds whole numbers, which a time column
 /// reads as `YYYYMMDD` dates.
 pub fn whole_numbers(dtype: Dtype) -> bool {
-    matches!(dtype, Dtype::Int)
+    matches!(
+        dtype,
+        Dtype::Int | Dtype::Byte | Dtype::Int16 | Dtype::Int32 | Dtype::Int64
+    )
 }
 
 /// The derivation of `table`'s time, where the run derives it: its time

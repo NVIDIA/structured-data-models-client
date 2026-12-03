@@ -98,12 +98,6 @@ class Known:
 #: (`generated-coverage.md`, Order 3).
 KNOWN: list[Known] = [
     Known(
-        lambda case: case.grown.topology.time == 'yyyymmdd',
-        'plan item: a YYYYMMDD integer as the time column is refused as '
-        'meaning_not_carried',
-        refused=lambda reason: reason != 'meaning',
-    ),
-    Known(
         lambda case: (
             case.question.target == 'rank'
             and case.question.filter not in ('none', 'entity')

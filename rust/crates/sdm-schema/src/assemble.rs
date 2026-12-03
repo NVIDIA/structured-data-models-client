@@ -782,6 +782,12 @@ fn apply_described_keys_and_times(
             .iter_mut()
             .find(|c| &c.name == column)
             .expect("the column was found");
+        // Whole numbers written `YYYYMMDD` keep what they mean (a key, a
+        // number); the run reads them as dates (`sdm_schema::derive`).
+        if crate::derive::whole_numbers(timed.dtype) {
+            table.time_column = Some(column.clone());
+            continue;
+        }
         if !matches!(timed.dtype, Dtype::Date | Dtype::Time | Dtype::String) {
             return Err(meaning_not_carried(
                 name,

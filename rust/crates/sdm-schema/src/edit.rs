@@ -438,6 +438,16 @@ fn time_column(
     if shape.primary_key == [name.clone()] {
         return Err(time_is_key(table, name, "time_column"));
     }
+    // Whole numbers written `YYYYMMDD` keep what they mean; the run reads
+    // them as dates (`sdm_schema::derive`).
+    if shape
+        .columns
+        .iter()
+        .any(|c| c.name == *name && crate::derive::whole_numbers(c.dtype))
+    {
+        description.tables[at].time_column = Some(name.clone());
+        return Ok(None);
+    }
     assign(
         description,
         at,

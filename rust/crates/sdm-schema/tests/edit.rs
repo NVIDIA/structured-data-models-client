@@ -333,11 +333,19 @@ fn a_time_column_the_reference_refuses_is_refused_at_the_assignment() {
     for edit in [
         time("users", Some("nope")),
         time("users", Some("user_id")),
-        time("users", Some("age")),
         time("nope", Some("signup")),
     ] {
         refused(made(shop(), &edit), "time_column");
     }
+    // Whole numbers written `YYYYMMDD` may time the table (step 8), and
+    // keep what they mean.
+    let done = made(shop(), &time("users", Some("age"))).unwrap();
+    let users = table(&done.description, "users");
+    assert_eq!(users.time_column.as_deref(), Some("age"));
+    assert_ne!(
+        meaning(&done.description, "users", "age").0,
+        Stype::Timestamp
+    );
     refused(
         made(
             shop(),

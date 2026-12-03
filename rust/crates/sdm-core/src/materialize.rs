@@ -1624,6 +1624,56 @@ impl Times {
                 times_of_day_unread(asker, table, name, array);
                 return Ok(None);
             }
+            // Whole numbers written `YYYYMMDD`, each its date's midnight; one
+            // naming no date is no time, dropped and said as text is.
+            DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64 => {
+                let wide = arrow_cast::cast(array, &DataType::Int64)
+                    .map_err(|_| internal("whole numbers could not be read as int64"))?;
+                let mut unread = 0;
+                let mut examples: Vec<Scalar> = Vec::new();
+                let mut nanos = Vec::with_capacity(wide.len());
+                for value in wide.as_primitive::<Int64Type>().iter() {
+                    let at = match value {
+                        None => None,
+                        Some(value) => match sdm_engine::time::yyyymmdd(value) {
+                            Some(at) => Some(at.to_count(ArrowUnit::Nanosecond, name)?),
+                            None => {
+                                unread += 1;
+                                let example = Scalar::Utf8(value.to_string());
+                                if examples.len() < 3 && !examples.contains(&example) {
+                                    examples.push(example);
+                                }
+                                None
+                            }
+                        },
+                    };
+                    nanos.push(at);
+                }
+                if unread > 0 {
+                    asker.warn(CoreWarning {
+                        fields: [
+                            ("table".to_owned(), Detail::text(&table.name)),
+                            ("column".to_owned(), Detail::text(name)),
+                            ("unread".to_owned(), count(unread)),
+                            ("rows".to_owned(), count(nanos.len())),
+                            ("examples".to_owned(), Detail::List(examples)),
+                        ]
+                        .into(),
+                        ..CoreWarning::new(
+                            Sentence::TimeValuesUnread,
+                            "a time column's values were read as no time and dropped",
+                        )
+                    });
+                }
+                Arc::new(TimestampNanosecondArray::from(nanos))
+            }
             _ => return Ok(None),
         }))
     }
