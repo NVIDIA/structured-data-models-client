@@ -141,11 +141,12 @@ def test_duckdb_timestamp_storage_and_conversion_boundaries() -> None:
         value for key, value in finite.items() if key.startswith('SELECT ')
     ]
     assert len(sql_casts) == 3
-    # DuckDB 2 takes the earliest BC literal its TIMESTAMP_S holds, which
-    # DuckDB 1 refused; every other literal past int64 is refused by both.
+    # DuckDB 2.0.1 takes the earliest BC literal its TIMESTAMP_S holds, which
+    # DuckDB 1 and 2.0.0 refused; every other literal past int64 is refused
+    # by all of them.
     refused = [error for error in sql_casts if error != 'accepted']
-    major = int(duckdb.__version__.split('.')[0])
-    assert len(refused) == (2 if major >= 2 else 3), sql_casts
+    version = tuple(int(part) for part in duckdb.__version__.split('.')[:3])
+    assert len(refused) == (2 if version >= (2, 0, 1) else 3), sql_casts
     assert all(error.startswith('ConversionException') for error in refused)
     assert facts['duration_and_date64'] == {
         'd (duration[s]) stored then read': 'month_day_nano_interval',
