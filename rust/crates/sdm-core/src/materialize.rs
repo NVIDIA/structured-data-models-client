@@ -4065,6 +4065,10 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         in_memory()
     } else if frames.is_some() {
         BTreeSet::new()
+    } else if asker.holds(&entity.source) || asker.derives(&entity.source) {
+        // The run draws a table it holds, or one whose time it derives,
+        // in memory, whatever the source declares.
+        in_memory()
     } else if asker
         .capabilities()?
         .optional

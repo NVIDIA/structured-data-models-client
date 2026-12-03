@@ -197,3 +197,28 @@ def test_yyyymmdd_numbers_with_a_fraction_are_refused_by_name() -> None:
             labels(source, 'date_id')
         assert error.value.code == 'INVALID_REQUEST'
         assert "'date_id'" in str(error.value)
+
+
+@pytest.mark.parametrize('optional', ['draws', 'scan-only'])
+def test_an_entity_timed_by_its_key_is_drawn_in_memory_with_its_checks(
+    optional: str,
+) -> None:
+    # `dates` is timed by its YYYYMMDD key. The filter counts rows in a
+    # window, which a source drawing its own sample would be sent as a
+    # check: the run draws this table itself, applies the check in memory,
+    # and says no condition went with the draw.
+    query = (
+        'PREDICT COUNT(orders.*, 0, 7, days) FOR EACH dates.date_id '
+        'WHERE COUNT(orders.*, -INF, 0, days) > 0'
+    )
+    ordered = set(tables()['orders']['date_id'])
+    for source in (Recording(shop(), OPTIONAL[optional]), DuckDBSource(shop())):
+        got, request = labelled(
+            source, {'orders': 'at', 'dates': 'date_id'}, query, [20240510]
+        )
+
+        assert len(got)
+        # Only days some order fell on are examples.
+        assert {day for day, _, _ in got} <= ordered
+        for part in request.context_report.parts:
+            assert part.filtered_at_source is False
