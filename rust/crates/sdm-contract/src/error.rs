@@ -1263,7 +1263,6 @@ sentences! {
     ViewTimeColumnNoteAdded = "view_time_column_note_added", Code::Note;
     ViewTimeColumnNoteRenamed = "view_time_column_note_renamed", Code::Note;
     ViewParameterNote = "view_parameter_note", Code::Note;
-    LinkAmbiguousRemedy = "link_ambiguous_remedy", Code::Note;
     NoCurrentSchema = "no_current_schema", E::InvalidRequest;
     UnspecifiedSchema = "unspecified_schema", E::InvalidRequest;
     NoCurrentDatabase = "no_current_database", E::InvalidRequest;

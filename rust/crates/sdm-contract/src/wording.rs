@@ -1634,9 +1634,6 @@ pub fn template(sentence: Sentence) -> Template {
         S::ViewTimeColumnNoteRenamed => said(
             r#"Took '{column}' as the time column of table '{table}', since {reasons}. It is the source column '{source}', added under a name of its own because a dimension has its name"#,
         ),
-        S::LinkAmbiguousRemedy => said(
-            r#"In this schema {source_table!r} reaches {target_table!r} through {columns!j}; to keep {kept!r}, {advice:keep_one_link(source_table, target_table, others)}."#,
-        ),
         S::ViewParameterNote => said(
             r#"Read the parameter '{parameter}' as its default '{default}', as a query of the view without arguments does"#,
         ),
