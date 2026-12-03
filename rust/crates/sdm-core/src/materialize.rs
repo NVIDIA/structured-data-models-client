@@ -5676,13 +5676,13 @@ async fn step_rows(
     let (rows, batch) = match (&times.frames, by) {
         (Some(frames), Some(edge)) => frames.linked(edge, keys, &columns)?,
         (Some(frames), None) => frames.keyed(table, keys, &columns)?,
-        (None, by) => {
-            let key = graph_key(table)?;
-            let joined = match by {
-                Some(edge) => edge.column()?,
-                None => key.as_str(),
-            };
-            let rows = keyed_rows(asker, table, joined, &[column], keys).await?;
+        (None, Some(edge)) => {
+            let rows = keyed_rows(asker, table, edge.column()?, &[column], keys).await?;
+            let batch = batches(&rows, keys.len())?;
+            (rows, batch)
+        }
+        (None, None) => {
+            let rows = keyed_rows(asker, table, &graph_key(table)?, &[column], keys).await?;
             let batch = batches(&rows, keys.len())?;
             (rows, batch)
         }
@@ -5715,7 +5715,8 @@ fn paired(
     Ok((distinct, next.into_iter().collect()))
 }
 
-/// A table's primary key, which a route's tables all have.
+/// A table's primary key, which each table a route steps up into has: a
+/// table it only steps down into, such as a bridge, needs none.
 fn graph_key(table: &Table) -> Result<String, CoreError> {
     table
         .primary_key

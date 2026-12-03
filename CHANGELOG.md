@@ -152,6 +152,10 @@ these packages. The three Python distributions share one version.
   `Relationship('lines', ['order_id', 'line'], 'orders', ['order_id', 'line'])` was refused as a message the core cannot read; every way a relationship arrives now refuses it saying that a `Relationship` names one column a side, and that a link of several columns is declared by one column of the key, read as the whole key where the table holds every column of it.
 - **Indices naming no row are refused alike on every source.**
   On tables in memory they were refused as `Task references 2 unresolved row(s) ... after graph sanitization`; they are now refused naming the keys, in the same words as a database: `The primary keys [99, 98] do not exist in the 'c' table`.
+- **A route through a table with no key, on a database or a source of your own.**
+  `PREDICT SUM(sales.amount, 0, 30, days) FOR EACH promotions.promotion_id`, where `sale_promotions` links sales to promotions and has no primary key, failed with `INTERNAL_ERROR` on a database such as DuckDB or SQLite and on a `Source` of your own, though it was answered on tables in memory.
+  Gathering labels asked every table a route steps through for its key, where a table the route steps down into, such as a bridge, is read by its links alone.
+  It now asks for a key only of a table the route steps up into, so such a route is answered on every source, each sale counted once for each promotion it is linked to, however often the link repeats; two turns through a table with no key, such as `sales -> products <- stock -> shops`, are answered too.
 
 ## 2.0.0 - 2026-11-25
 
