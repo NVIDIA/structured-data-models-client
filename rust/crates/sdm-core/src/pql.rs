@@ -357,19 +357,39 @@ fn resolve_here(
     }
     // The plan, made before the capabilities are checked, which read the
     // tables its paths pass.
-    let references = references(&query);
+    let mut references = references(&query);
     let mut aggregated = aggregations(&query);
     // A column of a table many of whose rows one entity reaches, in the
     // entity filter, is read as a count of the rows meeting its condition
     // up to the anchor (owner decision D5, 3 Dec): its rows follow the path
-    // that count's would.
-    for (home, table, _) in &references {
-        let pair = (table.clone(), home.clone());
-        if planner
-            .reference(home, table)
-            .is_some_and(|r| r.uses == Use::Exists)
-            && !aggregated.contains(&pair)
-        {
+    // that count's would. A table with no time column of its own is counted
+    // on the rows of the table its route turns at, where that one has one,
+    // the column read up their links ([`JoinPath::turn`]).
+    let timed = |name: &str| {
+        schema
+            .tables
+            .iter()
+            .any(|t| t.name == name && t.time_column.is_some())
+    };
+    for (home, table, column) in references.clone() {
+        let Some(reference) = planner
+            .reference(&home, &table)
+            .filter(|r| r.uses == Use::Exists)
+        else {
+            continue;
+        };
+        let counted = match reference.path.turn() {
+            Some(turn) if !timed(&table) && timed(turn) => {
+                let read = (turn.to_owned(), table.clone(), column.clone());
+                if !references.contains(&read) {
+                    references.push(read);
+                }
+                turn.to_owned()
+            }
+            _ => table.clone(),
+        };
+        let pair = (counted, home.clone());
+        if !aggregated.contains(&pair) {
             aggregated.push(pair);
         }
     }
@@ -1129,6 +1149,12 @@ impl parser::Routes for PlannedRoutes<'_> {
             },
         }
     }
+
+    fn turn(&self, home: &str, table: &str) -> Option<String> {
+        self.planner
+            .reference(home, table)
+            .and_then(|r| r.path.turn().map(str::to_owned))
+    }
 }
 
 fn column_ref(name: &parser::schema::ColumnKey) -> ColumnRef {
@@ -1693,6 +1719,13 @@ mod tests {
     use sdm_contract::ErrorCode;
     use sdm_contract::facts::PlatformFacts;
     use sdm_engine::time::UnknownZone;
+
+    #[test]
+    fn the_validator_knows_a_table_of_values_by_the_contract_s_name() {
+        let name = names::value_table("orders", "item");
+        assert!(parser::names::is_value_table(&name));
+        assert!(!parser::names::is_value_table("orders"));
+    }
 
     #[test]
     fn a_diagnostic_names_a_folded_key_by_its_columns() {

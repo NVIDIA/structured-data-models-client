@@ -38,6 +38,8 @@ pub struct JoinValidator<'a> {
     entity_filter_tables: BTreeSet<String>,
     entity_filter_is_row_level: bool,
     allow_temporal_entity_filter: bool,
+    /// The target, where it is a condition, as the query writes it.
+    target_condition: Option<String>,
 }
 
 /// Where a column of another table is read, one value for each row: on
@@ -74,6 +76,7 @@ impl<'a> JoinValidator<'a> {
             entity_filter_tables: BTreeSet::new(),
             entity_filter_is_row_level: false,
             allow_temporal_entity_filter: false,
+            target_condition: None,
         }
     }
 
@@ -103,6 +106,8 @@ impl<'a> JoinValidator<'a> {
             .is_some_and(|c| !contains_aggregation(c));
         self.allow_temporal_entity_filter = query.target_timeframe().is_some();
         self.target_filter_example = self.get_target_filter_example(query);
+        self.target_condition = matches!(query.target_ast.borrow().kind, Kind::Condition { .. })
+            .then(|| ast::to_string(&query.target_ast));
         let (entity_ast, entity_response) =
             self.infer_joins(&query.entity_ast, &entity_table, Context::EntityFilter)?;
         query.entity_ast = entity_ast;
@@ -147,30 +152,39 @@ impl<'a> JoinValidator<'a> {
     }
 
     /// Where `condition`, a condition of the entity filter on the entity's
-    /// rows of `home`, tests `target`, a column of a table with a time
-    /// column that holds many rows for each entity, and the target has a
-    /// window: the count it is read as ([`Counted`], owner decision D5, 3
-    /// Dec). None otherwise, where the column is one value or is refused.
+    /// rows of `home`, tests `target`, a column of a table that holds many
+    /// rows for each entity, and the target has a window: the count it is
+    /// read as ([`Counted`], owner decision D5, 3 Dec), of the rows of that
+    /// table where it has a time column, else of the rows of the table the
+    /// route to it turns at going down and then up ([`Routes::turn`]),
+    /// where that one has, each reading the column up its links. None
+    /// otherwise, where the column is one value or is refused.
     fn read_as_exists(&self, condition: &NodeRef, target: &NodeRef, home: &str) -> Option<Counted> {
         let table = ast::column_name(target)?.table_name;
         if table == home
             || !self.allow_temporal_entity_filter
-            || self
-                .schema
-                .table(&table)
-                .is_none_or(|t| t.time_col.is_none())
             || self.routes.reference(home, &table) != Reached::Exists
         {
             return None;
         }
+        let timed = |name: &str| {
+            self.schema
+                .table(name)
+                .is_some_and(|t| t.time_col.is_some())
+        };
+        let counted = if timed(&table) {
+            table
+        } else {
+            self.routes.turn(home, &table).filter(|turn| timed(turn))?
+        };
         let written = ast::to_string(condition);
         Some(Counted {
             counted: format!(
                 "COUNT({}.* WHERE {written}, -INF, 0, days) > 0",
-                crate::names::quote_name(&table)
+                crate::names::quote_name(&counted)
             ),
             condition: written,
-            table,
+            table: counted,
             home: home.to_owned(),
         })
     }
@@ -239,6 +253,12 @@ impl<'a> JoinValidator<'a> {
         match (self.routes.reference(home, table), context) {
             (Reached::Read, _) => ValidationResponse::default(),
             (Reached::Exists, Context::EntityFilter) => self.event_column(node, table, home),
+            (Reached::Exists, Context::Target)
+                if crate::names::is_value_table(home)
+                    && let Some(turn) = self.routes.turn(home, table) =>
+            {
+                self.value_target(node, home, table, &turn)
+            }
             (Reached::Exists, Context::Target | Context::Aggregation) => {
                 let column = ast::column_name(node)
                     .map(|c| c.col_name)
@@ -280,6 +300,42 @@ impl<'a> JoinValidator<'a> {
                 missing(node, &explanation)
             }
         }
+    }
+
+    /// The refusal of `node`, a column of `table` as the target of a
+    /// query over the values of a column (`home`), each of which reaches
+    /// many rows of `table` through the rows of `turn`: no one value to
+    /// predict for each. It names the count of those rows to write instead.
+    fn value_target(
+        &self,
+        node: &NodeRef,
+        home: &str,
+        table: &str,
+        turn: &str,
+    ) -> ValidationResponse {
+        let node_fqn = ast::fqn(node);
+        let column = ast::column_name(node)
+            .map(|c| c.col_name)
+            .unwrap_or_default();
+        let turn = crate::names::quote_name(turn);
+        let example = match &self.target_condition {
+            Some(condition) => {
+                format!("PREDICT COUNT({turn}.* WHERE {condition}, 0, 30, days) > 0")
+            }
+            None => format!("PREDICT COUNT({turn}.* WHERE {node_fqn} = <value>, 0, 30, days) > 0"),
+        };
+        ValidationResponse::error(ValidationError::new(
+            format!("Couldn't pick a unique {node_fqn} for each {home}"),
+            format!(
+                "{}: Encountered an error, we have found multiple '{column}' values in the \
+                 '{table}' table for a single '{home}': each reaches many rows of '{table}' \
+                 through its rows of {turn}. Predict over those rows instead, for example: \
+                 {example}.",
+                loc_start(node)
+            ),
+            codes::JOIN_AMBIGUOUS_TARGET_VALUE,
+            span(node),
+        ))
     }
 
     /// The last link of the route an aggregation of `fkey_table` follows to

@@ -256,6 +256,14 @@ impl JoinPath {
         shaped.then(|| self.steps[turn].link.parent.as_str())
     }
 
+    /// The table a path going down and then up turns at: the last table it
+    /// reaches by a link down, from each of whose rows the links after it
+    /// reach one row; none for a path ending down or never going down.
+    pub fn turn(&self) -> Option<&str> {
+        let last = self.steps.iter().rposition(|s| !s.up)?;
+        (last + 1 < self.steps.len()).then(|| self.steps[last].link.child.as_str())
+    }
+
     /// The tables the path passes, `start` first and `goal` last.
     pub fn tables(&self) -> Vec<&str> {
         let mut tables = vec![self.start.as_str()];

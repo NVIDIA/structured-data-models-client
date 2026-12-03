@@ -9,6 +9,11 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **A query for each value of a column reads an entity filter on another table's column.**
+  `FOR EACH orders.item WHERE users.segment = 'a'` was refused (`PQL_JOIN_EVENT_COLUMN_IN_ENTITY_FILTER`): each value reaches many users, through its orders.
+  It now holds for a value some of whose orders, up to the example's anchor time, belong to such a user, as `COUNT(orders.* WHERE users.segment = 'a', -INF, 0, days) > 0` does, read along the same links; the client warns with `FILTER_CHOSE_EXAMPLES` (`filter_read_as_count`), naming that count.
+  The rows counted are of the table the route turns at, where the column's own table has no time column; this holds for a key's entity too.
+  A static target of such a column (`PREDICT users.age > 30 FOR EACH orders.item`) has no one value for each, and is refused naming the count to predict instead.
 - **An entity filter on a column many rows hold for each entity means some such row.**
   `FOR EACH customers.customer_id WHERE orders.status = 'paid'` was refused (`PQL_JOIN_EVENT_COLUMN_IN_ENTITY_FILTER`): an order is one of many for its customer.
   It now holds for a customer some of whose orders up to the example's anchor time is paid, as `COUNT(orders.* WHERE orders.status = 'paid', -INF, 0, days) > 0` does, and the client warns with `FILTER_CHOSE_EXAMPLES` (`filter_read_as_count`), naming that count.

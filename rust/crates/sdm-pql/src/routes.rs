@@ -56,4 +56,11 @@ pub trait Routes {
 
     /// How a column of `table` is reached from the rows of `home`.
     fn reference(&self, home: &str, table: &str) -> Reached;
+
+    /// The table the route from `home` to `table` turns at, where it goes
+    /// down and then up: the last table it reaches going down, from each of
+    /// whose rows `table` is one row. None where it does not turn so.
+    fn turn(&self, _home: &str, _table: &str) -> Option<String> {
+        None
+    }
 }

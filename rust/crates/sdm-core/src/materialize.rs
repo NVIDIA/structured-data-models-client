@@ -964,16 +964,30 @@ fn entity_filter_shape(
         {
             let column =
                 column_of(target).ok_or_else(|| invariant(Invariant::WellFormedCondition))?;
+            // Counted on the rows of the table the route turns at where the
+            // plan counts there (a table of no time of its own), the column
+            // read up their links; else on the table's own rows.
+            let turn = plan
+                .reference(entity_table, &column.table)
+                .and_then(|(_, r)| r.path.turn())
+                .filter(|turn| {
+                    plan.path(&column.table, entity_table).is_none()
+                        && plan.path(turn, entity_table).is_some()
+                });
+            let (counted, read) = match turn {
+                Some(turn) => (turn.to_owned(), operand(target, turn, plan)?),
+                None => (column.table.clone(), Shape::Column(column.column.clone())),
+            };
             let meets = Shape::Condition {
-                target: Box::new(Shape::Column(column.column.clone())),
+                target: Box::new(read),
                 test: test_of(*op, value)?,
             };
             Ok(Shape::Condition {
                 target: Box::new(Shape::Aggregated(Windowed {
                     aggregation: Some(labels::Aggregation::Count),
                     latest: None,
-                    table: column.table.clone(),
-                    path: planned(plan, &column.table, entity_table)?,
+                    table: counted.clone(),
+                    path: planned(plan, &counted, entity_table)?,
                     column: None,
                     filter: Some(Box::new(meets)),
                     start: None,

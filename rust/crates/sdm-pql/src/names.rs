@@ -64,6 +64,17 @@ pub fn split_column(text: &str) -> ColumnKey {
 
 /// `quote_name`: the name in backticks, each backtick in it doubled, if a
 /// bare identifier cannot spell it.
+/// Whether `name` names a table of a column's values, as
+/// `sdm_contract::names::value_table` writes one (held to it by a test of
+/// the core's).
+pub fn is_value_table(name: &str) -> bool {
+    name.starts_with(VALUE_TABLE_PREFIX)
+}
+
+/// How a table of a column's values is named, as
+/// `sdm_contract::names::value_table` names it.
+pub const VALUE_TABLE_PREFIX: &str = "__kumo_values_";
+
 pub fn quote_name(name: &str) -> String {
     if name == "*" || is_bare(name) {
         return name.to_string();
