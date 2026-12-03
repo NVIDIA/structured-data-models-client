@@ -116,6 +116,35 @@ KNOWN: list[Known] = [
         'plan item: FIRST and LAST are refused as not supported',
     ),
     Known(
+        lambda case: case.grown.topology.reach == 'bridge-child',
+        'plan item (step 5): a route down, up and down again, through a '
+        'bridge to a child of the table it links, is never searched',
+    ),
+    Known(
+        lambda case: (
+            case.question.filter
+            in ('linked-deep', 'linked-role', 'linked-down')
+        ),
+        'plan item (step 5): a filter on a column two links up, on a parent '
+        'two links reach, or down a link, is refused: the query follows one '
+        'foreign key',
+    ),
+    Known(
+        lambda case: (
+            case.question.filter == 'entity-linked'
+            or case.question.target in ('linked-static', 'parent-static')
+        ),
+        'plan item (step 5): a column of another table read on the '
+        "entity's row, as a static target or in the entity filter, is "
+        'refused as an implicit join or an event column',
+    ),
+    Known(
+        lambda case: case.question.target == 'rank-linked',
+        'plan item (step 5, owner decision D2): a ranking of a column of a '
+        'table with no time is refused for want of a time column, not read '
+        'on the timed rows that reach it',
+    ),
+    Known(
         lambda case: (
             case.question.target == 'rank'
             and case.question.filter not in ('none', 'entity')

@@ -1,0 +1,127 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "task": "multiclass_classification"
+ },
+ "indices": [
+  {
+   "type": "int",
+   "value": 1
+  },
+  {
+   "type": "int",
+   "value": 3
+  },
+  {
+   "type": "int",
+   "value": 5
+  },
+  {
+   "type": "int",
+   "value": 7
+  },
+  {
+   "type": "int",
+   "value": 9
+  },
+  {
+   "type": "int",
+   "value": 11
+  }
+ ],
+ "keys": {
+  "d0": [
+   "d0_id"
+  ],
+  "facts": [
+   "fid"
+  ],
+  "p1": [
+   "p1_id"
+  ],
+  "returns": [
+   "returns_id"
+  ]
+ },
+ "known": "plan item (step 5): a column of another table read on the entity's row, as a static target or in the entity filter, is refused as an implicit join or an event column",
+ "links": [
+  [
+   "facts",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "facts",
+   "d0_id",
+   "d0",
+   "d0_id"
+  ],
+  [
+   "returns",
+   "fid",
+   "facts",
+   "fid"
+  ]
+ ],
+ "name": "d1_down_plain_int_entity-key_time-timestamp_star1-linked-static-text-categorical-nulls-0..30-custom-s0",
+ "query": "PREDICT d0.city FOR EACH returns.returns_id",
+ "settings": {
+  "depth": "1",
+  "diamond": "False",
+  "dtype": "text",
+  "entity": "key",
+  "filter": "none",
+  "first": "plain",
+  "hub": "False",
+  "key": "int",
+  "nulls": "True",
+  "orphan": "False",
+  "reach": "down",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "custom",
+  "star": "1",
+  "stype": "categorical",
+  "target": "linked-static",
+  "time": "timestamp",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "d0": [
+   0,
+   1248
+  ],
+  "facts": [
+   1248,
+   6024
+  ],
+  "p1": [
+   7272,
+   1240
+  ],
+  "returns": [
+   8512,
+   1696
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "categorical"
+  ]
+ ],
+ "tables": [
+  "d0",
+  "facts",
+  "p1",
+  "returns"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}

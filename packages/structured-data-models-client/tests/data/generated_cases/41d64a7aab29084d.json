@@ -1,0 +1,149 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "task": "regression"
+ },
+ "indices": [
+  {
+   "type": "int",
+   "value": 1
+  },
+  {
+   "type": "int",
+   "value": 2
+  },
+  {
+   "type": "int",
+   "value": 3
+  },
+  {
+   "type": "int",
+   "value": 4
+  },
+  {
+   "type": "int",
+   "value": 5
+  },
+  {
+   "type": "int",
+   "value": 6
+  },
+  {
+   "type": "int",
+   "value": 7
+  },
+  {
+   "type": "int",
+   "value": 8
+  }
+ ],
+ "keys": {
+  "facts": [
+   "fid"
+  ],
+  "facts_promos": [
+   "link_id"
+  ],
+  "p1": [
+   "p1_id"
+  ],
+  "promo_notes": [
+   "promo_notes_id"
+  ],
+  "promos": [
+   "promos_id"
+  ]
+ },
+ "known": "plan item (step 5): a route down, up and down again, through a bridge to a child of the table it links, is never searched",
+ "links": [
+  [
+   "facts",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "facts_promos",
+   "fid",
+   "facts",
+   "fid"
+  ],
+  [
+   "facts_promos",
+   "promos_id",
+   "promos",
+   "promos_id"
+  ],
+  [
+   "promo_notes",
+   "promos_id",
+   "promos",
+   "promos_id"
+  ]
+ ],
+ "name": "d1_bridge-child_plain_int_entity-key_time-timestamp-sum-float-numerical-nulls-0..30-postgres-s0",
+ "query": "PREDICT SUM(facts.value, 0, 30, days) FOR EACH promo_notes.promo_notes_id",
+ "settings": {
+  "depth": "1",
+  "diamond": "False",
+  "dtype": "float",
+  "entity": "key",
+  "filter": "none",
+  "first": "plain",
+  "hub": "False",
+  "key": "int",
+  "nulls": "True",
+  "orphan": "False",
+  "reach": "bridge-child",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "postgres",
+  "star": "0",
+  "stype": "numerical",
+  "target": "SUM",
+  "time": "timestamp",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "facts": [
+   0,
+   5128
+  ],
+  "facts_promos": [
+   5128,
+   2552
+  ],
+  "p1": [
+   7680,
+   1240
+  ],
+  "promo_notes": [
+   8920,
+   1584
+  ],
+  "promos": [
+   10504,
+   1224
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "numerical"
+  ]
+ ],
+ "tables": [
+  "facts",
+  "facts_promos",
+  "p1",
+  "promo_notes",
+  "promos"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}
