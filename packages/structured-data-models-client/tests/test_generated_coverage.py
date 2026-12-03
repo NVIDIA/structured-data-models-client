@@ -116,15 +116,6 @@ KNOWN: list[Known] = [
         'plan item: FIRST and LAST are refused as not supported',
     ),
     Known(
-        lambda case: (
-            case.question.filter == 'entity-linked'
-            or case.question.target in ('linked-static', 'parent-static')
-        ),
-        'plan item (step 5): a column of another table read on the '
-        "entity's row, as a static target or in the entity filter, is "
-        'refused as an implicit join or an event column',
-    ),
-    Known(
         lambda case: case.question.target == 'rank-linked',
         'plan item (step 5, owner decision D2): a ranking of a column of a '
         'table with no time is refused for want of a time column, not read '

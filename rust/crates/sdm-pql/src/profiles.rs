@@ -29,8 +29,6 @@ pub struct Permits {
     pub multilabel: bool,
     /// `PQL_MODEL_NO_STATIC_LINK_PREDICTION`.
     pub static_link_prediction: bool,
-    /// `PQL_MODEL_NO_IMPLICIT_JOIN`.
-    pub implicit_joins: bool,
     /// `PQL_MODEL_NO_STRING_COMPARISON`.
     pub text_order: bool,
     /// `PQL_MODEL_UNSUPPORTED_COLUMN_OPERATION`.
@@ -55,7 +53,6 @@ impl Default for Permits {
             static_multilabel: false,
             multilabel: false,
             static_link_prediction: false,
-            implicit_joins: false,
             text_order: false,
             any_column_in_filters: false,
             first_last_count_distinct: false,

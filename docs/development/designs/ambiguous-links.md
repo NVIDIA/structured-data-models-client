@@ -43,6 +43,11 @@ No public API change: no new grammar, options, error types or tables.
    - When the tied routes differ at the last link, the warning offers `FOR EACH <table>.<link column>` naming an alternative last link, never the chosen one (today `routes.rs:374-377` names the chosen link; it changes to the first alternative that differs there).
    - When the tied routes share the last link and differ only before it, `FOR EACH` cannot choose between them; the warning says the tie rules decided and gives the existing schema-level remedy: leave the unwanted link out of the schema for that request, which is no API change.
 
+## A column of another table (step 5)
+
+A static target, or a filter's column, of a table reached by more than one route up is read along the route the rules that read the schema alone choose (fewest links, fewest role links, then link columns in order), and warned of with `ROUTE_CHOSEN` (`reference_route_chosen`), naming the route read, every route found and the schema-level remedy.
+The refusal `PQL_JOIN_AMBIGUOUS_FOREIGN_KEY`, which asked the caller to drop all but one of the links, is gone.
+
 ## Not doing
 
 - Union of links, or a pick without a warning.

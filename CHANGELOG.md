@@ -9,6 +9,12 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **A column of a table the entity's row reaches up links is read on it.**
+  `PREDICT customers.segment FOR EACH orders.order_id`, a column of the table a link of the entity's table points at, was refused as an implicit join (`PQL_MODEL_NO_IMPLICIT_JOIN`), and the entity filter could name such a column one link up only.
+  Both now read the column of any table the entity's row reaches by links up within six links, along the route the schema chooses, one value for each entity; the target's column is kept out of what the model reads.
+  The column is read as its row is now, whatever the anchor time; the client warns of it in the entity filter and `ASSUMING` with `ROUTE_CHOSEN` (`reference_read_as_now`).
+  A table reached by two links of one length, such as `orders.buyer` and `orders.seller` into `users`, is read along the one the schema chooses and warned of (`reference_route_chosen`), where it was refused as `PQL_JOIN_AMBIGUOUS_FOREIGN_KEY`; that code and `PQL_MODEL_NO_IMPLICIT_JOIN` are gone.
+  A column many rows hold for one entity is refused as before.
 - **An aggregation's filter reads a column of any table its rows reach up links.**
   `WHERE` inside an aggregation could name a column of a table one link up from the aggregated rows, and nothing further.
   It now names a column of any table the rows reach by links up within six links, such as `WHERE regions.name = 'EU'` on sales through their stores, along the route chosen by the schema alone: the fewest links, then the fewest role links, then the link columns in order.

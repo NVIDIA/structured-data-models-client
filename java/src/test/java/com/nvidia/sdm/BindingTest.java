@@ -29,6 +29,7 @@ class BindingTest {
     private static final String BASE = "s0.accept.binary-classification";
     private static final Set<String> ACCEPTED = Set.of(
         BASE, "s0.accept.multiclass-classification", "s0.accept.sum-window",
+        "s0.answer.static-parent",
         "s0.boundary.deepest", "s0.boundary.depth-999", "s0.boundary.digits-4300",
         "s0.boundary.escape-lone-surrogate", "s0.boundary.escape-surrogate-pair",
         "s0.boundary.escapes", "s0.boundary.start-past-64kb");
@@ -37,7 +38,6 @@ class BindingTest {
         Map.entry("s0.boundary.escape-truncated", "PQL_VALUE_INVALID_LITERAL"),
         Map.entry("s0.refuse.date-impossible", "PQL_VALUE_INVALID_LITERAL"),
         Map.entry("s0.refuse.join-event-filter", "PQL_JOIN_EVENT_COLUMN_IN_ENTITY_FILTER"),
-        Map.entry("s0.refuse.model-implicit-join", "PQL_MODEL_NO_IMPLICIT_JOIN"),
         Map.entry("s0.refuse.parse-syntax", "PQL_PARSE_SYNTAX"),
         Map.entry("s0.refuse.target-foreign-key", "PQL_TARGET_AGGREGATION_ON_FOREIGN_KEY"),
         Map.entry("s0.refuse.task-forecast-zero", "PQL_TASK_FORECAST_NOT_POSITIVE"),

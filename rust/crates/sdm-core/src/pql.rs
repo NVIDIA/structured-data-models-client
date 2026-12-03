@@ -28,8 +28,8 @@ use sdm_contract::facts::LocalZone;
 use sdm_contract::graph::{GraphLink, SchemaGraph};
 use sdm_contract::names;
 use sdm_contract::ops::{
-    ColumnRef, Dtype, PqlDiagnostic, PqlRemedy, QueryColumns, QueryFacts, QueryValidation,
-    Severity, Span, Stype,
+    ColumnRef, Dtype, PqlDiagnostic, QueryColumns, QueryFacts, QueryValidation, Severity, Span,
+    Stype,
 };
 use sdm_contract::plan::{EntityPlan, Followed, Plan, Use};
 use sdm_contract::pql::{
@@ -333,10 +333,7 @@ fn resolve_here(
     let validated = match resolved {
         parser::Resolved::Accepted(validated) => validated,
         parser::Resolved::Refused(response) => {
-            return Ok(Validation::refused(
-                with_link_remedy(diagnostics(&response), schema),
-                warnings,
-            ));
+            return Ok(Validation::refused(diagnostics(&response), warnings));
         }
     };
     let query = checked_query(&validated).map_err(halted)?;
@@ -371,10 +368,7 @@ fn resolve_here(
     let later = found.split_off(found.iter().take_while(|d| is_error(d)).count());
     found.extend(refusals);
     found.extend(later);
-    Ok(Validation::refused(
-        with_link_remedy(found, schema),
-        warnings,
-    ))
+    Ok(Validation::refused(found, warnings))
 }
 
 /// What the query validator permits of a model with `can`.
@@ -385,7 +379,6 @@ fn permits(can: &crate::profiles::Capabilities) -> parser::Permits {
         static_multilabel: can.static_multilabel,
         multilabel: can.multilabel,
         static_link_prediction: can.static_link_prediction,
-        implicit_joins: can.implicit_joins,
         text_order: can.text_order,
         any_column_in_filters: can.any_column_in_filters,
         first_last_count_distinct: can.first_last_count_distinct,
@@ -895,7 +888,8 @@ fn aggregations(query: &CheckedQuery) -> Vec<(String, String)> {
 /// Each column of another table `query` reads, as (the table it is read
 /// on, the table holding it, the column), in the order the query names
 /// them, outer first: inside an aggregation's filter, read on the rows it
-/// aggregates (`data-model-design.md`, 2.5).
+/// aggregates; elsewhere, on the entity's row (`data-model-design.md`,
+/// 2.5).
 fn references(query: &CheckedQuery) -> Vec<(String, String, String)> {
     fn read<'a>(node: &'a PqlNode, home: Option<&'a str>, out: &mut Vec<(String, String, String)>) {
         match &node.kind {
@@ -921,6 +915,14 @@ fn references(query: &CheckedQuery) -> Vec<(String, String, String)> {
             }
         }
     }
+    let entity = match &query.entity.kind {
+        NodeKind::Filter { target, .. } => target,
+        _ => &query.entity,
+    };
+    let entity_table = match &entity.kind {
+        NodeKind::Column { column } => Some(column.table.as_str()),
+        _ => None,
+    };
     let mut out = Vec::new();
     for part in [
         Some(&query.entity),
@@ -930,7 +932,7 @@ fn references(query: &CheckedQuery) -> Vec<(String, String, String)> {
     .into_iter()
     .flatten()
     {
-        read(part, None, &mut out);
+        read(part, entity_table, &mut out);
     }
     out
 }
@@ -943,91 +945,6 @@ fn aggregated_table(target: &PqlNode) -> Option<&str> {
         NodeKind::Filter { target, .. } => aggregated_table(target),
         _ => None,
     }
-}
-
-/// `found`, the first refusal of a link that is not unique given how to
-/// keep one of the links in the caller's schema: the pair of tables the
-/// refusals name, among those one table reaches another by more than one
-/// column, or the only such pair; nothing where none can be named.
-fn with_link_remedy(mut found: Vec<PqlDiagnostic>, schema: &SchemaGraph) -> Vec<PqlDiagnostic> {
-    let Some(at) = found
-        .iter()
-        .position(|d| is_error(d) && d.message.contains("is not unique"))
-    else {
-        return found;
-    };
-    let reasons: Vec<&str> = found
-        .iter()
-        .filter(|d| is_error(d))
-        .map(|d| d.message.as_str())
-        .collect();
-    let reasons = reasons.join("; ");
-    // Each pair of tables, in the order its first link is held, and the
-    // columns through which one reaches the other.
-    let mut ways: Vec<((&str, &str), Vec<&str>)> = Vec::new();
-    for link in &schema.links {
-        // The caller's relationships: links of one column, not the links
-        // between keys of several the schema folds into one.
-        let Some((column, _)) = link
-            .single()
-            .filter(|(column, _)| !column.starts_with(names::FOLDED_PREFIX))
-        else {
-            continue;
-        };
-        let pair = (link.child.as_str(), link.parent.as_str());
-        match ways.iter_mut().find(|(held, _)| *held == pair) {
-            Some((_, columns)) => columns.push(column),
-            None => ways.push((pair, vec![column])),
-        }
-    }
-    let ambiguous: Vec<((&str, &str), Vec<&str>)> = ways
-        .into_iter()
-        .filter(|(_, columns)| columns.len() > 1)
-        .map(|(pair, mut columns)| {
-            columns.sort_unstable();
-            (pair, columns)
-        })
-        .collect();
-    let crossed: Vec<&((&str, &str), Vec<&str>)> = ambiguous
-        .iter()
-        .filter(|((source, target), _)| {
-            reasons.contains(&format!("table {source} "))
-                && reasons.contains(&format!("table {target} "))
-        })
-        .collect();
-    if ambiguous.is_empty() || (ambiguous.len() > 1 && crossed.is_empty()) {
-        return found;
-    }
-    let chosen = if crossed.is_empty() {
-        ambiguous.iter().collect::<Vec<_>>()
-    } else {
-        crossed
-    };
-    let Some(((source, target), columns)) = chosen.into_iter().min() else {
-        return found;
-    };
-    let texts = |names: &[&str]| {
-        Detail::List(
-            names
-                .iter()
-                .map(|n| Scalar::Utf8((*n).to_owned()))
-                .collect(),
-        )
-    };
-    found[at].remedy = Some(PqlRemedy {
-        sentence: Sentence::LinkAmbiguousRemedy,
-        fields: [
-            ("source_table", Detail::text(*source)),
-            ("target_table", Detail::text(*target)),
-            ("columns", texts(columns)),
-            ("kept", Detail::text(columns[0])),
-            ("others", texts(&columns[1..])),
-        ]
-        .into_iter()
-        .map(|(name, value)| (name.to_owned(), value))
-        .collect(),
-    });
-    found
 }
 
 /// A response's errors, then its warnings.

@@ -263,12 +263,6 @@ fn diagnostic_rules_return_their_named_errors() {
         ),
         (
             "schema-1",
-            "RELATIONAL",
-            r###"PREDICT users.age FOR EACH orders.order_id"###,
-            &["PQL_MODEL_NO_IMPLICIT_JOIN"],
-        ),
-        (
-            "schema-1",
             "FINE_TUNING",
             r###"PREDICT users.age FOR EACH users.user_id WHERE COUNT(orders.*, -30, 0, days) > 0"###,
             &["PQL_TIME_TEMPORAL_AGGREGATION_NOT_ALLOWED"],
@@ -663,6 +657,19 @@ fn accepted_queries_resolve_columns_windows_and_model_options() {
     assert!(parts.iter().any(
         |n| matches!(n, NodeKind::Constant { literal: PqlLiteral::Int { value } } if value == "0")
     ));
+    // A column of a table the entity's row reaches up a link is read on
+    // it, as a static target, with no `Join`: only aggregations are
+    // joined.
+    let parent = accepted(
+        "PREDICT users.age FOR EACH orders.order_id",
+        "schema-1",
+        "RELATIONAL",
+    );
+    assert!(
+        !nodes(&parent.target)
+            .iter()
+            .any(|n| matches!(n, NodeKind::Join { .. }))
+    );
     for (which, model, target, entity, mode) in [
         (
             "schema-3",

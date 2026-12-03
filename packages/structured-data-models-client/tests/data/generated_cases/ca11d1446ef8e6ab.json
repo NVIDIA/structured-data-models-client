@@ -5,9 +5,8 @@
  "expected": {
   "code": "INVALID_REQUEST",
   "one_of": [
-   "is not reachable through a foreign key",
-   "a query follows one foreign key rather than a path",
-   "There is no foreign key from table"
+   "we have found multiple",
+   "by no route of foreign keys within"
   ],
   "refusal": "linked-target",
   "says": []

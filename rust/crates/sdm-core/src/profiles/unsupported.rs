@@ -93,7 +93,6 @@ pub enum Rule {
     StaticMultilabel,
     Multilabel,
     StaticLinkPrediction,
-    ImplicitJoin,
     TextOrder,
     KeyColumnFilter,
     ColumnOperation,
@@ -149,7 +148,6 @@ impl Rule {
             R::StaticMultilabel => "static_multilabel",
             R::Multilabel => "multilabel",
             R::StaticLinkPrediction => "static_link_prediction",
-            R::ImplicitJoin => "implicit_join",
             R::TextOrder => "text_order",
             R::KeyColumnFilter => "key_column_filter",
             R::ColumnOperation => "column_operation",
@@ -284,7 +282,9 @@ pub const UNSUPPORTED: &[Unsupported] = &[
         "a static column read at past anchors leaks today's value",
         NoAnswer,
     )
-    .instead("Move the static condition into the entity filter, as in FOR EACH t.id WHERE t.c = 1."),
+    .instead(
+        "Move the static condition into the entity filter, as in FOR EACH t.id WHERE t.c = 1.",
+    ),
     entry(
         R::StaticListDistinctClassify,
         Pql("PQL_TARGET_LIST_DISTINCT_CLASSIFY_STATIC"),
@@ -322,7 +322,9 @@ pub const UNSUPPORTED: &[Unsupported] = &[
         "several classes of a column with no window",
         Planned(8),
     )
-    .instead("To predict one class, drop CLASSIFY; to predict over time, give the target a window."),
+    .instead(
+        "To predict one class, drop CLASSIFY; to predict over time, give the target a window.",
+    ),
     entry(
         R::Multilabel,
         Pql("PQL_MODEL_NO_MULTILABEL"),
@@ -330,7 +332,9 @@ pub const UNSUPPORTED: &[Unsupported] = &[
         "several classes at once",
         Planned(8),
     )
-    .instead("Or ask about one value at a time, as in COUNT(t.* WHERE t.c = 'v', 0, 30, days) > 0."),
+    .instead(
+        "Or ask about one value at a time, as in COUNT(t.* WHERE t.c = 'v', 0, 30, days) > 0.",
+    ),
     entry(
         R::StaticLinkPrediction,
         Pql("PQL_MODEL_NO_STATIC_LINK_PREDICTION"),
@@ -338,14 +342,6 @@ pub const UNSUPPORTED: &[Unsupported] = &[
         "LIST_DISTINCT with no window",
         Planned(8),
     ),
-    entry(
-        R::ImplicitJoin,
-        Pql("PQL_MODEL_NO_IMPLICIT_JOIN"),
-        Validator,
-        "a column of another table outside an aggregation's filter",
-        Planned(5),
-    )
-    .instead("To filter on another table's column, filter inside an aggregation, as in COUNT(t.* WHERE other.c = 'x', 0, 30, days)."),
     entry(
         R::TextOrder,
         Pql("PQL_MODEL_NO_STRING_COMPARISON"),

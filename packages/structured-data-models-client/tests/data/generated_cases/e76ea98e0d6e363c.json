@@ -3,7 +3,12 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
-  "task": "regression"
+  "code": "INVALID_REQUEST",
+  "one_of": [],
+  "refusal": "event-column",
+  "says": [
+   "Move this condition inside an aggregation"
+  ]
  },
  "indices": [
   {
@@ -54,7 +59,6 @@
    "p1_id"
   ]
  },
- "known": "plan item (step 5): a column of another table read on the entity's row, as a static target or in the entity filter, is refused as an implicit join or an event column",
  "links": [
   [
    "facts",

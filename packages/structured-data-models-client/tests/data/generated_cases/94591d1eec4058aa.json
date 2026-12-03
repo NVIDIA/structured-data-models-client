@@ -3,6 +3,32 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
+  "labels": [
+   {
+    "2024-03-01": [
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "str",
+       "value": "paris"
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "str",
+       "value": "paris"
+      }
+     ]
+    ]
+   }
+  ],
   "task": "multiclass_classification"
  },
  "indices": [
@@ -34,7 +60,6 @@
    "p1_id"
   ]
  },
- "known": "plan item (step 5): a column of another table read on the entity's row, as a static target or in the entity filter, is refused as an implicit join or an event column",
  "links": [
   [
    "p1",

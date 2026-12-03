@@ -470,6 +470,20 @@ def answer(case: Any) -> Answer:
             raise NoAnswer(
                 'linked-target', f'{read}.city is not one value per entity'
             )
+    if question.filter == 'entity-linked':
+        # A column many rows hold for one entity has no one value to
+        # compare in the entity filter: refused, as before, while owner
+        # decision D5 is open.
+        home, home_column = grown.entity.split('.')
+        found_read = (
+            reached(case, home, 'facts', 'status')
+            if grown.keys.get(home) == home_column
+            else None
+        )
+        if found_read is None or not reads_one(found_read[0]):
+            raise NoAnswer(
+                'event-column', 'facts.status is not one value per entity'
+            )
     if target == 'past':
         raise NoAnswer('past', 'the window ends at the prediction time')
     if target in ('SUM', 'AVG', 'MIN', 'MAX') and stype != 'numerical':
@@ -701,7 +715,7 @@ def label(case: Any, found: Answer, entity: Any, anchor: pd.Timestamp) -> Any:
     """The label of `entity` at `anchor`, or None where it has none; a
     ranking's is a list, one bool per candidate."""
     question = case.question
-    if question.target == 'static':
+    if question.target in ('static', 'linked-static', 'parent-static'):
         held = found.static.get(entity)
         if held is None or (not isinstance(held, str) and pd.isna(held)):
             return None
@@ -794,9 +808,8 @@ def passes_entity_filter(
     case: Any, found: Answer, entity: Any, anchor: pd.Timestamp
 ) -> bool:
     """`COUNT(facts.*, -INF, 0, days) > 0` at `anchor`; or `facts.status =
-    'paid'` read on the entity's row as the rows are now, whatever the
-    anchor: one value where the entity reaches `facts` by links up alone,
-    else whether some row it reaches holds it."""
+    'paid'` read on the entity's row as the row it reaches up links is
+    now, whatever the anchor."""
     if case.question.filter == 'entity-linked':
         grown = case.grown
         table, column = grown.entity.split('.')
@@ -822,7 +835,10 @@ def labelled(case: Any, found: Answer, anchor: pd.Timestamp) -> dict[Any, Any]:
     out = {}
     asked = set(case.grown.indices)
     for entity in found.entities:
-        if case.question.target == 'static' and entity in asked:
+        if (
+            case.question.target in ('static', 'linked-static', 'parent-static')
+            and entity in asked
+        ):
             continue
         if not passes_entity_filter(case, found, entity, anchor):
             continue

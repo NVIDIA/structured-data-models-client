@@ -3,6 +3,138 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
+  "labels": [
+   {
+    "2023-12-02": [
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ]
+    ],
+    "2024-01-01": [
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "float",
+       "value": 1.5
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "float",
+       "value": 1.5
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ]
+    ],
+    "2024-01-31": [
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ]
+    ]
+   }
+  ],
   "task": "regression"
  },
  "indices": [
@@ -66,7 +198,6 @@
    "returns_id"
   ]
  },
- "known": "plan item (step 5): a column of another table read on the entity's row, as a static target or in the entity filter, is refused as an implicit join or an event column",
  "links": [
   [
    "facts",

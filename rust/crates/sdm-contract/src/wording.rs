@@ -1228,6 +1228,9 @@ pub fn template(sentence: Sentence) -> Template {
         S::ReferenceRouteChosenMany => said(
             r#"Table '{home}' reaches table '{table}' by more than one route of foreign keys, and {column} is read along {chosen}, since {decided_by}. Routes found: {routes!R}; and {more:,} more. To read it along another route, leave the links it should not follow out of the schema for this request."#,
         ),
+        S::ReferenceReadAsNow => said(
+            r#"{column} is read on each '{home}' row as the '{table}' row it reaches is now, whatever the anchor time, so a value changed after it is seen. To read the value as it was, keep it on '{home}' itself."#,
+        ),
         S::CompositeLinksRead => said(
             r#"Read {links!a} as link(s) between keys of several columns. A query follows each through all of its columns together; the schema's relationships list links of one column only, so these are not among them."#,
         ),

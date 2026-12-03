@@ -583,9 +583,13 @@ enum Invariant {
     /// An aggregation's table reaches the entity's by the path the plan
     /// holds for the two (the join validator and the plan).
     PathReachesEntity,
-    /// A filter's operand is a column of its table, or of a table the plan
-    /// holds a reference to from it (the join validator and the plan).
+    /// A column a query reads on a table's rows is one of its own, or of a
+    /// table they reach up links alone, which the plan holds a reference
+    /// to (the join validator and the plan).
     FilterOperandOnItsTable,
+    /// A `Join` holds an aggregation; a column of another table is read
+    /// along a reference (the join validator).
+    JoinHoldsAnAggregation,
     /// A condition tests a column or an aggregation, and `AND` and `OR`
     /// have two sides (the grammar and the type rules).
     WellFormedCondition,
@@ -623,15 +627,11 @@ fn shape(node: &PqlNode, entity_table: &str, plan: &Plan) -> Result<Shape, CoreE
         // A join holds an aggregation (`execute_join`).
         NodeKind::Join { target, .. } => match &target.kind {
             NodeKind::Aggregation { .. } => shape(target, entity_table, plan),
-            _ => Err(assumed(Rule::ImplicitJoin)),
+            _ => Err(invariant(Invariant::JoinHoldsAnAggregation)),
         },
-        NodeKind::Column { column } => {
-            if column.table == entity_table && column.column != "*" {
-                Ok(Shape::Column(column.column.clone()))
-            } else {
-                Err(assumed(Rule::ImplicitJoin))
-            }
-        }
+        // A column of the entity's row, or of a table it reaches up links
+        // alone, one value for each entity.
+        NodeKind::Column { .. } => operand(node, entity_table, plan),
         NodeKind::Aggregation {
             aggregation,
             target,
@@ -3446,19 +3446,25 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // For each route through a shared parent, how many of the entities the
     // last draw labelled reach no parent.
     let mut unreached_entities: BTreeMap<PathKey, usize> = BTreeMap::new();
-    if let Some(frame) = &frames
-        && asked.task == Task::Regression
-        && let Shape::Column(column) = &asked.target
-        && frame.two_whole_values(&asked.entity_table, column)?
-    {
+    // A static target read along a reference is its table's column.
+    let two_whole = match (&frames, &asked.target) {
+        (Some(frame), Shape::Column(column)) if asked.task == Task::Regression => {
+            let (table, column) = held_by(&plan, &asked.entity_table, column)?;
+            frame
+                .two_whole_values(&table, &column)?
+                .then_some((table, column))
+        }
+        _ => None,
+    };
+    if let Some((table, column)) = two_whole {
         asker.warn(
             CoreWarning::new(
                 Sentence::BinaryTargetAsQuantity,
                 "a numerical target with two whole values is being asked as a regression",
             )
             .with_fields([
-                ("table", Detail::text(&asked.entity_table)),
-                ("column", Detail::text(column)),
+                ("table", Detail::text(&table)),
+                ("column", Detail::text(&column)),
             ]),
         );
     }
@@ -3642,6 +3648,10 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     for shape in &asked.choosing {
         shape.entity_columns(&mut entity_columns);
     }
+    // The columns of other tables the target and the entity filter read
+    // on the entity's row, each read along its reference's path for the
+    // rows drawn, from the entity's column the path starts from.
+    let entity_reads = extensions(&graph, &plan, &mut entity_columns)?;
     let mut filters = Vec::new();
     if entity.column(&key).is_none_or(|c| c.nullable) {
         filters.push(Filter::NotNull {
@@ -3677,6 +3687,12 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         sdm_contract::data::FilterKind::ALL.into()
     };
     for filter in pushdown::entity_filters(&asked, entity) {
+        // A static target read along a reference holds no column of the
+        // entity's table to ask a value of; the labels keep its examples
+        // with a value.
+        if matches!(&filter, Filter::NotNull { column } if entity.column(column).is_none()) {
+            continue;
+        }
         if filter.taken_by(&taken) && !filters.contains(&filter) {
             filters.push(filter);
         }
@@ -3792,6 +3808,9 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             .await?;
             (sampled, None)
         };
+        // OWNER DECISION D4 (`data-model-design.md`, 2.5): each column of
+        // another table is read as its row is now, at no anchor.
+        let sampled = extended(asker, &read_times, &entity_reads, sampled).await?;
         // With value filters, no row drawn is no entity passing them: the
         // labels below find no example and say so.
         if sampled.num_rows() == 0 && !filtered && !per_anchor {
@@ -4192,12 +4211,17 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // features, as the reference's sampler requires.
     let mut excluded_columns = BTreeSet::new();
     asked.target.entity_columns(&mut excluded_columns);
-    let mut excluded: Vec<(String, String)> = excluded_columns
-        .into_iter()
-        .map(|column| (entity.name.clone(), column))
-        .collect();
-    for (_, column) in &excluded {
-        if !graph.features(entity).iter().any(|(n, _)| n == column) {
+    // A column read along a reference is kept out of the table holding it.
+    let mut excluded: Vec<(String, String)> = Vec::new();
+    for column in excluded_columns {
+        let held = held_by(&plan, &entity.name, &column)?;
+        if !excluded.contains(&held) {
+            excluded.push(held);
+        }
+    }
+    for (table, column) in &excluded {
+        let features = graph.table(table).map(|t| graph.features(t));
+        if !features.is_some_and(|f| f.iter().any(|(n, _)| n == column)) {
             return Err(invalid(
                 Sentence::TargetNotAFeature,
                 "the column a static target reads is not one of its table's features",
@@ -5093,6 +5117,22 @@ impl Extension<'_> {
     }
 }
 
+/// The table and the column a column of the rows of `home` holds: one of
+/// its own, or one of another table read along a reference of `plan`
+/// ([`names::reference_column`]).
+fn held_by(plan: &Plan, home: &str, column: &str) -> Result<(String, String), CoreError> {
+    Ok(match names::decode(column) {
+        Some(names::Hidden::Reference { index, column }) => {
+            let reference = plan
+                .references
+                .get(index)
+                .ok_or_else(|| internal("a column read along a path names no reference"))?;
+            (reference.table.clone(), column)
+        }
+        _ => (home.to_owned(), column.to_owned()),
+    })
+}
+
 /// The column of a link of one column walked up: its own, on the child.
 fn link_column(step: &sdm_contract::plan::PathStep) -> Result<String, CoreError> {
     let (child, _) = step
@@ -5139,6 +5179,27 @@ fn extension<'g>(
         path,
         column,
     }))
+}
+
+/// The reads along references of `plan` that `columns`, the columns
+/// asked of the rows of one table, name ([`extension`]): each name
+/// replaced in `columns` by the column of the table its path starts from,
+/// and the reads in the order they are made ([`Extension::order`]).
+fn extensions<'g>(
+    graph: &'g Graph,
+    plan: &Plan,
+    columns: &mut BTreeSet<String>,
+) -> Result<Vec<Extension<'g>>, CoreError> {
+    let mut reads = Vec::new();
+    for name in columns.clone() {
+        if let Some(read) = extension(graph, plan, &name)? {
+            columns.remove(&name);
+            columns.insert(read.start.clone());
+            reads.push(read);
+        }
+    }
+    reads.sort_by(|a, b| a.order().cmp(&b.order()));
+    Ok(reads)
 }
 
 impl Windowed {
@@ -5215,18 +5276,10 @@ fn fetches<'g>(
         }
         // A column of another table is read along its reference's path,
         // from the column of the aggregated table the path starts from,
-        // which the aggregated table's read holds.
-        // Each aggregation's in its order, after those of the
-        // aggregations before it on the same path.
-        let mut references = Vec::new();
-        for name in columns.clone() {
-            if let Some(read) = extension(graph, plan, &name)? {
-                columns.remove(&name);
-                columns.insert(read.start.clone());
-                references.push(read);
-            }
-        }
-        references.sort_by(|a, b| a.order().cmp(&b.order()));
+        // which the aggregated table's read holds. Each aggregation's in
+        // its order, after those of the aggregations before it on the same
+        // path.
+        let references = extensions(graph, plan, &mut columns)?;
         match out.iter_mut().find(|f| f.key() == key) {
             Some(fetch) => {
                 fetch.start = earliest(fetch.start, windowed.start);
@@ -7077,17 +7130,6 @@ mod lifted {
         };
         assert_eq!(error.sentence, Sentence::NotYetMaterialize, "{error:?}");
         assert_eq!(error.fields["rule"], Detail::text(rule.name()));
-    }
-
-    #[test]
-    fn a_column_of_another_table_is_refused_by_its_rule() {
-        let query = lifted(
-            "PREDICT users.age FOR EACH orders.order_id",
-            true,
-            Rule::ImplicitJoin,
-            |c| c.implicit_joins = true,
-        );
-        refused_by(asked(&query.0, &query.1), Rule::ImplicitJoin);
     }
 
     #[test]

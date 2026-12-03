@@ -587,12 +587,11 @@ def test_a_condition_mixing_the_linking_table_and_the_entity_is_lifted():
     assert labels.label.tolist() == expected(labels, SHIP_TO)
 
 
-def test_a_refused_ambiguous_link_says_how_to_keep_one_in_this_schema():
-    r"""A static target reached through two foreign keys is refused, and the
-    refusal names the two columns of the caller's own schema and the edit
-    that keeps one of them."""
-    from sdm_client import StructuredDataError
-
+def test_a_static_target_reached_by_two_links_reads_one_and_says_which():
+    r"""A static target reached through two foreign keys is read along the
+    one the rules choose, by the schema alone: both are role links, so the
+    first by name, `buyer`. The warning names it, the other and how to
+    choose another."""
     users = pd.DataFrame({'user_id': [1, 2, 3], 'age': [5.0, 6.0, 7.0]})
     orders = pd.DataFrame(
         {'oid': [1, 2, 3], 'buyer': [1, 2, 3], 'seller': [2, 3, 1]}
@@ -607,14 +606,19 @@ def test_a_refused_ambiguous_link_says_how_to_keep_one_in_this_schema():
                 Relationship('orders', 'buyer', 'users', 'user_id'),
             ],
         )
-    with pytest.raises(StructuredDataError) as refused:
-        PredictiveQuery(
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        request = PredictiveQuery(
             'PREDICT users.age FOR EACH orders.oid', schema
         ).materialize(indices=[1], model=KumoRelational())
-    assert str(refused.value).endswith(
-        " In this schema 'orders' reaches 'users' through 'buyer', 'seller';"
-        " to keep 'buyer', schema.relationships = [link for link in"
-        " schema.relationships if not (link.source_table == 'orders' and"
-        " link.target_table == 'users' and link.source_column in"
-        " ['seller'])]."
-    )
+    said = [str(w.message) for w in caught]
+    chosen = [t for t in said if 'orders -> users (orders.buyer)' in t]
+    assert chosen, said
+    assert 'orders -> users (orders.seller)' in chosen[0]
+    table = request.payloads[0]['context']['instance_table']
+    rows = pd.DataFrame(table['rows'], columns=table['columns'])
+    assert len(rows)
+    for entity, label in zip(
+        rows['__kumo_entity_ref_0'], rows['TARGET'], strict=True
+    ):
+        assert float(label) == float(users.age[int(entity) - 1]), rows
