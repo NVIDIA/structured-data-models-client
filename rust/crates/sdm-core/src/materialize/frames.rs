@@ -355,7 +355,9 @@ pub(crate) fn prepare(
     // into one hidden column of its table, by the codec every route folds
     // with (`composite-keys.md`): the graph keys and links by it alone.
     let folded = sdm_schema::fold::operational(&read.description);
-    let description = folded.description;
+    // Each table whose time is derived given its hidden time column, from
+    // the frames' rows below (`sdm_schema::derive`).
+    let (description, derived) = sdm_schema::derive::operational(&folded.description);
     let native = sdm_engine::graph::NativeGraph::new(&description)?;
     let graph = native.topology.clone();
     let times = Times::for_frames(crate::describe::text_reader(facts)?);
@@ -374,6 +376,22 @@ pub(crate) fn prepare(
         if tables.insert(name, rows).is_some() {
             return Err(internal("duplicate frame table name"));
         }
+    }
+    for one in &derived {
+        let table = graph
+            .table(&one.table)
+            .ok_or_else(|| internal("frame table is absent from schema"))?;
+        let rows = tables
+            .get(&one.table)
+            .ok_or_else(|| internal("a derived time's frame is absent"))?;
+        let raw = super::derived::with_raw_time(one, rows, &|name| {
+            tables
+                .get(name)
+                .cloned()
+                .ok_or_else(|| internal("a time path's frame is absent"))
+        })?;
+        let read = times.read(asker, table, raw)?;
+        tables.insert(one.table.clone(), read);
     }
     let identities = BTreeMap::new();
     let snapshot = Snapshot::new_frame(&native, tables, None, identities)?;

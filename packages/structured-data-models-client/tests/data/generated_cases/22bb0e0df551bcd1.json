@@ -52,7 +52,6 @@
    "p1_id"
   ]
  },
- "known": "plan item: a time column read through a link (time_columns={'facts': 'date_id.date'}) is refused as no column",
  "links": [
   [
    "facts",

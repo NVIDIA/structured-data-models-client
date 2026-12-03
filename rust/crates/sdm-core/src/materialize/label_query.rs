@@ -154,6 +154,13 @@ pub(crate) async fn extract(
         ));
         inputs.description = folded.description;
     }
+    let derived_times = if frames.is_none() {
+        let (operational, derived) = sdm_schema::derive::operational(&inputs.description);
+        inputs.description = operational;
+        derived
+    } else {
+        Vec::new()
+    };
     let graph = match &frames {
         Some(frame) => frame.graph(),
         None => Graph::new(&inputs.description)?,
@@ -265,6 +272,7 @@ pub(crate) async fn extract(
     );
     times.frames = frames.clone();
     times.text_utc |= frames.is_some();
+    super::derived::hold(asker, &graph, &times, &derived_times).await?;
     // The link the entity names, read through its member filter.
     if let Some(named) = &validated.link
         && let Some(masked) =

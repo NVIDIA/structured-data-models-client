@@ -460,6 +460,7 @@ fn assemble_described(
         tables: described,
         links: once(links),
     };
+    warnings.extend(time_paths(&mut description)?);
     mark_keys(&mut description);
     warnings.extend(guessed_time_columns(&description, &choices, given));
     warnings.extend(name_each_other(&description.links));
@@ -764,8 +765,12 @@ fn apply_described_keys_and_times(
             }
             ops::Given::Value(Some(column)) => column,
         };
+        // A time read through a link names no column of the table: its path
+        // is resolved once the links are (`sdm_schema::derive`,
+        // [`time_paths`]).
         if !table.columns.iter().any(|c| c.name == *column) {
-            return Err(no_column(name, column, "time_columns", &columns_of(table)));
+            table.time_column = Some(column.clone());
+            continue;
         }
         // One part of a key of several may be the time column
         // (`composite-keys.md`, point 9); a key of only it may not.
@@ -790,6 +795,62 @@ fn apply_described_keys_and_times(
         table.time_column = Some(column.clone());
     }
     Ok(())
+}
+
+/// Each time column naming no column of its table resolved to the path
+/// up its links it names ([`crate::derive::resolve`]), written out in
+/// full, and said; refused naming the paths where it names several, and
+/// as no column where it names none.
+fn time_paths(description: &mut SourceDescription) -> Result<Vec<CoreWarning>, CoreError> {
+    let mut warnings = Vec::new();
+    for at in 0..description.tables.len() {
+        let table = &description.tables[at];
+        let Some(written) = table.time_column.clone() else {
+            continue;
+        };
+        if table.columns.iter().any(|c| c.name == written) {
+            continue;
+        }
+        let name = table.name.clone();
+        let path = match crate::derive::resolve(description, &name, &written) {
+            Ok(Some(path)) => path,
+            Ok(None) => {
+                let columns: Vec<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
+                return Err(no_column(&name, &written, "time_columns", &columns));
+            }
+            Err(paths) => {
+                return Err(invalid(
+                    Sentence::TimePathsSeveral,
+                    "a time column names the time of several rows a table's links lead up to",
+                    "time_columns",
+                )
+                .with_field("table", Detail::text(&name))
+                .with_field("written", Detail::text(&written))
+                .with_field("paths", texts(&paths)));
+            }
+        };
+        description.tables[at].time_column = Some(path.clone());
+        let derived =
+            crate::derive::derived(description, &description.tables[at]).ok_or_else(|| {
+                CoreError::new(Sentence::Internal, "a resolved time path is not derived")
+            })?;
+        let parent = derived
+            .steps
+            .last()
+            .map_or(name.clone(), |s| s.parent.clone());
+        warnings.push(warning(
+            Sentence::TimeThroughLink,
+            "a table's time is read through a link",
+            vec![
+                ("table", Detail::text(&name)),
+                ("written", Detail::text(&written)),
+                ("path", Detail::text(&path)),
+                ("column", Detail::text(&derived.read)),
+                ("parent", Detail::text(&parent)),
+            ],
+        ));
+    }
+    Ok(warnings)
 }
 
 /// The names given, in Python's sorted order (by code point, as Rust

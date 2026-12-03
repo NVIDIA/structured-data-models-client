@@ -207,6 +207,13 @@ async fn run(
                 .ok_or_else(|| internal("example source not initialized"))?
         }
     };
+    // Each table whose time the run derives given its hidden time column,
+    // held once times are read (below); a frame graph's has it already.
+    let (description, derived_times) = if frames.is_none() {
+        sdm_schema::derive::operational(&description)
+    } else {
+        (description, Vec::new())
+    };
     let _lease = frames.as_ref().map(frames::FrameGraph::lease).transpose()?;
     let graph = frames
         .as_ref()
@@ -254,6 +261,7 @@ async fn run(
     );
     times.frames = frames.clone();
     times.text_utc |= frames.is_some();
+    super::derived::hold(&asker, &graph, &times, &derived_times).await?;
     let bounded = graph
         .tables
         .iter()

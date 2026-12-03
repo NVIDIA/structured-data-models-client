@@ -758,10 +758,9 @@ fn keys_and_time_columns_named_are_applied_and_checked() {
         rule(named(&[], &[("nowhere", None)])),
         invalid("time_columns")
     );
-    assert_eq!(
-        rule(named(&[], &[("orders", Some("nothing"))])),
-        invalid("time_columns")
-    );
+    // A name that is no column is resolved as a path up the links once
+    // they are known (`derive`).
+    assert!(named(&[], &[("orders", Some("nothing"))]).is_ok());
     assert_eq!(
         rule(named(&[], &[("orders", Some("order_id"))])),
         invalid("time_columns")
@@ -1135,6 +1134,9 @@ fn every_warning_given_is_listed_and_every_listed_one_is_given() {
         WarningCode::DatesReadDayFirst,
         WarningCode::KeyCandidatesTied,
     ];
+    // Said only where a time is read through a link, which the
+    // assemble tests of `derive` cover.
+    let unsaid = [Sentence::TimeThroughLink];
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     for warning in &given {
         assert!(warning.holds_to_table(), "{warning:?}");
@@ -1143,6 +1145,7 @@ fn every_warning_given_is_listed_and_every_listed_one_is_given() {
     let listed: BTreeSet<&str> = Sentence::ALL
         .iter()
         .filter(|s| matches!(s.code(), Code::Warning(code) if codes.contains(&code)))
+        .filter(|s| !unsaid.contains(s))
         .map(|s| s.as_str())
         .collect();
     assert_eq!(seen, listed);

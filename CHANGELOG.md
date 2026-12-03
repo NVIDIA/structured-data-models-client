@@ -9,6 +9,12 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **A table's time can be read through a link.**
+  `time_columns={'orders': 'date_id.date'}` times each order by the `date` of the `dates` row its `date_id` points at, as a fact table keyed to a date dimension holds its time; the steps may chain (`order_id.date_id.date`), each a link up to its parent's key, so each row has one time.
+  A spelling naming one such path, the column alone (`'date'`) or with its table (`'dates.date'`), is that path; the time is read through a link only where the table has no column of that name, and that is said (`TIME_COLUMNS_GUESSED`).
+  A spelling naming several (`'date'` where an order has an order date and a ship date) is refused, `INVALID_REQUEST`, listing them.
+  The schema keeps the path as the table's time column. A run reads such a table whole once, with the rows its links lead to, and answers every later read of it in memory, so any source, one of your own that answers only `scan` included, is asked only for the columns it holds.
+  A table that names no time is still not given one.
 - **A static target can keep its examples by a windowed entity filter.**
   `PREDICT users.age FOR EACH users.user_id WHERE COUNT(orders.*, -INF, 0, days) > 0` learns from the users who had ordered by each example's anchor, the age read as it is now.
   It was refused with `PQL_TIME_TEMPORAL_AGGREGATION_NOT_ALLOWED`, which is gone.

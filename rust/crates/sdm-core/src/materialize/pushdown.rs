@@ -266,6 +266,11 @@ pub(super) fn has_rows(
     }
     let table = graph.table(&edge.child)?;
     let time = table.time_column.as_ref()?;
+    // A time the run derives is held in memory, never the source's column
+    // (`sdm_schema::derive`).
+    if sdm_contract::names::is_reserved(time) {
+        return None;
+    }
     if !matches!(
         table.column(time)?.received,
         ColumnType::Timestamp { .. } | ColumnType::Date32

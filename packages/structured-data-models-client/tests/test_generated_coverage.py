@@ -98,13 +98,6 @@ class Known:
 #: (`generated-coverage.md`, Order 3).
 KNOWN: list[Known] = [
     Known(
-        lambda case: case.grown.topology.time == 'linked',
-        'plan item: a time column read through a link '
-        "(time_columns={'facts': 'date_id.date'}) is refused as no column",
-        # The schema is refused before any rule of the query is read.
-        refused=lambda reason: True,
-    ),
-    Known(
         lambda case: case.grown.topology.time == 'yyyymmdd',
         'plan item: a YYYYMMDD integer as the time column is refused as '
         'meaning_not_carried',

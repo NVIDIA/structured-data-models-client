@@ -116,6 +116,22 @@ fn value_table_parts(name: &str) -> Option<(String, String)> {
     Some((unhex(table)?, unhex(column)?))
 }
 
+/// The prefix of a table's hidden time column.
+const DERIVED_TIME_PREFIX: &str = "__kumo_time_";
+
+/// The hidden column holding a table's time where its time column is no
+/// timestamp of its own (`sdm-schema`'s `derive`): the prefix, then the
+/// hexadecimal of the UTF-8 of the time column as the caller wrote it
+/// (`date_id.date`, or a column's name).
+pub fn derived_time(written: &str) -> String {
+    format!("{DERIVED_TIME_PREFIX}{}", hex(written))
+}
+
+/// The time column a [`derived_time`] column was made from.
+fn derived_time_parts(name: &str) -> Option<String> {
+    unhex(name.strip_prefix(DERIVED_TIME_PREFIX)?)
+}
+
 /// A table's size feature where it is a table of values: how many member
 /// rows hold the value.
 pub const VALUE_ROWS: &str = "__kumo_rows";
@@ -223,6 +239,8 @@ pub enum Hidden {
     EntityReference(usize),
     /// The copy of a key that is also a link ([`link_copy`]).
     LinkCopy(String),
+    /// A table's time, by the time column as written ([`derived_time`]).
+    DerivedTime(String),
 }
 
 /// What `name` was made from, where the core made it and it still reads
@@ -233,6 +251,9 @@ pub fn decode(name: &str) -> Option<Hidden> {
     }
     if let Some((table, column)) = value_table_parts(name) {
         return Some(Hidden::ValueTable { table, column });
+    }
+    if let Some(written) = derived_time_parts(name) {
+        return Some(Hidden::DerivedTime(written));
     }
     if let Some((link, table, column)) = linked_parts(name) {
         return Some(Hidden::Linked {
@@ -288,7 +309,29 @@ pub fn columns_text<S: AsRef<str>>(columns: &[S]) -> String {
 /// key reads `t.(a, b)`. A folded key named by its digest is shown as it
 /// is.
 pub fn shown(text: &str) -> String {
-    folded_keys_shown(&value_tables_shown(text))
+    folded_keys_shown(&value_tables_shown(&derived_times_shown(text)))
+}
+
+/// `text` with each hidden time column ([`derived_time`]) written as the
+/// time column it was made from.
+fn derived_times_shown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(DERIVED_TIME_PREFIX) {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        let end = DERIVED_TIME_PREFIX.len()
+            + tail[DERIVED_TIME_PREFIX.len()..]
+                .find(|c: char| !c.is_ascii_hexdigit())
+                .unwrap_or(tail.len() - DERIVED_TIME_PREFIX.len());
+        match derived_time_parts(&tail[..end]) {
+            Some(written) => out.push_str(&written),
+            None => out.push_str(&tail[..end]),
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn value_tables_shown(text: &str) -> String {

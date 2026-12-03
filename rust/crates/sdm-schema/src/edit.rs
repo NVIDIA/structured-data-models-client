@@ -407,8 +407,34 @@ fn time_column(
         }
         Given::Value(Some(name)) => name,
     };
+    // A path up the table's links, its time read through them
+    // (`sdm_schema::derive`).
+    if description.tables[at]
+        .columns
+        .iter()
+        .all(|c| c.name != *name)
+    {
+        match crate::derive::resolve(description, table, name) {
+            Ok(Some(path)) => {
+                description.tables[at].time_column = Some(path);
+                return Ok(None);
+            }
+            Ok(None) => {
+                column_at(&description.tables[at], name, "time_column")?;
+            }
+            Err(paths) => {
+                return Err(invalid(
+                    Sentence::TimePathsSeveral,
+                    "a time column names the time of several rows a table's links lead up to",
+                    "time_column",
+                )
+                .with_field("table", Detail::text(table))
+                .with_field("written", Detail::text(name))
+                .with_field("paths", crate::assemble::texts(&paths)));
+            }
+        }
+    }
     let shape = &description.tables[at];
-    column_at(shape, name, "time_column")?;
     if shape.primary_key == [name.clone()] {
         return Err(time_is_key(table, name, "time_column"));
     }

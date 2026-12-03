@@ -919,6 +919,8 @@ sentences! {
     KeyNameShared = "key_name_shared", W::KeyNameShared;
     TimeColumnsTakenEarliest = "time_columns_taken_earliest", W::TimeColumnsGuessed;
     TimeColumnsTakenInsteadOf = "time_columns_taken_instead_of", W::TimeColumnsGuessed;
+    TimeThroughLink = "time_through_link", W::TimeColumnsGuessed;
+    TimePathsSeveral = "time_paths_several", E::InvalidRequest;
     TimeColumnsTakenInsteadOfMany = "time_columns_taken_instead_of_many", W::TimeColumnsGuessed;
     TimeColumnsTakenUncheckedEmpty = "time_columns_taken_unchecked_empty", W::TimeColumnsGuessed;
     TimeColumnsTakenUncheckedSparse = "time_columns_taken_unchecked_sparse", W::TimeColumnsGuessed;

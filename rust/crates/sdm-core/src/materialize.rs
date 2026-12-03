@@ -56,6 +56,7 @@
 //! P1B-3), and the requests and policies it needs of its provider before
 //! anything is fetched.
 
+pub(crate) mod derived;
 pub(crate) mod examples;
 pub(crate) mod frames;
 pub(crate) mod label_query;
@@ -1080,6 +1081,29 @@ fn time_constant(value: &str, offset: Option<i32>) -> Result<i64, CoreError> {
 }
 
 /// One batch of a fetch's answer, all its rows.
+/// The rows of `table` holding `columns`, by one `scan` of the run's
+/// provider, read for their times.
+pub(crate) async fn rows_of_table(
+    asker: &Asker,
+    times: &Times,
+    table: &Table,
+    columns: &[String],
+) -> Result<RecordBatch, CoreError> {
+    let read = one_batch(
+        &ask(
+            asker,
+            DataRequest::Scan {
+                table: table.source.clone(),
+                columns: columns.to_vec(),
+                filters: Vec::new(),
+                limit: None,
+            },
+        )
+        .await?,
+    )?;
+    times.read(asker, table, read)
+}
+
 pub(crate) fn one_batch(data: &ArrowData) -> Result<RecordBatch, CoreError> {
     arrow_select::concat::concat_batches(&data.schema, &data.batches)
         .map_err(|_| internal("a fetch's batches do not concatenate"))
@@ -2439,7 +2463,9 @@ async fn check_leading_columns(asker: &Asker, graph: &Graph) -> Result<(), CoreE
             && !column.unique
         {
             let read = match &table.time_column {
-                Some(time) if table.column(time).is_some() => {
+                // A time the run derives is held in memory, never read by
+                // an index of the source.
+                Some(time) if table.column(time).is_some() && !names::is_reserved(time) => {
                     vec![joined.to_owned(), time.clone()]
                 }
                 _ => vec![joined.to_owned()],
@@ -2706,7 +2732,10 @@ fn consistent(
 fn kept_checks(description: &SourceDescription) -> Result<(), CoreError> {
     meanings_carried(description, None)?;
     for table in &description.tables {
+        // A time the run derives (a path, whole numbers, the key) keeps
+        // its column's own meaning (`sdm_schema::derive`).
         if let Some(time) = &table.time_column
+            && sdm_schema::derive::derived(description, table).is_none()
             && table
                 .columns
                 .iter()
@@ -3209,6 +3238,7 @@ fn resolved(
     // graph was prepared.
     if inputs.frames.is_none() {
         description = sdm_schema::fold::operational(&description).description;
+        description = sdm_schema::derive::operational(&description).0;
     }
     let profile = Profile::resolve(&ProfileSpec {
         name: ProfileName::Relational,
@@ -3453,6 +3483,16 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         ));
         description = folded.description;
     }
+    // Each table whose time the run derives given its hidden time column,
+    // computed and held once the run reads times (below); a frame graph's
+    // tables were given it as the graph was prepared.
+    let derived_times = if frames.is_none() {
+        let (operational, derived) = sdm_schema::derive::operational(&description);
+        description = operational;
+        derived
+    } else {
+        Vec::new()
+    };
 
     // Normal host admission narrows text that fits small offsets. A retained
     // large physical representation can be described without copying, but is
@@ -3665,6 +3705,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     );
     read_times.frames = frames.clone();
     read_times.text_utc |= frames.is_some();
+    derived::hold(asker, &graph, &read_times, &derived_times).await?;
     // The link the entity names, read through its member filter: before
     // the tables of values, which read the same rows.
     if let Some(named) = &validated.link

@@ -659,6 +659,12 @@ pub fn template(sentence: Sentence) -> Template {
             r#"{table}.{column} was taken as the time column because its values start earliest of {among!l}. If another says when a row became true, name it: {advice:name_time_column(table, other)}. If none does, clear it: {advice:clear_time_column(table)}."#,
             Group::TimeColumnsGuessed,
         ),
+        S::TimeThroughLink => said(
+            r#"table {table!r} has no column {written!r}, so its time is read through a link, as {path}: the column {column!r} of the {parent!r} row each of its rows leads up to. A row whose link is empty or names no row has no time."#,
+        ),
+        S::TimePathsSeveral => said(
+            r#"table {table!r} has no column {written!r}, and that names the time of more than one row its links lead up to: {paths!a}. Name one of them in time_columns."#,
+        ),
         S::TimeColumnsTakenInsteadOf => grouped(
             r#"{table}.{column} was taken as the time column rather than {instead_of!l}, which truncates or casts it, since it says when a row happened more precisely. If a question should count by it, name it: {advice:name_time_column(table, other)}."#,
             Group::TimeColumnsGuessed,

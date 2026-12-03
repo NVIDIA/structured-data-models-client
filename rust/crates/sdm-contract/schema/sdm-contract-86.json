@@ -16569,6 +16569,8 @@
         "key_name_shared",
         "time_columns_taken_earliest",
         "time_columns_taken_instead_of",
+        "time_through_link",
+        "time_paths_several",
         "time_columns_taken_instead_of_many",
         "time_columns_taken_unchecked_empty",
         "time_columns_taken_unchecked_sparse",

@@ -53,7 +53,7 @@
    "p1_id"
   ]
  },
- "known": "plan item: a time column read through a link (time_columns={'facts': 'date_id.date'}) is refused as no column",
+ "known": "MIN or MAX of numbers declared an ID is answered as a regression, as the reference answers it, not refused as the declaration says",
  "links": [
   [
    "facts",
