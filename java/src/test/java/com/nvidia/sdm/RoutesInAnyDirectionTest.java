@@ -10,6 +10,10 @@ import com.nvidia.sdm.internal.Json;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.Statement;
 import java.time.LocalDate;
 import java.util.*;
 import java.util.function.Function;
@@ -17,12 +21,15 @@ import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.*;
 import org.apache.arrow.vector.table.Table;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Routes that step down a link as well as up: many-to-many through a bridge table, a link to a repeated column
  * inside a longer route, and the values of a column of a table reached through a shared parent. An entity's label
- * aggregates the set of sales the route joins to it, each once (owner, 1 Dec). The same cases as
- * {@code test_routes_in_any_direction.py}; the design is {@code routes-in-any-direction.md}.
+ * aggregates the set of sales the route joins to it, each once (owner, 1 Dec). A table with no key in the middle of
+ * a route, a bridge or a child two turns take, is joined by its links alone, on frames and on DuckDB and SQLite. The
+ * same cases as {@code test_routes_in_any_direction.py}; the design is {@code routes-in-any-direction.md}.
  */
 @SuppressWarnings("unchecked")
 class RoutesInAnyDirectionTest {
@@ -80,6 +87,11 @@ class RoutesInAnyDirectionTest {
       String entity, List<Object> indices, Function<Object, Set<Integer>> members) {}
 
   static Shape manyToMany() {
+    return manyToMany(true);
+  }
+
+  /** The bridge with a key of its own, or with none and its first three links repeated, each pair still once. */
+  static Shape manyToMany(boolean keyed) {
     Map<String, List<Object>> bridge = new LinkedHashMap<>();
     // Every sale in promotion 1 or 2, and a third of them in the other one too.
     List<Object> saleOf = new ArrayList<>(), promotionOf = new ArrayList<>();
@@ -91,14 +103,21 @@ class RoutesInAnyDirectionTest {
       saleOf.add((long) (3 * i));
       promotionOf.add((long) (2 - (3 * i) % 2));
     }
-    bridge.put("link_id", range(saleOf.size(), i -> (long) i));
+    if (keyed) bridge.put("link_id", range(saleOf.size(), i -> (long) i));
+    else
+      for (int i = 0; i < 3; i++) {
+        saleOf.add(saleOf.get(i));
+        promotionOf.add(promotionOf.get(i));
+      }
     bridge.put("sale_id", saleOf);
     bridge.put("promotion_id", promotionOf);
     Map<String, Map<String, List<Object>>> tables = new LinkedHashMap<>();
     tables.put("promotions", Map.of("promotion_id", List.of(1L, 2L, 3L)));
     tables.put("sale_promotions", bridge);
     tables.put("sales", sales(Map.of()));
-    return new Shape(tables, Map.of("promotions", "promotion_id", "sale_promotions", "link_id", "sales", "sale_id"),
+    Map<String, String> keys = new HashMap<>(Map.of("promotions", "promotion_id", "sales", "sale_id"));
+    if (keyed) keys.put("sale_promotions", "link_id");
+    return new Shape(tables, keys,
         List.of(new Relationship("sale_promotions", "sale_id", "sales", "sale_id"),
             new Relationship("sale_promotions", "promotion_id", "promotions", "promotion_id")),
         "promotions.promotion_id", List.of(1L, 2L, 3L), promotion -> {
@@ -163,28 +182,124 @@ class RoutesInAnyDirectionTest {
         });
   }
 
+  /**
+   * Two turns through a child with no key: {@code sales.product_id -> products <- stock -> shops}, {@code FOR EACH
+   * shops.shop_id}. A (product, shop) pair repeats, and shop 4 stocks nothing.
+   */
+  static Shape twoTurnsThroughAKeylessChild() {
+    List<Object> stockProduct = Arrays.asList(1L, 1L, 2L, 3L, 3L, 4L, null);
+    List<Object> stockShop = List.of(1L, 2L, 2L, 1L, 1L, 3L, 3L);
+    Map<String, List<Object>> stock = new LinkedHashMap<>();
+    stock.put("product_id", stockProduct);
+    stock.put("shop_id", stockShop);
+    List<Object> saleProduct = Arrays.asList(1L, 2L, 3L, 4L, 5L, null);
+    Map<String, Map<String, List<Object>>> tables = new LinkedHashMap<>();
+    tables.put("shops", Map.of("shop_id", List.of(1L, 2L, 3L, 4L)));
+    tables.put("products", Map.of("product_id", List.of(1L, 2L, 3L, 4L, 5L)));
+    tables.put("stock", stock);
+    tables.put("sales", sales(Map.of("product_id", saleProduct)));
+    return new Shape(tables, Map.of("shops", "shop_id", "products", "product_id", "sales", "sale_id"),
+        List.of(new Relationship("sales", "product_id", "products", "product_id"),
+            new Relationship("stock", "product_id", "products", "product_id"),
+            new Relationship("stock", "shop_id", "shops", "shop_id")),
+        "shops.shop_id", List.of(1L, 2L, 3L, 4L), shop -> {
+          Set<Object> products = new HashSet<>();
+          for (int s = 0; s < stockShop.size(); s++)
+            if (shop.equals(stockShop.get(s)) && stockProduct.get(s) != null) products.add(stockProduct.get(s));
+          Set<Integer> out = new TreeSet<>();
+          for (int i = 0; i < SALES; i++) {
+            Object product = saleProduct.get(i % saleProduct.size());
+            if (product != null && products.contains(product)) out.add(i);
+          }
+          return out;
+        });
+  }
+
   static Schema schema(Shape shape) {
     try (RootAllocator allocator = new RootAllocator()) {
       Map<String, Table> tables = new LinkedHashMap<>();
       try {
         shape.tables().forEach((name, table) -> tables.put(name, arrow(allocator, table)));
-        Schema schema = Schema.fromData(tables);
-        for (String name : tables.keySet()) schema = schema.withPrimaryKey(name, shape.keys().get(name));
-        return schema.withTimeColumn("sales", "at").withRelationships(shape.links());
+        return keyed(Schema.fromData(tables), shape);
       } finally {
         tables.values().forEach(Table::close);
       }
     }
   }
 
+  /** {@code shape}'s keys, time and links on {@code schema}; a table it gives no key keeps none. */
+  static Schema keyed(Schema schema, Shape shape) {
+    for (String name : shape.tables().keySet()) {
+      String key = shape.keys().get(name);
+      schema = key == null ? schema.withoutPrimaryKey(name) : schema.withPrimaryKey(name, key);
+    }
+    return schema.withTimeColumn("sales", "at").withRelationships(shape.links());
+  }
+
+  /** {@code shape}'s tables written to a new in-memory DuckDB or SQLite database; a time is text on SQLite. */
+  static Connection database(String provider, Shape shape) throws Exception {
+    boolean duckdb = provider.equals("duckdb");
+    Connection connection = DriverManager.getConnection(duckdb ? "jdbc:duckdb:" : "jdbc:sqlite::memory:");
+    try {
+      for (var table : shape.tables().entrySet()) {
+        List<String> names = new ArrayList<>(table.getValue().keySet());
+        List<String> types = new ArrayList<>();
+        for (String name : names) {
+          Object sample = table.getValue().get(name).stream().filter(Objects::nonNull).findFirst().orElseThrow();
+          types.add('"' + name + "\" " + (sample instanceof Integer ? (duckdb ? "TIMESTAMP" : "TEXT")
+              : sample instanceof Double ? "DOUBLE" : sample instanceof String ? "TEXT" : "BIGINT"));
+        }
+        try (Statement sql = connection.createStatement()) {
+          sql.execute("CREATE TABLE \"" + table.getKey() + "\" (" + String.join(", ", types) + ")");
+        }
+        String marks = String.join(", ", Collections.nCopies(names.size(), "?"));
+        try (PreparedStatement insert =
+            connection.prepareStatement("INSERT INTO \"" + table.getKey() + "\" VALUES (" + marks + ")")) {
+          int rows = table.getValue().get(names.get(0)).size();
+          for (int row = 0; row < rows; row++) {
+            for (int column = 0; column < names.size(); column++) {
+              Object value = table.getValue().get(names.get(column)).get(row);
+              insert.setObject(column + 1,
+                  value instanceof Integer days ? ANCHOR.plusDays(days) + " 00:00:00" : value);
+            }
+            insert.executeUpdate();
+          }
+        }
+      }
+      return connection;
+    } catch (Exception error) {
+      connection.close();
+      throw error;
+    }
+  }
+
+  /** {@code shape}'s labels checked on {@code provider}: frames, DuckDB or SQLite. */
+  static void assertLabelsAreTheRowsJoinedOnce(Shape shape, String provider) throws Exception {
+    if (provider.equals("frames")) {
+      assertLabelsAreTheRowsJoinedOnce(shape, schema(shape));
+      return;
+    }
+    try (Connection connection = database(provider, shape)) {
+      Source source = provider.equals("duckdb") ? DuckDbSource.of(connection) : SqliteSource.of(connection);
+      assertLabelsAreTheRowsJoinedOnce(shape, keyed(Schema.fromSource(source), shape));
+    }
+  }
+
   static void assertLabelsAreTheRowsJoinedOnce(Shape shape) throws Exception {
+    assertLabelsAreTheRowsJoinedOnce(shape, schema(shape));
+  }
+
+  static void assertLabelsAreTheRowsJoinedOnce(Shape shape, Schema schema) throws Exception {
+    for (String name : shape.tables().keySet())
+      assertEquals(shape.keys().containsKey(name) ? List.of(shape.keys().get(name)) : List.of(),
+          schema.table(name).primaryKey(), name);
     PrintStream original = System.err;
     ByteArrayOutputStream written = new ByteArrayOutputStream();
     System.setErr(new PrintStream(written, true, StandardCharsets.UTF_8));
     Request request;
     try {
       request = PredictiveQuery.parse("PREDICT SUM(sales.amount, 0, 30, days) FOR EACH " + shape.entity())
-          .materialize(schema(shape), MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL)
+          .materialize(schema, MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL)
               .indices(shape.indices()).anchorTime(ANCHOR.plusDays(60)).contextAnchorTime(ANCHOR).build());
     } finally {
       System.setErr(original);
@@ -221,5 +336,15 @@ class RoutesInAnyDirectionTest {
 
   @Test void theValuesOfATableReachedThroughASharedParentAreEntities() throws Exception {
     assertLabelsAreTheRowsJoinedOnce(valuesThroughASharedParent());
+  }
+
+  @ParameterizedTest @ValueSource(strings = {"frames", "duckdb", "sqlite"})
+  void aBridgeWithNoKeyIsJoinedByItsLinks(String provider) throws Exception {
+    assertLabelsAreTheRowsJoinedOnce(manyToMany(false), provider);
+  }
+
+  @ParameterizedTest @ValueSource(strings = {"frames", "duckdb", "sqlite"})
+  void twoTurnsThroughAChildWithNoKeyJoinItByItsLinks(String provider) throws Exception {
+    assertLabelsAreTheRowsJoinedOnce(twoTurnsThroughAKeylessChild(), provider);
   }
 }

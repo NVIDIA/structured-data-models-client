@@ -6007,7 +6007,8 @@ fn paired(
     Ok((distinct, next.into_iter().collect()))
 }
 
-/// A table's primary key, which a route's tables all have.
+/// A table's primary key, which each table a route steps up into has: a
+/// table it only steps down into, such as a bridge, needs none.
 fn graph_key(table: &Table) -> Result<String, CoreError> {
     table
         .primary_key
