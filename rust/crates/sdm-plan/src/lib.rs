@@ -15,6 +15,7 @@
 
 mod choose;
 mod entity;
+mod hops;
 mod search;
 
 use std::cell::RefCell;
@@ -26,6 +27,7 @@ use sdm_contract::plan::{Choice, EntityPlan, Followed, JoinPath, Plan, QueryTabl
 use sdm_contract::{CoreError, CoreWarning, Detail, Sentence};
 
 pub use choose::{choose, counts_needed};
+pub use hops::{End, Hop, hops};
 pub use search::MOST_LINKS;
 
 /// The routes found between two tables, by the two, and how the link the
