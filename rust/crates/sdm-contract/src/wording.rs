@@ -820,7 +820,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"candidates are the rows a ranking is over, and {host.query!r} does not rank anything. Ask it without candidates, or rank with "RANK TOP k", which is the question they are for"#,
         ),
         S::RankingStatistic => said(
-            r#"prediction_statistic applies only to a regression, and this question is a ranking, ordered by how likely each candidate is; ask it without prediction_statistic"#,
+            r#"{field} doesn't apply to ranking queries: a ranking is ordered by how likely each candidate is; ask it without {field}"#,
         ),
         S::RankingColumn => said(
             r#"a ranking is asked one candidate at a time, about what an entity reaches in a window, and this one ranks a column instead. Rank a LIST_DISTINCT over a foreign key."#,

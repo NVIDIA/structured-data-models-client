@@ -9,6 +9,9 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **A ranking asked with `prediction_statistic=` or `lag_timesteps=` is refused by the option's name.**
+  A ranking is ordered by how likely each candidate is, so it reports no statistic, and its own past is no feature of one candidate's question.
+  `prediction_statistic=` was refused already, `lag_timesteps=` was taken and gave each candidate's question lags of its own; both are now refused, `INVALID_REQUEST`, saying "prediction_statistic doesn't apply to ranking queries" (or `lag_timesteps`).
 - **An aggregation of a timestamp column is no longer refused for one source.**
   The rule refusing `MIN` or `MAX` of a timestamp with `PQL_TYPE_AGGREGATION_ON_TIMESTAMP_UNSUPPORTED`, written for one warehouse's list targets, was reached by no model the client serves.
   It and its code are gone; such a query is checked by the rules every aggregation takes.

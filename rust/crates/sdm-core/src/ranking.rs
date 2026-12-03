@@ -74,14 +74,17 @@ pub(crate) async fn materialize(
     facts: Option<QueryFacts>,
 ) -> Result<OperationResult, CoreError> {
     // `parts_of`: a statistic is a regression's, and each part is a
-    // classification.
-    if given(&inputs, "prediction_statistic").is_some() {
-        return Err(refused(
-            Sentence::RankingStatistic,
-            "prediction_statistic applies only to a regression, and a ranking is ordered by how \
-             likely each candidate is",
-            "prediction_statistic",
-        ));
+    // classification; and a ranking's own past is no feature of one
+    // candidate's question (Q4, owner, 2 Dec).
+    for option in ["prediction_statistic", "lag_timesteps"] {
+        if given(&inputs, option).is_some() {
+            return Err(refused(
+                Sentence::RankingStatistic,
+                "the option does not apply to a ranking, which is ordered by how likely each \
+                 candidate is",
+                option,
+            ));
+        }
     }
     // `_per_candidate`, in its order.
     let Some(ranked) = plan.ranked else {
