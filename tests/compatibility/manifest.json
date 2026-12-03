@@ -11729,6 +11729,11 @@
       "reason": "KeySet's reader and schema are now public attributes of the Python type, as they are of the Java record, so a source reads a key set as often as it needs; each is mapped to the shared request vectors that read it."
     },
     {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_contracts/schema-edits",
+      "reason": "The frame time-edit test is renamed for its new behavior: a table's key may also be its time column and stays the key, as the owner's rule to refuse only when no answer exists asks; the other schema-edit tests and the API are unchanged."
+    },
+    {
       "base_commit": "0048967c50a55d32a33d3590d12a2ff05f7eafda",
       "record": "api_contracts/direct-dtypes-options",
       "reason": "Both clients take exact_url and bearer_token (Java exactUrl, bearerToken) for an endpoint that serves predictions at one URL, such as a hosted model in the NVIDIA API catalog, in place of recognising the catalog's URL; the group gains the Java test of both options."
