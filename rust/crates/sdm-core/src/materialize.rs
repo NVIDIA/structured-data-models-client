@@ -3670,6 +3670,27 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         Err(err) => return Err(err),
     };
     let mut asked = asked(&validated, &plan)?;
+    // A column of the entity's row in a windowed target is read as it is
+    // now at every anchor (D4, owner, 3 Dec), which can leak; said.
+    if asked.range.is_some() {
+        let mut read = BTreeSet::new();
+        asked.target.entity_columns(&mut read);
+        if !read.is_empty() {
+            asker.warn(
+                CoreWarning::new(
+                    Sentence::TargetColumnAsNow,
+                    "a windowed target reads a column of the entity's row as it is now",
+                )
+                .with_fields([
+                    ("table", Detail::text(&asked.entity_table)),
+                    (
+                        "columns",
+                        Detail::List(read.into_iter().map(Scalar::Utf8).collect()),
+                    ),
+                ]),
+            );
+        }
+    }
     // The entities `FOR t.c IN (...)` names narrow `indices` (D6): both
     // name the entities to score.
     let indices = match &validated.entity_ids {
@@ -4388,13 +4409,38 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             }
             keep_stored_times(&mut memo, &read_times);
             let shape = autoregressive(&asked.target);
+            // Each column of the entity's row the target reads, for each
+            // lagged example's entity, as it is now.
+            let mut read = BTreeSet::new();
+            shape.entity_columns(&mut read);
+            let mut statics = BTreeMap::new();
+            for column in read {
+                let (distinct, which) = distinct_keys(&keys)?;
+                let (found, of) =
+                    step_rows(asker, &read_times, entity, None, &distinct, &column).await?;
+                let mut row_of_key: Vec<Option<u32>> = vec![None; distinct.len()];
+                for (row, key) in of.iter().enumerate() {
+                    if let Some(key) = key {
+                        row_of_key[*key] = u32::try_from(row).ok();
+                    }
+                }
+                let indices = UInt32Array::from(
+                    which
+                        .iter()
+                        .map(|key| key.and_then(|k| row_of_key[k]))
+                        .collect::<Vec<_>>(),
+                );
+                let values = arrow_select::take::take(found.as_ref(), &indices, None)
+                    .map_err(|_| internal("an entity's column could not be taken"))?;
+                statics.insert(column, values);
+            }
             let lagged = lag_anchors.len();
             Some(crate::lag::Lag {
                 steps,
                 end,
                 shifted: back,
                 target: Box::new(move |anchors: &[i64]| {
-                    temporal_target(&shape, &fetched, anchors, lagged, "lag_timesteps")
+                    temporal_target(&shape, &fetched, &statics, anchors, lagged, "lag_timesteps")
                 }),
             })
         }
@@ -5839,11 +5885,12 @@ fn autoregressive(target: &Shape) -> Shape {
 fn temporal_target(
     shape: &Shape,
     fetched: &BTreeMap<PathKey, Fetched>,
+    statics: &BTreeMap<String, ArrayRef>,
     anchors: &[i64],
     examples: usize,
     field: &str,
 ) -> Result<labels::Target, CoreError> {
-    let part = |inner: &Shape| temporal_target(inner, fetched, anchors, examples, field);
+    let part = |inner: &Shape| temporal_target(inner, fetched, statics, anchors, examples, field);
     Ok(match shape {
         Shape::Aggregated(windowed) if windowed.latest.is_some() => edge_target(
             &edge_values(
@@ -5873,7 +5920,16 @@ fn temporal_target(
             right: Box::new(part(right)?),
         },
         Shape::Links(_) => return Err(not_yet("link_prediction_lags")),
-        Shape::Column(_) => return Err(assumed(Rule::MixedStaticAndTemporal)),
+        // A column of the entity's row, as it is now (D4, owner, 3 Dec).
+        Shape::Column(column) => {
+            let values = statics
+                .get(column)
+                .ok_or_else(|| internal("an entity's column was not read for its lags"))?;
+            labels::Target::Column(condition_column(
+                values,
+                &(0..values.len()).collect::<Vec<_>>(),
+            )?)
+        }
     })
 }
 
@@ -7491,11 +7547,26 @@ mod lifted {
     }
 
     #[test]
-    fn a_static_column_in_a_temporal_target_is_refused_by_its_rule() {
+    fn a_static_column_in_a_temporal_target_is_read_as_it_is_now() {
         let column = Shape::Column("age".into());
-        refused_by(
-            temporal_target(&column, &BTreeMap::new(), &[], 0, "lag_timesteps"),
-            Rule::MixedStaticAndTemporal,
+        let ages: arrow_array::ArrayRef =
+            std::sync::Arc::new(arrow_array::Int64Array::from(vec![Some(30), None]));
+        let statics = BTreeMap::from([("age".to_owned(), ages)]);
+        let read = temporal_target(
+            &column,
+            &BTreeMap::new(),
+            &statics,
+            &[0, 0],
+            2,
+            "lag_timesteps",
+        )
+        .unwrap();
+        assert_eq!(
+            read,
+            sdm_engine::labels::Target::Column(sdm_engine::labels::Column::Int(vec![
+                Some(30),
+                None
+            ]))
         );
     }
 }

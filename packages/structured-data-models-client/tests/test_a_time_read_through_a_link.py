@@ -11,6 +11,7 @@ owner, 1 and 3 Dec).
   with several is refused, listing them.
 - A `YYYYMMDD` integer: `time_columns={'orders': 'date_id'}` reads
   `20240301` as 1 March 2024, and a number that is no date as no time.
+- The key: `dates` keyed by its `YYYYMMDD` integer is timed by it too.
 
 Every orders row's own timestamp `at` is the date its `date_id` names, so
 each of these asks the question `time_columns={'orders': 'at'}` asks, and
@@ -22,6 +23,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pandas as pd
 import pytest
 from shop_on_three_sources import SOURCES, asked, tables
 
@@ -103,3 +105,24 @@ def test_a_number_that_is_no_date_is_no_time(
     )
 
     assert examples(got) == examples(want)
+
+
+@pytest.mark.parametrize('source', SOURCES)
+def test_a_table_is_timed_by_its_key(source: str, tmp_path: Path) -> None:
+    got = asked(
+        'PREDICT COUNT(orders.*, 0, 7, days) FOR EACH dates.date_id',
+        source,
+        tmp_path,
+        times={'orders': 'at', 'dates': 'date_id'},
+        indices=[20240510],
+    )
+
+    context = got.context()
+    assert len(context)
+    for day, at in zip(
+        context['__kumo_entity_ref_0'],
+        context['__kumo_anchor_time'],
+        strict=True,
+    ):
+        # A day is an entity only from its own time.
+        assert pd.Timestamp(str(day)) <= pd.Timestamp(at).tz_localize(None)

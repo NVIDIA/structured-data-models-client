@@ -879,8 +879,6 @@ sentences! {
     NoColumn = "no_column", E::InvalidRequest;
     KeyColumnTwice = "key_column_twice", E::InvalidRequest, rule "key_column_twice";
     KeyCannotIdentify = "key_cannot_identify", E::InvalidRequest;
-    KeyIsTimeColumn = "key_is_time_column", E::InvalidRequest;
-    TimeIsKey = "time_is_key", E::InvalidRequest;
     MeaningNotCarried = "meaning_not_carried", E::InvalidRequest;
     NotASemanticType = "not_a_semantic_type", E::InvalidRequest;
     NotASemanticTypeGiven = "not_a_semantic_type_given", E::InvalidRequest;
@@ -981,7 +979,6 @@ sentences! {
     RankingFilter = "ranking_filter", E::InvalidRequest, rule "ranking_filter";
     CandidatesMissing = "candidates_missing", E::InvalidRequest, rule "candidates_missing";
     CandidatesEmpty = "candidates_empty", E::InvalidRequest, rule "candidates_empty";
-    TooManyCandidates = "too_many_candidates", E::InvalidRequest, rule "too_many_parts";
     TooManySteps = "too_many_steps", E::InvalidRequest, rule "too_many_parts";
     RankingOutputsNone = "ranking_outputs_none", E::InvalidRequest, rule "ranking_outputs";
     RankingOutputUnknown = "ranking_output_unknown", E::InvalidRequest, rule "ranking_outputs";
@@ -1165,6 +1162,7 @@ sentences! {
     Float32Overflow = "float32_overflow", W::Float32Overflow;
     ContextAfterAnchor = "context_after_anchor", W::ContextAfterAnchor;
     ContextLeaks = "context_leaks", W::ContextLeaks;
+    TargetColumnAsNow = "target_column_as_now", W::ContextLeaks;
     HopsIgnored = "hops_ignored", W::HopsIgnored;
     ContextCoverage = "context_coverage", W::ContextCoverage;
     ContextCapped = "context_capped", W::ContextCapped;

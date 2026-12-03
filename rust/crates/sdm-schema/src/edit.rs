@@ -29,9 +29,8 @@ use sdm_contract::{CoreError, CoreWarning, Detail, Scalar, Sentence};
 
 use crate::assemble::{
     HostTypes, Link, can_identify_part, checked, empty_key, invalid, key_cannot_identify,
-    key_is_time_column, key_not_names, mark_keys, meaning_not_carried, name_each_other, no_column,
-    no_table, once, read_exact_numbers, sorted_names, time_column_not_a_name, time_is_key,
-    two_ways, with_given,
+    key_not_names, mark_keys, meaning_not_carried, name_each_other, no_column, no_table, once,
+    read_exact_numbers, sorted_names, time_column_not_a_name, two_ways, with_given,
 };
 
 /// The meanings a caller may assign a column, by the text it gives
@@ -364,11 +363,6 @@ fn primary_key(
                 "primary_key",
             ));
         }
-        // One part of a key of several may be the time column
-        // (`composite-keys.md`, point 9).
-        if names.len() == 1 && shape.time_column.as_deref() == Some(name.as_str()) {
-            return Err(key_is_time_column(table, name, "primary_key"));
-        }
     }
     let shape = &mut description.tables[at];
     shape.primary_key.clone_from(names);
@@ -435,8 +429,11 @@ fn time_column(
         }
     }
     let shape = &description.tables[at];
+    // The key may be the time column: the run reads a copy of it as the
+    // time (`sdm_schema::derive`), and it stays the key.
     if shape.primary_key == [name.clone()] {
-        return Err(time_is_key(table, name, "time_column"));
+        description.tables[at].time_column = Some(name.clone());
+        return Ok(None);
     }
     // Whole numbers written `YYYYMMDD` keep what they mean; the run reads
     // them as dates (`sdm_schema::derive`).

@@ -301,13 +301,20 @@ impl TimeRangeValidator<'_> {
         let mut response = ValidationResponse::default();
         if ast::date_offset_range(node).is_none() && !allow.static_ {
             if query_name == TARGET {
-                response.errors.push(ValidationError::new(
-                    "Mixing static and temporal conditions is not allowed",
+                // Read as it is now at every anchor, as an entity filter
+                // reads a column of the entity's row (D4, owner, 3 Dec).
+                response.warnings.push(ValidationWarning::new(
+                    "Potential data leakage",
                     format!(
-                        "{}: Mixing static and temporal targets is not supported.",
-                        loc_start(node)
+                        "{}: Target condition {} reads a column of the entity's row as it is \
+                         now, at every example's anchor, so a value that changed after an \
+                         anchor is seen in that example's label. To read it as it was, keep \
+                         the value on the aggregated table's rows and filter on it inside the \
+                         aggregation.",
+                        loc_start(node),
+                        ast::to_string(node)
                     ),
-                    codes::TIME_MIXED_STATIC_AND_TEMPORAL,
+                    codes::TIME_POTENTIAL_LEAKAGE,
                     span(node),
                 ));
             } else {

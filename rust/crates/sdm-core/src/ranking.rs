@@ -11,8 +11,7 @@
 //! `materialize` refuses, in the client's order, what the client refuses
 //! of a ranking before it gathers anything: a prediction statistic, a
 //! ranking over no aggregation or over filtered rows, no candidates, none
-//! left once each is kept once, more than the host's limit (`most_parts`),
-//! a window with no start, a candidate that cannot be written into its
+//! left once each is kept once, a window with no start, a candidate that cannot be written into its
 //! question, and a `top_k` that is not a number of candidates the model
 //! ranks; then gathers each question in turn, as the client gathers each
 //! part with a materializer of its own, a refusal naming the candidate it
@@ -130,16 +129,11 @@ pub(crate) async fn materialize(
             "candidates",
         ));
     }
+    // A call per candidate is the ranking's cost, and how many candidates
+    // to rank is the caller's to choose: no number of them is refused
+    // (`most_parts` bounds a forecast's steps, and is named only by a
+    // `top_k` refusal here).
     let most = inputs.most_parts.unwrap_or(MOST_PARTS);
-    if kept.len() > most as usize {
-        return Err(refused(
-            Sentence::TooManyCandidates,
-            "a ranking asks one question per candidate, and these are more than the host's limit",
-            "candidates",
-        )
-        .with_field("candidates", count(kept.len()))
-        .with_field("limit", Detail::Scalar(Scalar::UInt32(most))));
-    }
     // How the column ranked travels (`_how_the_column_travels`), which
     // decides how each candidate is written.
     let dtype = inputs

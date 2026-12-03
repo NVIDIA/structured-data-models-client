@@ -267,12 +267,14 @@ fn a_key_the_reference_refuses_is_refused_at_the_assignment() {
         ),
         "primary_key",
     );
-    // A column that is the time column is refused for that, not its type,
-    // where the type would identify a row: text named both.
+    // A column that is the time column may be the key too (step 8): text
+    // named both stays the time.
     let mut text_time = shop();
     text_time.tables[0].time_column = Some("country".into());
-    let error = made(text_time, &key("users", Some(&["country"]))).unwrap_err();
-    assert_eq!(error.fields.get("column"), Some(&Detail::text("country")));
+    let done = made(text_time, &key("users", Some(&["country"]))).unwrap();
+    let users = table(&done.description, "users");
+    assert_eq!(users.primary_key, ["country"]);
+    assert_eq!(users.time_column.as_deref(), Some("country"));
 }
 
 #[test]
@@ -330,22 +332,21 @@ fn a_time_column_cleared_changes_nothing_else() {
 
 #[test]
 fn a_time_column_the_reference_refuses_is_refused_at_the_assignment() {
-    for edit in [
-        time("users", Some("nope")),
-        time("users", Some("user_id")),
-        time("nope", Some("signup")),
-    ] {
+    for edit in [time("users", Some("nope")), time("nope", Some("signup"))] {
         refused(made(shop(), &edit), "time_column");
     }
-    // Whole numbers written `YYYYMMDD` may time the table (step 8), and
-    // keep what they mean.
-    let done = made(shop(), &time("users", Some("age"))).unwrap();
-    let users = table(&done.description, "users");
-    assert_eq!(users.time_column.as_deref(), Some("age"));
-    assert_ne!(
-        meaning(&done.description, "users", "age").0,
-        Stype::Timestamp
-    );
+    // The key, and whole numbers written `YYYYMMDD`, may time the table
+    // (step 8): each keeps what it means.
+    for column in ["user_id", "age"] {
+        let done = made(shop(), &time("users", Some(column))).unwrap();
+        let users = table(&done.description, "users");
+        assert_eq!(users.time_column.as_deref(), Some(column));
+        assert_eq!(users.primary_key, ["user_id"]);
+        assert_ne!(
+            meaning(&done.description, "users", column).0,
+            Stype::Timestamp
+        );
+    }
     refused(
         made(
             shop(),

@@ -542,12 +542,6 @@ pub fn template(sentence: Sentence) -> Template {
         S::KeyCannotIdentify => said(
             r#"column {column!r} holds {dtype!r}, which cannot identify a row, so it cannot be a primary key"#,
         ),
-        S::KeyIsTimeColumn => said(
-            r#"column {column!r} is already the time column of table {table!r}, so it cannot also be its primary key"#,
-        ),
-        S::TimeIsKey => said(
-            r#"column {column!r} is already the primary key of table {table!r}, so it cannot also be its time column"#,
-        ),
         S::MeaningNotCarried => {
             said(r#"column {column!r} holds {dtype!r}, which cannot mean {stype!r}"#)
         }
@@ -838,9 +832,6 @@ pub fn template(sentence: Sentence) -> Template {
             r#"a ranking is over a set of candidates, and this model has no ranking task to choose them with, so they have to be named: {advice:name_candidates(column)}. One call is made per candidate."#,
         ),
         S::CandidatesEmpty => said(r#"candidates is empty, so there is nothing to rank"#),
-        S::TooManyCandidates => said(
-            r#"{candidates} candidates means {candidates} calls, one for each, because the model has no task that answers them together. That is past the {limit} this will do without being told to; ask about fewer, or {advice:raise_most_parts()} if the wait is what you want."#,
-        ),
         S::TooManySteps => said(
             r#"{steps} forecast steps means {steps} calls, one for each, because the model has no task that answers them together. That is past the {limit} this will do without being told to; ask about fewer, or {advice:raise_most_parts()} if the wait is what you want."#,
         ),
@@ -1345,6 +1336,9 @@ pub fn template(sentence: Sentence) -> Template {
         ),
         S::ContextAfterAnchor => said(
             r#"Context anchor timestamp (got '{context_anchor!t}') is set to a later date than the prediction anchor timestamp (got '{anchor!t}'). Please make sure this is intended."#,
+        ),
+        S::TargetColumnAsNow => said(
+            r#"the target reads {columns!a} of table {table!r} beside a windowed aggregation, as each is now, at every example's anchor: a value that changed after an anchor is seen in that example's label. To read it as it was, keep it on the aggregated table's rows and filter on it inside the aggregation."#,
         ),
         S::ContextLeaks => said(
             r#"Aggregation for context examples at timestamp '{context_anchor!t}' will leak information from the prediction anchor timestamp '{anchor!t}'. Please make sure this is intended."#,

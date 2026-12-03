@@ -504,7 +504,7 @@ fn a_keyless_table_is_keyed_by_the_one_column_foreign_keys_refer_to() {
     ];
     assemble::key_by_reference(&mut tables, &two).unwrap();
     assert!(tables[0].primary_key.is_empty());
-    // A column that cannot identify a row, or the time column, is refused.
+    // A column that cannot identify a row is refused.
     let mut dated = vec![table(
         "days",
         vec![column("day", Dtype::Date, Stype::Timestamp)],
@@ -513,10 +513,11 @@ fn a_keyless_table_is_keyed_by_the_one_column_foreign_keys_refer_to() {
     let err =
         assemble::key_by_reference(&mut dated, &[link(("x", "day"), ("days", "day"))]).unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidRequest);
+    // The time column may be the key the links refer to (step 8).
     let mut timed = vec![codes_table()];
     timed[0].time_column = Some("tag".into());
-    let err = assemble::key_by_reference(&mut timed, &declared).unwrap_err();
-    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assemble::key_by_reference(&mut timed, &declared).unwrap();
+    assert_eq!(timed[0].primary_key, ["tag"]);
 }
 
 fn description() -> SourceDescription {
@@ -759,12 +760,12 @@ fn keys_and_time_columns_named_are_applied_and_checked() {
         invalid("time_columns")
     );
     // A name that is no column is resolved as a path up the links once
-    // they are known (`derive`).
+    // they are known (`derive`), and the key may be the time column: a
+    // copy of it is read as the time (step 8).
     assert!(named(&[], &[("orders", Some("nothing"))]).is_ok());
-    assert_eq!(
-        rule(named(&[], &[("orders", Some("order_id"))])),
-        invalid("time_columns")
-    );
+    let keyed = named(&[], &[("orders", Some("order_id"))]).unwrap();
+    assert_eq!(keyed[0].time_column.as_deref(), Some("order_id"));
+    assert_eq!(keyed[0].primary_key, ["order_id"]);
     assert_eq!(
         rule(named(&[], &[("orders", Some("price"))])),
         invalid("time_columns")

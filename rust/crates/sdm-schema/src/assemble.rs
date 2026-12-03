@@ -149,7 +149,6 @@ pub fn key_by_reference(tables: &mut [InferredTable], declared: &[Link]) -> Resu
         if !table.primary_key.is_empty() {
             continue;
         }
-        let time = table.time_column.clone();
         let Some(keyed) = table.columns.iter_mut().find(|c| c.name == column) else {
             continue;
         };
@@ -160,9 +159,6 @@ pub fn key_by_reference(tables: &mut [InferredTable], declared: &[Link]) -> Resu
                 keyed.dtype.wire_name(),
                 "primary_key",
             ));
-        }
-        if time.as_deref() == Some(column.as_str()) {
-            return Err(key_is_time_column(&name, &column, "primary_key"));
         }
         if keyed.stype != Stype::Id {
             keyed.stype_before_key = Some(keyed.stype);
@@ -710,18 +706,16 @@ fn apply_described_keys_and_times(
                     "primary_keys",
                 ));
             }
-            // The time column may be one part of a key of several
-            // (`composite-keys.md`, point 9), never the whole key.
-            if key.len() == 1 && time.as_deref() == Some(column.as_str()) {
-                return Err(key_is_time_column(name, column, "primary_keys"));
-            }
         }
         for keyed in table
             .columns
             .iter_mut()
             // A part of a key of several that cannot identify a row alone
             // (a date, a timestamp) keeps its meaning (`composite-keys.md`).
-            .filter(|c| key.contains(&c.name) && time.as_deref() != Some(c.name.as_str()))
+            .filter(|c| {
+                key.contains(&c.name)
+                    && (key.len() == 1 || time.as_deref() != Some(c.name.as_str()))
+            })
             .filter(|c| key.len() == 1 || can_identify(c.dtype))
         {
             if keyed.stype != Stype::Id {
@@ -772,10 +766,11 @@ fn apply_described_keys_and_times(
             table.time_column = Some(column.clone());
             continue;
         }
-        // One part of a key of several may be the time column
-        // (`composite-keys.md`, point 9); a key of only it may not.
+        // The key may be the time column: the run reads a copy of it as the
+        // time (`sdm_schema::derive`), and it stays the key.
         if table.primary_key == [column.clone()] {
-            return Err(time_is_key(name, column, "time_columns"));
+            table.time_column = Some(column.clone());
+            continue;
         }
         let timed = table
             .columns
@@ -984,31 +979,6 @@ pub(crate) fn key_cannot_identify(
     .with_field("column", Detail::text(column))
     .with_field("reason", Detail::text("key_cannot_identify"))
     .with_field("dtype", Detail::text(dtype))
-}
-
-/// A column named as a key that is its table's time column (`_check_key`).
-pub(crate) fn key_is_time_column(table: &str, column: &str, field: &str) -> CoreError {
-    invalid(
-        Sentence::KeyIsTimeColumn,
-        "a column named as a primary key is its table's time column",
-        field,
-    )
-    .with_field("table", Detail::text(table))
-    .with_field("column", Detail::text(column))
-    .with_field("reason", Detail::text("key_is_time_column"))
-}
-
-/// A column named as a time column that is part of its table's key
-/// (`_check_time_column`).
-pub(crate) fn time_is_key(table: &str, column: &str, field: &str) -> CoreError {
-    invalid(
-        Sentence::TimeIsKey,
-        "a column named as a time column is its table's primary key",
-        field,
-    )
-    .with_field("table", Detail::text(table))
-    .with_field("column", Detail::text(column))
-    .with_field("reason", Detail::text("time_is_key"))
 }
 
 /// A meaning a column's values cannot carry (`_check_supports_dtype`),
@@ -1308,8 +1278,9 @@ pub fn mark_keys(description: &mut SourceDescription) {
                 .filter(|k| table.columns.iter().any(|c| &c.name == *k))
                 // A time column that is one part of a key of several stays
                 // the table's time, and a part that cannot identify a row
-                // alone keeps its meaning (`composite-keys.md`, point 9).
-                .filter(|k| table.time_column.as_ref() != Some(*k))
+                // alone keeps its meaning (`composite-keys.md`, point 9); a
+                // key of one column that is also the time stays the key.
+                .filter(|k| table.primary_key.len() == 1 || table.time_column.as_ref() != Some(*k))
                 .filter(|k| {
                     table.primary_key.len() == 1
                         || table

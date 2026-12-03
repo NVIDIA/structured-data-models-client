@@ -140,7 +140,6 @@ SEQUENCES: dict[str, list[Edit]] = {
         lambda s: setattr(s['orders'], 'primary_key', []),
         lambda s: setattr(s['orders'], 'primary_key', {'order_id'}),
         lambda s: setattr(s['orders'], 'primary_key', 7),
-        lambda s: setattr(s['users'], 'time_column', 'user_id'),
         lambda s: setattr(s['users'], 'time_column', 'nope'),
         lambda s: setattr(s['users'], 'time_column', 7),
         lambda s: setattr(s['users']['age'], 'stype', 'banana'),

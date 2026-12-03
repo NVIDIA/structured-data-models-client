@@ -64,18 +64,19 @@ and each is narrower than it looks:
 `k` is how many candidates come back ranked, not how many are considered: you
 may rank the top 2 of two hundred, or the top 30 of fifty; a `k` past the
 candidates ranks them all. **What costs is the fan-out.** A ranking is
-one call per *candidate* and a forecast one call per *step*, and the client
-refuses past 200 of them rather than spend the afternoon:
+one call per *candidate* and a forecast one call per *step*. A ranking is
+asked over every candidate named, however many; a forecast is refused past
+200 steps rather than spend the afternoon:
 
 ```
-201 candidates means 201 calls, one for each, because the model has no task
-that answers them together. That is past the 200 this will do without being
-told to; ask about fewer, or raise sdm_client.decompose.MOST_PARTS if the wait
-is what you want.
+201 forecast steps means 201 calls, one for each, because the model has no
+task that answers them together. That is past the 200 this will do without
+being told to; ask about fewer, or raise sdm_client.decompose.MOST_PARTS if
+the wait is what you want.
 ```
 
-So in practice a forecast runs to 200 steps and a ranking over 200 candidates,
-whatever `k` is, unless you say otherwise.
+So in practice a forecast runs to 200 steps unless you say otherwise, and a
+ranking over its candidates whatever `k` is.
 
 Past the top of the forecast's range the refusal names the bound:
 

@@ -83,7 +83,6 @@ pub enum Rule {
     SampledSource,
     TemporalTarget,
     PastWindow,
-    MixedStaticAndTemporal,
     StaticListDistinctClassify,
     ForWhenTraining,
     EntitiesWhenTraining,
@@ -135,7 +134,6 @@ impl Rule {
             R::SampledSource => "sampled_source",
             R::TemporalTarget => "temporal_target",
             R::PastWindow => "past_window",
-            R::MixedStaticAndTemporal => "mixed_static_and_temporal",
             R::StaticListDistinctClassify => "static_list_distinct_classify",
             R::ForWhenTraining => "for_when_training",
             R::EntitiesWhenTraining => "entities_when_training",
@@ -253,14 +251,6 @@ pub const UNSUPPORTED: &[Unsupported] = &[
         "a target that looks back from the prediction time",
         NoAnswer,
     ),
-    entry(
-        R::MixedStaticAndTemporal,
-        Pql("PQL_TIME_MIXED_STATIC_AND_TEMPORAL"),
-        Validator,
-        "a static column read at past anchors leaks today's value",
-        NoAnswer,
-    )
-    .instead("Move the static condition into the entity filter, as in FOR EACH t.id WHERE t.c = 1."),
     entry(
         R::StaticListDistinctClassify,
         Pql("PQL_TARGET_LIST_DISTINCT_CLASSIFY_STATIC"),

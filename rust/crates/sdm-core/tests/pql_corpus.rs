@@ -266,12 +266,6 @@ fn diagnostic_rules_return_their_named_errors() {
         ),
         (
             "schema-1",
-            "FINE_TUNING",
-            r###"PREDICT COUNT(orders.*, 0, 30, days) > 0 AND users.age > 3 FOR EACH users.user_id"###,
-            &["PQL_TIME_MIXED_STATIC_AND_TEMPORAL"],
-        ),
-        (
-            "schema-1",
             "RELATIONAL",
             r###"PREDICT LIST_DISTINCT(orders.product_id, 0, 30, days) TOP 3 FOR EACH users.user_id"###,
             &["PQL_TASK_TOP_K_REQUIRES_RANK"],

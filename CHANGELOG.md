@@ -9,6 +9,10 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **Three refusals of questions that have an answer are gone.**
+  A table's key can also be its time column, as a `dates` table keyed by its `YYYYMMDD` day is timed by it: the key stays the key, and the run reads a copy of it as the time.
+  A column of the entity's row beside a windowed aggregation in the target (`COUNT(orders.*, 0, 30, days) > 0 AND users.segment = 'a'`) is read as it is now at every anchor, as an entity filter reads it, with a warning that a value changed since an anchor is seen in its label (`CONTEXT_LEAKS` when the request is gathered, `PQL_TIME_POTENTIAL_LEAKAGE` when the query is validated); it was refused with `PQL_TIME_MIXED_STATIC_AND_TEMPORAL`, which is gone.
+  A ranking over more candidates than `sdm_client.decompose.MOST_PARTS` is asked, one call per candidate, as the caller chose; `MOST_PARTS` bounds a forecast's steps only, and Java, which could not raise it, ranks the same candidates as Python.
 - **A column of whole numbers written `YYYYMMDD` can be a time column.**
   `time_columns={'sales': 'date_key'}` reads `20240301` as 1 March 2024; a number that is no calendar date (`20241301`, `0`) is no time, dropped and said as `TIME_VALUES_UNREAD`, as text that reads as no time is.
   The column keeps what it means otherwise, a key or a number, and the run reads the table as it reads a time through a link: whole once, answering every later read in memory, so no source compares a number with a time.
