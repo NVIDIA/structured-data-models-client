@@ -6089,7 +6089,7 @@
       }
     }
   ],
-  "public_api_snapshot_sha256": "220623087765e781e2e59564b81bcceddfb46b91984a71239ab52bcd44dcd5e6",
+  "public_api_snapshot_sha256": "ddee36b0fc0127f76f02b08fb360ec190d8769e9c911bb376c43e03916fa61d8",
   "api_inventory": {
     "python": {
       "sdm_api.Endpoint": {
@@ -8489,6 +8489,24 @@
           {
             "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
             "behavior": "Every request, filter, value type and derived relation is read into the public types and written back exactly as the core sent it, in both languages."
+          }
+        ]
+      },
+      "sdm_client.provider.KeySet.reader": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_is_read_as_the_shared_vectors_say",
+            "behavior": "Each request and filter the core sends is read into the public types as the shared vectors say, in both languages."
+          }
+        ]
+      },
+      "sdm_client.provider.KeySet.schema": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_is_read_as_the_shared_vectors_say",
+            "behavior": "Each request and filter the core sends is read into the public types as the shared vectors say, in both languages."
           }
         ]
       },
@@ -11703,7 +11721,12 @@
     {
       "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
       "record": "public_api_snapshot_sha256",
-      "reason": "The snapshot records the package version, which moves from 2.0.0 to 2.0.1rc1; no public name or signature changes."
+      "reason": "The snapshot records the package version, which moves from 2.0.0 to 2.0.1rc1, and KeySet's reader and schema, now public attributes, so a source reads a key set as often as it needs; no signature changes."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory",
+      "reason": "KeySet's reader and schema are now public attributes of the Python type, as they are of the Java record, so a source reads a key set as often as it needs; each is mapped to the shared request vectors that read it."
     },
     {
       "base_commit": "0048967c50a55d32a33d3590d12a2ff05f7eafda",
