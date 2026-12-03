@@ -681,18 +681,25 @@ def labelled(case: Any, found: Answer, anchor: pd.Timestamp) -> dict[Any, Any]:
 
 
 def no_context(case: Any, found: Answer, latest: pd.Timestamp) -> bool:
-    """Whether no entity has a label at any anchor up to `latest`, a day
-    apart, back to the first row's time: no example exists to learn
-    from, and the client must say so."""
+    """Whether no entity has a label at any anchor the client draws
+    context at: `latest`, the context anchor, and for a window each
+    anchor one window's length before the last, `latest - k * (end -
+    start)`, while it is not before the aggregated table's first time.
+    No example exists to learn from, and the client must say so."""
     first = times(case).min()
     if pd.isna(first):
         return True
+    question = case.question
+    if not question.windowed:
+        return not labelled(case, found, latest)
+    step = pd.Timedelta(days=question.end - question.start)
     anchor = latest
-    while anchor >= first - pd.Timedelta(days=case.question.end):
+    while True:
         if labelled(case, found, anchor):
             return False
-        anchor -= pd.Timedelta(days=1)
-    return True
+        anchor -= step
+        if anchor < first:
+            return True
 
 
 # --- typed equality ------------------------------------------------------------
