@@ -16,6 +16,7 @@ them over Trino in ``test_trino_source.py``.
 from __future__ import annotations
 
 import base64
+import dataclasses
 import datetime
 import enum
 import json
@@ -244,9 +245,15 @@ def _named_alike(
     written: Any, keys: dict[int, Any], given: dict[int, Any]
 ) -> Any:
     r"""``written`` with each key set's attachment the one the core gave
-    its rows under: a written request numbers its key sets anew."""
-    by_reader = {id(reader): at for at, reader in given.items()}
-    renamed = {at: by_reader[id(reader)] for at, reader in keys.items()}
+    its rows under: a written request numbers its key sets anew, and hands
+    each over as a new reader of the rows it read."""
+    tables = {at: table for at, table in _keys().items() if at in given}
+    renamed = {}
+    for at, reader in keys.items():
+        rows = reader.read_all()
+        alike = [was for was, table in tables.items() if table.equals(rows)]
+        assert len(alike) == 1, 'a written key set is the rows of one read'
+        renamed[at] = alike[0]
 
     def rename(node: Any) -> Any:
         if isinstance(node, dict):
@@ -276,10 +283,8 @@ def test_each_request_read_and_written_again_is_the_request_sent(
     given = _readers()
     read = host.read_request(case['wire'], given)
     written, keys = host.write_request(read)
-    assert _named_alike(written, keys, given) == case['wire']
     # Each key set written is the one read, rows and all.
-    for reader in keys.values():
-        assert any(reader is r for r in given.values())
+    assert _named_alike(written, keys, given) == case['wire']
 
 
 @pytest.mark.parametrize(
@@ -509,9 +514,83 @@ def test_the_documented_example_runs_as_written(
 ) -> None:
     # The first Python block of docs/reference/data-providers.md, exactly
     # as a reader copies it.
+    _documented_example()
+    assert "ContextReport(status='available'" in capsys.readouterr().out
+
+
+def _documented_example() -> dict[str, Any]:
+    r"""The names the documented example defines, run as a reader runs it."""
     page = (ROOT / 'docs/reference/data-providers.md').read_text()
     example = page.split('```python\n', 1)[1].split('```', 1)[0]
+    names: dict[str, Any] = {}
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
-        exec(compile(example, 'data-providers.md', 'exec'), {})  # noqa: S102
-    assert "ContextReport(status='available'" in capsys.readouterr().out
+        exec(compile(example, 'data-providers.md', 'exec'), names)  # noqa: S102
+    return names
+
+
+@pytest.mark.parametrize('interleaved', [False, True])
+def test_a_source_reads_a_key_set_as_often_as_it_needs(
+    interleaved: bool,
+) -> None:
+    # The documented source, after reading each key set twice: one stream
+    # after the other, or the second whole between the first's batches.
+    example = _documented_example()
+    read: list[int] = []
+
+    class Rereading(example['InMemorySource']):  # type: ignore[misc]
+        # Declaring `in`, so the client's in-memory reads send its scans
+        # their keys.
+        def capabilities(self) -> Any:
+            return dataclasses.replace(
+                super().capabilities(), filters=frozenset({p.FilterKind.IN})
+            )
+
+        def answer(self, request: Any, expected: Any) -> Any:
+            for condition in getattr(request, 'filters', ()):
+                if isinstance(condition, p.KeyIn):
+                    first = condition.keys.reader
+                    if interleaved:
+                        head = first.read_next_batch()
+                        second = condition.keys.reader.read_all()
+                        once = pa.Table.from_batches(
+                            [head, *first], schema=second.schema
+                        )
+                    else:
+                        once = first.read_all()
+                        second = condition.keys.reader.read_all()
+                    assert once.num_rows > 0
+                    assert once.equals(second)
+                    read.append(once.num_rows)
+            return super().answer(request, expected)
+
+    schema = Schema.from_source(
+        Rereading(),
+        primary_keys={'users': 'id', 'orders': 'order_id'},
+        time_columns={'orders': 'placed'},
+        relationships=[
+            example['Relationship']('orders', 'user_id', 'users', 'id')
+        ],
+    )
+    request = example['PredictiveQuery'](
+        'PREDICT SUM(orders.amount, 0, 30, days) FOR EACH users.id WHERE users.age > 30',
+        schema,
+    ).materialize(indices=[2, 3])
+    assert read, 'no scan carried a key set'
+    assert request.context_report.status == 'available'
+    assert request.context_report == example['request'].context_report
+
+
+def test_a_key_set_a_source_builds_reads_as_often_as_the_client_s() -> None:
+    table = pa.Table.from_batches(
+        [
+            pa.record_batch({'key': [1, 2, 3]}),
+            pa.record_batch({'key': [4, 5, 6]}),
+        ]
+    )
+    keys = p.KeySet(table.schema, table.to_reader())
+    first = keys.reader
+    head = first.read_next_batch()
+    assert keys.reader.read_all().equals(table)
+    assert pa.Table.from_batches([head, *first]).equals(table)
+    assert keys.reader.read_all().equals(table)

@@ -247,13 +247,9 @@ class CompositeKeysTest {
       for (String column : request.columns())
         fields.add(new Field(column, FieldType.nullable(table.types().get(column)), null));
       List<List<Object>> rows = new ArrayList<>();
-      // A key set's reader reads once: each key set read before the rows.
-      Map<DataRequest.KeySet, Set<List<Object>>> read = new IdentityHashMap<>();
-      for (DataRequest.Filter filter : request.filters())
-        if (filter instanceof DataRequest.KeyIn f) read.put(f.keys(), keys(f.keys()));
       for (int at = 0; at < table.rows(); at++) {
         final int row = at;
-        if (!request.filters().stream().allMatch(f -> holds(table, row, f, read))) continue;
+        if (!request.filters().stream().allMatch(f -> holds(table, row, f))) continue;
         rows.add(request.columns().stream().map(c -> {
           Object value = table.columns().get(c).get(row);
           return table.types().get(c) == TIME ? at((Integer) value) : value;
@@ -264,11 +260,11 @@ class CompositeKeysTest {
     }
 
     /** The filters every source applies; a value filter left alone only widens the read. */
-    private boolean holds(Data table, int row, DataRequest.Filter filter, Map<DataRequest.KeySet, Set<List<Object>>> read) {
+    private boolean holds(Data table, int row, DataRequest.Filter filter) {
       if (filter instanceof DataRequest.NotNull f) return table.columns().get(f.column()).get(row) != null;
       if (filter instanceof DataRequest.KeyIn f) {
         List<Object> key = f.columns().stream().map(c -> table.columns().get(c).get(row)).toList();
-        return read.get(f.keys()).contains(key);
+        return keys(f.keys()).contains(key);
       }
       if (filter instanceof DataRequest.TimeRange f) {
         LocalDateTime when = at((Integer) table.columns().get(f.column()).get(row));

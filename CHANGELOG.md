@@ -16,7 +16,6 @@ these packages. The three Python distributions share one version.
   The time range is left out where the source declares a reading of text times and the column's declared type names no time.
   The client still keeps only each read's own rows, so labels and requests to the model are unchanged.
   The built-in SQL sources' scans now take a time range too.
-  A Java source reads each key set's reader once, as for any request: a source that read it again for each row it tests now fails on its second read, so read the keys once per request, as the documented example does.
 - **Choosing among several routes counts rows, not distinct keys.**
   Where an aggregated table reaches the entity by more than one route, the client chooses by the share of each link's rows that hold a key.
   It counted that share with a key count, which also counted the link's distinct values, a full sort on a warehouse's largest tables that the choice never read.
@@ -169,6 +168,10 @@ these packages. The three Python distributions share one version.
 
 ### Fixed
 
+- **A source reads a key set as often as it needs.**
+  A key set (a `KeyIn` filter's keys, or a `neighbors` or `lookup` request's seeds) could be read only once: a second read failed in Java and read no keys in Python, so a source that read the keys again, such as one testing each row against them, failed or kept no rows.
+  Each read of a key set's `reader` (Java: each call of `reader()`) is now a new stream of every key, from the first, independent of any other, and the client reads the keys it sends only once.
+  A key set built from a reader reads it whole, once.
 - **A source of your own no longer fails to describe once its tables add up past the fallback's row limit.**
   A `Source` answering only `describe` and `scan`, with `Fallback(max_rows=10_000_000)` as the documentation sets it, failed in `Schema.from_source` once all its tables together held more than 10M rows: the key counts read every table in one request, and the limit counted the rows of all of them.
   `max_rows` now holds each table scanned on its own; `max_bytes` still holds everything one request holds at once.

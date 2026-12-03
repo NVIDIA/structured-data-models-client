@@ -570,8 +570,9 @@ public final class Host {
       Object value = run.takeAttachment(id);
       if (value instanceof NativeArrow arrow) {
         try (arrow) {
+          // Held whole, so a source reads each key set as often as it needs.
           byte[] ipc = ArrowData.ipc(arrow.reader(allocator));
-          taken.put(id, ArrowData.reader(ipc, allocator));
+          taken.put(id, ArrowData.rereadable(ipc, allocator));
         }
       }
     }

@@ -13,7 +13,6 @@ import java.io.ByteArrayOutputStream;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
-import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -129,13 +128,9 @@ class InMemoryProviderExampleTest {
       for (String column : request.columns())
         fields.add(new Field(column, FieldType.nullable(table.types().get(column)), null));
       List<List<Object>> rows = new ArrayList<>();
-      // A key set's reader reads once: each key set read before the rows.
-      Map<DataRequest.KeySet, List<Object>> read = new IdentityHashMap<>();
-      for (DataRequest.Filter filter : request.filters())
-        if (filter instanceof DataRequest.KeyIn f) read.put(f.keys(), keys(f.keys()));
       for (int at = 0; at < table.rows(); at++) {
         final int row = at;
-        if (!request.filters().stream().allMatch(f -> holds(table, row, f, read))) continue;
+        if (!request.filters().stream().allMatch(f -> holds(table, row, f))) continue;
         rows.add(request.columns().stream().map(c -> table.columns().get(c).get(row)).toList());
         if (request.limit().isPresent() && rows.size() == request.limit().getAsLong()) break;
       }
@@ -143,12 +138,12 @@ class InMemoryProviderExampleTest {
     }
 
     /** The conditions every provider applies; value filters are sent only where declared. */
-    private boolean holds(Table table, int row, DataRequest.Filter filter, Map<DataRequest.KeySet, List<Object>> read) {
+    private boolean holds(Table table, int row, DataRequest.Filter filter) {
       if (filter instanceof DataRequest.NotNull f)
         return table.columns().get(f.column()).get(row) != null;
       if (filter instanceof DataRequest.KeyIn f) {
         Object key = table.columns().get(f.columns().get(0)).get(row);
-        return read.get(f.keys()).contains(key);
+        return keys(f.keys()).contains(key);
       }
       if (filter instanceof DataRequest.TimeRange f) {
         LocalDateTime at = (LocalDateTime) table.columns().get(f.column()).get(row);

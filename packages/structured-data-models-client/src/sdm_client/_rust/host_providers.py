@@ -325,6 +325,34 @@ def read_request(
 ) -> p.DataRequest:
     r"""The contract's ``DataRequest`` JSON as the public request it is,
     each key set it names one of ``keys``, by attachment."""
+    return _read_request(wire, _KeySetsRead(keys))
+
+
+class _KeySetsRead:
+    r"""The key sets a read request names, by attachment id: an attachment
+    named twice is one key set's rows, read once."""
+
+    def __init__(self, given: Mapping[int, Any]) -> None:
+        self._given = given
+        self._read: dict[int, p.KeySet] = {}
+
+    def key_set(self, wire: Mapping[str, Any]) -> p.KeySet:
+        attachment = wire['attachment']
+        if attachment not in self._given:
+            raise ValueError('a request names a key set the core did not give')
+        schema = pa.schema([_field(column) for column in wire['columns']])
+        first = self._read.get(attachment)
+        if first is None:
+            first = p.KeySet(
+                schema=schema, reader=_reader(self._given[attachment])
+            )
+            self._read[attachment] = first
+        if first.schema.equals(schema, check_metadata=True):
+            return first
+        return p.KeySet(schema=schema, reader=first.reader)
+
+
+def _read_request(wire: Mapping[str, Any], keys: _KeySetsRead) -> p.DataRequest:
     kind = wire['request']
     if kind == 'describe':
         return p.Describe(
@@ -426,11 +454,11 @@ def _relation(wire: Mapping[str, Any]) -> p.Relation:
     )
 
 
-def _filters(wire: Any, keys: Mapping[int, Any]) -> tuple[p.Filter, ...]:
+def _filters(wire: Any, keys: _KeySetsRead) -> tuple[p.Filter, ...]:
     return tuple(_filter(each, keys) for each in wire or ())
 
 
-def _filter(wire: Mapping[str, Any], keys: Mapping[int, Any]) -> p.Filter:
+def _filter(wire: Mapping[str, Any], keys: _KeySetsRead) -> p.Filter:
     kind = wire['filter']
     if kind == 'key_in':
         return p.KeyIn(tuple(wire['columns']), _key_set(wire['keys'], keys))
@@ -471,14 +499,8 @@ def _bound(wire: Mapping[str, Any] | None) -> p.Bound | None:
     return p.Bound(_value(wire['value']), wire['inclusive'] is True)
 
 
-def _key_set(wire: Mapping[str, Any], keys: Mapping[int, Any]) -> p.KeySet:
-    attachment = wire['attachment']
-    if attachment not in keys:
-        raise ValueError('a request names a key set the core did not give')
-    return p.KeySet(
-        schema=pa.schema([_field(column) for column in wire['columns']]),
-        reader=_reader(keys[attachment]),
-    )
+def _key_set(wire: Mapping[str, Any], keys: _KeySetsRead) -> p.KeySet:
+    return keys.key_set(wire)
 
 
 def _reader(stream: Any) -> pa.RecordBatchReader:
@@ -541,10 +563,10 @@ class _KeySets:
         self._ids: dict[int, int] = {}
 
     def write(self, keys: p.KeySet) -> dict[str, Any]:
-        at = self._ids.get(id(keys.reader))
+        at = self._ids.get(id(keys))
         if at is None:
             at = len(self.given) + 1
-            self._ids[id(keys.reader)] = at
+            self._ids[id(keys)] = at
             self.given[at] = keys.reader
         return {
             'attachment': at,

@@ -1149,10 +1149,12 @@
         "bases": [],
         "kind": "class",
         "public_attributes": [
-          "columns"
+          "columns",
+          "reader",
+          "schema"
         ],
         "public_methods": {},
-        "signature": "(schema: 'pa.Schema', reader: 'pa.RecordBatchReader') -> None"
+        "signature": "(schema: 'pa.Schema', reader: 'pa.RecordBatchReader') -> 'None'"
       },
       "Lookup": {
         "bases": [

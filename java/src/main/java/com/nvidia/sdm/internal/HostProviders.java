@@ -27,7 +27,7 @@ import java.time.LocalTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Base64;
-import java.util.IdentityHashMap;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -369,9 +369,16 @@ public final class HostProviders {
   public static final class Requests {
     private Requests() {}
 
-    /** The request {@code wire} is, each key set it names the reader {@code keys} gives by id. */
+    /**
+     * The request {@code wire} is, each key set it names read from the reader {@code given} gives
+     * by id.
+     */
     @SuppressWarnings("unchecked")
-    public static DataRequest read(Map<String, Object> wire, Function<Integer, ArrowReader> keys) {
+    public static DataRequest read(Map<String, Object> wire, Function<Integer, ArrowReader> given) {
+      // Each attachment read once, every key set naming it reading the same rows.
+      Map<Integer, ArrowReader> held = new HashMap<>();
+      Function<Integer, ArrowReader> keys =
+          id -> held.computeIfAbsent(id, at -> ArrowData.rereadable(given.apply(at)));
       String kind = (String) wire.get("request");
       return switch (kind) {
         case "describe" -> new DataRequest.Describe(
@@ -528,17 +535,18 @@ public final class HostProviders {
     /** The key sets a written request names, each by the id it is given in order, once each. */
     private static final class KeySets {
       private final Map<Integer, ArrowReader> given;
-      private final Map<ArrowReader, Integer> ids = new IdentityHashMap<>();
+      // A key set equals another of the same columns and rows, the same attachment read twice.
+      private final Map<KeySet, Integer> ids = new HashMap<>();
 
       KeySets(Map<Integer, ArrowReader> given) {
         this.given = given;
       }
 
       Map<String, Object> write(KeySet keys) {
-        Integer at = ids.get(keys.reader());
+        Integer at = ids.get(keys);
         if (at == null) {
           at = ids.size() + 1;
-          ids.put(keys.reader(), at);
+          ids.put(keys, at);
           given.put(at, keys.reader());
         }
         Map<String, Object> wire = new LinkedHashMap<>();
