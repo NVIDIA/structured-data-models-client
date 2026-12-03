@@ -153,6 +153,7 @@ impl SqlDialect for Databricks {
             fallback: None,
             derived_relations: true,
             grouped_relations: true,
+            join_paths: true,
             sample_rows: true,
             neighbor_lookback: true,
             // The reference carries on without keys its catalog fails to
@@ -313,6 +314,11 @@ impl SqlDialect for Databricks {
 
     fn seeds_relation(&self, name: &str) -> String {
         name.to_owned()
+    }
+
+    /// Databricks' `/` divides as a double; `div` as an integer.
+    fn exact_quotient(&self, dividend: &str, divisor: &str) -> String {
+        format!("({dividend}) div {divisor}")
     }
 
     /// One term of a neighbor order, its null order written only where it

@@ -287,6 +287,10 @@ def test_a_built_in_source_answers_directly_what_a_run_receives(
         host.chosen(source)[0]['capabilities']
     )
     for step, tables, answer in received:
+        if host._names_the_cores(step['request']):
+            # The core's own requests (its join path reads) have no public
+            # form to ask directly.
+            continue
         request = host.read_request(step['request'], tables)
         expected = host.expected_schema(step['plan'].get('expect'))
         direct = pa.table(source.answer(request, expected))

@@ -9,6 +9,13 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **A built-in database reads a label's whole join path in one statement.**
+  On DuckDB, SQLite, Postgres, Snowflake and Databricks, the rows a label aggregates along a route of several links were read one link at a time: the keys each step reached went back to the client and out again in the next statement, and on Postgres and Databricks a large set of keys was split into many statements, each scanning the fact table.
+  The client now sends the whole route as one statement, so no key travels back between the steps.
+  A count, and a sum, smallest or largest value of integers, is added up by the database itself with running totals over each entity's or shared parent's rows, sorted once, and only one number per example comes back.
+  Float sums and averages, integer averages and decimals still come back as rows and are added up by the client in the order the database returned them, so every label is the same to the last bit.
+  Labels and warnings are unchanged; the requests a built-in database is sent change.
+  A source of your own, frames, and a route through a table of a column's values that the client builds itself are read a step at a time, as before.
 - **Gathering labels no longer copies a row for each example that takes it.**
   A row of the aggregated table that several examples' windows hold, such as a fact of a country many examples predict for, or every past fact under a window open to the past, was copied once for each of those examples before the labels were added up.
   Each row is now held once, sorted by time for each entity or shared parent, and each example's window is found in it by its two ends, so memory grows with the rows read rather than with the rows times the examples.

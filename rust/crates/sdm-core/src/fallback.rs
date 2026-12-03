@@ -589,6 +589,9 @@ async fn answered(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<Arrow
         DataRequest::Describe { .. } | DataRequest::Scan { .. } => {
             Err(internal("a request every provider answers reached the fallback").into())
         }
+        DataRequest::PathRows { .. } | DataRequest::PathTotals { .. } => {
+            Err(internal("a join path read reached the fallback").into())
+        }
     }
 }
 

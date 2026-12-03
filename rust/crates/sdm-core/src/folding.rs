@@ -81,6 +81,11 @@ impl Folds {
         self.by_source.is_empty()
     }
 
+    /// Whether `relation` holds a hidden column of a folded key.
+    pub(crate) fn folds(&self, relation: &Relation) -> bool {
+        self.of(relation).is_some_and(|f| !f.is_empty())
+    }
+
     fn of(&self, relation: &Relation) -> Option<&BTreeMap<String, Folded>> {
         if relation.group.is_some() {
             return None;
@@ -357,6 +362,20 @@ pub(crate) fn rewrite(
 ) -> Result<Option<(DataRequest, Option<Unfold>)>, CoreError> {
     let named = |relation: &Relation| folds.of(relation).filter(|f| !f.is_empty());
     Ok(Some(match request {
+        // The core reads a route in one statement only where no table of it
+        // folds a key ([`crate::run::Asker::folds_any`]).
+        DataRequest::PathRows { .. } | DataRequest::PathTotals { .. } => {
+            if request
+                .relations()
+                .iter()
+                .any(|(_, relation)| named(relation).is_some())
+            {
+                return Err(crate::run::internal(
+                    "a join path read names a table whose key is folded",
+                ));
+            }
+            return Ok(None);
+        }
         DataRequest::Scan {
             table,
             columns,

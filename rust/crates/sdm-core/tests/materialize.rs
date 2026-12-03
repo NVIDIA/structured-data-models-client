@@ -20,8 +20,8 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema};
 use sdm_contract::data::{
     AttachmentId, BATCH_COLUMN, DataLayer, DataRequest, DescribePart, Determinism, FetchPlan,
-    IndexAdvice, MATCHES_COLUMN, NullOrder, OptionalRequest, ProviderCapabilities, ProviderChoice,
-    TextTimes, catalog_columns,
+    IndexAdvice, MATCHES_COLUMN, NullOrder, OptionalRequest, PATH_COUNT, PATH_GROUP, PATH_HIGH,
+    PATH_LOW, PATH_VALUE, ProviderCapabilities, ProviderChoice, TextTimes, catalog_columns,
 };
 use sdm_contract::facts::PlatformFacts;
 use sdm_contract::ops::{
@@ -175,6 +175,7 @@ fn host() -> ProviderChoice {
             reads_nan_as_missing: false,
             derived_relations: false,
             grouped_relations: false,
+            join_paths: false,
             neighbor_lookback: false,
             keys_optional: false,
             key_enforcement: false,
@@ -1053,6 +1054,53 @@ fn try_steps_sampling(
                     answer.push((BATCH_COLUMN, Arc::new(Int64Array::from(rows))));
                     answer.push((MATCHES_COLUMN, Arc::new(Int64Array::from(vec![1_i64; n]))));
                     data(answer)
+                }
+                // A join path read in one statement: each example its own
+                // group, reaching no row, as the empty neighbor read above.
+                DataRequest::PathRows { path, columns } => {
+                    let Some(Attachment::Arrow(seeds)) = run.take_attachment(path.seeds.attachment)
+                    else {
+                        panic!("the path's seeds are attached");
+                    };
+                    let n = seeds.batches[0].num_rows();
+                    let mut answer: Vec<(&str, ArrayRef)> = vec![
+                        (
+                            BATCH_COLUMN,
+                            Arc::new(Int64Array::from_iter_values(0..n as i64)),
+                        ),
+                        (
+                            PATH_GROUP,
+                            Arc::new(Int64Array::from_iter_values(0..n as i64)),
+                        ),
+                    ];
+                    answer.extend(
+                        columns
+                            .iter()
+                            .map(|c| (c.as_str(), shop_column(c, n, None))),
+                    );
+                    data(answer)
+                }
+                DataRequest::PathTotals { path, .. } => {
+                    let Some(Attachment::Arrow(seeds)) = run.take_attachment(path.seeds.attachment)
+                    else {
+                        panic!("the path's seeds are attached");
+                    };
+                    let n = seeds.batches[0].num_rows();
+                    let zeros = || Arc::new(Int64Array::from(vec![0_i64; n])) as ArrayRef;
+                    data(vec![
+                        (
+                            BATCH_COLUMN,
+                            Arc::new(Int64Array::from_iter_values(0..n as i64)),
+                        ),
+                        (
+                            PATH_GROUP,
+                            Arc::new(Int64Array::from_iter_values(0..n as i64)),
+                        ),
+                        (PATH_COUNT, zeros()),
+                        (PATH_HIGH, zeros()),
+                        (PATH_LOW, zeros()),
+                        (PATH_VALUE, Arc::new(Int64Array::from(vec![None::<i64>; n]))),
+                    ])
                 }
                 other => panic!("{other:?}"),
             };

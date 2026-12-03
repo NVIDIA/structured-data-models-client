@@ -246,6 +246,7 @@ impl SqlDialect for Sqlite {
             reads_nan_as_missing: false,
             derived_relations: true,
             grouped_relations: true,
+            join_paths: true,
             neighbor_lookback: false,
             keys_optional: false,
             key_enforcement: false,

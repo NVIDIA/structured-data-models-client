@@ -543,6 +543,39 @@ pub(crate) trait SqlDialect: Sync {
     fn key_budget(&self) -> Option<usize> {
         None
     }
+
+    // --- a join path in one statement ([`crate::path`]) --------------------
+
+    /// The seeds' key under `alias`, as a join path compares it with a
+    /// table's column: the seed column itself, unless the dialect casts it
+    /// as its key reads do ([`SqlDialect::key_equals`]).
+    fn path_seed_key(&self, _read: &SeedRead<'_>, alias: &str) -> String {
+        format!("{alias}.{}", self.identifier(sdm_contract::data::SEED_KEY))
+    }
+
+    /// The seeds' batch under `alias`.
+    fn path_seed_batch(&self, _read: &SeedRead<'_>, alias: &str) -> String {
+        format!("{alias}.{}", self.identifier(SEED_BATCH))
+    }
+
+    /// The window bound in the seeds' column `seed_column`, the seeds read
+    /// as `s`, as the window's column is compared with it.
+    fn path_seed_bound(&self, read: &SeedRead<'_>, seed_column: &str) -> String {
+        self.window_bound(read.seeds, seed_column)
+    }
+
+    /// The window's column of the table read as `alias` (with its dot), as
+    /// the dialect compares it with a bound.
+    fn path_time(&self, read: &SeedRead<'_>, alias: &str) -> String {
+        let column = read.window.map(|w| w.column.as_str()).unwrap_or_default();
+        self.as_time(&format!("{alias}{}", self.identifier(column)))
+    }
+
+    /// The quotient of the integer `dividend` by the integer `divisor`,
+    /// which divides it exactly, as an integer.
+    fn exact_quotient(&self, dividend: &str, divisor: &str) -> String {
+        format!("({dividend}) / {divisor}")
+    }
 }
 
 /// A schema and its batches.
@@ -893,6 +926,10 @@ pub(crate) struct SeedRead<'a> {
     pub table: String,
     /// The table read, as the request names it.
     pub relation: &'a Relation,
+    /// The relation whose key column the seeds' key is typed by: the
+    /// table read, but for a join path's, the first table its seeds' keys
+    /// meet.
+    pub key_relation: &'a Relation,
     /// The name the key set is read by ([`SqlDialect::seeds_for`]).
     pub seeds_name: String,
     pub key: &'a [String],
@@ -1223,6 +1260,11 @@ pub(crate) fn plan_projected(
             no_columns(request, columns)?;
             format!("{prelude}{}", d.lookup(&read))
         }
+        DataRequest::PathRows { path, .. } | DataRequest::PathTotals { path, .. } => {
+            let (text, keys) = crate::path::statement(d, request, path, offset, conversions)?;
+            params.push(keys);
+            text
+        }
         DataRequest::Scan {
             table,
             columns,
@@ -1279,7 +1321,7 @@ pub(crate) fn plan_projected(
     })
 }
 
-fn transferred(
+pub(crate) fn transferred(
     d: &dyn SqlDialect,
     value: &str,
     at: usize,
@@ -1628,6 +1670,7 @@ fn seed_read<'a>(
         request,
         table: from(d, request, "table", table)?,
         relation: table,
+        key_relation: table,
         seeds_name,
         key,
         columns,
@@ -1639,7 +1682,7 @@ fn seed_read<'a>(
 }
 
 /// The key set a read binds, under the name it reads it by.
-fn key_set(read: &SeedRead<'_>) -> SqlParam {
+pub(crate) fn key_set(read: &SeedRead<'_>) -> SqlParam {
     SqlParam::KeySet {
         keys: read.seeds.clone(),
         relation: read.seeds_name.clone(),

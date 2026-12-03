@@ -121,7 +121,7 @@ fn null_and_empty_reads_keep_their_window_order_and_projection() {
         let materialized = ran(&seen, "materialize");
         let reads = |text: &str| materialized.iter().any(|sql| sql.contains(text));
         assert!(
-            reads(&format!("{cast} <= s.\"end\"\n AND {cast} > s.\"start\"")),
+            reads(&format!("{cast} <= k.\"hi\"\n AND {cast} > k.\"lo\"")),
             "{}: the label window",
             case.id
         );

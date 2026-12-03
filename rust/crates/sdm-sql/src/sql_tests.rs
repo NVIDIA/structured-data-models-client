@@ -195,6 +195,7 @@ impl SqlDialect for Plain {
             reads_nan_as_missing: false,
             derived_relations: false,
             grouped_relations: false,
+            join_paths: false,
             neighbor_lookback: false,
             keys_optional: false,
             key_enforcement: false,

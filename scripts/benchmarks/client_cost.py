@@ -726,6 +726,11 @@ def scale(argv):
         help='DuckDB threads; 1 makes the read order, and so float sums, '
         'the same on every run',
     )
+    parser.add_argument(
+        '--steps',
+        action='store_true',
+        help='read each route a step at a time, not in one statement',
+    )
     parser.add_argument('--timeout', type=float, default=7200)
     parser.add_argument('--interval', type=float, default=0.5)
     args = parser.parse_args(argv)
@@ -756,9 +761,15 @@ def scale(argv):
                     command += ['--context', str(args.context)]
                 if args.threads:
                     command += ['--threads', str(args.threads)]
+                if args.steps:
+                    command.append('--steps')
                 result = scale_run(command, args.timeout, args.interval)
                 result.update(
-                    rows=args.rows, shape=shape, target=target, window=window
+                    rows=args.rows,
+                    shape=shape,
+                    target=target,
+                    window=window,
+                    steps=args.steps,
                 )
                 results.append(result)
                 args.out.write_text(json.dumps(results, indent=2) + '\n')

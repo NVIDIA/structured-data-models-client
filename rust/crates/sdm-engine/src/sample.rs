@@ -524,31 +524,38 @@ pub fn by_time(
     seeds: KeySet,
     start: bool,
 ) -> Result<DataRequest, CoreError> {
+    Ok(DataRequest::Neighbors {
+        table: table.source.clone(),
+        key: vec![fkey.to_owned()],
+        columns,
+        seeds: typed(seeds, table, fkey),
+        window: Some(window(table, start)?),
+        per_seed: None,
+        order: None,
+    })
+}
+
+/// The window `_by_time` reads `table` over: its time column after the
+/// seed's start ([`SEED_START`], when `start`) and not after its end
+/// ([`SEED_END`]).
+pub fn window(table: &Table, start: bool) -> Result<sdm_contract::data::Window, CoreError> {
     let time = table.time_column.clone().ok_or_else(|| {
         CoreError::new(
             Sentence::Internal,
             "a windowed read names a table without a time column",
         )
     })?;
-    Ok(DataRequest::Neighbors {
-        table: table.source.clone(),
-        key: vec![fkey.to_owned()],
-        columns,
-        seeds: typed(seeds, table, fkey),
-        window: Some(sdm_contract::data::Window {
-            source_type: table.column(&time).and_then(|c| c.declared_type.clone()),
-            column: time,
-            lower: start.then(|| SeedBound {
-                seed_column: SEED_START.into(),
-                inclusive: false,
-            }),
-            upper: Some(SeedBound {
-                seed_column: SEED_END.into(),
-                inclusive: true,
-            }),
+    Ok(sdm_contract::data::Window {
+        source_type: table.column(&time).and_then(|c| c.declared_type.clone()),
+        column: time,
+        lower: start.then(|| SeedBound {
+            seed_column: SEED_START.into(),
+            inclusive: false,
         }),
-        per_seed: None,
-        order: None,
+        upper: Some(SeedBound {
+            seed_column: SEED_END.into(),
+            inclusive: true,
+        }),
     })
 }
 
@@ -606,7 +613,7 @@ pub fn by_pkey(
 /// Only the data layer interprets that opaque declaration: a floating seed
 /// must retain the destination's float coercion without rounding integer keys,
 /// and a wide decimal must compare exactly with an opaque big integer.
-fn typed(mut seeds: KeySet, table: &Table, key: &str) -> KeySet {
+pub fn typed(mut seeds: KeySet, table: &Table, key: &str) -> KeySet {
     if let Some(declared) = table.column(key).and_then(|c| c.declared_type.as_ref()) {
         for column in seeds.columns.iter_mut().filter(|c| {
             c.name == SEED_KEY

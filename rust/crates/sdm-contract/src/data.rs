@@ -1168,7 +1168,92 @@ pub enum DataRequest {
         columns: Vec<String>,
         seeds: KeySet,
     },
+    /// The core's own read of a join path in one statement, asked only of
+    /// a provider declaring [`ProviderCapabilities::join_paths`]: the rows
+    /// of the aggregated table `path` reaches from each example's entity,
+    /// within the widest window of the examples sharing a group, `columns`
+    /// in order after [`PATH_GROUP`], each row once per group it joins; and
+    /// one row per example, its `batch` and its group, null where the
+    /// path's climb breaks ([`PathRead`]). The rows of a group come in the
+    /// order the source reads them; the examples' rows carry `batch`, the
+    /// aggregated rows a null one.
+    PathRows {
+        path: PathRead,
+        columns: Vec<String>,
+    },
+    /// The core's own totals of a join path in one statement, asked only of
+    /// a provider declaring [`ProviderCapabilities::join_paths`]: for each
+    /// example, its `batch`, its group ([`PATH_GROUP`], null where the
+    /// path's climb breaks) and `total` over the rows of its window
+    /// ([`PathTotal`]).
+    PathTotals { path: PathRead, total: PathTotal },
 }
+
+/// A join path from each example's entity to an aggregated table, read in
+/// one statement (`PathRows`, `PathTotals`).
+///
+/// `seeds` hold each example's entity key ([`SEED_KEY`]), its `batch` and
+/// the window bounds `window` names. From the distinct entity keys the
+/// statement follows `hops` in order, each pair (entity, key) once; the
+/// first `climb` of them form the climb, where an entity reaching no row
+/// leaves its examples unreached. Past the climb each entity's keys are
+/// grouped by the key its climb ends at, which every entity climbing to it
+/// shares, where each entity's climb ends at one key; by the entity
+/// otherwise. The last keys held are joined to `table`'s column `key`, and
+/// each group reads the rows within the widest window of its examples.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PathRead {
+    pub seeds: KeySet,
+    pub hops: Vec<PathHop>,
+    pub climb: u32,
+    pub table: Relation,
+    pub key: String,
+    pub window: Window,
+}
+
+/// One hop of a [`PathRead`]: the rows of `table` whose column `key`
+/// holds a key held, each giving the value of its `column`, the next key
+/// held; a null gives nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PathHop {
+    pub table: Relation,
+    pub key: String,
+    pub column: String,
+}
+
+/// What a `path_totals` request totals over each example's window: the
+/// rows holding `column` (each row for none), counted ([`PATH_COUNT`]),
+/// and their exact sum as two 64-bit parts ([`PATH_HIGH`] and
+/// [`PATH_LOW`], the sum being `high * 2**32 + low`), or their least or
+/// greatest value ([`PATH_VALUE`]). `column` holds integers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PathTotal {
+    pub aggregation: PathAggregation,
+    pub column: Option<String>,
+}
+
+/// An exact aggregation a `path_totals` request computes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PathAggregation {
+    Count,
+    Sum,
+    Min,
+    Max,
+}
+
+/// The column of a `path_rows` or `path_totals` answer naming the group a
+/// row or an example belongs to.
+pub const PATH_GROUP: &str = "__sdm_group";
+/// The columns of a `path_totals` answer: the rows counted, the high and
+/// low parts of their sum, and their least or greatest value.
+pub const PATH_COUNT: &str = "__sdm_count";
+pub const PATH_HIGH: &str = "__sdm_high";
+pub const PATH_LOW: &str = "__sdm_low";
+pub const PATH_VALUE: &str = "__sdm_value";
 
 impl DataRequest {
     /// Each relation the request reads, with the field naming it: the
@@ -1187,6 +1272,9 @@ impl DataRequest {
         let mut found = Vec::new();
         if let DataRequest::Neighbors { seeds, .. } | DataRequest::Lookup { seeds, .. } = self {
             found.push(seeds.attachment);
+        }
+        if let DataRequest::PathRows { path, .. } | DataRequest::PathTotals { path, .. } = self {
+            found.push(path.seeds.attachment);
         }
         for filter in self.filters() {
             filter.key_sets(&mut found);
@@ -1207,6 +1295,9 @@ impl DataRequest {
         match self {
             DataRequest::Neighbors { seeds, .. } | DataRequest::Lookup { seeds, .. } => {
                 rename(seeds);
+            }
+            DataRequest::PathRows { path, .. } | DataRequest::PathTotals { path, .. } => {
+                rename(&mut path.seeds);
             }
             DataRequest::Scan { filters, .. }
             | DataRequest::CountRows { filters, .. }
@@ -1244,6 +1335,12 @@ impl DataRequest {
             | DataRequest::SampleEntities { table, .. }
             | DataRequest::Neighbors { table, .. }
             | DataRequest::Lookup { table, .. } => vec![("table", table)],
+            DataRequest::PathRows { path, .. } | DataRequest::PathTotals { path, .. } => {
+                let mut read: Vec<(&'static str, &Relation)> =
+                    path.hops.iter().map(|h| ("hops", &h.table)).collect();
+                read.push(("table", &path.table));
+                read
+            }
         }
     }
 
@@ -1278,6 +1375,12 @@ impl DataRequest {
             | DataRequest::SampleEntities { table, .. }
             | DataRequest::Neighbors { table, .. }
             | DataRequest::Lookup { table, .. } => vec![table],
+            DataRequest::PathRows { path, .. } | DataRequest::PathTotals { path, .. } => {
+                let mut read: Vec<&mut Relation> =
+                    path.hops.iter_mut().map(|h| &mut h.table).collect();
+                read.push(&mut path.table);
+                read
+            }
         }
     }
 
@@ -1295,6 +1398,8 @@ impl DataRequest {
             DataRequest::SampleEntities { .. } => "sample_entities",
             DataRequest::Neighbors { .. } => "neighbors",
             DataRequest::Lookup { .. } => "lookup",
+            DataRequest::PathRows { .. } => "path_rows",
+            DataRequest::PathTotals { .. } => "path_totals",
         }
     }
 
@@ -1312,6 +1417,9 @@ impl DataRequest {
             DataRequest::SampleEntities { .. } => Some(OptionalRequest::SampleEntities),
             DataRequest::Neighbors { .. } => Some(OptionalRequest::Neighbors),
             DataRequest::Lookup { .. } => Some(OptionalRequest::Lookup),
+            // The core's own reads, which only a provider declaring
+            // `join_paths` is asked, never in place of a fallback.
+            DataRequest::PathRows { .. } | DataRequest::PathTotals { .. } => None,
         }
     }
 
@@ -1390,10 +1498,52 @@ impl DataRequest {
                 }
             }
             DataRequest::Lookup { key, seeds, .. } => check_seeds(self, key, seeds)?,
+            DataRequest::PathRows { path, columns } => {
+                check_path(self, path)?;
+                if columns.is_empty() {
+                    return Err(refused(self, "columns", "the request names no columns"));
+                }
+            }
+            DataRequest::PathTotals { path, .. } => check_path(self, path)?,
             _ => {}
         }
         Ok(())
     }
+}
+
+/// A path's seeds hold a key, a batch and its window's bounds, each a
+/// zone-less `timestamp[ns]`; its window has an end; its climb is among its
+/// hops.
+fn check_path(request: &DataRequest, path: &PathRead) -> Result<(), CoreError> {
+    check_seeds(request, std::slice::from_ref(&path.key), &path.seeds)?;
+    if path.window.upper.is_none() {
+        return Err(refused(request, "window", "the window has no end"));
+    }
+    for bound in path.window.lower.iter().chain(&path.window.upper) {
+        let seed_time = path.seeds.columns.iter().any(|f| {
+            f.name == bound.seed_column
+                && f.column_type
+                    == ColumnType::Timestamp {
+                        unit: Unit::Ns,
+                        zone: None,
+                    }
+        });
+        if !seed_time {
+            return Err(refused(
+                request,
+                "window",
+                "a bound names no zone-less timestamp[ns] seed column",
+            ));
+        }
+    }
+    if path.climb as usize > path.hops.len() {
+        return Err(refused(
+            request,
+            "climb",
+            "the climb is longer than the hops",
+        ));
+    }
+    Ok(())
 }
 
 /// A key names some columns, and seeds hold the role-named columns of each
@@ -1592,6 +1742,13 @@ pub struct ProviderCapabilities {
     /// out, `false`: the core builds such tables from its own reads.
     #[serde(default, skip_serializing_if = "is_false")]
     pub grouped_relations: bool,
+    /// The provider answers the core's own join path reads
+    /// ([`DataRequest::PathRows`], [`DataRequest::PathTotals`]): the
+    /// built-in SQL kit's, which no host's mapping of a source's
+    /// capabilities declares. Left out, `false`: the core reads a path a
+    /// step at a time.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub join_paths: bool,
     /// The provider sizes an entity sample by the table's rows, as the
     /// reference's warehouse samplers do (a sampled percentage of the
     /// rows): the core counts each sampled table's rows first and names
@@ -2199,7 +2356,9 @@ impl DataRequest {
             | DataRequest::RepeatedKey { .. }
             | DataRequest::SampleEntities { .. }
             | DataRequest::Neighbors { .. }
-            | DataRequest::Lookup { .. } => return ExpectedSchema::Discover {},
+            | DataRequest::Lookup { .. }
+            | DataRequest::PathRows { .. }
+            | DataRequest::PathTotals { .. } => return ExpectedSchema::Discover {},
         };
         ExpectedSchema::Schema {
             fields,

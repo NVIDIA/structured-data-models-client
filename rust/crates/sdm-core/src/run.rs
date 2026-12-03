@@ -425,6 +425,13 @@ impl Asker {
     }
 
     /// Whether the run holds `relation` in memory ([`Asker::hold`]).
+    /// Whether the run's schema folds a key of several columns of any of
+    /// `relations` into a hidden column (`composite-keys.md`).
+    pub(crate) fn folds_any<'r>(&self, mut relations: impl Iterator<Item = &'r Relation>) -> bool {
+        let folds = lock(&self.shared).folds.clone();
+        folds.is_some_and(|folds| relations.any(|relation| folds.folds(relation)))
+    }
+
     pub(crate) fn holds(&self, relation: &Relation) -> bool {
         lock(&self.shared).held.contains_key(relation)
     }

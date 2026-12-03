@@ -47,11 +47,16 @@ class KitRun(p.Source):
             json.loads(self._kit.capabilities())
         )
 
-    def _reads_grouped_relations(self) -> bool:
-        r"""Whether the kit reads the core's grouped and masked relations,
-        which the public capabilities have no place for."""
+    def _cores_capabilities(self) -> dict[str, bool]:
+        r"""What the kit declares that the public capabilities have no
+        place for: that it reads the core's grouped and masked relations,
+        and answers its join path reads."""
         declared = json.loads(self._kit.capabilities())
-        return declared.get('grouped_relations') is True
+        return {
+            name: True
+            for name in ('grouped_relations', 'join_paths')
+            if declared.get(name) is True
+        }
 
     def _answer_wire(
         self, wire: Mapping[str, Any], keys: Mapping[int, Any]

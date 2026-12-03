@@ -137,6 +137,7 @@ impl SqlDialect for Snowflake {
             fallback: None,
             derived_relations: true,
             grouped_relations: true,
+            join_paths: true,
             // The sample's size is its own `n ROWS`.
             sample_rows: false,
             // A neighbor read looks back by the tables' rows and time span
@@ -258,6 +259,29 @@ impl SqlDialect for Snowflake {
 
     fn seeds_relation(&self, name: &str) -> String {
         name.to_owned()
+    }
+
+    /// The unpacked key, `__KUMO_ID__` ([`seeds_cte`]).
+    fn path_seed_key(&self, _read: &SeedRead<'_>, alias: &str) -> String {
+        format!("{alias}.__KUMO_ID__")
+    }
+
+    /// The unpacked batch, `__KUMO_BATCH__` ([`seeds_cte`]).
+    fn path_seed_batch(&self, _read: &SeedRead<'_>, alias: &str) -> String {
+        format!("{alias}.__KUMO_BATCH__")
+    }
+
+    /// The unpacked bound the seed column is read as ([`bounds`]).
+    fn path_seed_bound(&self, read: &SeedRead<'_>, seed_column: &str) -> String {
+        bounds(read)
+            .into_iter()
+            .find(|(_, _, seed)| *seed == seed_column)
+            .map_or_else(String::new, |(name, _, _)| format!("s.{name}"))
+    }
+
+    /// The window's column as the reference compares it ([`window_column`]).
+    fn path_time(&self, read: &SeedRead<'_>, alias: &str) -> String {
+        format!("{alias}{}", window_column(read))
     }
 
     /// The unpacked key set, `TMP`, as the reference unpacks it

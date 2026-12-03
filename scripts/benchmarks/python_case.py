@@ -354,6 +354,17 @@ def scale(args):
     sys.path.insert(0, str(Path(args.tests)))
     import scale_shapes
 
+    if args.steps:
+        # The built-in kit's join path reads withheld, so the core reads
+        # each route a step at a time, as a source of one's own is read.
+        from sdm_client._rust.sql_kit import KitRun
+
+        declared = KitRun._cores_capabilities
+        KitRun._cores_capabilities = lambda self: {
+            name: value
+            for name, value in declared(self).items()
+            if name != 'join_paths'
+        }
     held = scale_shapes.SHAPES[args.shape]
     connection = duckdb.connect(args.data, read_only=True)
     if args.threads:
@@ -443,6 +454,7 @@ def main():
     parser.add_argument('--predict-at', default='2024-01-01')
     parser.add_argument('--context', type=int, default=None)
     parser.add_argument('--threads', type=int, default=None)
+    parser.add_argument('--steps', action='store_true')
     for name, default in [
         ('rows', 1000),
         ('scores', 10),

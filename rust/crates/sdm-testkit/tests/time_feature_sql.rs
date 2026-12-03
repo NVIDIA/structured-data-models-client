@@ -140,7 +140,7 @@ fn each_time_column_is_cast_in_every_bound_and_order() {
             case.id
         );
         assert!(
-            reads(&format!("{cast} <= s.\"end\"\n AND {cast} > s.\"start\"")),
+            reads(&format!("{cast} <= k.\"hi\"\n AND {cast} > k.\"lo\"")),
             "{}: the label window",
             case.id
         );

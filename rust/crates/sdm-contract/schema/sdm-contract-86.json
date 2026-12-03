@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/85",
+  "$id": "sdm-contract/86",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -15154,6 +15154,10 @@
           "description": "The provider reads the core's grouped and masked relations\n([`Relation::group`], [`Relation::mask`]): the built-in SQL kit's,\nwhich no host's mapping of a source's capabilities declares. Left\nout, `false`: the core builds such tables from its own reads.",
           "type": "boolean"
         },
+        "join_paths": {
+          "description": "The provider answers the core's own join path reads\n([`DataRequest::PathRows`], [`DataRequest::PathTotals`]): the\nbuilt-in SQL kit's, which no host's mapping of a source's\ncapabilities declares. Left out, `false`: the core reads a path a\nstep at a time.",
+          "type": "boolean"
+        },
         "sample_rows": {
           "description": "The provider sizes an entity sample by the table's rows, as the\nreference's warehouse samplers do (a sampled percentage of the\nrows): the core counts each sampled table's rows first and names\nthe count on the sample ([`DataRequest::SampleEntities`]'s `rows`;\ncontract v28). Left out, `false`.",
           "type": "boolean"
@@ -17453,6 +17457,53 @@
             "columns",
             "seeds"
           ]
+        },
+        {
+          "description": "The core's own read of a join path in one statement, asked only of\na provider declaring [`ProviderCapabilities::join_paths`]: the rows\nof the aggregated table `path` reaches from each example's entity,\nwithin the widest window of the examples sharing a group, `columns`\nin order after [`PATH_GROUP`], each row once per group it joins; and\none row per example, its `batch` and its group, null where the\npath's climb breaks ([`PathRead`]). The rows of a group come in the\norder the source reads them; the examples' rows carry `batch`, the\naggregated rows a null one.",
+          "type": "object",
+          "properties": {
+            "path": {
+              "$ref": "#/$defs/PathRead"
+            },
+            "columns": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "request": {
+              "type": "string",
+              "const": "path_rows"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "request",
+            "path",
+            "columns"
+          ]
+        },
+        {
+          "description": "The core's own totals of a join path in one statement, asked only of\na provider declaring [`ProviderCapabilities::join_paths`]: for each\nexample, its `batch`, its group ([`PATH_GROUP`], null where the\npath's climb breaks) and `total` over the rows of its window\n([`PathTotal`]).",
+          "type": "object",
+          "properties": {
+            "path": {
+              "$ref": "#/$defs/PathRead"
+            },
+            "total": {
+              "$ref": "#/$defs/PathTotal"
+            },
+            "request": {
+              "type": "string",
+              "const": "path_totals"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "request",
+            "path",
+            "total"
+          ]
         }
       ]
     },
@@ -17689,6 +17740,94 @@
         "as_timestamp",
         "descending",
         "nulls_last"
+      ]
+    },
+    "PathRead": {
+      "description": "A join path from each example's entity to an aggregated table, read in\none statement (`PathRows`, `PathTotals`).\n\n`seeds` hold each example's entity key ([`SEED_KEY`]), its `batch` and\nthe window bounds `window` names. From the distinct entity keys the\nstatement follows `hops` in order, each pair (entity, key) once; the\nfirst `climb` of them form the climb, where an entity reaching no row\nleaves its examples unreached. Past the climb each entity's keys are\ngrouped by the key its climb ends at, which every entity climbing to it\nshares, where each entity's climb ends at one key; by the entity\notherwise. The last keys held are joined to `table`'s column `key`, and\neach group reads the rows within the widest window of its examples.",
+      "type": "object",
+      "properties": {
+        "seeds": {
+          "$ref": "#/$defs/KeySet"
+        },
+        "hops": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PathHop"
+          }
+        },
+        "climb": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "table": {
+          "$ref": "#/$defs/Relation"
+        },
+        "key": {
+          "type": "string"
+        },
+        "window": {
+          "$ref": "#/$defs/Window"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "seeds",
+        "hops",
+        "climb",
+        "table",
+        "key",
+        "window"
+      ]
+    },
+    "PathHop": {
+      "description": "One hop of a [`PathRead`]: the rows of `table` whose column `key`\nholds a key held, each giving the value of its `column`, the next key\nheld; a null gives nothing.",
+      "type": "object",
+      "properties": {
+        "table": {
+          "$ref": "#/$defs/Relation"
+        },
+        "key": {
+          "type": "string"
+        },
+        "column": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "table",
+        "key",
+        "column"
+      ]
+    },
+    "PathTotal": {
+      "description": "What a `path_totals` request totals over each example's window: the\nrows holding `column` (each row for none), counted ([`PATH_COUNT`]),\nand their exact sum as two 64-bit parts ([`PATH_HIGH`] and\n[`PATH_LOW`], the sum being `high * 2**32 + low`), or their least or\ngreatest value ([`PATH_VALUE`]). `column` holds integers.",
+      "type": "object",
+      "properties": {
+        "aggregation": {
+          "$ref": "#/$defs/PathAggregation"
+        },
+        "column": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "aggregation"
+      ]
+    },
+    "PathAggregation": {
+      "description": "An exact aggregation a `path_totals` request computes.",
+      "type": "string",
+      "enum": [
+        "count",
+        "sum",
+        "min",
+        "max"
       ]
     },
     "FetchPlan": {

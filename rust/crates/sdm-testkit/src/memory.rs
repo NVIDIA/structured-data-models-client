@@ -177,6 +177,7 @@ impl Memory {
             reads_nan_as_missing: false,
             derived_relations: false,
             grouped_relations: false,
+            join_paths: false,
             neighbor_lookback: false,
             keys_optional: false,
             key_enforcement: false,
@@ -366,6 +367,9 @@ impl Memory {
                 }
                 answered(rows, seeds, columns, &first, Some(counted))
             }
+            // The core's own join path reads, which only a built-in SQL
+            // source declares.
+            DataRequest::PathRows { .. } | DataRequest::PathTotals { .. } => Err(not_read()),
             DataRequest::TimeBounds { columns } => {
                 let (mut lows, mut highs) = (vec![], vec![]);
                 for at in columns {
