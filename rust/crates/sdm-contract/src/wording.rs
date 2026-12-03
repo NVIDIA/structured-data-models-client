@@ -1367,6 +1367,9 @@ pub fn template(sentence: Sentence) -> Template {
         S::FilterChoseExamples => said(
             r#"the entity filter {condition!r} selects the labelled examples the model learns from, and does not narrow the {entities} rows named for scoring. Those are scored as given, whether or not they satisfy it. Pass only indices that satisfy the condition if that is what you meant."#,
         ),
+        S::FilterReadAsCount => said(
+            r#"Table '{table}' can hold many rows for each '{home}', so the entity filter condition {condition} holds for an entity where some such row, up to the anchor time, meets it, as {counted} does."#,
+        ),
         S::ContextAnswersWindowed => said(
             r#"{examples} of the rows sampled as context are the rows being scored, at the same moment, carrying the value being asked for. Rows that carry the answer to the question being asked are not sent as context, so these do not go into it."#,
         ),

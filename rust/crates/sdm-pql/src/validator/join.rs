@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use crate::ast::{self, Kind, NodeRef};
 use crate::codes;
 use crate::query::ParsedQuery;
-use crate::response::{Span, ValidationError, ValidationResponse};
+use crate::response::{Counted, Span, ValidationError, ValidationResponse};
 use crate::routes::{Followed, Reached, Routes};
 use crate::schema::{ColumnKey, Link, SchemaDefinition};
 
@@ -144,6 +144,35 @@ impl<'a> JoinValidator<'a> {
         let target_column = crate::names::fqn(&target_column);
         let filtered = format!("{target_column} WHERE {}", ast::to_string(&condition));
         Some(ast::to_string(&query.target_ast).replacen(&target_column, &filtered, 1))
+    }
+
+    /// Where `condition`, a condition of the entity filter on the entity's
+    /// rows of `home`, tests `target`, a column of a table with a time
+    /// column that holds many rows for each entity, and the target has a
+    /// window: the count it is read as ([`Counted`], owner decision D5, 3
+    /// Dec). None otherwise, where the column is one value or is refused.
+    fn read_as_exists(&self, condition: &NodeRef, target: &NodeRef, home: &str) -> Option<Counted> {
+        let table = ast::column_name(target)?.table_name;
+        if table == home
+            || !self.allow_temporal_entity_filter
+            || self
+                .schema
+                .table(&table)
+                .is_none_or(|t| t.time_col.is_none())
+            || self.routes.reference(home, &table) != Reached::Exists
+        {
+            return None;
+        }
+        let written = ast::to_string(condition);
+        Some(Counted {
+            counted: format!(
+                "COUNT({}.* WHERE {written}, -INF, 0, days) > 0",
+                crate::names::quote_name(&table)
+            ),
+            condition: written,
+            table,
+            home: home.to_owned(),
+        })
     }
 
     /// The refusal of `node`, a column of `table`, which holds many rows
@@ -391,6 +420,12 @@ impl<'a> JoinValidator<'a> {
                 return Ok((joined, response));
             }
             Shape::Condition(target) => {
+                if context == Context::EntityFilter
+                    && let Some(counted) = self.read_as_exists(node, &target, source_table)
+                {
+                    response.counted.push(counted);
+                    return Ok((node.clone(), response));
+                }
                 let (new_target, target_response) =
                     self.infer_joins(&target, source_table, context)?;
                 if let Kind::Condition { target, .. } = &mut node.borrow_mut().kind {

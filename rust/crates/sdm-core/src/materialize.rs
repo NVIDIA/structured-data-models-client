@@ -534,9 +534,14 @@ fn asked(query: &CheckedQuery, plan: &Plan) -> Result<Asked, CoreError> {
     };
     let operand = |node: &PqlNode| shape(node, &entity.table, plan);
     let choosing = filter
+        .map(|condition| entity_filter_shape(condition, &entity.table, plan))
         .into_iter()
-        .chain(query.assuming.as_ref())
-        .map(|condition| condition_shape(condition, &operand))
+        .chain(
+            query
+                .assuming
+                .as_ref()
+                .map(|condition| condition_shape(condition, &operand)),
+        )
         .collect::<Result<Vec<_>, _>>()?;
     let target = target_shape(&query.target, &entity.table, plan)?;
     let task = match &target {
@@ -766,6 +771,65 @@ fn operand(node: &PqlNode, home: &str, plan: &Plan) -> Result<Shape, CoreError> 
             names::reference_column(index, &column.column),
         )),
         _ => Err(invariant(Invariant::FilterOperandOnItsTable)),
+    }
+}
+
+/// The entity filter `node` as a [`Shape`], as [`condition_shape`] reads
+/// it, except a condition on a column of a table many of whose rows one
+/// entity reaches: read as whether some such row, up to the example's
+/// anchor time, meets it, the count `COUNT(t.* WHERE <condition>, -INF, 0,
+/// days) > 0` the validation warns it means (owner decision D5, 3 Dec).
+fn entity_filter_shape(
+    node: &PqlNode,
+    entity_table: &str,
+    plan: &Plan,
+) -> Result<Shape, CoreError> {
+    match &node.kind {
+        NodeKind::Condition {
+            target, op, value, ..
+        } if column_of(target).is_some_and(|c| {
+            c.table != entity_table
+                && plan
+                    .reference(entity_table, &c.table)
+                    .is_some_and(|(_, r)| r.uses == Use::Exists)
+        }) =>
+        {
+            let column =
+                column_of(target).ok_or_else(|| invariant(Invariant::WellFormedCondition))?;
+            let meets = Shape::Condition {
+                target: Box::new(Shape::Column(column.column.clone())),
+                test: test_of(*op, value)?,
+            };
+            Ok(Shape::Condition {
+                target: Box::new(Shape::Aggregated(Windowed {
+                    aggregation: Some(labels::Aggregation::Count),
+                    table: column.table.clone(),
+                    path: planned(plan, &column.table, entity_table)?,
+                    column: None,
+                    filter: Some(Box::new(meets)),
+                    start: None,
+                    end: Offset::of(0, sdm_contract::pql::TimeUnit::Days),
+                })),
+                test: Test::Compare(labels::RelOp::Gt, Some(labels::Constant::Int(0))),
+            })
+        }
+        NodeKind::Logical { op, left, right } => {
+            let left = Box::new(entity_filter_shape(left, entity_table, plan)?);
+            let op = match op {
+                sdm_contract::pql::LogicalOp::Not => return Ok(Shape::Not(left)),
+                sdm_contract::pql::LogicalOp::And => labels::BoolOp::And,
+                sdm_contract::pql::LogicalOp::Or => labels::BoolOp::Or,
+            };
+            let right = right
+                .as_ref()
+                .ok_or_else(|| invariant(Invariant::WellFormedCondition))?;
+            Ok(Shape::Both {
+                op,
+                left,
+                right: Box::new(entity_filter_shape(right, entity_table, plan)?),
+            })
+        }
+        _ => condition_shape(node, &|node| shape(node, entity_table, plan)),
     }
 }
 

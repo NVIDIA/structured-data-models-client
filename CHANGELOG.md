@@ -9,6 +9,11 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **An entity filter on a column many rows hold for each entity means some such row.**
+  `FOR EACH customers.customer_id WHERE orders.status = 'paid'` was refused (`PQL_JOIN_EVENT_COLUMN_IN_ENTITY_FILTER`): an order is one of many for its customer.
+  It now holds for a customer some of whose orders up to the example's anchor time is paid, as `COUNT(orders.* WHERE orders.status = 'paid', -INF, 0, days) > 0` does, and the client warns with `FILTER_CHOSE_EXAMPLES` (`filter_read_as_count`), naming that count.
+  Contract 87 adds the warning.
+  Where the query's target has no window, or the table has no time column, the filter is refused as before.
 - **A ranking's filter, and a list or labels read along a chain of links, are answered.**
   `LIST_DISTINCT(t.c WHERE <filter>, ...) RANK TOP k` was refused (`ranking_filter`); each candidate's question now keeps the filter, `COUNT(t.* WHERE (<filter>) AND t.c = <candidate>, ...) > 0`.
   A list target, and labels alone (`labels()`), of rows reached along a chain of links or through a shared parent were refused as not built yet (`list_target_along_a_chain`, `labels_along_a_chain`); they are read along the route, as an aggregation's rows are.

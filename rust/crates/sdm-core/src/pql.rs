@@ -338,9 +338,42 @@ fn resolve_here(
     };
     let query = checked_query(&validated).map_err(halted)?;
     let mut found = diagnostics(&validated.validation_response);
+    // Each condition of the entity filter on a column many rows hold for
+    // one entity, read as a count of them (owner decision D5).
+    let mut counted_warnings = Vec::new();
+    for counted in &validated.validation_response.counted {
+        counted_warnings.push(
+            CoreWarning::new(
+                Sentence::FilterReadAsCount,
+                "an entity filter on a column many rows hold for each entity is read as a count",
+            )
+            .with_fields([
+                ("table", Detail::text(names::shown_table(&counted.table))),
+                ("home", Detail::text(names::shown_table(&counted.home))),
+                ("condition", Detail::text(&counted.condition)),
+                ("counted", Detail::text(&counted.counted)),
+            ]),
+        );
+    }
     // The plan, made before the capabilities are checked, which read the
     // tables its paths pass.
-    let plan = planner.plan(&aggregations(&query), &references(&query));
+    let references = references(&query);
+    let mut aggregated = aggregations(&query);
+    // A column of a table many of whose rows one entity reaches, in the
+    // entity filter, is read as a count of the rows meeting its condition
+    // up to the anchor (owner decision D5, 3 Dec): its rows follow the path
+    // that count's would.
+    for (home, table, _) in &references {
+        let pair = (table.clone(), home.clone());
+        if planner
+            .reference(home, table)
+            .is_some_and(|r| r.uses == Use::Exists)
+            && !aggregated.contains(&pair)
+        {
+            aggregated.push(pair);
+        }
+    }
+    let plan = planner.plan(&aggregated, &references);
     let refusals = check_capabilities(&features(&query, Some(&plan), schema), profile);
     if refusals.is_empty() {
         // A query rewritten onto a table of a column's values is written
@@ -354,6 +387,8 @@ fn resolve_here(
             ..validated.clone()
         };
         let steps = per_step(&written).map_err(halted)?;
+        let mut warnings = warnings;
+        warnings.extend(counted_warnings);
         return Ok(Validation {
             diagnostics: found,
             query: Some(query),

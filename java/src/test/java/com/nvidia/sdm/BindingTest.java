@@ -29,7 +29,7 @@ class BindingTest {
     private static final String BASE = "s0.accept.binary-classification";
     private static final Set<String> ACCEPTED = Set.of(
         BASE, "s0.accept.multiclass-classification", "s0.accept.sum-window",
-        "s0.answer.static-parent",
+        "s0.answer.entity-filter-exists", "s0.answer.static-parent",
         "s0.boundary.deepest", "s0.boundary.depth-999", "s0.boundary.digits-4300",
         "s0.boundary.escape-lone-surrogate", "s0.boundary.escape-surrogate-pair",
         "s0.boundary.escapes", "s0.boundary.start-past-64kb");
@@ -37,7 +37,6 @@ class BindingTest {
         Map.entry("s0.boundary.digits-4301", "PQL_VALUE_INVALID_LITERAL"),
         Map.entry("s0.boundary.escape-truncated", "PQL_VALUE_INVALID_LITERAL"),
         Map.entry("s0.refuse.date-impossible", "PQL_VALUE_INVALID_LITERAL"),
-        Map.entry("s0.refuse.join-event-filter", "PQL_JOIN_EVENT_COLUMN_IN_ENTITY_FILTER"),
         Map.entry("s0.refuse.parse-syntax", "PQL_PARSE_SYNTAX"),
         Map.entry("s0.refuse.target-foreign-key", "PQL_TARGET_AGGREGATION_ON_FOREIGN_KEY"),
         Map.entry("s0.refuse.task-forecast-zero", "PQL_TASK_FORECAST_NOT_POSITIVE"),
@@ -80,6 +79,10 @@ class BindingTest {
     }
 
     private static void assertWarnings(Object run, boolean expected) throws Exception {
+        assertWarnings(run, expected, false);
+    }
+
+    private static void assertWarnings(Object run, boolean expected, boolean counted) throws Exception {
         Object taken = Names.call(run, "takeWarnings");
         if (!expected) {
             assertNull(taken);
@@ -97,15 +100,24 @@ class BindingTest {
             List<?> warnings = (List<?>) message.get("warnings");
             assertEquals(1, warnings.size());
             Map<String, Object> warning = Json.object(warnings.get(0));
-            assertEquals("INVALID_STRING_ESCAPE", warning.get("code"));
-            assertEquals("invalid_string_escape", warning.get("sentence"));
-            assertEquals("a string literal uses a deprecated escape", warning.get("message"));
-            Map<String, Object> fields = Json.object(warning.get("fields"));
-            assertEquals("\\/", Json.object(fields.get("escape")).get("v"));
-            for (String field : List.of("start_row", "end_row"))
-                assertEquals("1", Json.object(fields.get(field)).get("v"));
-            for (String field : List.of("start_col", "end_col"))
-                assertEquals("24", Json.object(fields.get(field)).get("v"));
+            if (counted) {
+                // An entity filter on a column many orders hold for one user,
+                // read as a count of them, says which.
+                assertEquals("FILTER_CHOSE_EXAMPLES", warning.get("code"));
+                assertEquals("filter_read_as_count", warning.get("sentence"));
+                assertEquals("COUNT(orders.* WHERE orders.price > 1, -INF, 0, days) > 0",
+                    Json.object(Json.object(warning.get("fields")).get("counted")).get("v"));
+            } else {
+                assertEquals("INVALID_STRING_ESCAPE", warning.get("code"));
+                assertEquals("invalid_string_escape", warning.get("sentence"));
+                assertEquals("a string literal uses a deprecated escape", warning.get("message"));
+                Map<String, Object> fields = Json.object(warning.get("fields"));
+                assertEquals("\\/", Json.object(fields.get("escape")).get("v"));
+                for (String field : List.of("start_row", "end_row"))
+                    assertEquals("1", Json.object(fields.get(field)).get("v"));
+                for (String field : List.of("start_col", "end_col"))
+                    assertEquals("24", Json.object(fields.get(field)).get("v"));
+            }
         } finally { Names.call(taken, "close"); }
         assertNull(Names.call(run, "takeWarnings"), "warnings must drain exactly once");
     }
@@ -141,7 +153,8 @@ class BindingTest {
                 assertEquals(severities, diagnostics.stream().map(d -> Json.object(d).get("severity")).toList());
             }
         } finally {
-            try { assertWarnings(run, name.equals("s0.boundary.escapes") || name.equals("text.escape-warning")); }
+            boolean counted = name.equals("s0.answer.entity-filter-exists");
+            try { assertWarnings(run, counted || name.equals("s0.boundary.escapes") || name.equals("text.escape-warning"), counted); }
             finally { Names.close(run); }
         }
     }

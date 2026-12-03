@@ -471,16 +471,19 @@ def answer(case: Any) -> Answer:
                 'linked-target', f'{read}.city is not one value per entity'
             )
     if question.filter == 'entity-linked':
-        # A column many rows hold for one entity has no one value to
-        # compare in the entity filter: refused, as before, while owner
-        # decision D5 is open.
+        # A column many rows hold for one entity is read as some such row
+        # up to the anchor meeting it, a count over a window open to the
+        # past (owner decision D5, 3 Dec); with no window to the target, a
+        # static query, it has no one value and is refused.
         home, home_column = grown.entity.split('.')
         found_read = (
             reached(case, home, 'facts', 'status')
             if grown.keys.get(home) == home_column
             else None
         )
-        if found_read is None or not reads_one(found_read[0]):
+        if found_read is None or (
+            not reads_one(found_read[0]) and not question.windowed
+        ):
             raise NoAnswer(
                 'event-column', 'facts.status is not one value per entity'
             )
@@ -808,8 +811,9 @@ def passes_entity_filter(
     case: Any, found: Answer, entity: Any, anchor: pd.Timestamp
 ) -> bool:
     """`COUNT(facts.*, -INF, 0, days) > 0` at `anchor`; or `facts.status =
-    'paid'` read on the entity's row as the row it reaches up links is
-    now, whatever the anchor."""
+    'paid'`: read on the entity's row as the row it reaches up links is
+    now, whatever the anchor; or, where it reaches many `facts` rows, as
+    some of them up to `anchor` holding it (owner decision D5)."""
     if case.question.filter == 'entity-linked':
         grown = case.grown
         table, column = grown.entity.split('.')
@@ -818,8 +822,19 @@ def passes_entity_filter(
         if found_read is None:
             return False
         rows = frame.index[frame[column].map(_plain) == entity]
+        if reads_one(found_read[0]):
+            return any(
+                holds(found_read[1].get(int(row), []), 'paid') for row in rows
+            )
+        mine = {int(row) for row in rows}
+        pairs = walk(grown.tables, found_read[0], table)
+        when = times(case)
+        status = grown.tables['facts']['status']
         return any(
-            holds(found_read[1].get(int(row), []), 'paid') for row in rows
+            int(row) in mine
+            and holds([_plain(status.loc[at])], 'paid')
+            and bool(when.loc[at] <= anchor)
+            for row, at in zip(pairs['row'], pairs['at'], strict=True)
         )
     if case.question.filter != 'entity':
         return True

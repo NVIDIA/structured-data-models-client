@@ -294,12 +294,6 @@ fn diagnostic_rules_return_their_named_errors() {
         (
             "schema-1",
             "RELATIONAL",
-            r###"PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id WHERE orders.amount > 1"###,
-            &["PQL_JOIN_EVENT_COLUMN_IN_ENTITY_FILTER"],
-        ),
-        (
-            "schema-1",
-            "RELATIONAL",
             r###"PREDICT COUNT(orders.*, 0, 7, days) > 0 FORECAST 3 TIMEFRAMES FOR EACH users.user_id"###,
             &["PQL_TASK_FORECAST_REQUIRES_NUMERICAL_TARGET"],
         ),
@@ -669,6 +663,29 @@ fn accepted_queries_resolve_columns_windows_and_model_options() {
         !nodes(&parent.target)
             .iter()
             .any(|n| matches!(n, NodeKind::Join { .. }))
+    );
+    // A column many rows hold for one entity, in the entity filter, is
+    // read as some such row up to the anchor meeting it, and the
+    // validation says which count that is (owner decision D5).
+    let text =
+        "PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id WHERE orders.amount > 1";
+    let counted = resolve(
+        text,
+        &schema("schema-1"),
+        &profile("RELATIONAL"),
+        &facts(),
+        &NoZones,
+    )
+    .unwrap();
+    assert!(counted.query.is_some(), "{:?}", counted.diagnostics);
+    let said = counted
+        .warnings
+        .iter()
+        .find(|w| w.sentence == sdm_contract::Sentence::FilterReadAsCount)
+        .expect("warned");
+    assert_eq!(
+        said.fields["counted"],
+        sdm_contract::Detail::text("COUNT(orders.* WHERE orders.amount > 1, -INF, 0, days) > 0")
     );
     for (which, model, target, entity, mode) in [
         (

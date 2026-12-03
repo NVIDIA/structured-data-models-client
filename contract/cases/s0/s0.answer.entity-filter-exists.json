@@ -1,10 +1,10 @@
 {
   "format": "sdm-case/1",
-  "id": "s0.refuse.join-event-filter",
+  "id": "s0.answer.entity-filter-exists",
   "status": "acceptance",
   "slice": "S0",
   "paths": [
-    "query.validate/refuse/any"
+    "query.validate/accept/any"
   ],
   "routes": [
     "query.validate/accept/any",
@@ -111,11 +111,9 @@
     }
   },
   "expect": {
-    "outcome": "refusal",
-    "stage": "materialize",
-    "error": "StructuredDataError",
-    "code": "INVALID_REQUEST"
+    "outcome": "success",
+    "stage": "materialize"
   },
-  "why": "The join family: an event table's column in the entity filter (PQL_JOIN_EVENT_COLUMN_IN_ENTITY_FILTER)",
-  "source": "Correctness case s0.refuse.join-event-filter using the shop fixture."
+  "why": "An entity filter on a column many rows hold for each entity, read as some such row up to the anchor meeting it, as COUNT(orders.* WHERE orders.price > 1, -INF, 0, days) > 0 is (owner decision D5)",
+  "source": "Correctness case s0.answer.entity-filter-exists using the shop fixture."
 }
