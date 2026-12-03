@@ -419,7 +419,9 @@ pub(super) fn has_rows(
 /// table meeting `filters`, each other one row. None where a table on the
 /// way is a table of values (`values`) or a link column is a key of
 /// several columns folded into one: both are the core's own, and a source
-/// holds neither.
+/// holds neither. None too where a table on the way has a time the run
+/// derives (`sdm_schema::derive`): the run holds that table and answers
+/// every request naming it in memory, so the check is not sent.
 fn chain(
     hops: &[sdm_plan::Hop],
     graph: &Graph,
@@ -431,6 +433,10 @@ fn chain(
         values.contains(&hop.table)
             || sdm_contract::names::is_reserved(&hop.column)
             || sdm_contract::names::is_reserved(&hop.key)
+            || graph
+                .table(&hop.table)
+                .and_then(|table| table.time_column.as_deref())
+                .is_some_and(sdm_contract::names::is_reserved)
     }) {
         return None;
     }

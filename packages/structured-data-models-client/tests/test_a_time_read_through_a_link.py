@@ -25,7 +25,7 @@ from typing import Any
 
 import pandas as pd
 import pytest
-from shop_on_three_sources import SOURCES, asked, tables
+from shop_on_three_sources import ITEM_LINKS, SOURCES, asked, tables, with_items
 
 COUNT = 'PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id'
 
@@ -126,3 +126,75 @@ def test_a_table_is_timed_by_its_key(source: str, tmp_path: Path) -> None:
     ):
         # A day is an entity only from its own time.
         assert pd.Timestamp(str(day)) <= pd.Timestamp(at).tz_localize(None)
+
+
+@pytest.mark.parametrize('source', SOURCES)
+@pytest.mark.parametrize(
+    'query',
+    [
+        # Summed by a SQL source in one statement along the route.
+        'PREDICT COUNT(items.*, 0, 30, days) FOR EACH users.user_id',
+        # No answer over no rows: the draw's check for rows in the window
+        # is nested along the route.
+        'PREDICT AVG(items.price, 0, 30, days) FOR EACH users.user_id',
+        'PREDICT AVG(orders.amount, 0, 30, days) FOR EACH users.user_id',
+    ],
+)
+@pytest.mark.parametrize(
+    'times',
+    [
+        {'orders': 'date_id.date', 'items': 'at'},
+        {'orders': 'date_id', 'items': 'at'},
+        {'orders': 'at', 'items': 'order_id.date_id.date'},
+    ],
+    ids=['orders-through-a-link', 'orders-yyyymmdd', 'items-through-two'],
+)
+def test_a_route_across_a_derived_time_asks_what_its_own_asks(
+    source: str, query: str, times: dict[str, str], tmp_path: Path
+) -> None:
+    # A table whose time the run derives is held in memory: a route
+    # crossing it, or ending at it, is neither summed by the source nor
+    # sent a check of its time, and the context is the one its own
+    # timestamps give.
+    shop = with_items()
+    own = asked(
+        query,
+        source,
+        tmp_path,
+        data=shop,
+        links=ITEM_LINKS,
+        times={'orders': 'at', 'items': 'at'},
+    )
+    got = asked(
+        query,
+        source,
+        tmp_path,
+        data=with_items(),
+        links=ITEM_LINKS,
+        times=times,
+    )
+
+    assert examples(got) == examples(own)
+    assert len(examples(own))
+
+
+@pytest.mark.parametrize('source', SOURCES)
+def test_a_filter_on_rows_timed_yyyymmdd_is_some_such_row(
+    source: str, tmp_path: Path
+) -> None:
+    # The entity filter on a column many orders hold (owner decision D5)
+    # is a count of such orders up to the anchor, read on their time
+    # however it is written.
+    query = (
+        'PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id '
+        "WHERE orders.item = 'x'"
+    )
+    own = asked(query, source, tmp_path)
+    got = asked(query, source, tmp_path, times={'orders': 'date_id'})
+
+    assert examples(got) == examples(own)
+    assert len(examples(own))
+    assert any(
+        'filter_read_as_count' in s or "orders.item = 'x'" in s
+        for s in got.said
+    ), got.said

@@ -8,7 +8,8 @@ alike.
 
 `users` have an age and a segment; each user's `orders` fall on a `dates`
 row, keyed by its `YYYYMMDD` integer, and also hold that integer and a
-timestamp of their own; `items` (no key) belong to orders.
+timestamp of their own; `items` (no key, built by `with_items`) belong
+to orders.
 """
 
 from __future__ import annotations
@@ -59,10 +60,28 @@ def tables() -> dict[str, pd.DataFrame]:
     return {'users': users, 'orders': orders, 'dates': dates}
 
 
+def with_items() -> dict[str, pd.DataFrame]:
+    """The shop with two `items` (no key) for each order, each timed by
+    its order's `at` and priced apart from the order's amount."""
+    shop = tables()
+    orders = shop['orders']
+    shop['items'] = pd.DataFrame(
+        {
+            'order_id': [o for o in orders['order_id'] for _ in range(2)],
+            'at': [at for at in orders['at'] for _ in range(2)],
+            'price': [
+                float(o % 4 + k) for o in orders['order_id'] for k in range(2)
+            ],
+        }
+    )
+    return shop
+
+
 LINKS = [
     Relationship('orders', 'user_id', 'users', 'user_id'),
     Relationship('orders', 'date_id', 'dates', 'date_id'),
 ]
+ITEM_LINKS = [*LINKS, Relationship('items', 'order_id', 'orders', 'order_id')]
 KEYS: dict[str, Any] = {
     'users': 'user_id',
     'orders': 'order_id',
@@ -105,6 +124,7 @@ def asked(
     data: dict[str, pd.DataFrame] | None = None,
     times: dict[str, Any] | None = None,
     keys: dict[str, Any] | None = None,
+    links: list[Relationship] | None = None,
     **options: Any,
 ) -> Asked:
     """`query` materialized over the shop (or `data`) on `source`."""
@@ -112,7 +132,7 @@ def asked(
     given: dict[str, Any] = {
         'primary_keys': KEYS if keys is None else keys,
         'time_columns': {'orders': 'at'} if times is None else times,
-        'relationships': LINKS,
+        'relationships': LINKS if links is None else links,
     }
     options = {
         'indices': [1, 2],
