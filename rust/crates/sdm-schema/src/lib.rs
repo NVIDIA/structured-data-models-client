@@ -15,6 +15,7 @@
 
 pub mod assemble;
 pub mod catalog;
+pub mod derive;
 pub mod direct;
 pub mod edit;
 pub mod fold;

@@ -173,12 +173,13 @@ def test_rebuilt_schema_reads_new_type_and_keeps_declared_meaning(connection):
 
 # Accepted edits for historical dtype spellings, independently specified from
 # the public semantic-type and join-family rules. Other combinations refuse.
+# Whole numbers may be a time column, read as `YYYYMMDD` dates (step 8).
 EDITABLE_TYPES = {
-    'int64': ('key', 'meaning', 'link'),
-    'int32': ('key', 'meaning', 'link'),
-    'int': ('key', 'meaning', 'link'),
-    'int16': ('key', 'meaning', 'link'),
-    'byte': ('key', 'meaning'),
+    'int64': ('key', 'time', 'meaning', 'link'),
+    'int32': ('key', 'time', 'meaning', 'link'),
+    'int': ('key', 'time', 'meaning', 'link'),
+    'int16': ('key', 'time', 'meaning', 'link'),
+    'byte': ('key', 'time', 'meaning'),
     'float64': ('key', 'meaning', 'link'),
     'float32': ('key', 'meaning', 'link'),
     'float': ('key', 'meaning', 'link'),
@@ -223,6 +224,12 @@ def test_added_column_edits_follow_declared_dtype_rules(
         return
     apply()
     table = schema['orders']
+    # A column of whole numbers timing its table keeps what it means.
+    timed = (
+        'ID'
+        if initial == 'ID' and dtype.startswith(('int', 'byte'))
+        else 'timestamp'
+    )
     assert (
         table.primary_key,
         table.time_column,
@@ -230,7 +237,7 @@ def test_added_column_edits_follow_declared_dtype_rules(
         len(schema.relationships),
     ) == {
         'key': ('extra', 'ts', 'ID', 1),
-        'time': ('order_id', 'extra', 'timestamp', 1),
+        'time': ('order_id', 'extra', timed, 1),
         'meaning': ('order_id', 'ts', 'categorical', 1),
         'link': ('order_id', 'ts', 'ID', 2),
     }[edit]
@@ -318,7 +325,6 @@ def test_known_unsupported_dtype_rejects_supported_meanings(
     [
         ('unsupported', 'key'),
         ('unsupported', 'time'),
-        ('byte', 'time'),
         ('uuid', 'key'),
         ('json', 'link'),
     ],

@@ -65,16 +65,16 @@ def test_an_empty_composite_key_is_refused():
 # --- the two roles are exclusive ---------------------------------------------
 
 
-def test_the_time_column_cannot_also_be_the_primary_key():
-    # A string column, so it *could* be a key, otherwise the dtype check
-    # fires first and this would not reach the question being asked.
+def test_the_time_column_can_also_be_the_primary_key():
+    """A table keyed by its time, as a table of days is: the key stays the
+    key, and the run reads a copy of it as the time (step 8)."""
     frame = users()
     frame['when'] = [f'2024-01-0{index + 1}' for index in range(len(frame))]
     built = Schema.from_data({'users': frame}, relationships=[])
     built['users'].time_column = 'when'
-    with pytest.raises(StructuredDataError) as error:
-        built['users'].primary_key = 'when'
-    assert 'time column' in str(error.value)
+    built['users'].primary_key = 'when'
+    assert built['users'].primary_key == 'when'
+    assert built['users'].time_column == 'when'
 
 
 def test_a_timestamp_cannot_be_a_primary_key_at_all():
@@ -84,11 +84,11 @@ def test_a_timestamp_cannot_be_a_primary_key_at_all():
     assert 'cannot identify a row' in str(error.value)
 
 
-def test_the_primary_key_cannot_also_be_the_time_column():
+def test_the_primary_key_can_also_be_the_time_column():
     built = schema()
-    with pytest.raises(StructuredDataError) as error:
-        built['users'].time_column = 'user_id'
-    assert 'primary key' in str(error.value)
+    built['users'].time_column = 'user_id'
+    assert built['users'].time_column == 'user_id'
+    assert built['users'].primary_key == 'user_id'
 
 
 # --- a meaning the values cannot carry ---------------------------------------

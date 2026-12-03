@@ -3910,7 +3910,7 @@
           "packages/structured-data-models-client/tests/test_frame_edits_core.py::test_frame_near_unique_key_keeps_observed_duplicate_count",
           "packages/structured-data-models-client/tests/test_frame_edits_core.py::test_frame_copy_and_pickle_preserve_origin_and_edit_isolation",
           "packages/structured-data-models-client/tests/test_frame_edits_core.py::test_adopted_frame_tables_retain_origin_and_relationship_rules",
-          "packages/structured-data-models-client/tests/test_frame_edits_core.py::test_frame_time_edit_preserves_key_exclusion_and_origin",
+          "packages/structured-data-models-client/tests/test_frame_edits_core.py::test_frame_time_edit_of_the_key_keeps_the_key_and_origin",
           "packages/structured-data-models-client/tests/test_frame_edits_core.py::test_manual_and_core_frame_table_adoption_use_shared_edits",
           "packages/structured-data-models-client/tests/test_standalone_schema_core.py::test_standalone_table_constructors_preserve_end_time_role",
           "packages/structured-data-models-client/tests/test_data_providers.py::test_a_lookup_asked_in_parts_is_answered_as_one"
@@ -8496,8 +8496,8 @@
         "capability": "data-providers",
         "assertions": [
           {
-            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_is_read_as_the_shared_vectors_say",
-            "behavior": "Each request and filter the core sends is read into the public types as the shared vectors say, in both languages."
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Every request, filter, value type and derived relation is read into the public types and written back exactly as the core sent it, in both languages."
           }
         ]
       },
@@ -8505,8 +8505,8 @@
         "capability": "data-providers",
         "assertions": [
           {
-            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_is_read_as_the_shared_vectors_say",
-            "behavior": "Each request and filter the core sends is read into the public types as the shared vectors say, in both languages."
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Every request, filter, value type and derived relation is read into the public types and written back exactly as the core sent it, in both languages."
           }
         ]
       },

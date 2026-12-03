@@ -3,6 +3,216 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
+  "labels": [
+   {
+    "2023-12-02": [
+     [
+      {
+       "type": "str",
+       "value": "p14"
+      },
+      {
+       "type": "str",
+       "value": "True"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "p15"
+      },
+      {
+       "type": "str",
+       "value": "True"
+      }
+     ]
+    ],
+    "2024-01-01": [
+     [
+      {
+       "type": "str",
+       "value": "p12"
+      },
+      {
+       "type": "str",
+       "value": "False"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "p13"
+      },
+      {
+       "type": "str",
+       "value": "False"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "p14"
+      },
+      {
+       "type": "str",
+       "value": "True"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "p15"
+      },
+      {
+       "type": "str",
+       "value": "True"
+      }
+     ]
+    ],
+    "2024-01-31": [
+     [
+      {
+       "type": "str",
+       "value": "p11"
+      },
+      {
+       "type": "str",
+       "value": "True"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "p12"
+      },
+      {
+       "one_of": [
+        {
+         "type": "str",
+         "value": "False"
+        },
+        {
+         "type": "str",
+         "value": "True"
+        }
+       ]
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "p14"
+      },
+      {
+       "type": "str",
+       "value": "True"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "p15"
+      },
+      {
+       "type": "str",
+       "value": "True"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "p16"
+      },
+      {
+       "type": "str",
+       "value": "False"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "p17"
+      },
+      {
+       "type": "str",
+       "value": "False"
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "str",
+       "value": "p11"
+      },
+      {
+       "type": "str",
+       "value": "False"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "p12"
+      },
+      {
+       "type": "str",
+       "value": "False"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "p13"
+      },
+      {
+       "type": "str",
+       "value": "True"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "p14"
+      },
+      {
+       "type": "str",
+       "value": "False"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "p15"
+      },
+      {
+       "type": "str",
+       "value": "False"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "p16"
+      },
+      {
+       "type": "str",
+       "value": "True"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "p17"
+      },
+      {
+       "type": "str",
+       "value": "True"
+      }
+     ]
+    ]
+   }
+  ],
   "task": "multiclass_classification"
  },
  "indices": [
@@ -43,7 +253,6 @@
    "p1_id"
   ]
  },
- "known": "plan item: a YYYYMMDD integer as the time column is refused as meaning_not_carried",
  "links": [
   [
    "facts",

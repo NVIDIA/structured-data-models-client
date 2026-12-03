@@ -3,6 +3,130 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
+  "labels": [
+   {
+    "2023-12-02": [
+     [
+      {
+       "type": "str",
+       "value": "0c3313fe-fea0-c749-0000-000000000002"
+      },
+      {
+       "type": "int",
+       "value": 30
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "241f56f4-09fc-b973-0000-000000000004"
+      },
+      {
+       "type": "int",
+       "value": 21
+      }
+     ]
+    ],
+    "2024-01-01": [
+     [
+      {
+       "type": "str",
+       "value": "241f56f4-09fc-b973-0000-000000000004"
+      },
+      {
+       "type": "int",
+       "value": 22
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "373a92a1-7fe0-5519-0000-000000000003"
+      },
+      {
+       "type": "int",
+       "value": 38
+      }
+     ]
+    ],
+    "2024-01-31": [
+     [
+      {
+       "type": "str",
+       "value": "11ecdebd-0ce9-6350-0000-000000000001"
+      },
+      {
+       "type": "int",
+       "value": 20
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "373a92a1-7fe0-5519-0000-000000000003"
+      },
+      {
+       "type": "int",
+       "value": 27
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "str",
+       "value": "0c3313fe-fea0-c749-0000-000000000002"
+      },
+      {
+       "type": "int",
+       "value": 21
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "241f56f4-09fc-b973-0000-000000000004"
+      },
+      {
+       "type": "int",
+       "value": 34
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "2e78cebf-145c-7802-0000-000000000000"
+      },
+      {
+       "type": "int",
+       "value": 4
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "373a92a1-7fe0-5519-0000-000000000003"
+      },
+      {
+       "one_of": [
+        {
+         "type": "int",
+         "value": -2
+        },
+        {
+         "type": "int",
+         "value": 28
+        },
+        {
+         "type": "int",
+         "value": 7
+        }
+       ]
+      }
+     ]
+    ]
+   }
+  ],
   "task": "regression"
  },
  "indices": [
@@ -57,7 +181,6 @@
    "promos_id"
   ]
  },
- "known": "plan item: a YYYYMMDD integer as the time column is refused as meaning_not_carried",
  "links": [
   [
    "p2",

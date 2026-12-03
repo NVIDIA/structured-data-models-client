@@ -416,7 +416,6 @@ fn permits(can: &crate::profiles::Capabilities) -> parser::Permits {
         static_link_prediction: can.static_link_prediction,
         text_order: can.text_order,
         any_column_in_filters: can.any_column_in_filters,
-        first_last_count_distinct: can.first_last_count_distinct,
         non_numeric_aggregation: can.non_numeric_aggregation,
         list_distinct_anywhere: can.list_distinct_anywhere,
         nested_aggregation: can.nested_aggregation,

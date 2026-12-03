@@ -27,7 +27,7 @@ No public API change in Python or Java: no new names, types, options or listed r
    - Reading: each `sdm-sql` dialect returns every declared key and foreign key whole, grouped by constraint, in key order.
    - Keeping: `sdm-schema` (`infer.rs` keys, `assemble.rs` links) and `sdm-core/src/describe.rs`.
    - Key checks: `can_identify` (`assemble.rs:48-60`, used at `:139` and `:586-593`) widens for parts of a key of several columns to date, timestamp and decimal; a key of one column keeps today's types.
-   - `assemble.rs:595` allows the time column as a part of a key of several columns (point 9); a key of only the time column stays refused.
+   - `assemble.rs:595` allows the time column as a part of a key of several columns (point 9); since step 8 a key of only the time column is allowed too, the run reading a copy of the key as the time.
    - The name codec (`folded_name`) moves down into `sdm-schema`, which `sdm-engine` already depends on; `sdm-schema` cannot call `sdm-engine`.
    - Folding values: `sdm-engine` alone (`frame_identity::encode`), for both paths, so the folded values cannot differ by route.
 2. **Composite links are internal, not listed.**
@@ -116,7 +116,7 @@ A time column inside a multi-column key is allowed at every place that refuses i
 - `edit.rs:295` and `:339` when set by an edit, and `edit.rs:287` calls the widened `can_identify`;
 - `refine.rs:137` keeps a source-read key that holds the time column, instead of dropping it.
 
-A key that is only the time column stays refused.
+A key that is only the time column is allowed since step 8: it stays the key, and the run reads a copy of it as the time.
 For a Postgres key `(id, snapshot_date)`, the key is kept whole, and the time-column guess may pick `snapshot_date` (`refine.rs:75` no longer excludes key columns when the key has several), with the usual warning naming the guess.
 Decimals arrive as float64 or text, so no separate decimal type is added; text decimals go through `read_numbers`.
 A foreign-key read (`materialize.rs:2273`) lists each column once, even when the time column is also a key part.

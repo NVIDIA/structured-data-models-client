@@ -3,7 +3,12 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
-  "task": "regression"
+  "code": "INVALID_REQUEST",
+  "one_of": [],
+  "refusal": "no-context",
+  "says": [
+   "Failed to collect any context examples"
+  ]
  },
  "indices": [
   {
@@ -48,7 +53,6 @@
    "promos_id"
   ]
  },
- "known": "plan item: a time column read through a link (time_columns={'facts': 'date_id.date'}) is refused as no column",
  "links": [
   [
    "p2",

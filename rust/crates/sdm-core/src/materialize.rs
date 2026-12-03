@@ -56,6 +56,7 @@
 //! P1B-3), and the requests and policies it needs of its provider before
 //! anything is fetched.
 
+pub(crate) mod derived;
 pub(crate) mod examples;
 pub(crate) mod frames;
 pub(crate) mod label_query;
@@ -346,8 +347,13 @@ pub fn seed_scalar(seed: &Seed) -> Result<Scalar, CoreError> {
 /// A windowed aggregation of a table referring to the entity's.
 #[derive(Debug, Clone)]
 struct Windowed {
-    /// None for the explicit list-valued Shape::Links path.
+    /// None for the explicit list-valued Shape::Links path, and for
+    /// `FIRST` and `LAST` ([`Windowed::latest`]).
     aggregation: Option<labels::Aggregation>,
+    /// `FIRST` (false) or `LAST` (true): the value of the window's
+    /// earliest or latest row, a column of the examples
+    /// ([`Groups::edges`](labels::Groups::edges)).
+    latest: Option<bool>,
     /// The aggregated table, and its column; none for the table's `*`.
     table: String,
     /// The path its rows follow to the entity's table, as the query's
@@ -469,6 +475,9 @@ impl PreparedLabels {
 struct PreparedLabelled {
     mask: Vec<bool>,
     labels: PreparedLabels,
+    /// How many examples the entity filter and the assumption kept, label
+    /// or none: all of them where there is neither.
+    passed: usize,
     /// Why the examples without a label have none.
     losses: Losses,
 }
@@ -562,6 +571,14 @@ fn asked(query: &CheckedQuery, plan: &Plan) -> Result<Asked, CoreError> {
     let target = target_shape(&query.target, &entity.table, plan)?;
     let task = match &target {
         Shape::Condition { .. } | Shape::Not(_) | Shape::Both { .. } => Task::Binary,
+        // `FIRST` or `LAST` of a category or an ID is one of its values.
+        Shape::Aggregated(Windowed {
+            latest: Some(_), ..
+        }) => match query.target.stype {
+            Some(Stype::Id | Stype::Categorical) => Task::Multiclass,
+            Some(Stype::Numerical) => Task::Regression,
+            _ => return Err(not_yet("target_stype")),
+        },
         Shape::Aggregated(_) | Shape::Links(_) => Task::Regression,
         Shape::Column(_) => match query.target.stype {
             Some(Stype::Id | Stype::Categorical) => Task::Multiclass,
@@ -585,6 +602,137 @@ fn asked(query: &CheckedQuery, plan: &Plan) -> Result<Asked, CoreError> {
         task,
         choosing,
     })
+}
+
+/// `indices` narrowed to the entities `named`, the condition of
+/// `FOR t.c IN (...)` or `FOR t.c = v`, names (D6, owner, 3 Dec): each
+/// compared as the entity key's type `key` reads it, a listed value that
+/// is no key naming none. The indices left out are said
+/// (`IndicesOutsideList`); none left is refused (`IndicesNoneListed`).
+fn listed_indices(
+    asker: &Asker,
+    named: &PqlNode,
+    indices: ArrayRef,
+    key: &DataType,
+) -> Result<ArrayRef, CoreError> {
+    let NodeKind::Condition {
+        target, op, value, ..
+    } = &named.kind
+    else {
+        return Ok(indices);
+    };
+    let (Some(column), NodeKind::Constant { literal }) = (column_of(target), &value.kind) else {
+        return Ok(indices);
+    };
+    let listed: Vec<&PqlLiteral> = match literal {
+        PqlLiteral::Array { items } => items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                NodeKind::Constant { literal } => Some(literal),
+                _ => None,
+            })
+            .collect(),
+        one => vec![one],
+    };
+    let written = |literal: &PqlLiteral| match literal {
+        PqlLiteral::Null => "NULL".to_owned(),
+        PqlLiteral::Bool { value } => value.to_string(),
+        PqlLiteral::Int { value } => value.clone(),
+        PqlLiteral::Float { text } | PqlLiteral::Time { text, .. } => text.clone(),
+        PqlLiteral::String { value } => format!("'{}'", value.replace('\'', "\\'")),
+        PqlLiteral::Array { .. } => String::new(),
+    };
+    let clause = match (op, literal) {
+        (ConditionOp::In, _) | (_, PqlLiteral::Array { .. }) => format!(
+            "FOR {}.{} IN ({})",
+            column.table,
+            column.column,
+            listed
+                .iter()
+                .map(|l| written(l))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        _ => format!(
+            "FOR {}.{} = {}",
+            column.table,
+            column.column,
+            written(literal)
+        ),
+    };
+    // Each listed value as the key's type reads it: a value that does not
+    // cast names no entity.
+    let mut wanted = BTreeSet::new();
+    let converter = arrow_row::RowConverter::new(vec![arrow_row::SortField::new(key.clone())])
+        .map_err(|_| internal("keys could not be compared"))?;
+    for literal in &listed {
+        let one: ArrayRef = match literal {
+            PqlLiteral::Int { value } => match value.parse::<i64>() {
+                Ok(v) => Arc::new(arrow_array::Int64Array::from(vec![v])),
+                Err(_) => Arc::new(arrow_array::StringArray::from(vec![value.as_str()])),
+            },
+            PqlLiteral::Float { text } => match text.parse::<f64>() {
+                Ok(v) => Arc::new(arrow_array::Float64Array::from(vec![v])),
+                Err(_) => continue,
+            },
+            PqlLiteral::String { value } => {
+                Arc::new(arrow_array::StringArray::from(vec![value.as_str()]))
+            }
+            PqlLiteral::Bool { value } => Arc::new(arrow_array::BooleanArray::from(vec![*value])),
+            _ => continue,
+        };
+        let Ok(cast) = keys::cast(&one, key) else {
+            continue;
+        };
+        let rows = converter
+            .convert_columns(&[cast])
+            .map_err(|_| internal("keys could not be compared"))?;
+        wanted.insert(rows.row(0).owned());
+    }
+    let cast = keys::cast(&indices, key)?;
+    let rows = converter
+        .convert_columns(&[cast])
+        .map_err(|_| internal("keys could not be compared"))?;
+    let keep: Vec<usize> = (0..indices.len())
+        .filter(|&at| wanted.contains(&rows.row(at).owned()))
+        .collect();
+    if keep.len() == indices.len() {
+        return Ok(indices);
+    }
+    let given = indices.len();
+    if keep.is_empty() {
+        return Err(invalid(
+            Sentence::IndicesNoneListed,
+            "no entity in indices is named in the query's FOR ... IN list",
+            "indices",
+        )
+        .with_field("given", count(given))
+        .with_field("clause", Detail::text(clause)));
+    }
+    let dropped: Vec<usize> = (0..given).filter(|at| !keep.contains(at)).collect();
+    // Some of those left out, enough to recognise them.
+    let shown = take(&indices, &dropped[..dropped.len().min(5)])?;
+    let examples = (0..shown.len())
+        .map(|at| {
+            arrow_cast::display::array_value_to_string(&shown, at)
+                .map(Scalar::Utf8)
+                .map_err(|_| internal("an index could not be written"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    asker.warn(
+        CoreWarning::new(
+            Sentence::IndicesOutsideList,
+            "indices the query's FOR ... IN list does not name are left out",
+        )
+        .with_fields([
+            ("given", count(given)),
+            ("kept", count(keep.len())),
+            ("dropped", count(dropped.len())),
+            ("clause", Detail::text(clause)),
+            ("examples", Detail::List(examples)),
+        ]),
+    );
+    take(&indices, &keep)
 }
 
 /// What the query's validation guarantees a query that reaches gathering,
@@ -659,16 +807,18 @@ fn shape(node: &PqlNode, entity_table: &str, plan: &Plan) -> Result<Shape, CoreE
             window,
             ..
         } => {
-            let aggregation = match aggregation {
-                Aggregation::Sum => labels::Aggregation::Sum,
-                Aggregation::Count => labels::Aggregation::Count,
-                Aggregation::Avg => labels::Aggregation::Avg,
-                Aggregation::Min => labels::Aggregation::Min,
-                Aggregation::Max => labels::Aggregation::Max,
+            let (aggregation, latest) = match aggregation {
+                Aggregation::Sum => (Some(labels::Aggregation::Sum), None),
+                Aggregation::Count => (Some(labels::Aggregation::Count), None),
+                Aggregation::Avg => (Some(labels::Aggregation::Avg), None),
+                Aggregation::Min => (Some(labels::Aggregation::Min), None),
+                Aggregation::Max => (Some(labels::Aggregation::Max), None),
+                Aggregation::CountDistinct => (Some(labels::Aggregation::CountDistinct), None),
+                Aggregation::First => (None, Some(false)),
+                Aggregation::Last => (None, Some(true)),
                 // List-valued targets use target_shape; a scalar operand
                 // cannot consume an entire set of related identifiers.
                 Aggregation::ListDistinct => return Err(not_yet("aggregation")),
-                _ => return Err(assumed(Rule::FirstLastCountDistinct)),
             };
             // A column of the aggregated table, or its rows a filter
             // chooses (`execute_filter`).
@@ -688,7 +838,8 @@ fn shape(node: &PqlNode, entity_table: &str, plan: &Plan) -> Result<Shape, CoreE
             let window = window.ok_or_else(|| invariant(Invariant::AggregationHasWindow))?;
             let path = planned(plan, &column.table, entity_table)?;
             Ok(Shape::Aggregated(Windowed {
-                aggregation: Some(aggregation),
+                aggregation,
+                latest,
                 table: column.table.clone(),
                 path,
                 column: (column.column != "*").then(|| column.column.clone()),
@@ -737,6 +888,7 @@ fn target_shape(node: &PqlNode, entity: &str, plan: &Plan) -> Result<Shape, Core
         let path = planned(plan, &column.table, entity)?;
         return Ok(Shape::Links(Windowed {
             aggregation: None,
+            latest: None,
             table: column.table.clone(),
             path,
             column: Some(column.column.clone()),
@@ -819,6 +971,7 @@ fn entity_filter_shape(
             Ok(Shape::Condition {
                 target: Box::new(Shape::Aggregated(Windowed {
                     aggregation: Some(labels::Aggregation::Count),
+                    latest: None,
                     table: column.table.clone(),
                     path: planned(plan, &column.table, entity_table)?,
                     column: None,
@@ -998,6 +1151,29 @@ fn time_constant(value: &str, offset: Option<i32>) -> Result<i64, CoreError> {
 }
 
 /// One batch of a fetch's answer, all its rows.
+/// The rows of `table` holding `columns`, by one `scan` of the run's
+/// provider, read for their times.
+pub(crate) async fn rows_of_table(
+    asker: &Asker,
+    times: &Times,
+    table: &Table,
+    columns: &[String],
+) -> Result<RecordBatch, CoreError> {
+    let read = one_batch(
+        &ask(
+            asker,
+            DataRequest::Scan {
+                table: table.source.clone(),
+                columns: columns.to_vec(),
+                filters: Vec::new(),
+                limit: None,
+            },
+        )
+        .await?,
+    )?;
+    times.read(asker, table, read)
+}
+
 pub(crate) fn one_batch(data: &ArrowData) -> Result<RecordBatch, CoreError> {
     arrow_select::concat::concat_batches(&data.schema, &data.batches)
         .map_err(|_| internal("a fetch's batches do not concatenate"))
@@ -1526,6 +1702,56 @@ impl Times {
             DataType::Time64(_) => {
                 times_of_day_unread(asker, table, name, array);
                 return Ok(None);
+            }
+            // Whole numbers written `YYYYMMDD`, each its date's midnight; one
+            // naming no date is no time, dropped and said as text is.
+            DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64 => {
+                let wide = arrow_cast::cast(array, &DataType::Int64)
+                    .map_err(|_| internal("whole numbers could not be read as int64"))?;
+                let mut unread = 0;
+                let mut examples: Vec<Scalar> = Vec::new();
+                let mut nanos = Vec::with_capacity(wide.len());
+                for value in wide.as_primitive::<Int64Type>().iter() {
+                    let at = match value {
+                        None => None,
+                        Some(value) => match sdm_engine::time::yyyymmdd(value) {
+                            Some(at) => Some(at.to_count(ArrowUnit::Nanosecond, name)?),
+                            None => {
+                                unread += 1;
+                                let example = Scalar::Utf8(value.to_string());
+                                if examples.len() < 3 && !examples.contains(&example) {
+                                    examples.push(example);
+                                }
+                                None
+                            }
+                        },
+                    };
+                    nanos.push(at);
+                }
+                if unread > 0 {
+                    asker.warn(CoreWarning {
+                        fields: [
+                            ("table".to_owned(), Detail::text(&table.name)),
+                            ("column".to_owned(), Detail::text(name)),
+                            ("unread".to_owned(), count(unread)),
+                            ("rows".to_owned(), count(nanos.len())),
+                            ("examples".to_owned(), Detail::List(examples)),
+                        ]
+                        .into(),
+                        ..CoreWarning::new(
+                            Sentence::TimeValuesUnread,
+                            "a time column's values were read as no time and dropped",
+                        )
+                    });
+                }
+                Arc::new(TimestampNanosecondArray::from(nanos))
             }
             _ => return Ok(None),
         }))
@@ -2366,7 +2592,9 @@ async fn check_leading_columns(asker: &Asker, graph: &Graph) -> Result<(), CoreE
             && !column.unique
         {
             let read = match &table.time_column {
-                Some(time) if table.column(time).is_some() => {
+                // A time the run derives is held in memory, never read by
+                // an index of the source.
+                Some(time) if table.column(time).is_some() && !names::is_reserved(time) => {
                     vec![joined.to_owned(), time.clone()]
                 }
                 _ => vec![joined.to_owned()],
@@ -2633,7 +2861,10 @@ fn consistent(
 fn kept_checks(description: &SourceDescription) -> Result<(), CoreError> {
     meanings_carried(description, None)?;
     for table in &description.tables {
+        // A time the run derives (a path, whole numbers, the key) keeps
+        // its column's own meaning (`sdm_schema::derive`).
         if let Some(time) = &table.time_column
+            && sdm_schema::derive::derived(description, table).is_none()
             && table
                 .columns
                 .iter()
@@ -3136,6 +3367,7 @@ fn resolved(
     // graph was prepared.
     if inputs.frames.is_none() {
         description = sdm_schema::fold::operational(&description).description;
+        description = sdm_schema::derive::operational(&description).0;
     }
     let profile = Profile::resolve(&ProfileSpec {
         name: ProfileName::Relational,
@@ -3380,6 +3612,16 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         ));
         description = folded.description;
     }
+    // Each table whose time the run derives given its hidden time column,
+    // computed and held once the run reads times (below); a frame graph's
+    // tables were given it as the graph was prepared.
+    let derived_times = if frames.is_none() {
+        let (operational, derived) = sdm_schema::derive::operational(&description);
+        description = operational;
+        derived
+    } else {
+        Vec::new()
+    };
 
     // Normal host admission narrows text that fits small offsets. A retained
     // large physical representation can be described without copying, but is
@@ -3507,6 +3749,45 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         Err(err) => return Err(err),
     };
     let mut asked = asked(&validated, &plan)?;
+    // A column of the entity's row in a windowed target is read as it is
+    // now at every anchor (D4, owner, 3 Dec), which can leak; said.
+    if asked.range.is_some() {
+        let mut read = BTreeSet::new();
+        asked.target.entity_columns(&mut read);
+        if !read.is_empty() {
+            asker.warn(
+                CoreWarning::new(
+                    Sentence::TargetColumnAsNow,
+                    "a windowed target reads a column of the entity's row as it is now",
+                )
+                .with_fields([
+                    ("table", Detail::text(&asked.entity_table)),
+                    (
+                        "columns",
+                        Detail::List(read.into_iter().map(Scalar::Utf8).collect()),
+                    ),
+                ]),
+            );
+        }
+    }
+    // The entities `FOR t.c IN (...)` names narrow `indices` (D6): both
+    // name the entities to score.
+    let indices = match &validated.entity_ids {
+        Some(named) => {
+            // The key's type as the rows hold it: a frame's own, else the
+            // type the provider hands over.
+            let key = match &frames {
+                Some(frames) => frames.column_type(&asked.entity_table, &asked.entity_column)?,
+                None => graph
+                    .table(&asked.entity_table)
+                    .and_then(|t| t.column(&asked.entity_column))
+                    .map(|c| c.received.to_arrow())
+                    .ok_or_else(|| internal("the query's entity column is not in the graph"))?,
+            };
+            listed_indices(asker, named, indices, &key)?
+        }
+        None => indices,
+    };
     // An aggregation that does not follow the link the entity names.
     for warning in std::mem::take(&mut plan.link_warnings) {
         asker.warn(warning);
@@ -3580,6 +3861,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     );
     read_times.frames = frames.clone();
     read_times.text_utc |= frames.is_some();
+    derived::hold(asker, &graph, &read_times, &derived_times).await?;
     // The link the entity names, read through its member filter: before
     // the tables of values, which read the same rows.
     if let Some(named) = &validated.link
@@ -3806,6 +4088,12 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             .collect()
     };
     let per_anchor = !windowed_at(context_anchor).is_empty();
+    // Whether the source is asked only for entities the target has an
+    // answer for at each anchor.
+    let target_pushed = checks.iter().any(|check| {
+        pushdown::is_target_check(check, &asked, &graph)
+            && pushdown::has_rows(check, &graph, entity, &value_names, context_anchor).is_some()
+    });
     // A provider sizing its draw by the table's rows draws a share of them
     // before its value filters thin it: sized instead by the rows the
     // filters keep, counted with them, the draw keeps about as many as
@@ -4114,6 +4402,26 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         asker.warn(pending.said(unreached));
     }
     let gathered = labelled_rows.len().min(context_examples);
+    // Examples were drawn, and kept by the filter, and none had a label
+    // (or the source was asked only for entities with one, and gave none):
+    // the refusal says the labels are what is missing.
+    if gathered == 0 && (labelled.passed > 0 || target_pushed) {
+        let refused = match validation.entity_filter.as_deref() {
+            Some(condition) => invalid(
+                Sentence::NoLabelFiltered,
+                "no example drawn had a label",
+                "anchor_time",
+            )
+            .with_field("condition", Detail::text(condition)),
+            None => invalid(
+                Sentence::NoLabel,
+                "no example drawn had a label",
+                "anchor_time",
+            ),
+        }
+        .with_field("reason", Detail::text("no_label"));
+        return Err(values::members_named(refused, &graph, &entity.name));
+    }
     if gathered == 0 {
         let ends: Vec<Offset> = windows.iter().map(|w| w.end).collect();
         let mut aggregated: Vec<&Table> = Vec::new();
@@ -4242,13 +4550,38 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             }
             keep_stored_times(&mut memo, &read_times);
             let shape = autoregressive(&asked.target);
+            // Each column of the entity's row the target reads, for each
+            // lagged example's entity, as it is now.
+            let mut read = BTreeSet::new();
+            shape.entity_columns(&mut read);
+            let mut statics = BTreeMap::new();
+            for column in read {
+                let (distinct, which) = distinct_keys(&keys)?;
+                let (found, of) =
+                    step_rows(asker, &read_times, entity, None, &distinct, &column).await?;
+                let mut row_of_key: Vec<Option<u32>> = vec![None; distinct.len()];
+                for (row, key) in of.iter().enumerate() {
+                    if let Some(key) = key {
+                        row_of_key[*key] = u32::try_from(row).ok();
+                    }
+                }
+                let indices = UInt32Array::from(
+                    which
+                        .iter()
+                        .map(|key| key.and_then(|k| row_of_key[k]))
+                        .collect::<Vec<_>>(),
+                );
+                let values = arrow_select::take::take(found.as_ref(), &indices, None)
+                    .map_err(|_| internal("an entity's column could not be taken"))?;
+                statics.insert(column, values);
+            }
             let lagged = lag_anchors.len();
             Some(crate::lag::Lag {
                 steps,
                 end,
                 shifted: back,
                 target: Box::new(move |anchors: &[i64]| {
-                    temporal_target(&shape, &fetched, anchors, lagged, "lag_timesteps")
+                    temporal_target(&shape, &fetched, &statics, anchors, lagged, "lag_timesteps")
                 }),
             })
         }
@@ -5054,7 +5387,9 @@ fn null_compared(target: &Shape, mask: &[bool]) -> Result<(), CoreError> {
     let rule = match aggregation {
         labels::Aggregation::Avg => "average_null",
         labels::Aggregation::Min | labels::Aggregation::Max => "min_max_null",
-        labels::Aggregation::Sum | labels::Aggregation::Count => return Ok(()),
+        labels::Aggregation::Sum
+        | labels::Aggregation::Count
+        | labels::Aggregation::CountDistinct => return Ok(()),
     };
     let batch = &mask[..mask.len().min(LABEL_BATCH)];
     if batch.is_empty() {
@@ -5624,6 +5959,9 @@ struct Fetched {
 /// whose entity reaches no row of a shared parent.
 struct Folded {
     aggregated: BTreeMap<String, labels::Aggregated>,
+    /// Each `FIRST` and `LAST` the query asks, by its form: the value of
+    /// each example's edge row, null where it has none.
+    picked: BTreeMap<String, ArrayRef>,
     links: Option<Vec<Option<Vec<sdm_engine::frame_labels::LinkValue>>>>,
     unreached: Vec<usize>,
 }
@@ -5639,6 +5977,20 @@ impl Folded {
                         whole.values[example] = aggregated.values[example];
                         whole.present[example] = aggregated.present[example];
                     }
+                }
+            }
+        }
+        if !part.picked.is_empty() {
+            let takes = arrow_array::BooleanArray::from(
+                (0..groups.examples())
+                    .map(|e| groups.takes(e))
+                    .collect::<Vec<_>>(),
+            );
+            for (name, picked) in part.picked {
+                if let Some(whole) = self.picked.get_mut(&name)
+                    && let Ok(merged) = arrow_select::zip::zip(&takes, &picked, &*whole)
+                {
+                    *whole = merged;
                 }
             }
         }
@@ -5699,6 +6051,7 @@ impl Labelling<'_> {
                     fetch.key(),
                     Folded {
                         aggregated: summed,
+                        picked: BTreeMap::new(),
                         links: None,
                         unreached,
                     },
@@ -5790,8 +6143,16 @@ impl Labelling<'_> {
     /// target, over `fetched`.
     fn fold(&self, wanted: &[&Windowed], fetched: &Fetched) -> Result<Folded, CoreError> {
         let mut aggregated = BTreeMap::new();
+        let mut picked = BTreeMap::new();
         let mut links = None;
         for windowed in wanted {
+            if windowed.latest.is_some() {
+                picked.insert(
+                    format!("{windowed:?}"),
+                    edge_values(windowed, fetched, &self.examples.anchors, "anchor_time")?,
+                );
+                continue;
+            }
             match windowed.aggregation {
                 Some(_) => {
                     if let Some(column) = &windowed.column
@@ -5827,6 +6188,7 @@ impl Labelling<'_> {
         }
         Ok(Folded {
             aggregated,
+            picked,
             links,
             unreached: fetched.unreached.clone(),
         })
@@ -5854,6 +6216,13 @@ impl Labelling<'_> {
                 } else {
                     condition_column(array, self.entity_rows)?
                 })
+            }
+            Shape::Aggregated(windowed) if windowed.latest.is_some() => {
+                let picked = fetched
+                    .get(&windowed.key())
+                    .and_then(|folded| folded.picked.get(&format!("{windowed:?}")))
+                    .ok_or_else(|| internal("an aggregation's table was not read"))?;
+                edge_target(picked, whole)?
             }
             Shape::Aggregated(windowed) => labels::Target::Aggregated(
                 fetched
@@ -5896,12 +6265,24 @@ fn autoregressive(target: &Shape) -> Shape {
 fn temporal_target(
     shape: &Shape,
     fetched: &BTreeMap<PathKey, Fetched>,
+    statics: &BTreeMap<String, ArrayRef>,
     anchors: &[i64],
     examples: usize,
     field: &str,
 ) -> Result<labels::Target, CoreError> {
-    let part = |inner: &Shape| temporal_target(inner, fetched, anchors, examples, field);
+    let part = |inner: &Shape| temporal_target(inner, fetched, statics, anchors, examples, field);
     Ok(match shape {
+        Shape::Aggregated(windowed) if windowed.latest.is_some() => edge_target(
+            &edge_values(
+                windowed,
+                fetched
+                    .get(&windowed.key())
+                    .ok_or_else(|| internal("an aggregation's table was not read"))?,
+                anchors,
+                field,
+            )?,
+            false,
+        )?,
         Shape::Aggregated(windowed) => labels::Target::Aggregated(aggregate(
             windowed,
             fetched
@@ -5919,7 +6300,16 @@ fn temporal_target(
             right: Box::new(part(right)?),
         },
         Shape::Links(_) => return Err(not_yet("link_prediction_lags")),
-        Shape::Column(_) => return Err(assumed(Rule::MixedStaticAndTemporal)),
+        // A column of the entity's row, as it is now (D4, owner, 3 Dec).
+        Shape::Column(column) => {
+            let values = statics
+                .get(column)
+                .ok_or_else(|| internal("an entity's column was not read for its lags"))?;
+            labels::Target::Column(condition_column(
+                values,
+                &(0..values.len()).collect::<Vec<_>>(),
+            )?)
+        }
     })
 }
 
@@ -6557,9 +6947,20 @@ fn aggregate(
 ) -> Result<labels::Aggregated, CoreError> {
     let ends = shifted(anchors, windowed.end, field)?;
     let starts = shifted_start(anchors, windowed.start, field)?;
-    let values = match &windowed.column {
-        Some(column) => label_values(named(&fetched.rows, column)?)?,
-        None => labels::Values::Ones(fetched.rows.num_rows()),
+    let values = match (&windowed.column, windowed.aggregation) {
+        // A distinct count reads each row's value as a code, one per
+        // distinct value, of any type.
+        (Some(column), Some(labels::Aggregation::CountDistinct)) => {
+            let (_, which) = distinct_keys(named(&fetched.rows, column)?)?;
+            labels::Values::Int(
+                which
+                    .into_iter()
+                    .map(|code| code.and_then(|c| i64::try_from(c).ok()))
+                    .collect(),
+            )
+        }
+        (Some(column), _) => label_values(named(&fetched.rows, column)?)?,
+        (None, _) => labels::Values::Ones(fetched.rows.num_rows()),
     };
     let kept = match &windowed.filter {
         None => None,
@@ -6588,6 +6989,93 @@ fn aggregate(
         aggregated.present[example] = false;
     }
     Ok(aggregated)
+}
+
+/// `windowed`, a `FIRST` or `LAST`, over each example's rows of its table in
+/// `fetched`: the value of its window's earliest or latest row its filter
+/// keeps and that holds a value (`execute_aggregation`'s rows), null where
+/// there is none. Of rows at one time, the least value is the first and
+/// the greatest the last ([`labels::Groups::edges`]).
+fn edge_values(
+    windowed: &Windowed,
+    fetched: &Fetched,
+    anchors: &[i64],
+    field: &str,
+) -> Result<ArrayRef, CoreError> {
+    let column = windowed
+        .column
+        .as_ref()
+        .ok_or_else(|| invariant(Invariant::AggregatesAColumn))?;
+    let values = named(&fetched.rows, column)?;
+    let ends = shifted(anchors, windowed.end, field)?;
+    let starts = shifted_start(anchors, windowed.start, field)?;
+    let kept = match &windowed.filter {
+        None => None,
+        Some(filter) => Some(labels::truth(&row_condition(filter, &fetched.rows)?)?.values),
+    };
+    let present = condition_column(values, &(0..values.len()).collect::<Vec<_>>())?;
+    let taken: Vec<bool> = (0..values.len())
+        .map(|row| column_present(&present, row) && kept.as_ref().is_none_or(|kept| kept[row]))
+        .collect();
+    // Each row's place among the values in order, which breaks a tie.
+    let converter =
+        arrow_row::RowConverter::new(vec![arrow_row::SortField::new(values.data_type().clone())])
+            .map_err(|_| internal("values could not be compared"))?;
+    let rows = converter
+        .convert_columns(std::slice::from_ref(values))
+        .map_err(|_| internal("values could not be compared"))?;
+    let mut order: Vec<usize> = (0..values.len()).collect();
+    order.sort_by(|&a, &b| rows.row(a).cmp(&rows.row(b)));
+    let mut rank = vec![0_u32; values.len()];
+    for (place, &row) in order.iter().enumerate() {
+        rank[row] = u32::try_from(place).unwrap_or(u32::MAX);
+    }
+    let edges = fetched.groups.edges(
+        labels::Bounds {
+            starts: starts.as_deref(),
+            ends: &ends,
+        },
+        &taken,
+        &rank,
+        windowed.latest.unwrap_or(false),
+    )?;
+    let mut picked = edges;
+    for &example in &fetched.unreached {
+        picked[example] = None;
+    }
+    let indices = UInt32Array::from(
+        picked
+            .iter()
+            .map(|row| row.and_then(|r| u32::try_from(r).ok()))
+            .collect::<Vec<_>>(),
+    );
+    arrow_select::take::take(values.as_ref(), &indices, None)
+        .map_err(|_| internal("a first or last value could not be taken"))
+}
+
+/// Whether row `row` of a column read for a condition holds a value: not
+/// null, and for a float not NaN.
+fn column_present(column: &labels::Column, row: usize) -> bool {
+    match column {
+        labels::Column::Float(v) => v[row].is_some_and(|v| !v.is_nan()),
+        labels::Column::Int(v) | labels::Column::Time(v) => v[row].is_some(),
+        labels::Column::Bool(v) => v[row].is_some(),
+        labels::Column::Text(v) => v[row].is_some(),
+        labels::Column::Decimal { values, .. } => values[row].is_some(),
+        labels::Column::UInt(v) => v[row].is_some(),
+    }
+}
+
+/// The values a `FIRST` or `LAST` picked, one per example, as a target:
+/// read as a static column is (`whole`, the whole target) or as a
+/// condition's column.
+fn edge_target(picked: &ArrayRef, whole: bool) -> Result<labels::Target, CoreError> {
+    let rows: Vec<usize> = (0..picked.len()).collect();
+    Ok(labels::Target::Column(if whole {
+        static_column(picked, &rows)?
+    } else {
+        condition_column(picked, &rows)?
+    }))
 }
 
 /// The link target `window`'s labels over `fetched`, one for each example
@@ -6814,6 +7302,7 @@ fn label_examples(
             mask: linked.iter().map(Option::is_some).collect(),
             labels: PreparedLabels::Links(linked.iter().flatten().cloned().collect()),
             losses: Losses::default(),
+            passed: 0,
         }
     } else {
         let target = labelling.build(&asked.target, &fetched, true)?;
@@ -6826,7 +7315,12 @@ fn label_examples(
             mask: scalar.mask,
             labels: PreparedLabels::Scalar(scalar.labels),
             losses: Losses::default(),
+            passed: 0,
         }
+    };
+    labelled.passed = match &chosen {
+        Some(chosen) => chosen.iter().filter(|&&holds| holds).count(),
+        None => labelled.mask.len(),
     };
     // The examples whose entity reaches no row along a path of the
     // target's, and which examples the target labels before the
@@ -7076,6 +7570,7 @@ mod tests {
         Shape::Condition {
             target: Box::new(Shape::Aggregated(Windowed {
                 aggregation: Some(labels::Aggregation::Count),
+                latest: None,
                 table: "orders".to_owned(),
                 path: orders_to_users(),
                 column: None,
@@ -7369,17 +7864,6 @@ mod lifted {
     }
 
     #[test]
-    fn first_last_and_count_distinct_are_refused_by_their_rule() {
-        let query = lifted(
-            "PREDICT FIRST(orders.amount, 0, 30, days) FOR EACH users.user_id",
-            true,
-            Rule::FirstLastCountDistinct,
-            |c| c.first_last_count_distinct = true,
-        );
-        refused_by(asked(&query.0, &query.1), Rule::FirstLastCountDistinct);
-    }
-
-    #[test]
     fn a_text_operator_is_refused_by_its_rule() {
         let query = lifted(
             "PREDICT COUNT(orders.* WHERE orders.status STARTS WITH 'a', 0, 30, days) \
@@ -7418,11 +7902,26 @@ mod lifted {
     }
 
     #[test]
-    fn a_static_column_in_a_temporal_target_is_refused_by_its_rule() {
+    fn a_static_column_in_a_temporal_target_is_read_as_it_is_now() {
         let column = Shape::Column("age".into());
-        refused_by(
-            temporal_target(&column, &BTreeMap::new(), &[], 0, "lag_timesteps"),
-            Rule::MixedStaticAndTemporal,
+        let ages: arrow_array::ArrayRef =
+            std::sync::Arc::new(arrow_array::Int64Array::from(vec![Some(30), None]));
+        let statics = BTreeMap::from([("age".to_owned(), ages)]);
+        let read = temporal_target(
+            &column,
+            &BTreeMap::new(),
+            &statics,
+            &[0, 0],
+            2,
+            "lag_timesteps",
+        )
+        .unwrap();
+        assert_eq!(
+            read,
+            sdm_engine::labels::Target::Column(sdm_engine::labels::Column::Int(vec![
+                Some(30),
+                None
+            ]))
         );
     }
 }

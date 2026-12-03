@@ -52,6 +52,41 @@ these packages. The three Python distributions share one version.
   A negated condition there is not sent, since an entity whose link is empty reads a null that meets it.
   Where a source applies some kinds of filter and not others, the parts of an `AND` it applies are sent without the rest, where the whole was left out before.
   Labels are unchanged.
+- **Three refusals of questions that have an answer are gone.**
+  A table's key can also be its time column, as a `dates` table keyed by its `YYYYMMDD` day is timed by it: the key stays the key, and the run reads a copy of it as the time.
+  A column of the entity's row beside a windowed aggregation in the target (`COUNT(orders.*, 0, 30, days) > 0 AND users.segment = 'a'`) is read as it is now at every anchor, as an entity filter reads it, with a warning that a value changed since an anchor is seen in its label (`CONTEXT_LEAKS` when the request is gathered, `PQL_TIME_POTENTIAL_LEAKAGE` when the query is validated); it was refused with `PQL_TIME_MIXED_STATIC_AND_TEMPORAL`, which is gone.
+  A ranking over more candidates than `sdm_client.decompose.MOST_PARTS` is asked, one call per candidate, as the caller chose; `MOST_PARTS` bounds a forecast's steps only, and Java, which could not raise it, ranks the same candidates as Python.
+- **A column of whole numbers written `YYYYMMDD` can be a time column.**
+  `time_columns={'sales': 'date_key'}` reads `20240301` as 1 March 2024; a number that is no calendar date (`20241301`, `0`) is no time, dropped and said as `TIME_VALUES_UNREAD`, as text that reads as no time is.
+  The column keeps what it means otherwise, a key or a number, and the run reads the table as it reads a time through a link: whole once, answering every later read in memory, so no source compares a number with a time.
+  It was refused as a column that cannot mean a timestamp.
+- **A table's time can be read through a link.**
+  `time_columns={'orders': 'date_id.date'}` times each order by the `date` of the `dates` row its `date_id` points at, as a fact table keyed to a date dimension holds its time; the steps may chain (`order_id.date_id.date`), each a link up to its parent's key, so each row has one time.
+  A spelling naming one such path, the column alone (`'date'`) or with its table (`'dates.date'`), is that path; the time is read through a link only where the table has no column of that name, and that is said (`TIME_COLUMNS_GUESSED`).
+  A spelling naming several (`'date'` where an order has an order date and a ship date) is refused, `INVALID_REQUEST`, listing them.
+  The schema keeps the path as the table's time column. A run reads such a table whole once, with the rows its links lead to, and answers every later read of it in memory, so any source, one of your own that answers only `scan` included, is asked only for the columns it holds.
+  A table that names no time is still not given one.
+- **A static target can keep its examples by a windowed entity filter.**
+  `PREDICT users.age FOR EACH users.user_id WHERE COUNT(orders.*, -INF, 0, days) > 0` learns from the users who had ordered by each example's anchor, the age read as it is now.
+  It was refused with `PQL_TIME_TEMPORAL_AGGREGATION_NOT_ALLOWED`, which is gone.
+- **`COUNT_DISTINCT`, `FIRST` and `LAST` are answered.**
+  Each aggregates the rows an entity's window holds, as every aggregation does: `COUNT_DISTINCT` counts their distinct values (0 with no row), and `FIRST` and `LAST` take the value of the earliest and the latest row (no label with no row).
+  Of rows at the same time, `FIRST` takes the least value and `LAST` the greatest, so the label never depends on the order a source returns rows in.
+  They read any column a model predicts: a number's `FIRST` or `LAST` is a regression, a category's or an ID's (a foreign key's too) a class of its values, and `COUNT_DISTINCT` is a count.
+  They were refused with `PQL_MODEL_UNSUPPORTED_AGGREGATION`, `PQL_MODEL_UNSUPPORTED_AGGREGATION_COLUMN` or `PQL_TARGET_AGGREGATION_ON_FOREIGN_KEY`; the first and last of those codes are gone.
+- **`FOR t.c IN (...)` narrows the entities `indices=` names.**
+  Both name the entities to score, and the list was dropped in favour of `indices` without a word.
+  The entities scored are now the indices the list names, as a `WHERE` filter keeps rows, and the indices it leaves out are said (`FILTER_CHOSE_EXAMPLES`), with how many and some of them; `FOR t.c = 1` is a list of one.
+  Where the list names none of the indices, the request is refused, `INVALID_REQUEST`.
+- **No context example for want of a label is said apart from no entity passing the filter.**
+  Where entities were drawn, and kept by the entity filter, but none had a label at any anchor (an average, a minimum, a maximum, `FIRST` or `LAST` over windows that hold no row, or a static target that is null), the refusal said no entity passed the filter, or that the query was too restrictive.
+  It now says that no entity drawn, or passing the filter, had a label, with the reasons a label is missing; "No entity passed" is said only where the filter kept none.
+- **A ranking asked with `prediction_statistic=` or `lag_timesteps=` is refused by the option's name.**
+  A ranking is ordered by how likely each candidate is, so it reports no statistic, and its own past is no feature of one candidate's question.
+  `prediction_statistic=` was refused already, `lag_timesteps=` was taken and gave each candidate's question lags of its own; both are now refused, `INVALID_REQUEST`, saying "prediction_statistic doesn't apply to ranking queries" (or `lag_timesteps`).
+- **An aggregation of a timestamp column is no longer refused for one source.**
+  The rule refusing `MIN` or `MAX` of a timestamp with `PQL_TYPE_AGGREGATION_ON_TIMESTAMP_UNSUPPORTED`, written for one warehouse's list targets, was reached by no model the client serves.
+  It and its code are gone; such a query is checked by the rules every aggregation takes.
 - **A source of your own that declares `In` and `Compare` is read for the keys and times it is asked about.**
   Where a `Source` answers only `describe` and `scan`, the client answers a read of neighbours or a lookup in memory from a scan.
   That scan read the whole table; for a source declaring the `In` value filter, it now asks for the rows whose key is one the read is for (`KeyIn`, in parts at the source's keys per request) and, for a source declaring `Compare` and a read over a window, the rows within the widest window, a day wider each way (`TimeRange`).

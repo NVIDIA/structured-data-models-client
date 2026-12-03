@@ -95,9 +95,10 @@ def test_standalone_source_table_edits_do_not_read_source():
     assert table['id'].stype == 'ID'
     assert table.time_column == 'when'
     assert getattr(table, '_schema', None) is None
-    with pytest.raises(StructuredDataError):
-        table.primary_key = 'when'
-    assert table.primary_key == 'id'
+    # The time column may be the key too (step 8): it stays the time.
+    table.primary_key = 'when'
+    assert table.primary_key == 'when'
+    assert table.time_column == 'when'
 
 
 def test_schema_check_preserves_declarations_and_does_not_adopt_time():

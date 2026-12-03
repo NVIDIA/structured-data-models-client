@@ -29,9 +29,9 @@ PREDICT COUNT(orders.*, 0, 30, days) CLASSIFY FOR EACH users.user_id
   'LIST_DISTINCT' aggregation.
 ```
 
-Two of the targets it suggests are `FIRST` and `LAST`, which this model does
-not answer at all. The other two are refused for being multilabel — as a
-`LIST_DISTINCT`:
+Two of the targets it suggests are `FIRST` and `LAST` of a multicategorical
+column, which are multicategorical too, and refused as it is. The other two
+are refused for being multilabel — as a `LIST_DISTINCT`:
 
 ```
 PREDICT LIST_DISTINCT(orders.item, 0, 30, days) CLASSIFY FOR EACH users.user_id
@@ -64,18 +64,19 @@ and each is narrower than it looks:
 `k` is how many candidates come back ranked, not how many are considered: you
 may rank the top 2 of two hundred, or the top 30 of fifty; a `k` past the
 candidates ranks them all. **What costs is the fan-out.** A ranking is
-one call per *candidate* and a forecast one call per *step*, and the client
-refuses past 200 of them rather than spend the afternoon:
+one call per *candidate* and a forecast one call per *step*. A ranking is
+asked over every candidate named, however many; a forecast is refused
+past 200 of them rather than spend the afternoon:
 
 ```
-201 candidates means 201 calls, one for each, because the model has no task
-that answers them together. That is past the 200 this will do without being
-told to; ask about fewer, or raise sdm_client.decompose.MOST_PARTS if the wait
-is what you want.
+201 forecast steps means 201 calls, one for each, because the model has no
+task that answers them together. That is past the 200 this will do without
+being told to; ask about fewer, or raise sdm_client.decompose.MOST_PARTS if
+the wait is what you want.
 ```
 
-So in practice a forecast runs to 200 steps and a ranking over 200 candidates,
-whatever `k` is, unless you say otherwise.
+So in practice a forecast runs to 200 steps unless you say otherwise, and a
+ranking over its candidates whatever `k` is.
 
 Past the top of the forecast's range the refusal names the bound:
 
@@ -145,27 +146,27 @@ whether, not how many, and that is usually the question worth asking.
 
 ## Aggregations
 
-The language has nine. **The foundation model answers six of them**, which is
-the distinction that matters, because the other three parse and are then
-refused:
+The language has nine, and **the foundation model answers all nine**, each
+over the rows an entity's window holds:
 
 | Aggregation | |
 |---|---|
-| Answered | `SUM`, `AVG`, `MIN`, `MAX`, `COUNT`, `LIST_DISTINCT` |
-| Parsed, then refused | `COUNT_DISTINCT`, `FIRST`, `LAST` |
+| Answered | `SUM`, `AVG`, `MIN`, `MAX`, `COUNT`, `LIST_DISTINCT`, `COUNT_DISTINCT`, `FIRST`, `LAST` |
+
+`COUNT_DISTINCT` counts the distinct values (0 with no row), and `FIRST` and
+`LAST` take the value of the earliest and the latest row, the least and the
+greatest of rows at the same time. A number's `FIRST` or `LAST` is a
+regression, a category's or a key's a class of its values.
 
 ```
-PREDICT FIRST(orders.channel, 0, 30, days) FOR EACH users.user_id
-→ Aggregation FIRST type is not supported in the foundation model queries.
-  Use COUNT, SUM, AVG, MIN or MAX.
-→ Aggregations of categorical columns are not supported in the foundation
-  model queries. Aggregate a numerical column, or count the rows with
-  COUNT(t.*).
+PREDICT SUM(orders.channel, 0, 30, days) FOR EACH users.user_id
+→ Aggregation SUM can only operate on integers and floats, but
+  orders.channel has data type string.
 ```
 
-The second line of that refusal is a rule of its own: **aggregate a number, not
-a category.** The one way to ask about a category is `LIST_DISTINCT` over a
-foreign key.
+That is a rule of its own: **`SUM`, `AVG`, `MIN` and `MAX` aggregate a number,
+not a category.** A category is asked about with `FIRST`, `LAST`,
+`COUNT_DISTINCT`, or `LIST_DISTINCT` over a foreign key.
 
 **Give that one `RANK TOP k`.** Without the clause it is a temporal link
 prediction, which no released model serves, so the client refuses it before
@@ -257,10 +258,12 @@ always required — there is no all-rows default, because it would silently scor
 a whole table — and `predict=` takes a frame of rows the tables do not hold,
 which only a single-table schema supports.
 
-Two clauses look like they narrow that set, and neither does:
+Two clauses look like they narrow that set, and only the first does:
 
-- `FOR users.user_id IN (1, 2)` is **overridden by `indices`**, without a
-  warning. Asked with `indices=[3]`, entity 3 is what comes back.
+- `FOR users.user_id IN (1, 2)` **narrows `indices`**: the entities scored
+  are the indices the list names, and the client says which it left out.
+  Asked with `indices=[2, 3]`, entity 2 is what comes back; with
+  `indices=[3]`, nothing is left to score and the request is refused.
 - `FOR EACH users.user_id WHERE users.segment = 'a'` selects the **labelled
   examples the model learns from**, not the entities scored.
 

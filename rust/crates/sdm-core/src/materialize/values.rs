@@ -268,6 +268,15 @@ fn pushed(
         if matches!(holding.received, ColumnType::List { .. }) {
             return Ok(None);
         }
+        // A table whose time the run derives is held in memory, so the
+        // values are grouped here (`sdm_schema::derive`).
+        if graph
+            .table(&linked.table)
+            .and_then(|t| t.time_column.as_deref())
+            .is_some_and(sdm_contract::names::is_reserved)
+        {
+            return Ok(None);
+        }
     }
     if let (Some(member), Some(entity)) = (&table.member, &table.entity) {
         let holding = graph
@@ -663,7 +672,14 @@ pub(super) fn push_link_mask(
     let holding = graph
         .table(&named.from.table)
         .ok_or_else(|| internal("a named link's table is not the graph's"))?;
-    if holding.source.is_derived() {
+    // A table whose time the run derives is held in memory, and masked
+    // there (`sdm_schema::derive`).
+    if holding.source.is_derived()
+        || holding
+            .time_column
+            .as_deref()
+            .is_some_and(sdm_contract::names::is_reserved)
+    {
         return Ok(false);
     }
     let shape = own_condition(member, &named.from.table)?;

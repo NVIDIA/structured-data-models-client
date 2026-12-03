@@ -3,6 +3,52 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
+  "labels": [
+   {
+    "2024-03-01": [
+     [
+      {
+       "type": "str",
+       "value": "05813a4d-fb9a-60d2-0000-000000000007"
+      },
+      {
+       "type": "int",
+       "value": 14
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "11ecdebd-0ce9-6350-0000-000000000001"
+      },
+      {
+       "type": "int",
+       "value": 30
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "1f0207da-14b8-1292-0000-000000000005"
+      },
+      {
+       "type": "int",
+       "value": 2
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "373a92a1-7fe0-5519-0000-000000000003"
+      },
+      {
+       "type": "int",
+       "value": 14
+      }
+     ]
+    ]
+   }
+  ],
   "task": "multiclass_classification"
  },
  "indices": [
@@ -53,7 +99,6 @@
    "p3_id"
   ]
  },
- "known": "plan item: a time column read through a link (time_columns={'facts': 'date_id.date'}) is refused as no column",
  "links": [
   [
    "p2",

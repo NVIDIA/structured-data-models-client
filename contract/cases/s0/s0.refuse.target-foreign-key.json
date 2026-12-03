@@ -111,11 +111,9 @@
     }
   },
   "expect": {
-    "outcome": "refusal",
-    "stage": "materialize",
-    "error": "StructuredDataError",
-    "code": "INVALID_REQUEST"
+    "outcome": "success",
+    "stage": "materialize"
   },
-  "why": "The target family: FIRST over a foreign key (PQL_TARGET_AGGREGATION_ON_FOREIGN_KEY)",
+  "why": "The target family: FIRST over a foreign key, answered as a class of its keys (step 8)",
   "source": "Correctness case s0.refuse.target-foreign-key using the shop fixture."
 }

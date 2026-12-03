@@ -31,15 +31,6 @@ fn diagnostic_rules_return_their_named_errors() {
         ),
         (
             "schema-1",
-            "RELATIONAL",
-            r###"PREDICT LAST(orders.status, 0, 30, days) FOR EACH users.user_id"###,
-            &[
-                "PQL_MODEL_UNSUPPORTED_AGGREGATION",
-                "PQL_MODEL_UNSUPPORTED_AGGREGATION_COLUMN",
-            ],
-        ),
-        (
-            "schema-1",
             "FINE_TUNING",
             r###"PREDICT LIST_DISTINCT(orders.product_id) RANK TOP 3 FOR EACH users.user_id"###,
             &[
@@ -214,12 +205,6 @@ fn diagnostic_rules_return_their_named_errors() {
             &["PQL_TYPE_AGGREGATION_ON_KEY_COLUMN"],
         ),
         (
-            "schema-1",
-            "RELATIONAL",
-            r###"PREDICT LAST(orders.product_id, 0, 30, days) FOR EACH users.user_id"###,
-            &["PQL_TARGET_AGGREGATION_ON_FOREIGN_KEY"],
-        ),
-        (
             "schema-3",
             "TABULAR",
             r###"PREDICT people.churn FOR EACH people.person_id WHERE people.age > 30"###,
@@ -263,12 +248,6 @@ fn diagnostic_rules_return_their_named_errors() {
         ),
         (
             "schema-1",
-            "FINE_TUNING",
-            r###"PREDICT users.age FOR EACH users.user_id WHERE COUNT(orders.*, -30, 0, days) > 0"###,
-            &["PQL_TIME_TEMPORAL_AGGREGATION_NOT_ALLOWED"],
-        ),
-        (
-            "schema-1",
             "RELATIONAL",
             r###"PREDICT LIST_DISTINCT(orders.product_id, 0, 7, days) FOR EACH products.product_id"###,
             &["PQL_TARGET_EMPTY"],
@@ -278,12 +257,6 @@ fn diagnostic_rules_return_their_named_errors() {
             "FINE_TUNING",
             r###"PREDICT LIST_DISTINCT(orders.product_id, 0, 30, days) RANK FOR EACH users.user_id"###,
             &["PQL_TASK_RANK_REQUIRES_TOP_K"],
-        ),
-        (
-            "schema-1",
-            "FINE_TUNING",
-            r###"PREDICT COUNT(orders.*, 0, 30, days) > 0 AND users.age > 3 FOR EACH users.user_id"###,
-            &["PQL_TIME_MIXED_STATIC_AND_TEMPORAL"],
         ),
         (
             "schema-1",
@@ -404,6 +377,37 @@ fn diagnostic_rules_return_their_named_errors() {
             .map(|d| d.code.as_str())
             .collect();
         assert_eq!(&codes, expected, "{text}");
+    }
+}
+
+/// `COUNT_DISTINCT`, `FIRST` and `LAST` of a number, a category or a key
+/// are answered (owner, 1 Dec).
+#[test]
+fn aggregations_answered_since_step_8_are_accepted() {
+    for text in [
+        "PREDICT LAST(orders.status, 0, 30, days) FOR EACH users.user_id",
+        "PREDICT FIRST(orders.product_id, 0, 30, days) FOR EACH users.user_id",
+        "PREDICT COUNT_DISTINCT(orders.status, 0, 30, days) FOR EACH users.user_id",
+        "PREDICT COUNT_DISTINCT(orders.product_id, 0, 30, days) > 2 FOR EACH users.user_id",
+        // A static target kept by a windowed entity filter (Q6, owner, 2 Dec).
+        "PREDICT users.age FOR EACH users.user_id WHERE COUNT(orders.*, -INF, 0, days) > 0",
+    ] {
+        let got = resolve(
+            text,
+            &schema("schema-1"),
+            &profile("RELATIONAL"),
+            &facts(),
+            &NoZones,
+        )
+        .unwrap();
+        let errors: Vec<_> = got
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .map(|d| d.code.as_str())
+            .collect();
+        assert!(errors.is_empty(), "{text}: {errors:?}");
+        assert!(got.query.is_some(), "{text}");
     }
 }
 

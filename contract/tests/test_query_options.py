@@ -133,8 +133,6 @@ CALLS = {
             'filter.entity-text',
             'filter.entity-aggregation',
             'filter.event-column',
-            'ids.in-list-other-indices',
-            'ids.absent',
             'assuming.regression',
             'assuming.binary',
             *EVALUATE,

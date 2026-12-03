@@ -276,13 +276,6 @@ fn training_bypasses_only_inference_restrictions() {
         &["PQL_MODEL_NO_STATIC_TARGET", "PQL_MODEL_NO_ENTITY_FILTER"],
     );
     let first = "PREDICT FIRST(orders.status, 0, 30, days) FOR EACH users.user_id WHERE COUNT(reviews.*, -30, 0, days) > 1";
-    check(
-        first,
-        &profile(Mode::Inference, &[]),
-        &[
-            "PQL_MODEL_UNSUPPORTED_AGGREGATION",
-            "PQL_MODEL_UNSUPPORTED_AGGREGATION_COLUMN",
-        ],
-    );
+    check(first, &profile(Mode::Inference, &[]), &[]);
     check(first, &profile(Mode::Training, &[]), &[]);
 }

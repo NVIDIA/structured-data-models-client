@@ -145,18 +145,6 @@ REGISTER.append(
         approved='2026-12-02',
     )
 )
-REGISTER.append(
-    Refusal(
-        reason='static-filter',
-        sentence='unresolved',
-        why='A static target is asked of no moment, so a filter over a window '
-        'of time has no moment to measure the window from.',
-        remedy='Filter on a column of the entity table, or ask a target over a '
-        'window.',
-        says=('temporal aggregation is not supported here',),
-        approved='2026-12-02',
-    )
-)
 
 
 def entry(reason: str) -> Refusal | None:

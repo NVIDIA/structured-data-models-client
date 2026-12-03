@@ -98,7 +98,7 @@
    "returns_id"
   ]
  },
- "known": "plan item: a YYYYMMDD integer as the time column is refused as meaning_not_carried",
+ "known": "a ranking whose LIST_DISTINCT holds a filter is refused: \"the rows to rank are chosen by a filter ... this cannot write\"",
  "links": [
   [
    "facts",

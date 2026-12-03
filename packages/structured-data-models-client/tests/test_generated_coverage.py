@@ -46,6 +46,9 @@ from sdm_client import KumoRelational, PredictiveQuery, Schema
 from sdm_client.errors import StructuredDataError
 
 SAVED = Path(__file__).parent / 'data' / 'generated_cases'
+#: The sentences no context example is refused with: none had a label,
+#: with or without an entity filter, or the generic one.
+NO_CONTEXT = ('context_too_restrictive', 'no_label', 'no_label_filtered')
 PREDICT_AT = ANCHOR + pd.Timedelta(days=90)
 CONTEXT_AT = ANCHOR
 
@@ -95,27 +98,6 @@ class Known:
 #: (`generated-coverage.md`, Order 3).
 KNOWN: list[Known] = [
     Known(
-        lambda case: case.grown.topology.time == 'linked',
-        'plan item: a time column read through a link '
-        "(time_columns={'facts': 'date_id.date'}) is refused as no column",
-        # The schema is refused before any rule of the query is read.
-        refused=lambda reason: True,
-    ),
-    Known(
-        lambda case: case.grown.topology.time == 'yyyymmdd',
-        'plan item: a YYYYMMDD integer as the time column is refused as '
-        'meaning_not_carried',
-        refused=lambda reason: reason != 'meaning',
-    ),
-    Known(
-        lambda case: case.question.target == 'COUNT_DISTINCT',
-        'plan item: COUNT_DISTINCT is refused as not supported',
-    ),
-    Known(
-        lambda case: case.question.target in ('FIRST', 'LAST'),
-        'plan item: FIRST and LAST are refused as not supported',
-    ),
-    Known(
         lambda case: case.question.target == 'rank-linked',
         'plan item (step 5, owner decision D2): a ranking of a column of a '
         'table with no time is refused for want of a time column, not read '
@@ -129,19 +111,12 @@ KNOWN: list[Known] = [
     ),
     Known(
         lambda case: (
-            case.question.target in ('SUM', 'AVG', 'MIN', 'MAX')
+            case.question.target in ('MIN', 'MAX')
             and _numbers(case)
-            and (
-                case.question.stype == 'categorical'
-                or (
-                    case.question.stype == 'ID'
-                    and case.question.target in ('MIN', 'MAX')
-                )
-            )
+            and case.question.stype == 'ID'
         ),
-        'an aggregation of numbers declared categorical (SUM, AVG, MIN, MAX) '
-        'or an ID (MIN, MAX) is answered as a regression, not refused as the '
-        'declaration says',
+        'MIN or MAX of numbers declared an ID is answered as a regression, '
+        'as the reference answers it, not refused as the declaration says',
         refused=lambda reason: reason == 'aggregate',
     ),
 ]
@@ -236,8 +211,7 @@ def judge(case: Case, outcome: Outcome) -> list[str]:
             problems.append(f'the refusal leaks an internal name: {text}')
         if (
             expected is not None
-            and getattr(outcome.error, '_sentence', None)
-            == 'context_too_restrictive'
+            and getattr(outcome.error, '_sentence', None) in NO_CONTEXT
             and oracle.no_context(looked, expected, CONTEXT_AT)
         ):
             expected, reason = None, oracle.NoAnswer('no-context')
@@ -251,7 +225,9 @@ def judge(case: Case, outcome: Outcome) -> list[str]:
         if allowed is None:
             return [*problems, f'no register entry for {reason}: {text}']
         sentence = getattr(outcome.error, '_sentence', None)
-        if sentence != allowed.sentence:
+        if sentence != allowed.sentence and not (
+            allowed.reason == 'no-context' and sentence in NO_CONTEXT
+        ):
             problems.append(
                 f'refused as {sentence!r}, the register says {allowed.sentence!r}: {text}'
             )

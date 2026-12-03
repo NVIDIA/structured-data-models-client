@@ -12,7 +12,8 @@
 //! changes.
 //!
 //! Every other aggregation (a float's sum or mean, whose last bits the
-//! order of its terms can change; an integer's mean; a decimal) is read a
+//! order of its terms can change; an integer's mean; a decimal; a distinct
+//! count; `FIRST` and `LAST`) is read a
 //! step at a time and folded by the client, as are a source that does not
 //! declare the totals, frames, and a route through a table the run holds.
 
@@ -78,7 +79,9 @@ pub(super) fn exact(
     let summed = match aggregation {
         labels::Aggregation::Count | labels::Aggregation::Sum => true,
         labels::Aggregation::Min | labels::Aggregation::Max => false,
-        labels::Aggregation::Avg => return Ok(None),
+        // A mean is a float64 quotient; a distinct count is no sum of
+        // counts along the route, so both are folded by the client.
+        labels::Aggregation::Avg | labels::Aggregation::CountDistinct => return Ok(None),
     };
     let taken = match &windowed.column {
         None => summed,
@@ -180,8 +183,8 @@ pub(super) async fn total(
                 labels::Aggregation::Sum => PathAggregation::Sum,
                 labels::Aggregation::Min => PathAggregation::Min,
                 labels::Aggregation::Max => PathAggregation::Max,
-                labels::Aggregation::Avg => {
-                    return Err(internal("a mean reached a path's totals"));
+                labels::Aggregation::Avg | labels::Aggregation::CountDistinct => {
+                    return Err(internal("a mean or distinct count reached a path's totals"));
                 }
             },
             column: windowed.column.clone(),
@@ -228,7 +231,9 @@ pub(super) async fn total(
                 Some(value) if rows > 0 => (value as f32, true),
                 _ => (0.0, false),
             },
-            labels::Aggregation::Avg => return Err(internal("a mean reached a path's totals")),
+            labels::Aggregation::Avg | labels::Aggregation::CountDistinct => {
+                return Err(internal("a mean or distinct count reached a path's totals"));
+            }
         };
     }
     let unreached = (0..examples).filter(|&e| !reached[e]).collect();

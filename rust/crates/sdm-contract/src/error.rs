@@ -881,8 +881,6 @@ sentences! {
     NoColumn = "no_column", E::InvalidRequest;
     KeyColumnTwice = "key_column_twice", E::InvalidRequest, rule "key_column_twice";
     KeyCannotIdentify = "key_cannot_identify", E::InvalidRequest;
-    KeyIsTimeColumn = "key_is_time_column", E::InvalidRequest;
-    TimeIsKey = "time_is_key", E::InvalidRequest;
     MeaningNotCarried = "meaning_not_carried", E::InvalidRequest;
     NotASemanticType = "not_a_semantic_type", E::InvalidRequest;
     NotASemanticTypeGiven = "not_a_semantic_type_given", E::InvalidRequest;
@@ -921,6 +919,8 @@ sentences! {
     KeyNameShared = "key_name_shared", W::KeyNameShared;
     TimeColumnsTakenEarliest = "time_columns_taken_earliest", W::TimeColumnsGuessed;
     TimeColumnsTakenInsteadOf = "time_columns_taken_instead_of", W::TimeColumnsGuessed;
+    TimeThroughLink = "time_through_link", W::TimeColumnsGuessed;
+    TimePathsSeveral = "time_paths_several", E::InvalidRequest;
     TimeColumnsTakenInsteadOfMany = "time_columns_taken_instead_of_many", W::TimeColumnsGuessed;
     TimeColumnsTakenUncheckedEmpty = "time_columns_taken_unchecked_empty", W::TimeColumnsGuessed;
     TimeColumnsTakenUncheckedSparse = "time_columns_taken_unchecked_sparse", W::TimeColumnsGuessed;
@@ -980,7 +980,6 @@ sentences! {
     RankingColumn = "ranking_column", E::InvalidRequest, rule "ranking_column";
     CandidatesMissing = "candidates_missing", E::InvalidRequest, rule "candidates_missing";
     CandidatesEmpty = "candidates_empty", E::InvalidRequest, rule "candidates_empty";
-    TooManyCandidates = "too_many_candidates", E::InvalidRequest, rule "too_many_parts";
     TooManySteps = "too_many_steps", E::InvalidRequest, rule "too_many_parts";
     RankingOutputsNone = "ranking_outputs_none", E::InvalidRequest, rule "ranking_outputs";
     RankingOutputUnknown = "ranking_output_unknown", E::InvalidRequest, rule "ranking_outputs";
@@ -1150,6 +1149,10 @@ sentences! {
     NoEntityPassed = "no_entity_passed", E::InvalidRequest;
     AnchorTooLate = "anchor_too_late", E::InvalidRequest;
     NoEntityPassedSeveral = "no_entity_passed_several", E::InvalidRequest;
+    NoLabel = "no_label", E::InvalidRequest;
+    NoLabelFiltered = "no_label_filtered", E::InvalidRequest;
+    IndicesNoneListed = "indices_none_listed", E::InvalidRequest;
+    IndicesOutsideList = "indices_outside_list", W::FilterChoseExamples;
     AnchorTooLateSeveral = "anchor_too_late_several", E::InvalidRequest;
     ForecastTopK = "forecast_top_k", E::InvalidRequest, rule "forecast_top_k";
     NotYetMaterialize = "not_yet_materialize", E::UnsupportedRequest;
@@ -1163,6 +1166,7 @@ sentences! {
     Float32Overflow = "float32_overflow", W::Float32Overflow;
     ContextAfterAnchor = "context_after_anchor", W::ContextAfterAnchor;
     ContextLeaks = "context_leaks", W::ContextLeaks;
+    TargetColumnAsNow = "target_column_as_now", W::ContextLeaks;
     HopsIgnored = "hops_ignored", W::HopsIgnored;
     ContextCoverage = "context_coverage", W::ContextCoverage;
     ContextShortExhausted = "context_short_exhausted", W::ContextShort;

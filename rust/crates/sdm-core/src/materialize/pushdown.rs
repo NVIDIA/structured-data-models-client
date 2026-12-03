@@ -237,6 +237,16 @@ pub(super) fn window_checks(asked: &Asked, graph: &Graph) -> Vec<WindowCheck> {
     checks
 }
 
+/// Whether `check` is the target's own ([`window_checks`]): an
+/// aggregation with no answer over a window of no rows.
+pub(super) fn is_target_check(check: &WindowCheck, asked: &Asked, graph: &Graph) -> bool {
+    let target = match &asked.target {
+        Shape::Condition { target, .. } => target.as_ref(),
+        other => other,
+    };
+    matches!(target, Shape::Aggregated(windowed) if answered(windowed, graph).as_ref() == Some(check))
+}
+
 fn choosing_checks(shape: &Shape, graph: &Graph, into: &mut Vec<WindowCheck>) {
     match shape {
         Shape::Both {
@@ -364,6 +374,11 @@ pub(super) fn has_rows(
     let (last, before) = hops.split_last()?;
     let table = graph.table(&last.table)?;
     let time = table.time_column.as_ref()?;
+    // A time the run derives is held in memory, never the source's column
+    // (`sdm_schema::derive`).
+    if sdm_contract::names::is_reserved(time) {
+        return None;
+    }
     if !matches!(
         table.column(time)?.received,
         ColumnType::Timestamp { .. } | ColumnType::Date32

@@ -26,7 +26,6 @@ pub struct PredictiveQueryValidator<'a> {
     /// The routes between the schema's tables, as the caller finds them.
     pub routes: &'a dyn Routes,
     pub allow_array_targets: bool,
-    pub allow_timestamp_arrays: bool,
     pub mode: Mode,
     pub permits: Permits,
     /// The link the entity names, if it names one: each aggregation
@@ -63,7 +62,6 @@ impl<'a> PredictiveQueryValidator<'a> {
             schema,
             routes,
             allow_array_targets: false,
-            allow_timestamp_arrays: true,
             mode,
             permits,
             link: None,
@@ -91,7 +89,6 @@ impl<'a> PredictiveQueryValidator<'a> {
         let types = TypeValidator {
             schema: self.schema,
             allow_array_targets: self.allow_array_targets,
-            allow_timestamp_arrays: self.allow_timestamp_arrays,
         };
         types.infer_dtypes(&query);
         types.infer_stypes(&query);
@@ -317,18 +314,6 @@ impl<'a> PredictiveQueryValidator<'a> {
         }
         if !self.schema.all_keys().contains(&&target_key) {
             return response;
-        }
-        if matches!(aggr, AggregationType::First | AggregationType::Last) {
-            response.errors.push(ValidationError::new(
-                "Aggregation not supported on foreign key columns",
-                format!(
-                    "{}: LAST and FIRST aggregations are not supported onforeign key columns like \
-                     {target_key} yet. Currently, only LIST_DISTINCT is supported.",
-                    loc_start(&target)
-                ),
-                codes::TARGET_AGGREGATION_ON_FOREIGN_KEY,
-                span(&target),
-            ));
         }
         if aggr != AggregationType::ListDistinct {
             return response;

@@ -149,7 +149,6 @@ pub fn key_by_reference(tables: &mut [InferredTable], declared: &[Link]) -> Resu
         if !table.primary_key.is_empty() {
             continue;
         }
-        let time = table.time_column.clone();
         let Some(keyed) = table.columns.iter_mut().find(|c| c.name == column) else {
             continue;
         };
@@ -160,9 +159,6 @@ pub fn key_by_reference(tables: &mut [InferredTable], declared: &[Link]) -> Resu
                 keyed.dtype.wire_name(),
                 "primary_key",
             ));
-        }
-        if time.as_deref() == Some(column.as_str()) {
-            return Err(key_is_time_column(&name, &column, "primary_key"));
         }
         if keyed.stype != Stype::Id {
             keyed.stype_before_key = Some(keyed.stype);
@@ -460,6 +456,7 @@ fn assemble_described(
         tables: described,
         links: once(links),
     };
+    warnings.extend(time_paths(&mut description)?);
     mark_keys(&mut description);
     warnings.extend(guessed_time_columns(&description, &choices, given));
     warnings.extend(name_each_other(&description.links));
@@ -709,18 +706,16 @@ fn apply_described_keys_and_times(
                     "primary_keys",
                 ));
             }
-            // The time column may be one part of a key of several
-            // (`composite-keys.md`, point 9), never the whole key.
-            if key.len() == 1 && time.as_deref() == Some(column.as_str()) {
-                return Err(key_is_time_column(name, column, "primary_keys"));
-            }
         }
         for keyed in table
             .columns
             .iter_mut()
             // A part of a key of several that cannot identify a row alone
             // (a date, a timestamp) keeps its meaning (`composite-keys.md`).
-            .filter(|c| key.contains(&c.name) && time.as_deref() != Some(c.name.as_str()))
+            .filter(|c| {
+                key.contains(&c.name)
+                    && (key.len() == 1 || time.as_deref() != Some(c.name.as_str()))
+            })
             .filter(|c| key.len() == 1 || can_identify(c.dtype))
         {
             if keyed.stype != Stype::Id {
@@ -764,19 +759,30 @@ fn apply_described_keys_and_times(
             }
             ops::Given::Value(Some(column)) => column,
         };
+        // A time read through a link names no column of the table: its path
+        // is resolved once the links are (`sdm_schema::derive`,
+        // [`time_paths`]).
         if !table.columns.iter().any(|c| c.name == *column) {
-            return Err(no_column(name, column, "time_columns", &columns_of(table)));
+            table.time_column = Some(column.clone());
+            continue;
         }
-        // One part of a key of several may be the time column
-        // (`composite-keys.md`, point 9); a key of only it may not.
+        // The key may be the time column: the run reads a copy of it as the
+        // time (`sdm_schema::derive`), and it stays the key.
         if table.primary_key == [column.clone()] {
-            return Err(time_is_key(name, column, "time_columns"));
+            table.time_column = Some(column.clone());
+            continue;
         }
         let timed = table
             .columns
             .iter_mut()
             .find(|c| &c.name == column)
             .expect("the column was found");
+        // Whole numbers written `YYYYMMDD` keep what they mean (a key, a
+        // number); the run reads them as dates (`sdm_schema::derive`).
+        if crate::derive::whole_numbers(timed.dtype) {
+            table.time_column = Some(column.clone());
+            continue;
+        }
         if !matches!(timed.dtype, Dtype::Date | Dtype::Time | Dtype::String) {
             return Err(meaning_not_carried(
                 name,
@@ -790,6 +796,62 @@ fn apply_described_keys_and_times(
         table.time_column = Some(column.clone());
     }
     Ok(())
+}
+
+/// Each time column naming no column of its table resolved to the path
+/// up its links it names ([`crate::derive::resolve`]), written out in
+/// full, and said; refused naming the paths where it names several, and
+/// as no column where it names none.
+fn time_paths(description: &mut SourceDescription) -> Result<Vec<CoreWarning>, CoreError> {
+    let mut warnings = Vec::new();
+    for at in 0..description.tables.len() {
+        let table = &description.tables[at];
+        let Some(written) = table.time_column.clone() else {
+            continue;
+        };
+        if table.columns.iter().any(|c| c.name == written) {
+            continue;
+        }
+        let name = table.name.clone();
+        let path = match crate::derive::resolve(description, &name, &written) {
+            Ok(Some(path)) => path,
+            Ok(None) => {
+                let columns: Vec<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
+                return Err(no_column(&name, &written, "time_columns", &columns));
+            }
+            Err(paths) => {
+                return Err(invalid(
+                    Sentence::TimePathsSeveral,
+                    "a time column names the time of several rows a table's links lead up to",
+                    "time_columns",
+                )
+                .with_field("table", Detail::text(&name))
+                .with_field("written", Detail::text(&written))
+                .with_field("paths", texts(&paths)));
+            }
+        };
+        description.tables[at].time_column = Some(path.clone());
+        let derived =
+            crate::derive::derived(description, &description.tables[at]).ok_or_else(|| {
+                CoreError::new(Sentence::Internal, "a resolved time path is not derived")
+            })?;
+        let parent = derived
+            .steps
+            .last()
+            .map_or(name.clone(), |s| s.parent.clone());
+        warnings.push(warning(
+            Sentence::TimeThroughLink,
+            "a table's time is read through a link",
+            vec![
+                ("table", Detail::text(&name)),
+                ("written", Detail::text(&written)),
+                ("path", Detail::text(&path)),
+                ("column", Detail::text(&derived.read)),
+                ("parent", Detail::text(&parent)),
+            ],
+        ));
+    }
+    Ok(warnings)
 }
 
 /// The names given, in Python's sorted order (by code point, as Rust
@@ -917,31 +979,6 @@ pub(crate) fn key_cannot_identify(
     .with_field("column", Detail::text(column))
     .with_field("reason", Detail::text("key_cannot_identify"))
     .with_field("dtype", Detail::text(dtype))
-}
-
-/// A column named as a key that is its table's time column (`_check_key`).
-pub(crate) fn key_is_time_column(table: &str, column: &str, field: &str) -> CoreError {
-    invalid(
-        Sentence::KeyIsTimeColumn,
-        "a column named as a primary key is its table's time column",
-        field,
-    )
-    .with_field("table", Detail::text(table))
-    .with_field("column", Detail::text(column))
-    .with_field("reason", Detail::text("key_is_time_column"))
-}
-
-/// A column named as a time column that is part of its table's key
-/// (`_check_time_column`).
-pub(crate) fn time_is_key(table: &str, column: &str, field: &str) -> CoreError {
-    invalid(
-        Sentence::TimeIsKey,
-        "a column named as a time column is its table's primary key",
-        field,
-    )
-    .with_field("table", Detail::text(table))
-    .with_field("column", Detail::text(column))
-    .with_field("reason", Detail::text("time_is_key"))
 }
 
 /// A meaning a column's values cannot carry (`_check_supports_dtype`),
@@ -1241,8 +1278,9 @@ pub fn mark_keys(description: &mut SourceDescription) {
                 .filter(|k| table.columns.iter().any(|c| &c.name == *k))
                 // A time column that is one part of a key of several stays
                 // the table's time, and a part that cannot identify a row
-                // alone keeps its meaning (`composite-keys.md`, point 9).
-                .filter(|k| table.time_column.as_ref() != Some(*k))
+                // alone keeps its meaning (`composite-keys.md`, point 9); a
+                // key of one column that is also the time stays the key.
+                .filter(|k| table.primary_key.len() == 1 || table.time_column.as_ref() != Some(*k))
                 .filter(|k| {
                     table.primary_key.len() == 1
                         || table

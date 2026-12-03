@@ -456,8 +456,6 @@ def answer(case: Any) -> Answer:
             raise NoAnswer('meaning', f'{dtype} as {stype}')
     stype = question.stype
     target = question.target
-    if not question.windowed and question.filter == 'entity':
-        raise NoAnswer('static-filter', 'a window filter on a static target')
     if target in ('linked-static', 'parent-static'):
         read = 'd0' if target == 'linked-static' else 'countries'
         home, home_column = grown.entity.split('.')
@@ -489,7 +487,12 @@ def answer(case: Any) -> Answer:
             )
     if target == 'past':
         raise NoAnswer('past', 'the window ends at the prediction time')
-    if target in ('SUM', 'AVG', 'MIN', 'MAX') and stype != 'numerical':
+    # Numbers declared categorical are still numbers: their sum, mean and
+    # extremes are answered as a regression (Q7, owner, 2 Dec).
+    numbers = question.dtype in ('int', 'float', 'decimal')
+    if target in ('SUM', 'AVG', 'MIN', 'MAX') and not (
+        stype == 'numerical' or (stype == 'categorical' and numbers)
+    ):
         raise NoAnswer('aggregate', f'{target} of a {stype} column')
     if target in ('COUNT_DISTINCT', 'FIRST', 'LAST', 'static') and (
         stype not in PREDICTABLE
@@ -771,7 +774,9 @@ def label(case: Any, found: Answer, entity: Any, anchor: pd.Timestamp) -> Any:
             value = float(max(_exact(v) for v in column))
         else:
             edge = at.min() if aggregation == 'FIRST' else at.max()
-            tied = {_typed_label(question, v) for v in column[at == edge]}
+            # Typed as a static column's label is: the client reads the
+            # edge row's value as it reads a column of the entity's row.
+            tied = {_static_label(question, v) for v in column[at == edge]}
             return (
                 next(iter(tied)) if len(tied) == 1 else OneOf(frozenset(tied))
             )
@@ -864,18 +869,25 @@ def labelled(case: Any, found: Answer, anchor: pd.Timestamp) -> dict[Any, Any]:
 
 
 def no_context(case: Any, found: Answer, latest: pd.Timestamp) -> bool:
-    """Whether no entity has a label at any anchor up to `latest`, a day
-    apart, back to the first row's time: no example exists to learn
-    from, and the client must say so."""
+    """Whether no entity has a label at any anchor the client draws
+    context at: `latest`, the context anchor, and for a window each
+    anchor one window's length before the last, `latest - k * (end -
+    start)`, while it is not before the aggregated table's first time.
+    No example exists to learn from, and the client must say so."""
     first = times(case).min()
     if pd.isna(first):
         return True
+    question = case.question
+    if not question.windowed:
+        return not labelled(case, found, latest)
+    step = pd.Timedelta(days=question.end - question.start)
     anchor = latest
-    while anchor >= first - pd.Timedelta(days=case.question.end):
+    while True:
         if labelled(case, found, anchor):
             return False
-        anchor -= pd.Timedelta(days=1)
-    return True
+        anchor -= step
+        if anchor < first:
+            return True
 
 
 # --- typed equality ------------------------------------------------------------

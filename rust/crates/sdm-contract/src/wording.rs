@@ -542,12 +542,6 @@ pub fn template(sentence: Sentence) -> Template {
         S::KeyCannotIdentify => said(
             r#"column {column!r} holds {dtype!r}, which cannot identify a row, so it cannot be a primary key"#,
         ),
-        S::KeyIsTimeColumn => said(
-            r#"column {column!r} is already the time column of table {table!r}, so it cannot also be its primary key"#,
-        ),
-        S::TimeIsKey => said(
-            r#"column {column!r} is already the primary key of table {table!r}, so it cannot also be its time column"#,
-        ),
         S::MeaningNotCarried => {
             said(r#"column {column!r} holds {dtype!r}, which cannot mean {stype!r}"#)
         }
@@ -658,6 +652,12 @@ pub fn template(sentence: Sentence) -> Template {
         S::TimeColumnsTakenEarliest => grouped(
             r#"{table}.{column} was taken as the time column because its values start earliest of {among!l}. If another says when a row became true, name it: {advice:name_time_column(table, other)}. If none does, clear it: {advice:clear_time_column(table)}."#,
             Group::TimeColumnsGuessed,
+        ),
+        S::TimeThroughLink => said(
+            r#"table {table!r} has no column {written!r}, so its time is read through a link, as {path}: the column {column!r} of the {parent!r} row each of its rows leads up to. A row whose link is empty or names no row has no time."#,
+        ),
+        S::TimePathsSeveral => said(
+            r#"table {table!r} has no column {written!r}, and that names the time of more than one row its links lead up to: {paths!a}. Name one of them in time_columns."#,
         ),
         S::TimeColumnsTakenInsteadOf => grouped(
             r#"{table}.{column} was taken as the time column rather than {instead_of!l}, which truncates or casts it, since it says when a row happened more precisely. If a question should count by it, name it: {advice:name_time_column(table, other)}."#,
@@ -820,7 +820,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"candidates are the rows a ranking is over, and {host.query!r} does not rank anything. Ask it without candidates, or rank with "RANK TOP k", which is the question they are for"#,
         ),
         S::RankingStatistic => said(
-            r#"prediction_statistic applies only to a regression, and this question is a ranking, ordered by how likely each candidate is; ask it without prediction_statistic"#,
+            r#"{field} doesn't apply to ranking queries: a ranking is ordered by how likely each candidate is; ask it without {field}"#,
         ),
         S::RankingColumn => said(
             r#"a ranking is asked one candidate at a time, about what an entity reaches in a window, and this one ranks a column instead. Rank a LIST_DISTINCT over a foreign key."#,
@@ -829,9 +829,6 @@ pub fn template(sentence: Sentence) -> Template {
             r#"a ranking is over a set of candidates, and this model has no ranking task to choose them with, so they have to be named: {advice:name_candidates(column)}. One call is made per candidate."#,
         ),
         S::CandidatesEmpty => said(r#"candidates is empty, so there is nothing to rank"#),
-        S::TooManyCandidates => said(
-            r#"{candidates} candidates means {candidates} calls, one for each, because the model has no task that answers them together. That is past the {limit} this will do without being told to; ask about fewer, or {advice:raise_most_parts()} if the wait is what you want."#,
-        ),
         S::TooManySteps => said(
             r#"{steps} forecast steps means {steps} calls, one for each, because the model has no task that answers them together. That is past the {limit} this will do without being told to; ask about fewer, or {advice:raise_most_parts()} if the wait is what you want."#,
         ),
@@ -1294,6 +1291,18 @@ pub fn template(sentence: Sentence) -> Template {
         S::NoEntityPassedSeveral => said(
             r#"Failed to collect any context examples. The anchor time is not the reason: it is {anchor!t}, and {tables!j} hold data from {min_time!t} to {max_time!t}, which leaves room after it for the query's whole window. No entity passed {condition!r}, so there was nothing to sample: check that the values it compares against occur in the data, including their case."#,
         ),
+        S::NoLabel => said(
+            r#"Failed to collect any context examples: no entity drawn at the anchors had a label. The target has no value for an entity where an average, a minimum, a maximum, FIRST or LAST has none over a window that holds no row, or where the column it reads is null. Check that the rows the target reads, and its filter, occur in the data, or widen the window."#,
+        ),
+        S::NoLabelFiltered => said(
+            r#"Failed to collect any context examples: no entity passing {condition!r} at the anchors had a label. The target has no value for an entity where an average, a minimum, a maximum, FIRST or LAST has none over a window that holds no row, or where the column it reads is null. Check that the rows the target reads, and its filter, occur in the data, or widen the window."#,
+        ),
+        S::IndicesNoneListed => said(
+            r#"none of the {given:,} entities in indices is named in {clause}, so there is no entity to score: the list and indices both choose the entities to score. Pass indices the list names, or leave the list out."#,
+        ),
+        S::IndicesOutsideList => said(
+            r#"only {kept:,} of the {given:,} entities in indices are named in {clause}, so only those are scored; the other {dropped:,} are left out, among them {examples!a}."#,
+        ),
         S::AnchorTooLateSeveral => said(
             r#"Failed to collect any context examples. The anchor time is most likely the reason: it is {anchor!t}, and {tables!j} hold data from {min_time!t} to {max_time!t}. Context examples come from before the anchor and each needs the query's full window of data after it, so an anchor at or near the end of the range leaves none to draw from. Pass an earlier anchor_time, or shorten the window the query asks about."#,
         ),
@@ -1333,6 +1342,9 @@ pub fn template(sentence: Sentence) -> Template {
         ),
         S::ContextAfterAnchor => said(
             r#"Context anchor timestamp (got '{context_anchor!t}') is set to a later date than the prediction anchor timestamp (got '{anchor!t}'). Please make sure this is intended."#,
+        ),
+        S::TargetColumnAsNow => said(
+            r#"the target reads {columns!a} of table {table!r} beside a windowed aggregation, as each is now, at every example's anchor: a value that changed after an anchor is seen in that example's label. To read it as it was, keep it on the aggregated table's rows and filter on it inside the aggregation."#,
         ),
         S::ContextLeaks => said(
             r#"Aggregation for context examples at timestamp '{context_anchor!t}' will leak information from the prediction anchor timestamp '{anchor!t}'. Please make sure this is intended."#,

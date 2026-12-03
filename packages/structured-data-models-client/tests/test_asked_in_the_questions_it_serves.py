@@ -217,15 +217,21 @@ def test_a_repeated_candidate_is_asked_about_once():
     assert len(request.parts) == 2
 
 
-def test_too_many_parts_is_refused_before_the_waiting_starts():
-    """The cost of this is a call per part, and a caller should meet that as a
-    sentence rather than as a wait."""
+def test_a_ranking_over_more_candidates_than_most_parts_is_asked():
+    """A call per candidate is the cost of a ranking, and how many
+    candidates to rank is the caller's to choose: no number of them is
+    refused (`MOST_PARTS` bounds a forecast's steps only)."""
 
-    with pytest.raises(StructuredDataError) as refused:
-        built(RANK, indices=[1], candidates=list(range(500)))
+    from sdm_client import decompose
 
-    assert '500 candidates means 500 calls' in str(refused.value)
-    assert 'MOST_PARTS' in str(refused.value)
+    most = decompose.MOST_PARTS
+    decompose.MOST_PARTS = 3
+    try:
+        request = built(RANK, indices=[1], candidates=list(range(5)))
+    finally:
+        decompose.MOST_PARTS = most
+
+    assert len(request.parts) == 5
 
 
 def test_an_ordinary_query_is_not_split():

@@ -83,11 +83,9 @@
     }
   },
   "expect": {
-    "outcome": "refusal",
-    "stage": "materialize",
-    "error": "StructuredDataError",
-    "code": "INVALID_REQUEST"
+    "outcome": "success",
+    "stage": "materialize"
   },
-  "why": "A ranking over more candidates than MOST_PARTS (200), refused before anything is gathered",
+  "why": "A ranking over more candidates than MOST_PARTS (200), each candidate asked: how many calls to make is the caller's choice",
   "source": "Correctness case rank.most-parts using the shop fixture."
 }

@@ -300,5 +300,5 @@ change. The ones worth knowing:
 | more entities than one call scores, on a ranking or a forecast | each candidate or step is already a call, and batching one would send that many times as many; ask about fewer at a time |
 | an output this question cannot give | `rankings` on a regression, `explanation` on a client-assembled ranking |
 | `422 UNSUPPORTED_OUTPUT` | the client sent an output the deployment does not serve, such as `explanation` |
-| an aggregation the model does not answer | `COUNT_DISTINCT`, `FIRST`, `LAST`, or any aggregation of a category |
+| an aggregation the model does not answer | `SUM`, `AVG`, `MIN` or `MAX` of a category, or `COUNT_DISTINCT`, `FIRST` or `LAST` of free text or a time |
 | a link prediction with no candidates | no released model serves `temporal_link_prediction`, so `materialize()` refuses it before reading anything; rank with `RANK TOP k` and `candidates=` |
