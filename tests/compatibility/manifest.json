@@ -3910,7 +3910,7 @@
           "packages/structured-data-models-client/tests/test_frame_edits_core.py::test_frame_near_unique_key_keeps_observed_duplicate_count",
           "packages/structured-data-models-client/tests/test_frame_edits_core.py::test_frame_copy_and_pickle_preserve_origin_and_edit_isolation",
           "packages/structured-data-models-client/tests/test_frame_edits_core.py::test_adopted_frame_tables_retain_origin_and_relationship_rules",
-          "packages/structured-data-models-client/tests/test_frame_edits_core.py::test_frame_time_edit_preserves_key_exclusion_and_origin",
+          "packages/structured-data-models-client/tests/test_frame_edits_core.py::test_frame_time_edit_of_the_key_keeps_the_key_and_origin",
           "packages/structured-data-models-client/tests/test_frame_edits_core.py::test_manual_and_core_frame_table_adoption_use_shared_edits",
           "packages/structured-data-models-client/tests/test_standalone_schema_core.py::test_standalone_table_constructors_preserve_end_time_role",
           "packages/structured-data-models-client/tests/test_data_providers.py::test_a_lookup_asked_in_parts_is_answered_as_one"
@@ -6089,7 +6089,7 @@
       }
     }
   ],
-  "public_api_snapshot_sha256": "220623087765e781e2e59564b81bcceddfb46b91984a71239ab52bcd44dcd5e6",
+  "public_api_snapshot_sha256": "ddee36b0fc0127f76f02b08fb360ec190d8769e9c911bb376c43e03916fa61d8",
   "api_inventory": {
     "python": {
       "sdm_api.Endpoint": {
@@ -8484,6 +8484,24 @@
         ]
       },
       "sdm_client.provider.KeySet.columns": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Every request, filter, value type and derived relation is read into the public types and written back exactly as the core sent it, in both languages."
+          }
+        ]
+      },
+      "sdm_client.provider.KeySet.reader": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Every request, filter, value type and derived relation is read into the public types and written back exactly as the core sent it, in both languages."
+          }
+        ]
+      },
+      "sdm_client.provider.KeySet.schema": {
         "capability": "data-providers",
         "assertions": [
           {
