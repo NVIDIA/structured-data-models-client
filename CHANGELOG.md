@@ -48,6 +48,9 @@ these packages. The three Python distributions share one version.
   It is one `HasRows` per table on the route, each nested in the one before; a route that may spread an entity's rows over several rows on the way asks each table for one row, so the check may let more entities through than the query keeps, never fewer.
   A source of your own that declares `HasRows` is sent the nested form, which a source writing each nested filter as its own condition already answers.
   A sample the client draws in memory, for a source that declares no `sample_entities`, is no longer sent the check, which it cannot apply: it is drawn once over every anchor, as before the check existed, and the context report says nothing was filtered at the source.
+  An entity filter on a column of a table the entity's row reaches up its links, such as `customers.segment` for each order, and a static target read there, are sent the same way: the entity's row reaching a row that meets the condition, or holds a value, nested along the links.
+  A negated condition there is not sent, since an entity whose link is empty reads a null that meets it.
+  Where a source applies some kinds of filter and not others, the parts of an `AND` it applies are sent without the rest, where the whole was left out before.
   Labels are unchanged.
 - **A source of your own that declares `In` and `Compare` is read for the keys and times it is asked about.**
   Where a `Source` answers only `describe` and `scan`, the client answers a read of neighbours or a lookup in memory from a scan.

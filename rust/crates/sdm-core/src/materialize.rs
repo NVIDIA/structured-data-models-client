@@ -3765,14 +3765,18 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     } else {
         in_memory()
     };
-    for filter in pushdown::entity_filters(&asked, entity) {
-        // A static target read along a reference holds no column of the
-        // entity's table to ask a value of; the labels keep its examples
-        // with a value.
-        if matches!(&filter, Filter::NotNull { column } if entity.column(column).is_none()) {
-            continue;
-        }
-        if filter.taken_by(&taken) && !filters.contains(&filter) {
+    // A condition on a column of a table the entity's row reaches up its
+    // links, and a static target read there, are sent as checks along the
+    // links ([`pushdown::Reach`]).
+    let reach = pushdown::Reach {
+        graph: &graph,
+        plan: &plan,
+        values: &value_names,
+    };
+    for filter in pushdown::entity_filters(&asked, entity, &reach) {
+        if let Some(filter) = pushdown::kept(filter, &taken)
+            && !filters.contains(&filter)
+        {
             filters.push(filter);
         }
     }
