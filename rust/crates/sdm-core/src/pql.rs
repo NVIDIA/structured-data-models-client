@@ -511,7 +511,15 @@ fn per_candidate(validated: &parser::ValidatedQuery) -> Option<RankingPlan> {
             let Kind::Aggregation { target, .. } = &aggregation.borrow().kind else {
                 return None;
             };
-            let text = ast::to_string(target);
+            // The rows ranked may be chosen by a filter, whose condition
+            // each candidate's question keeps.
+            let (target, condition) = match &target.borrow().kind {
+                Kind::Filter { target, condition } => {
+                    (target.clone(), Some(ast::to_string(condition)))
+                }
+                _ => (target.clone(), None),
+            };
+            let text = ast::to_string(&target);
             // The table and the column ranked: the column node's own, held
             // apart; the text split at its first dot where the target
             // is no lone column, as the client splits it.
@@ -534,6 +542,7 @@ fn per_candidate(validated: &parser::ValidatedQuery) -> Option<RankingPlan> {
                 target: text,
                 table,
                 column,
+                condition,
                 window,
                 entity: format!("{} {}", query.for_each, ast::to_string(&query.entity_ast)),
             })

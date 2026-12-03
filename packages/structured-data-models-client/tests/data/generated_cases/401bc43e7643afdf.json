@@ -32,6 +32,1758 @@
  ],
  "context_anchor_time": "2024-03-01",
  "expected": {
+  "labels": [
+   {
+    "2023-12-02": [
+     [
+      {
+       "type": "str",
+       "value": "promos1"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos2"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos3"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos4"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos5"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos6"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-01-01": [
+     [
+      {
+       "type": "str",
+       "value": "promos1"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos2"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos3"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos4"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos5"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos6"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-01-31": [
+     [
+      {
+       "type": "str",
+       "value": "promos1"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos2"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos3"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos4"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos5"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos6"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "str",
+       "value": "promos1"
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos2"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos3"
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos4"
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos5"
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos6"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ]
+   },
+   {
+    "2023-12-02": [
+     [
+      {
+       "type": "str",
+       "value": "promos1"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos2"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos3"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos4"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos5"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos6"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-01-01": [
+     [
+      {
+       "type": "str",
+       "value": "promos1"
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos2"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos3"
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos4"
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos5"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos6"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-01-31": [
+     [
+      {
+       "type": "str",
+       "value": "promos1"
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos2"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos3"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos4"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos5"
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos6"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "str",
+       "value": "promos1"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos2"
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos3"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos4"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos5"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos6"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ]
+   },
+   {
+    "2023-12-02": [
+     [
+      {
+       "type": "str",
+       "value": "promos1"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos2"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos3"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos4"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos5"
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos6"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-01-01": [
+     [
+      {
+       "type": "str",
+       "value": "promos1"
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos2"
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos3"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos4"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos5"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos6"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-01-31": [
+     [
+      {
+       "type": "str",
+       "value": "promos1"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos2"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos3"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos4"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos5"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos6"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "str",
+       "value": "promos1"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos2"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos3"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos4"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos5"
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos6"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ]
+   },
+   {
+    "2023-12-02": [
+     [
+      {
+       "type": "str",
+       "value": "promos1"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos2"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos3"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos4"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos5"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos6"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-01-01": [
+     [
+      {
+       "type": "str",
+       "value": "promos1"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos2"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos3"
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos4"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos5"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos6"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-01-31": [
+     [
+      {
+       "type": "str",
+       "value": "promos1"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos2"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos3"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos4"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos5"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos6"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "str",
+       "value": "promos1"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos2"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos3"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos4"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos5"
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos6"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ]
+   },
+   {
+    "2023-12-02": [
+     [
+      {
+       "type": "str",
+       "value": "promos1"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos2"
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos3"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos4"
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos5"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos6"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-01-01": [
+     [
+      {
+       "type": "str",
+       "value": "promos1"
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos2"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos3"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos4"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos5"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos6"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-01-31": [
+     [
+      {
+       "type": "str",
+       "value": "promos1"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos2"
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos3"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos4"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos5"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos6"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "str",
+       "value": "promos1"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos2"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos3"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos4"
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos5"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos6"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ]
+   },
+   {
+    "2023-12-02": [
+     [
+      {
+       "type": "str",
+       "value": "promos1"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos2"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos3"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos4"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos5"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos6"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-01-01": [
+     [
+      {
+       "type": "str",
+       "value": "promos1"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos2"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos3"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos4"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos5"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos6"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-01-31": [
+     [
+      {
+       "type": "str",
+       "value": "promos1"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos2"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos3"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos4"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos5"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos6"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "str",
+       "value": "promos1"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos2"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos3"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos4"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos5"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos6"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ]
+   },
+   {
+    "2023-12-02": [
+     [
+      {
+       "type": "str",
+       "value": "promos1"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos2"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos3"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos4"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos5"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos6"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-01-01": [
+     [
+      {
+       "type": "str",
+       "value": "promos1"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos2"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos3"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos4"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos5"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos6"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-01-31": [
+     [
+      {
+       "type": "str",
+       "value": "promos1"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos2"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos3"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos4"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos5"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos6"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "str",
+       "value": "promos1"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos2"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos3"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos4"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos5"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "promos6"
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ]
+   }
+  ],
   "task": "ranking"
  },
  "indices": [
@@ -92,7 +1844,6 @@
    "q1_id"
   ]
  },
- "known": "a ranking whose LIST_DISTINCT holds a filter is refused: \"the rows to rank are chosen by a filter ... this cannot write\"",
  "links": [
   [
    "p1",

@@ -825,9 +825,6 @@ pub fn template(sentence: Sentence) -> Template {
         S::RankingColumn => said(
             r#"a ranking is asked one candidate at a time, about what an entity reaches in a window, and this one ranks a column instead. Rank a LIST_DISTINCT over a foreign key."#,
         ),
-        S::RankingFilter => said(
-            r#"the rows to rank are chosen by a filter, and each candidate is asked about with a filter of its own, so the two would have to be combined into one question this cannot write. Rank without the filter, or narrow the rows before building the schema."#,
-        ),
         S::CandidatesMissing => said(
             r#"a ranking is over a set of candidates, and this model has no ranking task to choose them with, so they have to be named: {advice:name_candidates(column)}. One call is made per candidate."#,
         ),

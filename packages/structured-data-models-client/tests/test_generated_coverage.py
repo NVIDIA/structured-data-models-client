@@ -129,14 +129,6 @@ KNOWN: list[Known] = [
     ),
     Known(
         lambda case: (
-            case.question.target == 'rank'
-            and case.question.filter not in ('none', 'entity')
-        ),
-        'a ranking whose LIST_DISTINCT holds a filter is refused: "the rows '
-        'to rank are chosen by a filter ... this cannot write"',
-    ),
-    Known(
-        lambda case: (
             case.question.target in ('SUM', 'AVG', 'MIN', 'MAX')
             and _numbers(case)
             and (

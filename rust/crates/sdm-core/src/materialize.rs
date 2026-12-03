@@ -696,14 +696,6 @@ fn target_shape(node: &PqlNode, entity: &str, plan: &Plan) -> Result<Shape, Core
         ..
     } = &node.kind
     {
-        // A list of the rows a chain of links, or a path walking a link
-        // down, reaches is not one this build gathers.
-        if plan
-            .path(column_table(target), entity)
-            .is_some_and(|p| p.len() > 1 || p.turns())
-        {
-            return Err(not_yet("list_target_along_a_chain"));
-        }
         let (column, filter) = match &target.kind {
             NodeKind::Filter { target, condition } => {
                 let column =
@@ -741,15 +733,6 @@ fn planned(plan: &Plan, table: &str, entity_table: &str) -> Result<JoinPath, Cor
     plan.path(table, entity_table)
         .cloned()
         .ok_or_else(|| invariant(Invariant::PathReachesEntity))
-}
-
-/// The table a target's column is of.
-fn column_table(node: &PqlNode) -> &str {
-    match &node.kind {
-        NodeKind::Column { column } => &column.table,
-        NodeKind::Filter { target, .. } => column_table(target),
-        _ => "",
-    }
 }
 
 /// A filter's column, which validation guarantees is one of `table`'s own.

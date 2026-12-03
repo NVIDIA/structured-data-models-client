@@ -9,6 +9,9 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **A ranking's filter, and a list or labels read along a chain of links, are answered.**
+  `LIST_DISTINCT(t.c WHERE <filter>, ...) RANK TOP k` was refused (`ranking_filter`); each candidate's question now keeps the filter, `COUNT(t.* WHERE (<filter>) AND t.c = <candidate>, ...) > 0`.
+  A list target, and labels alone (`labels()`), of rows reached along a chain of links or through a shared parent were refused as not built yet (`list_target_along_a_chain`, `labels_along_a_chain`); they are read along the route, as an aggregation's rows are.
 - **A column of a table the entity's row reaches up links is read on it.**
   `PREDICT customers.segment FOR EACH orders.order_id`, a column of the table a link of the entity's table points at, was refused as an implicit join (`PQL_MODEL_NO_IMPLICIT_JOIN`), and the entity filter could name such a column one link up only.
   Both now read the column of any table the entity's row reaches by links up within six links, along the route the schema chooses, one value for each entity; the target's column is kept out of what the model reads.

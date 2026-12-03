@@ -976,7 +976,6 @@ sentences! {
     CandidatesNotRanked = "candidates_not_ranked", E::InvalidRequest, rule "candidates_not_ranked";
     RankingStatistic = "ranking_statistic", E::InvalidRequest, rule "ranking_statistic";
     RankingColumn = "ranking_column", E::InvalidRequest, rule "ranking_column";
-    RankingFilter = "ranking_filter", E::InvalidRequest, rule "ranking_filter";
     CandidatesMissing = "candidates_missing", E::InvalidRequest, rule "candidates_missing";
     CandidatesEmpty = "candidates_empty", E::InvalidRequest, rule "candidates_empty";
     TooManyCandidates = "too_many_candidates", E::InvalidRequest, rule "too_many_parts";
