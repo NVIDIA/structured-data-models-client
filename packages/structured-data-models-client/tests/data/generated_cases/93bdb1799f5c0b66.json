@@ -3,16 +3,79 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
-  "code": "INVALID_REQUEST",
-  "one_of": [
-   "can only operate on integers and floats",
-   "categorical columns are not supported",
-   "ID columns are not supported",
-   "not intended to operate on foreign keys and ID-type columns",
-   "which cannot be predicted"
+  "labels": [
+   {
+    "2023-12-02": [
+     [
+      {
+       "type": "str",
+       "value": "Paris"
+      },
+      {
+       "type": "float",
+       "value": 39.0
+      }
+     ]
+    ],
+    "2024-01-01": [
+     [
+      {
+       "type": "str",
+       "value": "Paris"
+      },
+      {
+       "type": "float",
+       "value": 27.0
+      }
+     ]
+    ],
+    "2024-01-31": [
+     [
+      {
+       "type": "str",
+       "value": "Nice"
+      },
+      {
+       "type": "float",
+       "value": 38.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "Paris"
+      },
+      {
+       "type": "float",
+       "value": 38.0
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "str",
+       "value": "Nice"
+      },
+      {
+       "type": "float",
+       "value": 31.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "Paris"
+      },
+      {
+       "type": "float",
+       "value": 39.0
+      }
+     ]
+    ]
+   }
   ],
-  "refusal": "aggregate",
-  "says": []
+  "task": "regression"
  },
  "indices": [
   {
@@ -61,7 +124,6 @@
    "q1_id"
   ]
  },
- "known": "an aggregation of numbers declared categorical (SUM, AVG, MIN, MAX) or an ID (MIN, MAX) is answered as a regression, not refused as the declaration says",
  "links": [
   [
    "p1",

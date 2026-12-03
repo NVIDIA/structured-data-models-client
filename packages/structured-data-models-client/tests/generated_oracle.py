@@ -386,7 +386,12 @@ def answer(case: Any) -> Answer:
         raise NoAnswer('linked-target', 'd0.city is not the entity table')
     if target == 'past':
         raise NoAnswer('past', 'the window ends at the prediction time')
-    if target in ('SUM', 'AVG', 'MIN', 'MAX') and stype != 'numerical':
+    # Numbers declared categorical are still numbers: their sum, mean and
+    # extremes are answered as a regression (Q7, owner, 2 Dec).
+    numbers = question.dtype in ('int', 'float', 'decimal')
+    if target in ('SUM', 'AVG', 'MIN', 'MAX') and not (
+        stype == 'numerical' or (stype == 'categorical' and numbers)
+    ):
         raise NoAnswer('aggregate', f'{target} of a {stype} column')
     if target in ('COUNT_DISTINCT', 'FIRST', 'LAST', 'static') and (
         stype not in PREDICTABLE

@@ -125,19 +125,12 @@ KNOWN: list[Known] = [
     ),
     Known(
         lambda case: (
-            case.question.target in ('SUM', 'AVG', 'MIN', 'MAX')
+            case.question.target in ('MIN', 'MAX')
             and _numbers(case)
-            and (
-                case.question.stype == 'categorical'
-                or (
-                    case.question.stype == 'ID'
-                    and case.question.target in ('MIN', 'MAX')
-                )
-            )
+            and case.question.stype == 'ID'
         ),
-        'an aggregation of numbers declared categorical (SUM, AVG, MIN, MAX) '
-        'or an ID (MIN, MAX) is answered as a regression, not refused as the '
-        'declaration says',
+        'MIN or MAX of numbers declared an ID is answered as a regression, '
+        'as the reference answers it, not refused as the declaration says',
         refused=lambda reason: reason == 'aggregate',
     ),
 ]

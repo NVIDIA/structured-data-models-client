@@ -3,16 +3,299 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
-  "code": "INVALID_REQUEST",
-  "one_of": [
-   "can only operate on integers and floats",
-   "categorical columns are not supported",
-   "ID columns are not supported",
-   "not intended to operate on foreign keys and ID-type columns",
-   "which cannot be predicted"
+  "labels": [
+   {
+    "2023-12-02": [
+     [
+      {
+       "type": "int",
+       "value": 1
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 4
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "float",
+       "value": 53.0
+      }
+     ]
+    ],
+    "2024-01-01": [
+     [
+      {
+       "type": "int",
+       "value": 1
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "float",
+       "value": 1.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 4
+      },
+      {
+       "type": "float",
+       "value": 8.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "float",
+       "value": 38.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "float",
+       "value": -1.0
+      }
+     ]
+    ],
+    "2024-01-31": [
+     [
+      {
+       "type": "int",
+       "value": 1
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "float",
+       "value": 21.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "float",
+       "value": 48.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 4
+      },
+      {
+       "type": "float",
+       "value": 40.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "float",
+       "value": 102.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "float",
+       "value": 90.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "int",
+       "value": 1
+      },
+      {
+       "type": "float",
+       "value": 76.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "float",
+       "value": 72.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "float",
+       "value": 31.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 4
+      },
+      {
+       "type": "float",
+       "value": 42.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "float",
+       "value": 16.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "float",
+       "value": 70.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "float",
+       "value": 32.0
+      }
+     ]
+    ]
+   }
   ],
-  "refusal": "aggregate",
-  "says": []
+  "task": "regression"
  },
  "indices": [
   {
@@ -53,7 +336,6 @@
    "part"
   ]
  },
- "known": "an aggregation of numbers declared categorical (SUM, AVG, MIN, MAX) or an ID (MIN, MAX) is answered as a regression, not refused as the declaration says",
  "links": [
   [
    "facts",
