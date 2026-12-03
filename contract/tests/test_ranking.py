@@ -479,7 +479,10 @@ def test_unscored_and_duplicate_candidates_do_not_make_extra_calls() -> None:
     assert result['outcome'] == 'result'
     assert result['unscored'] == {'list': [{'int': '9'}]}
     assert len(result['calls']) == 2
-    assert result['notices'] == ['SDMWarning']
+    # Materializing warns that no context example reaches candidate 9
+    # (CANDIDATES_WITHOUT_POSITIVES); predict, that it is left unscored
+    # (CANDIDATES_UNSCORED).
+    assert result['notices'] == ['SDMWarning', 'SDMWarning']
     _assert_remaining_candidate_scores(result, [0, 1])
     for item in result['items']:
         assert {'int': '9'} not in item['prediction']['list']
