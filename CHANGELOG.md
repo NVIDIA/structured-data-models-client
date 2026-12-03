@@ -9,6 +9,10 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **Routes down, up and down again are followed.**
+  An aggregation reaching the entity's table only through a bridge and then down to a child of the table it links, such as sales to a promotion's notes, was refused for want of a route.
+  It is now followed, as the last kind of route, after two turns, and warned of as a route both ways.
+  Every pair of tables reached by another kind of route before follows the same route as before.
 - **A source of your own is read for the keys and times it is asked about.**
   Where a `Source` answers only `describe` and `scan`, the client answers a read of neighbours or a lookup in memory from a scan.
   That scan read the whole table; it now asks for the rows whose key is one the read is for (`KeyIn`, in parts at the source's keys per request) and, for a read over a window, the rows within the widest window, a day wider each way (`TimeRange`), the filters every source applies.

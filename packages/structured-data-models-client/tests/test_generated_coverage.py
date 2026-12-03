@@ -116,11 +116,6 @@ KNOWN: list[Known] = [
         'plan item: FIRST and LAST are refused as not supported',
     ),
     Known(
-        lambda case: case.grown.topology.reach == 'bridge-child',
-        'plan item (step 5): a route down, up and down again, through a '
-        'bridge to a child of the table it links, is never searched',
-    ),
-    Known(
         lambda case: (
             case.question.filter
             in ('linked-deep', 'linked-role', 'linked-down')

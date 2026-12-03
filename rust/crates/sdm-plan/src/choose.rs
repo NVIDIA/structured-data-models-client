@@ -3,16 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Which path an aggregation follows when its table reaches the other by
-//! more than one, chosen by these rules in order until one is left:
-//!
-//! 1. fewest links;
-//! 2. coverage: a path whose links hold a key on clearly fewer rows than
-//!    the best's, by [`CLEARLY`] or more, is left aside; a smaller
-//!    difference does not decide, so the choice does not flip as the data
-//!    changes a little;
-//! 3. fewest role links, a link whose column is not named as the key it
-//!    points to (`return_order_id` to `orders.order_id`);
-//! 4. the first by its link columns (`table.column`, in order), as text.
+//! more than one, chosen by the rules of [`crate::order`] in order until
+//! one is left: fewest links; coverage (OWNER DECISION D1); fewest role
+//! links; the first by its link columns, as text.
 //!
 //! The planner orders the paths by rules 1, 3 and 4, which need no data,
 //! and the plan holds the first. Coverage is the core's to read, once per
@@ -35,55 +28,14 @@ use sdm_contract::names;
 use sdm_contract::plan::{Choice, Decision, JoinPath, Plan};
 use sdm_contract::{CoreWarning, Detail, Scalar, Sentence};
 
+use crate::order::{Rule, column_text, decide, shortest, up_links};
+
 fn count(n: usize) -> Detail {
     Detail::Scalar(Scalar::UInt64(u64::try_from(n).unwrap_or(u64::MAX)))
 }
 
-/// The difference in coverage, as a share of rows, that decides.
-const CLEARLY: f64 = 0.10;
-
 /// The most routes a warning lists; it counts the rest.
 const ROUTES_LISTED: usize = 10;
-
-/// The rule that left one route.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Rule {
-    FewestLinks,
-    Coverage,
-    PlainName,
-    Alphabetical,
-    /// There was one route, through a shared parent.
-    Only,
-}
-
-impl Rule {
-    fn code(self) -> &'static str {
-        match self {
-            Rule::FewestLinks => "fewest_links",
-            Rule::Coverage => "coverage",
-            Rule::PlainName => "plain_name",
-            Rule::Alphabetical => "alphabetical",
-            Rule::Only => "only",
-        }
-    }
-
-    fn said(self) -> &'static str {
-        match self {
-            Rule::FewestLinks => "it has the fewest links",
-            Rule::Coverage => {
-                "its links hold a key on clearly more rows than those of the other routes as short"
-            }
-            Rule::PlainName => {
-                "its link columns are named as the keys they point to, where those of the other \
-                 routes as short are not"
-            }
-            Rule::Alphabetical => {
-                "its link columns come first in alphabetical order among the routes as short"
-            }
-            Rule::Only => "it is the only route found",
-        }
-    }
-}
 
 /// The links whose share of rows holding a key decides a choice of `plan`:
 /// the links walked up of each choice's shortest paths, where more than
@@ -119,7 +71,7 @@ pub fn choose(plan: &mut Plan, shares: &[f64]) -> Vec<Decision> {
     };
     let mut decisions = Vec::new();
     for choice in &plan.choices {
-        let (chosen, rule) = decide(choice, &share_of);
+        let (chosen, rule) = decide(choice, Some(&share_of));
         decisions.push(Decision {
             validated: choice.paths[0].key(),
             chosen: chosen.clone(),
@@ -157,83 +109,6 @@ fn route_text(route: &JoinPath) -> String {
     }
     let columns: Vec<String> = route.links().map(column_text).collect();
     format!("{text} ({})", columns.join(", "))
-}
-
-/// A link's column, `table.column`, as a message names it.
-fn column_text(link: &GraphLink) -> String {
-    format!("{}.{}", link.child, link.child_columns.join(", "))
-}
-
-fn role_links(route: &JoinPath) -> usize {
-    route
-        .links()
-        .filter(|l| l.child_columns != l.parent_columns)
-        .count()
-}
-
-/// The links of `route` it walks up, which coverage is read over: a link
-/// walked down says nothing of how many rows reach the entity.
-fn up_links(route: &JoinPath) -> impl Iterator<Item = &GraphLink> {
-    route.steps.iter().filter(|s| s.up).map(|s| &s.link)
-}
-
-/// The routes of `choice` with the fewest links.
-fn shortest(choice: &Choice) -> Vec<&JoinPath> {
-    let fewest = choice
-        .paths
-        .iter()
-        .map(JoinPath::steps_len)
-        .min()
-        .unwrap_or(0);
-    choice
-        .paths
-        .iter()
-        .filter(|r| r.steps_len() == fewest)
-        .collect()
-}
-
-/// The route the rules leave of `choice`, and the rule that left it alone;
-/// `share` is each link's share of its table's rows that hold a key.
-fn decide<'c>(choice: &'c Choice, share: &dyn Fn(&GraphLink) -> f64) -> (&'c JoinPath, Rule) {
-    let mut left = shortest(choice);
-    if choice.paths.len() == 1 {
-        return (left[0], Rule::Only);
-    }
-    if left.len() == 1 {
-        return (left[0], Rule::FewestLinks);
-    }
-    // The share of the first table's rows that reach the entity, were each
-    // link's keys missing independently of the others'.
-    let covered = |route: &JoinPath| up_links(route).map(share).product::<f64>();
-    let best = left.iter().map(|r| covered(r)).fold(f64::MIN, f64::max);
-    left.retain(|r| best - covered(r) < CLEARLY);
-    if left.len() == 1 {
-        return (left[0], Rule::Coverage);
-    }
-    let fewest = left.iter().map(|r| role_links(r)).min().unwrap_or(0);
-    left.retain(|r| role_links(r) == fewest);
-    if left.len() == 1 {
-        return (left[0], Rule::PlainName);
-    }
-    // The validator ordered the routes by their link columns; a link of a
-    // key of several columns is ordered by its real columns, never by the
-    // hidden column it is folded into (`composite-keys.md`, point 10).
-    let folded = |route: &&JoinPath| {
-        route.links().any(|l| {
-            l.child_columns
-                .iter()
-                .any(|c| c.starts_with(names::FOLDED_PREFIX))
-        })
-    };
-    if left.iter().any(folded) {
-        left.sort_by_key(|route| {
-            route
-                .links()
-                .map(|l| names::shown(&column_text(l)))
-                .collect::<Vec<_>>()
-        });
-    }
-    (left[0], Rule::Alphabetical)
 }
 
 /// The warning of a choice among routes: the route followed, the rule that
@@ -422,7 +297,7 @@ mod tests {
                 ]),
             ],
         };
-        let (chosen, rule) = decide(&choice, &by(&[]));
+        let (chosen, rule) = decide(&choice, Some(&by(&[])));
         assert_eq!(rule, Rule::Alphabetical);
         assert_eq!(chosen.steps[0].link.child_columns[0], a);
     }
@@ -432,7 +307,10 @@ mod tests {
         let choice = choice();
         let (chosen, rule) = decide(
             &choice,
-            &by(&[("events.order_id", 0.5), ("events.a_order_id", 0.55)]),
+            Some(&by(&[
+                ("events.order_id", 0.5),
+                ("events.a_order_id", 0.55),
+            ])),
         );
         assert_eq!(rule, Rule::Coverage);
         // A role link, past the plain name and the first by name.
@@ -442,7 +320,7 @@ mod tests {
     #[test]
     fn a_small_difference_in_coverage_leaves_the_plain_name_to_decide() {
         let choice = choice();
-        let (chosen, rule) = decide(&choice, &by(&[("events.order_id", 0.95)]));
+        let (chosen, rule) = decide(&choice, Some(&by(&[("events.order_id", 0.95)])));
         assert_eq!(rule, Rule::PlainName);
         assert_eq!(chosen.steps[0].link.child_columns[0], "order_id");
     }
@@ -451,7 +329,7 @@ mod tests {
     fn two_role_links_alone_are_told_apart_by_name() {
         let mut choice = choice();
         choice.paths.remove(0);
-        let (chosen, rule) = decide(&choice, &by(&[]));
+        let (chosen, rule) = decide(&choice, Some(&by(&[])));
         assert_eq!(rule, Rule::Alphabetical);
         assert_eq!(chosen.steps[0].link.child_columns[0], "a_order_id");
     }
@@ -460,7 +338,7 @@ mod tests {
     fn one_shortest_route_is_the_fewest_links() {
         let mut choice = choice();
         choice.paths.drain(1..3);
-        let (chosen, rule) = decide(&choice, &by(&[]));
+        let (chosen, rule) = decide(&choice, Some(&by(&[])));
         assert_eq!(rule, Rule::FewestLinks);
         assert_eq!(chosen.len(), 2);
         assert_eq!(rule.code(), "fewest_links");
@@ -495,13 +373,13 @@ mod tests {
                 up(vec![link("orders.ship_to", "addresses.address_id")]),
             ],
         };
-        let (chosen, rule) = decide(&choice, &by(&[]));
+        let (chosen, rule) = decide(&choice, Some(&by(&[])));
         assert_eq!(chosen.steps[0].link.child_columns[0], "bill_to");
         let said = warning(&choice, chosen, rule);
         assert_eq!(said.sentence, Sentence::RouteChosen);
         assert_eq!(said.fields["last_link"], Detail::text("orders.ship_to"));
         // Chosen by coverage, the other is offered.
-        let (chosen, rule) = decide(&choice, &by(&[("orders.bill_to", 0.5)]));
+        let (chosen, rule) = decide(&choice, Some(&by(&[("orders.bill_to", 0.5)])));
         assert_eq!(rule, Rule::Coverage);
         let said = warning(&choice, chosen, rule);
         assert_eq!(said.fields["last_link"], Detail::text("orders.bill_to"));
@@ -519,7 +397,7 @@ mod tests {
                 up(vec![link("details.b_order_id", "orders.order_id"), ship]),
             ],
         };
-        let (chosen, rule) = decide(&choice, &by(&[]));
+        let (chosen, rule) = decide(&choice, Some(&by(&[])));
         assert_eq!(rule, Rule::Alphabetical);
         let said = warning(&choice, chosen, rule);
         assert_eq!(said.sentence, Sentence::RouteChosenSameLastLink);
@@ -561,7 +439,7 @@ mod tests {
     #[test]
     fn the_nearer_shared_parent_is_chosen_and_named_without_the_entity_link() {
         let choice = shared_choice();
-        let (chosen, rule) = decide(&choice, &by(&[]));
+        let (chosen, rule) = decide(&choice, Some(&by(&[])));
         assert_eq!(rule, Rule::FewestLinks);
         assert_eq!(chosen.shared_parent(), Some("customers"));
         let said = warning(&choice, chosen, rule);
@@ -585,7 +463,7 @@ mod tests {
     fn one_shared_parent_route_is_the_only_one() {
         let mut choice = shared_choice();
         choice.paths.truncate(1);
-        let (_, rule) = decide(&choice, &by(&[]));
+        let (_, rule) = decide(&choice, Some(&by(&[])));
         assert_eq!(rule, Rule::Only);
     }
 

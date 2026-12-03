@@ -15,6 +15,7 @@
 
 mod choose;
 mod entity;
+mod order;
 mod search;
 
 use std::cell::RefCell;

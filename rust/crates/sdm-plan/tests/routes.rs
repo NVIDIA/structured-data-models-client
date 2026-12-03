@@ -4,8 +4,9 @@
 
 //! The routes the planner finds between two tables, in the order the rules
 //! that need no data put them (`routes-in-any-direction.md`): up only
-//! first, then down, then one turn, then two; within a kind fewest steps,
-//! then fewest role links, then by link columns; never the schema's order.
+//! first, then down, then one turn, then two, then down, up and down;
+//! within a kind fewest steps, then fewest role links, then by link
+//! columns; never the schema's order.
 //! A named link is the last step of every route that reaches its table.
 
 use sdm_contract::graph::{GraphColumn, GraphLink, GraphTable, SchemaGraph, SchemaValueTable};
@@ -183,6 +184,43 @@ fn a_bridge_is_followed_down_then_up_either_way() {
         found(
             &["vsale_promotions.promotion_id ^sale_promotions.sale_id"],
             Followed::Unnamed
+        )
+    );
+}
+
+#[test]
+fn a_child_of_a_table_a_bridge_links_is_reached_down_up_and_down() {
+    let bridged = shape(
+        &[
+            ("sales", "sale_id", Some("at"), &["amount"]),
+            (
+                "sale_promotions",
+                "sp_id",
+                None,
+                &["sale_id", "promotion_id"],
+            ),
+            ("promotions", "promotion_id", None, &["name"]),
+            ("notes", "note_id", None, &["promotion_id"]),
+        ],
+        &[
+            "sale_promotions.sale_id->sales.sale_id",
+            "sale_promotions.promotion_id->promotions.promotion_id",
+            "notes.promotion_id->promotions.promotion_id",
+        ],
+    );
+    assert_eq!(
+        routes(&bridged, "notes.note_id", "sales"),
+        found(
+            &["vsale_promotions.sale_id ^sale_promotions.promotion_id vnotes.promotion_id"],
+            Followed::Unnamed
+        )
+    );
+    // Named as the entity, the child's link is followed last.
+    assert_eq!(
+        routes(&bridged, "notes.promotion_id", "sales"),
+        found(
+            &["vsale_promotions.sale_id ^sale_promotions.promotion_id"],
+            Followed::NotFollowed
         )
     );
 }

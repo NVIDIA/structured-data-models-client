@@ -12,6 +12,8 @@ use sdm_contract::graph::GraphLink;
 use sdm_contract::ops::ColumnRef;
 use sdm_contract::plan::JoinPath;
 
+use crate::order::{first_kind, kind};
+
 /// The most links a route of an aggregation follows: the client's hop
 /// limit (`num_hops` is at most 6), so a route is never longer than the
 /// graph a model is shown. A route ending with the link to a table of
@@ -188,14 +190,11 @@ impl View {
     }
 
     /// Every route by which the rows of `start` reach those of `goal`, of
-    /// the first kind that has one ([`RouteKind`]), in the order the rules
-    /// that need no data choose among them: fewest links; then fewest role
-    /// links, a link whose column is not named as the key it points to
-    /// (`return_order_id` to `orders.order_id`); then by the columns its
-    /// links follow (`table.column`, in the route's order from `start`),
-    /// and their directions, compared as text. Never in the order the
-    /// schema gives the links. What a run reads of the data may choose
-    /// among the shortest first.
+    /// the first kind that has one ([`crate::order::RouteKind`]), in the
+    /// order the rules that need no data choose among them
+    /// ([`crate::order::order_key`]). Never in the order the schema gives
+    /// the links. What a run reads of the data may choose among the
+    /// shortest first.
     pub fn routes(&self, start: &str, goal: &str) -> Vec<JoinPath> {
         let most = MOST_LINKS + usize::from(self.values.contains(goal));
         let links = self.links(start, goal);
@@ -245,33 +244,24 @@ impl View {
                 .filter(|r| !passed(start, r).contains(goal))
                 .collect()
         };
-        if prefixes.is_empty() {
-            return (self.routes(start, goal), Followed::NotFollowed);
-        }
-        let routes = prefixes
+        // A route to `T` that, with `L` after it, is of no kind (down, up,
+        // down, then up) is no route through `L`.
+        let routes: Vec<JoinPath> = prefixes
             .into_iter()
             .map(|mut links| {
                 links.push(link.clone());
                 self.path(start, goal, &links)
             })
+            .filter(|path| kind(path).is_some())
             .collect();
+        if routes.is_empty() {
+            return (self.routes(start, goal), Followed::NotFollowed);
+        }
         (first_kind(routes), Followed::Named)
     }
 }
 
 pub(crate) use sdm_contract::plan::Followed;
-
-/// The kind of a route, by the directions its links are walked from the
-/// aggregated table, searched in this order: up only; down only; one turn
-/// (up then down, meeting at a shared parent; or down then up, through a
-/// bridge); two turns (up, down, up).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum RouteKind {
-    Up,
-    Down,
-    OneTurn,
-    TwoTurns,
-}
 
 /// The path of `links` walked from `start` to `goal`, the tables of values
 /// among the tables it reaches named by `values`.
@@ -283,26 +273,6 @@ fn path(start: &str, goal: &str, links: &[Link], values: &BTreeSet<String>) -> J
     JoinPath::new(start, goal, graph_links, directions(start, links), &|t| {
         values.contains(t)
     })
-}
-
-/// The kind of `path`; none for a shape no kind holds. A pass through a
-/// table of values, up into it and straight down out of it, is one step
-/// up, as the link to a repeated column it stands for is one link
-/// (`routes-in-any-direction.md`, point 2).
-fn kind(path: &JoinPath) -> Option<RouteKind> {
-    let mut runs: Vec<bool> = Vec::new();
-    for up in path.step_directions() {
-        if runs.last() != Some(&up) {
-            runs.push(up);
-        }
-    }
-    match runs.as_slice() {
-        [] | [true] => Some(RouteKind::Up),
-        [false] => Some(RouteKind::Down),
-        [true, false] | [false, true] => Some(RouteKind::OneTurn),
-        [true, false, true] => Some(RouteKind::TwoTurns),
-        _ => None,
-    }
 }
 
 /// The tables `links`, walked from `start`, pass before the one they end
@@ -341,8 +311,8 @@ fn directions(start: &str, links: &[Link]) -> Vec<bool> {
 
 /// Every route of `links` from `start` to `goal`, as its links in the
 /// order walked, each walked up or down, no table twice, at most `most`
-/// steps long, of a shape a [`RouteKind`] holds. A link from `start` to itself is a route of its own where
-/// `start` is `goal`.
+/// steps long, of a shape a [`crate::order::RouteKind`] holds. A link
+/// from `start` to itself is a route of its own where `start` is `goal`.
 fn walks(
     links: &[Link],
     start: &str,
@@ -414,37 +384,4 @@ fn walks(
     };
     search.walk(start);
     search.found
-}
-
-/// The routes of the first kind any of `routes` is, in the order the rules
-/// that need no data choose among them.
-fn first_kind(routes: Vec<JoinPath>) -> Vec<JoinPath> {
-    let Some(first) = routes.iter().filter_map(kind).min() else {
-        return Vec::new();
-    };
-    let mut found: Vec<JoinPath> = routes
-        .into_iter()
-        .filter(|r| kind(r) == Some(first))
-        .collect();
-    found.sort_by_cached_key(|route| {
-        let steps: Vec<(String, bool)> = route
-            .steps
-            .iter()
-            .map(|s| {
-                let column = s.link.child_columns.join(",");
-                (format!("{}.{column}", s.link.child), !s.up)
-            })
-            .collect();
-        (route.steps_len(), role_links(route), steps)
-    });
-    found
-}
-
-/// How many links of `route` are role links: a column not named as the
-/// key it points to.
-fn role_links(route: &JoinPath) -> usize {
-    route
-        .links()
-        .filter(|l| l.child_columns != l.parent_columns)
-        .count()
 }
