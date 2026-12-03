@@ -3,9 +3,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The routes an aggregation's rows follow to the table they are
-//! aggregated for, which the caller finds (`routes-in-any-direction.md`):
-//! the validator asks for the one an aggregation takes and refuses an
-//! aggregation that has none, but never searches the schema itself.
+//! aggregated for, and those a column of another table is read along,
+//! which the caller finds (`routes-in-any-direction.md`,
+//! `data-model-design.md`, 2.5): the validator asks for the one an
+//! aggregation takes or a column is read along and refuses where there
+//! is none, but never searches the schema itself.
 
 use crate::schema::Link;
 
@@ -24,6 +26,19 @@ pub enum Followed {
     NotFollowed,
 }
 
+/// How a column of another table is reached from the table it is read
+/// on, by the path the caller chooses (`data-model-design.md`, 2.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reached {
+    /// Up links alone: one value for each row.
+    Read,
+    /// A link down, a turn, or a table of values on the way: a condition
+    /// on it holds where some row reached meets it.
+    Exists,
+    /// No path within the links a query follows.
+    Missing,
+}
+
 /// The routes between a query's tables, as the caller finds them.
 pub trait Routes {
     /// The last link of the route an aggregation of `start` follows to
@@ -38,4 +53,7 @@ pub trait Routes {
 
     /// The most links a route follows, which a refusal names.
     fn most_links(&self) -> usize;
+
+    /// How a column of `table` is reached from the rows of `home`.
+    fn reference(&self, home: &str, table: &str) -> Reached;
 }

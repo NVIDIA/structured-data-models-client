@@ -152,15 +152,19 @@ def test_a_forecast_keeps_the_filter_its_aggregation_had():
         assert 'buys.channel="web"' in (part.query or '').replace(' ', '')
 
 
-def test_a_ranking_over_filtered_rows_is_refused_rather_than_widened():
-    """Two filters would have to become one, and a rewrite that dropped
-    either would answer a different question without saying so."""
-    with pytest.raises(StructuredDataError, match='chosen by a filter'):
-        PredictiveQuery(
-            'PREDICT LIST_DISTINCT(buys.iid WHERE buys.channel="web", 0, 30, '
-            'days) RANK TOP 2 FOR EACH users.uid',
-            shop(),
-        ).materialize(indices=[1], candidates=[10, 11])
+def test_a_ranking_over_filtered_rows_keeps_the_filter_in_each_question():
+    """Each candidate's question keeps the rows the filter chose: a rewrite
+    that dropped it would answer a different question without saying so."""
+    parts = parts_of_query(
+        'PREDICT LIST_DISTINCT(buys.iid WHERE buys.channel="web", 0, 30, '
+        'days) RANK TOP 2 FOR EACH users.uid',
+        indices=[1],
+        candidates=[10, 11],
+    )
+    assert len(parts) == 2
+    for part in parts:
+        query = (part.query or '').replace(' ', '')
+        assert '(buys.channel="web")AND' in query, part.query
 
 
 def test_ranking_a_column_that_points_nowhere_never_reaches_the_rewrite():

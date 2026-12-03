@@ -37,8 +37,66 @@ impl SharedWarning {
 /// several made to follow the path the planner's rules choose, `plan` made
 /// to hold it, and a warning for each such choice: given here for a path
 /// going only upward, and handed back for one through a shared parent, to
-/// be given once the labels are read.
+/// be given once the labels are read. Then the warnings of the columns
+/// the query reads of other tables ([`sdm_plan::reference_warnings`]).
 pub(super) async fn choose(
+    asker: &Asker,
+    frames: Option<&FrameGraph>,
+    graph: &Graph,
+    asked: &mut Asked,
+    plan: &mut Plan,
+) -> Result<Vec<SharedWarning>, CoreError> {
+    let shared = chosen(asker, frames, graph, asked, plan).await?;
+    for warning in sdm_plan::reference_warnings(plan) {
+        asker.warn(warning);
+    }
+    for warning in read_as_now(asked, plan) {
+        asker.warn(warning);
+    }
+    Ok(shared)
+}
+
+/// The warning of each column of another table the entity filter or the
+/// assumption reads on the entity's row, in the order of the plan's
+/// references: read as the row it reaches is now, whatever the anchor
+/// (OWNER DECISION D4, `data-model-design.md`, 2.5).
+fn read_as_now(asked: &Asked, plan: &Plan) -> Vec<CoreWarning> {
+    let mut read = BTreeSet::new();
+    for shape in &asked.choosing {
+        shape.entity_columns(&mut read);
+    }
+    let indices: BTreeSet<usize> = read
+        .iter()
+        .filter_map(|name| match names::decode(name) {
+            Some(names::Hidden::Reference { index, .. }) => Some(index),
+            _ => None,
+        })
+        .collect();
+    indices
+        .into_iter()
+        .filter_map(|index| plan.references.get(index))
+        .map(|reference| {
+            let table = names::shown_table(&reference.table);
+            let column = reference
+                .columns
+                .iter()
+                .map(|c| format!("{table}.{c}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            CoreWarning::new(
+                Sentence::ReferenceReadAsNow,
+                "a filter on the entity reads a column of another table as it is now",
+            )
+            .with_fields([
+                ("home", Detail::text(names::shown_table(&reference.home))),
+                ("table", Detail::text(&table)),
+                ("column", Detail::text(&column)),
+            ])
+        })
+        .collect()
+}
+
+async fn chosen(
     asker: &Asker,
     frames: Option<&FrameGraph>,
     graph: &Graph,
@@ -51,6 +109,17 @@ pub(super) async fn choose(
     }
     let shares = coverage(asker, frames, graph, &sdm_plan::counts_needed(plan)).await?;
     for decision in sdm_plan::choose(plan, &shares) {
+        // A column read on the aggregated rows of the table the
+        // aggregation reaches follows the path it follows, where it is
+        // read the same way along it.
+        for reference in &mut plan.references {
+            if reference.home == decision.chosen.start
+                && reference.table == decision.chosen.goal
+                && sdm_contract::plan::Use::of(&decision.chosen) == reference.uses
+            {
+                reference.path = decision.chosen.clone();
+            }
+        }
         let mut windows = Vec::new();
         asked.target.windowed_mut(&mut windows);
         for shape in &mut asked.choosing {

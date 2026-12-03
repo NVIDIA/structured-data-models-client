@@ -275,17 +275,8 @@ pub(crate) async fn extract(
     }
     let mut windows = Vec::new();
     asked.target.windowed(&mut windows);
-    // The labels alone are not gathered along a chain of links, or through
-    // a shared parent, yet.
-    if asked
-        .every_windowed()
-        .iter()
-        .any(|w| w.path.len() > 1 || w.path.turns())
-    {
-        return Err(not_yet("labels_along_a_chain"));
-    }
-    let target_fetches = fetches(&graph, &asked.entity_table, &windows)?;
-    let all_fetches = fetches(&graph, &asked.entity_table, &asked.every_windowed())?;
+    let target_fetches = fetches(&graph, &asked.entity_table, &windows, &plan)?;
+    let all_fetches = fetches(&graph, &asked.entity_table, &asked.every_windowed(), &plan)?;
     let bounded: Vec<&Table> = if target_fetches.is_empty() {
         graph
             .tables
@@ -361,6 +352,10 @@ pub(crate) async fn extract(
     for shape in &asked.choosing {
         shape.entity_columns(&mut columns);
     }
+    // The columns of other tables the target and the entity filter read on
+    // the entity's row, each read along its reference's path for the rows
+    // drawn, from the entity's column the path starts from.
+    let entity_reads = super::extensions(&graph, &plan, &mut columns)?;
     let columns = entity.ordered(&columns);
     let explicit = if validation.steps.is_some() {
         selected_ids
@@ -415,6 +410,7 @@ pub(crate) async fn extract(
             )?,
         )?
     };
+    let sampled = super::extended(asker, &times, &entity_reads, sampled).await?;
     if sampled.num_rows() == 0 {
         return Err(invalid_option("query", "no eligible entity exists"));
     }

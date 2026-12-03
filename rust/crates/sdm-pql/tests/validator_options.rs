@@ -7,7 +7,7 @@ use sdm_pql::dates::Reader;
 use sdm_pql::schema::{Column, ColumnKey, Link, SchemaDefinition, TableDefinition};
 use sdm_pql::types::{Dtype, Stype};
 use sdm_pql::validator::predictive_query::PredictiveQueryValidator;
-use sdm_pql::{Followed, Routes};
+use sdm_pql::{Followed, Reached, Routes};
 use sdm_pql::{Mode, Permits, parse};
 
 fn schema() -> SchemaDefinition {
@@ -130,6 +130,13 @@ impl Routes for OneLink<'_> {
 
     fn most_links(&self) -> usize {
         1
+    }
+
+    fn reference(&self, home: &str, table: &str) -> Reached {
+        match self.first(home, table) {
+            (Some(_), _) => Reached::Read,
+            (None, _) => Reached::Missing,
+        }
     }
 }
 

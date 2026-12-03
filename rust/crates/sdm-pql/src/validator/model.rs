@@ -140,9 +140,6 @@ impl ModelValidator<'_> {
             .chain(query.whatif_ast.clone())
             .collect();
         for part in &parts {
-            response = response.merge(self.find_disabled_joins(part));
-        }
-        for part in &parts {
             response = response.merge(self.find_disabled_ops(part));
         }
         response = response.merge(self.find_disabled_aggrs(&query.entity_ast, false, false));
@@ -215,55 +212,6 @@ impl ModelValidator<'_> {
                 ),
                 codes::MODEL_ENTITY_IDS_WITH_FOR_EACH,
             ));
-        }
-        response
-    }
-
-    fn find_disabled_joins(&self, node: &NodeRef) -> ValidationResponse {
-        self.joins_outside_filters(node, false)
-    }
-
-    /// The columns of another table a query names through a link, refused
-    /// outside an aggregation's filter. Inside one, `WHERE products.color =
-    /// 'Red'` on the aggregated rows' parent is answered: the client reads
-    /// the parent's column for each row (owner, 1 Dec: refuse only where no
-    /// answer exists).
-    fn joins_outside_filters(&self, node: &NodeRef, in_filter: bool) -> ValidationResponse {
-        let mut response = ValidationResponse::default();
-        if let Kind::Aggregation { target, .. } = &node.borrow().kind
-            && let Kind::Filter {
-                target: column,
-                condition,
-            } = &target.borrow().kind
-        {
-            response = response.merge(self.joins_outside_filters(column, in_filter));
-            return response.merge(self.joins_outside_filters(condition, true));
-        }
-        if let Kind::Join {
-            rhs_target,
-            lhs_key,
-            rhs_key,
-        } = &node.borrow().kind
-            && ast::is_column(rhs_target)
-            && !in_filter
-            && !self.permits.implicit_joins
-        {
-            response.errors.push(ValidationError::new(
-                "Unsupported implicit join",
-                format!(
-                    "{}: Static references to columns from other tables that implicitly contain \
-                     a foreign key to primary key connection are not supported in foundation \
-                     model queries. Your query implicitly requires a join {lhs_key} -> \
-                     {rhs_key}. Please remove the reference to table {} and retry.",
-                    loc_start(node),
-                    rhs_key.table_name
-                ),
-                codes::MODEL_NO_IMPLICIT_JOIN,
-                span(node),
-            ));
-        }
-        for child in ast::children(node) {
-            response = response.merge(self.joins_outside_filters(&child, in_filter));
         }
         response
     }

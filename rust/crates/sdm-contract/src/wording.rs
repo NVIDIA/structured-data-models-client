@@ -825,9 +825,6 @@ pub fn template(sentence: Sentence) -> Template {
         S::RankingColumn => said(
             r#"a ranking is asked one candidate at a time, about what an entity reaches in a window, and this one ranks a column instead. Rank a LIST_DISTINCT over a foreign key."#,
         ),
-        S::RankingFilter => said(
-            r#"the rows to rank are chosen by a filter, and each candidate is asked about with a filter of its own, so the two would have to be combined into one question this cannot write. Rank without the filter, or narrow the rows before building the schema."#,
-        ),
         S::CandidatesMissing => said(
             r#"a ranking is over a set of candidates, and this model has no ranking task to choose them with, so they have to be named: {advice:name_candidates(column)}. One call is made per candidate."#,
         ),
@@ -1222,6 +1219,15 @@ pub fn template(sentence: Sentence) -> Template {
         S::RouteLinkNotFollowed => said(
             r#"The entity names the link {link}, from table '{linking}' to table '{entity}', and table '{aggregated}' reaches no row of '{linking}' by a route of foreign keys, so the link is not followed: the labels follow a route from '{aggregated}' to '{entity}', as for FOR EACH {entity}.{key}."#,
         ),
+        S::ReferenceRouteChosen => said(
+            r#"Table '{home}' reaches table '{table}' by more than one route of foreign keys, and {column} is read along {chosen}, since {decided_by}. Routes found: {routes!R}. To read it along another route, leave the links it should not follow out of the schema for this request."#,
+        ),
+        S::ReferenceRouteChosenMany => said(
+            r#"Table '{home}' reaches table '{table}' by more than one route of foreign keys, and {column} is read along {chosen}, since {decided_by}. Routes found: {routes!R}; and {more:,} more. To read it along another route, leave the links it should not follow out of the schema for this request."#,
+        ),
+        S::ReferenceReadAsNow => said(
+            r#"{column} is read on each '{home}' row as the '{table}' row it reaches is now, whatever the anchor time, so a value changed after it is seen. To read the value as it was, keep it on '{home}' itself."#,
+        ),
         S::CompositeLinksRead => said(
             r#"Read {links!a} as link(s) between keys of several columns. A query follows each through all of its columns together; the schema's relationships list links of one column only, so these are not among them."#,
         ),
@@ -1360,6 +1366,9 @@ pub fn template(sentence: Sentence) -> Template {
         ),
         S::FilterChoseExamples => said(
             r#"the entity filter {condition!r} selects the labelled examples the model learns from, and does not narrow the {entities} rows named for scoring. Those are scored as given, whether or not they satisfy it. Pass only indices that satisfy the condition if that is what you meant."#,
+        ),
+        S::FilterReadAsCount => said(
+            r#"Table '{table}' can hold many rows for each '{home}', so the entity filter condition {condition} holds for an entity where some such row, up to the anchor time, meets it, as {counted} does."#,
         ),
         S::ContextAnswersWindowed => said(
             r#"{examples} of the rows sampled as context are the rows being scored, at the same moment, carrying the value being asked for. Rows that carry the answer to the question being asked are not sent as context, so these do not go into it."#,

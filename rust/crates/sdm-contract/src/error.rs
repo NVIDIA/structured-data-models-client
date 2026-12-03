@@ -976,7 +976,6 @@ sentences! {
     CandidatesNotRanked = "candidates_not_ranked", E::InvalidRequest, rule "candidates_not_ranked";
     RankingStatistic = "ranking_statistic", E::InvalidRequest, rule "ranking_statistic";
     RankingColumn = "ranking_column", E::InvalidRequest, rule "ranking_column";
-    RankingFilter = "ranking_filter", E::InvalidRequest, rule "ranking_filter";
     CandidatesMissing = "candidates_missing", E::InvalidRequest, rule "candidates_missing";
     CandidatesEmpty = "candidates_empty", E::InvalidRequest, rule "candidates_empty";
     TooManyCandidates = "too_many_candidates", E::InvalidRequest, rule "too_many_parts";
@@ -1124,6 +1123,9 @@ sentences! {
     RouteChosenSameLastLinkMany = "route_chosen_same_last_link_many", W::RouteChosen;
     RouteLinkNotUsed = "route_link_not_used", W::RouteChosen;
     RouteLinkNotFollowed = "route_link_not_followed", W::RouteChosen;
+    ReferenceRouteChosen = "reference_route_chosen", W::RouteChosen;
+    ReferenceRouteChosenMany = "reference_route_chosen_many", W::RouteChosen;
+    ReferenceReadAsNow = "reference_read_as_now", W::RouteChosen;
     CompositeLinksRead = "composite_links_read", W::CompositeLinks;
     CompositeLinkWhole = "composite_link_whole", W::CompositeLinks;
     CompositeLinkTypes = "composite_link_types", W::CompositeLinks;
@@ -1169,6 +1171,7 @@ sentences! {
     TablesUnreachedSeveral = "tables_unreached_several", W::TablesUnreached;
     ColumnsUnreadSeveral = "columns_unread_several", W::ColumnsUnread;
     FilterChoseExamples = "filter_chose_examples", W::FilterChoseExamples;
+    FilterReadAsCount = "filter_read_as_count", W::FilterChoseExamples;
     ContextAnswersWindowed = "context_answers_windowed", W::ContextAnswers;
     ContextAnswersStatic = "context_answers_static", W::ContextAnswers;
     NullKeysLeftOut = "null_keys_left_out", W::NullKeysLeftOut;

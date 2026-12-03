@@ -9,6 +9,33 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **An entity filter on a column many rows hold for each entity means some such row.**
+  `FOR EACH customers.customer_id WHERE orders.status = 'paid'` was refused (`PQL_JOIN_EVENT_COLUMN_IN_ENTITY_FILTER`): an order is one of many for its customer.
+  It now holds for a customer some of whose orders up to the example's anchor time is paid, as `COUNT(orders.* WHERE orders.status = 'paid', -INF, 0, days) > 0` does, and the client warns with `FILTER_CHOSE_EXAMPLES` (`filter_read_as_count`), naming that count.
+  Contract 87 adds the warning.
+  Where the query's target has no window, or the table has no time column, the filter is refused as before.
+- **A ranking's filter, and a list or labels read along a chain of links, are answered.**
+  `LIST_DISTINCT(t.c WHERE <filter>, ...) RANK TOP k` was refused (`ranking_filter`); each candidate's question now keeps the filter, `COUNT(t.* WHERE (<filter>) AND t.c = <candidate>, ...) > 0`.
+  A list target, and labels alone (`labels()`), of rows reached along a chain of links or through a shared parent were refused as not built yet (`list_target_along_a_chain`, `labels_along_a_chain`); they are read along the route, as an aggregation's rows are.
+- **A column of a table the entity's row reaches up links is read on it.**
+  `PREDICT customers.segment FOR EACH orders.order_id`, a column of the table a link of the entity's table points at, was refused as an implicit join (`PQL_MODEL_NO_IMPLICIT_JOIN`), and the entity filter could name such a column one link up only.
+  Both now read the column of any table the entity's row reaches by links up within six links, along the route the schema chooses, one value for each entity; the target's column is kept out of what the model reads.
+  The column is read as its row is now, whatever the anchor time; the client warns of it in the entity filter and `ASSUMING` with `ROUTE_CHOSEN` (`reference_read_as_now`).
+  A table reached by two links of one length, such as `orders.buyer` and `orders.seller` into `users`, is read along the one the schema chooses and warned of (`reference_route_chosen`), where it was refused as `PQL_JOIN_AMBIGUOUS_FOREIGN_KEY`; that code and `PQL_MODEL_NO_IMPLICIT_JOIN` are gone.
+  A column many rows hold for one entity is refused as before.
+- **An aggregation's filter reads a column of any table its rows reach up links.**
+  `WHERE` inside an aggregation could name a column of a table one link up from the aggregated rows, and nothing further.
+  It now names a column of any table the rows reach by links up within six links, such as `WHERE regions.name = 'EU'` on sales through their stores, along the route chosen by the schema alone: the fewest links, then the fewest role links, then the link columns in order.
+  Each row reads one value, as a filter one link up did; one whose link on the way is null or names no row is not kept.
+  Where more than one route up reaches the table, such as two links from sales into one table, the client warns with `ROUTE_CHOSEN` (`reference_route_chosen`), naming the route read and every route found; a filter one link up that is also reached by a longer route up now gives this warning too, and its labels are unchanged.
+  A table reached only down a link, where one row may reach many, is refused as before.
+  A filter whose table no route reaches is refused as `PQL_JOIN_MISSING_FOREIGN_KEY`, now worded as no route of foreign keys within six links.
+  Each column is read with one request for each link, as before, on every source, sources of your own that answer only scans included.
+  Contract 87 adds the warning.
+- **Routes down, up and down again are followed.**
+  An aggregation reaching the entity's table only through a bridge and then down to a child of the table it links, such as sales to a promotion's notes, was refused for want of a route.
+  It is now followed, as the last kind of route, after two turns, and warned of as a route both ways.
+  Every pair of tables reached by another kind of route before follows the same route as before.
 - **A source of your own that declares `In` and `Compare` is read for the keys and times it is asked about.**
   Where a `Source` answers only `describe` and `scan`, the client answers a read of neighbours or a lookup in memory from a scan.
   That scan read the whole table; for a source declaring the `In` value filter, it now asks for the rows whose key is one the read is for (`KeyIn`, in parts at the source's keys per request) and, for a source declaring `Compare` and a read over a window, the rows within the widest window, a day wider each way (`TimeRange`).

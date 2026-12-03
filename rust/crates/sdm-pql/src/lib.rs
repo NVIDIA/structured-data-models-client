@@ -45,5 +45,5 @@ pub use api::{
 pub use profiles::{Mode, Permits};
 pub use query::{ParsedQuery, ValidatedQuery};
 pub use response::{Span, ValidationError, ValidationResponse, ValidationWarning};
-pub use routes::{Followed, Routes};
+pub use routes::{Followed, Reached, Routes};
 pub use schema::SchemaDefinition;

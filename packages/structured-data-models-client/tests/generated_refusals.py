@@ -114,11 +114,21 @@ REGISTER: list[Refusal] = [
         remedy='Aggregate the other table inside a window, or filter on it.',
         says=(),
         one_of=(
-            'is not reachable through a foreign key',
-            'a query follows one foreign key rather than a path',
-            'There is no foreign key from table',
+            'we have found multiple',
+            'by no route of foreign keys within',
         ),
         approved='2026-12-02',
+    ),
+    Refusal(
+        reason='event-column',
+        sentence='unresolved',
+        why='The entity filter compares one value for each entity; a column '
+        'of a table many of whose rows one entity reaches has no one value.',
+        remedy='Move the condition inside an aggregation, such as '
+        'COUNT(t.* WHERE ..., -INF, 0, days) > 0.',
+        says=('Move this condition inside an aggregation',),
+        one_of=(),
+        approved='2026-12-03',
     ),
 ]
 

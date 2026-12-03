@@ -92,14 +92,6 @@ pub(crate) async fn materialize(
             "query",
         ));
     };
-    if ranked.filtered() {
-        return Err(refused(
-            Sentence::RankingFilter,
-            "the rows to rank are chosen by a filter, which each candidate's question cannot \
-             combine with its own",
-            "query",
-        ));
-    }
     let Some(given_candidates) = &inputs.candidates else {
         return Err(refused(
             Sentence::CandidatesMissing,

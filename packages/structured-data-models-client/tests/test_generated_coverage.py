@@ -116,12 +116,16 @@ KNOWN: list[Known] = [
         'plan item: FIRST and LAST are refused as not supported',
     ),
     Known(
-        lambda case: (
-            case.question.target == 'rank'
-            and case.question.filter not in ('none', 'entity')
-        ),
-        'a ranking whose LIST_DISTINCT holds a filter is refused: "the rows '
-        'to rank are chosen by a filter ... this cannot write"',
+        lambda case: case.question.target == 'rank-linked',
+        'plan item (step 5, owner decision D2): a ranking of a column of a '
+        'table with no time is refused for want of a time column, not read '
+        'on the timed rows that reach it',
+    ),
+    Known(
+        lambda case: case.question.filter == 'linked-down',
+        'owner decision D5 (open): a filter on a column many rows reached '
+        'down a link hold is refused as before, not read as some row '
+        'reached meeting it',
     ),
     Known(
         lambda case: (

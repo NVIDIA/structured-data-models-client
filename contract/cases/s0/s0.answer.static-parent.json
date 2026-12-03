@@ -1,10 +1,10 @@
 {
   "format": "sdm-case/1",
-  "id": "s0.refuse.model-implicit-join",
+  "id": "s0.answer.static-parent",
   "status": "acceptance",
   "slice": "S0",
   "paths": [
-    "query.validate/refuse/any"
+    "query.validate/accept/any"
   ],
   "routes": [
     "query.validate/accept/any",
@@ -111,11 +111,9 @@
     }
   },
   "expect": {
-    "outcome": "refusal",
-    "stage": "materialize",
-    "error": "StructuredDataError",
-    "code": "INVALID_REQUEST"
+    "outcome": "success",
+    "stage": "materialize"
   },
-  "why": "The model family, what a pretrained model refuses: a column of the table a link points at, named as the target (PQL_MODEL_NO_IMPLICIT_JOIN); inside an aggregation's filter it is answered (owner, 1 Dec)",
-  "source": "Correctness case s0.refuse.model-implicit-join using the shop fixture."
+  "why": "A static target on a column of the table the entity links up to, read on each entity row through the link and answered (step 5)",
+  "source": "Correctness case s0.answer.static-parent using the shop fixture."
 }

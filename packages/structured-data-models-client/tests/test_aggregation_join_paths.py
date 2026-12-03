@@ -459,10 +459,9 @@ def test_a_one_to_one_link_follows_the_declared_direction():
             assert request.predict_rows == 2
 
 
-def test_a_column_two_hops_away_gets_a_column_repair():
-    """The same distance and a different question. Reading a column is not
-    aggregating rows, so "an aggregation joins on one key" describes neither
-    what was asked nor what to do instead."""
+def test_a_column_two_hops_up_is_read_along_the_route():
+    """Reading a column is not aggregating rows: a column of a table two
+    links up is read on each entity's row along them, one value each."""
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         schema = Schema.from_data(
@@ -471,12 +470,14 @@ def test_a_column_two_hops_away_gets_a_column_repair():
             primary_keys={'A': 'a_id', 'B': 'b_id', 'C': 'c_id'},
             time_columns={'B': 'b_when', 'C': 'c_when'},
         )
-    with pytest.raises(StructuredDataError) as raised:
-        PredictiveQuery('PREDICT A.a_val FOR EACH C.c_id', schema).materialize(
-            indices=[1, 2], model=KumoRelational()
-        )
-    message = str(raised.value)
-    assert 'C reaches through C -> B -> A' in message
-    assert 'an aggregation joins on one key' not in message
-    assert 'Aggregate C for each B' not in message
-    assert 'Ask for a column of B instead' in message
+        request = PredictiveQuery(
+            'PREDICT A.a_val FOR EACH C.c_id', schema
+        ).materialize(indices=[1, 2], model=KumoRelational())
+    table = request.payloads[0]['context']['instance_table']
+    rows = pd.DataFrame(table['rows'], columns=table['columns'])
+    assert len(rows)
+    # C's row i links B's row i % 400, which links A's row i % 200.
+    for entity, label in zip(
+        rows['__kumo_entity_ref_0'], rows['TARGET'], strict=True
+    ):
+        assert float(label) == float(int(entity) % 5), (entity, label)

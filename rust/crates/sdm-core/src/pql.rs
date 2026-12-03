@@ -28,10 +28,10 @@ use sdm_contract::facts::LocalZone;
 use sdm_contract::graph::{GraphLink, SchemaGraph};
 use sdm_contract::names;
 use sdm_contract::ops::{
-    ColumnRef, Dtype, PqlDiagnostic, PqlRemedy, QueryColumns, QueryFacts, QueryValidation,
-    Severity, Span, Stype,
+    ColumnRef, Dtype, PqlDiagnostic, QueryColumns, QueryFacts, QueryValidation, Severity, Span,
+    Stype,
 };
-use sdm_contract::plan::{EntityPlan, Followed, JoinPath, Plan};
+use sdm_contract::plan::{EntityPlan, Followed, Plan, Use};
 use sdm_contract::pql::{
     Aggregation, CheckedQuery, ConditionOp, EntityClause, LogicalOp, NamedLink, NodeKind, NodeType,
     PqlLiteral, PqlNode, ProblemType, QueryMode, TimeUnit, ValueEntity, Window,
@@ -114,8 +114,7 @@ impl Validation {
     /// ); `None` when the query was refused.
     pub fn facts(&self, schema: &SchemaGraph) -> Option<QueryFacts> {
         let query = self.query.as_ref()?;
-        let paths = self.plan.as_ref().map_or(&[][..], |p| &p.paths[..]);
-        let features = features(query, paths, schema);
+        let features = features(query, self.plan.as_ref(), schema);
         Some(QueryFacts {
             columns: match (&query.entity.kind, &query.target.kind) {
                 (NodeKind::Column { column: entity }, NodeKind::Column { column: target }) => {
@@ -334,18 +333,48 @@ fn resolve_here(
     let validated = match resolved {
         parser::Resolved::Accepted(validated) => validated,
         parser::Resolved::Refused(response) => {
-            return Ok(Validation::refused(
-                with_link_remedy(diagnostics(&response), schema),
-                warnings,
-            ));
+            return Ok(Validation::refused(diagnostics(&response), warnings));
         }
     };
     let query = checked_query(&validated).map_err(halted)?;
     let mut found = diagnostics(&validated.validation_response);
+    // Each condition of the entity filter on a column many rows hold for
+    // one entity, read as a count of them (owner decision D5).
+    let mut counted_warnings = Vec::new();
+    for counted in &validated.validation_response.counted {
+        counted_warnings.push(
+            CoreWarning::new(
+                Sentence::FilterReadAsCount,
+                "an entity filter on a column many rows hold for each entity is read as a count",
+            )
+            .with_fields([
+                ("table", Detail::text(names::shown_table(&counted.table))),
+                ("home", Detail::text(names::shown_table(&counted.home))),
+                ("condition", Detail::text(&counted.condition)),
+                ("counted", Detail::text(&counted.counted)),
+            ]),
+        );
+    }
     // The plan, made before the capabilities are checked, which read the
     // tables its paths pass.
-    let plan = planner.plan(&aggregations(&query));
-    let refusals = check_capabilities(&features(&query, &plan.paths, schema), profile);
+    let references = references(&query);
+    let mut aggregated = aggregations(&query);
+    // A column of a table many of whose rows one entity reaches, in the
+    // entity filter, is read as a count of the rows meeting its condition
+    // up to the anchor (owner decision D5, 3 Dec): its rows follow the path
+    // that count's would.
+    for (home, table, _) in &references {
+        let pair = (table.clone(), home.clone());
+        if planner
+            .reference(home, table)
+            .is_some_and(|r| r.uses == Use::Exists)
+            && !aggregated.contains(&pair)
+        {
+            aggregated.push(pair);
+        }
+    }
+    let plan = planner.plan(&aggregated, &references);
+    let refusals = check_capabilities(&features(&query, Some(&plan), schema), profile);
     if refusals.is_empty() {
         // A query rewritten onto a table of a column's values is written
         // back, planned in steps and quoted as the caller wrote it.
@@ -358,6 +387,8 @@ fn resolve_here(
             ..validated.clone()
         };
         let steps = per_step(&written).map_err(halted)?;
+        let mut warnings = warnings;
+        warnings.extend(counted_warnings);
         return Ok(Validation {
             diagnostics: found,
             query: Some(query),
@@ -372,10 +403,7 @@ fn resolve_here(
     let later = found.split_off(found.iter().take_while(|d| is_error(d)).count());
     found.extend(refusals);
     found.extend(later);
-    Ok(Validation::refused(
-        with_link_remedy(found, schema),
-        warnings,
-    ))
+    Ok(Validation::refused(found, warnings))
 }
 
 /// What the query validator permits of a model with `can`.
@@ -386,7 +414,6 @@ fn permits(can: &crate::profiles::Capabilities) -> parser::Permits {
         static_multilabel: can.static_multilabel,
         multilabel: can.multilabel,
         static_link_prediction: can.static_link_prediction,
-        implicit_joins: can.implicit_joins,
         text_order: can.text_order,
         any_column_in_filters: can.any_column_in_filters,
         first_last_count_distinct: can.first_last_count_distinct,
@@ -519,7 +546,15 @@ fn per_candidate(validated: &parser::ValidatedQuery) -> Option<RankingPlan> {
             let Kind::Aggregation { target, .. } = &aggregation.borrow().kind else {
                 return None;
             };
-            let text = ast::to_string(target);
+            // The rows ranked may be chosen by a filter, whose condition
+            // each candidate's question keeps.
+            let (target, condition) = match &target.borrow().kind {
+                Kind::Filter { target, condition } => {
+                    (target.clone(), Some(ast::to_string(condition)))
+                }
+                _ => (target.clone(), None),
+            };
+            let text = ast::to_string(&target);
             // The table and the column ranked: the column node's own, held
             // apart; the text split at its first dot where the target
             // is no lone column, as the client splits it.
@@ -542,6 +577,7 @@ fn per_candidate(validated: &parser::ValidatedQuery) -> Option<RankingPlan> {
                 target: text,
                 table,
                 column,
+                condition,
                 window,
                 entity: format!("{} {}", query.for_each, ast::to_string(&query.entity_ast)),
             })
@@ -893,6 +929,58 @@ fn aggregations(query: &CheckedQuery) -> Vec<(String, String)> {
     pairs
 }
 
+/// Each column of another table `query` reads, as (the table it is read
+/// on, the table holding it, the column), in the order the query names
+/// them, outer first: inside an aggregation's filter, read on the rows it
+/// aggregates; elsewhere, on the entity's row (`data-model-design.md`,
+/// 2.5).
+fn references(query: &CheckedQuery) -> Vec<(String, String, String)> {
+    fn read<'a>(node: &'a PqlNode, home: Option<&'a str>, out: &mut Vec<(String, String, String)>) {
+        match &node.kind {
+            NodeKind::Aggregation { target, .. } => {
+                if let NodeKind::Filter { target, condition } = &target.kind
+                    && let Some(aggregated) = aggregated_table(target)
+                {
+                    read(condition, Some(aggregated), out);
+                }
+            }
+            NodeKind::Column { column } => {
+                if let Some(home) = home
+                    && column.table != home
+                    && column.column != "*"
+                {
+                    out.push((home.to_owned(), column.table.clone(), column.column.clone()));
+                }
+            }
+            _ => {
+                for child in children(node) {
+                    read(child, home, out);
+                }
+            }
+        }
+    }
+    let entity = match &query.entity.kind {
+        NodeKind::Filter { target, .. } => target,
+        _ => &query.entity,
+    };
+    let entity_table = match &entity.kind {
+        NodeKind::Column { column } => Some(column.table.as_str()),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    for part in [
+        Some(&query.entity),
+        Some(&query.target),
+        query.assuming.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        read(part, entity_table, &mut out);
+    }
+    out
+}
+
 /// The table an aggregation's rows are of: its column's, or the column a
 /// filter of it chooses rows of.
 fn aggregated_table(target: &PqlNode) -> Option<&str> {
@@ -901,91 +989,6 @@ fn aggregated_table(target: &PqlNode) -> Option<&str> {
         NodeKind::Filter { target, .. } => aggregated_table(target),
         _ => None,
     }
-}
-
-/// `found`, the first refusal of a link that is not unique given how to
-/// keep one of the links in the caller's schema: the pair of tables the
-/// refusals name, among those one table reaches another by more than one
-/// column, or the only such pair; nothing where none can be named.
-fn with_link_remedy(mut found: Vec<PqlDiagnostic>, schema: &SchemaGraph) -> Vec<PqlDiagnostic> {
-    let Some(at) = found
-        .iter()
-        .position(|d| is_error(d) && d.message.contains("is not unique"))
-    else {
-        return found;
-    };
-    let reasons: Vec<&str> = found
-        .iter()
-        .filter(|d| is_error(d))
-        .map(|d| d.message.as_str())
-        .collect();
-    let reasons = reasons.join("; ");
-    // Each pair of tables, in the order its first link is held, and the
-    // columns through which one reaches the other.
-    let mut ways: Vec<((&str, &str), Vec<&str>)> = Vec::new();
-    for link in &schema.links {
-        // The caller's relationships: links of one column, not the links
-        // between keys of several the schema folds into one.
-        let Some((column, _)) = link
-            .single()
-            .filter(|(column, _)| !column.starts_with(names::FOLDED_PREFIX))
-        else {
-            continue;
-        };
-        let pair = (link.child.as_str(), link.parent.as_str());
-        match ways.iter_mut().find(|(held, _)| *held == pair) {
-            Some((_, columns)) => columns.push(column),
-            None => ways.push((pair, vec![column])),
-        }
-    }
-    let ambiguous: Vec<((&str, &str), Vec<&str>)> = ways
-        .into_iter()
-        .filter(|(_, columns)| columns.len() > 1)
-        .map(|(pair, mut columns)| {
-            columns.sort_unstable();
-            (pair, columns)
-        })
-        .collect();
-    let crossed: Vec<&((&str, &str), Vec<&str>)> = ambiguous
-        .iter()
-        .filter(|((source, target), _)| {
-            reasons.contains(&format!("table {source} "))
-                && reasons.contains(&format!("table {target} "))
-        })
-        .collect();
-    if ambiguous.is_empty() || (ambiguous.len() > 1 && crossed.is_empty()) {
-        return found;
-    }
-    let chosen = if crossed.is_empty() {
-        ambiguous.iter().collect::<Vec<_>>()
-    } else {
-        crossed
-    };
-    let Some(((source, target), columns)) = chosen.into_iter().min() else {
-        return found;
-    };
-    let texts = |names: &[&str]| {
-        Detail::List(
-            names
-                .iter()
-                .map(|n| Scalar::Utf8((*n).to_owned()))
-                .collect(),
-        )
-    };
-    found[at].remedy = Some(PqlRemedy {
-        sentence: Sentence::LinkAmbiguousRemedy,
-        fields: [
-            ("source_table", Detail::text(*source)),
-            ("target_table", Detail::text(*target)),
-            ("columns", texts(columns)),
-            ("kept", Detail::text(columns[0])),
-            ("others", texts(&columns[1..])),
-        ]
-        .into_iter()
-        .map(|(name, value)| (name.to_owned(), value))
-        .collect(),
-    });
-    found
 }
 
 /// A response's errors, then its warnings.
@@ -1116,6 +1119,16 @@ impl parser::Routes for PlannedRoutes<'_> {
 
     fn most_links(&self) -> usize {
         sdm_plan::MOST_LINKS
+    }
+
+    fn reference(&self, home: &str, table: &str) -> parser::Reached {
+        match self.planner.reference(home, table) {
+            None => parser::Reached::Missing,
+            Some(reference) => match reference.uses {
+                Use::Read => parser::Reached::Read,
+                Use::Exists => parser::Reached::Exists,
+            },
+        }
     }
 }
 
@@ -1335,9 +1348,10 @@ fn through_join(node: &PqlNode) -> &PqlNode {
     }
 }
 
-/// What `query` needs of a model, read off the validated query.
-/// `paths`, the plan's, are the paths its aggregations follow.
-pub fn features(query: &CheckedQuery, paths: &[JoinPath], schema: &SchemaGraph) -> QueryFeatures {
+/// What `query` needs of a model, read off the validated query and
+/// `plan`, its plan: the paths its aggregations follow and those its
+/// columns of other tables are read along.
+pub fn features(query: &CheckedQuery, plan: Option<&Plan>, schema: &SchemaGraph) -> QueryFeatures {
     let parts = [
         Some(&query.entity),
         Some(&query.target),
@@ -1354,8 +1368,12 @@ pub fn features(query: &CheckedQuery, paths: &[JoinPath], schema: &SchemaGraph) 
             _ => {}
         });
     }
+    let references = plan.map_or(&[][..], |p| &p.references[..]);
+    // A column of another table is read through its links.
+    follows_foreign_key |= !references.is_empty();
     // The tables a path passes through are read too.
-    for path in paths {
+    let paths = plan.map_or(&[][..], |p| &p.paths[..]);
+    for path in paths.iter().chain(references.iter().map(|r| &r.path)) {
         for link in path.links() {
             tables.insert(link.child.clone());
             tables.insert(link.parent.clone());

@@ -3,14 +3,7 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
-  "code": "INVALID_REQUEST",
-  "one_of": [
-   "is not reachable through a foreign key",
-   "a query follows one foreign key rather than a path",
-   "There is no foreign key from table"
-  ],
-  "refusal": "linked-target",
-  "says": []
+  "task": "multiclass_classification"
  },
  "indices": [
   {
@@ -19,15 +12,7 @@
   },
   {
    "type": "str",
-   "value": "returns2"
-  },
-  {
-   "type": "str",
    "value": "returns3"
-  },
-  {
-   "type": "str",
-   "value": "returns4"
   },
   {
    "type": "str",
@@ -35,15 +20,7 @@
   },
   {
    "type": "str",
-   "value": "returns6"
-  },
-  {
-   "type": "str",
    "value": "returns7"
-  },
-  {
-   "type": "str",
-   "value": "returns8"
   },
   {
    "type": "str",
@@ -51,15 +28,7 @@
   },
   {
    "type": "str",
-   "value": "returns10"
-  },
-  {
-   "type": "str",
    "value": "returns11"
-  },
-  {
-   "type": "str",
-   "value": "returns12"
   }
  ],
  "keys": {

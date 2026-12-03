@@ -33,6 +33,11 @@ pub struct Plan {
     /// For each pair whose aggregated table reaches the other by more than
     /// one path, or by a path that walks a link down, every path found.
     pub choices: Vec<Choice>,
+    /// Each column of another table the query reads outside an
+    /// aggregation's own rows, one for each pair of the table it is read
+    /// on and the table holding it, in the order the query names them
+    /// (`data-model-design.md`, 2.5).
+    pub references: Vec<Reference>,
 }
 
 impl Plan {
@@ -41,6 +46,60 @@ impl Plan {
         self.paths
             .iter()
             .find(|p| p.start == start && p.goal == goal)
+    }
+
+    /// The reference read on the rows of `home` for a column of `table`,
+    /// and its place among [`Plan::references`].
+    pub fn reference(&self, home: &str, table: &str) -> Option<(usize, &Reference)> {
+        self.references
+            .iter()
+            .enumerate()
+            .find(|(_, r)| r.home == home && r.table == table)
+    }
+}
+
+/// How a column of another table is read on the rows of the table it is
+/// asked of (`data-model-design.md`, 2.1 and 2.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Use {
+    /// Every step of the path goes up a link, none through a table of
+    /// values: each row reaches at most one row, so the column has one
+    /// value, null where a link on the way is null or dangling.
+    Read,
+    /// The path walks a link down, or through a table of values: a row
+    /// may reach many, so the column has no one value; refused, as before
+    /// (OWNER DECISION D5, open: a condition on it may come to hold where
+    /// some row reached meets it).
+    Exists,
+}
+
+/// A column of `table` read on the rows of `home`: the aggregated table,
+/// inside an aggregation's filter; else the entity's table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reference {
+    pub home: String,
+    pub table: String,
+    /// The path from `home` to `table`, chosen by the rules that read the
+    /// schema alone; where the two are an aggregation's pair, the path
+    /// the aggregation follows.
+    pub path: JoinPath,
+    pub uses: Use,
+    /// The columns of `table` the query reads through it, in the order it
+    /// names them.
+    pub columns: Vec<String>,
+    /// Every path of the kind chosen, in the order the rules put them,
+    /// which a warning lists where there is more than one.
+    pub found: Vec<JoinPath>,
+}
+
+impl Use {
+    /// How a column at the end of `path` is read.
+    pub fn of(path: &JoinPath) -> Use {
+        if path.steps.iter().all(|s| s.up && !s.through_values) {
+            Use::Read
+        } else {
+            Use::Exists
+        }
     }
 }
 

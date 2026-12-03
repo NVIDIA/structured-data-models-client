@@ -72,7 +72,9 @@ class Topology:
       joins it by its links alone, each pair once; named rows only, on
       every source, so the covering set is unchanged), `down`
       (`returns`, a child of `facts`), `two-turn` (`brands`, through
-      `listings`, which points at the top and at `brands`: up, down, up).
+      `listings`, which points at the top and at `brands`: up, down, up),
+      `bridge-child` (`promo_notes`, a child of `promos` beside the
+      bridge: down, up, down).
     - `hub`: `countries`, a parent of three rows, of the top of the path
       and of the entity's table: a shared parent nearly everything points
       at, so a route through it is always there to be refused.
@@ -121,6 +123,8 @@ class Topology:
             t = replace(t, snowflake=False)
         if t.first == 'role' and t.diamond:
             t = replace(t, first='plain')
+        if question is not None:
+            t = question.shaped(t)
         if question is not None and question.target == 'static':
             # A static column is the entity table's own, asked of its rows
             # by their key.
@@ -128,7 +132,7 @@ class Topology:
             if t.reach == 'up' and t.depth == 1 and t.first == 'composite':
                 t = replace(t, first='plain')
         if t.entity == 'link' and (
-            t.reach in ('shared', 'down')
+            t.reach in ('shared', 'down', 'bridge-child')
             or (
                 t.reach == 'up'
                 and t.depth == 1
@@ -179,9 +183,12 @@ class Question:
       `COUNT_DISTINCT`, `FIRST`, `LAST`), `binary` (an aggregation over a
       threshold), `static` (the entity table's own column, no window: a
       regression or a class by its semantic type), `linked-static` (a
-      column of a dimension of `facts`, which no answer reads), `rank`
-      (`LIST_DISTINCT` of a link, `RANK TOP 2`, with candidates), or
-      `past` (a window ending at the prediction time).
+      column of a dimension of `facts`, read where the entity reaches it
+      by links up alone), `parent-static` (a column of `countries`, the
+      entity's parent), `rank` (`LIST_DISTINCT` of a link, `RANK TOP 2`,
+      with candidates), `rank-linked` (the same of a column of `d0`, a
+      table with no time, ranked over the rows of `facts`), or `past` (a
+      window ending at the prediction time).
     - `dtype`: the data type of the column read, `value`: `int`,
       `float`, `decimal`, `bool`, `text`, `timestamp`.
     - `stype`: its semantic type, as declared on the schema.
@@ -189,8 +196,12 @@ class Question:
     - `window`: the window, in days.
     - `filter`: inside the aggregation, on a column of `facts` of a kind
       (`number`, `text`, `bool`, `time`, `key`), on a dimension's column
-      (`linked-text`, `linked-number`); or `entity`, a filter on the
-      entities; or `none`.
+      (`linked-text`, `linked-number`), on a column two links up
+      (`linked-deep`, `d0s.city`), on the parent `facts` reaches by two
+      links (`linked-role`, `p1.city`), on a column of the bridge `facts`
+      is linked down to (`linked-down`); or `entity`, a filter on the
+      entities over a window, or `entity-linked`, one on a column of
+      `facts`, read on the entity's row; or `none`.
     """
 
     target: str = 'SUM'
@@ -208,12 +219,40 @@ class Question:
             return replace(self, filter='key')
         return self
 
+    def shaped(self, topology: Topology) -> Topology:
+        """`topology` made to hold the tables a part of the question
+        names: a dimension of a dimension, two links into one parent, a
+        bridge, a hub; an entity of keys where a column is read on the
+        entity's own row."""
+        t = topology
+        if self.filter == 'linked-deep' or self.target == 'rank-linked':
+            t = replace(t, star=max(t.star, 1), snowflake=True)
+        if self.filter == 'linked-role':
+            t = replace(t, first='role', diamond=False)
+        if self.filter == 'linked-down':
+            t = replace(t, reach='bridge')
+        if self.target == 'parent-static':
+            t = replace(t, hub=True)
+        if self.target == 'parent-static' or self.filter == 'entity-linked':
+            t = replace(t, entity='key')
+        return t
+
     @property
     def needs_dimension(self) -> bool:
-        return self.target in ('rank', 'linked-static') or self.filter in (
+        return self.target in (
+            'rank',
+            'rank-linked',
+            'linked-static',
+        ) or self.filter in (
             'linked-text',
             'linked-number',
+            'linked-deep',
         )
+
+    @property
+    def static(self) -> bool:
+        """A column read on the entity's row, no window."""
+        return self.target in ('static', 'linked-static', 'parent-static')
 
     @property
     def aggregation(self) -> str:
@@ -222,7 +261,7 @@ class Question:
             return 'SUM' if self.numeric else 'COUNT'
         if self.target == 'past':
             return 'COUNT'
-        if self.target == 'rank':
+        if self.target in ('rank', 'rank-linked'):
             return 'LIST_DISTINCT'
         return self.target
 
@@ -236,7 +275,7 @@ class Question:
 
     @property
     def windowed(self) -> bool:
-        return self.target not in ('static', 'linked-static')
+        return not self.static
 
     @property
     def start(self) -> int:
@@ -246,10 +285,13 @@ class Question:
     def end(self) -> int:
         return 0 if self.target == 'past' else self.window[1]
 
-    def condition(self) -> str | None:
+    def condition(self, promo: str = '1') -> str | None:
+        """The aggregation's filter; `promo` a promotion's key as the
+        query writes it."""
         return {
             'none': None,
             'entity': None,
+            'entity-linked': None,
             'number': 'facts.amount > 15',
             'text': "facts.status = 'paid'",
             'bool': 'facts.flag = true',
@@ -257,29 +299,38 @@ class Question:
             'key': 'facts.fid > 20',
             'linked-text': "d0.city = 'Paris'",
             'linked-number': 'd0.rank > 3',
+            'linked-deep': "d0s.city = 'Paris'",
+            'linked-role': "p1.city = 'Paris'",
+            'linked-down': f'facts_promos.promos_id = {promo}',
         }[self.filter]
 
-    def query(self, entity: str, entity_table: str) -> str:
+    def query(self, entity: str, entity_table: str, promo: str = '1') -> str:
         if self.target == 'static':
             target = f'{entity_table}.value'
         elif self.target == 'linked-static':
             target = 'd0.city'
+        elif self.target == 'parent-static':
+            target = 'countries.city'
         else:
             aggregation = self.aggregation
             column = {
                 'COUNT': 'facts.*',
-                'LIST_DISTINCT': 'facts.d0_id',
+                'LIST_DISTINCT': 'd0.d0s_id'
+                if self.target == 'rank-linked'
+                else 'facts.d0_id',
             }.get(aggregation, 'facts.value')
-            condition = self.condition()
+            condition = self.condition(promo)
             inner = column + (f' WHERE {condition}' if condition else '')
             target = f'{aggregation}({inner}, {self.start}, {self.end}, days)'
             if self.target == 'binary':
                 target += f' > {self.threshold}'
-            if self.target == 'rank':
+            if self.target in ('rank', 'rank-linked'):
                 target += ' RANK TOP 2'
         text = f'PREDICT {target} FOR EACH {entity}'
         if self.filter == 'entity':
             text += ' WHERE COUNT(facts.*, -INF, 0, days) > 0'
+        if self.filter == 'entity-linked':
+            text += " WHERE facts.status = 'paid'"
         return text
 
     @property
@@ -731,7 +782,7 @@ def grow(topology: Topology, question: Question, seed: int) -> Grown:
         entity_table, before = 'cards', None
         table('cards', ROWS + 2)
         link('cards', top)
-    elif t.reach in ('bridge', 'keyless-bridge'):
+    elif t.reach in ('bridge', 'keyless-bridge', 'bridge-child'):
         entity_table, before = 'promos', 'facts_promos'
         table('promos', 6)
         # Each fact in no promotion, one or two; a few links null or
@@ -756,7 +807,7 @@ def grow(topology: Topology, question: Question, seed: int) -> Grown:
                 ),
             }
         )
-        if t.reach == 'bridge':
+        if t.reach != 'keyless-bridge':
             keys['facts_promos'] = 'link_id'
         else:
             # No key, and its first links repeated: each pair still once.
@@ -767,6 +818,10 @@ def grow(topology: Topology, question: Question, seed: int) -> Grown:
         links.append(
             Relationship('facts_promos', 'promos_id', 'promos', 'promos_id')
         )
+        if t.reach == 'bridge-child':
+            entity_table, before = 'promo_notes', None
+            table('promo_notes', 8)
+            link('promo_notes', 'promos')
     elif t.reach == 'down':
         entity_table, before = 'returns', None
         table('returns', 12)
@@ -790,6 +845,8 @@ def grow(topology: Topology, question: Question, seed: int) -> Grown:
     stypes = {('facts', 'value'): question.stype}
     if question.target == 'static':
         stypes = {(entity_table, 'value'): question.stype}
+    elif question.target == 'parent-static':
+        stypes[('countries', 'city')] = 'categorical'
     if t.entity == 'value':
         entity = f'{entity_table}.city'
         indices = sorted(entity_frame['city'].dropna().unique().tolist())
@@ -805,12 +862,20 @@ def grow(topology: Topology, question: Question, seed: int) -> Grown:
     else:
         entity = f'{entity_table}.{entity_table}_id'
         indices = entity_frame[f'{entity_table}_id'].dropna().unique().tolist()
-    if question.target == 'static':
+    if question.target in ('static', 'parent-static') or (
+        question.target == 'linked-static' and t.reach == 'down'
+    ):
         # The rows asked about are not context for a static column, so
-        # half the entities are asked about and half are context.
+        # half the entities are asked about and half are context. A column
+        # of `d0` is read on the entity's row only where the entity
+        # reaches `d0` by links up alone.
         indices = indices[::2]
     candidates = (
-        tables['d0']['d0_id'].tolist() if question.target == 'rank' else None
+        tables['d0']['d0_id'].tolist()
+        if question.target == 'rank'
+        else tables['d0s']['d0s_id'].tolist()
+        if question.target == 'rank-linked'
+        else None
     )
     return Grown(
         t,
@@ -840,7 +905,18 @@ class Case:
 
     @property
     def query(self) -> str:
-        return self.question.query(self.grown.entity, self.grown.entity_table)
+        return self.question.query(
+            self.grown.entity, self.grown.entity_table, self.promo
+        )
+
+    @property
+    def promo(self) -> str:
+        """The first promotion's key, as the query writes it."""
+        promos = self.grown.tables.get('promos')
+        if promos is None:
+            return '1'
+        first = _plain(promos['promos_id'].iloc[0])
+        return repr(first) if isinstance(first, str) else str(first)
 
     def settings(self) -> dict[str, Any]:
         return {
@@ -872,10 +948,60 @@ def case_of(row: dict[str, Any], seed: int) -> Case:
     )
 
 
+#: Columns of another table a query reads outside an aggregation's own
+#: rows, and the routes they and an aggregation follow beyond two turns
+#: (`data-model-design.md`, 2.4 to 2.6): rows of their own, each on every
+#: source, after both covering sets, so the cases those sets choose stay
+#: as they are.
+REFERENCES: dict[str, dict[str, Any]] = {
+    'a-filter-two-links-up': {'filter': 'linked-deep'},
+    'a-filter-on-a-parent-linked-twice': {'filter': 'linked-role'},
+    'a-filter-on-a-parent-linked-twice-beside-a-chain': {
+        'filter': 'linked-role',
+        'depth': 2,
+    },
+    'a-filter-down-a-bridge': {'filter': 'linked-down'},
+    'an-entity-filter-on-child-rows': {'filter': 'entity-linked'},
+    'an-entity-filter-on-a-parent': {
+        'filter': 'entity-linked',
+        'reach': 'down',
+    },
+    'an-entity-filter-through-a-shared-parent': {
+        'filter': 'entity-linked',
+        'reach': 'shared',
+    },
+    'a-static-column-of-a-parent': {
+        'target': 'parent-static',
+        'column': 'text:categorical',
+    },
+    'a-static-column-two-links-up': {
+        'target': 'linked-static',
+        'reach': 'down',
+        'column': 'text:categorical',
+    },
+    'a-ranking-of-a-column-with-no-time': {'target': 'rank-linked'},
+    'a-route-down-up-and-down': {'reach': 'bridge-child'},
+}
+
+
+def reference_rows() -> list[dict[str, Any]]:
+    """The rows of `REFERENCES`, each on every source."""
+    base = {name: values[0] for name, values in SETTINGS.items()}
+    return [
+        {**base, **row, 'source': source}
+        for row in REFERENCES.values()
+        for source in SOURCES
+    ]
+
+
 def cases(seeds: range = SEEDS) -> Iterator[Case]:
     seen: set[str] = set()
     for seed in seeds:
-        rows = covering(SETTINGS, seed) + covering(ROUTE_SETTINGS, seed, {})
+        rows = (
+            covering(SETTINGS, seed)
+            + covering(ROUTE_SETTINGS, seed, {})
+            + reference_rows()
+        )
         for row in rows:
             case = case_of(row, seed)
             if case.name not in seen:

@@ -225,26 +225,27 @@ That is the one rule that catches people, because the past is where the data
 is. The past is what the model reads as context; the query asks about what has
 not happened.
 
-## No hop at all, for a plain column
+## A plain column of another table
 
-A column reached across a relationship cannot be the target:
-`PREDICT items.kind FOR EACH orders.order_id` is refused. Inside an
-aggregation's filter it can be named: `COUNT(orders.* WHERE items.kind = 'a',
-0, 30, days)` reads each order's item and keeps those of kind `a`.
+A column of a table the entity's row reaches by links up, one value for each
+entity, can be the target or be named in a filter:
+`PREDICT items.kind FOR EACH orders.order_id` reads each order's item and
+predicts its kind, and the column is kept out of what the model reads. Inside an
+aggregation's filter the same holds for the aggregated rows: `COUNT(orders.*
+WHERE items.kind = 'a', 0, 30, days)` reads each order's item and keeps those of
+kind `a`. The column is read as its row is now, whatever the anchor time.
+
+A column of a table the entity's row reaches down a link holds many values for
+one entity, and is refused as the target:
 
 ```
-PREDICT items.kind FOR EACH orders.order_id
-→ Static references to columns from other tables that implicitly contain a
-  foreign key to primary key connection are not supported in foundation model
-  queries. Your query implicitly requires a join orders.item -> items.item.
-  Please remove the reference to table items and retry. To filter on another
-  table's column, filter inside an aggregation, as in COUNT(t.* WHERE other.c =
-  'x', 0, 30, days).
+PREDICT orders.price FOR EACH users.user_id
+→ Encountered an error, we have found multiple 'price' values in the 'orders'
+  table for a single 'users'. ...
 ```
 
-Aggregating across a relationship is what the language is for, and that is
-fine: `COUNT(orders.*, 0, 30, days) FOR EACH users.user_id` crosses the same
-join. It is naming the far column as the target that is not.
+Aggregate it instead: `SUM(orders.price, 0, 30, days) FOR EACH users.user_id`
+crosses the same link.
 
 ## Which entities get scored
 

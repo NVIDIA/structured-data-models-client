@@ -15,6 +15,7 @@
 
 mod choose;
 mod entity;
+mod order;
 mod search;
 
 use std::cell::RefCell;
@@ -22,10 +23,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sdm_contract::graph::SchemaGraph;
 use sdm_contract::ops::ColumnRef;
-use sdm_contract::plan::{Choice, EntityPlan, Followed, JoinPath, Plan, QueryTable};
+use sdm_contract::plan::{
+    Choice, EntityPlan, Followed, JoinPath, Plan, QueryTable, Reference, Use,
+};
 use sdm_contract::{CoreError, CoreWarning, Detail, Sentence};
 
-pub use choose::{choose, counts_needed};
+pub use choose::{choose, counts_needed, reference_warnings};
 pub use search::MOST_LINKS;
 
 /// The routes found between two tables, by the two, and how the link the
@@ -157,14 +160,43 @@ impl Planner {
         self.view.route_between(start, goal)
     }
 
+    /// How a column of `table` is read on the rows of `home`: along the
+    /// path of the first kind that reaches it, chosen by the rules that
+    /// read the schema alone (OWNER DECISION D1, [`order::decide`]); none
+    /// where no path reaches it.
+    pub fn reference(&self, home: &str, table: &str) -> Option<Reference> {
+        let (paths, _) = self.routes(home, table);
+        if paths.is_empty() {
+            return None;
+        }
+        let choice = Choice { paths };
+        let path = order::decide(&choice, None).0.clone();
+        Some(Reference {
+            home: home.to_owned(),
+            table: table.to_owned(),
+            uses: Use::of(&path),
+            path,
+            columns: Vec::new(),
+            found: choice.paths,
+        })
+    }
+
     /// The plan of the checked query whose aggregations are
     /// `aggregations`, each (the aggregated table, the table it is
     /// aggregated for), in the order the query names them, outer first:
     /// each pair's path; every path of each pair that reaches the other by
     /// more than one, or by one walking a link down, each once; and, where
     /// the entity names a link, the warning of each aggregated table that
-    /// cannot follow it, or that no aggregation follows it.
-    pub fn plan(&self, aggregations: &[(String, String)]) -> Plan {
+    /// cannot follow it, or that no aggregation follows it. And each of
+    /// `references`, (the table a column is read on, the table holding
+    /// it, the column), in the order the query names them, one reference
+    /// for each pair of tables: where the pair is also an aggregation's,
+    /// along the aggregation's path.
+    pub fn plan(
+        &self,
+        aggregations: &[(String, String)],
+        references: &[(String, String, String)],
+    ) -> Plan {
         let mut paths: Vec<JoinPath> = Vec::new();
         let mut choices: Vec<Choice> = Vec::new();
         let mut link_warnings: Vec<CoreWarning> = Vec::new();
@@ -201,11 +233,33 @@ impl Planner {
         {
             link_warnings.push(link_warning(Sentence::RouteLinkNotUsed, named));
         }
+        let mut read: Vec<Reference> = Vec::new();
+        for (home, table, column) in references {
+            if let Some(held) = read
+                .iter_mut()
+                .find(|r| r.home == *home && r.table == *table)
+            {
+                if !held.columns.contains(column) {
+                    held.columns.push(column.clone());
+                }
+                continue;
+            }
+            let Some(mut reference) = self.reference(home, table) else {
+                continue;
+            };
+            if let Some(path) = paths.iter().find(|p| p.start == *home && p.goal == *table) {
+                reference.path = path.clone();
+                reference.uses = Use::of(path);
+            }
+            reference.columns.push(column.clone());
+            read.push(reference);
+        }
         Plan {
             paths,
             tables: self.tables.clone(),
             link_warnings,
             choices,
+            references: read,
         }
     }
 }

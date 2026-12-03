@@ -1532,13 +1532,15 @@ def test_a_window_must_start_before_it_ends(window, schema):
         )
 
 
-def test_a_column_across_a_relationship_is_no_target(schema):
-    """Aggregating over a join is the point; naming a column across one is
-    refused as the target, and read inside an aggregation's filter."""
+def test_a_column_across_a_relationship_is_read_up_and_refused_down(schema):
+    """A column of a table the entity's row reaches up a link is one value
+    and can be the target; one many rows hold for each entity is refused
+    as the target, and read inside an aggregation's filter."""
     from sdm_client.errors import StructuredDataError
 
-    with pytest.raises(StructuredDataError, match='Static references'):
-        resolve('PREDICT items.kind FOR EACH orders.order_id', schema)
+    resolve('PREDICT items.kind FOR EACH orders.order_id', schema)
+    with pytest.raises(StructuredDataError, match='found multiple'):
+        resolve('PREDICT orders.price FOR EACH users.user_id', schema)
     # Inside an aggregation's filter the far column is read, not refused.
     resolve(
         "PREDICT COUNT(orders.* WHERE items.kind = 'a', 0, 30, days) "

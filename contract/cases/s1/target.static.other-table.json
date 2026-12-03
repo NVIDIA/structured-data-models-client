@@ -132,11 +132,9 @@
     }
   },
   "expect": {
-    "outcome": "refusal",
-    "stage": "materialize",
-    "error": "StructuredDataError",
-    "code": "INVALID_REQUEST"
+    "outcome": "success",
+    "stage": "predict"
   },
-  "why": "A static column of another table than the entity's, users.age for each order: the query validator refuses the implicit join on both routes before the core's rule static_target is reached, so it is held where the reference holds it",
+  "why": "A static column of another table than the entity's, users.age for each order: read on each order's row through its link up to users, one value each (step 5)",
   "source": "Correctness case target.static.other-table using the shop fixture."
 }

@@ -7,7 +7,8 @@
 //!
 //! A schema's hidden columns are made as it is described (a key of several
 //! columns folded into one, [`folded_key`]); a query's while it is planned
-//! (a linked filter's column, [`linked_column`]; a lagged target,
+//! (a column read along a reference's path, [`reference_column`]; a
+//! lagged target,
 //! [`lag`]); a request's as it is written (its instance table's columns);
 //! and a read's by the provider protocol ([`BATCH_COLUMN`],
 //! [`MATCHES_COLUMN`]). [`decode`] reads each made name back as what it
@@ -125,19 +126,26 @@ pub const VALUE_FIRST: &str = "__kumo_first";
 
 // --- Query: made as a query is planned ----------------------------------------
 
-/// What separates the parts of a [`linked_column`]: no column name holds it.
-const LINKED: char = '\u{1f}';
+/// What separates the parts of a reference's column
+/// ([`reference_column`]): no column name holds it.
+const REFERENCE: char = '\u{1f}';
 
-/// The name the rows read give a column of the table a link of theirs
-/// points at: the link's column, that table, and its column.
-pub fn linked_column(link: &str, table: &str, column: &str) -> String {
-    format!("{LINKED}{link}{LINKED}{table}{LINKED}{column}")
+/// The column the rows of a reference's home table carry for `column` of
+/// the table it reaches, read along the path of the plan's reference
+/// `index` (`plan::Plan::references`).
+pub fn reference_column(index: usize, column: &str) -> String {
+    format!("{REFERENCE}r{index}{REFERENCE}{column}")
 }
 
-/// The parts of a [`linked_column`]; none for a column of the table's own.
-fn linked_parts(name: &str) -> Option<(&str, &str, &str)> {
-    let mut parts = name.strip_prefix(LINKED)?.split(LINKED);
-    Some((parts.next()?, parts.next()?, parts.next()?))
+/// What a [`reference_column`] was made from; none for a column of the
+/// table's own.
+fn reference_parts(name: &str) -> Option<Hidden> {
+    let rest = name.strip_prefix(REFERENCE)?;
+    let (index, column) = rest.strip_prefix('r')?.split_once(REFERENCE)?;
+    Some(Hidden::Reference {
+        index: index.parse().ok()?,
+        column: column.to_owned(),
+    })
 }
 
 const LAG_PREFIX: &str = "__kumo_arl";
@@ -211,12 +219,8 @@ pub enum Hidden {
     FoldedKey(Vec<String>),
     /// A table of the values of `table.column` ([`value_table`]).
     ValueTable { table: String, column: String },
-    /// A column of the table a link points at ([`linked_column`]).
-    Linked {
-        link: String,
-        table: String,
-        column: String,
-    },
+    /// A column read along a reference's path ([`reference_column`]).
+    Reference { index: usize, column: String },
     /// A lagged target ([`lag`]).
     Lag(u64),
     /// A column naming each example's entity ([`entity_reference`]).
@@ -234,12 +238,8 @@ pub fn decode(name: &str) -> Option<Hidden> {
     if let Some((table, column)) = value_table_parts(name) {
         return Some(Hidden::ValueTable { table, column });
     }
-    if let Some((link, table, column)) = linked_parts(name) {
-        return Some(Hidden::Linked {
-            link: link.to_owned(),
-            table: table.to_owned(),
-            column: column.to_owned(),
-        });
+    if let Some(hidden) = reference_parts(name) {
+        return Some(hidden);
     }
     if let Some(k) = name
         .strip_prefix(LAG_PREFIX)
@@ -473,10 +473,9 @@ mod tests {
         );
         assert!(is_value_table(&value_table("t", "c")));
         assert_eq!(
-            decode(&linked_column("cid", "customers", "city")),
-            Some(Hidden::Linked {
-                link: "cid".into(),
-                table: "customers".into(),
+            decode(&reference_column(2, "city")),
+            Some(Hidden::Reference {
+                index: 2,
                 column: "city".into(),
             })
         );

@@ -29,7 +29,6 @@ import pandas as pd
 import pytest
 
 from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
-from sdm_client.errors import StructuredDataError
 
 ANCHOR = pd.Timestamp('2024-03-01')
 WINDOW = pd.Timedelta(days=30)
@@ -509,19 +508,31 @@ def test_an_entity_that_reaches_no_rows_has_no_label(aggregate):
         assert label == pytest.approx(getattr(hits['amount'], reduce)())
 
 
-# --- what is still refused along a chain ------------------------------------
+# --- labels alone along a chain ---------------------------------------------
 
 
-def test_labels_alone_are_refused_along_a_chain():
+def test_labels_alone_are_read_along_a_chain():
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         query = PredictiveQuery(
             'PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid',
             schema(TWO_HOPS),
         )
-        with pytest.raises(StructuredDataError) as raised:
-            query.labels(10, anchor_time=ANCHOR)
-    assert 'labels_along_a_chain' in str(raised.value), str(raised.value)
+        frame = query.labels(10, anchor_time=ANCHOR)
+    assert len(frame), 'no example was labelled'
+    rows = reached(TWO_HOPS, timed_on='details')
+    for entity, anchor, label in frame.itertuples(index=False):
+        anchor = pd.Timestamp(anchor)
+        anchor = anchor.tz_localize(None) if anchor.tzinfo else anchor
+        hits = rows[
+            (rows['__entity'] == entity)
+            & (rows['__time'] > anchor)
+            & (rows['__time'] <= anchor + WINDOW)
+        ]
+        assert label == pytest.approx(float(hits['amount'].sum())), (
+            entity,
+            anchor,
+        )
 
 
 # --- the same labels read from a database ------------------------------------

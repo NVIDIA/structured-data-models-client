@@ -263,12 +263,6 @@ fn diagnostic_rules_return_their_named_errors() {
         ),
         (
             "schema-1",
-            "RELATIONAL",
-            r###"PREDICT users.age FOR EACH orders.order_id"###,
-            &["PQL_MODEL_NO_IMPLICIT_JOIN"],
-        ),
-        (
-            "schema-1",
             "FINE_TUNING",
             r###"PREDICT users.age FOR EACH users.user_id WHERE COUNT(orders.*, -30, 0, days) > 0"###,
             &["PQL_TIME_TEMPORAL_AGGREGATION_NOT_ALLOWED"],
@@ -296,12 +290,6 @@ fn diagnostic_rules_return_their_named_errors() {
             "RELATIONAL",
             r###"PREDICT LIST_DISTINCT(orders.product_id, 0, 30, days) TOP 3 FOR EACH users.user_id"###,
             &["PQL_TASK_TOP_K_REQUIRES_RANK"],
-        ),
-        (
-            "schema-1",
-            "RELATIONAL",
-            r###"PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id WHERE orders.amount > 1"###,
-            &["PQL_JOIN_EVENT_COLUMN_IN_ENTITY_FILTER"],
         ),
         (
             "schema-1",
@@ -663,6 +651,42 @@ fn accepted_queries_resolve_columns_windows_and_model_options() {
     assert!(parts.iter().any(
         |n| matches!(n, NodeKind::Constant { literal: PqlLiteral::Int { value } } if value == "0")
     ));
+    // A column of a table the entity's row reaches up a link is read on
+    // it, as a static target, with no `Join`: only aggregations are
+    // joined.
+    let parent = accepted(
+        "PREDICT users.age FOR EACH orders.order_id",
+        "schema-1",
+        "RELATIONAL",
+    );
+    assert!(
+        !nodes(&parent.target)
+            .iter()
+            .any(|n| matches!(n, NodeKind::Join { .. }))
+    );
+    // A column many rows hold for one entity, in the entity filter, is
+    // read as some such row up to the anchor meeting it, and the
+    // validation says which count that is (owner decision D5).
+    let text =
+        "PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id WHERE orders.amount > 1";
+    let counted = resolve(
+        text,
+        &schema("schema-1"),
+        &profile("RELATIONAL"),
+        &facts(),
+        &NoZones,
+    )
+    .unwrap();
+    assert!(counted.query.is_some(), "{:?}", counted.diagnostics);
+    let said = counted
+        .warnings
+        .iter()
+        .find(|w| w.sentence == sdm_contract::Sentence::FilterReadAsCount)
+        .expect("warned");
+    assert_eq!(
+        said.fields["counted"],
+        sdm_contract::Detail::text("COUNT(orders.* WHERE orders.amount > 1, -INF, 0, days) > 0")
+    );
     for (which, model, target, entity, mode) in [
         (
             "schema-3",
