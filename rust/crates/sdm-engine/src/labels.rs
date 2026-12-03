@@ -90,6 +90,10 @@ pub enum Aggregation {
     Avg,
     Min,
     Max,
+    /// How many distinct values the rows hold: 0 for no row. A column of
+    /// any type is handed over as codes ([`Values::Int`], one per
+    /// distinct value).
+    CountDistinct,
 }
 
 /// Each example's window: times after `starts`, when given, and not after
@@ -402,6 +406,47 @@ impl Groups {
         &self.order[from + low..from + high.max(low)]
     }
 
+    /// For each example, the row of its window in `bounds` at the earliest
+    /// time (`latest` false, `FIRST`) or the latest (`LAST`) among those
+    /// `taken` keeps; of several rows at that time, the one whose `rank`
+    /// is least for the earliest and greatest for the latest, so the
+    /// choice is the data's, never the order rows were read in. None where
+    /// the window keeps no row.
+    pub fn edges(
+        &self,
+        bounds: Bounds<'_>,
+        taken: &[bool],
+        rank: &[u32],
+        latest: bool,
+    ) -> Result<Vec<Option<usize>>, CoreError> {
+        self.aligned(bounds)?;
+        if taken.len() != self.rows || rank.len() != self.rows {
+            return Err(misaligned());
+        }
+        let mut out = Vec::with_capacity(self.examples());
+        for example in 0..self.examples() {
+            let Some(group) = self.group_of[example] else {
+                out.push(None);
+                continue;
+            };
+            let from = self.bounds[group as usize];
+            let times = &self.times[from..self.bounds[group as usize + 1]];
+            let start = bounds.starts.map(|starts| starts[example]);
+            let low = start.map_or(0, |start| times.partition_point(|&t| t <= start));
+            let high = times.partition_point(|&t| t <= bounds.ends[example]);
+            let kept = (low..high.max(low))
+                .map(|at| (times[at], self.order[from + at] as usize))
+                .filter(|&(_, row)| taken[row]);
+            let picked = if latest {
+                kept.max_by_key(|&(time, row)| (time, rank[row], row))
+            } else {
+                kept.min_by_key(|&(time, row)| (time, rank[row], row))
+            };
+            out.push(picked.map(|(_, row)| row));
+        }
+        Ok(out)
+    }
+
     /// The rows `example`'s window in `bounds` holds, in row order, into
     /// `out`.
     pub fn rows_of(&self, example: usize, bounds: Bounds<'_>, out: &mut Vec<usize>) {
@@ -537,12 +582,36 @@ pub fn fold(
 /// whether it has a value: `SUM` and `COUNT` always, the others where a row
 /// is taken.
 fn of_rows(aggregation: Aggregation, values: &Values, rows: &[usize]) -> (f32, bool) {
-    let present = matches!(aggregation, Aggregation::Sum | Aggregation::Count) || !rows.is_empty();
+    let present = matches!(
+        aggregation,
+        Aggregation::Sum | Aggregation::Count | Aggregation::CountDistinct
+    ) || !rows.is_empty();
     if !present {
         return (0.0, false);
     }
     let value = match aggregation {
         Aggregation::Count => rows.len() as i64 as f32,
+        Aggregation::CountDistinct => match values {
+            Values::Int(v) => {
+                let distinct: std::collections::BTreeSet<i64> =
+                    rows.iter().filter_map(|&r| v[r]).collect();
+                distinct.len() as i64 as f32
+            }
+            // A float's values by their bits, -0 and +0 alike.
+            Values::Float(v) => {
+                let distinct: std::collections::BTreeSet<u32> = rows
+                    .iter()
+                    .filter_map(|&r| v[r].map(|v| (v + 0.0).to_bits()))
+                    .collect();
+                distinct.len() as i64 as f32
+            }
+            Values::Decimal { values: v, .. } => {
+                let distinct: std::collections::BTreeSet<i128> =
+                    rows.iter().filter_map(|&r| v[r]).collect();
+                distinct.len() as i64 as f32
+            }
+            Values::Ones(_) => f32::from(u8::from(!rows.is_empty())),
+        },
         Aggregation::Sum => match values {
             Values::Float(v) => kahan_f32(rows.iter().map(|&r| v[r].unwrap_or(0.0))).0,
             Values::Int(v) => {
@@ -1572,6 +1641,7 @@ mod tests {
                 Aggregation::Avg,
                 Aggregation::Min,
                 Aggregation::Max,
+                Aggregation::CountDistinct,
             ] {
                 for window in [None, Some(starts.as_slice())] {
                     let bounds = Bounds {
@@ -2365,5 +2435,34 @@ mod tests {
         .unwrap();
         assert_eq!(out.mask, [true, false, true]);
         assert_eq!(out.labels, Labels::Bool(vec![false, true]));
+    }
+
+    /// `FIRST` and `LAST` take the earliest and latest row of each window;
+    /// of rows at one time, the least ranked and the greatest, whatever
+    /// order they were read in.
+    #[test]
+    fn the_edges_of_a_window_are_its_earliest_and_latest_rows() {
+        // Rows 0..5 of one group, at times 10, 20, 20, 30, 40; rows 1 and 2
+        // tie at 20, row 2 ranked first.
+        let times = [10, 20, 20, 30, 40];
+        let groups =
+            Groups::new(&times, &[0; 5], &[vec![0]], &[Some(0), Some(0), None], 1).unwrap();
+        let rank = [0, 2, 1, 3, 4];
+        let taken = [true; 5];
+        // Example 0 over (10, 20], example 1 over (0, 40], example 2 none.
+        let bounds = Bounds {
+            starts: Some(&[10, 0, 0]),
+            ends: &[20, 40, 40],
+        };
+        let first = groups.edges(bounds, &taken, &rank, false).unwrap();
+        let last = groups.edges(bounds, &taken, &rank, true).unwrap();
+        assert_eq!(first, vec![Some(2), Some(0), None]);
+        assert_eq!(last, vec![Some(1), Some(4), None]);
+        // A row the filter drops is never an edge.
+        let taken = [false, true, true, true, false];
+        let first = groups.edges(bounds, &taken, &rank, false).unwrap();
+        let last = groups.edges(bounds, &taken, &rank, true).unwrap();
+        assert_eq!(first, vec![Some(2), Some(2), None]);
+        assert_eq!(last, vec![Some(1), Some(3), None]);
     }
 }

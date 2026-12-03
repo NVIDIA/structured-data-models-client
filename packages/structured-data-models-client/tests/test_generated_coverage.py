@@ -111,14 +111,6 @@ KNOWN: list[Known] = [
         refused=lambda reason: reason != 'meaning',
     ),
     Known(
-        lambda case: case.question.target == 'COUNT_DISTINCT',
-        'plan item: COUNT_DISTINCT is refused as not supported',
-    ),
-    Known(
-        lambda case: case.question.target in ('FIRST', 'LAST'),
-        'plan item: FIRST and LAST are refused as not supported',
-    ),
-    Known(
         lambda case: (
             case.question.target == 'rank'
             and case.question.filter not in ('none', 'entity')

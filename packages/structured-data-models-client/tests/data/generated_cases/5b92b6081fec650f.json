@@ -3,6 +3,96 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
+  "labels": [
+   {
+    "2024-01-01": [
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "float",
+       "value": 1.5
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "float",
+       "value": 1.5
+      }
+     ]
+    ],
+    "2024-01-31": [
+     [
+      {
+       "type": "int",
+       "value": 1
+      },
+      {
+       "type": "float",
+       "value": 35.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "float",
+       "value": 0.5
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "float",
+       "value": 0.5
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 4
+      },
+      {
+       "type": "float",
+       "value": 35.0
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "int",
+       "value": 1
+      },
+      {
+       "type": "float",
+       "value": 8.5
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 4
+      },
+      {
+       "type": "float",
+       "value": 8.5
+      }
+     ]
+    ]
+   }
+  ],
   "task": "regression"
  },
  "indices": [
@@ -41,7 +131,6 @@
    "p1_id"
   ]
  },
- "known": "plan item: FIRST and LAST are refused as not supported",
  "links": [
   [
    "facts",

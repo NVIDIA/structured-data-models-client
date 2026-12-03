@@ -520,7 +520,7 @@ impl TypeValidator<'_> {
         use AggregationType as A;
         if !matches!(
             aggr,
-            A::ListDistinct | A::Last | A::First | A::Count | A::Min | A::Max
+            A::ListDistinct | A::Last | A::First | A::Count | A::CountDistinct | A::Min | A::Max
         ) && (target_stype == Stype::Id || target_is_key)
         {
             response.errors.push(ValidationError::new(

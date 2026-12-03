@@ -35,8 +35,6 @@ pub struct Permits {
     pub text_order: bool,
     /// `PQL_MODEL_UNSUPPORTED_COLUMN_OPERATION`.
     pub any_column_in_filters: bool,
-    /// `PQL_MODEL_UNSUPPORTED_AGGREGATION`.
-    pub first_last_count_distinct: bool,
     /// `PQL_MODEL_UNSUPPORTED_AGGREGATION_COLUMN`.
     pub non_numeric_aggregation: bool,
     /// `PQL_MODEL_AGGREGATION_NEEDS_FOREIGN_KEY`.
@@ -58,7 +56,6 @@ impl Default for Permits {
             implicit_joins: false,
             text_order: false,
             any_column_in_filters: false,
-            first_last_count_distinct: false,
             non_numeric_aggregation: false,
             list_distinct_anywhere: false,
             nested_aggregation: false,

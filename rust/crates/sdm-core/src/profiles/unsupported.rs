@@ -86,7 +86,6 @@ pub enum Rule {
     PastWindow,
     MixedStaticAndTemporal,
     StaticListDistinctClassify,
-    FirstLastOfForeignKey,
     ForWhenTraining,
     EntitiesWhenTraining,
     StaticMultilabel,
@@ -96,7 +95,6 @@ pub enum Rule {
     TextOrder,
     KeyColumnFilter,
     ColumnOperation,
-    FirstLastCountDistinct,
     NonNumericAggregation,
     ListDistinctOutsideTarget,
     NestedAggregation,
@@ -141,7 +139,6 @@ impl Rule {
             R::PastWindow => "past_window",
             R::MixedStaticAndTemporal => "mixed_static_and_temporal",
             R::StaticListDistinctClassify => "static_list_distinct_classify",
-            R::FirstLastOfForeignKey => "first_last_of_foreign_key",
             R::ForWhenTraining => "for_when_training",
             R::EntitiesWhenTraining => "entities_when_training",
             R::StaticMultilabel => "static_multilabel",
@@ -151,7 +148,6 @@ impl Rule {
             R::TextOrder => "text_order",
             R::KeyColumnFilter => "key_column_filter",
             R::ColumnOperation => "column_operation",
-            R::FirstLastCountDistinct => "first_last_count_distinct",
             R::NonNumericAggregation => "non_numeric_aggregation",
             R::ListDistinctOutsideTarget => "list_distinct_outside_target",
             R::NestedAggregation => "nested_aggregation",
@@ -284,13 +280,6 @@ pub const UNSUPPORTED: &[Unsupported] = &[
     )
     .instead("Give LIST_DISTINCT a time range, such as (0, 30, days)."),
     entry(
-        R::FirstLastOfForeignKey,
-        Pql("PQL_TARGET_AGGREGATION_ON_FOREIGN_KEY"),
-        Validator,
-        "FIRST or LAST of a foreign key",
-        Planned(8),
-    ),
-    entry(
         R::ForWhenTraining,
         Pql("PQL_MODEL_FOR_REQUIRES_PRETRAINED"),
         Validator,
@@ -360,14 +349,6 @@ pub const UNSUPPORTED: &[Unsupported] = &[
         Planned(8),
     )
     .instead("Filter on a numerical or categorical column, or declare the column categorical."),
-    entry(
-        R::FirstLastCountDistinct,
-        Pql("PQL_MODEL_UNSUPPORTED_AGGREGATION"),
-        Validator,
-        "FIRST, LAST or COUNT_DISTINCT",
-        Planned(8),
-    )
-    .instead("Use COUNT, SUM, AVG, MIN or MAX."),
     entry(
         R::NonNumericAggregation,
         Pql("PQL_MODEL_UNSUPPORTED_AGGREGATION_COLUMN"),

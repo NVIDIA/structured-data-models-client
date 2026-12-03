@@ -315,18 +315,6 @@ impl<'a> PredictiveQueryValidator<'a> {
         if !self.schema.all_keys().contains(&&target_key) {
             return response;
         }
-        if matches!(aggr, AggregationType::First | AggregationType::Last) {
-            response.errors.push(ValidationError::new(
-                "Aggregation not supported on foreign key columns",
-                format!(
-                    "{}: LAST and FIRST aggregations are not supported onforeign key columns like \
-                     {target_key} yet. Currently, only LIST_DISTINCT is supported.",
-                    loc_start(&target)
-                ),
-                codes::TARGET_AGGREGATION_ON_FOREIGN_KEY,
-                span(&target),
-            ));
-        }
         if aggr != AggregationType::ListDistinct {
             return response;
         }

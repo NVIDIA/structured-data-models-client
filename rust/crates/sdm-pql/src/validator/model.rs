@@ -365,25 +365,22 @@ impl ModelValidator<'_> {
         let mut response = ValidationResponse::default();
         if let Some(aggr) = ast::aggr(node) {
             let target = ast::target(node).expect("an aggregation has a target");
-            if matches!(
-                aggr,
-                AggregationType::First | AggregationType::Last | AggregationType::CountDistinct
-            ) && !self.permits.first_last_count_distinct
-            {
-                response.errors.push(ValidationError::new(
-                    "Unsupported aggregation",
-                    format!(
-                        "{}: Aggregation {aggr} type is not supported in the foundation model \
-                         queries.",
-                        loc_start(node)
-                    ),
-                    codes::MODEL_UNSUPPORTED_AGGREGATION,
-                    span(node),
-                ));
-            }
             let numerical = ast::dtype(&target).is_some_and(|d| d.is_numerical());
+            // A distinct count, a first and a last read any column a model
+            // predicts, a number or not: a category or an ID too, never free
+            // text or a time (owner, 1 Dec).
+            let predicted = matches!(
+                ast::stype(&target),
+                Some(Stype::Numerical | Stype::Categorical | Stype::Id)
+            );
+            let any_predicted = predicted
+                && matches!(
+                    aggr,
+                    AggregationType::CountDistinct | AggregationType::First | AggregationType::Last
+                );
             if !numerical
                 && aggr != AggregationType::ListDistinct
+                && !any_predicted
                 && !self.permits.non_numeric_aggregation
             {
                 response.errors.push(ValidationError::new(
@@ -449,9 +446,17 @@ impl ModelValidator<'_> {
         if aggr == Some(AggregationType::ListDistinct) && permit_list_distinct {
             permit_fkey = true;
         }
-        if aggr == Some(AggregationType::Count) {
+        if matches!(
+            aggr,
+            Some(AggregationType::Count | AggregationType::CountDistinct)
+        ) {
             permit_fkey = true;
             permit_pkey = true;
+        }
+        // The first or last row's foreign key is one of the keys it holds,
+        // a class (owner, 1 Dec).
+        if matches!(aggr, Some(AggregationType::First | AggregationType::Last)) {
+            permit_fkey = true;
         }
         if ast::is_condition(node) {
             permit_list_distinct = false;

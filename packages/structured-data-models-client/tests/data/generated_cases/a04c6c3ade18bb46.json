@@ -3,6 +3,188 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
+  "labels": [
+   {
+    "2023-12-02": [
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "str",
+       "value": "Red"
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 4
+      },
+      {
+       "type": "str",
+       "value": "blue"
+      }
+     ]
+    ],
+    "2024-01-01": [
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "str",
+       "value": "green"
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "str",
+       "value": "red"
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 4
+      },
+      {
+       "type": "str",
+       "value": "red"
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "str",
+       "value": "Red"
+      }
+     ]
+    ],
+    "2024-01-31": [
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "str",
+       "value": "Red"
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "str",
+       "value": "blue"
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 4
+      },
+      {
+       "type": "str",
+       "value": "blue"
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "str",
+       "value": "green"
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "str",
+       "value": "Red"
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "int",
+       "value": 1
+      },
+      {
+       "type": "str",
+       "value": "Red"
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "str",
+       "value": "Red"
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "str",
+       "value": "Red"
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 4
+      },
+      {
+       "type": "str",
+       "value": "green"
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "str",
+       "value": "red"
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "str",
+       "value": "green"
+      }
+     ]
+    ]
+   }
+  ],
   "task": "multiclass_classification"
  },
  "indices": [
@@ -43,7 +225,6 @@
    "p1_id"
   ]
  },
- "known": "plan item: FIRST and LAST are refused as not supported",
  "links": [
   [
    "facts",

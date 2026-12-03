@@ -621,7 +621,9 @@ def label(case: Any, found: Answer, entity: Any, anchor: pd.Timestamp) -> Any:
             value = float(max(_exact(v) for v in column))
         else:
             edge = at.min() if aggregation == 'FIRST' else at.max()
-            tied = {_typed_label(question, v) for v in column[at == edge]}
+            # Typed as a static column's label is: the client reads the
+            # edge row's value as it reads a column of the entity's row.
+            tied = {_static_label(question, v) for v in column[at == edge]}
             return (
                 next(iter(tied)) if len(tied) == 1 else OneOf(frozenset(tied))
             )

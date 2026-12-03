@@ -345,8 +345,13 @@ pub fn seed_scalar(seed: &Seed) -> Result<Scalar, CoreError> {
 /// A windowed aggregation of a table referring to the entity's.
 #[derive(Debug, Clone)]
 struct Windowed {
-    /// None for the explicit list-valued Shape::Links path.
+    /// None for the explicit list-valued Shape::Links path, and for
+    /// `FIRST` and `LAST` ([`Windowed::latest`]).
     aggregation: Option<labels::Aggregation>,
+    /// `FIRST` (false) or `LAST` (true): the value of the window's
+    /// earliest or latest row, a column of the examples
+    /// ([`Groups::edges`](labels::Groups::edges)).
+    latest: Option<bool>,
     /// The aggregated table, and its column; none for the table's `*`.
     table: String,
     /// The path its rows follow to the entity's table, as the query's
@@ -544,6 +549,14 @@ fn asked(query: &CheckedQuery, plan: &Plan) -> Result<Asked, CoreError> {
     let target = target_shape(&query.target, &entity.table, plan)?;
     let task = match &target {
         Shape::Condition { .. } | Shape::Not(_) | Shape::Both { .. } => Task::Binary,
+        // `FIRST` or `LAST` of a category or an ID is one of its values.
+        Shape::Aggregated(Windowed {
+            latest: Some(_), ..
+        }) => match query.target.stype {
+            Some(Stype::Id | Stype::Categorical) => Task::Multiclass,
+            Some(Stype::Numerical) => Task::Regression,
+            _ => return Err(not_yet("target_stype")),
+        },
         Shape::Aggregated(_) | Shape::Links(_) => Task::Regression,
         Shape::Column(_) => match query.target.stype {
             Some(Stype::Id | Stype::Categorical) => Task::Multiclass,
@@ -772,16 +785,18 @@ fn shape(node: &PqlNode, entity_table: &str, plan: &Plan) -> Result<Shape, CoreE
             window,
             ..
         } => {
-            let aggregation = match aggregation {
-                Aggregation::Sum => labels::Aggregation::Sum,
-                Aggregation::Count => labels::Aggregation::Count,
-                Aggregation::Avg => labels::Aggregation::Avg,
-                Aggregation::Min => labels::Aggregation::Min,
-                Aggregation::Max => labels::Aggregation::Max,
+            let (aggregation, latest) = match aggregation {
+                Aggregation::Sum => (Some(labels::Aggregation::Sum), None),
+                Aggregation::Count => (Some(labels::Aggregation::Count), None),
+                Aggregation::Avg => (Some(labels::Aggregation::Avg), None),
+                Aggregation::Min => (Some(labels::Aggregation::Min), None),
+                Aggregation::Max => (Some(labels::Aggregation::Max), None),
+                Aggregation::CountDistinct => (Some(labels::Aggregation::CountDistinct), None),
+                Aggregation::First => (None, Some(false)),
+                Aggregation::Last => (None, Some(true)),
                 // List-valued targets use target_shape; a scalar operand
                 // cannot consume an entire set of related identifiers.
                 Aggregation::ListDistinct => return Err(not_yet("aggregation")),
-                _ => return Err(assumed(Rule::FirstLastCountDistinct)),
             };
             // A column of the aggregated table, or its rows a filter
             // chooses (`execute_filter`).
@@ -801,7 +816,8 @@ fn shape(node: &PqlNode, entity_table: &str, plan: &Plan) -> Result<Shape, CoreE
             let window = window.ok_or_else(|| invariant(Invariant::AggregationHasWindow))?;
             let path = planned(plan, &column.table, entity_table)?;
             Ok(Shape::Aggregated(Windowed {
-                aggregation: Some(aggregation),
+                aggregation,
+                latest,
                 table: column.table.clone(),
                 path,
                 column: (column.column != "*").then(|| column.column.clone()),
@@ -858,6 +874,7 @@ fn target_shape(node: &PqlNode, entity: &str, plan: &Plan) -> Result<Shape, Core
         let path = planned(plan, &column.table, entity)?;
         return Ok(Shape::Links(Windowed {
             aggregation: None,
+            latest: None,
             table: column.table.clone(),
             path,
             column: Some(column.column.clone()),
@@ -5087,7 +5104,9 @@ fn null_compared(target: &Shape, mask: &[bool]) -> Result<(), CoreError> {
     let rule = match aggregation {
         labels::Aggregation::Avg => "average_null",
         labels::Aggregation::Min | labels::Aggregation::Max => "min_max_null",
-        labels::Aggregation::Sum | labels::Aggregation::Count => return Ok(()),
+        labels::Aggregation::Sum
+        | labels::Aggregation::Count
+        | labels::Aggregation::CountDistinct => return Ok(()),
     };
     let batch = &mask[..mask.len().min(LABEL_BATCH)];
     if batch.is_empty() {
@@ -5481,6 +5500,9 @@ struct Fetched {
 /// whose entity reaches no row of a shared parent.
 struct Folded {
     aggregated: BTreeMap<String, labels::Aggregated>,
+    /// Each `FIRST` and `LAST` the query asks, by its form: the value of
+    /// each example's edge row, null where it has none.
+    picked: BTreeMap<String, ArrayRef>,
     links: Option<Vec<Option<Vec<sdm_engine::frame_labels::LinkValue>>>>,
     unreached: Vec<usize>,
 }
@@ -5496,6 +5518,20 @@ impl Folded {
                         whole.values[example] = aggregated.values[example];
                         whole.present[example] = aggregated.present[example];
                     }
+                }
+            }
+        }
+        if !part.picked.is_empty() {
+            let takes = arrow_array::BooleanArray::from(
+                (0..groups.examples())
+                    .map(|e| groups.takes(e))
+                    .collect::<Vec<_>>(),
+            );
+            for (name, picked) in part.picked {
+                if let Some(whole) = self.picked.get_mut(&name)
+                    && let Ok(merged) = arrow_select::zip::zip(&takes, &picked, &*whole)
+                {
+                    *whole = merged;
                 }
             }
         }
@@ -5590,8 +5626,16 @@ impl Labelling<'_> {
     /// target, over `fetched`.
     fn fold(&self, wanted: &[&Windowed], fetched: &Fetched) -> Result<Folded, CoreError> {
         let mut aggregated = BTreeMap::new();
+        let mut picked = BTreeMap::new();
         let mut links = None;
         for windowed in wanted {
+            if windowed.latest.is_some() {
+                picked.insert(
+                    format!("{windowed:?}"),
+                    edge_values(windowed, fetched, &self.examples.anchors, "anchor_time")?,
+                );
+                continue;
+            }
             match windowed.aggregation {
                 Some(_) => {
                     if let Some(column) = &windowed.column
@@ -5627,6 +5671,7 @@ impl Labelling<'_> {
         }
         Ok(Folded {
             aggregated,
+            picked,
             links,
             unreached: fetched.unreached.clone(),
         })
@@ -5654,6 +5699,13 @@ impl Labelling<'_> {
                 } else {
                     condition_column(array, self.entity_rows)?
                 })
+            }
+            Shape::Aggregated(windowed) if windowed.latest.is_some() => {
+                let picked = fetched
+                    .get(&windowed.key())
+                    .and_then(|folded| folded.picked.get(&format!("{windowed:?}")))
+                    .ok_or_else(|| internal("an aggregation's table was not read"))?;
+                edge_target(picked, whole)?
             }
             Shape::Aggregated(windowed) => labels::Target::Aggregated(
                 fetched
@@ -5702,6 +5754,17 @@ fn temporal_target(
 ) -> Result<labels::Target, CoreError> {
     let part = |inner: &Shape| temporal_target(inner, fetched, anchors, examples, field);
     Ok(match shape {
+        Shape::Aggregated(windowed) if windowed.latest.is_some() => edge_target(
+            &edge_values(
+                windowed,
+                fetched
+                    .get(&windowed.key())
+                    .ok_or_else(|| internal("an aggregation's table was not read"))?,
+                anchors,
+                field,
+            )?,
+            false,
+        )?,
         Shape::Aggregated(windowed) => labels::Target::Aggregated(aggregate(
             windowed,
             fetched
@@ -6398,9 +6461,20 @@ fn aggregate(
 ) -> Result<labels::Aggregated, CoreError> {
     let ends = shifted(anchors, windowed.end, field)?;
     let starts = shifted_start(anchors, windowed.start, field)?;
-    let values = match &windowed.column {
-        Some(column) => label_values(named(&fetched.rows, column)?)?,
-        None => labels::Values::Ones(fetched.rows.num_rows()),
+    let values = match (&windowed.column, windowed.aggregation) {
+        // A distinct count reads each row's value as a code, one per
+        // distinct value, of any type.
+        (Some(column), Some(labels::Aggregation::CountDistinct)) => {
+            let (_, which) = distinct_keys(named(&fetched.rows, column)?)?;
+            labels::Values::Int(
+                which
+                    .into_iter()
+                    .map(|code| code.and_then(|c| i64::try_from(c).ok()))
+                    .collect(),
+            )
+        }
+        (Some(column), _) => label_values(named(&fetched.rows, column)?)?,
+        (None, _) => labels::Values::Ones(fetched.rows.num_rows()),
     };
     let kept = match &windowed.filter {
         None => None,
@@ -6429,6 +6503,93 @@ fn aggregate(
         aggregated.present[example] = false;
     }
     Ok(aggregated)
+}
+
+/// `windowed`, a `FIRST` or `LAST`, over each example's rows of its table in
+/// `fetched`: the value of its window's earliest or latest row its filter
+/// keeps and that holds a value (`execute_aggregation`'s rows), null where
+/// there is none. Of rows at one time, the least value is the first and
+/// the greatest the last ([`labels::Groups::edges`]).
+fn edge_values(
+    windowed: &Windowed,
+    fetched: &Fetched,
+    anchors: &[i64],
+    field: &str,
+) -> Result<ArrayRef, CoreError> {
+    let column = windowed
+        .column
+        .as_ref()
+        .ok_or_else(|| invariant(Invariant::AggregatesAColumn))?;
+    let values = named(&fetched.rows, column)?;
+    let ends = shifted(anchors, windowed.end, field)?;
+    let starts = shifted_start(anchors, windowed.start, field)?;
+    let kept = match &windowed.filter {
+        None => None,
+        Some(filter) => Some(labels::truth(&row_condition(filter, &fetched.rows)?)?.values),
+    };
+    let present = condition_column(values, &(0..values.len()).collect::<Vec<_>>())?;
+    let taken: Vec<bool> = (0..values.len())
+        .map(|row| column_present(&present, row) && kept.as_ref().is_none_or(|kept| kept[row]))
+        .collect();
+    // Each row's place among the values in order, which breaks a tie.
+    let converter =
+        arrow_row::RowConverter::new(vec![arrow_row::SortField::new(values.data_type().clone())])
+            .map_err(|_| internal("values could not be compared"))?;
+    let rows = converter
+        .convert_columns(std::slice::from_ref(values))
+        .map_err(|_| internal("values could not be compared"))?;
+    let mut order: Vec<usize> = (0..values.len()).collect();
+    order.sort_by(|&a, &b| rows.row(a).cmp(&rows.row(b)));
+    let mut rank = vec![0_u32; values.len()];
+    for (place, &row) in order.iter().enumerate() {
+        rank[row] = u32::try_from(place).unwrap_or(u32::MAX);
+    }
+    let edges = fetched.groups.edges(
+        labels::Bounds {
+            starts: starts.as_deref(),
+            ends: &ends,
+        },
+        &taken,
+        &rank,
+        windowed.latest.unwrap_or(false),
+    )?;
+    let mut picked = edges;
+    for &example in &fetched.unreached {
+        picked[example] = None;
+    }
+    let indices = UInt32Array::from(
+        picked
+            .iter()
+            .map(|row| row.and_then(|r| u32::try_from(r).ok()))
+            .collect::<Vec<_>>(),
+    );
+    arrow_select::take::take(values.as_ref(), &indices, None)
+        .map_err(|_| internal("a first or last value could not be taken"))
+}
+
+/// Whether row `row` of a column read for a condition holds a value: not
+/// null, and for a float not NaN.
+fn column_present(column: &labels::Column, row: usize) -> bool {
+    match column {
+        labels::Column::Float(v) => v[row].is_some_and(|v| !v.is_nan()),
+        labels::Column::Int(v) | labels::Column::Time(v) => v[row].is_some(),
+        labels::Column::Bool(v) => v[row].is_some(),
+        labels::Column::Text(v) => v[row].is_some(),
+        labels::Column::Decimal { values, .. } => values[row].is_some(),
+        labels::Column::UInt(v) => v[row].is_some(),
+    }
+}
+
+/// The values a `FIRST` or `LAST` picked, one per example, as a target:
+/// read as a static column is (`whole`, the whole target) or as a
+/// condition's column.
+fn edge_target(picked: &ArrayRef, whole: bool) -> Result<labels::Target, CoreError> {
+    let rows: Vec<usize> = (0..picked.len()).collect();
+    Ok(labels::Target::Column(if whole {
+        static_column(picked, &rows)?
+    } else {
+        condition_column(picked, &rows)?
+    }))
 }
 
 /// The link target `window`'s labels over `fetched`, one for each example
@@ -6896,6 +7057,7 @@ mod tests {
         Shape::Condition {
             target: Box::new(Shape::Aggregated(Windowed {
                 aggregation: Some(labels::Aggregation::Count),
+                latest: None,
                 table: "orders".to_owned(),
                 path: orders_to_users(),
                 column: None,
@@ -7197,17 +7359,6 @@ mod lifted {
             |c| c.implicit_joins = true,
         );
         refused_by(asked(&query.0, &query.1), Rule::ImplicitJoin);
-    }
-
-    #[test]
-    fn first_last_and_count_distinct_are_refused_by_their_rule() {
-        let query = lifted(
-            "PREDICT FIRST(orders.amount, 0, 30, days) FOR EACH users.user_id",
-            true,
-            Rule::FirstLastCountDistinct,
-            |c| c.first_last_count_distinct = true,
-        );
-        refused_by(asked(&query.0, &query.1), Rule::FirstLastCountDistinct);
     }
 
     #[test]

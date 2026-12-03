@@ -9,6 +9,11 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **`COUNT_DISTINCT`, `FIRST` and `LAST` are answered.**
+  Each aggregates the rows an entity's window holds, as every aggregation does: `COUNT_DISTINCT` counts their distinct values (0 with no row), and `FIRST` and `LAST` take the value of the earliest and the latest row (no label with no row).
+  Of rows at the same time, `FIRST` takes the least value and `LAST` the greatest, so the label never depends on the order a source returns rows in.
+  They read any column a model predicts: a number's `FIRST` or `LAST` is a regression, a category's or an ID's (a foreign key's too) a class of its values, and `COUNT_DISTINCT` is a count.
+  They were refused with `PQL_MODEL_UNSUPPORTED_AGGREGATION`, `PQL_MODEL_UNSUPPORTED_AGGREGATION_COLUMN` or `PQL_TARGET_AGGREGATION_ON_FOREIGN_KEY`; the first and last of those codes are gone.
 - **`FOR t.c IN (...)` narrows the entities `indices=` names.**
   Both name the entities to score, and the list was dropped in favour of `indices` without a word.
   The entities scored are now the indices the list names, as a `WHERE` filter keeps rows, and the indices it leaves out are said (`FILTER_CHOSE_EXAMPLES`), with how many and some of them; `FOR t.c = 1` is a list of one.

@@ -31,15 +31,6 @@ fn diagnostic_rules_return_their_named_errors() {
         ),
         (
             "schema-1",
-            "RELATIONAL",
-            r###"PREDICT LAST(orders.status, 0, 30, days) FOR EACH users.user_id"###,
-            &[
-                "PQL_MODEL_UNSUPPORTED_AGGREGATION",
-                "PQL_MODEL_UNSUPPORTED_AGGREGATION_COLUMN",
-            ],
-        ),
-        (
-            "schema-1",
             "FINE_TUNING",
             r###"PREDICT LIST_DISTINCT(orders.product_id) RANK TOP 3 FOR EACH users.user_id"###,
             &[
@@ -212,12 +203,6 @@ fn diagnostic_rules_return_their_named_errors() {
             "RELATIONAL",
             r###"PREDICT SUM(orders.product_id, 0, 30, days) FOR EACH users.user_id"###,
             &["PQL_TYPE_AGGREGATION_ON_KEY_COLUMN"],
-        ),
-        (
-            "schema-1",
-            "RELATIONAL",
-            r###"PREDICT LAST(orders.product_id, 0, 30, days) FOR EACH users.user_id"###,
-            &["PQL_TARGET_AGGREGATION_ON_FOREIGN_KEY"],
         ),
         (
             "schema-3",
@@ -416,6 +401,35 @@ fn diagnostic_rules_return_their_named_errors() {
             .map(|d| d.code.as_str())
             .collect();
         assert_eq!(&codes, expected, "{text}");
+    }
+}
+
+/// `COUNT_DISTINCT`, `FIRST` and `LAST` of a number, a category or a key
+/// are answered (owner, 1 Dec).
+#[test]
+fn first_last_and_distinct_counts_are_accepted() {
+    for text in [
+        "PREDICT LAST(orders.status, 0, 30, days) FOR EACH users.user_id",
+        "PREDICT FIRST(orders.product_id, 0, 30, days) FOR EACH users.user_id",
+        "PREDICT COUNT_DISTINCT(orders.status, 0, 30, days) FOR EACH users.user_id",
+        "PREDICT COUNT_DISTINCT(orders.product_id, 0, 30, days) > 2 FOR EACH users.user_id",
+    ] {
+        let got = resolve(
+            text,
+            &schema("schema-1"),
+            &profile("RELATIONAL"),
+            &facts(),
+            &NoZones,
+        )
+        .unwrap();
+        let errors: Vec<_> = got
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .map(|d| d.code.as_str())
+            .collect();
+        assert!(errors.is_empty(), "{text}: {errors:?}");
+        assert!(got.query.is_some(), "{text}");
     }
 }
 
