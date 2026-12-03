@@ -254,12 +254,6 @@ fn diagnostic_rules_return_their_named_errors() {
         ),
         (
             "schema-1",
-            "FINE_TUNING",
-            r###"PREDICT users.age FOR EACH users.user_id WHERE COUNT(orders.*, -30, 0, days) > 0"###,
-            &["PQL_TIME_TEMPORAL_AGGREGATION_NOT_ALLOWED"],
-        ),
-        (
-            "schema-1",
             "RELATIONAL",
             r###"PREDICT LIST_DISTINCT(orders.product_id, 0, 7, days) FOR EACH products.product_id"###,
             &["PQL_TARGET_EMPTY"],
@@ -407,12 +401,14 @@ fn diagnostic_rules_return_their_named_errors() {
 /// `COUNT_DISTINCT`, `FIRST` and `LAST` of a number, a category or a key
 /// are answered (owner, 1 Dec).
 #[test]
-fn first_last_and_distinct_counts_are_accepted() {
+fn aggregations_answered_since_step_8_are_accepted() {
     for text in [
         "PREDICT LAST(orders.status, 0, 30, days) FOR EACH users.user_id",
         "PREDICT FIRST(orders.product_id, 0, 30, days) FOR EACH users.user_id",
         "PREDICT COUNT_DISTINCT(orders.status, 0, 30, days) FOR EACH users.user_id",
         "PREDICT COUNT_DISTINCT(orders.product_id, 0, 30, days) > 2 FOR EACH users.user_id",
+        // A static target kept by a windowed entity filter (Q6, owner, 2 Dec).
+        "PREDICT users.age FOR EACH users.user_id WHERE COUNT(orders.*, -INF, 0, days) > 0",
     ] {
         let got = resolve(
             text,

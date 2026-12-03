@@ -82,7 +82,6 @@ pub enum Rule {
     TabularRelationships,
     SampledSource,
     TemporalTarget,
-    TemporalAggregationInFilter,
     PastWindow,
     MixedStaticAndTemporal,
     StaticListDistinctClassify,
@@ -135,7 +134,6 @@ impl Rule {
             R::TabularRelationships => "tabular_relationships",
             R::SampledSource => "sampled_source",
             R::TemporalTarget => "temporal_target",
-            R::TemporalAggregationInFilter => "temporal_aggregation_in_filter",
             R::PastWindow => "past_window",
             R::MixedStaticAndTemporal => "mixed_static_and_temporal",
             R::StaticListDistinctClassify => "static_list_distinct_classify",
@@ -248,14 +246,6 @@ pub const UNSUPPORTED: &[Unsupported] = &[
         "the model predicts a value as it stands, and the target has a window",
         ModelLimit,
     ),
-    entry(
-        R::TemporalAggregationInFilter,
-        Pql("PQL_TIME_TEMPORAL_AGGREGATION_NOT_ALLOWED"),
-        Validator,
-        "a windowed aggregation where the query reads a static value",
-        NoAnswer,
-    )
-    .instead("Filter on a column of the entity table, or give the target a window."),
     entry(
         R::PastWindow,
         Pql("PQL_TIME_PAST_NOT_ALLOWED"),

@@ -25,7 +25,6 @@ pub struct Allow {
     pub future_looking: bool,
     pub past_looking: bool,
     pub static_: bool,
-    pub temporal: bool,
 }
 
 impl Default for Allow {
@@ -34,7 +33,6 @@ impl Default for Allow {
             future_looking: true,
             past_looking: true,
             static_: true,
-            temporal: true,
         }
     }
 }
@@ -143,20 +141,6 @@ impl TimeRangeValidator<'_> {
         let target_table_name = target_col_key.table_name.clone();
         let window = ast::aggr_time_range(node);
         let node_text = ast::to_string(node);
-        if !allow.temporal && window.is_some() {
-            response.errors.push(ValidationError::new(
-                "Temporal aggregation not allowed",
-                format!(
-                    "{}: {query_name} aggregation {node_text} has a time range but temporal \
-                     aggregation is not supported here. This error usually happens when one \
-                     tries to use a temporal aggregation in a filter in a query with a static \
-                     target that does not contain any temporal aggregations.",
-                    loc_start(node)
-                ),
-                codes::TIME_TEMPORAL_AGGREGATION_NOT_ALLOWED,
-                span(node),
-            ));
-        }
         let table = self.schema.table_or_empty(&target_table_name);
         if table.time_col.is_none() && window.is_some() {
             response.errors.push(ValidationError::new(
@@ -396,11 +380,9 @@ impl TimeRangeValidator<'_> {
     /// target and `ASSUMING` may not look back.
     pub fn validate_time_ranges(&self, query: &ParsedQuery) -> ValidationResponse {
         let mut response = ValidationResponse::default();
-        let mut allow_temporal = true;
         let mut allow_static_target = true;
         if query.target_timeframe().is_none() {
             response = response.merge(self.static_query_validations(query));
-            allow_temporal = false;
         } else {
             allow_static_target = false;
         }
@@ -408,9 +390,10 @@ impl TimeRangeValidator<'_> {
             &query.entity_ast,
             ENTITY,
             query.problem_type,
+            // A windowed aggregation in the entity filter of a static query
+            // counts up to each example's anchor (Q6, owner, 2 Dec).
             Allow {
                 future_looking: false,
-                temporal: allow_temporal,
                 ..Allow::default()
             },
             false,

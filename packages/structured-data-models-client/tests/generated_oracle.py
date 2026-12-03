@@ -380,8 +380,6 @@ def answer(case: Any) -> Answer:
             raise NoAnswer('meaning', f'{dtype} as {stype}')
     stype = question.stype
     target = question.target
-    if not question.windowed and question.filter == 'entity':
-        raise NoAnswer('static-filter', 'a window filter on a static target')
     if target == 'linked-static':
         raise NoAnswer('linked-target', 'd0.city is not the entity table')
     if target == 'past':

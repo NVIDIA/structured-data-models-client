@@ -9,6 +9,9 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **A static target can keep its examples by a windowed entity filter.**
+  `PREDICT users.age FOR EACH users.user_id WHERE COUNT(orders.*, -INF, 0, days) > 0` learns from the users who had ordered by each example's anchor, the age read as it is now.
+  It was refused with `PQL_TIME_TEMPORAL_AGGREGATION_NOT_ALLOWED`, which is gone.
 - **`COUNT_DISTINCT`, `FIRST` and `LAST` are answered.**
   Each aggregates the rows an entity's window holds, as every aggregation does: `COUNT_DISTINCT` counts their distinct values (0 with no row), and `FIRST` and `LAST` take the value of the earliest and the latest row (no label with no row).
   Of rows at the same time, `FIRST` takes the least value and `LAST` the greatest, so the label never depends on the order a source returns rows in.

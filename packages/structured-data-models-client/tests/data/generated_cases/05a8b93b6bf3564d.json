@@ -4,11 +4,13 @@
  "context_anchor_time": "2024-03-01",
  "expected": {
   "code": "INVALID_REQUEST",
-  "one_of": [],
-  "refusal": "static-filter",
-  "says": [
-   "temporal aggregation is not supported here"
-  ]
+  "one_of": [
+   "is not reachable through a foreign key",
+   "a query follows one foreign key rather than a path",
+   "There is no foreign key from table"
+  ],
+  "refusal": "linked-target",
+  "says": []
  },
  "indices": [
   {
