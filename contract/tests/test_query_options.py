@@ -35,14 +35,13 @@ CASES = ROOT / 'contract/cases/s1'
 DATABASES = ('duckdb', 'sqlite', 'postgres')
 
 #: The entity filter cases, by id: the filter's condition, as the
-#: reference's notice quotes it (none where the validator refuses the
-#: query first).
+#: reference's notice quotes it.
 FILTERED = {
     'filter.entity-column': 'users.age > 22',
     'filter.entity-text': "users.country = 'DE'",
     'filter.entity-aggregation': 'COUNT(orders.*, -60, 0, days) > 0',
     'filter.matches-none': 'users.age > 100',
-    'filter.event-column': None,
+    'filter.event-column': 'orders.price > 5',
     'filter.ranking': 'users.age > 22',
 }
 #: The named-entity cases, by id: the entities the query names.
@@ -133,6 +132,7 @@ CALLS = {
             'filter.entity-column',
             'filter.entity-text',
             'filter.entity-aggregation',
+            'filter.event-column',
             'ids.in-list-other-indices',
             'ids.absent',
             'assuming.regression',
@@ -160,7 +160,6 @@ WARNED = {
     **{
         case_id: [('SDMWarning', f'the entity filter {condition!r} selects')]
         for case_id, condition in FILTERED.items()
-        if condition is not None
     },
     'explain.not-answered': [
         ('SDMWarning', "kumo-relational answered without ['explanation']")
@@ -173,7 +172,6 @@ WARNED = {
 #: request is not one the core accepts".
 NAMED = {
     'filter.matches-none': ['users.age > 100'],
-    'filter.event-column': ['orders.price'],
     'ids.wrong-type': ['users.user_id'],
     'assuming.no-examples': ['context examples'],
     'assuming.static': ['users.age > 22'],
@@ -262,7 +260,7 @@ def test_each_entity_filter_case_filters_the_entity(case_id: str) -> None:
     pql = case['input']['pql']
     entity = pql[pql.index(' FOR EACH users.user_id WHERE ') :]
     condition = FILTERED[case_id]
-    assert condition is None or entity.endswith(f'WHERE {condition}')
+    assert entity.endswith(f'WHERE {condition}')
     if case_id == 'filter.ranking':
         assert ' RANK TOP 2 ' in pql
         assert case['input']['materialize']['candidates'] == [0, 1, 2]
@@ -435,7 +433,7 @@ def test_query_options_preserve_authored_behavior(case_key: str) -> None:
     ]
     assert warned == expected_warnings, vector['warnings']
     assert len(vector['warnings']) == len(expected_warnings)
-    if case_id in FILTERED and FILTERED[case_id] is not None:
+    if case_id in FILTERED:
         text = vector['warnings'][0][1]
         count = len(case['input']['materialize']['indices'])
         assert f'does not narrow the {count} rows named for scoring' in text
