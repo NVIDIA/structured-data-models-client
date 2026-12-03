@@ -128,11 +128,6 @@ impl DerivedTime {
         &self.derived.column
     }
 
-    /// Whether the time is read from whole numbers of the table's own.
-    pub(crate) fn whole_numbers(&self) -> bool {
-        self.whole_numbers
-    }
-
     /// The table's own column the time is read from.
     pub(crate) fn raw(&self) -> &str {
         &self.raw

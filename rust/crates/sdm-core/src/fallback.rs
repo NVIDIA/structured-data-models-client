@@ -545,17 +545,14 @@ async fn answered(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<Arrow
                 filters.push(range);
             }
             // A table whose time the run derives, of a source answering
-            // `neighbors`, unless the time's window bounds its numbers in a
-            // scan: its rows for the seeds' keys asked as such, the time
-            // read on them, and the windows and limits applied here; else
-            // the rows a scan for the keys returns.
+            // `neighbors`: its rows for the seeds' keys asked as such, the
+            // time read on them, and the windows and limits applied here;
+            // else the rows a scan for the keys returns. A built-in SQL
+            // source applies no key filter in a scan, so a scan would read
+            // every entity's rows where the seeds are a few of them.
             let capabilities = held.asker.capabilities()?;
             let (scanned, mut pairs) = match held.asker.derived(table) {
-                Some(time)
-                    if capabilities.optional.contains(&OptionalRequest::Neighbors)
-                        && !(time.whole_numbers()
-                            && capabilities.filters.contains(&FilterKind::Compare)) =>
-                {
+                Some(time) if capabilities.optional.contains(&OptionalRequest::Neighbors) => {
                     neighbors_of(held, &time, table, key, unique(&asked), &seeds).await?
                 }
                 _ => {
