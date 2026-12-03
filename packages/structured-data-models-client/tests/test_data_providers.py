@@ -584,8 +584,8 @@ def test_a_source_reads_a_key_set_as_often_as_it_needs(
 def test_a_key_set_a_source_builds_reads_as_often_as_the_client_s() -> None:
     table = pa.Table.from_batches(
         [
-            pa.record_batch({'key': [1, 2, 3]}),
-            pa.record_batch({'key': [4, 5, 6]}),
+            pa.RecordBatch.from_pydict({'key': [1, 2, 3]}),
+            pa.RecordBatch.from_pydict({'key': [4, 5, 6]}),
         ]
     )
     keys = p.KeySet(table.schema, table.to_reader())
