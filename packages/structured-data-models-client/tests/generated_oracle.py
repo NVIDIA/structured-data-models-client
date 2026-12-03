@@ -494,9 +494,8 @@ def answer(case: Any) -> Answer:
         stype == 'numerical' or (stype == 'categorical' and numbers)
     ):
         raise NoAnswer('aggregate', f'{target} of a {stype} column')
-    if target in ('COUNT_DISTINCT', 'FIRST', 'LAST', 'static') and (
-        stype not in PREDICTABLE
-    ):
+    # A distinct count is a count whatever its column holds.
+    if target in ('FIRST', 'LAST', 'static') and (stype not in PREDICTABLE):
         raise NoAnswer('unpredictable', f'{target} of a {stype} column')
     for (table, column), stype in grown.stypes.items():
         if stype == 'timestamp' and dtype_of(tables[table][column]) == 'text':

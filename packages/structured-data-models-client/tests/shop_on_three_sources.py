@@ -125,6 +125,7 @@ def asked(
     times: dict[str, Any] | None = None,
     keys: dict[str, Any] | None = None,
     links: list[Relationship] | None = None,
+    stypes: dict[tuple[str, str], str] | None = None,
     **options: Any,
 ) -> Asked:
     """`query` materialized over the shop (or `data`) on `source`."""
@@ -149,6 +150,8 @@ def asked(
                     if db is None
                     else Schema.from_source(db, **given)
                 )
+                for (table, column), stype in (stypes or {}).items():
+                    schema[table][column].stype = stype
                 request = PredictiveQuery(query, schema).materialize(**options)
         except StructuredDataError as error:
             return Asked(None, error, [str(w.message) for w in caught])

@@ -99,3 +99,34 @@ def test_last_compared_is_a_binary_question(
         anchor = pd.Timestamp(at).tz_localize(None)
         want = expected('LAST', 'item', user, anchor)
         assert label == (want == 'x'), (user, anchor)
+
+
+@pytest.mark.parametrize('source', SOURCES)
+@pytest.mark.parametrize(
+    'column, stype', [('item', 'text'), ('at', 'timestamp')]
+)
+def test_a_distinct_count_of_free_text_or_a_time_is_a_count(
+    source: str, column: str, stype: str, tmp_path: Path
+) -> None:
+    # A distinct count is a count whatever its column holds: free text
+    # and a time are counted as any other column is.
+    got = asked(
+        f'PREDICT COUNT_DISTINCT(orders.{column}, 0, 30, days) '
+        'FOR EACH users.user_id',
+        source,
+        tmp_path,
+        stypes={('orders', column): stype},
+    )
+
+    assert got.request.task.kind == 'regression'
+    context = got.context()
+    assert len(context)
+    for user, label, at in zip(
+        context['__kumo_entity_ref_0'],
+        context['TARGET'],
+        context['__kumo_anchor_time'],
+        strict=True,
+    ):
+        anchor = pd.Timestamp(at).tz_localize(None)
+        want = expected('COUNT_DISTINCT', column, user, anchor)
+        assert label == pytest.approx(want), (user, anchor)

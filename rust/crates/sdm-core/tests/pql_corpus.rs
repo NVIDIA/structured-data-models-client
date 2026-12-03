@@ -389,6 +389,8 @@ fn aggregations_answered_since_step_8_are_accepted() {
         "PREDICT FIRST(orders.product_id, 0, 30, days) FOR EACH users.user_id",
         "PREDICT COUNT_DISTINCT(orders.status, 0, 30, days) FOR EACH users.user_id",
         "PREDICT COUNT_DISTINCT(orders.product_id, 0, 30, days) > 2 FOR EACH users.user_id",
+        // A distinct count of a time, or of free text, is a count.
+        "PREDICT COUNT_DISTINCT(orders.ordered_at, 0, 30, days) FOR EACH users.user_id",
         // A static target kept by a windowed entity filter (Q6, owner, 2 Dec).
         "PREDICT users.age FOR EACH users.user_id WHERE COUNT(orders.*, -INF, 0, days) > 0",
     ] {

@@ -315,17 +315,22 @@ impl ModelValidator<'_> {
             let target = ast::target(node).expect("an aggregation has a target");
             let numerical = ast::dtype(&target).is_some_and(|d| d.is_numerical());
             // A distinct count, a first and a last read any column a model
-            // predicts, a number or not: a category or an ID too, never free
-            // text or a time (owner, 1 Dec).
+            // predicts, a number or not: a category or an ID too (owner, 1
+            // Dec). A distinct count is a count whatever its column holds,
+            // so it reads free text and a time as well; a first or a last
+            // of either is a value no model predicts.
+            let stype = ast::stype(&target);
             let predicted = matches!(
-                ast::stype(&target),
+                stype,
                 Some(Stype::Numerical | Stype::Categorical | Stype::Id)
             );
-            let any_predicted = predicted
-                && matches!(
-                    aggr,
-                    AggregationType::CountDistinct | AggregationType::First | AggregationType::Last
-                );
+            let any_predicted = match aggr {
+                AggregationType::CountDistinct => {
+                    predicted || matches!(stype, Some(Stype::Text | Stype::Timestamp))
+                }
+                AggregationType::First | AggregationType::Last => predicted,
+                _ => false,
+            };
             if !numerical
                 && aggr != AggregationType::ListDistinct
                 && !any_predicted
