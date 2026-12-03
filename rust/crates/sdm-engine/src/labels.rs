@@ -415,17 +415,62 @@ impl Groups {
         out.sort_unstable();
     }
 
-    /// Whether some example's window in `bounds` holds each row.
-    pub fn used(&self, bounds: Bounds<'_>) -> Result<Vec<bool>, CoreError> {
-        self.aligned(bounds)?;
-        let mut used = vec![false; self.rows];
-        for example in 0..self.examples() {
-            let start = bounds.starts.map(|starts| starts[example]);
-            for &row in self.window(example, start, bounds.ends[example]) {
-                used[row as usize] = true;
+    /// Whether some example's window in `bounds` holds each of the rows at
+    /// `times`, row `r` read for seed `seed_of[r]`, whose rows count toward
+    /// the groups `seed_groups[seed]`, each example taking the rows of its
+    /// group `group_of[example]`: [`Groups::new`]'s inputs. Each group's
+    /// windows are merged and sorted, and each row looked up among its
+    /// groups', so the rows are never sorted.
+    pub fn used(
+        times: &[i64],
+        seed_of: &[usize],
+        seed_groups: &[Vec<usize>],
+        group_of: &[Option<usize>],
+        groups: usize,
+        bounds: Bounds<'_>,
+    ) -> Result<Vec<bool>, CoreError> {
+        if seed_of.len() != times.len()
+            || seed_of.iter().any(|&s| s >= seed_groups.len())
+            || seed_groups.iter().flatten().any(|&g| g >= groups)
+            || group_of.iter().flatten().any(|&g| g >= groups)
+            || bounds.ends.len() != group_of.len()
+            || bounds.starts.is_some_and(|s| s.len() != group_of.len())
+        {
+            return Err(misaligned());
+        }
+        // Each group's windows, `(start, end]`, `i64::MIN` for none, merged
+        // where they overlap or touch, by start.
+        let mut windows: Vec<Vec<(i64, i64)>> = vec![Vec::new(); groups];
+        for (example, group) in group_of.iter().enumerate() {
+            if let Some(group) = group {
+                let start = bounds.starts.map_or(i64::MIN, |starts| starts[example]);
+                if start < bounds.ends[example] {
+                    windows[*group].push((start, bounds.ends[example]));
+                }
             }
         }
-        Ok(used)
+        for held in &mut windows {
+            held.sort_unstable();
+            let mut merged: Vec<(i64, i64)> = Vec::with_capacity(held.len());
+            for &(start, end) in held.iter() {
+                match merged.last_mut() {
+                    Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                    _ => merged.push((start, end)),
+                }
+            }
+            *held = merged;
+        }
+        let within = |group: usize, time: i64| {
+            let held = &windows[group];
+            // The last window starting before `time`.
+            let at = held.partition_point(|&(start, _)| start < time);
+            at > 0 && time <= held[at - 1].1
+        };
+        Ok(times
+            .iter()
+            .zip(seed_of)
+            .map(|(&time, &seed)| seed_groups[seed].iter().any(|&g| within(g, time)))
+            .collect())
     }
 
     fn aligned(&self, bounds: Bounds<'_>) -> Result<(), CoreError> {
@@ -1606,6 +1651,54 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// A row is used where some example of a group its seed counts
+    /// toward holds it in its window: as checking every example gives.
+    #[test]
+    fn the_rows_some_window_holds_are_those_each_example_would_check() {
+        let mut state = 11;
+        let (rows, seeds, groups, examples) = (500, 17, 7, 30);
+        let times: Vec<i64> = (0..rows).map(|_| (next(&mut state) % 80) as i64).collect();
+        let seed_of: Vec<usize> = (0..rows)
+            .map(|_| next(&mut state) as usize % seeds)
+            .collect();
+        let seed_groups: Vec<Vec<usize>> = (0..seeds)
+            .map(|s| {
+                let mut g = vec![s % groups, (s * 3) % groups];
+                g.sort_unstable();
+                g.dedup();
+                g
+            })
+            .collect();
+        let group_of: Vec<Option<usize>> = (0..examples)
+            .map(|e| (e % 9 != 0).then_some(e % groups))
+            .collect();
+        let ends: Vec<i64> = (0..examples)
+            .map(|_| (next(&mut state) % 90) as i64)
+            .collect();
+        let starts: Vec<i64> = ends
+            .iter()
+            .map(|&end| end - (next(&mut state) % 25) as i64)
+            .collect();
+        for window in [None, Some(starts.as_slice())] {
+            let bounds = Bounds {
+                starts: window,
+                ends: &ends,
+            };
+            let got =
+                Groups::used(&times, &seed_of, &seed_groups, &group_of, groups, bounds).unwrap();
+            let want: Vec<bool> = (0..rows)
+                .map(|row| {
+                    (0..examples).any(|e| {
+                        group_of[e].is_some_and(|g| seed_groups[seed_of[row]].contains(&g))
+                            && times[row] <= ends[e]
+                            && window.is_none_or(|s| times[row] > s[e])
+                    })
+                })
+                .collect();
+            assert_eq!(got, want);
         }
     }
 

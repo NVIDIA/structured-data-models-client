@@ -5677,26 +5677,33 @@ async fn chunk_rows(
     let timed: Vec<usize> = (0..read.times.len())
         .filter(|&row| read.times[row].is_some())
         .collect();
-    let held = |rows: &[usize]| -> Result<labels::Groups, CoreError> {
-        labels::Groups::new(
-            &rows
-                .iter()
-                .map(|&r| read.times[r].unwrap_or(i64::MIN))
-                .collect::<Vec<_>>(),
-            &rows.iter().map(|&r| read.seed[r]).collect::<Vec<_>>(),
-            &seed_groups,
-            &group_of_example,
-            walked.groups,
-        )
+    let times_of = |rows: &[usize]| -> Vec<i64> {
+        rows.iter()
+            .map(|&r| read.times[r].unwrap_or(i64::MIN))
+            .collect()
     };
-    let used = held(&timed)?.used(bounds)?;
+    let seeds_of = |rows: &[usize]| -> Vec<usize> { rows.iter().map(|&r| read.seed[r]).collect() };
+    let used = labels::Groups::used(
+        &times_of(&timed),
+        &seeds_of(&timed),
+        &seed_groups,
+        &group_of_example,
+        walked.groups,
+        bounds,
+    )?;
     let kept: Vec<usize> = timed
         .iter()
         .zip(&used)
         .filter(|(_, used)| **used)
         .map(|(&row, _)| row)
         .collect();
-    let groups = held(&kept)?;
+    let groups = labels::Groups::new(
+        &times_of(&kept),
+        &seeds_of(&kept),
+        &seed_groups,
+        &group_of_example,
+        walked.groups,
+    )?;
     let rows = take_batch(&read.rows, &kept)?;
     drop(read);
     Ok(Some(Fetched {
