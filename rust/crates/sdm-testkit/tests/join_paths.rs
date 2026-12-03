@@ -2,7 +2,7 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! A join path in one statement (`path_rows`, `path_totals`), executed on
+//! A join path's totals in one statement (`path_totals`), executed on
 //! DuckDB and SQLite through the built-in kit, against each example's
 //! answer computed here in Rust from the source rows, independently of the
 //! statement: the route through a shared parent (`facts -> accounts ->
@@ -354,11 +354,10 @@ fn check(run: &mut Runner<'_>, database: &str) {
                 "{at}: max"
             );
         }
-        // The rows: each group's rows within its examples' widest window,
-        // and each example's group, none where it is unlabelled.
+        // Each example's group, none where it is unlabelled.
         let answer = run(
             &request(
-                json!({"request": "path_rows", "columns": ["account_id", "ts", "qty"]}),
+                json!({"request": "path_totals", "total": {"aggregation": "count", "column": null}}),
                 bounded,
             ),
             &keys(bounded),
@@ -366,9 +365,7 @@ fn check(run: &mut Runner<'_>, database: &str) {
         let (batch, group) = (ints(&answer, BATCH_COLUMN), ints(&answer, PATH_GROUP));
         let mut group_of = BTreeMap::new();
         for row in 0..answer.num_rows() {
-            if let Some(example) = batch[row] {
-                group_of.insert(example as usize, group[row]);
-            }
+            group_of.insert(batch[row].unwrap() as usize, group[row]);
         }
         for (example, rows) in want.iter().enumerate() {
             assert_eq!(

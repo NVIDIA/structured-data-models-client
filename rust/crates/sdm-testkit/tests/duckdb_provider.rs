@@ -344,7 +344,6 @@ fn base_regression_s_schema_completes_on_the_pure_rust_host() {
             "time_bounds",
             "sample_entities",
             "neighbors",
-            "path_rows",
             "lookup"
         ])
     );
@@ -1694,7 +1693,7 @@ fn a_materializer_s_later_calls_skip_what_its_first_read() {
             "describe",
             "time_bounds",
             "sample_entities",
-            "path_rows",
+            "neighbors",
             "lookup",
             "neighbors"
         ]
@@ -1705,7 +1704,7 @@ fn a_materializer_s_later_calls_skip_what_its_first_read() {
             &[
                 "time_bounds",
                 "sample_entities",
-                "path_rows",
+                "neighbors",
                 "lookup",
                 "neighbors"
             ]

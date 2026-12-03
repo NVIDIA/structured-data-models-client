@@ -78,7 +78,7 @@ public final class HostProviders {
     choice.put("provider", "host");
     Map<String, Object> wire = capabilities(declared);
     // The built-in SQL kit reads the core's grouped and masked relations and answers its join path
-    // reads, which no source's public capabilities declare.
+    // totals, which no source's public capabilities declare.
     if (source instanceof KitRun kit) {
       wire.putAll(kit.coresCapabilities());
     }
@@ -107,7 +107,7 @@ public final class HostProviders {
   }
 
   /** The core's own requests, which only the built-in SQL kit answers. */
-  private static final Set<String> CORES_REQUESTS = Set.of("path_rows", "path_totals");
+  private static final Set<String> CORES_REQUESTS = Set.of("path_totals");
 
   /** The run loop's provider over a source: each fetch read into a request and asked of it. */
   static final class Adapter implements Host.Provider {
@@ -146,7 +146,7 @@ public final class HostProviders {
     }
 
     /**
-     * Whether a request's JSON is one of the core's own requests (its join path reads) or names a
+     * Whether a request's JSON is one of the core's own requests (its join path totals) or names a
      * grouped or masked relation, the core's own.
      */
     @SuppressWarnings("unchecked")

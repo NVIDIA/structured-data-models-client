@@ -1174,8 +1174,7 @@ impl Times {
             DataRequest::Neighbors {
                 window: Some(_),
                 ..
-            } | DataRequest::PathRows { .. }
-                | DataRequest::PathTotals { .. }
+            } | DataRequest::PathTotals { .. }
         );
         if !asker.compares_stored_times() || !windowed {
             return Ok(request);
@@ -1186,9 +1185,7 @@ impl Times {
                 seeds,
                 ..
             } => (window, seeds),
-            DataRequest::PathRows { path, .. } | DataRequest::PathTotals { path, .. } => {
-                (&mut path.window, &mut path.seeds)
-            }
+            DataRequest::PathTotals { path, .. } => (&mut path.window, &mut path.seeds),
             _ => return Err(internal("a windowed read lost its window")),
         };
         let known = self
@@ -5618,10 +5615,6 @@ async fn fetch_rows(
     starts: Option<Vec<i64>>,
     ends: Vec<i64>,
 ) -> Result<Fetched, CoreError> {
-    // The whole route in one statement, where the source reads it so.
-    if path::in_one(asker, times, fetch)? {
-        return path::rows(asker, times, fetch, keys, starts, ends).await;
-    }
     // The distinct entities, and which each example is.
     let (entities, of_example) = distinct_keys(&keys)?;
     let walked = walk(asker, times, fetch, &entities).await?;

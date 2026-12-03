@@ -2,16 +2,17 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""A built-in database reads a join path in one statement (`path_rows`,
-`path_totals`) and labels every example bit for bit as the step-by-step
-reads do.
+"""A built-in database adds up an exact aggregation along a join path in
+one statement (`path_totals`) and labels every example bit for bit as the
+step-by-step reads do.
 
 Each case runs twice on the same database: as the client runs it, and
-with the built-in kit's join path reads withheld, so the core walks the
+with the built-in kit's join path totals withheld, so the core walks the
 route a read at a time. The two payloads must be identical, every float
 label to its last bit. The cases are the generated suite's on DuckDB and
 SQLite (and Postgres where its test service runs) and the cost-at-scale
-shapes; the one-statement reads must also have been sent.
+shapes; a count or an integer's sum or least value must also have been
+summed by the database.
 """
 
 from __future__ import annotations
@@ -32,12 +33,17 @@ from step_reads import withhold_join_paths
 
 from sdm_client._rust.sql_kit import KitRun
 
-PATH_READS = frozenset({'path_rows', 'path_totals'})
+PATH_READS = frozenset({'path_totals'})
+
+#: The scale targets the database sums: a count anywhere, an integer's sum
+#: and least value where the source holds a type per column.
+COUNTED = 'COUNT(facts.*, 0, 30, days)'
+INTEGERS = ('SUM(facts.qty, 0, 30, days)', 'MIN(facts.qty, 0, 30, days)')
 
 
 @contextmanager
 def reads(monkeypatch: pytest.MonkeyPatch, in_one: bool) -> Iterator[list[str]]:
-    """Runs the block with the kit's join path reads declared or withheld,
+    """Runs the block with the kit's join path totals declared or withheld,
     and gives the names of the requests the kit answered as the core wrote
     them."""
     asked: list[str] = []
@@ -121,7 +127,13 @@ def test_a_scale_shape_is_labelled_alike_in_one_statement(
             opened(source, tables, tmp_path) as db,
         ):
             got[in_one] = scale.labelled(shape, tables, db, query)
-        assert bool(PATH_READS & set(asked)) == in_one, asked
+        # The open window's filter is a count, which the database sums.
+        summed = (
+            window_open
+            or target == COUNTED
+            or (target in INTEGERS and source != 'sqlite')
+        )
+        assert bool(PATH_READS & set(asked)) == (in_one and summed), asked
     assert got[True].equals(got[False])
     # Every label to its last bit, a float's sign of zero included.
     assert (

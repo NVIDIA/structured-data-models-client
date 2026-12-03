@@ -1260,7 +1260,7 @@ pub(crate) fn plan_projected(
             no_columns(request, columns)?;
             format!("{prelude}{}", d.lookup(&read))
         }
-        DataRequest::PathRows { path, .. } | DataRequest::PathTotals { path, .. } => {
+        DataRequest::PathTotals { path, .. } => {
             let (text, keys) = crate::path::statement(d, request, path, offset, conversions)?;
             params.push(keys);
             text
@@ -1321,7 +1321,7 @@ pub(crate) fn plan_projected(
     })
 }
 
-pub(crate) fn transferred(
+fn transferred(
     d: &dyn SqlDialect,
     value: &str,
     at: usize,

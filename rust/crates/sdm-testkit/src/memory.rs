@@ -369,7 +369,7 @@ impl Memory {
             }
             // The core's own join path reads, which only a built-in SQL
             // source declares.
-            DataRequest::PathRows { .. } | DataRequest::PathTotals { .. } => Err(not_read()),
+            DataRequest::PathTotals { .. } => Err(not_read()),
             DataRequest::TimeBounds { columns } => {
                 let (mut lows, mut highs) = (vec![], vec![]);
                 for at in columns {

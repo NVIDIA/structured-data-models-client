@@ -2,7 +2,7 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-r"""The built-in SQL kit's join path reads withheld, so the core reads each
+r"""The built-in SQL kit's join path totals withheld, so the core reads each
 route a step at a time.
 
 A test whose fake warehouse answers the statement shapes of the
@@ -20,7 +20,7 @@ from sdm_client._rust.sql_kit import KitRun
 
 
 def withhold_join_paths(monkeypatch: pytest.MonkeyPatch) -> None:
-    r"""Withholds the kit's join path reads for the rest of the test."""
+    r"""Withholds the kit's join path totals for the rest of the test."""
     declared = KitRun._cores_capabilities
 
     def capabilities(self: KitRun) -> dict[str, bool]:

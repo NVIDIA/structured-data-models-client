@@ -15155,7 +15155,7 @@
           "type": "boolean"
         },
         "join_paths": {
-          "description": "The provider answers the core's own join path reads\n([`DataRequest::PathRows`], [`DataRequest::PathTotals`]): the\nbuilt-in SQL kit's, which no host's mapping of a source's\ncapabilities declares. Left out, `false`: the core reads a path a\nstep at a time.",
+          "description": "The provider answers the core's own join path totals\n([`DataRequest::PathTotals`]): the\nbuilt-in SQL kit's, which no host's mapping of a source's\ncapabilities declares. Left out, `false`: the core reads a path a\nstep at a time.",
           "type": "boolean"
         },
         "sample_rows": {
@@ -17459,31 +17459,6 @@
           ]
         },
         {
-          "description": "The core's own read of a join path in one statement, asked only of\na provider declaring [`ProviderCapabilities::join_paths`]: the rows\nof the aggregated table `path` reaches from each example's entity,\nwithin the widest window of the examples sharing a group, `columns`\nin order after [`PATH_GROUP`], each row once per group it joins; and\none row per example, its `batch` and its group, null where the\npath's climb breaks ([`PathRead`]). The rows of a group come in the\norder the source reads them; the examples' rows carry `batch`, the\naggregated rows a null one.",
-          "type": "object",
-          "properties": {
-            "path": {
-              "$ref": "#/$defs/PathRead"
-            },
-            "columns": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            },
-            "request": {
-              "type": "string",
-              "const": "path_rows"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "request",
-            "path",
-            "columns"
-          ]
-        },
-        {
           "description": "The core's own totals of a join path in one statement, asked only of\na provider declaring [`ProviderCapabilities::join_paths`]: for each\nexample, its `batch`, its group ([`PATH_GROUP`], null where the\npath's climb breaks) and `total` over the rows of its window\n([`PathTotal`]).",
           "type": "object",
           "properties": {
@@ -17743,7 +17718,7 @@
       ]
     },
     "PathRead": {
-      "description": "A join path from each example's entity to an aggregated table, read in\none statement (`PathRows`, `PathTotals`).\n\n`seeds` hold each example's entity key ([`SEED_KEY`]), its `batch` and\nthe window bounds `window` names. From the distinct entity keys the\nstatement follows `hops` in order, each pair (entity, key) once; the\nfirst `climb` of them form the climb, where an entity reaching no row\nleaves its examples unreached. Past the climb each entity's keys are\ngrouped by the key its climb ends at, which every entity climbing to it\nshares, where each entity's climb ends at one key; by the entity\notherwise. The last keys held are joined to `table`'s column `key`, and\neach group reads the rows within the widest window of its examples.",
+      "description": "A join path from each example's entity to an aggregated table, read in\none statement (`PathTotals`).\n\n`seeds` hold each example's entity key ([`SEED_KEY`]), its `batch` and\nthe window bounds `window` names. From the distinct entity keys the\nstatement follows `hops` in order, each pair (entity, key) once; the\nfirst `climb` of them form the climb, where an entity reaching no row\nleaves its examples unreached. Past the climb each entity's keys are\ngrouped by the key its climb ends at, which every entity climbing to it\nshares, where each entity's climb ends at one key; by the entity\notherwise. The last keys held are joined to `table`'s column `key`, and\neach group reads the rows within the widest window of its examples.",
       "type": "object",
       "properties": {
         "seeds": {

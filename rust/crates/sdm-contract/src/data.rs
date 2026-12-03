@@ -1168,19 +1168,6 @@ pub enum DataRequest {
         columns: Vec<String>,
         seeds: KeySet,
     },
-    /// The core's own read of a join path in one statement, asked only of
-    /// a provider declaring [`ProviderCapabilities::join_paths`]: the rows
-    /// of the aggregated table `path` reaches from each example's entity,
-    /// within the widest window of the examples sharing a group, `columns`
-    /// in order after [`PATH_GROUP`], each row once per group it joins; and
-    /// one row per example, its `batch` and its group, null where the
-    /// path's climb breaks ([`PathRead`]). The rows of a group come in the
-    /// order the source reads them; the examples' rows carry `batch`, the
-    /// aggregated rows a null one.
-    PathRows {
-        path: PathRead,
-        columns: Vec<String>,
-    },
     /// The core's own totals of a join path in one statement, asked only of
     /// a provider declaring [`ProviderCapabilities::join_paths`]: for each
     /// example, its `batch`, its group ([`PATH_GROUP`], null where the
@@ -1190,7 +1177,7 @@ pub enum DataRequest {
 }
 
 /// A join path from each example's entity to an aggregated table, read in
-/// one statement (`PathRows`, `PathTotals`).
+/// one statement (`PathTotals`).
 ///
 /// `seeds` hold each example's entity key ([`SEED_KEY`]), its `batch` and
 /// the window bounds `window` names. From the distinct entity keys the
@@ -1245,8 +1232,8 @@ pub enum PathAggregation {
     Max,
 }
 
-/// The column of a `path_rows` or `path_totals` answer naming the group a
-/// row or an example belongs to.
+/// The column of a `path_totals` answer naming the group an example belongs
+/// to.
 pub const PATH_GROUP: &str = "__sdm_group";
 /// The columns of a `path_totals` answer: the rows counted, the high and
 /// low parts of their sum, and their least or greatest value.
@@ -1273,7 +1260,7 @@ impl DataRequest {
         if let DataRequest::Neighbors { seeds, .. } | DataRequest::Lookup { seeds, .. } = self {
             found.push(seeds.attachment);
         }
-        if let DataRequest::PathRows { path, .. } | DataRequest::PathTotals { path, .. } = self {
+        if let DataRequest::PathTotals { path, .. } = self {
             found.push(path.seeds.attachment);
         }
         for filter in self.filters() {
@@ -1296,7 +1283,7 @@ impl DataRequest {
             DataRequest::Neighbors { seeds, .. } | DataRequest::Lookup { seeds, .. } => {
                 rename(seeds);
             }
-            DataRequest::PathRows { path, .. } | DataRequest::PathTotals { path, .. } => {
+            DataRequest::PathTotals { path, .. } => {
                 rename(&mut path.seeds);
             }
             DataRequest::Scan { filters, .. }
@@ -1335,7 +1322,7 @@ impl DataRequest {
             | DataRequest::SampleEntities { table, .. }
             | DataRequest::Neighbors { table, .. }
             | DataRequest::Lookup { table, .. } => vec![("table", table)],
-            DataRequest::PathRows { path, .. } | DataRequest::PathTotals { path, .. } => {
+            DataRequest::PathTotals { path, .. } => {
                 let mut read: Vec<(&'static str, &Relation)> =
                     path.hops.iter().map(|h| ("hops", &h.table)).collect();
                 read.push(("table", &path.table));
@@ -1375,7 +1362,7 @@ impl DataRequest {
             | DataRequest::SampleEntities { table, .. }
             | DataRequest::Neighbors { table, .. }
             | DataRequest::Lookup { table, .. } => vec![table],
-            DataRequest::PathRows { path, .. } | DataRequest::PathTotals { path, .. } => {
+            DataRequest::PathTotals { path, .. } => {
                 let mut read: Vec<&mut Relation> =
                     path.hops.iter_mut().map(|h| &mut h.table).collect();
                 read.push(&mut path.table);
@@ -1398,7 +1385,6 @@ impl DataRequest {
             DataRequest::SampleEntities { .. } => "sample_entities",
             DataRequest::Neighbors { .. } => "neighbors",
             DataRequest::Lookup { .. } => "lookup",
-            DataRequest::PathRows { .. } => "path_rows",
             DataRequest::PathTotals { .. } => "path_totals",
         }
     }
@@ -1419,7 +1405,7 @@ impl DataRequest {
             DataRequest::Lookup { .. } => Some(OptionalRequest::Lookup),
             // The core's own reads, which only a provider declaring
             // `join_paths` is asked, never in place of a fallback.
-            DataRequest::PathRows { .. } | DataRequest::PathTotals { .. } => None,
+            DataRequest::PathTotals { .. } => None,
         }
     }
 
@@ -1498,12 +1484,6 @@ impl DataRequest {
                 }
             }
             DataRequest::Lookup { key, seeds, .. } => check_seeds(self, key, seeds)?,
-            DataRequest::PathRows { path, columns } => {
-                check_path(self, path)?;
-                if columns.is_empty() {
-                    return Err(refused(self, "columns", "the request names no columns"));
-                }
-            }
             DataRequest::PathTotals { path, .. } => check_path(self, path)?,
             _ => {}
         }
@@ -1742,8 +1722,8 @@ pub struct ProviderCapabilities {
     /// out, `false`: the core builds such tables from its own reads.
     #[serde(default, skip_serializing_if = "is_false")]
     pub grouped_relations: bool,
-    /// The provider answers the core's own join path reads
-    /// ([`DataRequest::PathRows`], [`DataRequest::PathTotals`]): the
+    /// The provider answers the core's own join path totals
+    /// ([`DataRequest::PathTotals`]): the
     /// built-in SQL kit's, which no host's mapping of a source's
     /// capabilities declares. Left out, `false`: the core reads a path a
     /// step at a time.
@@ -2357,7 +2337,6 @@ impl DataRequest {
             | DataRequest::SampleEntities { .. }
             | DataRequest::Neighbors { .. }
             | DataRequest::Lookup { .. }
-            | DataRequest::PathRows { .. }
             | DataRequest::PathTotals { .. } => return ExpectedSchema::Discover {},
         };
         ExpectedSchema::Schema {

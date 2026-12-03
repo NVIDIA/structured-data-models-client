@@ -2,8 +2,8 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! A join path read in one statement (`path_rows`, `path_totals`): the
-//! core's walk from each example's entity to the aggregated table, written
+//! A join path's totals in one statement (`path_totals`): the core's
+//! walk from each example's entity to the aggregated table, written
 //! once over [`SqlDialect`] for every dialect.
 //!
 //! The statement unpacks the seeds as the dialect's key reads do
@@ -20,9 +20,7 @@
 //! - past the climb, each group's keys are followed on, and its rows of the
 //!   aggregated table are those within the widest window of its examples.
 //!
-//! `path_rows` answers those rows, each once per group, then each
-//! example's group. `path_totals` answers each example's total over its
-//! own window, from running totals over one ordered stream of each group's
+//! The statement answers each example's total over its own window, from running totals over one ordered stream of each group's
 //! rows and its examples' bounds, so the database sorts the rows reached
 //! once, never a copy of them per example; a least or greatest value over
 //! a window with a start is grouped from a join of the examples' windows.
@@ -56,10 +54,6 @@ pub(crate) fn statement(
         None => (&path.table, &path.key),
     };
     let key = [key_column.clone()];
-    let columns: &[String] = match request {
-        DataRequest::PathRows { columns, .. } => columns,
-        _ => &[],
-    };
     let read = SeedRead {
         dialect: d,
         request,
@@ -68,7 +62,7 @@ pub(crate) fn statement(
         key_relation,
         seeds_name: d.seeds_for(request, &path.table),
         key: &key,
-        columns,
+        columns: &[],
         seeds: &path.seeds,
         window: Some(&path.window),
         offset,
@@ -179,26 +173,7 @@ pub(crate) fn statement(
         within.push_str(&format!("\n AND {time} > k.{lo}"));
     }
     let joined = format!("FROM {keyed} k\nJOIN {} t\n  ON {within}", read.table);
-    let big = |value: &str| format!("CAST({value} AS BIGINT)");
     let text = match request {
-        DataRequest::PathRows { columns, .. } => {
-            let projected = columns
-                .iter()
-                .enumerate()
-                .map(|(at, c)| sql::transferred(d, &format!("t.{}", n(c)), at + 2, conversions))
-                .collect::<Vec<_>>()
-                .join(", ");
-            // The examples' rows hold the table's columns null, each read
-            // from no row of the table so it keeps the column's own type
-            // (a bare NULL would make a Postgres numeric lose its scale).
-            format!(
-                "SELECT {} AS {}, k.{g} AS {}, {projected}\n{joined}\nUNION ALL\nSELECT s.{b}, s.{g}, {projected}\nFROM {examples} s\nLEFT JOIN (SELECT * FROM {} LIMIT 0) t ON 1 = 1",
-                big("NULL"),
-                n(BATCH_COLUMN),
-                n(PATH_GROUP),
-                read.table,
-            )
-        }
         DataRequest::PathTotals { total, .. } => {
             totals(d, &mut ctes, total, &joined, &time, &examples, bounded)
         }

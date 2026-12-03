@@ -364,7 +364,7 @@ pub(crate) fn rewrite(
     Ok(Some(match request {
         // The core reads a route in one statement only where no table of it
         // folds a key ([`crate::run::Asker::folds_any`]).
-        DataRequest::PathRows { .. } | DataRequest::PathTotals { .. } => {
+        DataRequest::PathTotals { .. } => {
             if request
                 .relations()
                 .iter()

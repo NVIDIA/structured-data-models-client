@@ -288,7 +288,7 @@ def test_a_built_in_source_answers_directly_what_a_run_receives(
     )
     for step, tables, answer in received:
         if host._names_the_cores(step['request']):
-            # The core's own requests (its join path reads) have no public
+            # The core's own requests (its join path totals) have no public
             # form to ask directly.
             continue
         request = host.read_request(step['request'], tables)

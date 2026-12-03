@@ -67,7 +67,7 @@ def chosen(source: p.Source) -> tuple[dict[str, Any], HostProvider]:
         )
     wire = capabilities(declared)
     # The built-in SQL kit reads the core's grouped and masked relations and
-    # its join path reads, which no source's public capabilities declare.
+    # its join path totals, which no source's public capabilities declare.
     from sdm_client._rust.sql_kit import KitRun
 
     if isinstance(source, KitRun):
@@ -135,7 +135,7 @@ class HostProvider:
 
 
 #: The core's own requests, which only the built-in SQL kit answers.
-_CORES_REQUESTS = frozenset({'path_rows', 'path_totals'})
+_CORES_REQUESTS = frozenset({'path_totals'})
 
 
 def _names_the_cores(wire: Any) -> bool:

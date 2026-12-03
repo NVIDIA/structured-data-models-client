@@ -1055,31 +1055,8 @@ fn try_steps_sampling(
                     answer.push((MATCHES_COLUMN, Arc::new(Int64Array::from(vec![1_i64; n]))));
                     data(answer)
                 }
-                // A join path read in one statement: each example its own
-                // group, reaching no row, as the empty neighbor read above.
-                DataRequest::PathRows { path, columns } => {
-                    let Some(Attachment::Arrow(seeds)) = run.take_attachment(path.seeds.attachment)
-                    else {
-                        panic!("the path's seeds are attached");
-                    };
-                    let n = seeds.batches[0].num_rows();
-                    let mut answer: Vec<(&str, ArrayRef)> = vec![
-                        (
-                            BATCH_COLUMN,
-                            Arc::new(Int64Array::from_iter_values(0..n as i64)),
-                        ),
-                        (
-                            PATH_GROUP,
-                            Arc::new(Int64Array::from_iter_values(0..n as i64)),
-                        ),
-                    ];
-                    answer.extend(
-                        columns
-                            .iter()
-                            .map(|c| (c.as_str(), shop_column(c, n, None))),
-                    );
-                    data(answer)
-                }
+                // A join path's totals in one statement: each example its
+                // own group, reaching no row, as the empty neighbor read above.
                 DataRequest::PathTotals { path, .. } => {
                     let Some(Attachment::Arrow(seeds)) = run.take_attachment(path.seeds.attachment)
                     else {

@@ -2,7 +2,7 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! A join path in one statement (`path_rows`, `path_totals`), rendered in
+//! A join path's totals in one statement (`path_totals`), rendered in
 //! every dialect: the text of each pinned in `tests/join_paths/`, one file
 //! per dialect and request (written again with `SDM_WRITE_SQL_GOLDENS=1`).
 //! DuckDB, SQLite and Postgres run these statements in the client's suites
@@ -70,13 +70,6 @@ fn path(dialect: &str, bounded: bool) -> serde_json::Value {
 fn requests(dialect: &str) -> Vec<(&'static str, DataRequest)> {
     let read = |value: serde_json::Value| serde_json::from_value::<DataRequest>(value).unwrap();
     vec![
-        (
-            "rows",
-            read(serde_json::json!({
-                "request": "path_rows", "path": path(dialect, true),
-                "columns": ["account_id", "ts", "amount"]
-            })),
-        ),
         (
             "sum",
             read(serde_json::json!({

@@ -2,24 +2,20 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! A route read in one statement, where the run's source answers the
-//! core's join path reads (`ProviderCapabilities::join_paths`, the
-//! built-in SQL sources'): the same hops the step-by-step walk takes
-//! ([`Fetch::hops`]), sent at once, so no key travels back to the client
-//! between them.
+//! An exact aggregation along a route, summed by the source in one
+//! statement where the run's source answers the core's join path totals
+//! (`ProviderCapabilities::join_paths`, the built-in SQL sources'): the
+//! same hops the step-by-step walk takes ([`Fetch::hops`]), sent at once,
+//! so no key travels back to the client between them, and one number per
+//! example comes back ([`total`]): a count, and a sum, least or greatest
+//! value of integers ([`exact`]), each of which no order of the rows
+//! changes.
 //!
-//! - [`rows`]: the aggregated table's rows, each once per group, folded by
-//!   the client as the walk's rows are ([`labels::fold`]), in the order the
-//!   source reads them. Every aggregation can take them; a float's sum and
-//!   mean always do, as the order of its terms can change its last bits.
-//! - [`total`]: an exact aggregation's answer per example, summed by the
-//!   source: a count, and a sum, least or greatest value of integers
-//!   ([`exact`]), each of which no order changes.
-//!
-//! A source that does not declare them, frames, and a route through a table
-//! the run holds read a step at a time, as before.
+//! Every other aggregation (a float's sum or mean, whose last bits the
+//! order of its terms can change; an integer's mean; a decimal) is read a
+//! step at a time and folded by the client, as are a source that does not
+//! declare the totals, frames, and a route through a table the run holds.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
@@ -37,7 +33,7 @@ use sdm_engine::time::offset::Offset;
 
 use super::{
     Fetch, Fetched, Times, Windowed, ask, internal, key_set, named, one_batch, shifted,
-    shifted_start, take_batch, times_ns, with_linked,
+    shifted_start,
 };
 use crate::run::Asker;
 
@@ -67,7 +63,7 @@ pub(super) fn in_one(asker: &Asker, times: &Times, fetch: &Fetch<'_>) -> Result<
 /// filter, of a table's rows (`*`) or of a column of integers. A source
 /// holding no type per column (SQLite's affinities) counts rows only, as
 /// a value of another type may sit in such a column. Any other is read as
-/// rows ([`rows`]): a float's, whose sum the order of its terms changes;
+/// rows a step at a time: a float's, whose sum the order of its terms changes;
 /// an integer's mean, a float64 sum; a decimal.
 pub(super) fn exact(
     asker: &Asker,
@@ -156,104 +152,6 @@ fn path_read(
         table: fetch.table.source.clone(),
         key,
         window: sample::window(fetch.table, bounded)?,
-    })
-}
-
-/// `fetch`'s rows for the examples whose entities are `keys`, read in one
-/// statement ([`DataRequest::PathRows`]): what the step-by-step read gives
-/// ([`super::fetch_rows`]), each group's rows in the order the source reads
-/// them.
-pub(super) async fn rows(
-    asker: &Asker,
-    times: &Times,
-    fetch: &Fetch<'_>,
-    keys: ArrayRef,
-    starts: Option<Vec<i64>>,
-    ends: Vec<i64>,
-) -> Result<Fetched, CoreError> {
-    let examples = keys.len();
-    let table = fetch.table;
-    let time_column = table
-        .time_column
-        .clone()
-        .ok_or_else(|| internal("the aggregated table has no time column"))?;
-    let request = DataRequest::PathRows {
-        path: path_read(asker, fetch, keys, starts.clone(), ends.clone())?,
-        columns: table.ordered(&fetch.columns),
-    };
-    let request = times.windowed(asker, table, request).await?;
-    let answer = times.read(asker, table, one_batch(&ask(asker, request).await?)?)?;
-    let batch = integers(named(&answer, BATCH_COLUMN)?)?;
-    let group = integers(named(&answer, PATH_GROUP)?)?;
-    let at = times_ns(named(&answer, &time_column)?, &time_column)?;
-    // Each group by the order it is first met; each example's group, none
-    // where its entity's climb breaks; each aggregated row with a time and
-    // its group.
-    let mut numbered: BTreeMap<i64, usize> = BTreeMap::new();
-    let mut number = |group: i64| {
-        let next = numbered.len();
-        *numbered.entry(group).or_insert(next)
-    };
-    let mut group_of_example: Vec<Option<usize>> = vec![None; examples];
-    let mut timed: Vec<usize> = Vec::new();
-    let mut group_of_row: Vec<usize> = Vec::new();
-    for row in 0..answer.num_rows() {
-        match (batch[row], group[row]) {
-            (Some(example), group) => {
-                let example = usize::try_from(example)
-                    .ok()
-                    .filter(|&e| e < examples)
-                    .ok_or_else(|| internal("a join path answered an example it was not asked"))?;
-                group_of_example[example] = group.map(&mut number);
-            }
-            (None, Some(group)) => {
-                if at[row].is_some() {
-                    timed.push(row);
-                    group_of_row.push(number(group));
-                }
-            }
-            (None, None) => return Err(internal("a join path's row has no group")),
-        }
-    }
-    let unreached: Vec<usize> = (0..examples)
-        .filter(|&e| group_of_example[e].is_none())
-        .collect();
-    let groups = numbered.len();
-    let own: Vec<Vec<usize>> = (0..groups).map(|g| vec![g]).collect();
-    let held = |rows: &[usize], of: &[usize]| {
-        labels::Groups::new(
-            &rows
-                .iter()
-                .map(|&r| at[r].unwrap_or(i64::MIN))
-                .collect::<Vec<_>>(),
-            of,
-            &own,
-            &group_of_example,
-            groups,
-        )
-    };
-    let bounds = labels::Bounds {
-        starts: starts.as_deref(),
-        ends: &ends,
-    };
-    // The rows some example's window holds, each once per group, in the
-    // order read.
-    let used = held(&timed, &group_of_row)?.used(bounds)?;
-    let (mut kept, mut kept_groups) = (Vec::new(), Vec::new());
-    for (at, &row) in timed.iter().enumerate() {
-        if used[at] {
-            kept.push(row);
-            kept_groups.push(group_of_row[at]);
-        }
-    }
-    let groups = held(&kept, &kept_groups)?;
-    let rows = take_batch(&answer, &kept)?;
-    drop(answer);
-    Ok(Fetched {
-        rows: with_linked(asker, times, fetch, rows).await?,
-        groups,
-        unreached,
-        totals: Vec::new(),
     })
 }
 

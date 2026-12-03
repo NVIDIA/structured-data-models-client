@@ -119,8 +119,8 @@ fn decimal_reads_project_their_columns_and_cast_wide_keys() {
         .collect();
     let summed = ran(&seen["decimal.sum-10-2"], "materialize");
     assert!(
-        summed.iter().any(|sql| sql.contains(
-            "SELECT CAST(NULL AS BIGINT) AS \"__kumo_batch__\", k.\"g\" AS \"__sdm_group\", t.\"ts\", t.\"amount\"\nFROM __sdm_k k\n"
+        summed.iter().any(|sql| sql.starts_with(
+            "SELECT s.\"batch\" AS \"__kumo_batch__\", t.\"ts\", t.\"amount\"\nFROM \"__sdm_seeds__\" s\n"
         )),
         "{summed:#?}"
     );
@@ -132,19 +132,10 @@ fn decimal_reads_project_their_columns_and_cast_wide_keys() {
         "{wide:#?}"
     );
     let keyed = ran(&seen["decimal.key-wide"], "materialize");
-    // The context's neighbor read and the entity lookup join on the cast
-    // seed; the label read, a join path in one statement, casts the seed
-    // as it takes the distinct entities.
     let cast = r#"ON t."user_id" = TRY_CAST(s."key" AS DECIMAL(38,0))"#;
     assert_eq!(
         keyed.iter().filter(|sql| sql.contains(cast)).count(),
-        2,
-        "{keyed:#?}"
-    );
-    let entities = r#"SELECT DISTINCT TRY_CAST(s."key" AS DECIMAL(38,0)) AS "e""#;
-    assert_eq!(
-        keyed.iter().filter(|sql| sql.contains(entities)).count(),
-        1,
+        3,
         "{keyed:#?}"
     );
 }

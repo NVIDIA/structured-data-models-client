@@ -127,7 +127,6 @@ impl SqlDialect for Postgres {
                 _request,
                 DataRequest::Lookup { .. }
                     | DataRequest::Neighbors { .. }
-                    | DataRequest::PathRows { .. }
                     | DataRequest::PathTotals { .. }
             )
         {
@@ -145,7 +144,6 @@ impl SqlDialect for Postgres {
             request,
             DataRequest::Lookup { .. }
                 | DataRequest::Neighbors { .. }
-                | DataRequest::PathRows { .. }
                 | DataRequest::PathTotals { .. }
         ) {
             text
