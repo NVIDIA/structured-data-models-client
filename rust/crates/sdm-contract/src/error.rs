@@ -1148,6 +1148,8 @@ sentences! {
     NoEntityPassedSeveral = "no_entity_passed_several", E::InvalidRequest;
     NoLabel = "no_label", E::InvalidRequest;
     NoLabelFiltered = "no_label_filtered", E::InvalidRequest;
+    IndicesNoneListed = "indices_none_listed", E::InvalidRequest;
+    IndicesOutsideList = "indices_outside_list", W::FilterChoseExamples;
     AnchorTooLateSeveral = "anchor_too_late_several", E::InvalidRequest;
     ForecastTopK = "forecast_top_k", E::InvalidRequest, rule "forecast_top_k";
     NotYetMaterialize = "not_yet_materialize", E::UnsupportedRequest;

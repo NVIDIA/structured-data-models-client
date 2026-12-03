@@ -256,10 +256,12 @@ always required — there is no all-rows default, because it would silently scor
 a whole table — and `predict=` takes a frame of rows the tables do not hold,
 which only a single-table schema supports.
 
-Two clauses look like they narrow that set, and neither does:
+Two clauses look like they narrow that set, and only the first does:
 
-- `FOR users.user_id IN (1, 2)` is **overridden by `indices`**, without a
-  warning. Asked with `indices=[3]`, entity 3 is what comes back.
+- `FOR users.user_id IN (1, 2)` **narrows `indices`**: the entities scored
+  are the indices the list names, and the client says which it left out.
+  Asked with `indices=[2, 3]`, entity 2 is what comes back; with
+  `indices=[3]`, nothing is left to score and the request is refused.
 - `FOR EACH users.user_id WHERE users.segment = 'a'` selects the **labelled
   examples the model learns from**, not the entities scored.
 

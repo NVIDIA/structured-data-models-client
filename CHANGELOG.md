@@ -9,6 +9,10 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **`FOR t.c IN (...)` narrows the entities `indices=` names.**
+  Both name the entities to score, and the list was dropped in favour of `indices` without a word.
+  The entities scored are now the indices the list names, as a `WHERE` filter keeps rows, and the indices it leaves out are said (`FILTER_CHOSE_EXAMPLES`), with how many and some of them; `FOR t.c = 1` is a list of one.
+  Where the list names none of the indices, the request is refused, `INVALID_REQUEST`.
 - **No context example for want of a label is said apart from no entity passing the filter.**
   Where entities were drawn, and kept by the entity filter, but none had a label at any anchor (an average, a minimum, a maximum, `FIRST` or `LAST` over windows that hold no row, or a static target that is null), the refusal said no entity passed the filter, or that the query was too restrictive.
   It now says that no entity drawn, or passing the filter, had a label, with the reasons a label is missing; "No entity passed" is said only where the filter kept none.

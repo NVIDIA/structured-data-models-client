@@ -1294,6 +1294,12 @@ pub fn template(sentence: Sentence) -> Template {
         S::NoLabelFiltered => said(
             r#"Failed to collect any context examples: no entity passing {condition!r} at the anchors had a label. The target has no value for an entity where an average, a minimum, a maximum, FIRST or LAST has none over a window that holds no row, or where the column it reads is null. Check that the rows the target reads, and its filter, occur in the data, or widen the window."#,
         ),
+        S::IndicesNoneListed => said(
+            r#"none of the {given:,} entities in indices is named in {clause}, so there is no entity to score: the list and indices both choose the entities to score. Pass indices the list names, or leave the list out."#,
+        ),
+        S::IndicesOutsideList => said(
+            r#"only {kept:,} of the {given:,} entities in indices are named in {clause}, so only those are scored; the other {dropped:,} are left out, among them {examples!a}."#,
+        ),
         S::AnchorTooLateSeveral => said(
             r#"Failed to collect any context examples. The anchor time is most likely the reason: it is {anchor!t}, and {tables!j} hold data from {min_time!t} to {max_time!t}. Context examples come from before the anchor and each needs the query's full window of data after it, so an anchor at or near the end of the range leaves none to draw from. Pass an earlier anchor_time, or shorten the window the query asks about."#,
         ),

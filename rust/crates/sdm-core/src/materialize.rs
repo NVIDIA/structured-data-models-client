@@ -569,6 +569,137 @@ fn asked(query: &CheckedQuery, plan: &Plan) -> Result<Asked, CoreError> {
     })
 }
 
+/// `indices` narrowed to the entities `named`, the condition of
+/// `FOR t.c IN (...)` or `FOR t.c = v`, names (D6, owner, 3 Dec): each
+/// compared as the entity key's type `key` reads it, a listed value that
+/// is no key naming none. The indices left out are said
+/// (`IndicesOutsideList`); none left is refused (`IndicesNoneListed`).
+fn listed_indices(
+    asker: &Asker,
+    named: &PqlNode,
+    indices: ArrayRef,
+    key: &DataType,
+) -> Result<ArrayRef, CoreError> {
+    let NodeKind::Condition {
+        target, op, value, ..
+    } = &named.kind
+    else {
+        return Ok(indices);
+    };
+    let (Some(column), NodeKind::Constant { literal }) = (column_of(target), &value.kind) else {
+        return Ok(indices);
+    };
+    let listed: Vec<&PqlLiteral> = match literal {
+        PqlLiteral::Array { items } => items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                NodeKind::Constant { literal } => Some(literal),
+                _ => None,
+            })
+            .collect(),
+        one => vec![one],
+    };
+    let written = |literal: &PqlLiteral| match literal {
+        PqlLiteral::Null => "NULL".to_owned(),
+        PqlLiteral::Bool { value } => value.to_string(),
+        PqlLiteral::Int { value } => value.clone(),
+        PqlLiteral::Float { text } | PqlLiteral::Time { text, .. } => text.clone(),
+        PqlLiteral::String { value } => format!("'{}'", value.replace('\'', "\\'")),
+        PqlLiteral::Array { .. } => String::new(),
+    };
+    let clause = match (op, literal) {
+        (ConditionOp::In, _) | (_, PqlLiteral::Array { .. }) => format!(
+            "FOR {}.{} IN ({})",
+            column.table,
+            column.column,
+            listed
+                .iter()
+                .map(|l| written(l))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        _ => format!(
+            "FOR {}.{} = {}",
+            column.table,
+            column.column,
+            written(literal)
+        ),
+    };
+    // Each listed value as the key's type reads it: a value that does not
+    // cast names no entity.
+    let mut wanted = BTreeSet::new();
+    let converter = arrow_row::RowConverter::new(vec![arrow_row::SortField::new(key.clone())])
+        .map_err(|_| internal("keys could not be compared"))?;
+    for literal in &listed {
+        let one: ArrayRef = match literal {
+            PqlLiteral::Int { value } => match value.parse::<i64>() {
+                Ok(v) => Arc::new(arrow_array::Int64Array::from(vec![v])),
+                Err(_) => Arc::new(arrow_array::StringArray::from(vec![value.as_str()])),
+            },
+            PqlLiteral::Float { text } => match text.parse::<f64>() {
+                Ok(v) => Arc::new(arrow_array::Float64Array::from(vec![v])),
+                Err(_) => continue,
+            },
+            PqlLiteral::String { value } => {
+                Arc::new(arrow_array::StringArray::from(vec![value.as_str()]))
+            }
+            PqlLiteral::Bool { value } => Arc::new(arrow_array::BooleanArray::from(vec![*value])),
+            _ => continue,
+        };
+        let Ok(cast) = keys::cast(&one, key) else {
+            continue;
+        };
+        let rows = converter
+            .convert_columns(&[cast])
+            .map_err(|_| internal("keys could not be compared"))?;
+        wanted.insert(rows.row(0).owned());
+    }
+    let cast = keys::cast(&indices, key)?;
+    let rows = converter
+        .convert_columns(&[cast])
+        .map_err(|_| internal("keys could not be compared"))?;
+    let keep: Vec<usize> = (0..indices.len())
+        .filter(|&at| wanted.contains(&rows.row(at).owned()))
+        .collect();
+    if keep.len() == indices.len() {
+        return Ok(indices);
+    }
+    let given = indices.len();
+    if keep.is_empty() {
+        return Err(invalid(
+            Sentence::IndicesNoneListed,
+            "no entity in indices is named in the query's FOR ... IN list",
+            "indices",
+        )
+        .with_field("given", count(given))
+        .with_field("clause", Detail::text(clause)));
+    }
+    let dropped: Vec<usize> = (0..given).filter(|at| !keep.contains(at)).collect();
+    // Some of those left out, enough to recognise them.
+    let shown = take(&indices, &dropped[..dropped.len().min(5)])?;
+    let examples = (0..shown.len())
+        .map(|at| {
+            arrow_cast::display::array_value_to_string(&shown, at)
+                .map(Scalar::Utf8)
+                .map_err(|_| internal("an index could not be written"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    asker.warn(
+        CoreWarning::new(
+            Sentence::IndicesOutsideList,
+            "indices the query's FOR ... IN list does not name are left out",
+        )
+        .with_fields([
+            ("given", count(given)),
+            ("kept", count(keep.len())),
+            ("dropped", count(dropped.len())),
+            ("clause", Detail::text(clause)),
+            ("examples", Detail::List(examples)),
+        ]),
+    );
+    take(&indices, &keep)
+}
+
 /// What the query's validation guarantees a query that reaches gathering,
 /// which no profile lifts: one variant per guarantee a site relies on.
 #[derive(Debug, Clone, Copy)]
@@ -3432,6 +3563,24 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         Err(err) => return Err(err),
     };
     let mut asked = asked(&validated, &plan)?;
+    // The entities `FOR t.c IN (...)` names narrow `indices` (D6): both
+    // name the entities to score.
+    let indices = match &validated.entity_ids {
+        Some(named) => {
+            // The key's type as the rows hold it: a frame's own, else the
+            // type the provider hands over.
+            let key = match &frames {
+                Some(frames) => frames.column_type(&asked.entity_table, &asked.entity_column)?,
+                None => graph
+                    .table(&asked.entity_table)
+                    .and_then(|t| t.column(&asked.entity_column))
+                    .map(|c| c.received.to_arrow())
+                    .ok_or_else(|| internal("the query's entity column is not in the graph"))?,
+            };
+            listed_indices(asker, named, indices, &key)?
+        }
+        None => indices,
+    };
     // An aggregation that does not follow the link the entity names.
     for warning in std::mem::take(&mut plan.link_warnings) {
         asker.warn(warning);

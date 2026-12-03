@@ -16798,6 +16798,8 @@
         "no_entity_passed_several",
         "no_label",
         "no_label_filtered",
+        "indices_none_listed",
+        "indices_outside_list",
         "anchor_too_late_several",
         "forecast_top_k",
         "not_yet_materialize",
