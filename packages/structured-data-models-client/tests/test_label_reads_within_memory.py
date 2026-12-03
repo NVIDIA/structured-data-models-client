@@ -66,6 +66,8 @@ def test_rows_of_one_entity_past_the_memory_are_refused_naming_the_step(
     shape = 'hub'
     tables = frames(database, shape)
     held_to(monkeypatch, 1_000)
+    # A float sum, which the client adds up from the rows; a count the
+    # database adds up itself along the path, reading no rows.
     with (
         opened('duckdb', tables, tmp_path) as db,
         pytest.raises(StructuredDataError) as refused,
@@ -74,7 +76,7 @@ def test_rows_of_one_entity_past_the_memory_are_refused_naming_the_step(
             shape,
             tables,
             db,
-            scale_shapes.query(shape, 'COUNT(facts.*, 0, 30, days)', False),
+            scale_shapes.query(shape, 'SUM(facts.amount, 0, 30, days)', False),
         )
     assert refused.value.code == 'UNSUPPORTED_REQUEST'
     said = str(refused.value)
