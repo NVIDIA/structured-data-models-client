@@ -141,6 +141,16 @@ def test_the_core_route_describes_each_model_from_the_core_s_table(
     assert type(refused.value).__name__ != 'KeyError'
 
 
+def _mem_total() -> int:
+    """The machine's whole memory, `MemTotal` of `/proc/meminfo`, in
+    bytes."""
+    for line in Path('/proc/meminfo').read_text(encoding='ascii').splitlines():
+        name, value, *_ = line.split()
+        if name == 'MemTotal:':
+            return int(value) * 1024
+    raise AssertionError('no MemTotal in /proc/meminfo')
+
+
 def test_the_memory_fact_is_what_the_process_may_still_take() -> None:
     # On Linux the machine's available memory is always readable; elsewhere
     # the fact is left out and no read is held to it.
@@ -149,6 +159,8 @@ def test_the_memory_fact_is_what_the_process_may_still_take() -> None:
         assert read is not None
         assert read['read_from'] in ('cgroup', 'meminfo')
         assert read['available'] >= 0
-        assert read['available'] <= facts._meminfo_available()
+        # Held to the machine's whole memory: what is available moves
+        # between two reads, so a second read is no bound on the first.
+        assert read['available'] <= _mem_total()
     held = facts.host_facts(_native)
     assert ('memory' in held) == (read is not None)
