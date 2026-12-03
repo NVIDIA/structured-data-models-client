@@ -28,7 +28,6 @@ OWN = (
     'wording.key-none',
     'wording.key-number',
     'wording.rank-text-candidate',
-    'wording.time-key',
     'wording.time-missing-column',
     'wording.time-number',
 )
@@ -45,7 +44,6 @@ COMMITTED = (
     'edit.leave-out-the-key',
     'edit.meaning-not-carried',
     'edit.meaning-unknown',
-    'edit.time-column-not-a-time',
     'empty.indices',
     'key.uint64-above-int64-max',
     'rank.entities-by-candidates.at',

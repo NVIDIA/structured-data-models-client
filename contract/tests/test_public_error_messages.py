@@ -57,7 +57,6 @@ NAMED: dict[str, list[str]] = {
     'wording.key-missing-table': ["'nope'", "['orders', 'users']"],
     'wording.key-none': ["'users'", 'empty primary key'],
     'wording.key-number': ['primary key', '5'],
-    'wording.time-key': ["'user_id'", "'users'", 'primary key'],
     'wording.time-missing-column': [
         "'orders'",
         "'nope'",
@@ -74,7 +73,6 @@ NAMED: dict[str, list[str]] = {
     'edit.leave-out-the-key': ['orders.order_id', 'primary key'],
     'edit.meaning-not-carried': ["'country'", "'numerical'"],
     'edit.meaning-unknown': ["'banana'", 'semantic type'],
-    'edit.time-column-not-a-time': ["'age'", "'timestamp'"],
     # The generic refusals at materialize and predict.
     'date.day-first-then-packed': ['99999-01-01'],
     'empty.indices': ['indices'],

@@ -31,7 +31,9 @@ class BindingTest {
         BASE, "s0.accept.multiclass-classification", "s0.accept.sum-window",
         "s0.boundary.deepest", "s0.boundary.depth-999", "s0.boundary.digits-4300",
         "s0.boundary.escape-lone-surrogate", "s0.boundary.escape-surrogate-pair",
-        "s0.boundary.escapes", "s0.boundary.start-past-64kb");
+        "s0.boundary.escapes", "s0.boundary.start-past-64kb",
+        // FIRST of a foreign key is answered since step 8, a class of its keys.
+        "s0.refuse.target-foreign-key");
     private static final Map<String, String> REFUSED = Map.ofEntries(
         Map.entry("s0.boundary.digits-4301", "PQL_VALUE_INVALID_LITERAL"),
         Map.entry("s0.boundary.escape-truncated", "PQL_VALUE_INVALID_LITERAL"),
@@ -39,7 +41,6 @@ class BindingTest {
         Map.entry("s0.refuse.join-event-filter", "PQL_JOIN_EVENT_COLUMN_IN_ENTITY_FILTER"),
         Map.entry("s0.refuse.model-implicit-join", "PQL_MODEL_NO_IMPLICIT_JOIN"),
         Map.entry("s0.refuse.parse-syntax", "PQL_PARSE_SYNTAX"),
-        Map.entry("s0.refuse.target-foreign-key", "PQL_TARGET_AGGREGATION_ON_FOREIGN_KEY"),
         Map.entry("s0.refuse.task-forecast-zero", "PQL_TASK_FORECAST_NOT_POSITIVE"),
         Map.entry("s0.refuse.time-past-window", "PQL_TIME_PAST_NOT_ALLOWED"),
         Map.entry("s0.refuse.type-constant", "PQL_TYPE_CONSTANT_MISMATCH"),

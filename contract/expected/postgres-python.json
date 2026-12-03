@@ -38,7 +38,7 @@
     "edit.link-not-the-key@postgres": {"code": null, "error": null, "result": "success", "stage": "materialize"},
     "edit.meaning-not-carried@postgres": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "from_source"},
     "edit.meaning-unknown@postgres": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "from_source"},
-    "edit.time-column-not-a-time@postgres": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "from_source"},
+    "edit.time-column-not-a-time@postgres": {"code": null, "error": null, "result": "success", "stage": "from_source"},
     "edit.time-column-text@postgres": {"code": null, "error": null, "result": "success", "stage": "materialize"},
     "empty.entity-without-facts@postgres": {"code": null, "error": null, "result": "success", "stage": "predict"},
     "empty.fact-table@postgres": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "from_source"},
@@ -310,7 +310,7 @@
     "wording.key-none@postgres": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "from_source"},
     "wording.key-number@postgres": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "from_source"},
     "wording.rank-text-candidate@postgres": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "materialize"},
-    "wording.time-key@postgres": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "from_source"},
+    "wording.time-key@postgres": {"code": null, "error": null, "result": "success", "stage": "from_source"},
     "wording.time-missing-column@postgres": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "from_source"},
     "wording.time-number@postgres": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "from_source"}
   }

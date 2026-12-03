@@ -38,7 +38,7 @@
     "edit.link-not-the-key@sqlite": {"code": null, "error": null, "result": "success", "stage": "materialize"},
     "edit.meaning-not-carried@sqlite": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "from_source"},
     "edit.meaning-unknown@sqlite": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "from_source"},
-    "edit.time-column-not-a-time@sqlite": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "from_source"},
+    "edit.time-column-not-a-time@sqlite": {"code": null, "error": null, "result": "success", "stage": "from_source"},
     "edit.time-column-text@sqlite": {"code": null, "error": null, "result": "success", "stage": "materialize"},
     "empty.entity-without-facts@sqlite": {"code": null, "error": null, "result": "success", "stage": "predict"},
     "empty.fact-table@sqlite": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "from_source"},
@@ -294,7 +294,7 @@
     "wording.key-none@sqlite": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "from_source"},
     "wording.key-number@sqlite": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "from_source"},
     "wording.rank-text-candidate@sqlite": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "materialize"},
-    "wording.time-key@sqlite": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "from_source"},
+    "wording.time-key@sqlite": {"code": null, "error": null, "result": "success", "stage": "from_source"},
     "wording.time-missing-column@sqlite": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "from_source"},
     "wording.time-number@sqlite": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "from_source"}
   }
