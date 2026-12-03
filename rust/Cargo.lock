@@ -1743,7 +1743,6 @@ name = "sdm-py"
 version = "2.0.1-rc.1"
 dependencies = [
  "arrow-array",
- "arrow-data",
  "arrow-schema",
  "pyo3",
  "pyo3-log",

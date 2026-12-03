@@ -732,7 +732,9 @@ fn marked(seeds: &KeySet, name: &str, key: &str) -> bool {
 /// The data type a SQLite column's declared type fixes, as the reference
 /// reads it (`SQLiteTable._to_dtype`, SQLite's affinity rules in their
 /// order): `INT` an integer, `TEXT`, `CHAR` or `CLOB` text, `REAL`, `FLOA`
-/// or `DOUB` a float; none for any other (numeric affinity) and for an
+/// or `DOUB` a float; then `BOOL` a boolean, which SQLite stores as 0 or 1
+/// and the reference read as an integer, so `flag = true` is typed as the
+/// column was declared; none for any other (numeric affinity) and for an
 /// `INTERVAL`, whose values say.
 fn declared_dtype(declared: &str) -> Option<Dtype> {
     let declared = declared.trim().to_ascii_uppercase();
@@ -753,6 +755,8 @@ fn declared_dtype(declared: &str) -> Option<Dtype> {
         .any(|t| declared.contains(t))
     {
         Some(Dtype::Float)
+    } else if declared.contains("BOOL") {
+        Some(Dtype::Bool)
     } else {
         None
     }
@@ -955,6 +959,22 @@ fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_declared_type_fixes_a_column_s_data_type_by_its_affinity_then_bool() {
+        for (declared, dtype) in [
+            ("INTEGER", Some(Dtype::Int)),
+            ("varchar(10)", Some(Dtype::String)),
+            ("DOUBLE", Some(Dtype::Float)),
+            ("BOOLEAN", Some(Dtype::Bool)),
+            ("bool", Some(Dtype::Bool)),
+            ("INTERVAL", None),
+            ("NUMERIC", None),
+            ("", None),
+        ] {
+            assert_eq!(declared_dtype(declared), dtype, "{declared}");
+        }
+    }
 
     #[test]
     fn a_stored_time_s_spelling_is_read_as_the_reference_reads_it() {

@@ -45,8 +45,6 @@ pub struct Permits {
     pub nested_aggregation: bool,
     /// `PQL_MODEL_NO_KEY_COLUMN_REFERENCE`.
     pub key_references: bool,
-    /// `PQL_MODEL_ENTITY_ID_LIST_TOO_LONG`.
-    pub long_entity_lists: bool,
 }
 
 impl Default for Permits {
@@ -65,7 +63,6 @@ impl Default for Permits {
             list_distinct_anywhere: false,
             nested_aggregation: false,
             key_references: false,
-            long_entity_lists: false,
         }
     }
 }

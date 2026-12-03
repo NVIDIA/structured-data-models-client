@@ -10,13 +10,6 @@ use sdm_core::pql::resolve;
 
 #[test]
 fn diagnostic_rules_return_their_named_errors() {
-    let many_ids = format!(
-        "PREDICT COUNT(orders.*, 0, 30, days) FOR users.user_id IN ({})",
-        (0..=1000)
-            .map(|n| n.to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
     let cases: &[(&str, &str, &str, &[&str])] = &[
         (
             "schema-1",
@@ -412,12 +405,6 @@ fn diagnostic_rules_return_their_named_errors() {
             r###"PREDICT LIST_DISTINCT(orders.product_id WHERE users.age > 3, 0, 30, days) RANK TOP 3 FOR EACH users.user_id"###,
             &["PQL_TARGET_FILTER_REFERENCES_ENTITY"],
         ),
-        (
-            "schema-1",
-            "RELATIONAL",
-            many_ids.as_str(),
-            &["PQL_MODEL_ENTITY_ID_LIST_TOO_LONG"],
-        ),
     ];
     for (which, model, text, expected) in cases {
         let got = resolve(text, &schema(which), &profile(model), &facts(), &NoZones).unwrap();
@@ -429,6 +416,72 @@ fn diagnostic_rules_return_their_named_errors() {
             .map(|d| d.code.as_str())
             .collect();
         assert_eq!(&codes, expected, "{text}");
+    }
+}
+
+/// Any number of entity IDs is a query: the list's length bounds nothing,
+/// since the entities scored are the call's indices.
+#[test]
+fn a_list_of_any_length_names_its_entities() {
+    let text = format!(
+        "PREDICT COUNT(orders.*, 0, 30, days) FOR users.user_id IN ({})",
+        (0..=1000)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let got = resolve(
+        &text,
+        &schema("schema-1"),
+        &profile("RELATIONAL"),
+        &facts(),
+        &NoZones,
+    )
+    .unwrap();
+    assert!(got.query.is_some(), "{:?}", got.diagnostics);
+}
+
+/// Entity IDs given with the operator the other form takes are not PQL;
+/// the refusal keeps its code and says exactly what to write.
+#[test]
+fn entity_ids_with_the_wrong_operator_say_what_to_write() {
+    for (text, code, instead) in [
+        (
+            "PREDICT COUNT(orders.*, 0, 30, days) FOR users.user_id = (1, 2)",
+            "PQL_TYPE_OPERATOR_ON_ARRAY",
+            "Write FOR users.user_id IN (1, 2) instead.",
+        ),
+        (
+            "PREDICT COUNT(orders.*, 0, 30, days) FOR users.user_id IN 5",
+            "PQL_TYPE_OPERATOR_NEEDS_ARRAY",
+            "Write FOR users.user_id = 5 instead.",
+        ),
+        (
+            "PREDICT COUNT(orders.*, 0, 30, days) FOR users.user_id IN 'a'",
+            "PQL_TYPE_OPERATOR_NEEDS_ARRAY",
+            "Write FOR users.user_id = 'a' instead.",
+        ),
+    ] {
+        let got = resolve(
+            text,
+            &schema("schema-1"),
+            &profile("RELATIONAL"),
+            &facts(),
+            &NoZones,
+        )
+        .unwrap();
+        let errors: Vec<_> = got
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .collect();
+        assert_eq!(errors.len(), 1, "{text}: {errors:?}");
+        assert_eq!(errors[0].code, code, "{text}");
+        assert!(
+            errors[0].message.ends_with(instead),
+            "{text}: {}",
+            errors[0].message
+        );
     }
 }
 

@@ -6385,9 +6385,10 @@ pub(crate) fn text_unread(unread: Unread) -> CoreError {
 
 /// `batch`, fetched from `table`, with each big-integer column in the tier
 /// its column was described in, or refused by name (B-43,
-/// [`crate::big_integer::conform`]), and each column of numbers handed over
+/// [`crate::big_integer::conform`]), each column of numbers handed over
 /// as their text in the type it was described as
-/// ([`crate::exact_number::conform`]); and whether any column changed.
+/// ([`crate::exact_number::conform`]), and each boolean column a source
+/// stores as integers ([`stored_booleans`]); and whether any column changed.
 fn big_integers(table: &Table, batch: RecordBatch) -> Result<(RecordBatch, bool), CoreError> {
     let schema = batch.schema();
     let mut fields = Vec::with_capacity(schema.fields().len());
@@ -6395,13 +6396,16 @@ fn big_integers(table: &Table, batch: RecordBatch) -> Result<(RecordBatch, bool)
     let mut changed = false;
     for (field, array) in schema.fields().iter().zip(batch.columns()) {
         let conformed = match table.column(field.name()) {
-            Some(described) => {
-                let described = described.received.to_arrow();
-                match crate::big_integer::conform(field, array, &described)? {
-                    Some(conformed) => Some(conformed),
-                    None => crate::exact_number::conform(field, array, &described)?,
+            Some(described) => match stored_booleans(field, array, described.dtype)? {
+                Some(conformed) => Some(conformed),
+                None => {
+                    let described = described.received.to_arrow();
+                    match crate::big_integer::conform(field, array, &described)? {
+                        Some(conformed) => Some(conformed),
+                        None => crate::exact_number::conform(field, array, &described)?,
+                    }
                 }
-            }
+            },
             None => None,
         };
         match conformed {
@@ -6423,6 +6427,26 @@ fn big_integers(table: &Table, batch: RecordBatch) -> Result<(RecordBatch, bool)
     RecordBatch::try_new(Arc::new(schema), columns)
         .map(|batch| (batch, true))
         .map_err(|_| internal("a fetch's big integers do not read back into its rows"))
+}
+
+/// `array`, a column described as a boolean that its source stores as
+/// integers (SQLite's `BOOLEAN`, held as 0 or 1), as booleans: 0 false,
+/// any other true, as SQLite reads a number as a truth value. None for any
+/// other column.
+fn stored_booleans(
+    field: &arrow_schema::Field,
+    array: &ArrayRef,
+    dtype: Dtype,
+) -> Result<Option<(arrow_schema::Field, ArrayRef)>, CoreError> {
+    if dtype != Dtype::Bool || !array.data_type().is_integer() {
+        return Ok(None);
+    }
+    let read = arrow_cast::cast(array, &DataType::Boolean)
+        .map_err(|_| internal("a stored boolean column does not read as booleans"))?;
+    Ok(Some((
+        field.clone().with_data_type(DataType::Boolean),
+        read,
+    )))
 }
 
 /// Apply the same target/filter rules to prediction context or standalone labels.

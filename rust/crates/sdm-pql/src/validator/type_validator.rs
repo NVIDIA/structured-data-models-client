@@ -675,7 +675,19 @@ impl TypeValidator<'_> {
             response = response.merge(self.validate_dtypes_of(whatif));
         }
         if let Some(ids) = &query.rfm_entity_ids {
-            response = response.merge(self.validate_dtypes_of(ids));
+            // An operator the entity IDs cannot take says what to write.
+            let mut checked = self.validate_dtypes_of(ids);
+            if let Some(instead) = super::model::entity_ids_written(ids) {
+                for error in &mut checked.errors {
+                    if matches!(
+                        error.code,
+                        codes::TYPE_OPERATOR_ON_ARRAY | codes::TYPE_OPERATOR_NEEDS_ARRAY
+                    ) {
+                        error.message.push_str(&instead);
+                    }
+                }
+            }
+            response = response.merge(checked);
         }
         response
     }

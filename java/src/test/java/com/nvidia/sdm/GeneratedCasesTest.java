@@ -7,6 +7,8 @@ package com.nvidia.sdm;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.nvidia.sdm.internal.Json;
+import com.nvidia.sdm.provider.Capabilities;
+import com.nvidia.sdm.provider.DataRequest;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
@@ -17,7 +19,13 @@ import java.nio.file.Path;
 import java.time.LocalDate;
 import java.util.*;
 import java.util.stream.Stream;
+import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.BitVector;
+import org.apache.arrow.vector.VarCharVector;
+import org.apache.arrow.vector.ipc.ArrowReader;
+import org.apache.arrow.vector.ipc.ArrowStreamWriter;
+import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
@@ -33,6 +41,12 @@ import org.junit.jupiter.api.TestFactory;
  * answered with the oracle's task, exactly the entities asked about, and at every context anchor exactly
  * the entities the oracle labels, each label equal in value and in type. A case the Python suite holds
  * as a known gap is skipped with its reason. The design is {@code generated-coverage.md}.
+ *
+ * <p>Each case is replayed twice: over the tables in memory ({@code Schema.fromData}), and over a
+ * caller's own {@link Source} written against the public interface alone ({@link TablesSource}, as
+ * {@code generated_sources.InMemorySource} in Python), which answers {@code describe} and {@code
+ * scan} and leaves every other request to the client's in-memory fallback. Both give the oracle's
+ * answer.
  */
 @SuppressWarnings("unchecked")
 class GeneratedCasesTest {
@@ -50,7 +64,21 @@ class GeneratedCasesTest {
     });
   }
 
+  @TestFactory
+  Stream<DynamicTest> eachSavedCaseIsAnsweredAsTheOracleSaysThroughAJavaSource() throws Exception {
+    List<String> lines = Files.readAllLines(SAVED.resolve("cases.txt"), StandardCharsets.UTF_8);
+    assertFalse(lines.isEmpty(), "no saved cases");
+    return lines.stream().map(line -> {
+      String[] parts = line.split(" ", 2);
+      return DynamicTest.dynamicTest(parts[1], () -> replay(parts[0], parts[1], true));
+    });
+  }
+
   static void replay(String stem, String name) throws Exception {
+    replay(stem, name, false);
+  }
+
+  static void replay(String stem, String name, boolean throughASource) throws Exception {
     var held = (Map<String, Object>) Json.read(Files.readAllBytes(SAVED.resolve(stem + ".json")));
     assertEquals(name, held.get("name"), stem);
     Assumptions.assumeFalse(held.containsKey("known"), () -> "known: " + held.get("known"));
@@ -62,7 +90,7 @@ class GeneratedCasesTest {
     ByteArrayOutputStream written = new ByteArrayOutputStream();
     System.setErr(new PrintStream(written, true, StandardCharsets.UTF_8));
     try {
-      request = materialize(stem, held);
+      request = materialize(stem, held, throughASource);
     } catch (StructuredDataException error) {
       refused = error;
     } finally {
@@ -132,22 +160,36 @@ class GeneratedCasesTest {
     }
   }
 
-  static Request materialize(String stem, Map<String, Object> held) throws Exception {
+  static Request materialize(String stem, Map<String, Object> held, boolean throughASource)
+      throws Exception {
     byte[] data = Files.readAllBytes(SAVED.resolve(stem + ".arrows"));
     var spans = (Map<String, List<Object>>) held.get("spans");
     try (RootAllocator allocator = new RootAllocator()) {
       Map<String, Table> tables = new LinkedHashMap<>();
+      TablesSource source = null;
       try {
         for (var span : spans.entrySet()) {
           int start = ((Number) span.getValue().get(0)).intValue();
           int length = ((Number) span.getValue().get(1)).intValue();
           tables.put(span.getKey(), read(Arrays.copyOfRange(data, start, start + length), allocator));
         }
-        Schema schema = Schema.fromData(tables);
-        for (var key : ((Map<String, List<Object>>) held.get("keys")).entrySet())
-          schema = schema.withPrimaryKey(key.getKey(), key.getValue().toArray(String[]::new));
-        for (var time : ((Map<String, Object>) held.get("times")).entrySet())
-          schema = schema.withTimeColumn(time.getKey(), (String) time.getValue());
+        Schema schema;
+        if (throughASource) {
+          var given = FromSourceOptions.builder();
+          for (String table : tables.keySet()) given.table(table);
+          for (var key : ((Map<String, List<Object>>) held.get("keys")).entrySet())
+            given.primaryKey(key.getKey(), key.getValue().toArray(String[]::new));
+          for (var time : ((Map<String, Object>) held.get("times")).entrySet())
+            given.timeColumn(time.getKey(), (String) time.getValue());
+          source = new TablesSource(tables);
+          schema = Schema.fromSource(source, given.build());
+        } else {
+          schema = Schema.fromData(tables);
+          for (var key : ((Map<String, List<Object>>) held.get("keys")).entrySet())
+            schema = schema.withPrimaryKey(key.getKey(), key.getValue().toArray(String[]::new));
+          for (var time : ((Map<String, Object>) held.get("times")).entrySet())
+            schema = schema.withTimeColumn(time.getKey(), (String) time.getValue());
+        }
         List<Relationship> links = new ArrayList<>();
         for (List<Object> link : (List<List<Object>>) held.get("links"))
           links.add(new Relationship((String) link.get(0), (String) link.get(1), (String) link.get(2),
@@ -163,8 +205,131 @@ class GeneratedCasesTest {
         if (held.get("candidates") != null) options.candidates(values((List<Object>) held.get("candidates")));
         return PredictiveQuery.parse((String) held.get("query")).materialize(schema, options.build());
       } finally {
+        if (source != null) source.close();
         tables.values().forEach(Table::close);
       }
+    }
+  }
+
+  /**
+   * A caller's own source over Arrow tables, written against the public {@link Source} interface
+   * alone: it answers {@code describe} and {@code scan}, and declares a fallback, so the client
+   * answers every other request in memory from scans. It reads times held as text by the client's
+   * rules, as a source of text times must, and declares no order of text, since it answers no
+   * request that compares text.
+   */
+  static final class TablesSource implements Source, AutoCloseable {
+    private final Map<String, VectorSchemaRoot> tables = new LinkedHashMap<>();
+
+    /** Takes {@code tables}' rows, which it then holds until it is closed. */
+    TablesSource(Map<String, Table> tables) {
+      tables.forEach((name, table) -> this.tables.put(name, table.toVectorSchemaRoot()));
+    }
+
+    @Override
+    public void close() {
+      tables.values().forEach(VectorSchemaRoot::close);
+    }
+
+    @Override
+    public Capabilities capabilities() {
+      return Capabilities.builder()
+          .fallback(10_000_000, 1L << 31)
+          .textTimes(Capabilities.TextTimes.CLIENT_RULES)
+          .build();
+    }
+
+    @Override
+    public ArrowReader answer(
+        DataRequest request, Optional<org.apache.arrow.vector.types.pojo.Schema> expected,
+        BufferAllocator allocator) throws Exception {
+      if (request instanceof DataRequest.Describe describe)
+        return describe(describe, expected.orElseThrow(), allocator);
+      if (request instanceof DataRequest.Scan scan) return scan(scan, allocator);
+      throw new UnsupportedOperationException(request.name());
+    }
+
+    private ArrowReader describe(
+        DataRequest.Describe request, org.apache.arrow.vector.types.pojo.Schema expected,
+        BufferAllocator allocator) throws Exception {
+      List<String> names =
+          request.tables().isEmpty()
+              ? List.copyOf(tables.keySet())
+              : request.tables().stream().map(DataRequest.Relation::table).toList();
+      try (VectorSchemaRoot root = VectorSchemaRoot.create(expected, allocator)) {
+        root.allocateNew();
+        int rows = 0;
+        switch (request.part()) {
+          case TABLES -> {
+            for (String table : names) text(root, 0, rows++, table);
+          }
+          case COLUMNS -> {
+            for (Field field : tables.get(names.get(0)).getSchema().getFields()) {
+              text(root, 0, rows, field.getName());
+              text(root, 1, rows, field.getType().toString());
+              ((BitVector) root.getVector(2)).setSafe(rows, 0);
+              ((BitVector) root.getVector(3)).setSafe(rows, 0);
+              rows++;
+            }
+          }
+          default -> {} // No keys, foreign keys or namespace: the schema names them.
+        }
+        root.setRowCount(rows);
+        return stream(root, allocator);
+      }
+    }
+
+    private ArrowReader scan(DataRequest.Scan request, BufferAllocator allocator) throws Exception {
+      VectorSchemaRoot table = tables.get(request.table().table());
+      List<FieldVector> from = new ArrayList<>();
+      List<Field> fields = new ArrayList<>();
+      for (String column : request.columns()) {
+        FieldVector vector = table.getVector(column);
+        from.add(vector);
+        fields.add(vector.getField());
+      }
+      try (VectorSchemaRoot root =
+          VectorSchemaRoot.create(new org.apache.arrow.vector.types.pojo.Schema(fields), allocator)) {
+        root.allocateNew();
+        long limit = request.limit().orElse(Long.MAX_VALUE);
+        int rows = 0;
+        for (int at = 0; at < table.getRowCount() && rows < limit; at++) {
+          if (!holds(table, at, request.filters())) continue;
+          for (int c = 0; c < from.size(); c++) root.getVector(c).copyFromSafe(at, rows, from.get(c));
+          rows++;
+        }
+        root.setRowCount(rows);
+        return stream(root, allocator);
+      }
+    }
+
+    /** The conditions every source applies; this one declares no value filter, so gets none. */
+    private static boolean holds(
+        VectorSchemaRoot table, int row, List<DataRequest.Filter> filters) {
+      for (DataRequest.Filter filter : filters) {
+        if (filter instanceof DataRequest.NotNull notNull) {
+          if (table.getVector(notNull.column()).isNull(row)) return false;
+        } else {
+          throw new UnsupportedOperationException(filter.getClass().getSimpleName());
+        }
+      }
+      return true;
+    }
+
+    private static void text(VectorSchemaRoot root, int column, int row, String value) {
+      ((VarCharVector) root.getVector(column)).setSafe(row, value.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** {@code root}'s rows as an Arrow stream the client reads and closes. */
+    private static ArrowReader stream(VectorSchemaRoot root, BufferAllocator allocator)
+        throws Exception {
+      ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+      try (ArrowStreamWriter writer = new ArrowStreamWriter(root, null, bytes)) {
+        writer.start();
+        writer.writeBatch();
+        writer.end();
+      }
+      return new ArrowStreamReader(new ByteArrayInputStream(bytes.toByteArray()), allocator);
     }
   }
 

@@ -65,9 +65,7 @@ def as_stored(case: Case) -> Case:
 
 def _numbers(case: Case) -> bool:
     """The column read holds numbers, as its source holds it."""
-    return case.question.dtype in ('int', 'float', 'decimal') or (
-        case.question.dtype == 'bool' and case.source == 'sqlite'
-    )
+    return case.question.dtype in ('int', 'float', 'decimal')
 
 
 def _refusal(case: Case) -> str | None:
@@ -141,12 +139,6 @@ KNOWN: list[Known] = [
         'or an ID (MIN, MAX) is answered as a regression, not refused as the '
         'declaration says',
         refused=lambda reason: reason == 'aggregate',
-    ),
-    Known(
-        lambda case: case.question.filter == 'bool' and case.source == 'sqlite',
-        'on SQLite, which holds a boolean as 0 or 1, a filter `= true` on it '
-        'is refused: "facts.flag has type int but constant true has type '
-        'bool"',
     ),
 ]
 

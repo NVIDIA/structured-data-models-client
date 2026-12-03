@@ -18,7 +18,6 @@ use super::type_validator::typed;
 
 pub const FOR: &str = "FOR";
 pub const FOR_EACH: &str = "FOR EACH";
-pub const MAX_ENTITY_LIST_LENGTH: usize = 1000;
 
 pub struct ModelValidator<'a> {
     pub schema: &'a SchemaDefinition,
@@ -32,6 +31,30 @@ fn loc_start(node: &NodeRef) -> String {
 
 fn span(node: &NodeRef) -> Option<Span> {
     Span::at(ast::get_location(node))
+}
+
+/// What to write instead of `FOR` entity IDs given with the wrong
+/// operator, as a sentence that starts with a space: a list after `=` is
+/// written with `IN`, one ID after `IN` with `=`. None for any other.
+pub(super) fn entity_ids_written(ids: &NodeRef) -> Option<String> {
+    let (target, op, value) = match &ids.borrow().kind {
+        Kind::Condition {
+            target, op, value, ..
+        } => (target.clone(), *op, value.clone()),
+        _ => return None,
+    };
+    let column = ast::to_string(&target);
+    let written = match (op, typed(&value)) {
+        (Op::Rel(RelOp::Eq), list @ Literal::List(_)) => {
+            let list = list.to_string().replace('[', "(").replace(']', ")");
+            format!("FOR {column} IN {list}")
+        }
+        (Op::Member(MemberOp::In), one) if !matches!(one, Literal::List(_)) => {
+            format!("FOR {column} = {one}")
+        }
+        _ => return None,
+    };
+    Some(format!(" Write {written} instead."))
 }
 
 fn structure(message: String, code: &'static str) -> ValidationError {
@@ -152,38 +175,25 @@ impl ModelValidator<'_> {
             if op == Op::Rel(RelOp::Eq) {
                 if let Literal::List(_) = entity_ids {
                     let text = entity_ids.to_string().replace('[', "(").replace(']', ")");
+                    let instead = entity_ids_written(ids).unwrap_or_default();
                     response.errors.push(structure(
-                        format!("{message}: Expected a single entity ID, but got a list: {text}"),
+                        format!(
+                            "{message}: Expected a single entity ID, but got a list: \
+                             {text}.{instead}"
+                        ),
                         codes::MODEL_ENTITY_ID_LIST_NOT_ALLOWED,
                     ));
                     return response;
                 }
             } else if op == Op::Member(MemberOp::In) {
-                match &entity_ids {
-                    Literal::List(items) => {
-                        if items.len() > MAX_ENTITY_LIST_LENGTH && !self.permits.long_entity_lists {
-                            let shown =
-                                Literal::List(items[..MAX_ENTITY_LIST_LENGTH].to_vec()).to_string();
-                            let shown = format!("{}, ... ]", &shown[..shown.len() - 1]);
-                            response.errors.push(ValidationError::new(
-                                "The entity id list is too long",
-                                format!(
-                                    "{message}: List of entity IDs {shown} has length {} which \
-                                     exceeds maximum allowed length of {MAX_ENTITY_LIST_LENGTH}.",
-                                    items.len()
-                                ),
-                                codes::MODEL_ENTITY_ID_LIST_TOO_LONG,
-                                None,
-                            ));
-                        }
-                    }
-                    other => response.errors.push(structure(
+                if !matches!(entity_ids, Literal::List(_)) {
+                    response.errors.push(structure(
                         format!(
-                            "{message}: Expected a list of entity IDs, but got {}.",
-                            other
+                            "{message}: Expected a list of entity IDs, but got {entity_ids}.{}",
+                            entity_ids_written(ids).unwrap_or_default()
                         ),
                         codes::MODEL_ENTITY_ID_LIST_REQUIRED,
-                    )),
+                    ));
                 }
             } else {
                 response.errors.push(structure(

@@ -46,6 +46,20 @@ these packages. The three Python distributions share one version.
   The refusals of queries this client cannot answer no longer end in "train a new model", which no caller of a pretrained model can do.
   Where a refusal did not already say what to ask instead, it now ends with one plain sentence that does, for example "Compare text with = or IN." for text compared by order, or "Use the relational model, which ranks foreign keys." for a model that does not rank them.
   Codes, and the order refusals come in, are unchanged; only the message text of these refusals changed.
+- **Entity IDs written with the wrong operator are told the query to write.**
+  `FOR users.id = (1, 2)` and `FOR users.id IN 5` are not valid PQL, since `=` takes one ID and `IN` a list, and they stay refused with the same codes.
+  The refusal now ends with the query to write instead, built from the caller's own column and IDs: "Write FOR users.id IN (1, 2) instead." or "Write FOR users.id = 5 instead."
+- **`FOR t.c IN (...)` takes any number of entity IDs.**
+  A list of more than 1,000 IDs was refused with `PQL_MODEL_ENTITY_ID_LIST_TOO_LONG`, though the list's length bounds nothing: the entities scored are the ones `indices=` names.
+  Such a query is now answered, and the code is gone.
+- **A SQLite column declared `BOOLEAN` is read as a boolean.**
+  SQLite stores a boolean as 0 or 1, and a column declared `BOOLEAN` (or any type naming `BOOL`) was read as an integer, so `WHERE facts.flag = true` was refused: "facts.flag has type int but constant true has type bool".
+  Such a column is now a boolean, its 0 read as false and any other number as true, so `facts.flag = true` is answered as on every other source.
+  On such a column `facts.flag = 1` is now refused as comparing a boolean with a number, as it is elsewhere; write `= true`.
+  A column declared `INTEGER` is still an integer, whatever it holds.
+- **The Trino example sources answer `neighbors`, `time_bounds` and `column_ranges` themselves.**
+  Each is one Trino query, and each gives exactly the answer the client's in-memory fallback gives, which their tests check by comparing the requests a query makes with and without them declared.
+  The guide to your own source now describes the `neighbors` answer in full and has a section on making a source fast: what each optional request saves, with timings measured on one machine at 10 million rows (a query over several hops from 76 s to 37 s, a query over a column's values from 128 s to 40 s, against 25 s to 51 s on DuckDB).
 - **Messages name the core's hidden tables and keys the same way everywhere.**
   A request's errors and warnings now name a table of a column's values as that column, `values of t.c`, as the query's diagnostics already did, and the query's diagnostics now name a key of several columns by its columns, `t.(a, b)`, as a request's errors already did.
   Before, each showed the internal name.
@@ -170,6 +184,15 @@ these packages. The three Python distributions share one version.
 - **A label read of more than 4,294,967,295 rows no longer starts again at the first row.**
   Where gathering labels copied or picked more rows than 32 bits count, the positions past that point wrapped round and named rows near the start, so the labels were wrong without a word.
   Positions past it are now taken as 64-bit positions, so every row is the one meant.
+- **A Java source can answer decimal columns.**
+  A `Source` written in Java whose answer held a decimal column failed the operation with `INTERNAL_ERROR`: Arrow Java places a decimal's 16-byte values at 8-byte boundaries, and the Java binding's reader of the answer stopped on them.
+  The Java binding now reads a source's answer as the Python binding does, moving only misaligned values and checking every batch in full before using it.
+  The generated coverage cases now also run in Java through a source of the caller's own that answers `describe` and `scan`, and give the same answers as over tables in memory.
+
+- **The Trino example sources declare how Trino orders text.**
+  The Python and Java Trino examples answer `lookup` and `sample_entities` themselves and did not declare `fallback_text_order`, so a table keyed by text or a UUID, or a time stored as text, was refused with `UNSUPPORTED_REQUEST`.
+  They now declare `BINARY_UTF8`, the order Trino compares text in, and the guide to your own source says that any source answering a request that compares text must declare its order, and why.
+
 - **A filter on a time column held as text.**
   `WHERE facts.at > 2024-02-01`, where `facts.at` is the time column and holds its dates as text (as SQLite holds every date), was refused: "facts.at has type string but constant 2024-02-01 has type time".
   The query check now reads a text column that means a time as a time, as every read of its values already does, so the filter is answered.
