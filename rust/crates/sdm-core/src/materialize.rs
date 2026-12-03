@@ -4093,10 +4093,12 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         }
         _ => Vec::new(),
     };
+    // Each check holds only the conditions the source takes ([`pushdown::kept`]).
     let windowed_at = |at: i64| -> Vec<Filter> {
         checks
             .iter()
             .filter_map(|check| pushdown::has_rows(check, &graph, entity, &value_names, at))
+            .filter_map(|filter| pushdown::kept(filter, &taken))
             .collect()
     };
     let per_anchor = !windowed_at(context_anchor).is_empty();

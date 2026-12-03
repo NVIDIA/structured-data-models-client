@@ -161,7 +161,9 @@ fn tested(table: &Table, column: &str, test: &Test, negated: bool) -> Option<Fil
 /// The parts of `filter` a source applying the filter kinds `taken`
 /// applies: a conjunction keeps the parts taken, and the rows a check
 /// asks of keep the filters taken; a disjunction, or any other filter, is
-/// kept whole or not at all. What is kept holds wherever `filter` does.
+/// kept whole or not at all, a time range only where `compare` is taken
+/// and a key filter only where `in` is, as a scan sends them. What is
+/// kept holds wherever `filter` does.
 pub(super) fn kept(
     filter: Filter,
     taken: &BTreeSet<sdm_contract::data::FilterKind>,
@@ -194,7 +196,12 @@ pub(super) fn kept(
             filters: all(filters),
             at_least,
         }),
-        other => other.taken_by(taken).then_some(other),
+        other => match &other {
+            Filter::TimeRange { .. } => taken.contains(&sdm_contract::data::FilterKind::Compare),
+            Filter::KeyIn { .. } => taken.contains(&sdm_contract::data::FilterKind::In),
+            _ => other.taken_by(taken),
+        }
+        .then_some(other),
     }
 }
 
