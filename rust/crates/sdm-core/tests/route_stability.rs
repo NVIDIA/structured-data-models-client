@@ -4,12 +4,15 @@
 
 //! The routes the planner finds stay as they were for every pair of tables
 //! that had one before routes down, up and down again were searched
-//! (step 5, commit 1): over schemas holding every shape the generated
-//! suite grows and the running schema of `data-model-design.md`, for each
+//! (step 5, commit 1): over every fixture schema the tests have (one
+//! holding every shape the generated suite grows, the running schema of
+//! `data-model-design.md`, and the schemas the PQL tests share), for each
 //! entity a query may name (a key, a link, the values of a column), each
 //! pair (start, goal) keeps its paths in their order and how the named
 //! link was used. A pair no route reached before may now be reached, by
-//! routes down, up and down alone.
+//! routes down, up and down alone. It lives beside the PQL tests, whose
+//! schemas are completed by `sdm-schema`, which the planner's own crate
+//! does not reach.
 //!
 //! [`BEFORE`] is a digest of every pair reached before and its routes; the
 //! pairs reached now by a route of a kind searched before must give it.
@@ -20,6 +23,9 @@ use sdm_contract::graph::{GraphColumn, GraphLink, GraphTable, SchemaGraph};
 use sdm_contract::ops::{ColumnRef, Dtype, Stype};
 use sdm_contract::plan::{EntityPlan, JoinPath};
 use sdm_plan::Planner;
+
+#[expect(dead_code, reason = "the schemas alone are read here")]
+mod pql_support;
 
 fn at(text: &str) -> ColumnRef {
     let (table, column) = text.split_once('.').unwrap();
@@ -180,32 +186,60 @@ fn text(path: &JoinPath) -> String {
 
 /// The entities a query may name of `graph`: a table's key (the routes
 /// between two tables are the same whichever key is named), each link's
-/// column, and the values of a column of the first table holding a `city`
-/// and of the last.
+/// column, and the values of a column of the first table holding one that
+/// is neither its key, a link's nor its time, and of the last.
 fn entities(graph: &SchemaGraph) -> Vec<String> {
     let first = &graph.tables[0];
     let mut out = vec![format!("{}.{}", first.name, first.key[0])];
-    let cities: Vec<&str> = graph
+    let valued: Vec<String> = graph
         .tables
         .iter()
-        .filter(|t| t.column("city").is_some())
-        .map(|t| t.name.as_str())
+        .filter_map(|t| {
+            let column = t.columns.iter().find(|c| {
+                !t.key.contains(&c.name)
+                    && t.time_column.as_ref() != Some(&c.name)
+                    && !graph
+                        .links
+                        .iter()
+                        .any(|l| l.child == t.name && l.child_columns.contains(&c.name))
+                    && !sdm_contract::names::is_reserved(&c.name)
+            })?;
+            Some(format!("{}.{}", t.name, column.name))
+        })
         .collect();
-    for table in [cities.first(), cities.last()].into_iter().flatten() {
-        out.push(format!("{table}.city"));
+    for column in [valued.first(), valued.last()].into_iter().flatten() {
+        out.push(column.clone());
     }
     for link in &graph.links {
         out.push(format!("{}.{}", link.child, link.child_columns[0]));
     }
+    out.dedup();
     out
 }
 
-/// Each (schema, entity, start, goal) and the routes found, as text.
+/// Every fixture schema, by name.
+fn schemas() -> Vec<(String, SchemaGraph)> {
+    let mut out = vec![
+        ("grown".to_owned(), grown()),
+        ("running".to_owned(), running()),
+    ];
+    for at in 1..=7 {
+        let name = format!("schema-{at}");
+        out.push((name.clone(), pql_support::schema(&name)));
+    }
+    out
+}
+
+/// Each (schema, entity, start, goal) and the routes found, as text; an
+/// entity no plan is made for, as such.
 fn found() -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    for (name, graph) in [("grown", grown()), ("running", running())] {
+    for (name, graph) in schemas() {
         for entity in entities(&graph) {
-            let planner = Planner::new(&graph, &at(&entity)).unwrap();
+            let Ok(planner) = Planner::new(&graph, &at(&entity)) else {
+                out.insert(format!("{name} | {entity}"), "unplanned".to_owned());
+                continue;
+            };
             let goals: Vec<String> = match planner.entity() {
                 EntityPlan::Values(table) => vec![table.clone()],
                 _ => graph.tables.iter().map(|t| t.name.clone()).collect(),
@@ -245,7 +279,7 @@ fn digest(text: &str) -> u64 {
 /// The pairs reached before routes down, up and down were searched, with
 /// their routes, as (how many, [`digest`] of their lines): read at the
 /// commit before, as this test's failure prints them there.
-const BEFORE: (usize, u64) = (4373, 0xe0f9f5a635f00e30);
+const BEFORE: (usize, u64) = (4508, 0x36f9_ec78_bd22_aee2);
 
 #[test]
 fn every_pair_reached_before_is_reached_as_before() {
@@ -255,7 +289,12 @@ fn every_pair_reached_before_is_reached_as_before() {
     let mut count = 0;
     let mut newly = 0;
     for (pair, routes) in &now {
-        let (_, paths) = routes.split_once(" | ").unwrap();
+        let Some((_, paths)) = routes.split_once(" | ") else {
+            // An entity no plan is made for stays so.
+            count += 1;
+            lines.push_str(&format!("{pair} => {routes}\n"));
+            continue;
+        };
         if paths.is_empty() {
             continue;
         }
