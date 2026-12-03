@@ -128,8 +128,8 @@ read them differently. `Schema.from_data` keeps a column of ones and zeroes
 numeric, asks it as a regression, and warns that it is doing so.
 `Schema.from_source` reads the same column out of a warehouse as a category,
 because few distinct values in a sampled column is what a category looks like
-there, and asks it as a multiclass question without warning. Either way the
-column says which it is, and saying so settles it:
+there, and asks it as a multiclass question with no message to say so. Either
+way the column says which it is, and saying so settles it:
 `schema['users']['segment'].stype = 'categorical'`.
 
 The last two are worth reading twice. A forecast and a ranking are not single
