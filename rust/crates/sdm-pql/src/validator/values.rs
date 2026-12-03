@@ -342,7 +342,6 @@ pub fn split(
         let types = TypeValidator {
             schema,
             allow_array_targets: false,
-            allow_timestamp_arrays: true,
         };
         let response = types.check(&member);
         if !response.ok() {

@@ -82,7 +82,6 @@ pub enum Rule {
     TabularRelationships,
     SampledSource,
     TemporalTarget,
-    TimestampAggregation,
     TemporalAggregationInFilter,
     PastWindow,
     MixedStaticAndTemporal,
@@ -138,7 +137,6 @@ impl Rule {
             R::TabularRelationships => "tabular_relationships",
             R::SampledSource => "sampled_source",
             R::TemporalTarget => "temporal_target",
-            R::TimestampAggregation => "timestamp_aggregation",
             R::TemporalAggregationInFilter => "temporal_aggregation_in_filter",
             R::PastWindow => "past_window",
             R::MixedStaticAndTemporal => "mixed_static_and_temporal",
@@ -254,14 +252,6 @@ pub const UNSUPPORTED: &[Unsupported] = &[
         "the model predicts a value as it stands, and the target has a window",
         ModelLimit,
     ),
-    entry(
-        R::TimestampAggregation,
-        Pql("PQL_TYPE_AGGREGATION_ON_TIMESTAMP_UNSUPPORTED"),
-        Validator,
-        "an aggregation of a timestamp column on one source",
-        Decide,
-    )
-    .instead("Aggregate a column that is not a timestamp."),
     entry(
         R::TemporalAggregationInFilter,
         Pql("PQL_TIME_TEMPORAL_AGGREGATION_NOT_ALLOWED"),

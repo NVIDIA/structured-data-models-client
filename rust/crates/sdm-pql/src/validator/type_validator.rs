@@ -43,7 +43,6 @@ pub fn validate_int64(value: &PyInt) -> ValidationResponse {
 pub struct TypeValidator<'a> {
     pub schema: &'a SchemaDefinition,
     pub allow_array_targets: bool,
-    pub allow_timestamp_arrays: bool,
 }
 
 fn loc_start(node: &NodeRef) -> String {
@@ -268,18 +267,6 @@ impl TypeValidator<'_> {
                     loc_start(node)
                 ),
                 codes::TYPE_AGGREGATION_ON_BOOL,
-                span(node),
-            ));
-        }
-        if self.allow_array_targets && !self.allow_timestamp_arrays && target_dtype.is_timestamp() {
-            response.errors.push(ValidationError::new(
-                "Unsupported type",
-                format!(
-                    "{}: Aggregation {aggr} on columns of type timestamp is not supported on \
-                     Snowflake.",
-                    loc_start(node)
-                ),
-                codes::TYPE_AGGREGATION_ON_TIMESTAMP_UNSUPPORTED,
                 span(node),
             ));
         }

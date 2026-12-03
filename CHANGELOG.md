@@ -9,6 +9,9 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **An aggregation of a timestamp column is no longer refused for one source.**
+  The rule refusing `MIN` or `MAX` of a timestamp with `PQL_TYPE_AGGREGATION_ON_TIMESTAMP_UNSUPPORTED`, written for one warehouse's list targets, was reached by no model the client serves.
+  It and its code are gone; such a query is checked by the rules every aggregation takes.
 - **A source of your own that declares `In` and `Compare` is read for the keys and times it is asked about.**
   Where a `Source` answers only `describe` and `scan`, the client answers a read of neighbours or a lookup in memory from a scan.
   That scan read the whole table; for a source declaring the `In` value filter, it now asks for the rows whose key is one the read is for (`KeyIn`, in parts at the source's keys per request) and, for a source declaring `Compare` and a read over a window, the rows within the widest window, a day wider each way (`TimeRange`).
