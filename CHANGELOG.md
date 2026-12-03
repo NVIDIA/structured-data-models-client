@@ -9,6 +9,12 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **A short context says where its examples were lost.**
+  Where fewer than half the context examples asked for are collected, the old client's `CONTEXT_COVERAGE` warning, given once in a process, is now followed on every run by `CONTEXT_SHORT`.
+  It counts the last draw's rows and candidate examples, and how many of those reach no row along the target's route (a link on the way is empty or names no row), have no answer in their window, or do not meet the query's conditions, then says why no larger draw followed: the source had no more rows, another draw would pass the rows one request's context may read, or `context_time_limit` was reached.
+- **A ranking names the candidates no context example reaches.**
+  Materializing a ranking now warns `CANDIDATES_WITHOUT_POSITIVES`, naming each candidate whose context holds no positive example, which `predict` leaves out of the ranking, unscored, as before.
+  The contract is version 87, for the two warnings.
 - **A context draw checks for rows in the window along the whole route.**
   A query whose target has no answer over no rows (`AVG`, `MIN`, `MAX`), or whose condition counts rows in a window, sends the source the check that an entity has such rows, so the draw is of entities that may give an example.
   The check went only to an aggregated table one link below the entity; it now follows the route the label follows: through a shared parent, a bridge, two turns, and to a column's values where the source builds them.

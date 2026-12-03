@@ -1337,6 +1337,21 @@ pub fn template(sentence: Sentence) -> Template {
         S::ContextCoverage => said(
             r#"Failed to collect {examples:,} context examples within {candidates:,} candidates. To improve coverage, consider increasing the number of PQ iterations using the 'max_pq_iterations' option. This warning will not be shown again in this run."#,
         ),
+        S::ContextShortExhausted => said(
+            r#"{kept:,} of the {examples:,} context examples asked for were collected. The last draw read {rows:,} rows and made {candidates:,} candidate examples of them: {unreached:,} reach no row along the target's path (a link on the way is empty or names no row), {unanswered:,} have no answer in their window, and {filtered:,} do not meet the query's conditions. The source holds no more rows to draw. Ask for fewer examples with num_context_samples, or loosen the conditions."#,
+        ),
+        S::ContextShortRowBudget => said(
+            r#"{kept:,} of the {examples:,} context examples asked for were collected. The last draw read {rows:,} rows and made {candidates:,} candidate examples of them: {unreached:,} reach no row along the target's path (a link on the way is empty or names no row), {unanswered:,} have no answer in their window, and {filtered:,} do not meet the query's conditions. Another draw would read more than the {limit:,} rows one request's context may read. A condition the source can apply as it draws, such as one on the entity's own columns, keeps those rows from being read at all."#,
+        ),
+        S::ContextShortTimeLimit => said(
+            r#"{kept:,} of the {examples:,} context examples asked for were collected. The last draw read {rows:,} rows and made {candidates:,} candidate examples of them: {unreached:,} reach no row along the target's path (a link on the way is empty or names no row), {unanswered:,} have no answer in their window, and {filtered:,} do not meet the query's conditions. The draws took the time context_time_limit allows; raise it to let a larger draw follow."#,
+        ),
+        S::CandidatesWithoutPositivesOne => said(
+            r#"candidate {candidates!a} has no positive example in its context: no entity drawn reaches it in the window, so a model has nothing to learn it from, and predict leaves it out of the ranking, unscored. Gather a wider context with num_context_samples if entities in the data do reach it."#,
+        ),
+        S::CandidatesWithoutPositivesSeveral => said(
+            r#"candidates {candidates!a} have no positive example in their contexts: no entity drawn reaches them in the window, so a model has nothing to learn them from, and predict leaves them out of the ranking, unscored. Gather a wider context with num_context_samples if entities in the data do reach them."#,
+        ),
         S::ContextCapped => said(
             r#"{cap:,} context examples were gathered, which is all this route takes by default; pass num_context_samples to ask for up to {most:,}."#,
         ),

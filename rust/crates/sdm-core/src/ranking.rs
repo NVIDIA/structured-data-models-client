@@ -240,6 +240,28 @@ pub(crate) async fn materialize(
             },
         }
     }
+    // The candidates no entity of their context reaches in the window:
+    // a question with no positive example, which `predict` leaves out.
+    let mut without = Vec::new();
+    for (_, named, payload, _, _) in &gathered {
+        let positives = sdm_request::predict::context_positives(&crate::predict::payload(payload)?);
+        if positives == Some(0) {
+            without.push(Scalar::Utf8(named.clone()));
+        }
+    }
+    if !without.is_empty() {
+        asker.warn(
+            sdm_contract::CoreWarning::new(
+                if without.len() > 1 {
+                    Sentence::CandidatesWithoutPositivesSeveral
+                } else {
+                    Sentence::CandidatesWithoutPositivesOne
+                },
+                "candidates have no positive example in their context",
+            )
+            .with_field("candidates", Detail::List(without)),
+        );
+    }
     let mut attached = Vec::with_capacity(gathered.len());
     let mut context = Vec::with_capacity(gathered.len());
     for (position, named, payload, query, report) in gathered {

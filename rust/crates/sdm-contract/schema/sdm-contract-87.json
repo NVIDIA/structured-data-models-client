@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/86",
+  "$id": "sdm-contract/87",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -16811,6 +16811,11 @@
         "context_leaks",
         "hops_ignored",
         "context_coverage",
+        "context_short_exhausted",
+        "context_short_row_budget",
+        "context_short_time_limit",
+        "candidates_without_positives_one",
+        "candidates_without_positives_several",
         "context_capped",
         "tables_unlinked_one",
         "tables_unreached_one",

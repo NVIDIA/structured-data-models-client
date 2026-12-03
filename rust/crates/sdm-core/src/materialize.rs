@@ -468,6 +468,21 @@ impl PreparedLabels {
 struct PreparedLabelled {
     mask: Vec<bool>,
     labels: PreparedLabels,
+    /// Why the examples without a label have none.
+    losses: Losses,
+}
+
+/// How many examples of a draw were left without a label, by why: the
+/// target's path reaches no row from the entity (a link on the way, from
+/// the entity's side up to a parent, is null or names no row); the target
+/// has no answer in the example's window, or the entity's key no value;
+/// or the query's conditions (the entity filter, the assumption) do not
+/// hold.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Losses {
+    unreached: usize,
+    unanswered: usize,
+    filtered: usize,
 }
 
 /// The parts of a validated query this build materializes.
@@ -3727,6 +3742,8 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // sample is still a sample of the same rows.
     let mut draw_size = trials;
     let mut drawn_rows: u64 = 0;
+    // The rows the last draw read.
+    let mut last_drawn: usize;
     let mut draws: u32 = 0;
     // A draw is not started once the draws have taken the time the
     // request allows (`context_time_limit`); one already reading runs on.
@@ -3964,6 +3981,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             .filter(|&row| labelled.mask[row])
             .collect();
         draws += 1;
+        last_drawn = sampled.num_rows();
         drawn_rows = drawn_rows.saturating_add(sampled.num_rows() as u64);
         let next = next_draw(
             draw_size,
@@ -4049,6 +4067,33 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
                 "fewer than half the context examples asked for were collected",
             )
         });
+        // Where the last draw's rows were lost, and why no draw followed,
+        // given on every run that meets it.
+        let (sentence, limit) = match report.stopped {
+            ContextStop::RowBudget => (Sentence::ContextShortRowBudget, Some(MOST_DRAWN)),
+            ContextStop::TimeLimit => (Sentence::ContextShortTimeLimit, None),
+            ContextStop::SourceExhausted | ContextStop::Full => {
+                (Sentence::ContextShortExhausted, None)
+            }
+        };
+        let losses = labelled.losses;
+        let mut warning = CoreWarning::new(
+            sentence,
+            "the context is short, and the warning says where the examples drawn were lost",
+        )
+        .with_fields([
+            ("examples", count(wanted_examples)),
+            ("kept", count(gathered)),
+            ("rows", count(last_drawn)),
+            ("candidates", count(examples.index.len())),
+            ("unreached", count(losses.unreached)),
+            ("unanswered", count(losses.unanswered)),
+            ("filtered", count(losses.filtered)),
+        ]);
+        if let Some(limit) = limit {
+            warning = warning.with_field("limit", Detail::Scalar(Scalar::UInt64(limit)));
+        }
+        asker.warn(warning);
     }
     // The target's own past as features (`lag_timesteps`), where the
     // reference's engine adds them: its value refused, as the engine
@@ -6485,6 +6530,7 @@ fn label_examples(
         PreparedLabelled {
             mask: linked.iter().map(Option::is_some).collect(),
             labels: PreparedLabels::Links(linked.iter().flatten().cloned().collect()),
+            losses: Losses::default(),
         }
     } else {
         let target = labelling.build(&asked.target, &fetched, true)?;
@@ -6496,8 +6542,20 @@ fn label_examples(
         PreparedLabelled {
             mask: scalar.mask,
             labels: PreparedLabels::Scalar(scalar.labels),
+            losses: Losses::default(),
         }
     };
+    // The examples whose entity reaches no row along a path of the
+    // target's, and which examples the target labels before the
+    // conditions choose among them.
+    let mut target_windows = Vec::new();
+    asked.target.windowed(&mut target_windows);
+    let unreached: BTreeSet<usize> = target_windows
+        .iter()
+        .filter_map(|windowed| fetched.get(&windowed.key()))
+        .flat_map(|folded| folded.unreached.iter().copied())
+        .collect();
+    let answered = labelled.mask.clone();
     drop(fetched);
     null_compared(&asked.target, &labelled.mask)?;
     // The examples the entity filter or the assumption leaves out keep no
@@ -6523,6 +6581,19 @@ fn label_examples(
             labelled.mask[row] &= !nan_key.contains(&examples.index[row]);
         }
         labelled.labels = labelled.labels.kept(&keep);
+    }
+    for (row, &answered) in answered.iter().enumerate() {
+        if labelled.mask[row] {
+            continue;
+        }
+        let losses = &mut labelled.losses;
+        if answered && chosen.as_ref().is_some_and(|chosen| !chosen[row]) {
+            losses.filtered += 1;
+        } else if !answered && unreached.contains(&row) {
+            losses.unreached += 1;
+        } else {
+            losses.unanswered += 1;
+        }
     }
     Ok(labelled)
 }

@@ -534,6 +534,23 @@ fn target_values<'a>(payload: &'a Value, column: Option<&str>) -> Option<Vec<&'a
     )
 }
 
+/// How many of the context's rows answer a binary question yes: its
+/// target true. None where the payload holds no context with a target.
+pub fn context_positives(payload: &Value) -> Option<usize> {
+    let column = payload
+        .get("task")
+        .and_then(|t| t.get("target"))
+        .and_then(|t| t.get("column_name"))
+        .and_then(Value::as_text);
+    let values = target_values(payload, column)?;
+    Some(
+        values
+            .iter()
+            .filter(|v| matches!(v, Value::Bool(true)))
+            .count(),
+    )
+}
+
 /// The adapter's checks of what the call sends, before it is sent
 /// (`_preflight`), in its order: a context with no rows, a classification
 /// target with more classes than the model takes, a context whose every
