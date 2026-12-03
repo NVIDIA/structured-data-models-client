@@ -3,6 +3,42 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
+  "labels": [
+   {
+    "2024-03-01": [
+     [
+      {
+       "type": "str",
+       "value": "returns12"
+      },
+      {
+       "type": "str",
+       "value": "Paris"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "returns2"
+      },
+      {
+       "type": "str",
+       "value": "paris"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "returns8"
+      },
+      {
+       "type": "str",
+       "value": "Lyon"
+      }
+     ]
+    ]
+   }
+  ],
   "task": "multiclass_classification"
  },
  "indices": [

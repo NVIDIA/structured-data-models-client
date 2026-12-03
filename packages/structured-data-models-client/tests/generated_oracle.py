@@ -725,6 +725,10 @@ def label(case: Any, found: Answer, entity: Any, anchor: pd.Timestamp) -> Any:
         held = found.static.get(entity)
         if held is None or (not isinstance(held, str) and pd.isna(held)):
             return None
+        if question.target != 'static':
+            # The city a link leads to is text, a class whatever the
+            # declared meaning of `facts.value`, which it does not read.
+            return _plain(held)
         return _static_label(question, held)
     if entity in found.unlabelled:
         return None
