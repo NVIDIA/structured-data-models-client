@@ -59,6 +59,7 @@
 pub(crate) mod examples;
 pub(crate) mod frames;
 pub(crate) mod label_query;
+mod path;
 mod pushdown;
 mod routes;
 mod values;
@@ -1154,7 +1155,8 @@ impl Times {
             .collect()
     }
 
-    /// `request`, a windowed `neighbors` of `table`, with each window
+    /// `request`, a windowed `neighbors` of `table` or a join path read
+    /// ending at it, with each window
     /// bound's seed column naming one stored value of the window's column
     /// ([`SEED_STORED_TIME`]), where the run's provider compares a bound
     /// with that stored text; the value read first, once in the run, by a
@@ -1167,16 +1169,24 @@ impl Times {
         table: &Table,
         mut request: DataRequest,
     ) -> Result<DataRequest, CoreError> {
-        if !asker.compares_stored_times() {
+        let windowed = matches!(
+            request,
+            DataRequest::Neighbors {
+                window: Some(_),
+                ..
+            } | DataRequest::PathTotals { .. }
+        );
+        if !asker.compares_stored_times() || !windowed {
             return Ok(request);
         }
-        let DataRequest::Neighbors {
-            window: Some(window),
-            seeds,
-            ..
-        } = &mut request
-        else {
-            return Ok(request);
+        let (window, seeds) = match &mut request {
+            DataRequest::Neighbors {
+                window: Some(window),
+                seeds,
+                ..
+            } => (window, seeds),
+            DataRequest::PathTotals { path, .. } => (&mut path.window, &mut path.seeds),
+            _ => return Err(internal("a windowed read lost its window")),
         };
         let known = self
             .stored
@@ -5074,9 +5084,96 @@ impl Windowed {
     }
 }
 
+/// One hop of a route walked from the entity's table toward the
+/// aggregated one ([`Fetch::hops`]): the column `to` of the rows `read`
+/// reaches from each key held, or, for a pass through a table of values,
+/// the key itself; and whether it is on the climb, where a key reaching
+/// nothing leaves its entity unlabelled.
+pub(crate) struct Hop<'a> {
+    pub(crate) read: Option<HopRead<'a>>,
+    pub(crate) to: String,
+    pub(crate) climbing: bool,
+}
+
+/// The rows a [`Hop`] reads: those of `table` whose column `from` holds a
+/// key held, the link `by` where that column is a link's (a step down to a
+/// child), none where it is the table's key.
+pub(crate) struct HopRead<'a> {
+    pub(crate) table: &'a Table,
+    pub(crate) by: Option<&'a GraphLink>,
+    pub(crate) from: String,
+}
+
 impl Fetch<'_> {
     fn key(&self) -> PathKey {
         self.path.key()
+    }
+
+    /// The route's hops from the entity's table to the keys of the column
+    /// the aggregated table is read by (`routes-in-any-direction.md`,
+    /// point 6): first, where the route arrives down a link the entity's
+    /// table holds, that link's column read from the entity's rows; then a
+    /// hop per table on the way, a step walked up from the aggregated side
+    /// reading the rows of its child whose link names the keys held, one
+    /// walked down the parent's rows those keys name, a table of values
+    /// none; and last, where the whole route is the climb, the aggregated
+    /// table's rows keyed by the keys held, so a key naming none is a
+    /// dangling link. The climb is the route's [`JoinPath::climb_len`]
+    /// links from the entity's side, the hops on them first.
+    pub(crate) fn hops(&self) -> Result<Vec<Hop<'_>>, CoreError> {
+        let last = self.path.len() - 1;
+        let climb = self.path.climb_len();
+        let mut hops = Vec::new();
+        let at_entity = self.joined(last, false)?;
+        let entity_table = self.tables[last + 1];
+        let entity_key = graph_key(entity_table)?;
+        if at_entity != entity_key {
+            hops.push(Hop {
+                read: Some(HopRead {
+                    table: entity_table,
+                    by: None,
+                    from: entity_key,
+                }),
+                to: at_entity,
+                climbing: true,
+            });
+        }
+        for step in (1..=last).rev() {
+            let read = if self.path.steps[step - 1].through_values {
+                None
+            } else {
+                let table = self.tables[step];
+                // From the entity's side, a step walked up from the
+                // aggregated side goes down to its child, one walked down
+                // goes up to its parent.
+                let by = self.path.steps[step]
+                    .up
+                    .then_some(&self.path.steps[step].link);
+                let from = match by {
+                    Some(link) => link.column()?.to_owned(),
+                    None => graph_key(table)?,
+                };
+                Some(HopRead { table, by, from })
+            };
+            hops.push(Hop {
+                read,
+                to: self.joined(step - 1, false)?,
+                climbing: last - step < climb,
+            });
+        }
+        if climb == self.path.len() {
+            let table = self.tables[0];
+            hops.push(Hop {
+                read: Some(HopRead {
+                    table,
+                    by: None,
+                    from: graph_key(table)?,
+                }),
+                to: self.joined(0, true)?,
+                climbing: true,
+            });
+        }
+        Ok(hops)
     }
 
     /// The column a step of the route joins on at the table on its
@@ -5364,13 +5461,24 @@ impl Labelling<'_> {
         for fetch in fetches {
             let starts = shifted_start(anchors, fetch.start, "anchor_time")?;
             let ends = shifted(anchors, fetch.end, "anchor_time")?;
-            let mine: Vec<&Windowed> = wanted
+            let mut mine: Vec<&Windowed> = wanted
                 .iter()
                 .copied()
                 .filter(|w| w.key() == fetch.key())
                 .collect();
-            if let Some(whole) = path_query(self.asker, fetch, &mine).await? {
-                folded.insert(fetch.key(), whole);
+            // The exact aggregations the source sums itself, where it reads
+            // the route in one statement; the rest read as rows and folded.
+            let (summed, broken) = self.path_totals(fetch, &mine, &keys).await?;
+            mine.retain(|w| !summed.contains_key(&format!("{w:?}")));
+            if let (true, Some(unreached)) = (mine.is_empty(), broken) {
+                folded.insert(
+                    fetch.key(),
+                    Folded {
+                        aggregated: summed,
+                        links: None,
+                        unreached,
+                    },
+                );
                 continue;
             }
             let seeded = seeded(self.asker, self.times, fetch, &keys).await?;
@@ -5402,10 +5510,56 @@ impl Labelling<'_> {
                     Some(whole) => whole.merge(part, &rows.groups),
                 }
             }
-            let whole = whole.ok_or_else(|| internal("a fetch's rows were not read"))?;
+            let mut whole = whole.ok_or_else(|| internal("a fetch's rows were not read"))?;
+            whole.aggregated.extend(summed);
             folded.insert(fetch.key(), whole);
         }
         Ok(folded)
+    }
+
+    /// The aggregations of `wanted` the source sums itself along `fetch`'s
+    /// whole route in one statement ([`path::total`]), by their form
+    /// (`Debug`), for the examples whose entities are `keys`; and the
+    /// examples whose entity's climb breaks, none where no aggregation is
+    /// summed so, as where the route is read a step at a time
+    /// ([`path::in_one`]).
+    async fn path_totals(
+        &self,
+        fetch: &Fetch<'_>,
+        wanted: &[&Windowed],
+        keys: &ArrayRef,
+    ) -> Result<(BTreeMap<String, labels::Aggregated>, Option<Vec<usize>>), CoreError> {
+        let mut summed = BTreeMap::new();
+        let mut unreached = None;
+        if !path::in_one(self.asker, self.times, fetch)? {
+            return Ok((summed, unreached));
+        }
+        // Each answer once, however many aggregations share its key.
+        let mut totals: Vec<(path::TotalKey, labels::Aggregated)> = Vec::new();
+        for windowed in wanted {
+            let Some(key) = path::exact(self.asker, fetch, windowed)? else {
+                continue;
+            };
+            let answer = match totals.iter().find(|(total, _)| *total == key) {
+                Some((_, answer)) => answer.clone(),
+                None => {
+                    let (answer, broken) = path::total(
+                        self.asker,
+                        self.times,
+                        fetch,
+                        windowed,
+                        Arc::clone(keys),
+                        &self.examples.anchors,
+                    )
+                    .await?;
+                    totals.push((key, answer.clone()));
+                    unreached = Some(broken);
+                    answer
+                }
+            };
+            summed.insert(format!("{windowed:?}"), answer);
+        }
+        Ok((summed, unreached))
     }
 
     /// Each of `wanted`, aggregations of one fetch's rows and its link
@@ -5713,20 +5867,6 @@ async fn chunk_rows(
     }))
 }
 
-/// `wanted`, the aggregations and link target of `fetch`, asked of the
-/// source as one statement along the fetch's whole path, before its rows
-/// are read step by step and, past the memory the run may take, in parts.
-/// No source answers such a statement yet: none, always, so the rows are
-/// read step by step. This is where the path statement (`PathRows`,
-/// `PathTotals`) is to be asked.
-async fn path_query(
-    _asker: &Asker,
-    _fetch: &Fetch<'_>,
-    _wanted: &[&Windowed],
-) -> Result<Option<Folded>, CoreError> {
-    Ok(None)
-}
-
 /// The refusal of `fetch`'s rows past the memory the run may take, even
 /// for the examples of one entity or shared parent alone.
 fn too_large(asker: &Asker, fetch: &Fetch<'_>) -> CoreError {
@@ -5837,64 +5977,29 @@ async fn walk(
     fetch: &Fetch<'_>,
     entities: &ArrayRef,
 ) -> Result<Walked, CoreError> {
-    let last = fetch.path.len() - 1;
-    let climb = fetch.path.climb_len();
-    // The keys held at the table each step reaches, of the column the step
+    // The keys held at the table each hop reaches, of the column the next
     // joins on there, and the pairs: (entity, key) on the climb, (group,
     // key) past it.
     let mut current = Arc::clone(entities);
     let mut pairs: Vec<(usize, usize)> = (0..entities.len()).map(|e| (e, e)).collect();
     let mut unreached = vec![false; entities.len()];
     let mut grouped: Option<(Vec<Option<usize>>, usize)> = None;
-    // At the entity's table, the column the last step joins on: its key,
-    // or, where the step arrives down a link the entity's table holds,
-    // that link's column, read from the entity's rows.
-    let at_entity = fetch.joined(last, false)?;
-    let entity_table = fetch.tables[last + 1];
-    if at_entity != graph_key(entity_table)? {
-        let (found, of) = step_rows(asker, times, entity_table, None, &current, &at_entity).await?;
-        (current, pairs) = paired(&pairs, &found, &of)?;
-        // The entity's own link is null: it reaches no parent.
-        unreach(&pairs, &mut unreached);
-    }
-    for step in (1..=last).rev() {
-        let climbing = last - step < climb;
-        if !climbing && grouped.is_none() {
+    for hop in fetch.hops()? {
+        if !hop.climbing && grouped.is_none() {
             grouped = Some(turned(&mut pairs, entities.len(), current.len()));
         }
-        let table = fetch.tables[step];
-        let next = fetch.joined(step - 1, false)?;
-        // From the entity's side, a step walked up from the aggregated
-        // side goes down to its child, one walked down goes up to its parent.
-        let to_child = fetch.path.steps[step].up;
-        // A table of values the path passes through, up into it and
-        // straight down out of it.
-        let (found, of) = if fetch.path.steps[step - 1].through_values {
+        let (found, of) = match &hop.read {
             // A table of values: the value held is its key, and the only
             // column a step joins on there.
-            (Arc::clone(&current), (0..current.len()).map(Some).collect())
-        } else {
-            let by = if to_child {
-                Some(&fetch.path.steps[step].link)
-            } else {
-                None
-            };
-            step_rows(asker, times, table, by, &current, &next).await?
+            None => (Arc::clone(&current), (0..current.len()).map(Some).collect()),
+            Some(read) => step_rows(asker, times, read.table, read.by, &current, &hop.to).await?,
         };
         (current, pairs) = paired(&pairs, &found, &of)?;
-        if climbing {
+        // On the climb, a null or dangling link leaves the entity
+        // unlabelled, whatever rows a window holds.
+        if hop.climbing {
             unreach(&pairs, &mut unreached);
         }
-    }
-    // The climb ends up a link into the aggregated table itself (the
-    // entity's table, or one it climbs to, is a child of it): a key
-    // naming no row of it is a dangling link, which leaves the entity
-    // unlabelled as a null one does, whatever rows a window holds.
-    if climb == fetch.path.len() {
-        let key = fetch.joined(0, true)?;
-        let (found, of) = step_rows(asker, times, fetch.tables[0], None, &current, &key).await?;
-        (current, pairs) = paired(&pairs, &found, &of)?;
-        unreach(&pairs, &mut unreached);
     }
     let (group_of, groups) =
         grouped.unwrap_or_else(|| turned(&mut pairs, entities.len(), current.len()));

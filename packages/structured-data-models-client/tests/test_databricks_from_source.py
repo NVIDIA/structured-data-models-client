@@ -26,6 +26,22 @@ import pytest
 
 from sdm_client import DatabricksSource, Schema
 
+
+@pytest.fixture(autouse=True)
+def _step_by_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    r"""The fake warehouse answers the step-by-step reads' statements
+    (`step_reads.py`, imported here, since another test loads this module
+    alone, its folder not on the path)."""
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).parent))
+    try:
+        from step_reads import withhold_join_paths
+    finally:
+        sys.path.pop(0)
+    withhold_join_paths(monkeypatch)
+
+
 ROOT = Path(__file__).resolve().parents[3]
 
 # Both routes project posexplode's position, with the core widening it to i64.

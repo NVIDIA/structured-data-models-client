@@ -5,6 +5,7 @@
 """Public Python benchmark child. Import/provenance probes run in separate processes."""
 
 import argparse
+import dataclasses
 import hashlib
 import importlib.metadata
 import importlib.util
@@ -354,17 +355,53 @@ def scale(args):
     sys.path.insert(0, str(Path(args.tests)))
     import scale_shapes
 
+    if args.steps:
+        # The built-in kit's join path reads withheld, so the core reads
+        # each route a step at a time, as a source of one's own is read.
+        from sdm_client._rust.sql_kit import KitRun
+
+        declared = KitRun._cores_capabilities
+        KitRun._cores_capabilities = lambda self: {
+            name: value
+            for name, value in declared(self).items()
+            if name != 'join_paths'
+        }
     held = scale_shapes.SHAPES[args.shape]
     connection = duckdb.connect(args.data, read_only=True)
     if args.threads:
         # One thread reads the rows in one order on every run, so a float
         # sum, added in the order the rows arrive, is the same bit for bit.
         connection.execute(f'SET threads = {args.threads}')
+    if args.custom:
+        # A source of one's own that answers only describe and scan, over
+        # the same tables held in memory; loading them is not timed.
+        from generated_sources import InMemorySource
+        from sdm_client.provider import Fallback
+
+        class ScanOnly(InMemorySource):
+            # The tests' 10,000,000-row fallback ceiling, raised past
+            # these tables, so the client answers the rest from scans.
+            def capabilities(self):
+                return dataclasses.replace(
+                    super().capabilities(),
+                    fallback=Fallback(max_rows=2**40, max_bytes=2**40),
+                )
+
+        source = ScanOnly(
+            {
+                name: connection.execute(
+                    f'SELECT * FROM "{name}"'
+                ).to_arrow_table()
+                for name in held['tables']
+            }
+        )
+    else:
+        source = DuckDBSource(connection)
     started = time.perf_counter()
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         schema = Schema.from_source(
-            DuckDBSource(connection),
+            source,
             primary_keys=held['keys'],
             time_columns={'facts': 'ts'},
             relationships=[Relationship(*link) for link in held['links']],
@@ -443,6 +480,8 @@ def main():
     parser.add_argument('--predict-at', default='2024-01-01')
     parser.add_argument('--context', type=int, default=None)
     parser.add_argument('--threads', type=int, default=None)
+    parser.add_argument('--steps', action='store_true')
+    parser.add_argument('--custom', action='store_true')
     for name, default in [
         ('rows', 1000),
         ('scores', 10),

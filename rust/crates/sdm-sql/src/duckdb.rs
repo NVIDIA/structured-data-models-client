@@ -307,6 +307,7 @@ impl SqlDialect for Duckdb {
             samples_by_key_dtype: false,
             derived_relations: true,
             grouped_relations: true,
+            join_paths: true,
             neighbor_lookback: false,
             keys_optional: false,
             key_enforcement: false,
@@ -371,6 +372,21 @@ impl SqlDialect for Duckdb {
             Some(Integer::Native(name)) => format!("{key} {op} TRY_CAST({seed} AS {name})"),
             None => format!("{key} {op} {seed}"),
         }
+    }
+
+    /// The seeds' key cast as [`SqlDialect::key_equals`] casts it.
+    fn path_seed_key(&self, read: &SeedRead<'_>, alias: &str) -> String {
+        let seed = format!("{alias}.{}", self.identifier(sdm_contract::data::SEED_KEY));
+        match seed_cast(read, sdm_contract::data::SEED_KEY) {
+            Some(Integer::Bignum) => format!("TRY_CAST(CAST({seed} AS HUGEINT) AS BIGNUM)"),
+            Some(Integer::Native(name)) => format!("TRY_CAST({seed} AS {name})"),
+            None => seed,
+        }
+    }
+
+    /// DuckDB's `/` divides as a double; `//` as an integer.
+    fn exact_quotient(&self, dividend: &str, divisor: &str) -> String {
+        format!("({dividend}) // {divisor}")
     }
 
     /// The source's own wall clock, `CAST(column AS TIMESTAMP)`.

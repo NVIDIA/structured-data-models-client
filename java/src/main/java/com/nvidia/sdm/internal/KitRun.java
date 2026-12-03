@@ -9,6 +9,7 @@ import com.nvidia.sdm.provider.Capabilities;
 import com.nvidia.sdm.provider.DataRequest;
 import com.nvidia.sdm.provider.ProviderFailure;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import org.apache.arrow.memory.BufferAllocator;
@@ -54,14 +55,20 @@ public final class KitRun implements Source {
   }
 
   /**
-   * Whether the kit reads the core's grouped and masked relations, which the public capabilities
-   * have no place for.
+   * What the kit declares that the public capabilities have no place for: that it reads the core's
+   * grouped and masked relations, and answers its join path totals.
    */
   @SuppressWarnings("unchecked")
-  boolean readsGroupedRelations() {
+  Map<String, Object> coresCapabilities() {
     try {
       Map<String, Object> declared = (Map<String, Object>) Json.read(kit.capabilities());
-      return Boolean.TRUE.equals(declared.get("grouped_relations"));
+      Map<String, Object> cores = new LinkedHashMap<>();
+      for (String name : List.of("grouped_relations", "join_paths")) {
+        if (Boolean.TRUE.equals(declared.get(name))) {
+          cores.put(name, true);
+        }
+      }
+      return cores;
     } catch (Json.JsonException e) {
       throw new IllegalStateException("the kit's capabilities could not be read", e);
     }

@@ -30,6 +30,12 @@ these packages. The three Python distributions share one version.
   Gathering labels along a route read each step up to a parent, such as from cards to their branch, as a read of neighbours by the parent's key.
   It now asks for the one row each key names, which a database answers by its key, and reads every row of a key only where the source's key repeats.
   Labels and warnings are unchanged.
+- **A built-in database adds up exact labels along a join path in one statement.**
+  On DuckDB, SQLite, Postgres, Snowflake and Databricks, a count, and a sum, smallest or largest value of integers, along a route of links was read one link at a time: the keys each step reached went back to the client and out again in the next statement, and the rows came back to be added up.
+  The client now sends the whole route as one statement, and the database adds up each example's window with running totals over each entity's or shared parent's rows, sorted once, so only one number per example comes back.
+  Float sums and averages, integer averages and decimals are read as before, a link at a time, and added up by the client in the order the rows were read, so every label is the same to the last bit.
+  Labels and warnings are unchanged; the requests a built-in database is sent change.
+  A source of your own, frames, and a route through a table of a column's values that the client builds itself are read a step at a time, as before.
 - **Gathering labels no longer copies a row for each example that takes it.**
   A row of the aggregated table that several examples' windows hold, such as a fact of a country many examples predict for, or every past fact under a window open to the past, was copied once for each of those examples before the labels were added up.
   Each row is now held once, sorted by time for each entity or shared parent, and each example's window is found in it by its two ends, so memory grows with the rows read rather than with the rows times the examples.

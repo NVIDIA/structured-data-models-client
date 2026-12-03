@@ -34,6 +34,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.function.Function;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.ipc.ArrowReader;
@@ -76,10 +77,10 @@ public final class HostProviders {
     Map<String, Object> choice = new LinkedHashMap<>();
     choice.put("provider", "host");
     Map<String, Object> wire = capabilities(declared);
-    // The built-in SQL kit reads the core's grouped and masked relations, which no source's public
-    // capabilities declare.
-    if (source instanceof KitRun kit && kit.readsGroupedRelations()) {
-      wire.put("grouped_relations", true);
+    // The built-in SQL kit reads the core's grouped and masked relations and answers its join path
+    // totals, which no source's public capabilities declare.
+    if (source instanceof KitRun kit) {
+      wire.putAll(kit.coresCapabilities());
     }
     choice.put("capabilities", wire);
     return new Providers.Chosen(choice, new Adapter(source));
@@ -104,6 +105,9 @@ public final class HostProviders {
       return error;
     }
   }
+
+  /** The core's own requests, which only the built-in SQL kit answers. */
+  private static final Set<String> CORES_REQUESTS = Set.of("path_totals");
 
   /** The run loop's provider over a source: each fetch read into a request and asked of it. */
   static final class Adapter implements Host.Provider {
@@ -141,9 +145,18 @@ public final class HostProviders {
       return HostProviders.failure(source.failure(failure));
     }
 
-    /** Whether a request's JSON names a grouped or masked relation, the core's own. */
+    /**
+     * Whether a request's JSON is one of the core's own requests (its join path totals) or names a
+     * grouped or masked relation, the core's own.
+     */
     @SuppressWarnings("unchecked")
     private static boolean namesTheCores(Object wire) {
+      // An immutable set refuses to be asked for null: a nested map names no request.
+      if (wire instanceof Map<?, ?> map
+          && map.get("request") instanceof String kind
+          && CORES_REQUESTS.contains(kind)) {
+        return true;
+      }
       if (wire instanceof Map<?, ?> map) {
         if (map.containsKey("group") || map.containsKey("mask")) {
           return true;

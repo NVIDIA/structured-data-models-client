@@ -59,6 +59,7 @@ pub(crate) fn fields<'a>(
 ) -> Vec<(&'a str, String)> {
     let window = match request {
         DataRequest::Neighbors { window, .. } => window.as_ref(),
+        DataRequest::PathTotals { path, .. } => Some(&path.window),
         _ => None,
     };
     let bound = |bound: &Option<sdm_contract::data::SeedBound>, column: &str| {

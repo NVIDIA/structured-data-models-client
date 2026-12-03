@@ -161,4 +161,5 @@ python scripts/benchmarks/client_cost.py scale --rows 10000000 \
 ```
 
 Pass `--python` to measure another environment's client.
+DuckDB reads each route of links in one statement; `--steps` reads it a link at a time instead, as a source of one's own is read, so the two can be measured on the same data and their label digests compared (with `--threads 1`, so a float sum adds its rows in the same order).
 The pull-request suite runs the same shapes at 100,000 rows (`test_cost_at_scale.py`, `CostAtScaleTest.java`) and checks labels only.

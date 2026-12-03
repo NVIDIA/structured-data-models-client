@@ -29,6 +29,7 @@ mod key_text;
 mod keys;
 pub mod kit;
 mod mt19937;
+mod path;
 mod pg_values;
 pub mod plan;
 mod postgres;

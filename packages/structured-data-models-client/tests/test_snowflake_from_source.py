@@ -29,6 +29,7 @@ from snowflake.connector.errors import (
     NotSupportedError,
     ProgrammingError,
 )
+from step_reads import withhold_join_paths
 
 from sdm_client import (
     KumoRelational,
@@ -38,6 +39,13 @@ from sdm_client import (
     SnowflakeSource,
     StructuredDataError,
 )
+
+
+@pytest.fixture(autouse=True)
+def _step_by_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    r"""The fake warehouse answers the step-by-step reads' statements."""
+    withhold_join_paths(monkeypatch)
+
 
 ROOT = Path(__file__).resolve().parents[3]
 FIXTURES = ROOT / 'contract' / 'fixtures' / 'maintained'

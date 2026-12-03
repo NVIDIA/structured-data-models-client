@@ -125,7 +125,9 @@ impl SqlDialect for Postgres {
         if relation.found
             || matches!(
                 _request,
-                DataRequest::Lookup { .. } | DataRequest::Neighbors { .. }
+                DataRequest::Lookup { .. }
+                    | DataRequest::Neighbors { .. }
+                    | DataRequest::PathTotals { .. }
             )
         {
             Some(projected)
@@ -140,7 +142,9 @@ impl SqlDialect for Postgres {
     fn subquery(&self, request: &DataRequest, text: String) -> String {
         if matches!(
             request,
-            DataRequest::Lookup { .. } | DataRequest::Neighbors { .. }
+            DataRequest::Lookup { .. }
+                | DataRequest::Neighbors { .. }
+                | DataRequest::PathTotals { .. }
         ) {
             text
         } else {
@@ -175,6 +179,7 @@ impl SqlDialect for Postgres {
             samples_by_key_dtype: false,
             derived_relations: true,
             grouped_relations: true,
+            join_paths: true,
             neighbor_lookback: false,
             keys_optional: false,
             key_enforcement: false,
@@ -875,17 +880,32 @@ fn seed_cte(read: &SeedRead<'_>) -> Result<String, CoreError> {
     let (request, key, seeds, window) = (read.request, read.key, read.seeds, read.window);
     // The key columns, then the window's, as a table of the source holds
     // them, whose row type gives each its declared type.
-    let mut typed: Vec<String> = key.to_vec();
+    // A join path's key is typed by the first table its seeds meet, its
+    // window by the aggregated table: each by its own row.
+    let separate = read.key_relation != read.relation;
+    let mut typed: Vec<String> = if separate { Vec::new() } else { key.to_vec() };
     typed.extend(window.map(|w| w.column.clone()));
-    let (row_relation, typed) = typed_row(read.relation, typed).ok_or_else(|| {
+    let unread = || {
         sql::not_taken(
             request,
             "table",
             "a key or window column of a relation that reads no column of a table",
         )
-    })?;
+    };
+    let (row_relation, typed) = typed_row(read.relation, typed).ok_or_else(unread)?;
     let row_type = sql::from(read.dialect, request, "table", &row_relation)?;
-    let (key_columns, window_column) = typed.split_at(key.len());
+    let (key_row_type, key_columns, window_column) = if separate {
+        let (key_relation, key_columns) =
+            typed_row(read.key_relation, key.to_vec()).ok_or_else(unread)?;
+        (
+            Some(sql::from(read.dialect, request, "table", &key_relation)?),
+            key_columns,
+            typed,
+        )
+    } else {
+        let (key_columns, window_column) = typed.split_at(key.len());
+        (None, key_columns.to_vec(), window_column.to_vec())
+    };
     let seed_keys = seed_key_columns(key.len());
     let carried = seeds
         .columns
@@ -973,14 +993,21 @@ fn seed_cte(read: &SeedRead<'_>) -> Result<String, CoreError> {
     // elsewhere in the row is never checked on a null; a table of no row
     // gives no seeds, and so no rows.
     let mut typed = String::new();
-    if !built.is_empty() || !timed.is_empty() {
+    let keyed_apart = key_row_type.is_some() && !built.is_empty();
+    if (!built.is_empty() && !keyed_apart) || !timed.is_empty() {
         typed.push_str(&format!(
             "\n  CROSS JOIN (SELECT ROW(t.*)::{row_type} AS base FROM {row_type} AS t LIMIT 1) AS b"
         ));
     }
+    if let Some(key_row) = key_row_type.as_ref().filter(|_| keyed_apart) {
+        typed.push_str(&format!(
+            "\n  CROSS JOIN (SELECT ROW(t.*)::{key_row} AS base FROM {key_row} AS t LIMIT 1) AS bk"
+        ));
+    }
     if !built.is_empty() {
         typed.push_str(&format!(
-            "\n  CROSS JOIN LATERAL jsonb_populate_record(b.base, jsonb_build_object({})) AS k",
+            "\n  CROSS JOIN LATERAL jsonb_populate_record({}.base, jsonb_build_object({})) AS k",
+            if keyed_apart { "bk" } else { "b" },
             built.join(", ")
         ));
     }
