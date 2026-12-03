@@ -225,7 +225,7 @@ def test_an_entity_filter_on_a_child_s_column_is_sent_as_its_count_s_check(
             }
         )
         connection.register('ctx', frame)
-        paid = connection.sql(
+        paid = connection.execute(
             'SELECT count(*) FROM ctx x WHERE NOT EXISTS ('
             'SELECT 1 FROM orders o WHERE o.customer_id = x.entity '
             "AND o.status = 'paid' AND o.at <= x.anchor)"
