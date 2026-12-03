@@ -318,8 +318,10 @@ def test_an_edited_core_built_schema_round_trips_its_state() -> None:
     assert loaded['buyers']['age'].stype_declared is True
     assert loaded['orders'].primary_key == ('order_id',)
     assert 'price' not in loaded['orders'].columns
+    # A name no column or path up the links holds is refused (whole
+    # numbers, such as user_id, may time a table since step 8).
     with pytest.raises(StructuredDataError) as refused:
-        loaded['orders'].time_column = 'user_id'
+        loaded['orders'].time_column = 'nothing'
     assert refused.value.details['field'] == 'time_column'
     loaded['orders'].time_column = 'ts'
     assert loaded['orders'].time_column == 'ts'

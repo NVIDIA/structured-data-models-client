@@ -44,8 +44,8 @@ def observed(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
 
 def test_there_are_refused_and_accepted_edit_cases() -> None:
     expects = [json.loads(path.read_text())['expect'] for path in CASES]
-    assert sum(e['outcome'] == 'refusal' for e in expects) == 6
-    assert sum(e['outcome'] == 'success' for e in expects) == 3
+    assert sum(e['outcome'] == 'refusal' for e in expects) == 5
+    assert sum(e['outcome'] == 'success' for e in expects) == 4
 
 
 def test_each_edit_case_has_its_declared_outcome(
@@ -68,7 +68,13 @@ def test_each_edit_case_has_its_declared_outcome(
             assert mine['core']['error']['code'] == expect['code']
         else:
             assert made >= len(case['input']['edits']), case['id']
-            assert ops[-1] == 'materialize', case['id']
+            # A case that ends at the schema materializes nothing.
+            last = (
+                'edit_schema'
+                if case['until'] == 'from_source'
+                else 'materialize'
+            )
+            assert ops[-1] == last, case['id']
 
 
 def test_successful_edits_change_the_materialized_schema(

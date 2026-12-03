@@ -248,6 +248,7 @@ def test_each_case_is_refused_for_the_argument_it_names() -> None:
         case_id
         for case_id, (case, _) in cases().items()
         if case['expect']['stage'] == 'materialize'
+        and case['expect']['outcome'] == 'refusal'
     }
     assert set(recorded) == at_materialize == set(REFUSED_FOR)
     assert recorded.keys() == recorder().CONTROLS.keys()
@@ -368,7 +369,7 @@ def test_current_client_decomposes_rankings_and_refuses_invalid_arguments(
                 body['task']['target']['column_name']
                 not in body['predict']['instance_table']['columns']
             )
-        if expect['outcome'] == 'success':
+        if expect['outcome'] == 'success' and expect['stage'] == 'predict':
             # One call per candidate, each candidate's membership in the
             # window the label, over the context the anchors gather.
             shop().assert_sent(case, runner().load_bases(), sent)

@@ -69,7 +69,7 @@ NAMED: dict[str, list[str]] = {
     ],
     # G15, at the schema's edits.
     'edit.key-missing-column': ["'users'", "'nope'"],
-    'edit.key-time-column': ["'ts'", 'primary key'],
+    'edit.time-column-not-a-time': ["'price'", "'timestamp'"],
     'edit.leave-out-the-key': ['orders.order_id', 'primary key'],
     'edit.meaning-not-carried': ["'country'", "'numerical'"],
     'edit.meaning-unknown': ["'banana'", 'semantic type'],

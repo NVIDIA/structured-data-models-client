@@ -40,7 +40,7 @@ COMMITTED = (
     'decimal.compare-past-precision',
     'decimal.compare-past-precision-gt',
     'edit.key-missing-column',
-    'edit.key-time-column',
+    'edit.time-column-not-a-time',
     'edit.leave-out-the-key',
     'edit.meaning-not-carried',
     'edit.meaning-unknown',

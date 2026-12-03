@@ -16,8 +16,8 @@
     "edits": [
       {
         "op": "set_time_column",
-        "table": "users",
-        "column": "age"
+        "table": "orders",
+        "column": "price"
       }
     ],
     "pql": "PREDICT SUM(orders.price, 0, 30, days) FOR EACH users.user_id",
@@ -45,9 +45,11 @@
     }
   },
   "expect": {
-    "outcome": "success",
-    "stage": "from_source"
+    "outcome": "refusal",
+    "stage": "from_source",
+    "error": "StructuredDataError",
+    "code": "INVALID_REQUEST"
   },
-  "why": "A time column named for a column of whole numbers is taken, its values read as YYYYMMDD dates (step 8)",
+  "why": "A time column named for a column of floats, whose values cannot hold a time, is refused at the assignment",
   "source": "Correctness case edit.time-column-not-a-time using the shop fixture."
 }
