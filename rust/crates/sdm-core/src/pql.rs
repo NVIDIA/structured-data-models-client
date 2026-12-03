@@ -31,7 +31,7 @@ use sdm_contract::ops::{
     ColumnRef, Dtype, PqlDiagnostic, PqlRemedy, QueryColumns, QueryFacts, QueryValidation,
     Severity, Span, Stype,
 };
-use sdm_contract::plan::{EntityPlan, Followed, JoinPath, Plan};
+use sdm_contract::plan::{EntityPlan, Followed, Plan, Use};
 use sdm_contract::pql::{
     Aggregation, CheckedQuery, ConditionOp, EntityClause, LogicalOp, NamedLink, NodeKind, NodeType,
     PqlLiteral, PqlNode, ProblemType, QueryMode, TimeUnit, ValueEntity, Window,
@@ -114,8 +114,7 @@ impl Validation {
     /// ); `None` when the query was refused.
     pub fn facts(&self, schema: &SchemaGraph) -> Option<QueryFacts> {
         let query = self.query.as_ref()?;
-        let paths = self.plan.as_ref().map_or(&[][..], |p| &p.paths[..]);
-        let features = features(query, paths, schema);
+        let features = features(query, self.plan.as_ref(), schema);
         Some(QueryFacts {
             columns: match (&query.entity.kind, &query.target.kind) {
                 (NodeKind::Column { column: entity }, NodeKind::Column { column: target }) => {
@@ -344,8 +343,8 @@ fn resolve_here(
     let mut found = diagnostics(&validated.validation_response);
     // The plan, made before the capabilities are checked, which read the
     // tables its paths pass.
-    let plan = planner.plan(&aggregations(&query));
-    let refusals = check_capabilities(&features(&query, &plan.paths, schema), profile);
+    let plan = planner.plan(&aggregations(&query), &references(&query));
+    let refusals = check_capabilities(&features(&query, Some(&plan), schema), profile);
     if refusals.is_empty() {
         // A query rewritten onto a table of a column's values is written
         // back, planned in steps and quoted as the caller wrote it.
@@ -893,6 +892,49 @@ fn aggregations(query: &CheckedQuery) -> Vec<(String, String)> {
     pairs
 }
 
+/// Each column of another table `query` reads, as (the table it is read
+/// on, the table holding it, the column), in the order the query names
+/// them, outer first: inside an aggregation's filter, read on the rows it
+/// aggregates (`data-model-design.md`, 2.5).
+fn references(query: &CheckedQuery) -> Vec<(String, String, String)> {
+    fn read<'a>(node: &'a PqlNode, home: Option<&'a str>, out: &mut Vec<(String, String, String)>) {
+        match &node.kind {
+            NodeKind::Aggregation { target, .. } => {
+                if let NodeKind::Filter { target, condition } = &target.kind
+                    && let Some(aggregated) = aggregated_table(target)
+                {
+                    read(condition, Some(aggregated), out);
+                }
+            }
+            NodeKind::Column { column } => {
+                if let Some(home) = home
+                    && column.table != home
+                    && column.column != "*"
+                {
+                    out.push((home.to_owned(), column.table.clone(), column.column.clone()));
+                }
+            }
+            _ => {
+                for child in children(node) {
+                    read(child, home, out);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for part in [
+        Some(&query.entity),
+        Some(&query.target),
+        query.assuming.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        read(part, None, &mut out);
+    }
+    out
+}
+
 /// The table an aggregation's rows are of: its column's, or the column a
 /// filter of it chooses rows of.
 fn aggregated_table(target: &PqlNode) -> Option<&str> {
@@ -1117,6 +1159,16 @@ impl parser::Routes for PlannedRoutes<'_> {
     fn most_links(&self) -> usize {
         sdm_plan::MOST_LINKS
     }
+
+    fn reference(&self, home: &str, table: &str) -> parser::Reached {
+        match self.planner.reference(home, table) {
+            None => parser::Reached::Missing,
+            Some(reference) => match reference.uses {
+                Use::Read => parser::Reached::Read,
+                Use::Exists => parser::Reached::Exists,
+            },
+        }
+    }
 }
 
 fn column_ref(name: &parser::schema::ColumnKey) -> ColumnRef {
@@ -1335,9 +1387,10 @@ fn through_join(node: &PqlNode) -> &PqlNode {
     }
 }
 
-/// What `query` needs of a model, read off the validated query.
-/// `paths`, the plan's, are the paths its aggregations follow.
-pub fn features(query: &CheckedQuery, paths: &[JoinPath], schema: &SchemaGraph) -> QueryFeatures {
+/// What `query` needs of a model, read off the validated query and
+/// `plan`, its plan: the paths its aggregations follow and those its
+/// columns of other tables are read along.
+pub fn features(query: &CheckedQuery, plan: Option<&Plan>, schema: &SchemaGraph) -> QueryFeatures {
     let parts = [
         Some(&query.entity),
         Some(&query.target),
@@ -1354,8 +1407,12 @@ pub fn features(query: &CheckedQuery, paths: &[JoinPath], schema: &SchemaGraph) 
             _ => {}
         });
     }
+    let references = plan.map_or(&[][..], |p| &p.references[..]);
+    // A column of another table is read through its links.
+    follows_foreign_key |= !references.is_empty();
     // The tables a path passes through are read too.
-    for path in paths {
+    let paths = plan.map_or(&[][..], |p| &p.paths[..]);
+    for path in paths.iter().chain(references.iter().map(|r| &r.path)) {
         for link in path.links() {
             tables.insert(link.child.clone());
             tables.insert(link.parent.clone());

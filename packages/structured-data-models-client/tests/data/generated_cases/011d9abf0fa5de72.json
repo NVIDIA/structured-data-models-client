@@ -45,7 +45,7 @@
    "promos_id"
   ]
  },
- "known": "plan item (step 5): a filter on a column two links up, on a parent two links reach, or down a link, is refused: the query follows one foreign key",
+ "known": "owner decision D5 (open): a filter on a column many rows reached down a link hold is refused as before, not read as some row reached meeting it",
  "links": [
   [
    "facts",

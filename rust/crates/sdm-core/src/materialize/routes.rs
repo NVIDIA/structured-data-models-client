@@ -37,8 +37,23 @@ impl SharedWarning {
 /// several made to follow the path the planner's rules choose, `plan` made
 /// to hold it, and a warning for each such choice: given here for a path
 /// going only upward, and handed back for one through a shared parent, to
-/// be given once the labels are read.
+/// be given once the labels are read. Then the warnings of the columns
+/// the query reads of other tables ([`sdm_plan::reference_warnings`]).
 pub(super) async fn choose(
+    asker: &Asker,
+    frames: Option<&FrameGraph>,
+    graph: &Graph,
+    asked: &mut Asked,
+    plan: &mut Plan,
+) -> Result<Vec<SharedWarning>, CoreError> {
+    let shared = chosen(asker, frames, graph, asked, plan).await?;
+    for warning in sdm_plan::reference_warnings(plan) {
+        asker.warn(warning);
+    }
+    Ok(shared)
+}
+
+async fn chosen(
     asker: &Asker,
     frames: Option<&FrameGraph>,
     graph: &Graph,
@@ -51,6 +66,17 @@ pub(super) async fn choose(
     }
     let shares = coverage(asker, frames, graph, &sdm_plan::counts_needed(plan)).await?;
     for decision in sdm_plan::choose(plan, &shares) {
+        // A column read on the aggregated rows of the table the
+        // aggregation reaches follows the path it follows, where it is
+        // read the same way along it.
+        for reference in &mut plan.references {
+            if reference.home == decision.chosen.start
+                && reference.table == decision.chosen.goal
+                && sdm_contract::plan::Use::of(&decision.chosen) == reference.uses
+            {
+                reference.path = decision.chosen.clone();
+            }
+        }
         let mut windows = Vec::new();
         asked.target.windowed_mut(&mut windows);
         for shape in &mut asked.choosing {

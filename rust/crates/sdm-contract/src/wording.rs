@@ -1222,6 +1222,12 @@ pub fn template(sentence: Sentence) -> Template {
         S::RouteLinkNotFollowed => said(
             r#"The entity names the link {link}, from table '{linking}' to table '{entity}', and table '{aggregated}' reaches no row of '{linking}' by a route of foreign keys, so the link is not followed: the labels follow a route from '{aggregated}' to '{entity}', as for FOR EACH {entity}.{key}."#,
         ),
+        S::ReferenceRouteChosen => said(
+            r#"Table '{home}' reaches table '{table}' by more than one route of foreign keys, and {column} is read along {chosen}, since {decided_by}. Routes found: {routes!R}. To read it along another route, leave the links it should not follow out of the schema for this request."#,
+        ),
+        S::ReferenceRouteChosenMany => said(
+            r#"Table '{home}' reaches table '{table}' by more than one route of foreign keys, and {column} is read along {chosen}, since {decided_by}. Routes found: {routes!R}; and {more:,} more. To read it along another route, leave the links it should not follow out of the schema for this request."#,
+        ),
         S::CompositeLinksRead => said(
             r#"Read {links!a} as link(s) between keys of several columns. A query follows each through all of its columns together; the schema's relationships list links of one column only, so these are not among them."#,
         ),

@@ -1124,6 +1124,8 @@ sentences! {
     RouteChosenSameLastLinkMany = "route_chosen_same_last_link_many", W::RouteChosen;
     RouteLinkNotUsed = "route_link_not_used", W::RouteChosen;
     RouteLinkNotFollowed = "route_link_not_followed", W::RouteChosen;
+    ReferenceRouteChosen = "reference_route_chosen", W::RouteChosen;
+    ReferenceRouteChosenMany = "reference_route_chosen_many", W::RouteChosen;
     CompositeLinksRead = "composite_links_read", W::CompositeLinks;
     CompositeLinkWhole = "composite_link_whole", W::CompositeLinks;
     CompositeLinkTypes = "composite_link_types", W::CompositeLinks;

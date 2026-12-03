@@ -11,7 +11,7 @@ use crate::ast::{self, Kind, NodeRef};
 use crate::codes;
 use crate::query::ParsedQuery;
 use crate::response::{Span, ValidationError, ValidationResponse};
-use crate::routes::{Followed, Routes};
+use crate::routes::{Followed, Reached, Routes};
 use crate::schema::{ColumnKey, ColumnKeyGroup, Link, SchemaDefinition};
 
 /// A join could not be built: the merge of two windows overflowed, which
@@ -91,15 +91,16 @@ impl<'a> JoinValidator<'a> {
             &entity_table,
             in_filter,
             entity_filter_condition.clone(),
+            false,
         )?;
         query.entity_ast = entity_ast;
         let (target_ast, target_response) =
-            self.infer_joins(&query.target_ast, &entity_table, false, None)?;
+            self.infer_joins(&query.target_ast, &entity_table, false, None, false)?;
         query.target_ast = target_ast;
         let mut response = entity_response.merge(target_response);
         if let Some(whatif) = query.whatif_ast.clone() {
             let (whatif_ast, whatif_response) =
-                self.infer_joins(&whatif, &entity_table, false, None)?;
+                self.infer_joins(&whatif, &entity_table, false, None, false)?;
             query.whatif_ast = Some(whatif_ast);
             response = response.merge(whatif_response);
         }
@@ -131,6 +132,48 @@ impl<'a> JoinValidator<'a> {
         let target_column = crate::names::fqn(&target_column);
         let filtered = format!("{target_column} WHERE {}", ast::to_string(&condition));
         Some(ast::to_string(&query.target_ast).replacen(&target_column, &filtered, 1))
+    }
+
+    /// A column `node` of `table` read on the rows of `home`, by the path
+    /// the caller chooses (`data-model-design.md`, 2.5): one value where
+    /// every step goes up. Refused where no path within the links a query
+    /// follows reaches it; and, as before, where one row may reach many
+    /// (OWNER DECISION D5, open: a condition on such a column may come to
+    /// hold where some row reached meets it).
+    fn reference(&self, node: &NodeRef, home: &str, table: &str) -> ValidationResponse {
+        match self.routes.reference(home, table) {
+            Reached::Read => ValidationResponse::default(),
+            Reached::Exists => {
+                let (_, response) = self.find_keys(node, home, table, true, false, None);
+                response
+            }
+            Reached::Missing => {
+                let most = self.routes.most_links();
+                let through = self.routes.up_path(home, table);
+                let mut explanation = format!(
+                    "Table {home} reaches table {table} by no route of foreign keys within \
+                     {most} links."
+                );
+                if !through.is_empty() {
+                    explanation.push_str(&format!(
+                        " It reaches it only through {}. Carry {table}'s key on {home} as \
+                         well, or a column of {} instead.",
+                        through.join(" -> "),
+                        through[1]
+                    ));
+                }
+                ValidationResponse::error(ValidationError::new(
+                    "Missing foreign key",
+                    format!(
+                        "{}: Encountered an error when processing '{}'. {explanation}",
+                        loc_start(node),
+                        ast::to_string(node)
+                    ),
+                    codes::JOIN_MISSING_FOREIGN_KEY,
+                    span(node),
+                ))
+            }
+        }
     }
 
     /// The last link of the route an aggregation of `fkey_table` follows to
@@ -391,13 +434,16 @@ impl<'a> JoinValidator<'a> {
         (keys, response)
     }
 
-    /// `_infer_joins`: makes `node` reachable from `source_table`.
+    /// `_infer_joins`: makes `node` reachable from `source_table`; inside
+    /// an aggregation's filter (`in_aggregation_filter`), on the rows the
+    /// aggregation reads.
     fn infer_joins(
         &self,
         node: &NodeRef,
         source_table: &str,
         in_entity_filter: bool,
         entity_filter_condition: Option<String>,
+        in_aggregation_filter: bool,
     ) -> Joined {
         enum Shape {
             Column,
@@ -419,6 +465,10 @@ impl<'a> JoinValidator<'a> {
                 let col_table = ast::column_name(node)
                     .map(|c| c.table_name)
                     .unwrap_or_default();
+                if source_table != col_table && in_aggregation_filter {
+                    let response = self.reference(node, source_table, &col_table);
+                    return Ok((node.clone(), response));
+                }
                 if source_table != col_table {
                     let (keys, found) = self.find_keys(
                         node,
@@ -450,7 +500,7 @@ impl<'a> JoinValidator<'a> {
                     .map(|c| c.table_name)
                     .unwrap_or_default();
                 let (new_target, target_response) =
-                    self.infer_joins(&target, &target_table, false, None)?;
+                    self.infer_joins(&target, &target_table, false, None, false)?;
                 if let Kind::Aggregation { target, .. } = &mut node.borrow_mut().kind {
                     *target = new_target;
                 }
@@ -477,8 +527,13 @@ impl<'a> JoinValidator<'a> {
                 if in_entity_filter && filter_condition.is_none() {
                     filter_condition = Some(ast::to_string(node));
                 }
-                let (new_target, target_response) =
-                    self.infer_joins(&target, source_table, in_entity_filter, filter_condition)?;
+                let (new_target, target_response) = self.infer_joins(
+                    &target,
+                    source_table,
+                    in_entity_filter,
+                    filter_condition,
+                    in_aggregation_filter,
+                )?;
                 if let Kind::Condition { target, .. } = &mut node.borrow_mut().kind {
                     *target = new_target;
                 }
@@ -489,7 +544,7 @@ impl<'a> JoinValidator<'a> {
                     .map(|c| c.table_name)
                     .unwrap_or_default();
                 let (new_target, target_response) =
-                    self.infer_joins(&target, source_table, false, None)?;
+                    self.infer_joins(&target, source_table, false, None, false)?;
                 if !ast::is_column(&new_target) {
                     return Err(JoinFailure(
                         "a filter's column must be on the table it filters".to_string(),
@@ -499,11 +554,14 @@ impl<'a> JoinValidator<'a> {
                     *target = new_target;
                 }
                 response = response.merge(target_response);
+                // A filter outside the entity's is an aggregation's: its
+                // columns are read on the rows it aggregates.
                 let (new_condition, condition_response) = self.infer_joins(
                     &condition,
                     &target_table,
                     in_entity_filter,
                     entity_filter_condition,
+                    !in_entity_filter,
                 )?;
                 if let Kind::Filter { condition, .. } = &mut node.borrow_mut().kind {
                     *condition = new_condition;
@@ -517,6 +575,7 @@ impl<'a> JoinValidator<'a> {
                         source_table,
                         in_entity_filter,
                         entity_filter_condition.clone(),
+                        in_aggregation_filter,
                     )?;
                     response = response.merge(child_response);
                 }

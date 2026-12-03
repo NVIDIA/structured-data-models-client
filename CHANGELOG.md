@@ -9,6 +9,15 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **An aggregation's filter reads a column of any table its rows reach up links.**
+  `WHERE` inside an aggregation could name a column of a table one link up from the aggregated rows, and nothing further.
+  It now names a column of any table the rows reach by links up within six links, such as `WHERE regions.name = 'EU'` on sales through their stores, along the route chosen by the schema alone: the fewest links, then the fewest role links, then the link columns in order.
+  Each row reads one value, as a filter one link up did; one whose link on the way is null or names no row is not kept.
+  Where more than one route up reaches the table, such as two links from sales into one table, the client warns with `ROUTE_CHOSEN` (`reference_route_chosen`), naming the route read and every route found; a filter one link up that is also reached by a longer route up now gives this warning too, and its labels are unchanged.
+  A table reached only down a link, where one row may reach many, is refused as before.
+  A filter whose table no route reaches is refused as `PQL_JOIN_MISSING_FOREIGN_KEY`, now worded as no route of foreign keys within six links.
+  Each column is read with one request for each link, as before, on every source, sources of your own that answer only scans included.
+  Contract 87 adds the warning.
 - **Routes down, up and down again are followed.**
   An aggregation reaching the entity's table only through a bridge and then down to a child of the table it links, such as sales to a promotion's notes, was refused for want of a route.
   It is now followed, as the last kind of route, after two turns, and warned of as a route both ways.

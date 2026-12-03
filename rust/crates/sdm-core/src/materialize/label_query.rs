@@ -284,8 +284,8 @@ pub(crate) async fn extract(
     {
         return Err(not_yet("labels_along_a_chain"));
     }
-    let target_fetches = fetches(&graph, &asked.entity_table, &windows)?;
-    let all_fetches = fetches(&graph, &asked.entity_table, &asked.every_windowed())?;
+    let target_fetches = fetches(&graph, &asked.entity_table, &windows, &plan)?;
+    let all_fetches = fetches(&graph, &asked.entity_table, &asked.every_windowed(), &plan)?;
     let bounded: Vec<&Table> = if target_fetches.is_empty() {
         graph
             .tables

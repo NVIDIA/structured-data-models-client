@@ -276,7 +276,7 @@ fn pushed(
         if holding.source.is_derived() {
             return Ok(None);
         }
-        let shape = condition_shape(member, &|node| filter_column(node, &entity.table))?;
+        let shape = own_condition(member, &entity.table)?;
         let Some(filter) = exact(&shape, holding, false) else {
             return Ok(None);
         };
@@ -582,9 +582,7 @@ pub(super) async fn build(
                 .ok_or_else(|| internal("a linked column's table is not the graph's"))?;
             let is_entity = table.entity.as_ref() == Some(column);
             let filter = match (&table.member, is_entity) {
-                (Some(member), true) => Some(condition_shape(member, &|node| {
-                    filter_column(node, &column.table)
-                })?),
+                (Some(member), true) => Some(own_condition(member, &column.table)?),
                 _ => None,
             };
             // A member filter's table is held whole, its column nulled
@@ -668,7 +666,7 @@ pub(super) fn push_link_mask(
     if holding.source.is_derived() {
         return Ok(false);
     }
-    let shape = condition_shape(member, &|node| filter_column(node, &named.from.table))?;
+    let shape = own_condition(member, &named.from.table)?;
     let Some(filter) = exact(&shape, holding, false) else {
         return Ok(false);
     };
@@ -728,7 +726,7 @@ pub(super) async fn mask_link(
     let holding = graph
         .table(&named.from.table)
         .ok_or_else(|| internal("a named link's table is not the graph's"))?;
-    let filter = condition_shape(member, &|node| filter_column(node, &holding.name))?;
+    let filter = own_condition(member, &holding.name)?;
     let wanted: BTreeSet<String> = holding.columns.iter().map(|c| c.name.clone()).collect();
     let wanted = holding.ordered(&wanted);
     let rows = rows_of(asker, frames, times, holding, &wanted).await?;

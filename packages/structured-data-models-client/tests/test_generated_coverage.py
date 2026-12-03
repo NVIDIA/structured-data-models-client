@@ -117,15 +117,6 @@ KNOWN: list[Known] = [
     ),
     Known(
         lambda case: (
-            case.question.filter
-            in ('linked-deep', 'linked-role', 'linked-down')
-        ),
-        'plan item (step 5): a filter on a column two links up, on a parent '
-        'two links reach, or down a link, is refused: the query follows one '
-        'foreign key',
-    ),
-    Known(
-        lambda case: (
             case.question.filter == 'entity-linked'
             or case.question.target in ('linked-static', 'parent-static')
         ),
@@ -138,6 +129,12 @@ KNOWN: list[Known] = [
         'plan item (step 5, owner decision D2): a ranking of a column of a '
         'table with no time is refused for want of a time column, not read '
         'on the timed rows that reach it',
+    ),
+    Known(
+        lambda case: case.question.filter == 'linked-down',
+        'owner decision D5 (open): a filter on a column many rows reached '
+        'down a link hold is refused as before, not read as some row '
+        'reached meeting it',
     ),
     Known(
         lambda case: (

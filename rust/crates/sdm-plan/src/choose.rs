@@ -92,6 +92,67 @@ pub fn choose(plan: &mut Plan, shares: &[f64]) -> Vec<Decision> {
     decisions
 }
 
+/// The warnings of the columns `plan` reads of other tables, each
+/// reference's in the order the query names them: where its table is
+/// reached by more than one path of the kind chosen, the path read along,
+/// the rule that chose it by the schema alone and every path found (not
+/// where the two tables are an aggregation's pair, whose own warning says
+/// so).
+pub fn reference_warnings(plan: &Plan) -> Vec<CoreWarning> {
+    let mut said = Vec::new();
+    for reference in &plan.references {
+        let table = names::shown_table(&reference.table);
+        let column = reference
+            .columns
+            .iter()
+            .map(|c| format!("{table}.{c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let aggregated = plan.path(&reference.home, &reference.table).is_some();
+        if reference.found.len() > 1 && !aggregated {
+            let choice = Choice {
+                paths: reference.found.clone(),
+            };
+            let (_, rule) = decide(&choice, None);
+            let more = choice.paths.len().saturating_sub(ROUTES_LISTED);
+            let (sentence, message) = if more == 0 {
+                (
+                    Sentence::ReferenceRouteChosen,
+                    "a column of another table is reached by more than one route",
+                )
+            } else {
+                (
+                    Sentence::ReferenceRouteChosenMany,
+                    "a column of another table is reached by more than ten routes",
+                )
+            };
+            said.push(
+                CoreWarning::new(sentence, message).with_fields([
+                    ("home", Detail::text(names::shown_table(&reference.home))),
+                    ("table", Detail::text(&table)),
+                    ("column", Detail::text(&column)),
+                    ("chosen", Detail::text(route_text(&reference.path))),
+                    ("rule", Detail::text(rule.code())),
+                    ("decided_by", Detail::text(rule.said())),
+                    (
+                        "routes",
+                        Detail::List(
+                            choice
+                                .paths
+                                .iter()
+                                .take(ROUTES_LISTED)
+                                .map(|r| Scalar::Utf8(route_text(r)))
+                                .collect(),
+                        ),
+                    ),
+                    ("more", count(more)),
+                ]),
+            );
+        }
+    }
+    said
+}
+
 /// A route as a message names it: its tables in the order walked, each
 /// link up (`->`) or down (`<-`), then the column each link follows,
 /// `details -> orders -> territories (details.oid, orders.tid)`;
@@ -200,6 +261,7 @@ fn warning(choice: &Choice, chosen: &JoinPath, rule: Rule) -> CoreWarning {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sdm_contract::plan::Use;
 
     fn link(from: &str, to: &str) -> GraphLink {
         let (child, column) = from.split_once('.').unwrap();
@@ -475,6 +537,7 @@ mod tests {
             tables: vec![],
             link_warnings: vec![],
             choices: vec![choice.clone()],
+            references: vec![],
         };
         // The up links of the three shortest paths, each once.
         let needed = counts_needed(&plan);
@@ -500,5 +563,35 @@ mod tests {
             paths: vec![choice.paths[0].clone(), choice.paths[3].clone()],
         }];
         assert!(counts_needed(&plan).is_empty());
+    }
+
+    #[test]
+    fn a_reference_reached_two_ways_is_warned_of() {
+        use sdm_contract::plan::Reference;
+        let role = up(vec![link("sales.ship_store_id", "stores.store_id")]);
+        let plain = up(vec![link("sales.store_id", "stores.store_id")]);
+        let plan = Plan {
+            paths: vec![],
+            tables: vec![],
+            link_warnings: vec![],
+            choices: vec![],
+            references: vec![Reference {
+                home: "sales".into(),
+                table: "stores".into(),
+                path: plain.clone(),
+                uses: Use::Read,
+                columns: vec!["city".into()],
+                found: vec![plain, role],
+            }],
+        };
+        let said = reference_warnings(&plan);
+        assert_eq!(said.len(), 1);
+        assert_eq!(said[0].sentence, Sentence::ReferenceRouteChosen);
+        assert_eq!(said[0].fields["rule"], Detail::text("plain_name"));
+        assert_eq!(said[0].fields["column"], Detail::text("stores.city"));
+        assert_eq!(
+            said[0].fields["chosen"],
+            Detail::text("sales -> stores (sales.store_id)")
+        );
     }
 }

@@ -110,7 +110,7 @@ fn work() {
                 on_adapter_stack(move || {
                     let held = validation.query.expect("accepted");
                     let plan = validation.plan.expect("planned");
-                    let read = features(&held, &plan.paths, &shop());
+                    let read = features(&held, Some(&plan), &shop());
                     assert!(read.temporal_target || read.entity_filter);
                     let text = serde_json::to_string(&held).unwrap();
                     assert!(text.len() > 999);
