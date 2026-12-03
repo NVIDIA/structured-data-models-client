@@ -736,6 +736,8 @@ warning_codes! {
     ContextLeaks = "CONTEXT_LEAKS",
     HopsIgnored = "HOPS_IGNORED",
     ContextCoverage = "CONTEXT_COVERAGE",
+    ContextShort = "CONTEXT_SHORT",
+    CandidatesWithoutPositives = "CANDIDATES_WITHOUT_POSITIVES",
     ContextCapped = "CONTEXT_CAPPED",
     TablesUnlinked = "TABLES_UNLINKED",
     TablesUnreached = "TABLES_UNREACHED",
@@ -1163,6 +1165,11 @@ sentences! {
     ContextLeaks = "context_leaks", W::ContextLeaks;
     HopsIgnored = "hops_ignored", W::HopsIgnored;
     ContextCoverage = "context_coverage", W::ContextCoverage;
+    ContextShortExhausted = "context_short_exhausted", W::ContextShort;
+    ContextShortRowBudget = "context_short_row_budget", W::ContextShort;
+    ContextShortTimeLimit = "context_short_time_limit", W::ContextShort;
+    CandidatesWithoutPositivesOne = "candidates_without_positives_one", W::CandidatesWithoutPositives;
+    CandidatesWithoutPositivesSeveral = "candidates_without_positives_several", W::CandidatesWithoutPositives;
     ContextCapped = "context_capped", W::ContextCapped;
     TablesUnlinkedOne = "tables_unlinked_one", W::TablesUnlinked;
     TablesUnreachedOne = "tables_unreached_one", W::TablesUnreached;

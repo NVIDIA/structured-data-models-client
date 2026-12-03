@@ -295,6 +295,9 @@ A source declaring neither is scanned whole, as before, and the client keeps the
 A key set, a `KeyIn`'s or a `neighbors` or `lookup`'s seeds, can be read as often as a source needs: each read of its `reader` (Java: each call of `reader()`) is a new stream of every row, from the first, independent of any other.
 
 **Applied where declared.** Value filters reach a source only where it declares their kind in `Capabilities.filters`: comparisons (`Compare`), `In`, `IsNull`, `OR` (`AnyOf`), `AND` (`AllOf`), and the window check `HasRows`.
+A `HasRows` holds for a row whose `column` is the `key` of at least `at_least` rows of its `table` meeting its `filters`.
+Along a route of several tables it is nested: its `filters` hold another `HasRows` for the next table on the route, whose `column` is a column of the table the outer one reads.
+Writing each filter in `filters` as its own condition, as for the row's own filters, answers the nested form.
 The client applies every value filter itself to the rows it gets, so a source may return more rows than a value filter holds for, but never fewer.
 A source whose engine cannot write a value may leave that filter out, which only widens its read.
 Declaring a kind the engine handles makes a selective query read fewer rows.

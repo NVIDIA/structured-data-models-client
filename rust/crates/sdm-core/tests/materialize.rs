@@ -2331,7 +2331,11 @@ fn the_coverage_warning_is_given_on_every_run_that_meets_it() {
     for _ in 0..2 {
         let mut run = materialize(host(), &shop_born(), QUERY, None).unwrap();
         let (_, warnings) = try_steps_sampling(&mut run, &|| indexes(&[]), &sample).unwrap();
-        assert_eq!(warnings, ["MISSING_INDICES", "CONTEXT_COVERAGE"]);
+        // Followed by where the examples drawn were lost, on every run.
+        assert_eq!(
+            warnings,
+            ["MISSING_INDICES", "CONTEXT_COVERAGE", "CONTEXT_SHORT"]
+        );
     }
 }
 

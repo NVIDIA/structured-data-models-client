@@ -97,14 +97,15 @@ fn written(shape: &Shape, entity: &Table, negated: bool) -> Option<Filter> {
     }
 }
 
-/// A window of rows of a table referring to the entity's that an example
+/// A window of rows of a table reached from the entity's that an example
 /// needs at least `at_least` of to qualify: a choosing `COUNT` condition's
 /// floor, or the one row with a value an `AVG`, `MIN` or `MAX` needs to
 /// have an answer.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct WindowCheck {
-    /// The one link by which the checked table refers to the entity's.
-    pub edge: GraphLink,
+    /// The path the checked table's rows follow to the entity's, as the
+    /// query's plan holds it.
+    pub path: JoinPath,
     /// None for a window open to the past.
     pub start: Option<Offset>,
     pub end: Offset,
@@ -203,15 +204,9 @@ fn answered(windowed: &Windowed, graph: &Graph) -> Option<WindowCheck> {
 /// `at_least` rows of `windowed`'s window: its column holding a value, and
 /// its filter's parts written for the aggregated table.
 fn answered_by(windowed: &Windowed, graph: &Graph, at_least: u64) -> Option<WindowCheck> {
-    // A table reached along a chain of links, or through a shared parent,
-    // is not checked by one filter.
-    let [step] = windowed.path.steps.as_slice() else {
-        return None;
-    };
-    if windowed.path.turns() {
+    if windowed.path.is_empty() {
         return None;
     }
-    let edge = &step.link;
     let table = graph.table(&windowed.table)?;
     let mut filters = Vec::new();
     if let Some(column) = &windowed.column {
@@ -225,7 +220,7 @@ fn answered_by(windowed: &Windowed, graph: &Graph, at_least: u64) -> Option<Wind
         filters.push(written);
     }
     Some(WindowCheck {
-        edge: edge.clone(),
+        path: windowed.path.clone(),
         start: windowed.start,
         end: windowed.end,
         filters,
@@ -237,24 +232,45 @@ fn answered_by(windowed: &Windowed, graph: &Graph, at_least: u64) -> Option<Wind
 /// out, past any zone a source compares a time in.
 const DAY: i64 = 86_400_000_000_000;
 
-/// `check` at `anchor`, as a filter on the entity table keyed by `key`:
-/// none where the referring table's time is not a time the sources
-/// compare with a literal (text a source may store a time as), the link is
-/// not one foreign key, or a bound is past what nanoseconds hold. The
-/// window, rows after `anchor + start` and not after `anchor + end` in the
-/// labels, is widened by a day each way.
+/// `check` at `anchor`, as a filter on the entity table: the entity's
+/// rows reached along the check's path, one [`Filter::HasRows`] for each
+/// table on it ([`sdm_plan::hops`]), the innermost of the checked table's
+/// rows in the window meeting its filters. None where the checked table's
+/// time is not a time the sources compare with a literal (text a source
+/// may store a time as), a table on the way is a table of values
+/// (`values`), a link joins a key of several columns (folded into a
+/// column only the core holds), a link is not one column, or a bound is past what
+/// nanoseconds hold. The window, rows after `anchor + start` and not after
+/// `anchor + end` in the labels, is widened by a day each way.
+///
+/// The check's floor is asked of the checked table's rows only where each
+/// table before it holds at most one row for the entity (each hop climbs
+/// to a parent), so the rows counted there are the entity's every row.
+/// Otherwise the rows may be spread over several rows on the way, and
+/// each table is asked for one row: a check that holds for more entities
+/// than the query keeps, never for fewer.
 pub(super) fn has_rows(
     check: &WindowCheck,
     graph: &Graph,
     entity: &Table,
-    key: &str,
+    values: &BTreeSet<String>,
     anchor: i64,
 ) -> Option<Filter> {
-    let edge = &check.edge;
-    if edge.parent != entity.name {
+    if check.path.goal != entity.name {
         return None;
     }
-    let table = graph.table(&edge.child)?;
+    let hops = sdm_plan::hops(&check.path, sdm_plan::End::Goal)?;
+    // A table of values, and a key of several columns folded into one
+    // column, are the core's own: a source holds neither.
+    if hops.iter().any(|hop| {
+        values.contains(&hop.table)
+            || sdm_contract::names::is_reserved(&hop.column)
+            || sdm_contract::names::is_reserved(&hop.key)
+    }) {
+        return None;
+    }
+    let (last, before) = hops.split_last()?;
+    let table = graph.table(&last.table)?;
     let time = table.time_column.as_ref()?;
     if !matches!(
         table.column(time)?.received,
@@ -285,13 +301,24 @@ pub(super) fn has_rows(
         upper: Some(bound(upper)),
     }];
     filters.extend(check.filters.iter().cloned());
-    Some(Filter::HasRows {
-        column: key.to_owned(),
+    let exact = before.iter().all(|hop| !hop.many);
+    let mut filter = Filter::HasRows {
+        column: last.column.clone(),
         table: table.source.clone(),
-        key: edge.column().ok()?.to_owned(),
+        key: last.key.clone(),
         filters,
-        at_least: check.at_least,
-    })
+        at_least: if exact { check.at_least } else { 1 },
+    };
+    for hop in before.iter().rev() {
+        filter = Filter::HasRows {
+            column: hop.column.clone(),
+            table: graph.table(&hop.table)?.source.clone(),
+            key: hop.key.clone(),
+            filters: vec![filter],
+            at_least: 1,
+        };
+    }
+    Some(filter)
 }
 
 /// What a column's values compare as, by the type the source hands over.
@@ -489,15 +516,19 @@ mod tests {
     use super::*;
 
     fn table(columns: &[(&str, ColumnType)]) -> Table {
+        named("users", columns)
+    }
+
+    fn named(name: &str, columns: &[(&str, ColumnType)]) -> Table {
         Table {
-            name: "users".into(),
+            name: name.into(),
             source: sdm_contract::data::Relation {
                 columns: vec![],
                 filter: None,
                 found: false,
                 group: None,
                 mask: None,
-                source: vec!["users".into()],
+                source: vec![name.into()],
             },
             columns: columns
                 .iter()
@@ -668,6 +699,223 @@ mod tests {
             test: Test::Compare(labels::RelOp::Eq, None),
         };
         assert_eq!(written(&null, &users(), false), None);
+    }
+
+    /// A graph of `tables`, each keyed by `id`, `facts` and `orders` timed
+    /// by `at`.
+    fn graph(tables: &[(&str, &[&str])]) -> Graph {
+        Graph {
+            tables: tables
+                .iter()
+                .map(|(name, columns)| {
+                    let mut all = vec![("id", ColumnType::Int64)];
+                    all.extend(columns.iter().map(|c| (*c, ColumnType::Int64)));
+                    let timed = matches!(*name, "facts" | "orders");
+                    if timed {
+                        all.push((
+                            "at",
+                            ColumnType::Timestamp {
+                                unit: Unit::Ns,
+                                zone: None,
+                            },
+                        ));
+                    }
+                    Table {
+                        time_column: timed.then(|| "at".to_owned()),
+                        ..named(name, &all)
+                    }
+                })
+                .collect(),
+            edges: vec![],
+        }
+    }
+
+    /// The check of at least `at_least` rows of `path`'s first table in
+    /// the 30 days to the anchor.
+    fn check(path: JoinPath, at_least: u64) -> WindowCheck {
+        WindowCheck {
+            path,
+            start: Some(Offset::of(-30, sdm_contract::pql::TimeUnit::Days)),
+            end: Offset::of(0, sdm_contract::pql::TimeUnit::Days),
+            filters: vec![],
+            at_least,
+        }
+    }
+
+    /// The tables a nested window check reads, outermost first, each with
+    /// the column it is reached by, its own column holding that value and
+    /// its floor.
+    fn reads(filter: &Filter) -> Vec<(String, String, String, u64)> {
+        let mut out = Vec::new();
+        let mut at = Some(filter);
+        while let Some(Filter::HasRows {
+            column,
+            table,
+            key,
+            filters,
+            at_least,
+        }) = at
+        {
+            out.push((
+                column.clone(),
+                table.source[0].clone(),
+                key.clone(),
+                *at_least,
+            ));
+            at = filters.iter().find(|f| matches!(f, Filter::HasRows { .. }));
+        }
+        out
+    }
+
+    fn read(column: &str, table: &str, key: &str, at_least: u64) -> (String, String, String, u64) {
+        (column.into(), table.into(), key.into(), at_least)
+    }
+
+    #[test]
+    fn a_shared_parent_is_checked_by_the_column_both_hold_with_the_whole_floor() {
+        let graph = graph(&[
+            ("accounts", &[]),
+            ("cards", &["account_id"]),
+            ("facts", &["account_id"]),
+        ]);
+        let path = JoinPath::new(
+            "facts",
+            "cards",
+            vec![
+                GraphLink::one("facts", "account_id", "accounts", "id"),
+                GraphLink::one("cards", "account_id", "accounts", "id"),
+            ],
+            vec![true, false],
+            &|_| false,
+        );
+        let cards = graph.table("cards").unwrap();
+        let filter = has_rows(&check(path, 3), &graph, cards, &BTreeSet::new(), 0).unwrap();
+        // Every fact of the card's account is the card's: counted whole.
+        assert_eq!(
+            reads(&filter),
+            [read("account_id", "facts", "account_id", 3)]
+        );
+        let Filter::HasRows { filters, .. } = &filter else {
+            panic!()
+        };
+        assert!(matches!(filters[0], Filter::TimeRange { .. }));
+    }
+
+    #[test]
+    fn a_bridge_asks_one_row_of_each_table_on_the_way() {
+        let graph = graph(&[
+            ("orders", &[]),
+            ("order_promotions", &["order_id", "promotion_id"]),
+            ("promotions", &[]),
+        ]);
+        let path = JoinPath::new(
+            "orders",
+            "promotions",
+            vec![
+                GraphLink::one("order_promotions", "order_id", "orders", "id"),
+                GraphLink::one("order_promotions", "promotion_id", "promotions", "id"),
+            ],
+            vec![false, true],
+            &|_| false,
+        );
+        let promotions = graph.table("promotions").unwrap();
+        let filter = has_rows(&check(path, 3), &graph, promotions, &BTreeSet::new(), 0).unwrap();
+        // A promotion's orders may be spread over its links: the floor of
+        // three is not asked of any one of them.
+        assert_eq!(
+            reads(&filter),
+            [
+                read("id", "order_promotions", "promotion_id", 1),
+                read("order_id", "orders", "id", 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_chain_of_parents_keeps_the_floor_on_a_climb_only() {
+        // facts -> orders -> users, read from the user: down twice.
+        let graph = graph(&[
+            ("users", &[]),
+            ("orders", &["user_id"]),
+            ("facts", &["order_id"]),
+        ]);
+        let down = JoinPath::new(
+            "facts",
+            "users",
+            vec![
+                GraphLink::one("facts", "order_id", "orders", "id"),
+                GraphLink::one("orders", "user_id", "users", "id"),
+            ],
+            vec![true, true],
+            &|_| false,
+        );
+        let users = graph.table("users").unwrap();
+        let filter = has_rows(&check(down, 2), &graph, users, &BTreeSet::new(), 0).unwrap();
+        assert_eq!(
+            reads(&filter),
+            [
+                read("id", "orders", "user_id", 1),
+                read("id", "facts", "order_id", 1),
+            ]
+        );
+        // A table one link below the entity is counted whole.
+        let one = JoinPath::new(
+            "orders",
+            "users",
+            vec![GraphLink::one("orders", "user_id", "users", "id")],
+            vec![true],
+            &|_| false,
+        );
+        let filter = has_rows(&check(one, 2), &graph, users, &BTreeSet::new(), 0).unwrap();
+        assert_eq!(reads(&filter), [read("id", "orders", "user_id", 2)]);
+    }
+
+    #[test]
+    fn a_path_through_a_table_of_values_left_on_the_way_is_not_checked() {
+        let graph = graph(&[("users", &["city"]), ("orders", &["city"]), ("cities", &[])]);
+        let path = JoinPath::new(
+            "orders",
+            "users",
+            vec![
+                GraphLink::one("orders", "city", "cities", "id"),
+                GraphLink::one("users", "city", "cities", "id"),
+            ],
+            vec![true, false],
+            &|t| t == "cities",
+        );
+        let users = graph.table("users").unwrap();
+        // Passed through by its value, the table of values is never read.
+        let filter = has_rows(&check(path.clone(), 1), &graph, users, &BTreeSet::new(), 0);
+        assert_eq!(reads(&filter.unwrap()), [read("city", "orders", "city", 1)]);
+        // A table of values the check would read is not checked.
+        let orders = graph.table("orders").unwrap();
+        let other = JoinPath::new(
+            "cities",
+            "orders",
+            vec![GraphLink::one("orders", "city", "cities", "id")],
+            vec![false],
+            &|t| t == "cities",
+        );
+        let values = BTreeSet::from(["cities".to_owned()]);
+        assert_eq!(has_rows(&check(other, 1), &graph, orders, &values, 0), None);
+    }
+
+    #[test]
+    fn a_link_of_a_key_of_several_columns_is_not_checked() {
+        let folded = sdm_contract::names::folded_key(&["id".into(), "part".into()]);
+        let graph = graph(&[("users", &[]), ("orders", &["user_id"])]);
+        let path = JoinPath::new(
+            "orders",
+            "users",
+            vec![GraphLink::one("orders", &folded, "users", &folded)],
+            vec![true],
+            &|_| false,
+        );
+        let users = graph.table("users").unwrap();
+        assert_eq!(
+            has_rows(&check(path, 1), &graph, users, &BTreeSet::new(), 0),
+            None
+        );
     }
 
     #[test]
