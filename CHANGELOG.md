@@ -59,6 +59,7 @@ these packages. The three Python distributions share one version.
 - **A column of whole numbers written `YYYYMMDD` can be a time column.**
   `time_columns={'sales': 'date_key'}` reads `20240301` as 1 March 2024; a number that is no calendar date (`20241301`, `0`) is no time, dropped and said as `TIME_VALUES_UNREAD`, as text that reads as no time is.
   The column keeps what it means otherwise, a key or a number, and the run reads the table as it reads a time through a link, computing the time on the rows each read returns; a window is sent with the read as bounds on the numbers, since `YYYYMMDD` orders as the dates it names, and a number naming no date is still no time.
+  A decimal of no fraction (`DECIMAL(10, 0)`) holds such numbers too; one with a fraction is refused as before, naming the column.
   It was refused as a column that cannot mean a timestamp.
 - **A table's time can be read through a link.**
   `time_columns={'orders': 'date_id.date'}` times each order by the `date` of the `dates` row its `date_id` points at, as a fact table keyed to a date dimension holds its time; the steps may chain (`order_id.date_id.date`), each a link up to its parent's key, so each row has one time.

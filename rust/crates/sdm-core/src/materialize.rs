@@ -1716,7 +1716,8 @@ impl Times {
                 return Ok(None);
             }
             // Whole numbers written `YYYYMMDD`, each its date's midnight; one
-            // naming no date is no time, dropped and said as text is.
+            // naming no date is no time, dropped and said as text is. A
+            // decimal of no fraction holds whole numbers too.
             DataType::Int8
             | DataType::Int16
             | DataType::Int32
@@ -1724,14 +1725,28 @@ impl Times {
             | DataType::UInt8
             | DataType::UInt16
             | DataType::UInt32
-            | DataType::UInt64 => {
+            | DataType::UInt64
+            | DataType::Decimal128(_, 0)
+            | DataType::Decimal256(_, 0) => {
                 let wide = arrow_cast::cast(array, &DataType::Int64)
                     .map_err(|_| internal("whole numbers could not be read as int64"))?;
                 let mut unread = 0;
                 let mut examples: Vec<Scalar> = Vec::new();
                 let mut nanos = Vec::with_capacity(wide.len());
-                for value in wide.as_primitive::<Int64Type>().iter() {
+                for (row, value) in wide.as_primitive::<Int64Type>().iter().enumerate() {
                     let at = match value {
+                        // A number past what an int64 holds names no date.
+                        None if array.is_valid(row) => {
+                            unread += 1;
+                            let example = Scalar::Utf8(
+                                arrow_cast::display::array_value_to_string(array, row)
+                                    .map_err(|_| internal("a whole number could not be shown"))?,
+                            );
+                            if examples.len() < 3 && !examples.contains(&example) {
+                                examples.push(example);
+                            }
+                            None
+                        }
                         None => None,
                         Some(value) => match sdm_engine::time::yyyymmdd(value) {
                             Some(at) => Some(at.to_count(ArrowUnit::Nanosecond, name)?),

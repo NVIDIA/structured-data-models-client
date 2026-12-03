@@ -27,6 +27,7 @@ from sql_source import Engine, SqlSource
 
 from sdm_client import DuckDBSource, KumoRelational, PredictiveQuery, Schema
 from sdm_client import provider as p
+from sdm_client.errors import StructuredDataError
 
 COUNT = 'PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id'
 
@@ -63,23 +64,26 @@ class Recording(SqlSource):
         return answered
 
 
-def labels(source: Any, time: str, query: str = COUNT) -> set[Any]:
+def labelled(
+    source: Any, times: dict[str, str], query: str, indices: list[Any]
+) -> tuple[set[Any], Any]:
+    """The context's examples `query` gathers on `source`, and the request."""
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         schema = Schema.from_source(
             source,
             primary_keys=KEYS,
-            time_columns={'orders': time},
+            time_columns=times,
             relationships=LINKS,
         )
         if isinstance(source, Recording):
             source.scans.clear()
         request = PredictiveQuery(query, schema).materialize(
-            indices=[1, 2], model=KumoRelational(), anchor_time=ANCHOR
+            indices=indices, model=KumoRelational(), anchor_time=ANCHOR
         )
     table = request.payloads[0]['context']['instance_table']
     at = {name: i for i, name in enumerate(table['columns'])}
-    return {
+    got = {
         (
             row[at['__kumo_entity_ref_0']],
             row[at['__kumo_anchor_time']],
@@ -87,6 +91,11 @@ def labels(source: Any, time: str, query: str = COUNT) -> set[Any]:
         )
         for row in table['rows']
     }
+    return got, request
+
+
+def labels(source: Any, time: str, query: str = COUNT) -> set[Any]:
+    return labelled(source, {'orders': time}, query, [1, 2])[0]
 
 
 OPTIONAL = {
@@ -164,3 +173,27 @@ def test_duckdb_reads_no_table_whole_for_a_derived_time(time: str) -> None:
         if re.search(r'FROM "orders"\s*$', sql.strip().rstrip(';'))
     ]
     assert all(sql.count('"') <= 4 for sql in whole), whole
+
+
+@pytest.mark.parametrize('kind', ['DECIMAL(10, 0)', 'HUGEINT'])
+def test_yyyymmdd_numbers_held_as_decimals_are_dates(kind: str) -> None:
+    # A decimal of no fraction holds whole numbers: read as YYYYMMDD
+    # dates, as integers are.
+    connection = shop()
+    connection.execute(f'ALTER TABLE orders ALTER date_id TYPE {kind}')
+    want = labels(DuckDBSource(shop()), 'at')
+
+    assert labels(DuckDBSource(connection), 'date_id') == want
+    for optional in OPTIONAL.values():
+        assert labels(Recording(connection, optional), 'date_id') == want
+
+
+def test_yyyymmdd_numbers_with_a_fraction_are_refused_by_name() -> None:
+    connection = shop()
+    connection.execute('ALTER TABLE orders ALTER date_id TYPE DECIMAL(10, 2)')
+
+    for source in (DuckDBSource(connection), Recording(connection, ())):
+        with pytest.raises(StructuredDataError) as error:
+            labels(source, 'date_id')
+        assert error.value.code == 'INVALID_REQUEST'
+        assert "'date_id'" in str(error.value)
