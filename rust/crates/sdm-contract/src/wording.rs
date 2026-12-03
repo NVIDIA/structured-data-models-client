@@ -1288,6 +1288,12 @@ pub fn template(sentence: Sentence) -> Template {
         S::NoEntityPassedSeveral => said(
             r#"Failed to collect any context examples. The anchor time is not the reason: it is {anchor!t}, and {tables!j} hold data from {min_time!t} to {max_time!t}, which leaves room after it for the query's whole window. No entity passed {condition!r}, so there was nothing to sample: check that the values it compares against occur in the data, including their case."#,
         ),
+        S::NoLabel => said(
+            r#"Failed to collect any context examples: no entity drawn at the anchors had a label. The target has no value for an entity where an average, a minimum, a maximum, FIRST or LAST has none over a window that holds no row, or where the column it reads is null. Check that the rows the target reads, and its filter, occur in the data, or widen the window."#,
+        ),
+        S::NoLabelFiltered => said(
+            r#"Failed to collect any context examples: no entity passing {condition!r} at the anchors had a label. The target has no value for an entity where an average, a minimum, a maximum, FIRST or LAST has none over a window that holds no row, or where the column it reads is null. Check that the rows the target reads, and its filter, occur in the data, or widen the window."#,
+        ),
         S::AnchorTooLateSeveral => said(
             r#"Failed to collect any context examples. The anchor time is most likely the reason: it is {anchor!t}, and {tables!j} hold data from {min_time!t} to {max_time!t}. Context examples come from before the anchor and each needs the query's full window of data after it, so an anchor at or near the end of the range leaves none to draw from. Pass an earlier anchor_time, or shorten the window the query asks about."#,
         ),

@@ -1146,6 +1146,8 @@ sentences! {
     NoEntityPassed = "no_entity_passed", E::InvalidRequest;
     AnchorTooLate = "anchor_too_late", E::InvalidRequest;
     NoEntityPassedSeveral = "no_entity_passed_several", E::InvalidRequest;
+    NoLabel = "no_label", E::InvalidRequest;
+    NoLabelFiltered = "no_label_filtered", E::InvalidRequest;
     AnchorTooLateSeveral = "anchor_too_late_several", E::InvalidRequest;
     ForecastTopK = "forecast_top_k", E::InvalidRequest, rule "forecast_top_k";
     NotYetMaterialize = "not_yet_materialize", E::UnsupportedRequest;

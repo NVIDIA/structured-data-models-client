@@ -135,6 +135,16 @@ pub(super) fn window_checks(asked: &Asked, graph: &Graph) -> Vec<WindowCheck> {
     checks
 }
 
+/// Whether `check` is the target's own ([`window_checks`]): an
+/// aggregation with no answer over a window of no rows.
+pub(super) fn is_target_check(check: &WindowCheck, asked: &Asked, graph: &Graph) -> bool {
+    let target = match &asked.target {
+        Shape::Condition { target, .. } => target.as_ref(),
+        other => other,
+    };
+    matches!(target, Shape::Aggregated(windowed) if answered(windowed, graph).as_ref() == Some(check))
+}
+
 fn choosing_checks(shape: &Shape, graph: &Graph, into: &mut Vec<WindowCheck>) {
     match shape {
         Shape::Both {

@@ -468,6 +468,9 @@ impl PreparedLabels {
 struct PreparedLabelled {
     mask: Vec<bool>,
     labels: PreparedLabels,
+    /// How many examples the entity filter and the assumption kept, label
+    /// or none: all of them where there is neither.
+    passed: usize,
 }
 
 /// The parts of a validated query this build materializes.
@@ -3699,6 +3702,12 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             .collect()
     };
     let per_anchor = !windowed_at(context_anchor).is_empty();
+    // Whether the source is asked only for entities the target has an
+    // answer for at each anchor.
+    let target_pushed = checks.iter().any(|check| {
+        pushdown::is_target_check(check, &asked, &graph)
+            && pushdown::has_rows(check, &graph, entity, &key, context_anchor).is_some()
+    });
     // A provider sizing its draw by the table's rows draws a share of them
     // before its value filters thin it: sized instead by the rows the
     // filters keep, counted with them, the draw keeps about as many as
@@ -4001,6 +4010,26 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         asker.warn(pending.said(unreached));
     }
     let gathered = labelled_rows.len().min(context_examples);
+    // Examples were drawn, and kept by the filter, and none had a label
+    // (or the source was asked only for entities with one, and gave none):
+    // the refusal says the labels are what is missing.
+    if gathered == 0 && (labelled.passed > 0 || target_pushed) {
+        let refused = match validation.entity_filter.as_deref() {
+            Some(condition) => invalid(
+                Sentence::NoLabelFiltered,
+                "no example drawn had a label",
+                "anchor_time",
+            )
+            .with_field("condition", Detail::text(condition)),
+            None => invalid(
+                Sentence::NoLabel,
+                "no example drawn had a label",
+                "anchor_time",
+            ),
+        }
+        .with_field("reason", Detail::text("no_label"));
+        return Err(values::members_named(refused, &graph, &entity.name));
+    }
     if gathered == 0 {
         let ends: Vec<Offset> = windows.iter().map(|w| w.end).collect();
         let mut aggregated: Vec<&Table> = Vec::new();
@@ -6476,6 +6505,7 @@ fn label_examples(
         PreparedLabelled {
             mask: linked.iter().map(Option::is_some).collect(),
             labels: PreparedLabels::Links(linked.iter().flatten().cloned().collect()),
+            passed: 0,
         }
     } else {
         let target = labelling.build(&asked.target, &fetched, true)?;
@@ -6487,7 +6517,12 @@ fn label_examples(
         PreparedLabelled {
             mask: scalar.mask,
             labels: PreparedLabels::Scalar(scalar.labels),
+            passed: 0,
         }
+    };
+    labelled.passed = match &chosen {
+        Some(chosen) => chosen.iter().filter(|&&holds| holds).count(),
+        None => labelled.mask.len(),
     };
     drop(fetched);
     null_compared(&asked.target, &labelled.mask)?;

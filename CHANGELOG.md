@@ -9,6 +9,9 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **No context example for want of a label is said apart from no entity passing the filter.**
+  Where entities were drawn, and kept by the entity filter, but none had a label at any anchor (an average, a minimum, a maximum, `FIRST` or `LAST` over windows that hold no row, or a static target that is null), the refusal said no entity passed the filter, or that the query was too restrictive.
+  It now says that no entity drawn, or passing the filter, had a label, with the reasons a label is missing; "No entity passed" is said only where the filter kept none.
 - **A ranking asked with `prediction_statistic=` or `lag_timesteps=` is refused by the option's name.**
   A ranking is ordered by how likely each candidate is, so it reports no statistic, and its own past is no feature of one candidate's question.
   `prediction_statistic=` was refused already, `lag_timesteps=` was taken and gave each candidate's question lags of its own; both are now refused, `INVALID_REQUEST`, saying "prediction_statistic doesn't apply to ranking queries" (or `lag_timesteps`).

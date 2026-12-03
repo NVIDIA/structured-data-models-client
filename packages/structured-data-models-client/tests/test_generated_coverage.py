@@ -46,6 +46,9 @@ from sdm_client import KumoRelational, PredictiveQuery, Schema
 from sdm_client.errors import StructuredDataError
 
 SAVED = Path(__file__).parent / 'data' / 'generated_cases'
+#: The sentences no context example is refused with: none had a label,
+#: with or without an entity filter, or the generic one.
+NO_CONTEXT = ('context_too_restrictive', 'no_label', 'no_label_filtered')
 PREDICT_AT = ANCHOR + pd.Timedelta(days=90)
 CONTEXT_AT = ANCHOR
 
@@ -225,8 +228,7 @@ def judge(case: Case, outcome: Outcome) -> list[str]:
             problems.append(f'the refusal leaks an internal name: {text}')
         if (
             expected is not None
-            and getattr(outcome.error, '_sentence', None)
-            == 'context_too_restrictive'
+            and getattr(outcome.error, '_sentence', None) in NO_CONTEXT
             and oracle.no_context(looked, expected, CONTEXT_AT)
         ):
             expected, reason = None, oracle.NoAnswer('no-context')
@@ -240,7 +242,9 @@ def judge(case: Case, outcome: Outcome) -> list[str]:
         if allowed is None:
             return [*problems, f'no register entry for {reason}: {text}']
         sentence = getattr(outcome.error, '_sentence', None)
-        if sentence != allowed.sentence:
+        if sentence != allowed.sentence and not (
+            allowed.reason == 'no-context' and sentence in NO_CONTEXT
+        ):
             problems.append(
                 f'refused as {sentence!r}, the register says {allowed.sentence!r}: {text}'
             )
