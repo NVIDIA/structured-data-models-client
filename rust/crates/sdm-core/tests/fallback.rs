@@ -800,6 +800,28 @@ fn rows_past_the_limit_fail_by_name_and_no_scan_moves_more() {
 }
 
 #[test]
+fn a_scan_no_row_limit_bounds_is_sent_without_a_limit() {
+    // As when the provider declares no fallback limits: a LIMIT of the
+    // largest u64 is past what Postgres takes.
+    let ran = run_with(
+        host(&[], Some(limits(u64::MAX, 1 << 30))),
+        DataRequest::TimeBounds {
+            columns: vec![TableColumn {
+                table: "events".into(),
+                column: "at".into(),
+            }],
+        },
+        None,
+        scan_of(table()),
+    );
+    assert!(ran.answer.is_ok());
+    let [DataRequest::Scan { limit, .. }] = ran.asked.as_slice() else {
+        panic!("{:?}", ran.asked)
+    };
+    assert_eq!(*limit, None);
+}
+
+#[test]
 fn bytes_past_the_limit_fail_by_name() {
     let ran = run_with(
         host(&[], Some(limits(1_000, 32))),

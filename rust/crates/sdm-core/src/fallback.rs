@@ -151,7 +151,13 @@ impl Held<'_> {
         // a schema) may read each up to the limit. The byte limit holds
         // everything the request holds at once.
         let left = self.limits.max_rows;
-        let limit = left.saturating_add(1).min(most.unwrap_or(u64::MAX));
+        // No limit where neither the row limit nor `most` bounds the scan:
+        // a source is never sent a limit past what it can take (Postgres
+        // refuses a LIMIT past a bigint).
+        let limit = match (left.checked_add(1), most) {
+            (Some(past), Some(most)) => Some(past.min(most)),
+            (past, most) => past.or(most),
+        };
         // Held to what is left of both limits as each page arrives.
         let budget = Budget {
             rows: left,
@@ -168,7 +174,7 @@ impl Held<'_> {
                     table: table.clone(),
                     columns,
                     filters,
-                    limit: Some(limit),
+                    limit,
                 },
                 budget,
             )?
