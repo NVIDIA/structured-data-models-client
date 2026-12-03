@@ -321,7 +321,10 @@ class Capabilities:
         filters: The value filters the source applies to a sample or
             scan; the core sends it no other kind, and checks every row it
             keeps itself, so a source may return more rows than a value
-            filter holds for but never fewer.
+            filter holds for but never fewer. A scan's key filter
+            (:class:`KeyIn`) is sent only to a source declaring ``IN``, and
+            its time range (:class:`TimeRange`) only to one declaring
+            ``COMPARE``.
         fallback_text_order: How the source compares text, where the core's
             in-memory fallback compares text for it. The fallback compares
             text by its bytes; a source that answers a request comparing

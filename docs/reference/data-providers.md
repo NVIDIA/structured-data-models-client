@@ -288,7 +288,10 @@ A built-in source's `capabilities()` returns what its engine declares, in the sa
 
 A `scan` or `sample_entities` carries the conditions its rows must meet; all of them hold.
 
-**Always applied.** `KeyIn` (the row's key is one of a key set's), `TimeRange` and `NotNull` reach every source, which applies them: the client relies on the rows it gets meeting them.
+**Always applied.** `NotNull` reaches every source, which applies it: the client relies on the rows it gets meeting it.
+
+**Keys and times, where declared.** Where the client answers a request in memory from a scan, the scan carries `KeyIn` (the row's key is one of a key set's) only to a source declaring `In`, and `TimeRange` only to one declaring `Compare`.
+A source declaring neither is scanned whole, as before, and the client keeps the rows it needs itself.
 
 **Applied where declared.** Value filters reach a source only where it declares their kind in `Capabilities.filters`: comparisons (`Compare`), `In`, `IsNull`, `OR` (`AnyOf`), `AND` (`AllOf`), and the window check `HasRows`.
 The client applies every value filter itself to the rows it gets, so a source may return more rows than a value filter holds for, but never fewer.

@@ -120,7 +120,24 @@ fn expanded(columns: &[String], folds: &BTreeMap<String, Folded>) -> Vec<String>
     out
 }
 
+/// A request's filters, a conjunction, as the provider is asked them: a
+/// not-null filter on a hidden column is one on each of its parts, side by
+/// side, so a provider is sent no `all_of` it does not declare.
 fn filters(given: &[Filter], folds: &BTreeMap<String, Folded>) -> Result<Vec<Filter>, CoreError> {
+    let mut out = Vec::with_capacity(given.len());
+    for f in given {
+        match filter(f, folds)? {
+            Filter::AllOf { filters: parts } if matches!(f, Filter::NotNull { .. }) => {
+                out.extend(parts);
+            }
+            other => out.push(other),
+        }
+    }
+    Ok(out)
+}
+
+/// Nested filters, inside a value filter, as the provider is asked them.
+fn nested(given: &[Filter], folds: &BTreeMap<String, Folded>) -> Result<Vec<Filter>, CoreError> {
     given.iter().map(|f| filter(f, folds)).collect()
 }
 
@@ -151,10 +168,10 @@ fn filter(given: &Filter, folds: &BTreeMap<String, Folded>) -> Result<Filter, Co
             return Err(unread("composite_key_filter"));
         }
         Filter::AnyOf { filters: inner } => Filter::AnyOf {
-            filters: filters(inner, folds)?,
+            filters: nested(inner, folds)?,
         },
         Filter::AllOf { filters: inner } => Filter::AllOf {
-            filters: filters(inner, folds)?,
+            filters: nested(inner, folds)?,
         },
         other => other.clone(),
     })

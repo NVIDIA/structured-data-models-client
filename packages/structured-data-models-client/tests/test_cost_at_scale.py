@@ -14,6 +14,7 @@ float sum within its rounding. The same cases as `CostAtScaleTest.java`;
 
 from __future__ import annotations
 
+import dataclasses
 import warnings
 from typing import Any
 
@@ -25,7 +26,16 @@ from generated_sources import InMemorySource, opened
 
 from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
 from sdm_client.errors import StructuredDataError
-from sdm_client.provider import KeyIn, Scan, TimeRange
+from sdm_client.provider import (
+    Capabilities,
+    Compare,
+    FilterKind,
+    In,
+    KeyIn,
+    NotNull,
+    Scan,
+    TimeRange,
+)
 
 duckdb = pytest.importorskip('duckdb')
 
@@ -51,15 +61,32 @@ def frames(database: Any, shape: str) -> dict[str, pd.DataFrame]:
 
 
 class CountingSource(InMemorySource):
-    """The minimal source of the caller's own, counting the facts each scan
-    for keys and a window bounded at both ends (the in-memory answer to the
-    labels' read) returns."""
+    """The minimal source of the caller's own, declaring `in` and `compare`
+    so its scans carry keys and windows, counting the facts each scan for
+    keys and a window bounded at both ends (the in-memory answer to the
+    labels' read) returns. It leaves out the value filters it is sent,
+    which only widens its reads."""
 
     def __init__(self, tables: dict[str, pa.Table]) -> None:
         super().__init__(tables)
         self.keyed: list[int] = []
 
+    def capabilities(self) -> Capabilities:
+        return dataclasses.replace(
+            super().capabilities(),
+            filters=frozenset({FilterKind.IN, FilterKind.COMPARE}),
+        )
+
     def answer(self, request: Any, expected: Any) -> Any:
+        if isinstance(request, Scan):
+            request = dataclasses.replace(
+                request,
+                filters=tuple(
+                    f
+                    for f in request.filters
+                    if not isinstance(f, (Compare, In))
+                ),
+            )
         answered = super().answer(request, expected)
         if (
             isinstance(request, Scan)
@@ -72,6 +99,19 @@ class CountingSource(InMemorySource):
         ):
             self.keyed.append(answered.num_rows)
         return answered
+
+
+class NotNullOnlySource(InMemorySource):
+    """A scan-only source of the caller's own that declares no value filter
+    and applies `NotNull` alone, failing on any other filter it is sent,
+    as a source written before keys and windows went with scans does."""
+
+    def answer(self, request: Any, expected: Any) -> Any:
+        if isinstance(request, Scan):
+            for f in request.filters:
+                if not isinstance(f, NotNull):
+                    raise NotImplementedError(type(f).__name__)
+        return super().answer(request, expected)
 
 
 def labelled(shape: str, tables: dict[str, Any], db: Any, query: str) -> Any:
@@ -184,6 +224,24 @@ def test_a_source_of_its_own_returns_no_fact_outside_the_windows(
     # the facts before the earliest draw's window are left out.
     assert source.keyed, 'the labels read the facts by keys and windows'
     assert max(source.keyed) < ROWS, source.keyed
+
+
+@pytest.mark.parametrize('shape', list(scale_shapes.SHAPES))
+def test_a_source_applying_only_not_null_is_sent_no_other_filter(
+    database, shape
+):
+    target = 'COUNT(facts.*, 0, 30, days)'
+    tables = frames(database, shape)
+    source = NotNullOnlySource(
+        {
+            name: pa.Table.from_pandas(frame, preserve_index=False)
+            for name, frame in tables.items()
+        }
+    )
+    got = labelled(
+        shape, tables, source, scale_shapes.query(shape, target, False)
+    )
+    check(database, shape, target, got)
 
 
 class LimitedSource(InMemorySource):

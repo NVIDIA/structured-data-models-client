@@ -395,7 +395,9 @@ public final class Capabilities {
 
     /**
      * Declares the value filters the source applies to a sample or scan; the core sends it no other
-     * kind, and checks every row it keeps itself.
+     * kind, and checks every row it keeps itself. A scan's key filter ({@code KeyIn}) is sent only
+     * to a source declaring {@code IN}, and its time range ({@code TimeRange}) only to one
+     * declaring {@code COMPARE}.
      */
     public Builder filters(DataRequest.FilterKind... kinds) {
       filters.addAll(List.of(kinds));

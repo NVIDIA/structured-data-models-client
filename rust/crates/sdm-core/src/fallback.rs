@@ -62,8 +62,8 @@ use arrow_select::take::take;
 use sdm_contract::catalog::CatalogAnswer;
 use sdm_contract::data::{
     BATCH_COLUMN, Bound, DataRequest, DescribePart, ExpectedSchema, FallbackLimits, Filter,
-    MATCHES_COLUMN, ProviderError, Relation, SEED_BATCH, SeedBound, TieBreak, Window, refused,
-    seed_integer, seed_key_columns,
+    FilterKind, MATCHES_COLUMN, ProviderError, Relation, SEED_BATCH, SeedBound, TieBreak, Window,
+    refused, seed_integer, seed_key_columns,
 };
 use sdm_contract::types::Unit;
 use sdm_contract::{CoreError, Detail, Scalar, Sentence};
@@ -134,6 +134,18 @@ impl Held<'_> {
         filters: Vec<Filter>,
         most: Option<u64>,
     ) -> Result<Scanned, Failed> {
+        // The filters the provider applies go with the scan
+        // ([`applied_by`]); the rest are applied here to the rows read, so
+        // a source is never sent a filter it does not declare.
+        let declared = &self.asker.capabilities()?.filters;
+        let (sent, kept): (Vec<Filter>, Vec<Filter>) =
+            filters.into_iter().partition(|f| applied_by(f, declared));
+        let mut columns = columns;
+        for filter in &kept {
+            columns.extend(filter.columns().into_iter().map(str::to_owned));
+        }
+        let columns = unique(&columns);
+        let filters = sent;
         // The row limit holds each scan, a table's rows, on its own: a
         // request reading several tables (`key_counts` of every table of
         // a schema) may read each up to the limit. The byte limit holds
@@ -181,7 +193,13 @@ impl Held<'_> {
         } else {
             batch.schema()
         };
-        Ok(Scanned { batch, received })
+        let mut scanned = Scanned { batch, received };
+        if !kept.is_empty() {
+            let mask = crate::value_filter::may_hold(&scanned.batch, &kept)?;
+            scanned.batch = arrow_select::filter::filter_record_batch(&scanned.batch, &mask.into())
+                .map_err(|_| internal("the fallback's own filters do not apply"))?;
+        }
+        Ok(scanned)
     }
 
     // Only columns compared by the core need compatible collation. Feature
@@ -457,23 +475,12 @@ async fn answered(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<Arrow
                     refused(request, "seed", "a sample's seed is a non-negative integer")
                 })?;
             let projected = unique(columns);
-            // The value filters the provider applies go with the scan; the
-            // rest are applied here, before the draw, so the sample is of
-            // the rows that may meet them all.
-            let declared = &held.asker.capabilities()?.filters;
-            let (sent, kept): (Vec<Filter>, Vec<Filter>) =
-                filters.iter().cloned().partition(|f| f.taken_by(declared));
-            let mut read = projected.clone();
-            for filter in &kept {
-                read.extend(filter.columns().into_iter().map(str::to_owned));
-            }
-            let mut scanned = held.scan(table, unique(&read), sent, None).await?;
-            if !kept.is_empty() {
-                let mask = crate::value_filter::may_hold(&scanned.batch, &kept)?;
-                scanned.batch =
-                    arrow_select::filter::filter_record_batch(&scanned.batch, &mask.into())
-                        .map_err(|_| internal("the fallback's value filters do not apply"))?;
-            }
+            // The filters the provider does not apply are applied by the
+            // scan, before the draw, so the sample is of the rows that may
+            // meet them all.
+            let scanned = held
+                .scan(table, projected.clone(), filters.clone(), None)
+                .await?;
             // A defined ordering of the same data: every projected column,
             // by the row format's order, so equal rows are equal in all.
             let rows = ordered_rows(request, "columns", &scanned.columns(&projected)?)?;
@@ -519,7 +526,7 @@ async fn answered(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<Arrow
             if let Some(TieBreak(terms)) = order {
                 asked.extend(terms.iter().map(|t| t.column.clone()));
             }
-            let mut filters = vec![key_in(held, key, &seeds)?];
+            let mut filters: Vec<Filter> = key_in(held, key, &seeds)?.into_iter().collect();
             if let Some(window) = window
                 && let Some(range) = time_range(held, window, &seeds)?
             {
@@ -549,7 +556,7 @@ async fn answered(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<Arrow
             let seeds = seeds_of(held, seeds)?;
             let mut asked = key.clone();
             asked.extend(columns.iter().cloned());
-            let filters = vec![key_in(held, key, &seeds)?];
+            let filters = key_in(held, key, &seeds)?.into_iter().collect();
             let scanned = held.scan(table, unique(&asked), filters, None).await?;
             let pairs = joined(request, &scanned, key, &seeds)?;
             // One row per batch holding a match, with the count of matches
@@ -635,11 +642,33 @@ async fn first_column(held: &Held<'_>, table: &Relation) -> Result<String, Faile
     }
 }
 
-/// The scan's filter to the rows whose `key` one of `seeds` holds, which
-/// every provider applies, so a scan for a few keys returns their rows,
-/// not the whole table; [`joined`] still pairs each row with its seeds.
+/// Whether a provider declaring the value filters `declared` applies
+/// `filter` in a scan: a not-null filter always; a key filter where it
+/// declares `in`, and a time range where it declares `compare`, the
+/// conditions they are; a value filter where it declares its kind. A
+/// source of its own written to apply only what it declares, such as a
+/// not-null filter alone, so still reads every scan it is sent.
+fn applied_by(filter: &Filter, declared: &BTreeSet<FilterKind>) -> bool {
+    match filter {
+        Filter::KeyIn { .. } => declared.contains(&FilterKind::In),
+        Filter::TimeRange { .. } => declared.contains(&FilterKind::Compare),
+        other => other.taken_by(declared),
+    }
+}
+
+/// The scan's filter to the rows whose `key` one of `seeds` holds, so a
+/// scan for a few keys returns their rows, not the whole table; none
+/// where the provider does not apply it ([`applied_by`]), which then
+/// scans the whole table. [`joined`] still pairs each row with its seeds.
 /// A key set past the provider's keys per request is asked in parts.
-fn key_in(held: &Held<'_>, key: &[String], seeds: &RecordBatch) -> Result<Filter, CoreError> {
+fn key_in(
+    held: &Held<'_>,
+    key: &[String],
+    seeds: &RecordBatch,
+) -> Result<Option<Filter>, CoreError> {
+    if !held.asker.capabilities()?.filters.contains(&FilterKind::In) {
+        return Ok(None);
+    }
     let names = seed_key_columns(key.len());
     let mut fields = Vec::with_capacity(key.len());
     let mut arrays = Vec::with_capacity(key.len());
@@ -650,10 +679,10 @@ fn key_in(held: &Held<'_>, key: &[String], seeds: &RecordBatch) -> Result<Filter
     }
     let keys = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
         .map_err(|_| internal("the seeds' keys do not make one batch"))?;
-    Ok(Filter::KeyIn {
+    Ok(Some(Filter::KeyIn {
         columns: key.to_vec(),
         keys: crate::materialize::key_set(held.asker, keys)?,
-    })
+    }))
 }
 
 /// A day, in nanoseconds: how far a scan's time range is widened past the
@@ -663,15 +692,24 @@ fn key_in(held: &Held<'_>, key: &[String], seeds: &RecordBatch) -> Result<Filter
 const DAY_NS: i64 = 86_400_000_000_000;
 
 /// The scan's filter to the rows whose window column is within the
-/// widest of `seeds`' windows, widened by a day each way; none where both
-/// bounds are open, or where the column may hold its times as text, which
-/// a time range does not compare: where the source declares a reading of
-/// text times and the column's declared type names no time or date.
+/// widest of `seeds`' windows, widened by a day each way; none where the
+/// provider does not apply it ([`applied_by`]), where both bounds are
+/// open, or where the column may hold its times as text, which a time
+/// range does not compare: where the source declares a reading of text
+/// times and the column's declared type names no time or date.
 fn time_range(
     held: &Held<'_>,
     window: &Window,
     seeds: &RecordBatch,
 ) -> Result<Option<Filter>, CoreError> {
+    if !held
+        .asker
+        .capabilities()?
+        .filters
+        .contains(&FilterKind::Compare)
+    {
+        return Ok(None);
+    }
     let timed = window.source_type.as_deref().is_some_and(|declared| {
         let declared = declared.to_ascii_lowercase();
         declared.contains("timestamp") || declared.contains("date")

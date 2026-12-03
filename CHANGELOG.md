@@ -9,9 +9,10 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
-- **A source of your own is read for the keys and times it is asked about.**
+- **A source of your own that declares `In` and `Compare` is read for the keys and times it is asked about.**
   Where a `Source` answers only `describe` and `scan`, the client answers a read of neighbours or a lookup in memory from a scan.
-  That scan read the whole table; it now asks for the rows whose key is one the read is for (`KeyIn`, in parts at the source's keys per request) and, for a read over a window, the rows within the widest window, a day wider each way (`TimeRange`), the filters every source applies.
+  That scan read the whole table; for a source declaring the `In` value filter, it now asks for the rows whose key is one the read is for (`KeyIn`, in parts at the source's keys per request) and, for a source declaring `Compare` and a read over a window, the rows within the widest window, a day wider each way (`TimeRange`).
+  A source declaring neither is scanned whole, as before, so a source written to apply only `NotNull` keeps working unchanged; no scan the client answers in memory carries a filter kind the source does not declare.
   The time range is left out where the source declares a reading of text times and the column's declared type names no time.
   The client still keeps only each read's own rows, so labels and requests to the model are unchanged.
   The built-in SQL sources' scans now take a time range too.
