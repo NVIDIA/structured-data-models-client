@@ -1,0 +1,112 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "code": "INVALID_REQUEST",
+  "one_of": [
+   "can only operate on integers and floats",
+   "categorical columns are not supported",
+   "ID columns are not supported",
+   "not intended to operate on foreign keys and ID-type columns",
+   "which cannot be predicted"
+  ],
+  "refusal": "aggregate",
+  "says": []
+ },
+ "indices": [
+  {
+   "type": "int",
+   "value": 1
+  },
+  {
+   "type": "int",
+   "value": 2
+  },
+  {
+   "type": "int",
+   "value": 3
+  },
+  {
+   "type": "int",
+   "value": 4
+  },
+  {
+   "type": "int",
+   "value": 5
+  },
+  {
+   "type": "int",
+   "value": 6
+  },
+  {
+   "type": "int",
+   "value": 7
+  }
+ ],
+ "keys": {
+  "facts": [
+   "fid"
+  ],
+  "p1": [
+   "p1_id"
+  ]
+ },
+ "known": "an aggregation of numbers declared categorical (SUM, AVG, MIN, MAX) or an ID (MIN, MAX) is answered as a regression, not refused as the declaration says",
+ "links": [
+  [
+   "facts",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ]
+ ],
+ "name": "d1_up_plain_int_entity-key_time-text-min-int-categorical-nulls-0..30-where-bool-custom-s0",
+ "query": "PREDICT MIN(facts.value WHERE facts.flag = true, 0, 30, days) FOR EACH p1.p1_id",
+ "settings": {
+  "depth": "1",
+  "diamond": "False",
+  "dtype": "int",
+  "entity": "key",
+  "filter": "bool",
+  "first": "plain",
+  "hub": "False",
+  "key": "int",
+  "nulls": "True",
+  "orphan": "False",
+  "reach": "up",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "custom",
+  "star": "0",
+  "stype": "categorical",
+  "target": "MIN",
+  "time": "text",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "facts": [
+   0,
+   5736
+  ],
+  "p1": [
+   5736,
+   1240
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "categorical"
+  ]
+ ],
+ "tables": [
+  "facts",
+  "p1"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}

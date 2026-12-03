@@ -11,8 +11,8 @@ first link, key types, the entity's kind, the time column's kind); `grow`
 builds tables, keys and links from it, a `Question` and a seed, with
 values drawn to hit the edges a label is computed over: rows on a
 window's bounds, null and dangling links, null values, rows no link
-reaches. A chain, a star, a snowflake, a diamond, a bridge and a hub are
-settings of it, not shapes written by hand.
+reaches. A chain, a star, a snowflake, a diamond, a bridge (with a key
+of its own or none) and a hub are settings of it, not shapes written by hand.
 
 A `Question` is a target (an aggregation, a class, a static column, a
 ranking, a past window), the column it reads (its data type, its semantic
@@ -67,7 +67,10 @@ class Topology:
     - `reach`: how `facts` reaches the entity's table:
       `up` (the entity is the top of the path), `shared` (`cards`, which
       points at the top: one turn, up then down), `bridge` (`promos`,
-      many-to-many through `facts_promos`: down then up), `down`
+      many-to-many through `facts_promos`: down then up),
+      `keyless-bridge` (the same, `facts_promos` with no key: a route
+      joins it by its links alone, each pair once; named rows only, on
+      every source, so the covering set is unchanged), `down`
       (`returns`, a child of `facts`), `two-turn` (`brands`, through
       `listings`, which points at the top and at `brands`: up, down, up).
     - `hub`: `countries`, a parent of three rows, of the top of the path
@@ -388,6 +391,13 @@ NAMED: dict[str, dict[str, Any]] = {
     'shared-parent': {'reach': 'shared'},
     'bridge': {'reach': 'bridge'},
     'hub-beside-a-bridge': {'reach': 'bridge', 'hub': True},
+    **{
+        f'keyless-bridge-in-{source}': {
+            'reach': 'keyless-bridge',
+            'source': source,
+        }
+        for source in SOURCES
+    },
     'down-only': {'reach': 'down'},
     'two-turns': {'reach': 'two-turn', 'depth': 2},
     'two-turns-beside-a-hub': {'reach': 'two-turn', 'hub': True},
@@ -721,7 +731,7 @@ def grow(topology: Topology, question: Question, seed: int) -> Grown:
         entity_table, before = 'cards', None
         table('cards', ROWS + 2)
         link('cards', top)
-    elif t.reach == 'bridge':
+    elif t.reach in ('bridge', 'keyless-bridge'):
         entity_table, before = 'promos', 'facts_promos'
         table('promos', 6)
         # Each fact in no promotion, one or two; a few links null or
@@ -737,7 +747,7 @@ def grow(topology: Topology, question: Question, seed: int) -> Grown:
         promos_of[4] = None
         promos_of[6] = 999 if kind == 'int' else 'missing'
         rows_of[8] = 999
-        tables['facts_promos'] = pd.DataFrame(
+        bridge = pd.DataFrame(
             {
                 'link_id': pd.Series(range(len(rows_of)), dtype='Int64'),
                 'fid': pd.Series(rows_of, dtype='Int64'),
@@ -746,7 +756,13 @@ def grow(topology: Topology, question: Question, seed: int) -> Grown:
                 ),
             }
         )
-        keys['facts_promos'] = 'link_id'
+        if t.reach == 'bridge':
+            keys['facts_promos'] = 'link_id'
+        else:
+            # No key, and its first links repeated: each pair still once.
+            bridge = bridge.drop(columns='link_id')
+            bridge = pd.concat([bridge, bridge.iloc[:4]], ignore_index=True)
+        tables['facts_promos'] = bridge
         links.append(Relationship('facts_promos', 'fid', 'facts', 'fid'))
         links.append(
             Relationship('facts_promos', 'promos_id', 'promos', 'promos_id')

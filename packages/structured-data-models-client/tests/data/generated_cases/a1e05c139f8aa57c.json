@@ -1,0 +1,148 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "code": "INVALID_REQUEST",
+  "one_of": [],
+  "refusal": "past",
+  "says": [
+   "looks back from the prediction time",
+   "such as 0, 30, days",
+   "put it in WHERE instead"
+  ]
+ },
+ "indices": [
+  {
+   "type": "int",
+   "value": 1
+  },
+  {
+   "type": "int",
+   "value": 2
+  },
+  {
+   "type": "int",
+   "value": 3
+  },
+  {
+   "type": "int",
+   "value": 4
+  },
+  {
+   "type": "int",
+   "value": 5
+  },
+  {
+   "type": "int",
+   "value": 6
+  }
+ ],
+ "keys": {
+  "dates": [
+   "date_id"
+  ],
+  "facts": [
+   "fid"
+  ],
+  "facts_promos": [
+   "link_id"
+  ],
+  "p1": [
+   "p1_id"
+  ],
+  "promos": [
+   "promos_id"
+  ]
+ },
+ "known": "plan item: a time column read through a link (time_columns={'facts': 'date_id.date'}) is refused as no column",
+ "links": [
+  [
+   "facts",
+   "date_id",
+   "dates",
+   "date_id"
+  ],
+  [
+   "facts",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "facts_promos",
+   "fid",
+   "facts",
+   "fid"
+  ],
+  [
+   "facts_promos",
+   "promos_id",
+   "promos",
+   "promos_id"
+  ]
+ ],
+ "name": "d1_bridge_plain_int_entity-key_time-linked-past-float-numerical-nulls-0..30-where-number-postgres-s0",
+ "query": "PREDICT COUNT(facts.* WHERE facts.amount > 15, -30, 0, days) FOR EACH promos.promos_id",
+ "settings": {
+  "depth": "1",
+  "diamond": "False",
+  "dtype": "float",
+  "entity": "key",
+  "filter": "number",
+  "first": "plain",
+  "hub": "False",
+  "key": "int",
+  "nulls": "True",
+  "orphan": "False",
+  "reach": "bridge",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "postgres",
+  "star": "0",
+  "stype": "numerical",
+  "target": "past",
+  "time": "linked",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "dates": [
+   0,
+   1048
+  ],
+  "facts": [
+   1048,
+   5128
+  ],
+  "facts_promos": [
+   6176,
+   2552
+  ],
+  "p1": [
+   8728,
+   1240
+  ],
+  "promos": [
+   9968,
+   1224
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "numerical"
+  ]
+ ],
+ "tables": [
+  "dates",
+  "facts",
+  "facts_promos",
+  "p1",
+  "promos"
+ ],
+ "times": {
+  "facts": "date_id.date"
+ }
+}

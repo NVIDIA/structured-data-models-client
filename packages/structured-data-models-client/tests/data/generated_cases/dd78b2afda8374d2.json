@@ -1,0 +1,126 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "task": "multiclass_classification"
+ },
+ "indices": [
+  {
+   "type": "int",
+   "value": 1
+  },
+  {
+   "type": "int",
+   "value": 2
+  },
+  {
+   "type": "int",
+   "value": 3
+  },
+  {
+   "type": "int",
+   "value": 4
+  },
+  {
+   "type": "int",
+   "value": 5
+  },
+  {
+   "type": "int",
+   "value": 6
+  },
+  {
+   "type": "int",
+   "value": 7
+  }
+ ],
+ "keys": {
+  "dates": [
+   "date_id"
+  ],
+  "facts": [
+   "fid"
+  ],
+  "notes": [
+   "notes_id"
+  ],
+  "p1": [
+   "p1_id",
+   "part"
+  ]
+ },
+ "known": "plan item: a time column read through a link (time_columns={'facts': 'date_id.date'}) is refused as no column",
+ "links": [
+  [
+   "facts",
+   "date_id",
+   "dates",
+   "date_id"
+  ],
+  [
+   "facts",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ]
+ ],
+ "name": "d1_up_composite_int_entity-composite_time-linked_orphan-last-bool-categorical-nulls-10..40-where-text-frames-s0",
+ "query": "PREDICT LAST(facts.value WHERE facts.status = 'paid', 10, 40, days) FOR EACH p1.p1_id",
+ "settings": {
+  "depth": "1",
+  "diamond": "False",
+  "dtype": "bool",
+  "entity": "composite",
+  "filter": "text",
+  "first": "composite",
+  "hub": "False",
+  "key": "int",
+  "nulls": "True",
+  "orphan": "True",
+  "reach": "up",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "frames",
+  "star": "0",
+  "stype": "categorical",
+  "target": "LAST",
+  "time": "linked",
+  "window": "(10, 40)"
+ },
+ "spans": {
+  "dates": [
+   0,
+   1048
+  ],
+  "facts": [
+   1048,
+   5344
+  ],
+  "notes": [
+   6392,
+   1136
+  ],
+  "p1": [
+   7528,
+   2064
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "categorical"
+  ]
+ ],
+ "tables": [
+  "dates",
+  "facts",
+  "notes",
+  "p1"
+ ],
+ "times": {
+  "facts": "date_id.date"
+ }
+}
