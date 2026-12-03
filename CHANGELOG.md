@@ -9,6 +9,13 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **A context draw checks for rows in the window along the whole route.**
+  A query whose target has no answer over no rows (`AVG`, `MIN`, `MAX`), or whose condition counts rows in a window, sends the source the check that an entity has such rows, so the draw is of entities that may give an example.
+  The check went only to an aggregated table one link below the entity; it now follows the route the label follows: through a shared parent, a bridge, two turns, and to a column's values where the source builds them.
+  It is one `HasRows` per table on the route, each nested in the one before; a route that may spread an entity's rows over several rows on the way asks each table for one row, so the check may let more entities through than the query keeps, never fewer.
+  A source of your own that declares `HasRows` is sent the nested form, which a source writing each nested filter as its own condition already answers.
+  A sample the client draws in memory, for a source that declares no `sample_entities`, is no longer sent the check, which it cannot apply: it is drawn once over every anchor, as before the check existed, and the context report says nothing was filtered at the source.
+  Labels are unchanged.
 - **A source of your own that declares `In` and `Compare` is read for the keys and times it is asked about.**
   Where a `Source` answers only `describe` and `scan`, the client answers a read of neighbours or a lookup in memory from a scan.
   That scan read the whole table; for a source declaring the `In` value filter, it now asks for the rows whose key is one the read is for (`KeyIn`, in parts at the source's keys per request) and, for a source declaring `Compare` and a read over a window, the rows within the widest window, a day wider each way (`TimeRange`).

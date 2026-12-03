@@ -3653,12 +3653,19 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // target's column holding a value, so the draw is of the rows that may
     // give an example rather than of every row; the labels below still
     // check each example by the query's own rules. Only the kinds the
-    // provider applies, or, where the in-memory fallback answers the
-    // sample, every kind (it applies the rest itself).
+    // provider applies, or, where the sample is drawn in memory (a table
+    // of values built here, or the in-memory fallback's answer), every kind
+    // a draw in memory applies: all but a window check, which reads another
+    // table's rows ([`crate::value_filter`]).
     // Frames are sampled in memory and hold no provider: no filter is sent.
+    let in_memory = || -> BTreeSet<sdm_contract::data::FilterKind> {
+        sdm_contract::data::FilterKind::ALL
+            .into_iter()
+            .filter(|kind| *kind != sdm_contract::data::FilterKind::HasRows)
+            .collect()
+    };
     let taken = if value_entity.is_some() {
-        // A table of values is drawn in memory, every filter applied there.
-        sdm_contract::data::FilterKind::ALL.into()
+        in_memory()
     } else if frames.is_some() {
         BTreeSet::new()
     } else if asker
@@ -3668,7 +3675,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     {
         asker.capabilities()?.filters.clone()
     } else {
-        sdm_contract::data::FilterKind::ALL.into()
+        in_memory()
     };
     for filter in pushdown::entity_filters(&asked, entity) {
         if filter.taken_by(&taken) && !filters.contains(&filter) {
@@ -3678,14 +3685,16 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     let filtered = filters.iter().any(|f| f.kind().is_some());
     // A temporal query's windowed conditions, and an aggregated target that
     // has no answer over a window of no rows, as `has_rows` filters at each
-    // anchor, for a provider applying them: the entity table is then drawn
-    // from at one anchor at a time, newest first, as the walk below takes
-    // the anchors, each draw of the entities that may give an example
-    // there. Where no check can be written, one draw of every anchor.
+    // anchor, sent along each aggregation's whole path, for a provider
+    // applying them (a table of values it builds included): the entity
+    // table is then drawn from at one anchor at a time, newest first, as
+    // the walk below takes the anchors, each draw of the entities that may
+    // give an example there. Where no check can be written, one draw of
+    // every anchor.
     let checks = match &span {
         Some(_)
             if !anchor_entity
-                && values_entity.is_none()
+                && value_entity.is_none()
                 && taken.contains(&sdm_contract::data::FilterKind::HasRows) =>
         {
             pushdown::window_checks(&asked, &graph)
@@ -3695,7 +3704,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     let windowed_at = |at: i64| -> Vec<Filter> {
         checks
             .iter()
-            .filter_map(|check| pushdown::has_rows(check, &graph, entity, &key, at))
+            .filter_map(|check| pushdown::has_rows(check, &graph, entity, &value_names, at))
             .collect()
     };
     let per_anchor = !windowed_at(context_anchor).is_empty();
