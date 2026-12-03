@@ -272,7 +272,7 @@ pub(crate) async fn extract(
     );
     times.frames = frames.clone();
     times.text_utc |= frames.is_some();
-    super::derived::hold(asker, &graph, &times, &derived_times).await?;
+    super::derived::register(asker, &graph, &times, &derived_times)?;
     // The link the entity names, read through its member filter.
     if let Some(named) = &validated.link
         && let Some(masked) =

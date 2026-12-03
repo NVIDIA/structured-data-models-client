@@ -58,13 +58,13 @@ these packages. The three Python distributions share one version.
   A ranking over more candidates than `sdm_client.decompose.MOST_PARTS` is asked, one call per candidate, as the caller chose; `MOST_PARTS` bounds a forecast's steps only, and Java, which could not raise it, ranks the same candidates as Python.
 - **A column of whole numbers written `YYYYMMDD` can be a time column.**
   `time_columns={'sales': 'date_key'}` reads `20240301` as 1 March 2024; a number that is no calendar date (`20241301`, `0`) is no time, dropped and said as `TIME_VALUES_UNREAD`, as text that reads as no time is.
-  The column keeps what it means otherwise, a key or a number, and the run reads the table as it reads a time through a link: whole once, answering every later read in memory, so no source compares a number with a time.
+  The column keeps what it means otherwise, a key or a number, and the run reads the table as it reads a time through a link, computing the time on the rows each read returns; a window is sent with the read as bounds on the numbers, since `YYYYMMDD` orders as the dates it names, and a number naming no date is still no time.
   It was refused as a column that cannot mean a timestamp.
 - **A table's time can be read through a link.**
   `time_columns={'orders': 'date_id.date'}` times each order by the `date` of the `dates` row its `date_id` points at, as a fact table keyed to a date dimension holds its time; the steps may chain (`order_id.date_id.date`), each a link up to its parent's key, so each row has one time.
   A spelling naming one such path, the column alone (`'date'`) or with its table (`'dates.date'`), is that path; the time is read through a link only where the table has no column of that name, and that is said (`TIME_COLUMNS_GUESSED`).
   A spelling naming several (`'date'` where an order has an order date and a ship date) is refused, `INVALID_REQUEST`, listing them.
-  The schema keeps the path as the table's time column. A run reads such a table whole once, with the rows its links lead to, and answers every later read of it in memory, so any source, one of your own that answers only `scan` included, is asked only for the columns it holds.
+  The schema keeps the path as the table's time column. A run reads such a table only as each read asks, with its key filter and every other condition the source takes, and computes the time on the rows returned, from the columns of the tables its links lead to, read once; the time's own conditions apply to those rows. So any source, one of your own that answers only `scan` included, is asked only for the columns it holds, and a large table is never read whole for its time.
   A table that names no time is still not given one.
 - **A static target can keep its examples by a windowed entity filter.**
   `PREDICT users.age FOR EACH users.user_id WHERE COUNT(orders.*, -INF, 0, days) > 0` learns from the users who had ordered by each example's anchor, the age read as it is now.

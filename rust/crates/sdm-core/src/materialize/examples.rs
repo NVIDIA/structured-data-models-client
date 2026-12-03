@@ -261,7 +261,7 @@ async fn run(
     );
     times.frames = frames.clone();
     times.text_utc |= frames.is_some();
-    super::derived::hold(&asker, &graph, &times, &derived_times).await?;
+    super::derived::register(&asker, &graph, &times, &derived_times)?;
     let bounded = graph
         .tables
         .iter()

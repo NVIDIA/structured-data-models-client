@@ -185,6 +185,9 @@ struct Shared {
     /// names them by ([`Asker::hold`]): every request naming one is
     /// answered from its rows, never by the host.
     held: BTreeMap<Relation, RecordBatch>,
+    /// The tables whose time the run derives, by the relation a request
+    /// names them by ([`Asker::derive_time`]).
+    derived: BTreeMap<Relation, Arc<crate::materialize::derived::DerivedTime>>,
     /// The hidden columns the run's schema folds keys of several columns
     /// into ([`Asker::fold`]), which every request is read through.
     folds: Option<Arc<crate::folding::Folds>>,
@@ -335,6 +338,9 @@ impl Asker {
     ///; a request the plan refuses, or an operation that names no
     /// provider, is the error.
     pub fn fetch(&self, request: DataRequest) -> Result<Ask, CoreError> {
+        if let Some(ask) = self.derived_time(&request)? {
+            return Ok(ask);
+        }
         // A request naming a hidden column of a key of several columns is
         // asked with the key's columns, and its answer folded back
         // (`composite-keys.md`); a relation the run holds holds the hidden
@@ -356,6 +362,111 @@ impl Asker {
             });
         }
         self.fetch_unfolded(request)
+    }
+
+    /// Reads the table `relation` names with the hidden time column `time`
+    /// derives for the rest of the run (`materialize::derived`).
+    pub(crate) fn derive_time(
+        &self,
+        relation: Relation,
+        time: Arc<crate::materialize::derived::DerivedTime>,
+    ) {
+        lock(&self.shared).derived.insert(relation, time);
+    }
+
+    /// Whether the run derives the time of the table `relation` names
+    /// ([`Asker::derive_time`]).
+    pub(crate) fn derives(&self, relation: &Relation) -> bool {
+        lock(&self.shared).derived.contains_key(relation)
+    }
+
+    /// The time the run derives of the table `relation` names, where it
+    /// derives one ([`Asker::derive_time`]).
+    pub(crate) fn derived(
+        &self,
+        relation: &Relation,
+    ) -> Option<Arc<crate::materialize::derived::DerivedTime>> {
+        lock(&self.shared).derived.get(relation).cloned()
+    }
+
+    /// The answer to `request` where it names a table whose time the run
+    /// derives and the source cannot answer it as asked: a `scan` or a
+    /// `lookup` naming the time asked without it and the time computed on
+    /// the rows returned; a `neighbors` naming the time, and any other
+    /// request, by the in-memory fallback, which reads the table by such
+    /// scans. None where the source answers it as asked.
+    fn derived_time(&self, request: &DataRequest) -> Result<Option<Ask>, CoreError> {
+        let shared = lock(&self.shared);
+        if shared.derived.is_empty()
+            || !request
+                .relations()
+                .iter()
+                .any(|(_, relation)| shared.derived.contains_key(*relation))
+        {
+            return Ok(None);
+        }
+        let own = match request {
+            DataRequest::Scan { table, .. }
+            | DataRequest::Lookup { table, .. }
+            | DataRequest::Neighbors { table, .. } => shared.derived.get(table).cloned(),
+            _ => None,
+        };
+        drop(shared);
+        let answer = |answer: std::pin::Pin<Box<dyn Future<Output = Reply> + Send>>| Ask {
+            shared: Arc::clone(&self.shared),
+            state: AskState::Fallback(answer),
+            budget: None,
+            raw: false,
+        };
+        match (request, own) {
+            (
+                DataRequest::Scan {
+                    columns, filters, ..
+                },
+                Some(time),
+            ) => {
+                let hidden = time.column();
+                let named = columns.iter().any(|c| c == hidden)
+                    || filters.iter().any(|f| f.columns().contains(&hidden));
+                Ok(named.then(|| {
+                    answer(Box::pin(crate::materialize::derived::scan(
+                        self.clone(),
+                        time,
+                        request.clone(),
+                    )))
+                }))
+            }
+            // A scan of another table naming this one in a nested filter
+            // is the source's, as the core sends no such filter on a time
+            // it derives.
+            (DataRequest::Scan { .. }, None) => Ok(None),
+            (DataRequest::Lookup { columns, .. }, Some(time)) => {
+                Ok(columns.iter().any(|c| c == time.column()).then(|| {
+                    answer(Box::pin(crate::materialize::derived::lookup(
+                        self.clone(),
+                        time,
+                        request.clone(),
+                    )))
+                }))
+            }
+            (
+                DataRequest::Neighbors {
+                    columns,
+                    window,
+                    order,
+                    ..
+                },
+                Some(time),
+            ) if !columns.iter().any(|c| c == time.column())
+                && window.as_ref().is_none_or(|w| w.column != time.column())
+                && order
+                    .as_ref()
+                    .is_none_or(|o| o.0.iter().all(|t| t.column != time.column())) =>
+            {
+                Ok(None)
+            }
+            _ => self.fallback(request).map(Some),
+        }
     }
 
     /// Whether `request` reads a relation the run holds ([`Asker::hold`]).
@@ -496,6 +607,12 @@ impl Asker {
             }));
         }
         drop(shared);
+        self.fallback(request).map(Some)
+    }
+
+    /// `request` answered by the in-memory fallback, whatever the provider
+    /// declares.
+    fn fallback(&self, request: &DataRequest) -> Result<Ask, CoreError> {
         let seeds = match request {
             DataRequest::Neighbors { seeds, .. } | DataRequest::Lookup { seeds, .. } => {
                 Some(self.take_attached(seeds.attachment)?)
@@ -513,7 +630,7 @@ impl Asker {
                 max_bytes: memory.map_or(u64::MAX, |memory| memory.available),
             },
         };
-        Ok(Some(Ask {
+        Ok(Ask {
             shared: Arc::clone(&self.shared),
             state: AskState::Fallback(Box::pin(crate::fallback::answer(
                 self.clone(),
@@ -523,7 +640,7 @@ impl Asker {
             ))),
             budget: None,
             raw: false,
-        }))
+        })
     }
 
     /// [`Asker::fetch`], the answer held to `budget` as each page arrives.

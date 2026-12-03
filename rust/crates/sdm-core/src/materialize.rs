@@ -1361,6 +1361,18 @@ impl Times {
             )
     }
 
+    /// The same reading of times, of no frames and no stored values: what a
+    /// derived time is read by ([`derived::DerivedTime`]).
+    pub(crate) fn reading(&self) -> Times {
+        Times {
+            frames: None,
+            reader: self.reader,
+            text: self.text,
+            text_utc: self.text_utc,
+            stored: Mutex::new(BTreeMap::new()),
+        }
+    }
+
     /// The reading of a run's times, holding the memo's stored values
     /// after the source refresh policy has expired any stale data facts.
     pub(crate) fn new(reader: Reader, text: Option<TextTimes>, memo: &SamplerMemo) -> Self {
@@ -3861,7 +3873,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     );
     read_times.frames = frames.clone();
     read_times.text_utc |= frames.is_some();
-    derived::hold(asker, &graph, &read_times, &derived_times).await?;
+    derived::register(asker, &graph, &read_times, &derived_times)?;
     // The link the entity names, read through its member filter: before
     // the tables of values, which read the same rows.
     if let Some(named) = &validated.link

@@ -43,8 +43,9 @@ pub(super) type TotalKey = (labels::Aggregation, Option<String>, Option<Offset>,
 
 /// Whether `fetch`'s route is read in one statement: the run's source
 /// declares join path reads, the run reads no frames, and no table of the
-/// route is one the run holds (answered in memory, a step at a time) or
-/// one whose key of several columns the run folds.
+/// route is one the run holds (answered in memory, a step at a time), one
+/// whose time the run derives (a column no source holds), or one whose
+/// key of several columns the run folds.
 pub(super) fn in_one(asker: &Asker, times: &Times, fetch: &Fetch<'_>) -> Result<bool, CoreError> {
     if times.frames.is_some() || !asker.capabilities()?.join_paths {
         return Ok(false);
@@ -55,7 +56,10 @@ pub(super) fn in_one(asker: &Asker, times: &Times, fetch: &Fetch<'_>) -> Result<
         .filter_map(|hop| hop.read.as_ref())
         .map(|read| &read.table.source)
         .chain([&fetch.table.source]);
-    Ok(!tables.clone().any(|table| asker.holds(table)) && !asker.folds_any(&mut tables))
+    Ok(!tables
+        .clone()
+        .any(|table| asker.holds(table) || asker.derives(table))
+        && !asker.folds_any(&mut tables))
 }
 
 /// The key of `windowed`'s answer where the source sums it exactly

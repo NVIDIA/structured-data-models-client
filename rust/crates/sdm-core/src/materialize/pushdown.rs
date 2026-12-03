@@ -374,8 +374,8 @@ pub(super) fn has_rows(
     let (last, before) = hops.split_last()?;
     let table = graph.table(&last.table)?;
     let time = table.time_column.as_ref()?;
-    // A time the run derives is held in memory, never the source's column
-    // (`sdm_schema::derive`).
+    // A time the run derives is computed on the rows read, never the
+    // source's column (`sdm_schema::derive`).
     if sdm_contract::names::is_reserved(time) {
         return None;
     }
@@ -420,8 +420,8 @@ pub(super) fn has_rows(
 /// way is a table of values (`values`) or a link column is a key of
 /// several columns folded into one: both are the core's own, and a source
 /// holds neither. None too where a table on the way has a time the run
-/// derives (`sdm_schema::derive`): the run holds that table and answers
-/// every request naming it in memory, so the check is not sent.
+/// derives (`sdm_schema::derive`): no source holds that time, so the
+/// check is not sent.
 fn chain(
     hops: &[sdm_plan::Hop],
     graph: &Graph,
