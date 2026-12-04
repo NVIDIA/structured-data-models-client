@@ -39,8 +39,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, RecordBatch, UInt32Array};
-use arrow_schema::{Field, Schema};
+use arrow_array::cast::AsArray;
+use arrow_array::{Array, ArrayRef, RecordBatch, UInt32Array};
+use arrow_schema::{DataType, Field, Schema};
 use sdm_contract::data::{DataRequest, NullOrder};
 use sdm_contract::ops::Stype;
 use sdm_contract::types::ColumnType;
@@ -118,6 +119,52 @@ struct Edge {
 pub(crate) struct Walked {
     pub tables: Vec<SampledTable>,
     pub links: Vec<SampledLink>,
+}
+
+/// The instant `times` holds at `row`, in nanoseconds: a timestamp's own
+/// value (a zoned one's UTC instant), a date at its midnight; none for a
+/// null or another type.
+fn instant(times: &ArrayRef, row: usize) -> Option<i64> {
+    use arrow_array::types as t;
+    if times.is_null(row) {
+        return None;
+    }
+    Some(match times.data_type() {
+        DataType::Timestamp(unit, _) => {
+            let (value, scale) = match unit {
+                arrow_schema::TimeUnit::Second => (
+                    times.as_primitive::<t::TimestampSecondType>().value(row),
+                    1_000_000_000,
+                ),
+                arrow_schema::TimeUnit::Millisecond => (
+                    times
+                        .as_primitive::<t::TimestampMillisecondType>()
+                        .value(row),
+                    1_000_000,
+                ),
+                arrow_schema::TimeUnit::Microsecond => (
+                    times
+                        .as_primitive::<t::TimestampMicrosecondType>()
+                        .value(row),
+                    1_000,
+                ),
+                arrow_schema::TimeUnit::Nanosecond => (
+                    times
+                        .as_primitive::<t::TimestampNanosecondType>()
+                        .value(row),
+                    1,
+                ),
+            };
+            value.checked_mul(scale)?
+        }
+        DataType::Date32 => i64::from(times.as_primitive::<t::Date32Type>().value(row))
+            .checked_mul(86_400_000_000_000)?,
+        DataType::Date64 => times
+            .as_primitive::<t::Date64Type>()
+            .value(row)
+            .checked_mul(1_000_000)?,
+        _ => return None,
+    })
 }
 
 pub(crate) struct Walk<'a> {
@@ -472,6 +519,13 @@ impl Walk<'_> {
                     for (answer_row, &position) in positions.iter().enumerate() {
                         answered[position] = Some(answer_row);
                     }
+                    // A row looked up is reached only once it exists at its
+                    // example's anchor: a parent dated after it is cut, as
+                    // every step down is (B36, S4).
+                    let dst_times = match dst_table.time_column.as_deref() {
+                        Some(time) => answer.column_by_name(time).cloned(),
+                        None => None,
+                    };
                     let mut taken = Vec::new();
                     let mut examples = Vec::new();
                     for (key, example) in &pairs {
@@ -479,6 +533,25 @@ impl Walk<'_> {
                             .get(key)
                             .ok_or_else(|| internal("a key looked up was not asked for"))?;
                         if let Some(answer_row) = answered[position] {
+                            let anchor = self.anchors.get(*example).copied();
+                            // One rule with a step down, on a table with a
+                            // time: a row is kept only when its time is set
+                            // and not after the anchor; with no anchor, none
+                            // is (a window of no anchor holds no row).
+                            let after = match &dst_times {
+                                Some(times) => match anchor {
+                                    Some(anchor) if anchor != sample::MISSING_ANCHOR => {
+                                        times.is_null(answer_row)
+                                            || instant(times, answer_row)
+                                                .is_some_and(|t| t > anchor)
+                                    }
+                                    _ => true,
+                                },
+                                None => false,
+                            };
+                            if after {
+                                continue;
+                            }
                             taken.push(answer_row);
                             examples.push(*example);
                         }
