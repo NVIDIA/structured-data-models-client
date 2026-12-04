@@ -5,25 +5,39 @@
 //! Where an entity filter tests a table many of whose rows one entity
 //! reaches, which row it asks about (owner decision D5, 3 Dec).
 //!
-//! A filter is read as SQL's `EXISTS` reads it: one row must meet the
-//! whole condition. `orders.status = 'paid' AND orders.amount > 100` holds
-//! for a customer some one of whose orders is paid and over 100, never for
-//! one with a paid order and another over 100. The comparisons a boolean
-//! expression makes of rows counted together, its *key*, are therefore
-//! read as one existence over the whole expression (a column of a table
-//! the counted rows reach up their links read on them), `COUNT(orders.* WHERE
-//! <expression>, -INF, 0, days) > 0`, not as one count each.
+//! A comparison of such a table holds for an entity where some such row
+//! meets it, `EXISTS o (...)` in SQL. Where comparisons of the same rows
+//! (the same *key*: the table counted, along one path) are joined by
+//! `AND`, one row meets them together: `orders.status = 'paid' AND
+//! orders.amount > 100` holds for a customer one of whose orders is paid
+//! and over 100, never for one with a paid order and another over 100.
+//! The warning shows it as one count, `COUNT(orders.* WHERE (...) AND
+//! (...), -INF, 0, days) > 0` (a column of a table the counted rows reach
+//! up their links is read on them, so a store is met by the same order).
 //!
-//! `NOT` bounds an existence: `NOT orders.status = 'paid'` holds for a
-//! customer none of whose orders is paid (`!=` asks for some order not
-//! paid), and `NOT (a AND b)` for one none of whose orders meets both.
+//! Each existence is placed as narrowly as it can be (miniscoped), so the
+//! reading never depends on the order or grouping of an `AND` or an `OR`
+//! chain:
 //!
-//! The rows of another table are met by a row of their own. A comparison
-//! of no key (of the entity's own row, or an aggregation) is one value for
-//! each entity, so it moves out of an existence unchanged: `EXISTS o (p AND a(o)) = p AND EXISTS o a(o)`, and
-//! an existence distributes over `OR`. A condition mixing the two under
-//! `AND` and `OR` is spread out only as far as it must be:
-//! `a AND (b OR p)` is `EXISTS (a AND b) OR (p AND EXISTS a)`.
+//! - `OR` never shares a row: each branch is an existence of its own, so
+//!   `customers.segment = 'vip' OR orders.status = 'paid'` keeps a VIP with
+//!   no orders, whatever the order of the operands.
+//! - A row is shared only within an `AND` group holding at least one
+//!   comparison of the key outside any `NOT`. Within such a group a
+//!   negated comparison of the key is read on the same row:
+//!   `orders.amount > 100 AND NOT orders.status = 'paid'` is some order
+//!   over 100 that is not paid. A comparison of the key under `NOT` with
+//!   no such sibling is an existence of its own under the `NOT`:
+//!   `NOT orders.status = 'paid'` keeps a customer with no paid order,
+//!   `NOT (a AND b)` one none of whose orders meets both, and `NOT a AND
+//!   NOT b` one with no order meeting `a` and none meeting `b`.
+//! - A comparison of no key (of the entity's own row, or an aggregation)
+//!   is one value for each entity and stays outside every existence; an
+//!   `OR` mixing it with comparisons of the key inside an `AND` group is
+//!   spread out as far as it must be: `a AND (b OR p)` is `EXISTS (a AND
+//!   b) OR (p AND EXISTS a)`.
+//! - Rows of another key are met by a row of their own: a chain across
+//!   tables is never folded into one count.
 
 /// `AND` or `OR`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,7 +118,7 @@ fn first_key<L, K>(node: &Scoped<L, K>, key: &dyn Fn(&L) -> Option<K>) -> Option
     }
 }
 
-/// Whether some leaf of `node`'s region has key `k`.
+/// Whether some leaf of `node`'s region, outside any `NOT`, has key `k`.
 fn has<L, K: Eq>(node: &Scoped<L, K>, k: &K, key: &dyn Fn(&L) -> Option<K>) -> bool {
     match node {
         Scoped::Leaf(leaf) => key(leaf).as_ref() == Some(k),
@@ -113,8 +127,17 @@ fn has<L, K: Eq>(node: &Scoped<L, K>, k: &K, key: &dyn Fn(&L) -> Option<K>) -> b
     }
 }
 
-/// `node` as a formula, where it is `AND` and `OR` of leaves of key `k`
-/// alone.
+/// Whether some leaf of `node`, under `NOT` or not, has key `k`.
+fn mentions<L, K: Eq>(node: &Scoped<L, K>, k: &K, key: &dyn Fn(&L) -> Option<K>) -> bool {
+    match node {
+        Scoped::Leaf(leaf) => key(leaf).as_ref() == Some(k),
+        Scoped::Both(_, left, right) => mentions(left, k, key) || mentions(right, k, key),
+        Scoped::Not(inner) => mentions(inner, k, key),
+        Scoped::Some(..) => false,
+    }
+}
+
+/// `node` as a formula, where every leaf of it has key `k`.
 fn pure<L: Clone, K: Eq>(
     node: &Scoped<L, K>,
     k: &K,
@@ -122,6 +145,7 @@ fn pure<L: Clone, K: Eq>(
 ) -> Option<Formula<L>> {
     match node {
         Scoped::Leaf(leaf) if key(leaf).as_ref() == Some(k) => Some(Formula::Leaf(leaf.clone())),
+        Scoped::Not(inner) => Some(Formula::Not(Box::new(pure(inner, k, key)?))),
         Scoped::Both(op, left, right) => Some(Formula::Both(
             *op,
             Box::new(pure(left, k, key)?),
@@ -131,20 +155,19 @@ fn pure<L: Clone, K: Eq>(
     }
 }
 
-/// `node` with some row of key `k` meeting the comparisons of `k` in its
-/// region, together wherever `AND` joins them.
+/// `node` with an existence of key `k` for each `AND` group of its region
+/// holding a comparison of `k` outside any `NOT`, and for each such
+/// comparison alone; each branch of an `OR` apart.
 fn gather<L: Clone, K: Clone + Eq>(
     node: Scoped<L, K>,
     k: &K,
     key: &dyn Fn(&L) -> Option<K>,
 ) -> Scoped<L, K> {
-    if let Some(formula) = pure(&node, k, key) {
-        return Scoped::Some(k.clone(), formula);
-    }
     if !has(&node, k, key) {
         return node;
     }
     match node {
+        Scoped::Leaf(leaf) => Scoped::Some(k.clone(), Formula::Leaf(leaf)),
         Scoped::Both(Op::Or, left, right) => Scoped::Both(
             Op::Or,
             Box::new(gather(*left, k, key)),
@@ -171,34 +194,49 @@ fn conjuncts<L, K>(node: Scoped<L, K>, into: &mut Vec<Scoped<L, K>>) {
     }
 }
 
-/// `parts`, the operands of a chain of `AND`s mixing comparisons of `k`
-/// with others, with some row of `k` meeting the comparisons of `k`
-/// together. None where `parts` is empty.
+/// `parts`, the operands of an `AND` group some of which compares `k`
+/// outside any `NOT`, with one row of `k` meeting every part that
+/// compares `k` alone. None where `parts` is empty.
 fn conjunction<L: Clone, K: Clone + Eq>(
     mut parts: Vec<Scoped<L, K>>,
     k: &K,
     key: &dyn Fn(&L) -> Option<K>,
 ) -> Option<Scoped<L, K>> {
-    // An `OR` mixing `k` with anything else, spread over the rest:
-    // `(a OR b) AND c` is `(a AND c) OR (b AND c)`.
-    let mixed = parts.iter().position(|p| {
-        matches!(p, Scoped::Both(Op::Or, ..)) && has(p, k, key) && pure(p, k, key).is_none()
-    });
-    if let Some(at) = mixed
-        && let Scoped::Both(Op::Or, a, b) = parts.remove(at)
-    {
-        let with = |part: Scoped<L, K>| {
-            let mut all = parts.clone();
-            all.insert(at, part);
-            and_all(all).map(|all| gather(all, k, key))
-        };
-        return Some(Scoped::Both(
-            Op::Or,
-            Box::new(with(*a)?),
-            Box::new(with(*b)?),
-        ));
+    // A part comparing `k` beside anything else: a `NOT` of one is pushed
+    // inward (`NOT (a AND p)` is `NOT a OR NOT p`), and an `OR` spread
+    // over the rest (`(a OR p) AND c` is `(a AND c) OR (p AND c)`), so
+    // that each comparison of `k` meets the row the group shares.
+    let mixed = parts
+        .iter()
+        .position(|p| mentions(p, k, key) && pure(p, k, key).is_none());
+    if let Some(at) = mixed {
+        match parts.remove(at) {
+            Scoped::Both(Op::Or, a, b) => {
+                let with = |part: Scoped<L, K>| {
+                    let mut all = parts.clone();
+                    all.insert(at, part);
+                    and_all(all).map(|all| gather(all, k, key))
+                };
+                return Some(Scoped::Both(
+                    Op::Or,
+                    Box::new(with(*a)?),
+                    Box::new(with(*b)?),
+                ));
+            }
+            Scoped::Not(inner) => {
+                let mut pushed = Vec::new();
+                conjuncts(negated(*inner), &mut pushed);
+                for (i, part) in pushed.into_iter().enumerate() {
+                    parts.insert(at + i, part);
+                }
+                return and_all(parts).map(|all| gather(all, k, key));
+            }
+            // Never so: an `AND` is flattened and a leaf or an existence
+            // is pure or compares no `k`.
+            other => parts.insert(at, other),
+        }
     }
-    // The comparisons of `k`, one existence where the first stood.
+    // The parts comparing `k` alone, one existence where the first stood.
     let mut together: Option<Formula<L>> = None;
     let mut first = None;
     let mut rest = Vec::new();
@@ -218,6 +256,17 @@ fn conjunction<L: Clone, K: Clone + Eq>(
         rest.insert(at, Scoped::Some(k.clone(), formula));
     }
     and_all(rest)
+}
+
+/// `NOT node`, pushed one step inward by De Morgan's laws.
+fn negated<L, K>(node: Scoped<L, K>) -> Scoped<L, K> {
+    let not = |n: Box<Scoped<L, K>>| Box::new(Scoped::Not(n));
+    match node {
+        Scoped::Not(inner) => *inner,
+        Scoped::Both(Op::And, a, b) => Scoped::Both(Op::Or, not(a), not(b)),
+        Scoped::Both(Op::Or, a, b) => Scoped::Both(Op::And, not(a), not(b)),
+        other => Scoped::Not(Box::new(other)),
+    }
 }
 
 /// `parts` joined by `AND` from the left, as the query reads a chain.
@@ -274,10 +323,23 @@ mod tests {
     #[test]
     fn comparisons_of_one_table_are_met_by_one_row() {
         assert_eq!(scoped(&and(leaf("o.a"), leaf("o.b"))), "∃o(o.a And o.b)");
-        assert_eq!(scoped(&or(leaf("o.a"), leaf("o.b"))), "∃o(o.a Or o.b)");
         assert_eq!(
             scoped(&and(or(leaf("o.a"), leaf("o.b")), leaf("o.c"))),
             "∃o((o.a Or o.b) And o.c)"
+        );
+    }
+
+    #[test]
+    fn or_never_shares_a_row() {
+        assert_eq!(scoped(&or(leaf("o.a"), leaf("o.b"))), "(∃oo.a Or ∃oo.b)");
+        // A VIP with no orders is kept, whatever the order or grouping.
+        let (v, a, b) = (|| leaf("c.v"), || leaf("o.a"), || leaf("o.b"));
+        assert_eq!(scoped(&or(or(v(), a()), b())), "((c.v Or ∃oo.a) Or ∃oo.b)");
+        assert_eq!(scoped(&or(v(), or(a(), b()))), "(c.v Or (∃oo.a Or ∃oo.b))");
+        assert_eq!(scoped(&or(or(a(), b()), v())), "((∃oo.a Or ∃oo.b) Or c.v)");
+        assert_eq!(
+            scoped(&not(or(not(a()), leaf("o.w")))),
+            "NOT (NOT ∃oo.a Or ∃oo.w)"
         );
     }
 
@@ -289,8 +351,18 @@ mod tests {
             "NOT ∃o(o.a And o.b)"
         );
         assert_eq!(
+            scoped(&and(not(leaf("o.a")), not(leaf("o.b")))),
+            "(NOT ∃oo.a And NOT ∃oo.b)"
+        );
+        // Beside a comparison outside any NOT, a negated one is of the
+        // same row.
+        assert_eq!(
             scoped(&and(leaf("o.a"), not(leaf("o.b")))),
-            "(∃oo.a And NOT ∃oo.b)"
+            "∃o(o.a And NOT o.b)"
+        );
+        assert_eq!(
+            scoped(&and(not(and(leaf("o.b"), leaf("c.p"))), leaf("o.a"))),
+            "(∃o(NOT o.b And o.a) Or (NOT c.p And ∃oo.a))"
         );
     }
 

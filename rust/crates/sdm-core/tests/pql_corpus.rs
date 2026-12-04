@@ -415,9 +415,10 @@ fn aggregations_answered_since_step_8_are_accepted() {
 
 /// The comparisons an entity filter makes of the rows of one table many
 /// of which one entity reaches are met by one such row together, as SQL's
-/// `EXISTS` reads them: the validation says one count over the whole
-/// expression, never one count each (`sdm_pql::exists`). `NOT` bounds the
-/// count; a comparison of the entity's own row stays outside it; and a
+/// `EXISTS` reads them: the validation says one count over each `AND`
+/// group, never one count each (`sdm_pql::exists`). `OR` never shares a
+/// row; a negated comparison shares the row only beside one that is not;
+/// a comparison of the entity's own row stays outside the count; and a
 /// table of no time, counted on the rows its route turns at, is met by
 /// the same row as their own comparisons.
 #[test]
@@ -431,9 +432,17 @@ fn comparisons_of_one_table_are_one_count_in_the_entity_filter() {
             ],
         ),
         (
-            "orders.status = 'paid' OR orders.amount > 100",
+            "users.age > 30 OR orders.status = 'paid' OR orders.amount > 100",
             vec![
-                "COUNT(orders.* WHERE (orders.status = 'paid') OR (orders.amount > 100), -INF, 0, days) > 0",
+                "COUNT(orders.* WHERE orders.status = 'paid', -INF, 0, days) > 0",
+                "COUNT(orders.* WHERE orders.amount > 100, -INF, 0, days) > 0",
+            ],
+        ),
+        (
+            "NOT orders.status = 'paid' AND NOT orders.amount > 100",
+            vec![
+                "COUNT(orders.* WHERE orders.status = 'paid', -INF, 0, days) > 0",
+                "COUNT(orders.* WHERE orders.amount > 100, -INF, 0, days) > 0",
             ],
         ),
         (
@@ -458,8 +467,7 @@ fn comparisons_of_one_table_are_one_count_in_the_entity_filter() {
         (
             "orders.amount > 100 AND NOT orders.status = 'paid'",
             vec![
-                "COUNT(orders.* WHERE orders.amount > 100, -INF, 0, days) > 0",
-                "COUNT(orders.* WHERE orders.status = 'paid', -INF, 0, days) > 0",
+                "COUNT(orders.* WHERE (orders.amount > 100) AND (NOT (orders.status = 'paid')), -INF, 0, days) > 0",
             ],
         ),
         (

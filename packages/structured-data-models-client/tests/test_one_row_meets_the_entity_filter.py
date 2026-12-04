@@ -10,11 +10,16 @@ orders.amount > 100` keeps a customer some one of whose orders, up to the
 anchor, is paid and over 100, as SQL's `EXISTS` reads it: never a customer
 with a paid order of 50 and another, open, of 200. Each comparison was read
 as a count of its own and the counts joined, so that customer was kept.
-`NOT` bounds the existence: `NOT (a AND b)` keeps a customer none of whose
-orders meets both, and `NOT a` one none of whose orders meets `a`. A
-comparison of the customer's own row is one value for each, read outside
-it. A store has no time of its own, so a comparison of an order's store is
-counted on the orders, and met by the same order as theirs.
+A row is shared only within an `AND` group holding a comparison of orders
+outside any `NOT`, where a negated one is read on the same order; `OR`
+never shares one, so `customers.vip = 1 OR orders.status = 'paid' OR
+orders.amount > 100` keeps a VIP with no orders whatever the order and
+grouping of its operands. `NOT (a AND b)` keeps a customer none of whose
+orders meets both, `NOT a` one none of whose orders meets `a`, and `NOT a
+AND NOT b` one with neither kind of order. A comparison of the customer's
+own row is one value for each, read outside the count. A store has no time
+of its own, so a comparison of an order's store is counted on the orders,
+and met by the same order as theirs.
 
 Each context is checked against a direct computation at every anchor, on
 frames, a source of the caller's own that only scans, one that also looks
@@ -51,14 +56,14 @@ FIRST = pd.Timestamp('2023-01-02')
 
 
 def tables() -> dict[str, pd.DataFrame]:
-    """Four customers. Customer 0 has a paid order of 50 at the western
+    """Five customers. Customer 0 has a paid order of 50 at the western
     store and an open one of 200 at the eastern; customer 1 a paid one of
     200 at the western; customer 2, a VIP, an open one of 200 at the
-    western; customer 3, a VIP, a paid one of 50 at the eastern. Each then
-    has a void order of nothing at the eastern store every ten days, so
+    western; customer 3, a VIP, a paid one of 50 at the eastern; customer
+    4, a VIP, none at all. Each but 4 then has a void order of nothing at the eastern store every ten days, so
     every anchor has examples."""
     stores = pd.DataFrame({'store_id': [0, 1], 'region': ['W', 'E']})
-    customers = pd.DataFrame({'customer_id': range(4), 'vip': [0, 0, 1, 1]})
+    customers = pd.DataFrame({'customer_id': range(5), 'vip': [0, 0, 1, 1, 1]})
     rows = [
         (0, 0, 'paid', 50.0, FIRST),
         (0, 1, 'open', 200.0, FIRST),
@@ -143,11 +148,62 @@ CASES: dict[str, tuple[str, Callable[[pd.DataFrame, bool], bool]]] = {
     ),
     'not beside': (
         "orders.amount > 100 AND NOT orders.status = 'paid'",
-        lambda o, vip: bool(big(o).any()) and not paid(o).any(),
+        some(lambda o: big(o) & ~paid(o)),
+    ),
+    'not and not': (
+        "NOT orders.status = 'paid' AND NOT orders.amount > 100",
+        lambda o, vip: not paid(o).any() and not big(o).any(),
+    ),
+    'own row or': (
+        "customers.vip = 1 OR orders.status = 'paid' OR orders.amount > 100",
+        lambda o, vip: vip or bool((paid(o) | big(o)).any()),
+    ),
+    'not over own row and': (
+        "NOT (orders.status = 'paid' AND customers.vip = 1) "
+        'AND orders.amount > 100',
+        lambda o, vip: bool((big(o) & ~(paid(o) & vip)).any()),
     ),
     'store and order': (
         "stores.region = 'W' AND orders.amount > 100",
         some(lambda o: west(o) & big(o)),
+    ),
+}
+
+#: Filters each written with its operands reordered and regrouped, and
+#: what each keeps: the reading never depends on either.
+REWRITTEN: dict[str, tuple[list[str], Callable[[pd.DataFrame, bool], bool]]] = {
+    'or with the own row': (
+        [
+            "customers.vip = 1 OR orders.status = 'paid' OR orders.amount > 100",
+            "orders.status = 'paid' OR orders.amount > 100 OR customers.vip = 1",
+            "orders.status = 'paid' OR (customers.vip = 1 OR orders.amount > 100)",
+            "(orders.amount > 100 OR customers.vip = 1) OR orders.status = 'paid'",
+        ],
+        CASES['own row or'][1],
+    ),
+    'and with the own row': (
+        [
+            "orders.status = 'paid' AND customers.vip = 0 AND orders.amount > 100",
+            "customers.vip = 0 AND orders.amount > 100 AND orders.status = 'paid'",
+            "orders.amount > 100 AND (orders.status = 'paid' AND customers.vip = 0)",
+            "(orders.amount > 100 AND customers.vip = 0) AND orders.status = 'paid'",
+        ],
+        lambda o, vip: not vip and bool((paid(o) & big(o)).any()),
+    ),
+    'and with a negation': (
+        [
+            "orders.amount > 100 AND NOT orders.status = 'paid'",
+            "NOT orders.status = 'paid' AND orders.amount > 100",
+        ],
+        CASES['not beside'][1],
+    ),
+    'negations alone': (
+        [
+            "NOT orders.status = 'paid' AND NOT orders.amount > 100",
+            "NOT orders.amount > 100 AND NOT orders.status = 'paid'",
+            "NOT (orders.status = 'paid' OR orders.amount > 100)",
+        ],
+        CASES['not and not'][1],
     ),
 }
 
@@ -208,7 +264,7 @@ def asked(
                 else Schema.from_source(source, **GIVEN)
             )
             request = PredictiveQuery(query, schema).materialize(
-                indices=[0, 1, 2, 3],
+                indices=[0, 1, 2, 3, 4],
                 model=KumoRelational(),
                 anchor_time=ANCHOR,
                 context_anchor_time=CONTEXT,
@@ -243,7 +299,7 @@ def kept(
     return {
         (c, a)
         for a in anchors
-        for c in range(4)
+        for c in range(5)
         if keeps(
             orders[(orders['customer_id'] == c) & (orders['at'] <= a)],
             bool(vip[c]),
@@ -261,6 +317,26 @@ def test_one_order_meets_the_whole_filter(case: str, kind: str) -> None:
     anchors = {a for _, a in got}
     assert len(anchors) > 1, got
     assert got == kept(keeps, anchors)
+
+
+@pytest.mark.parametrize('kind', ['frames', 'duckdb'])
+@pytest.mark.parametrize('case', list(REWRITTEN))
+def test_reordering_or_regrouping_keeps_the_same_customers(
+    case: str, kind: str
+) -> None:
+    written, keeps = REWRITTEN[case]
+
+    got = [asked(kind, where)[0] for where in written]
+
+    anchors = {a for _, a in got[0]}
+    assert all(g == got[0] for g in got), written
+    assert got[0] == kept(keeps, anchors)
+
+
+def test_a_vip_with_no_orders_is_kept_by_an_or_of_her_own_row() -> None:
+    got, _ = asked('frames', CASES['own row or'][0])
+
+    assert 4 in {c for c, _ in got}
 
 
 def test_the_repro_keeps_only_the_customer_with_one_such_order() -> None:
