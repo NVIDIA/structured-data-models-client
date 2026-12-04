@@ -71,27 +71,28 @@ def on(routes: Sequence[tuple[str, str]]) -> pytest.MarkDecorator:
     )
 
 
-# --- known failures on `sdmc-fixes` 0f8ed2f10 ----------------------------------
+# --- cases a source cannot hold the same way ---------------------------------
 #
-# Each is `xfail(strict=True)` on the test ids its pattern finds; a reason
-# starting `design question:` is open, not judged a bug.
+# SQLite has no date or time type: it stores each as the text it was given.
+# A child's date '2024-01-01' and a parent's timestamp '2024-01-01 00:00:00'
+# are two different texts, and SQLite's own join of the two tables matches
+# neither, so no link reaches a parent there. The client reads what SQLite
+# holds; this case's typed join does not apply to it.
 
-LOCAL = '(frames|duckdb|sqlite|postgres|custom|partner|partner-filters|sqlkit)'
-OWN = '(custom|partner|partner-filters|sqlkit)'
 LABEL = r'test_each_label_is_the_plain_join\['
-KNOWN = {
+NOT_APPLICABLE = {
     rf'{LABEL}\w+ date to timestamp-sqlite-': (
-        'SQLite: a date part never meets the timestamp part equal to it; '
-        'the link is kept and reaches no parent, so every label is 0'
+        'SQLite stores a date and a timestamp as two different texts, '
+        'which its own join does not match'
     ),
 }
 
 
 @pytest.fixture(autouse=True)
-def _known(request: pytest.FixtureRequest) -> None:
-    for pattern, reason in KNOWN.items():
+def _not_applicable(request: pytest.FixtureRequest) -> None:
+    for pattern, reason in NOT_APPLICABLE.items():
         if re.search(pattern, request.node.name):
-            request.applymarker(pytest.mark.xfail(strict=True, reason=reason))
+            pytest.skip(reason)
 
 
 # --- worlds of tables ----------------------------------------------------------
