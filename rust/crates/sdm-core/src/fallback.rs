@@ -925,16 +925,27 @@ fn joined(
             continue;
         }
         // Integers of two widths, compared as the exact integers they are.
-        let (Some(widened_t), Some(widened_s)) = (integers(t), integers(s)) else {
+        if let (Some(widened_t), Some(widened_s)) = (integers(t), integers(s)) {
+            *t = widened_t;
+            *s = widened_s;
+            continue;
+        }
+        // Numbers of two kinds (a float key to an integer one), compared as
+        // the one key codec writes them, so `3.0` meets `3` and a NaN meets
+        // nothing (`composite-key-fixes.md`, B23).
+        if numeric(t.data_type()) && numeric(s.data_type()) {
+            *t = Arc::new(sdm_engine::fold::key_values(t)?);
+            *s = Arc::new(sdm_engine::fold::key_values(s)?);
+            continue;
+        }
+        {
             return Err(not_kept(
                 Sentence::FallbackSeedTypes,
                 request,
                 "seeds",
-                "the in-memory fallback joins a key only to seeds of its own type, or integers to integers",
+                "the in-memory fallback joins a key only to seeds of its own type, or numbers to numbers",
             ));
-        };
-        *t = widened_t;
-        *s = widened_s;
+        }
     }
     let table: Vec<ArrayRef> = table.iter().map(compared).collect();
     let seed: Vec<ArrayRef> = seed.iter().map(compared).collect();
@@ -957,6 +968,13 @@ fn joined(
         }
     }
     Ok(pairs)
+}
+
+/// Whether `data_type` holds numbers: integers, floats or decimals.
+fn numeric(data_type: &DataType) -> bool {
+    data_type.is_integer()
+        || data_type.is_floating()
+        || matches!(data_type, DataType::Decimal128(..))
 }
 
 /// An integer column (of any width, signed or not, or a decimal of scale

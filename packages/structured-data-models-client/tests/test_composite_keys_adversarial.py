@@ -28,6 +28,7 @@ import warnings
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -719,6 +720,26 @@ GRID = [(a, b) for a in range(4) for b in range(4)]
 CASES: dict[str, Case] = {
     **dict(_cases()),
     'key order': Case(order_world),
+    # A key of one column held as two number types (`fallback-number-keys.md`):
+    # `3.0` meets `3`, `2.5` and NaN meet nothing, a null meets nothing.
+    'float key to int key': Case(
+        lambda: keyed_world(
+            [(1,), (2,), (3,)],
+            [(1.0,), (3.0,), (2.5,), (math.nan,), (None,)],
+            [INT],
+            child_types=[pa.float64()],
+        ),
+        indices=(0, 1, 2),
+    ),
+    'decimal key to int key': Case(
+        lambda: keyed_world(
+            [(1,), (2,)],
+            [(Decimal('2.00'),), (Decimal('1.50'),)],
+            [INT],
+            child_types=[pa.decimal128(10, 2)],
+        ),
+        indices=(0, 1),
+    ),
     'pairs in another order': Case(
         pairs_world,
         routes=DESCRIBED,

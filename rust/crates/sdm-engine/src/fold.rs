@@ -160,6 +160,15 @@ fn arrow_cast_utf8(array: &ArrayRef) -> ArrayRef {
     Arc::new(StringArray::from(values))
 }
 
+/// Each value of `array`, a key of one column, as the key codec writes it,
+/// so two columns of different number types compare by value: a whole
+/// float as the integer it is (`3.0` as `3`), a decimal without trailing
+/// zeros (`2.00` as `2`), a NaN or a null as no key. Any join the client
+/// does itself compares keys of two types through this.
+pub fn key_values(array: &ArrayRef) -> Result<StringArray, CoreError> {
+    encode_arrays(std::slice::from_ref(array), &["key".to_owned()], &[false])
+}
+
 /// The parts `arrays`, one per column of the key in its order, folded row
 /// by row; `exact` marks each part held as the exact text of numbers (a
 /// Postgres `numeric` with no precision), read by its value so `1.0` and

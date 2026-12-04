@@ -794,7 +794,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"the in-memory fallback of this data source cannot count the rows of a table with no column"#,
         ),
         S::FallbackSeedTypes => said(
-            r#"the in-memory fallback of this data source joins a key only to seeds of its own type, or integers to integers"#,
+            r#"the in-memory fallback of this data source joins a key only to seeds of its own type, or numbers to numbers"#,
         ),
         S::FallbackExpression => said(
             r#"the in-memory fallback does not execute caller-authored SQL expressions in {field} of a {request} request"#,
