@@ -108,6 +108,7 @@ fn relation(parts: &[&str]) -> Relation {
         found: false,
         group: None,
         mask: None,
+        derived_time: None,
         source: parts.iter().map(|p| (*p).to_owned()).collect(),
     }
 }

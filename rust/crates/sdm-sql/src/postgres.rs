@@ -179,6 +179,7 @@ impl SqlDialect for Postgres {
             samples_by_key_dtype: false,
             derived_relations: true,
             grouped_relations: true,
+            derived_times: true,
             join_paths: true,
             neighbor_lookback: false,
             keys_optional: false,
@@ -884,7 +885,15 @@ fn seed_cte(read: &SeedRead<'_>) -> Result<String, CoreError> {
     // window by the aggregated table: each by its own row.
     let separate = read.key_relation != read.relation;
     let mut typed: Vec<String> = if separate { Vec::new() } else { key.to_vec() };
-    typed.extend(window.map(|w| w.column.clone()));
+    // A derived time is no column of a table: its bounds are read as
+    // timestamps of no zone, which a date compares with at its midnight.
+    let derived = window.is_some_and(|w| {
+        read.relation
+            .derived_time
+            .as_ref()
+            .is_some_and(|time| time.column == w.column)
+    });
+    typed.extend(window.filter(|_| !derived).map(|w| w.column.clone()));
     let unread = || {
         sql::not_taken(
             request,
@@ -956,12 +965,14 @@ fn seed_cte(read: &SeedRead<'_>) -> Result<String, CoreError> {
             batch_select(read.offset)
         } else {
             let path = Path::root().field(&fields[column.name.as_str()]);
-            if window.is_some_and(|w| {
-                [&w.lower, &w.upper]
-                    .into_iter()
-                    .flatten()
-                    .any(|bound| bound.seed_column == column.name)
-            }) {
+            if !derived
+                && window.is_some_and(|w| {
+                    [&w.lower, &w.upper]
+                        .into_iter()
+                        .flatten()
+                        .any(|bound| bound.seed_column == column.name)
+                })
+            {
                 let alias = format!("w{position}");
                 timed.push(format!(
                     "\n  CROSS JOIN LATERAL jsonb_populate_record(b.base, jsonb_build_object({}, {})) AS {alias}",
@@ -1026,6 +1037,13 @@ fn seed_cte(read: &SeedRead<'_>) -> Result<String, CoreError> {
 /// (`per-value-entities.md`), its first side's, each value column by the
 /// side's column it holds. None where a column reads no column of a table.
 fn typed_row(relation: &Relation, columns: Vec<String>) -> Option<(Relation, Vec<String>)> {
+    if relation.derived_time.is_some() {
+        let table = Relation {
+            derived_time: None,
+            ..relation.clone()
+        };
+        return typed_row(&table, columns);
+    }
     if let Some(group) = &relation.group {
         let side = group.sides.first()?;
         let named = columns

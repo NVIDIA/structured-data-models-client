@@ -28,10 +28,10 @@ use crate::plan::{
 use arrow_array::RecordBatch;
 use sdm_contract::catalog::CatalogAnswer;
 use sdm_contract::data::{
-    BATCH_COLUMN, DataRequest, DescribePart, ExpectedSchema, FailureFacts, Filter, Grouped, KeySet,
-    Masked, OptionalRequest, ProviderCapabilities, ProviderError, Relation, RelationColumn,
-    SEED_BATCH, TableColumn, TableKey, TieBreak, TieTerm, Window, refuse_derived, refuse_relation,
-    refused, seed_key_columns,
+    BATCH_COLUMN, DataRequest, DerivedTimeColumn, DescribePart, ExpectedSchema, FailureFacts,
+    Filter, Grouped, KeySet, Masked, OptionalRequest, ProviderCapabilities, ProviderError,
+    Relation, RelationColumn, SEED_BATCH, TableColumn, TableKey, TieBreak, TieTerm, TimeReading,
+    Window, refuse_derived, refuse_relation, refused, seed_key_columns,
 };
 
 use sdm_contract::ops::Dtype;
@@ -332,6 +332,29 @@ pub(crate) trait SqlDialect: Sync {
         value.to_owned()
     }
 
+    // --- derived times (`Relation::derived_time`) -------------------------------
+
+    /// `a` divided by `b`, both whole numbers of no sign, as a whole number.
+    fn whole_div(&self, a: &str, b: &str) -> String {
+        format!("({a} / {b})")
+    }
+
+    /// The date of year `year`, month `month` (both integers naming
+    /// one), day 1.
+    fn first_of_month(&self, year: &str, month: &str) -> String {
+        format!("make_date({year}, {month}, 1)")
+    }
+
+    /// `date` plus `days`, an integer, a date.
+    fn plus_days(&self, date: &str, days: &str) -> String {
+        format!("({date} + {days})")
+    }
+
+    /// How many days `date`'s month has.
+    fn month_days(&self, date: &str) -> String {
+        format!("EXTRACT(DAY FROM ({date} + INTERVAL '1 month' - INTERVAL '1 day'))")
+    }
+
     // --- statement shapes that differ -------------------------------------------
 
     /// The row count of `table` (rendered) where `filtered` holds (the
@@ -611,6 +634,18 @@ pub(crate) fn from(
         .with_field("request", Detail::text(request.name()))
         .with_field("field", Detail::text(field)));
     }
+    if let Some(time) = &relation.derived_time {
+        if !dialect.capabilities().derived_times {
+            return Err(CoreError::new(
+                Sentence::Internal,
+                "a derived time reached a dialect that reads none",
+            )
+            .with_field("request", Detail::text(request.name()))
+            .with_field("field", Detail::text(field)));
+        }
+        let text = with_derived_time(dialect, request, field, relation, time)?;
+        return Ok(dialect.subquery(request, text));
+    }
     if let Some(group) = &relation.group {
         let text = grouped(dialect, request, group)?;
         return Ok(dialect.subquery(request, text));
@@ -654,6 +689,101 @@ pub(crate) fn from(
         .with_field("request", Detail::text(request.name()))
         .with_field("field", Detail::text(field))
     })
+}
+
+/// `relation`'s rows with its derived time, `time`, after its own columns:
+/// each link up joined, left, to its table's rows grouped by key, so no
+/// row is read twice where a key repeats, and the value read as `time`
+/// says.
+fn with_derived_time(
+    d: &dyn SqlDialect,
+    request: &DataRequest,
+    field: &str,
+    relation: &Relation,
+    time: &DerivedTimeColumn,
+) -> Result<String, CoreError> {
+    // Aliases local to this statement, never a column the core reads or a
+    // name a caller is shown.
+    let alias = |at: usize| d.identifier(&format!("__kumo_d{at}"));
+    let key = d.identifier("__kumo_k");
+    let value = d.identifier("__kumo_v");
+    let base = Relation {
+        derived_time: None,
+        ..relation.clone()
+    };
+    let mut joined = format!(
+        "FROM {}",
+        aliased(&from(d, request, field, &base)?, &alias(0))
+    );
+    let mut read = format!("{}.{}", alias(0), d.identifier(&time.read));
+    for (at, step) in time.steps.iter().enumerate() {
+        let next = time
+            .steps
+            .get(at + 1)
+            .map_or(time.read.as_str(), |s| s.link.as_str());
+        let link = if at == 0 {
+            d.identifier(&step.link)
+        } else {
+            value.clone()
+        };
+        let table = from(d, request, field, &step.table)?;
+        joined.push_str(&format!(
+            "\nLEFT JOIN (SELECT {} AS {key}, MIN({}) AS {value} FROM {} GROUP BY {}) AS {} \
+             ON {}.{key} = {}.{link}",
+            d.identifier(&step.key),
+            d.identifier(next),
+            aliased(&table, &d.identifier("__kumo_p")),
+            d.identifier(&step.key),
+            alias(at + 1),
+            alias(at + 1),
+            alias(at),
+        ));
+        read = format!("{}.{value}", alias(at + 1));
+    }
+    let time_value = match time.reading {
+        TimeReading::Time => read,
+        TimeReading::Yyyymmdd => yyyymmdd_date(d, &read),
+    };
+    Ok(format!(
+        "(SELECT {}.*, {time_value} AS {}\n{joined})",
+        alias(0),
+        d.identifier(&time.column)
+    ))
+}
+
+/// `text`, a rendered `FROM` item, under `alias`: a subquery the dialect
+/// already aliased read through one more.
+fn aliased(text: &str, alias: &str) -> String {
+    if text.starts_with('(') && !text.ends_with(')') {
+        format!("(SELECT * FROM {text}) AS {alias}")
+    } else {
+        format!("{text} AS {alias}")
+    }
+}
+
+/// `value`, a rendered whole number written `YYYYMMDD`, as the date it
+/// names, null where it names none (`TimeReading::Yyyymmdd`). Every part
+/// is computed from the number held within the dates such numbers name,
+/// so no part fails on any value, whichever parts the database computes
+/// first; the condition then keeps only a number naming a date.
+pub(crate) fn yyyymmdd_date(d: &dyn SqlDialect, value: &str) -> String {
+    let held = format!("CAST(LEAST(GREATEST({value}, 10101), 99991231) AS BIGINT)");
+    let year = d.whole_div(&held, "10000");
+    let month = format!("({} % 100)", d.whole_div(&held, "100"));
+    let day = format!("({held} % 100)");
+    let first = d.first_of_month(
+        &format!("CAST({year} AS INTEGER)"),
+        &format!("CAST(LEAST(GREATEST({month}, 1), 12) AS INTEGER)"),
+    );
+    let date = d.plus_days(
+        &first,
+        &format!("CAST(LEAST(GREATEST({day}, 1), 31) - 1 AS INTEGER)"),
+    );
+    format!(
+        "(CASE WHEN {value} BETWEEN 10101 AND 99991231 AND {month} BETWEEN 1 AND 12 \
+         AND {day} BETWEEN 1 AND {} THEN {date} END)",
+        d.month_days(&first)
+    )
 }
 
 /// The internal error of a grouped or masked relation the rendering cannot

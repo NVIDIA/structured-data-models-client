@@ -99,6 +99,22 @@ const TMP: &str = "TMP";
 pub(crate) struct Snowflake;
 
 impl SqlDialect for Snowflake {
+    fn whole_div(&self, a: &str, b: &str) -> String {
+        format!("TRUNC({a} / {b})")
+    }
+
+    fn first_of_month(&self, year: &str, month: &str) -> String {
+        format!("DATE_FROM_PARTS({year}, {month}, 1)")
+    }
+
+    fn plus_days(&self, date: &str, days: &str) -> String {
+        format!("DATEADD(day, {days}, {date})")
+    }
+
+    fn month_days(&self, date: &str) -> String {
+        format!("DAY(LAST_DAY({date}))")
+    }
+
     fn name(&self) -> &'static str {
         NAME
     }
@@ -137,6 +153,7 @@ impl SqlDialect for Snowflake {
             fallback: None,
             derived_relations: true,
             grouped_relations: true,
+            derived_times: true,
             join_paths: true,
             // The sample's size is its own `n ROWS`.
             sample_rows: false,

@@ -33,6 +33,7 @@ fn relation(parts: &[&str]) -> Relation {
         found: false,
         group: None,
         mask: None,
+        derived_time: None,
         source: parts.iter().map(|p| (*p).to_owned()).collect(),
     }
 }
@@ -195,6 +196,7 @@ impl SqlDialect for Plain {
             reads_nan_as_missing: false,
             derived_relations: false,
             grouped_relations: false,
+            derived_times: false,
             join_paths: false,
             neighbor_lookback: false,
             keys_optional: false,
@@ -695,5 +697,92 @@ fn every_dialect_builds_and_draws_a_table_of_values_in_one_statement() {
         filters: vec![],
         limit: None,
     };
+    assert!(plain(&scan).is_err());
+}
+
+/// `orders` timed by `YYYYMMDD` numbers of its own, and `items` timed
+/// through `orders` up to `days`.
+fn timed(parts: &[&str]) -> [Relation; 2] {
+    use sdm_contract::data::{DerivedTimeColumn, DerivedTimeStep, TimeReading};
+    let mut orders = relation(parts);
+    orders.derived_time = Some(Box::new(DerivedTimeColumn {
+        column: "__kumo_time".into(),
+        steps: Vec::new(),
+        read: "date_id".into(),
+        reading: TimeReading::Yyyymmdd,
+    }));
+    let mut items = relation(parts);
+    items.derived_time = Some(Box::new(DerivedTimeColumn {
+        column: "__kumo_time".into(),
+        steps: vec![
+            DerivedTimeStep {
+                link: "order_id".into(),
+                table: relation(parts),
+                key: "order_id".into(),
+            },
+            DerivedTimeStep {
+                link: "date_id".into(),
+                table: relation(parts),
+                key: "date_id".into(),
+            },
+        ],
+        read: "date".into(),
+        reading: TimeReading::Time,
+    }));
+    [orders, items]
+}
+
+#[test]
+fn every_dialect_reading_derived_times_reads_one_as_a_column_of_the_table() {
+    for name in ["duckdb", "postgres", "snowflake", "databricks"] {
+        let d = dialect(name);
+        assert!(d.capabilities().derived_times, "{name}");
+        let parts: &[&str] = match name {
+            "postgres" => &["public", "t"],
+            "snowflake" | "databricks" => &["db", "public", "t"],
+            _ => &["t"],
+        };
+        let [orders, items] = timed(parts);
+        for (table, parts) in [
+            (orders, &["BETWEEN 10101 AND 99991231", "CASE WHEN"][..]),
+            (items, &["LEFT JOIN", "GROUP BY", "MIN("][..]),
+        ] {
+            for request in [
+                DataRequest::Scan {
+                    table: table.clone(),
+                    columns: names(&["id", "__kumo_time"]),
+                    filters: vec![],
+                    limit: None,
+                },
+                DataRequest::TimeBounds {
+                    columns: vec![TableColumn {
+                        table: table.clone(),
+                        column: "__kumo_time".into(),
+                    }],
+                },
+            ] {
+                let text = &sql::plan(d, &request, &[], 0).unwrap().statements[0].text;
+                let alias = d.identifier("__kumo_d0");
+                let column = d.identifier("__kumo_time");
+                for part in parts
+                    .iter()
+                    .copied()
+                    .chain([&*format!("{alias}.*"), &*format!("AS {column}")])
+                {
+                    assert!(text.contains(part), "{name} lacks {part}: {text}");
+                }
+            }
+        }
+    }
+    // A dialect that reads no derived time refuses one by name.
+    let [orders, _] = timed(&["t"]);
+    assert!(!dialect("sqlite").capabilities().derived_times);
+    let scan = DataRequest::Scan {
+        table: orders,
+        columns: names(&["id"]),
+        filters: vec![],
+        limit: None,
+    };
+    assert!(sql::plan(dialect("sqlite"), &scan, &[], 0).is_err());
     assert!(plain(&scan).is_err());
 }

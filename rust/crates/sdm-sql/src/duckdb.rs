@@ -291,6 +291,14 @@ fn unquoted(expression: &str) -> String {
 }
 
 impl SqlDialect for Duckdb {
+    fn whole_div(&self, a: &str, b: &str) -> String {
+        format!("({a} // {b})")
+    }
+
+    fn month_days(&self, date: &str) -> String {
+        format!("day(last_day({date}))")
+    }
+
     fn derived(&self, _request: &DataRequest, relation: &Relation, source: &str) -> Option<String> {
         Some(self.projected(relation, source))
     }
@@ -307,6 +315,7 @@ impl SqlDialect for Duckdb {
             samples_by_key_dtype: false,
             derived_relations: true,
             grouped_relations: true,
+            derived_times: true,
             join_paths: true,
             neighbor_lookback: false,
             keys_optional: false,

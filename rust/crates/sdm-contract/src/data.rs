@@ -278,6 +278,55 @@ pub struct Relation {
     /// [`ProviderCapabilities::grouped_relations`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mask: Option<Box<Masked>>,
+    /// The relation holds one more column, the table's time as the core
+    /// derives it (`sdm_schema::derive`): read through links, or from
+    /// whole numbers written `YYYYMMDD`. Asked only of a provider
+    /// declaring [`ProviderCapabilities::derived_times`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_time: Option<Box<DerivedTimeColumn>>,
+}
+
+/// A relation's derived time column ([`Relation::derived_time`]): `column`,
+/// after the relation's own columns, holds the value of `read` on the row
+/// `steps` lead to, read as `reading` says; null where a link is null or
+/// names no row.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct DerivedTimeColumn {
+    pub column: String,
+    /// Each link up, in order: none where `read` is the relation's own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<DerivedTimeStep>,
+    pub read: String,
+    pub reading: TimeReading,
+}
+
+/// One link up a derived time's path: the column `link` of the rows so far
+/// names the row of `table` whose `key` equals it.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct DerivedTimeStep {
+    pub link: String,
+    pub table: Relation,
+    pub key: String,
+}
+
+/// How a derived time's values are read as times.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeReading {
+    /// A timestamp of no zone, or a date at its midnight.
+    Time,
+    /// A whole number written `YYYYMMDD` as the midnight of that date;
+    /// null where it names no date: a year outside 1 to 9999, a month
+    /// outside 1 to 12, or a day its month does not have.
+    Yyyymmdd,
 }
 
 /// A relation grouping rows by value ([`Relation::group`]): one row per
@@ -434,6 +483,7 @@ impl Relation {
             found: false,
             group: None,
             mask: None,
+            derived_time: None,
         }
     }
 
@@ -456,16 +506,22 @@ impl Relation {
         Relation {
             group: None,
             mask: None,
+            derived_time: None,
             ..self.clone()
         }
     }
 
-    /// The source's relations a grouped relation reads, each side's.
+    /// The source's relations a relation reads besides its own: a grouped
+    /// relation's sides, and the tables a derived time is read through.
     pub fn nested_mut(&mut self) -> Vec<&mut Relation> {
-        match &mut self.group {
+        let mut nested: Vec<&mut Relation> = match &mut self.group {
             Some(group) => group.sides.iter_mut().map(|side| &mut side.table).collect(),
             None => Vec::new(),
+        };
+        if let Some(time) = &mut self.derived_time {
+            nested.extend(time.steps.iter_mut().map(|step| &mut step.table));
         }
+        nested
     }
 
     /// Whether the relation is the core's own: grouped or masked, which
@@ -1729,6 +1785,12 @@ pub struct ProviderCapabilities {
     /// step at a time.
     #[serde(default, skip_serializing_if = "is_false")]
     pub join_paths: bool,
+    /// The provider reads the core's derived time columns
+    /// ([`Relation::derived_time`]): the built-in SQL kit's, which no
+    /// host's mapping of a source's capabilities declares. Left out,
+    /// `false`: the core computes such a time on the rows it reads.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub derived_times: bool,
     /// The provider sizes an entity sample by the table's rows, as the
     /// reference's warehouse samplers do (a sampled percentage of the
     /// rows): the core counts each sampled table's rows first and names

@@ -267,6 +267,7 @@ pub fn answer(
             found: false,
             group: None,
             mask: None,
+            derived_time: None,
         }),
     }
 }

@@ -97,6 +97,18 @@ const TMP: &str = "TMP";
 pub(crate) struct Databricks;
 
 impl SqlDialect for Databricks {
+    fn whole_div(&self, a: &str, b: &str) -> String {
+        format!("({a} DIV {b})")
+    }
+
+    fn plus_days(&self, date: &str, days: &str) -> String {
+        format!("date_add({date}, {days})")
+    }
+
+    fn month_days(&self, date: &str) -> String {
+        format!("day(last_day({date}))")
+    }
+
     fn name(&self) -> &'static str {
         NAME
     }
@@ -153,6 +165,7 @@ impl SqlDialect for Databricks {
             fallback: None,
             derived_relations: true,
             grouped_relations: true,
+            derived_times: true,
             join_paths: true,
             sample_rows: true,
             neighbor_lookback: true,

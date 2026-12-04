@@ -50,6 +50,7 @@ where
             reads_nan_as_missing: false,
             derived_relations: false,
             grouped_relations: false,
+            derived_times: false,
             join_paths: false,
             neighbor_lookback: false,
             keys_optional: false,

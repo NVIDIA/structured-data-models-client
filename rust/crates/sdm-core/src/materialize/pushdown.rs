@@ -674,6 +674,7 @@ mod tests {
                 found: false,
                 group: None,
                 mask: None,
+                derived_time: None,
                 source: vec![name.into()],
             },
             columns: columns
