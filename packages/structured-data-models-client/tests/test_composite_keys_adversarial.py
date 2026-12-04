@@ -35,6 +35,7 @@ from typing import Any, NamedTuple
 import duckdb
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 from composite_backends import (
     BY_NAME,
@@ -482,7 +483,7 @@ def opened(
         given = {'time_columns': world.times} if declared else world.given()
     expectation = duckdb.connect()
     for name, held_table in world.tables.items():
-        expectation.register(name, held_table)
+        expectation.register(name, _signless_zeros(held_table))
     with backend.open(world, declared, scratch) as db:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter('always')
@@ -625,6 +626,17 @@ def assert_labels(
         labels.entity.map(_plain)
     )
     assert not missing, f'never asked: {sorted(missing, key=str)}'
+
+
+def _signless_zeros(table: pa.Table) -> pa.Table:
+    """`table` with each float -0.0 written as 0.0. SQL calls them equal,
+    but DuckDB 1.5's hash join does not meet them, so the expectation's
+    joins would differ by DuckDB version."""
+    for i, field in enumerate(table.schema):
+        if pa.types.is_floating(field.type):
+            column = pc.add(table.column(i), pa.scalar(0.0, field.type))
+            table = table.set_column(i, field, column)
+    return table
 
 
 def _plain(value: Any) -> Any:
