@@ -3,16 +3,199 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
-  "code": "INVALID_REQUEST",
-  "one_of": [
-   "can only operate on integers and floats",
-   "categorical columns are not supported",
-   "ID columns are not supported",
-   "not intended to operate on foreign keys and ID-type columns",
-   "which cannot be predicted"
+  "labels": [
+   {
+    "2023-12-02": [
+     [
+      {
+       "type": "str",
+       "value": "125a6bcc-a732-ecc2-0000-000000000004"
+      },
+      {
+       "type": "str",
+       "value": "False"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "1d9fa04d-a535-88e3-0000-000000000003"
+      },
+      {
+       "type": "str",
+       "value": "False"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "21481804-326d-cdf3-0000-000000000002"
+      },
+      {
+       "type": "str",
+       "value": "False"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "25787f5e-5451-e541-0000-000000000000"
+      },
+      {
+       "type": "str",
+       "value": "False"
+      }
+     ]
+    ],
+    "2024-01-01": [
+     [
+      {
+       "type": "str",
+       "value": "125a6bcc-a732-ecc2-0000-000000000004"
+      },
+      {
+       "type": "str",
+       "value": "False"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "1d9fa04d-a535-88e3-0000-000000000003"
+      },
+      {
+       "type": "str",
+       "value": "True"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "21481804-326d-cdf3-0000-000000000002"
+      },
+      {
+       "type": "str",
+       "value": "False"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "25787f5e-5451-e541-0000-000000000000"
+      },
+      {
+       "type": "str",
+       "value": "False"
+      }
+     ]
+    ],
+    "2024-01-31": [
+     [
+      {
+       "type": "str",
+       "value": "125a6bcc-a732-ecc2-0000-000000000004"
+      },
+      {
+       "type": "str",
+       "value": "True"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "1d9fa04d-a535-88e3-0000-000000000003"
+      },
+      {
+       "type": "str",
+       "value": "True"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "21481804-326d-cdf3-0000-000000000002"
+      },
+      {
+       "type": "str",
+       "value": "True"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "25787f5e-5451-e541-0000-000000000000"
+      },
+      {
+       "type": "str",
+       "value": "False"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "2ee79b00-f352-ba38-0000-000000000001"
+      },
+      {
+       "type": "str",
+       "value": "False"
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "str",
+       "value": "125a6bcc-a732-ecc2-0000-000000000004"
+      },
+      {
+       "type": "str",
+       "value": "False"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "1d9fa04d-a535-88e3-0000-000000000003"
+      },
+      {
+       "type": "str",
+       "value": "False"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "21481804-326d-cdf3-0000-000000000002"
+      },
+      {
+       "type": "str",
+       "value": "False"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "25787f5e-5451-e541-0000-000000000000"
+      },
+      {
+       "type": "str",
+       "value": "False"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "2ee79b00-f352-ba38-0000-000000000001"
+      },
+      {
+       "type": "str",
+       "value": "False"
+      }
+     ]
+    ]
+   }
   ],
-  "refusal": "aggregate",
-  "says": []
+  "task": "multiclass_classification"
  },
  "indices": [
   {

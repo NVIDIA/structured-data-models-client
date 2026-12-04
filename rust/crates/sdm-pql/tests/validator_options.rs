@@ -173,7 +173,11 @@ fn expected(kind: &str, training: bool, arrays: bool) -> Vec<Diagnostic> {
     }
     assert!(matches!(kind, "timestamps" | "timestamps-ranked"));
     if !arrays {
-        return if !training {
+        // A ranking is answered one candidate at a time, whatever column it
+        // lists (`aggregation-types.md`).
+        return if !training && kind == "timestamps-ranked" {
+            vec![]
+        } else if !training {
             vec![("PQL_MODEL_NO_MULTILABEL", None)]
         } else if kind == "timestamps" {
             vec![("PQL_TASK_PROBLEM_TYPE_REQUIRED", Some((63, 63)))]

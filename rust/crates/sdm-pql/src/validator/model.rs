@@ -105,8 +105,13 @@ impl ModelValidator<'_> {
         if ast::aggr(&target) == Some(AggregationType::ListDistinct) {
             let (_, target_is_fkey) = ast::get_target_column_name(&target)
                 .map_or((false, false), |aggregated| self.is_key_col(&aggregated));
+            // A ranking is answered one candidate at a time by the client, a
+            // yes or no each, whatever column it lists (`aggregation-types.md`).
+            let ranked = query.problem_type == Some(ProblemType::Rank);
             if query.problem_type == Some(ProblemType::Classify)
-                || (ast::stype(&target) == Some(Stype::Multicategorical) && !target_is_fkey)
+                || (ast::stype(&target) == Some(Stype::Multicategorical)
+                    && !target_is_fkey
+                    && !ranked)
             {
                 if !self.permits.multilabel {
                     response.errors.push(ValidationError::new(
@@ -314,23 +319,26 @@ impl ModelValidator<'_> {
         if let Some(aggr) = ast::aggr(node) {
             let target = ast::target(node).expect("an aggregation has a target");
             let numerical = ast::dtype(&target).is_some_and(|d| d.is_numerical());
-            // A distinct count, a first and a last read any column a model
-            // predicts, a number or not: a category or an ID too (owner, 1
-            // Dec). A distinct count is a count whatever its column holds,
-            // so it reads free text and a time as well; a first or a last
-            // of either is a value no model predicts.
+            // What a target asks is predicted, so a value it returns must be
+            // one a model predicts: a number, a category or an ID. A count
+            // is a number whatever its column holds. Inside a condition the
+            // client computes the aggregation and nothing is predicted, so
+            // every column it can read is allowed (`aggregation-types.md`).
             let stype = ast::stype(&target);
             let predicted = matches!(
                 stype,
                 Some(Stype::Numerical | Stype::Categorical | Stype::Id)
             );
-            let any_predicted = match aggr {
-                AggregationType::CountDistinct => {
-                    predicted || matches!(stype, Some(Stype::Text | Stype::Timestamp))
-                }
-                AggregationType::First | AggregationType::Last => predicted,
-                _ => false,
-            };
+            let in_target = permit_list_distinct && !nested_aggr;
+            let any_predicted = !in_target
+                || match aggr {
+                    AggregationType::Count | AggregationType::CountDistinct => true,
+                    AggregationType::First
+                    | AggregationType::Last
+                    | AggregationType::Min
+                    | AggregationType::Max => predicted,
+                    _ => false,
+                };
             if !numerical
                 && aggr != AggregationType::ListDistinct
                 && !any_predicted

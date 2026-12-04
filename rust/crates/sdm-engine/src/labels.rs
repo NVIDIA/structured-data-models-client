@@ -82,6 +82,17 @@ impl Values {
     }
 }
 
+/// Which one row of a window an aggregation that returns a value picks:
+/// by time (`FIRST`, `LAST`) or by value (`MIN`, `MAX` of a column that is
+/// not numerical, which no sum reads).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Pick {
+    First,
+    Last,
+    Min,
+    Max,
+}
+
 /// An aggregation the executor computes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Aggregation {
@@ -406,18 +417,19 @@ impl Groups {
         &self.order[from + low..from + high.max(low)]
     }
 
-    /// For each example, the row of its window in `bounds` at the earliest
-    /// time (`latest` false, `FIRST`) or the latest (`LAST`) among those
-    /// `taken` keeps; of several rows at that time, the one whose `rank`
-    /// is least for the earliest and greatest for the latest, so the
-    /// choice is the data's, never the order rows were read in. None where
-    /// the window keeps no row.
+    /// For each example, the row of its window in `bounds` that `pick`
+    /// picks among those `taken` keeps: the earliest (`FIRST`) or latest
+    /// (`LAST`) in time, of several at that time the one whose `rank` is
+    /// least for the earliest and greatest for the latest; or the least
+    /// (`MIN`) or greatest (`MAX`) `rank`, a value's place in the column's
+    /// order. So the choice is the data's, never the order rows were read
+    /// in. None where the window keeps no row.
     pub fn edges(
         &self,
         bounds: Bounds<'_>,
         taken: &[bool],
         rank: &[u32],
-        latest: bool,
+        pick: Pick,
     ) -> Result<Vec<Option<usize>>, CoreError> {
         self.aligned(bounds)?;
         if taken.len() != self.rows || rank.len() != self.rows {
@@ -437,10 +449,11 @@ impl Groups {
             let kept = (low..high.max(low))
                 .map(|at| (times[at], self.order[from + at] as usize))
                 .filter(|&(_, row)| taken[row]);
-            let picked = if latest {
-                kept.max_by_key(|&(time, row)| (time, rank[row], row))
-            } else {
-                kept.min_by_key(|&(time, row)| (time, rank[row], row))
+            let picked = match pick {
+                Pick::First => kept.min_by_key(|&(time, row)| (time, rank[row], row)),
+                Pick::Last => kept.max_by_key(|&(time, row)| (time, rank[row], row)),
+                Pick::Min => kept.min_by_key(|&(_, row)| rank[row]),
+                Pick::Max => kept.max_by_key(|&(_, row)| rank[row]),
             };
             out.push(picked.map(|(_, row)| row));
         }
@@ -2454,15 +2467,35 @@ mod tests {
             starts: Some(&[10, 0, 0]),
             ends: &[20, 40, 40],
         };
-        let first = groups.edges(bounds, &taken, &rank, false).unwrap();
-        let last = groups.edges(bounds, &taken, &rank, true).unwrap();
+        let first = groups.edges(bounds, &taken, &rank, Pick::First).unwrap();
+        let last = groups.edges(bounds, &taken, &rank, Pick::Last).unwrap();
         assert_eq!(first, vec![Some(2), Some(0), None]);
         assert_eq!(last, vec![Some(1), Some(4), None]);
         // A row the filter drops is never an edge.
         let taken = [false, true, true, true, false];
-        let first = groups.edges(bounds, &taken, &rank, false).unwrap();
-        let last = groups.edges(bounds, &taken, &rank, true).unwrap();
+        let first = groups.edges(bounds, &taken, &rank, Pick::First).unwrap();
+        let last = groups.edges(bounds, &taken, &rank, Pick::Last).unwrap();
         assert_eq!(first, vec![Some(2), Some(2), None]);
         assert_eq!(last, vec![Some(1), Some(3), None]);
+    }
+
+    /// `MIN` and `MAX` of a value that is not a number take the row whose
+    /// value is least and greatest, whatever its time.
+    #[test]
+    fn min_and_max_pick_by_value_not_by_time() {
+        let times = [10, 20, 20, 30, 40];
+        let groups =
+            Groups::new(&times, &[0; 5], &[vec![0]], &[Some(0), Some(0), None], 1).unwrap();
+        // Row 3 holds the least value, row 0 the greatest.
+        let rank = [4, 2, 1, 0, 3];
+        let taken = [true; 5];
+        let bounds = Bounds {
+            starts: Some(&[10, 0, 0]),
+            ends: &[20, 40, 40],
+        };
+        let min = groups.edges(bounds, &taken, &rank, Pick::Min).unwrap();
+        let max = groups.edges(bounds, &taken, &rank, Pick::Max).unwrap();
+        assert_eq!(min, vec![Some(2), Some(3), None]);
+        assert_eq!(max, vec![Some(1), Some(0), None]);
     }
 }

@@ -167,26 +167,25 @@ def test_a_ranking_over_filtered_rows_keeps_the_filter_in_each_question():
         assert '(buys.channel="web")AND' in query, part.query
 
 
-def test_ranking_a_column_that_points_nowhere_never_reaches_the_rewrite():
-    """`buys.channel` is a label, not a relationship.
-
-    The rewrite would turn it into a question about which rows an entity
-    reaches, which is a different question with a different answer. Nothing
-    guards this here because the query language refuses it first, and says
-    what to do instead, so the test pins that the refusal is the one that
-    arrives, not that the rewrite declines it.
-    """
-    with pytest.raises(StructuredDataError, match='foreign key column'):
-        PredictiveQuery(
-            'PREDICT LIST_DISTINCT(buys.channel, 0, 30, days) RANK TOP 2 '
-            'FOR EACH users.uid',
-            shop(),
-        ).materialize(indices=[1, 2, 3], candidates=['web', 'app'])
+def test_ranking_a_column_that_points_nowhere_asks_each_value():
+    """`buys.channel` is a value, not a relationship: ranking it asks, for
+    each candidate, whether some buy in the window has that channel, which
+    is what its distinct list holds (`aggregation-types.md`)."""
+    parts = parts_of_query(
+        'PREDICT LIST_DISTINCT(buys.channel, 0, 30, days) RANK TOP 2 '
+        'FOR EACH users.uid',
+        indices=[1, 2, 3],
+        candidates=['web', 'app'],
+    )
+    written = [(part.query or '').replace(' ', '') for part in parts]
+    assert 'buys.channel="web"' in written[0]
+    assert 'buys.channel="app"' in written[1]
 
 
-@pytest.mark.parametrize('column', ['buys.channel', 'buys.bid', 'buys.uid'])
-def test_only_a_link_into_another_table_is_ever_rewritten(column):
-    """Every non-link shape is refused before a part is ever written."""
+@pytest.mark.parametrize('column', ['buys.bid', 'buys.uid'])
+def test_a_key_of_the_ranked_table_is_never_rewritten(column):
+    """The ranked table's own key and its link to the entity are refused
+    before a part is ever written."""
     with pytest.raises(StructuredDataError):
         PredictiveQuery(
             f'PREDICT LIST_DISTINCT({column}, 0, 30, days) RANK TOP 2 '

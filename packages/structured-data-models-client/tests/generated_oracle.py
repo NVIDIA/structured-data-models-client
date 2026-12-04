@@ -457,12 +457,16 @@ def answer(case: Any) -> Answer:
             )
     if target == 'past':
         raise NoAnswer('past', 'the window ends at the prediction time')
-    # Numbers declared categorical are still numbers: their sum, mean and
-    # extremes are answered as a regression (Q7, owner, 2 Dec).
+    # Numbers declared categorical are still numbers: their sum and mean
+    # are answered as a regression (Q7, owner, 2 Dec).
     numbers = question.dtype in ('int', 'float', 'decimal')
-    if target in ('SUM', 'AVG', 'MIN', 'MAX') and not (
+    if target in ('SUM', 'AVG') and not (
         stype == 'numerical' or (stype == 'categorical' and numbers)
     ):
+        raise NoAnswer('aggregate', f'{target} of a {stype} column')
+    # The least and greatest value of any column a model predicts: a number,
+    # a category or an ID (`aggregation-types.md`).
+    if target in ('MIN', 'MAX') and stype not in PREDICTABLE:
         raise NoAnswer('aggregate', f'{target} of a {stype} column')
     # A distinct count is a count whatever its column holds.
     if target in ('FIRST', 'LAST', 'static') and (stype not in PREDICTABLE):
@@ -594,6 +598,16 @@ def task_of(question: Any) -> str:
         return (
             'regression'
             if question.stype == 'numerical'
+            else 'multiclass_classification'
+        )
+    if target in ('MIN', 'MAX'):
+        # A number's extreme is a number, unless the number is an ID; a
+        # value that is not a number is one of its classes.
+        numbers = question.dtype in ('int', 'float', 'decimal')
+        return (
+            'regression'
+            if question.stype == 'numerical'
+            or (numbers and question.stype == 'categorical')
             else 'multiclass_classification'
         )
     return 'regression'
@@ -741,6 +755,17 @@ def label(case: Any, found: Answer, entity: Any, anchor: pd.Timestamp) -> Any:
             value = float(
                 sum((_exact(v) for v in column), Decimal(0)) / len(column)
             )
+        elif aggregation in ('MIN', 'MAX') and question.dtype not in (
+            'int',
+            'float',
+            'decimal',
+        ):
+            # A value of a column that is not a number: the least or
+            # greatest in the column's own order (text by its bytes).
+            pick = min if aggregation == 'MIN' else max
+            return _static_label(
+                question, pick((_plain(v) for v in column), key=_order)
+            )
         elif aggregation == 'MIN':
             value = float(min(_exact(v) for v in column))
         elif aggregation == 'MAX':
@@ -756,6 +781,11 @@ def label(case: Any, found: Answer, entity: Any, anchor: pd.Timestamp) -> Any:
     if question.target == 'binary':
         return bool(value is not None and value > question.threshold)
     return value
+
+
+def _order(value: Any) -> Any:
+    """A value's place in its column's order: text by its UTF-8 bytes."""
+    return value.encode() if isinstance(value, str) else value
 
 
 def _exact(value: Any) -> Decimal:

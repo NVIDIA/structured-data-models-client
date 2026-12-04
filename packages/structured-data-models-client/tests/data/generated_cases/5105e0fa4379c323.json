@@ -3,16 +3,33 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
-  "code": "INVALID_REQUEST",
-  "one_of": [
-   "can only operate on integers and floats",
-   "categorical columns are not supported",
-   "ID columns are not supported",
-   "not intended to operate on foreign keys and ID-type columns",
-   "which cannot be predicted"
+  "labels": [
+   {
+    "2024-03-01": [
+     [
+      {
+       "type": "str",
+       "value": "Lyon"
+      },
+      {
+       "type": "float",
+       "value": 30.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "Paris"
+      },
+      {
+       "type": "float",
+       "value": -0.0
+      }
+     ]
+    ]
+   }
   ],
-  "refusal": "aggregate",
-  "says": []
+  "task": "multiclass_classification"
  },
  "indices": [
   {
@@ -53,7 +70,6 @@
    "returns_id"
   ]
  },
- "known": "MIN or MAX of numbers declared an ID is answered as a regression, as the reference answers it, not refused as the declaration says",
  "links": [
   [
    "facts",

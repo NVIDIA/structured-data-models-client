@@ -66,11 +66,6 @@ def as_stored(case: Case) -> Case:
     return replace(case, grown=grown)
 
 
-def _numbers(case: Case) -> bool:
-    """The column read holds numbers, as its source holds it."""
-    return case.question.dtype in ('int', 'float', 'decimal')
-
-
 def _refusal(case: Case) -> str | None:
     """The rule the oracle refuses `case` by, or None where it answers."""
     try:
@@ -108,16 +103,6 @@ KNOWN: list[Known] = [
         'owner decision D5 (open): a filter on a column many rows reached '
         'down a link hold is refused as before, not read as some row '
         'reached meeting it',
-    ),
-    Known(
-        lambda case: (
-            case.question.target in ('MIN', 'MAX')
-            and _numbers(case)
-            and case.question.stype == 'ID'
-        ),
-        'MIN or MAX of numbers declared an ID is answered as a regression, '
-        'as the reference answers it, not refused as the declaration says',
-        refused=lambda reason: reason == 'aggregate',
     ),
 ]
 

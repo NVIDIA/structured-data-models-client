@@ -166,14 +166,16 @@ def test_a_list_distinct_the_model_cannot_serve_is_refused():
     assert 'foreign key column' in message
 
 
-def test_the_same_query_ranked_is_refused_the_same_way():
+def test_the_same_query_ranked_asks_for_its_candidates():
+    """A ranking of a column that is not a key is answered one candidate
+    at a time (`aggregation-types.md`), so it needs the candidates."""
     message = refuse(
         'PREDICT LIST_DISTINCT(ratings.TAG, 0, 30, days) RANK TOP 5 '
         'FOR EACH users.USERID',
         graph(timed=True),
         KumoRelational(),
     )
-    assert 'multilabel' in message
+    assert 'candidates' in message
 
 
 def test_a_column_with_no_table_to_point_at_is_refused():

@@ -1,0 +1,180 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Which columns an aggregation takes (`aggregation-types.md`): a count of
+any column, `MIN` and `MAX` of a category, an ID or a time by value, any of
+them inside a condition, and a ranking of any column. One table of cases,
+each label checked against pandas on every source."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+import pyarrow as pa
+import pytest
+from composite_backends import Link, World
+from test_composite_keys_adversarial import ANCHOR, GIVEN, ask, on, opened
+
+DAY = pd.Timedelta(days=1)
+
+
+def world() -> World:
+    """Four customers with orders every 9 days around the anchor; text with
+    mixed case, so byte order ('B' < 'a') and a collation differ."""
+    rows = []
+    for i in range(48):
+        rows.append(
+            {
+                'oid': i,
+                'cid': i % 4,
+                't': ANCHOR + (i * 3 - 70) * DAY + pd.Timedelta(hours=5),
+                'cat': ['a', 'B', 'c'][(i // 4) % 3],
+                'note': None if i % 5 == 0 else f'n{i % 3}',
+                'code': 100 + (i * 7) % 11,
+                'ship': ANCHOR + (i * 3 - 66) * DAY,
+            }
+        )
+    orders = pa.Table.from_pylist(
+        rows,
+        schema=pa.schema(
+            [
+                ('oid', pa.int64()),
+                ('cid', pa.int64()),
+                ('t', pa.timestamp('us')),
+                ('cat', pa.string()),
+                ('note', pa.string()),
+                ('code', pa.int64()),
+                ('ship', pa.timestamp('us')),
+            ]
+        ),
+    )
+    customers = pa.table({'cid': pa.array(range(4), pa.int64())})
+    return World(
+        {'customers': customers, 'orders': orders},
+        {'customers': ('cid',), 'orders': ('oid',)},
+        [Link('orders', ('cid',), 'customers', ('cid',))],
+        {'orders': 't'},
+    )
+
+
+def present(values: pd.Series) -> int:
+    return int(values.notna().sum())
+
+
+def by_bytes(pick: Callable[[list[str]], str]) -> Callable[[pd.Series], Any]:
+    return lambda values: pick(sorted(values.dropna(), key=str.encode))
+
+
+# name, target, stype set on a column, task (or None: refused), fold of the
+# window's rows of the target column for the oracle.
+CASES: list[tuple[str, str, tuple[str, str] | None, str | None, Any]] = [
+    (
+        'count of text',
+        'COUNT(orders.note, 0, 30, days)',
+        None,
+        'regression',
+        ('note', present),
+    ),
+    (
+        'max of category',
+        'MAX(orders.cat, 0, 30, days)',
+        ('cat', 'categorical'),
+        'multiclass_classification',
+        ('cat', by_bytes(lambda v: v[-1])),
+    ),
+    (
+        'min of category',
+        'MIN(orders.cat, 0, 30, days)',
+        ('cat', 'categorical'),
+        'multiclass_classification',
+        ('cat', by_bytes(lambda v: v[0])),
+    ),
+    (
+        'max of an ID number',
+        'MAX(orders.code, 0, 30, days)',
+        ('code', 'ID'),
+        'multiclass_classification',
+        ('code', pd.Series.max),
+    ),
+    (
+        'min of a time is not predicted',
+        'MIN(orders.ship, 0, 30, days)',
+        None,
+        None,
+        None,
+    ),
+]
+
+
+@on(GIVEN)
+@pytest.mark.parametrize('case', CASES, ids=[c[0] for c in CASES])
+def test_each_aggregation_type(
+    case: tuple[Any, ...], route: tuple[str, str], tmp_path: Path
+) -> None:
+    _, target, stype, task, oracle = case
+    with opened(world(), route, tmp_path) as got:
+        if stype is not None:
+            got.schema['orders'][stype[0]].stype = stype[1]
+        answer = ask(
+            got,
+            f'PREDICT {target} FOR EACH customers.cid',
+            indices=[0, 1],
+        )
+        if task is None:
+            assert answer.error is not None
+            return
+        assert answer.error is None, answer.error
+        for payload in answer.request.payloads:
+            assert payload['task']['kind'] == task
+        orders = got.oracle('SELECT * FROM orders')
+        column, fold = oracle
+        for _, row in answer.labels().iterrows():
+            rows = orders[
+                (orders['cid'] == row['entity'])
+                & (orders['t'] > row['anchor'])
+                & (orders['t'] <= row['anchor'] + 30 * DAY)
+            ]
+            assert row['label'] == fold(rows[column]), (row, rows)
+
+
+@on(GIVEN)
+def test_min_and_max_of_any_column_inside_a_condition(
+    route: tuple[str, str], tmp_path: Path
+) -> None:
+    """In an entity filter nothing is predicted: `MAX` of a category, a
+    `COUNT` of text and `MIN` of a time each choose the examples."""
+    with opened(world(), route, tmp_path) as got:
+        for where in (
+            "MAX(orders.cat, -INF, 0, days) = 'c'",
+            'COUNT(orders.note, -INF, 0, days) > 3',
+            'MIN(orders.ship, -INF, 0, days) < 2024-01-01',
+        ):
+            answer = ask(
+                got,
+                'PREDICT COUNT(orders.*, 0, 30, days) '
+                f'FOR EACH customers.cid WHERE {where}',
+                indices=[0, 1],
+            )
+            assert answer.error is None, (where, answer.error)
+
+
+@on(GIVEN)
+def test_a_ranking_of_a_column_that_is_not_a_key(
+    route: tuple[str, str], tmp_path: Path
+) -> None:
+    """Asked one candidate at a time, a ranking of categories has an
+    answer, as one of keys has."""
+    with opened(world(), route, tmp_path) as got:
+        got.schema['orders']['cat'].stype = 'categorical'
+        answer = ask(
+            got,
+            'PREDICT LIST_DISTINCT(orders.cat, 0, 30, days) RANK TOP 2 '
+            'FOR EACH customers.cid',
+            indices=[0, 1],
+            candidates=['a', 'B', 'c'],
+        )
+        assert answer.error is None, answer.error

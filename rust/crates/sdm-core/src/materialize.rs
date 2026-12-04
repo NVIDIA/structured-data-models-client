@@ -96,7 +96,9 @@ use sdm_contract::ops::{
 use sdm_contract::ops::{ContextReport, ContextStop};
 use sdm_contract::ops::{Dtype, Stype};
 use sdm_contract::plan::{JoinPath, PathKey, Plan, Use};
-use sdm_contract::pql::{Aggregation, CheckedQuery, ConditionOp, NodeKind, PqlLiteral, PqlNode};
+use sdm_contract::pql::{
+    Aggregation, CheckedQuery, ConditionOp, NodeKind, NodeType, PqlLiteral, PqlNode,
+};
 use sdm_contract::{
     ColumnType, CoreError, CoreWarning, Detail, Field, HostFacts, Scalar, Sentence, Unit,
     WarningCode,
@@ -351,13 +353,13 @@ pub fn seed_scalar(seed: &Seed) -> Result<Scalar, CoreError> {
 /// A windowed aggregation of a table referring to the entity's.
 #[derive(Debug, Clone)]
 struct Windowed {
-    /// None for the explicit list-valued Shape::Links path, and for
-    /// `FIRST` and `LAST` ([`Windowed::latest`]).
+    /// None for the explicit list-valued Shape::Links path, and for an
+    /// aggregation that picks one row's value ([`Windowed::pick`]).
     aggregation: Option<labels::Aggregation>,
-    /// `FIRST` (false) or `LAST` (true): the value of the window's
-    /// earliest or latest row, a column of the examples
-    /// ([`Groups::edges`](labels::Groups::edges)).
-    latest: Option<bool>,
+    /// `FIRST`, `LAST`, and `MIN` and `MAX` of a column that is not
+    /// numerical: the value of the one row of the window it picks, a
+    /// column of the examples ([`Groups::edges`](labels::Groups::edges)).
+    pick: Option<labels::Pick>,
     /// The aggregated table, and its column; none for the table's `*`.
     table: String,
     /// The path its rows follow to the entity's table, as the query's
@@ -575,14 +577,19 @@ fn asked(query: &CheckedQuery, plan: &Plan) -> Result<Asked, CoreError> {
     let target = target_shape(&query.target, &entity.table, plan)?;
     let task = match &target {
         Shape::Condition { .. } | Shape::Not(_) | Shape::Both { .. } => Task::Binary,
-        // `FIRST` or `LAST` of a category or an ID is one of its values.
-        Shape::Aggregated(Windowed {
-            latest: Some(_), ..
-        }) => match query.target.stype {
+        // A picked value of a category or an ID is one of its values.
+        Shape::Aggregated(Windowed { pick: Some(_), .. }) => match query.target.stype {
             Some(Stype::Id | Stype::Categorical) => Task::Multiclass,
             Some(Stype::Numerical) => Task::Regression,
             _ => return Err(not_yet("target_stype")),
         },
+        // `MIN` or `MAX` of an ID stored as numbers is one of its values;
+        // of a category stored as numbers, still a number (Q7,
+        // `aggregation-types.md`).
+        Shape::Aggregated(Windowed {
+            aggregation: Some(labels::Aggregation::Min | labels::Aggregation::Max),
+            ..
+        }) if query.target.stype == Some(Stype::Id) => Task::Multiclass,
         Shape::Aggregated(_) | Shape::Links(_) => Task::Regression,
         Shape::Column(_) => match query.target.stype {
             Some(Stype::Id | Stype::Categorical) => Task::Multiclass,
@@ -811,15 +818,39 @@ fn shape(node: &PqlNode, entity_table: &str, plan: &Plan) -> Result<Shape, CoreE
             window,
             ..
         } => {
-            let (aggregation, latest) = match aggregation {
+            // `MIN` and `MAX` of a column that is not a number pick one
+            // row's value in the column's own order, as `FIRST` and `LAST`
+            // pick one by time (`aggregation-types.md`).
+            // Numbers keep the summed path, which a source may push down;
+            // the label's kind still follows the semantic type.
+            let column_dtype = match &target.kind {
+                NodeKind::Filter { target, .. } => target.dtype,
+                _ => target.dtype,
+            };
+            let numerical = matches!(
+                column_dtype,
+                Some(NodeType::Value(
+                    Dtype::Int
+                        | Dtype::Byte
+                        | Dtype::Int16
+                        | Dtype::Int32
+                        | Dtype::Int64
+                        | Dtype::Float
+                        | Dtype::Float32
+                        | Dtype::Float64
+                ))
+            );
+            let (aggregation, pick) = match aggregation {
                 Aggregation::Sum => (Some(labels::Aggregation::Sum), None),
                 Aggregation::Count => (Some(labels::Aggregation::Count), None),
                 Aggregation::Avg => (Some(labels::Aggregation::Avg), None),
-                Aggregation::Min => (Some(labels::Aggregation::Min), None),
-                Aggregation::Max => (Some(labels::Aggregation::Max), None),
+                Aggregation::Min if numerical => (Some(labels::Aggregation::Min), None),
+                Aggregation::Max if numerical => (Some(labels::Aggregation::Max), None),
+                Aggregation::Min => (None, Some(labels::Pick::Min)),
+                Aggregation::Max => (None, Some(labels::Pick::Max)),
                 Aggregation::CountDistinct => (Some(labels::Aggregation::CountDistinct), None),
-                Aggregation::First => (None, Some(false)),
-                Aggregation::Last => (None, Some(true)),
+                Aggregation::First => (None, Some(labels::Pick::First)),
+                Aggregation::Last => (None, Some(labels::Pick::Last)),
                 // List-valued targets use target_shape; a scalar operand
                 // cannot consume an entire set of related identifiers.
                 Aggregation::ListDistinct => return Err(not_yet("aggregation")),
@@ -863,7 +894,7 @@ fn shape(node: &PqlNode, entity_table: &str, plan: &Plan) -> Result<Shape, CoreE
                 };
                 return Ok(Shape::Aggregated(Windowed {
                     aggregation,
-                    latest,
+                    pick,
                     table: clock.counted.clone(),
                     path: planned(plan, &clock.counted, entity_table)?,
                     column,
@@ -875,7 +906,7 @@ fn shape(node: &PqlNode, entity_table: &str, plan: &Plan) -> Result<Shape, CoreE
             let path = planned(plan, &column.table, entity_table)?;
             Ok(Shape::Aggregated(Windowed {
                 aggregation,
-                latest,
+                pick,
                 table: column.table.clone(),
                 path,
                 column: (column.column != "*").then(|| column.column.clone()),
@@ -932,7 +963,7 @@ fn target_shape(node: &PqlNode, entity: &str, plan: &Plan) -> Result<Shape, Core
             };
             return Ok(Shape::Links(Windowed {
                 aggregation: None,
-                latest: None,
+                pick: None,
                 table: clock.counted.clone(),
                 path: planned(plan, &clock.counted, entity)?,
                 column: Some(read_up(plan, clock, &column.column)?),
@@ -944,7 +975,7 @@ fn target_shape(node: &PqlNode, entity: &str, plan: &Plan) -> Result<Shape, Core
         let path = planned(plan, &column.table, entity)?;
         return Ok(Shape::Links(Windowed {
             aggregation: None,
-            latest: None,
+            pick: None,
             table: column.table.clone(),
             path,
             column: Some(column.column.clone()),
@@ -1104,7 +1135,7 @@ fn scoped_shape(
         Scoped::Some(counted, met) => Shape::Condition {
             target: Box::new(Shape::Aggregated(Windowed {
                 aggregation: Some(labels::Aggregation::Count),
-                latest: None,
+                pick: None,
                 table: counted.clone(),
                 path: planned(plan, counted, entity_table)?,
                 column: None,
@@ -6382,7 +6413,7 @@ impl Labelling<'_> {
         let mut picked = BTreeMap::new();
         let mut links = None;
         for windowed in wanted {
-            if windowed.latest.is_some() {
+            if windowed.pick.is_some() {
                 picked.insert(
                     format!("{windowed:?}"),
                     edge_values(windowed, fetched, &self.examples.anchors, "anchor_time")?,
@@ -6453,7 +6484,7 @@ impl Labelling<'_> {
                     condition_column(array, self.entity_rows)?
                 })
             }
-            Shape::Aggregated(windowed) if windowed.latest.is_some() => {
+            Shape::Aggregated(windowed) if windowed.pick.is_some() => {
                 let picked = fetched
                     .get(&windowed.key())
                     .and_then(|folded| folded.picked.get(&format!("{windowed:?}")))
@@ -6508,7 +6539,7 @@ fn temporal_target(
 ) -> Result<labels::Target, CoreError> {
     let part = |inner: &Shape| temporal_target(inner, fetched, statics, anchors, examples, field);
     Ok(match shape {
-        Shape::Aggregated(windowed) if windowed.latest.is_some() => edge_target(
+        Shape::Aggregated(windowed) if windowed.pick.is_some() => edge_target(
             &edge_values(
                 windowed,
                 fetched
@@ -7195,6 +7226,17 @@ fn aggregate(
                     .collect(),
             )
         }
+        // A count of a column counts the rows holding a value, whatever
+        // the value's type (`aggregation-types.md`, rule 1).
+        (Some(column), Some(labels::Aggregation::Count)) => {
+            let array = named(&fetched.rows, column)?;
+            let present = condition_column(array, &(0..array.len()).collect::<Vec<_>>())?;
+            labels::Values::Int(
+                (0..array.len())
+                    .map(|row| column_present(&present, row).then_some(1))
+                    .collect(),
+            )
+        }
         (Some(column), _) => label_values(named(&fetched.rows, column)?)?,
         (None, _) => labels::Values::Ones(fetched.rows.num_rows()),
     };
@@ -7273,7 +7315,7 @@ fn edge_values(
         },
         &taken,
         &rank,
-        windowed.latest.unwrap_or(false),
+        windowed.pick.unwrap_or(labels::Pick::First),
     )?;
     let mut picked = edges;
     for &example in &fetched.unreached {
@@ -7807,7 +7849,7 @@ mod tests {
         Shape::Condition {
             target: Box::new(Shape::Aggregated(Windowed {
                 aggregation: Some(labels::Aggregation::Count),
-                latest: None,
+                pick: None,
                 table: "orders".to_owned(),
                 path: orders_to_users(),
                 column: None,
