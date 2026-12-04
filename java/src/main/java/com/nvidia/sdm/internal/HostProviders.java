@@ -147,7 +147,7 @@ public final class HostProviders {
 
     /**
      * Whether a request's JSON is one of the core's own requests (its join path totals) or names a
-     * grouped or masked relation, the core's own.
+     * grouped or masked relation or a derived time, the core's own.
      */
     @SuppressWarnings("unchecked")
     private static boolean namesTheCores(Object wire) {
@@ -158,7 +158,7 @@ public final class HostProviders {
         return true;
       }
       if (wire instanceof Map<?, ?> map) {
-        if (map.containsKey("group") || map.containsKey("mask")) {
+        if (map.containsKey("group") || map.containsKey("mask") || map.containsKey("derived_time")) {
           return true;
         }
         return map.values().stream().anyMatch(Adapter::namesTheCores);

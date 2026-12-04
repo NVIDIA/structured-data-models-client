@@ -66,8 +66,9 @@ def chosen(source: p.Source) -> tuple[dict[str, Any], HostProvider]:
             f'{type(declared).__name__}'
         )
     wire = capabilities(declared)
-    # The built-in SQL kit reads the core's grouped and masked relations and
-    # its join path totals, which no source's public capabilities declare.
+    # The built-in SQL kit reads the core's grouped and masked relations, its
+    # derived times and its join path totals, which no source's public
+    # capabilities declare.
     from sdm_client._rust.sql_kit import KitRun
 
     if isinstance(source, KitRun):
@@ -140,12 +141,12 @@ _CORES_REQUESTS = frozenset({'path_totals'})
 
 def _names_the_cores(wire: Any) -> bool:
     r"""Whether a request's JSON is one of the core's own requests or names
-    a grouped or masked relation, the core's own, which only the built-in
-    SQL kit reads."""
+    a grouped or masked relation or a derived time, the core's own, which
+    only the built-in SQL kit reads."""
     if isinstance(wire, Mapping) and wire.get('request') in _CORES_REQUESTS:
         return True
     if isinstance(wire, Mapping):
-        if 'group' in wire or 'mask' in wire:
+        if 'group' in wire or 'mask' in wire or 'derived_time' in wire:
             return True
         return any(_names_the_cores(value) for value in wire.values())
     if isinstance(wire, list):

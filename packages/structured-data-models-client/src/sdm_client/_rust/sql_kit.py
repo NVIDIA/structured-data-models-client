@@ -49,12 +49,12 @@ class KitRun(p.Source):
 
     def _cores_capabilities(self) -> dict[str, bool]:
         r"""What the kit declares that the public capabilities have no
-        place for: that it reads the core's grouped and masked relations,
-        and answers its join path totals."""
+        place for: that it reads the core's grouped and masked relations
+        and its derived times, and answers its join path totals."""
         declared = json.loads(self._kit.capabilities())
         return {
             name: True
-            for name in ('grouped_relations', 'join_paths')
+            for name in ('grouped_relations', 'derived_times', 'join_paths')
             if declared.get(name) is True
         }
 

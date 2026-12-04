@@ -15,9 +15,10 @@
 //! The described schema keeps the time column as the caller wrote it (a
 //! path resolved to its full spelling, [`resolve`]). The run's schema
 //! ([`operational`]) gives each such table one hidden column holding the
-//! time ([`names::derived_time`]), which the run computes from the rows
-//! and holds in memory, so no source is asked to filter on a column it
-//! does not hold.
+//! time ([`names::derived_time`]), which the run computes from the rows,
+//! so no source is asked to filter on a column it does not hold; a built-in
+//! SQL source computes it itself, as one more column of the table's
+//! relation (`sdm-core`'s `materialize::derived`).
 
 use sdm_contract::names;
 use sdm_contract::ops::{DescribedColumn, DescribedTable, Dtype, SourceDescription, Stype};

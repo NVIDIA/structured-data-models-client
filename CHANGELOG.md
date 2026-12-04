@@ -9,6 +9,12 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **A built-in SQL source computes a time read through a link or from `YYYYMMDD` numbers itself.**
+  DuckDB, Postgres, Snowflake and Databricks now read such a time as one more column of the table, the date its number names or the column its links lead to, joined in the source's own SQL, so a label's totals and windows are summed by the source as for a timestamp column of the table's own; the client no longer computes the time on the rows it reads there.
+  On 5 million orders in DuckDB, 10,000 context examples took 13 s timed by `YYYYMMDD` numbers or through a link, and now take about 6.5 s, as a timestamp column does.
+  A number naming no date is still no time, said as `TIME_VALUES_UNREAD`, now once for the table, counted over all its rows.
+  A time through a link whose key repeats reads the least of its times, and the row once.
+  SQLite, and a source of your own, compute the time on the rows read, as before; the labels are the same.
 - **A query for each value of a column reads an entity filter on another table's column.**
   `FOR EACH orders.item WHERE users.segment = 'a'` was refused (`PQL_JOIN_EVENT_COLUMN_IN_ENTITY_FILTER`): each value reaches many users, through its orders.
   It now holds for a value some of whose orders, up to the example's anchor time, belong to such a user, as `COUNT(orders.* WHERE users.segment = 'a', -INF, 0, days) > 0` does, read along the same links; the client warns with `FILTER_CHOSE_EXAMPLES` (`filter_read_as_count`), naming that count.

@@ -16,15 +16,22 @@
 //! Whole numbers bounded by a time are bounded as numbers too, where the
 //! source compares: `YYYYMMDD` orders as the dates it names, and a number
 //! naming no date, inside those bounds or not, is no time, dropped here.
+//! A source reading the core's derived times (the built-in SQL kit's)
+//! computes each it can write exactly itself ([`operational`]), and its
+//! table is read as any other.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt32Array};
 use arrow_schema::{Field, Schema, TimeUnit};
-use sdm_contract::data::{Bound, CompareOp, DataRequest, Filter, FilterKind};
-use sdm_contract::types::Unit;
-use sdm_contract::{CoreError, Scalar};
+use sdm_contract::data::{
+    Bound, CompareOp, DataRequest, DerivedTimeColumn, DerivedTimeStep, Filter, FilterKind,
+    TimeReading,
+};
+use sdm_contract::ops::SourceDescription;
+use sdm_contract::types::{ColumnType, Unit};
+use sdm_contract::{CoreError, CoreWarning, Detail, Scalar, Sentence};
 use sdm_engine::graph::{Graph, Table};
 use sdm_engine::time::Instant;
 use sdm_schema::derive::Derived;
@@ -245,6 +252,213 @@ fn day_number(bound: &Bound) -> Option<i64> {
     (1..=9_999)
         .contains(&day.year)
         .then(|| day.year * 10_000 + i64::from(day.month) * 100 + i64::from(day.day))
+}
+
+/// The run's schema, each table whose time is derived given its hidden
+/// time column ([`sdm_schema::derive::operational`]), and the derivations
+/// the run computes itself ([`register`]). A source reading the core's
+/// derived times (the built-in SQL kit's) reads each it can write exactly
+/// as one more column of the table's relation
+/// ([`sdm_contract::data::Relation::derived_time`]), so every read of the table, its labels'
+/// totals and windows included, is the source's, as a time column of the
+/// table's own would be: a timestamp of no zone or a date, read as it is,
+/// or whole numbers read as `YYYYMMDD` dates; through links of the
+/// key's kind. Any other is computed on the rows read, as on every other
+/// source.
+pub(crate) fn operational(
+    asker: &Asker,
+    description: &SourceDescription,
+) -> Result<(SourceDescription, Vec<Derived>), CoreError> {
+    let (mut run, derived) = sdm_schema::derive::operational(description);
+    if !asker.capabilities()?.derived_times {
+        return Ok((run, derived));
+    }
+    let mut computed = Vec::new();
+    for one in derived {
+        match in_source(&run, &one) {
+            Some((time, received)) => {
+                let table = run
+                    .tables
+                    .iter_mut()
+                    .find(|t| t.name == one.table)
+                    .ok_or_else(|| internal("a derived time's table is not the schema's"))?;
+                if let Some(column) = table.columns.iter_mut().find(|c| c.name == one.column) {
+                    column.received = received;
+                }
+                table.source.derived_time = Some(Box::new(time));
+            }
+            None => computed.push(one),
+        }
+    }
+    Ok((run, computed))
+}
+
+/// `derived` as the source reads it, and the type its column has there,
+/// where it can be written exactly: each link the kind of the key it names,
+/// and the value read a timestamp of no zone or a date, or whole numbers.
+fn in_source(
+    description: &SourceDescription,
+    derived: &Derived,
+) -> Option<(DerivedTimeColumn, ColumnType)> {
+    let column = |table: &str, name: &str| {
+        description
+            .tables
+            .iter()
+            .find(|t| t.name == table)
+            .and_then(|t| t.columns.iter().find(|c| c.name == name))
+    };
+    let mut at = derived.table.as_str();
+    let mut steps = Vec::with_capacity(derived.steps.len());
+    for step in &derived.steps {
+        let link = column(at, &step.link)?;
+        let key = column(&step.parent, &step.parent_column)?;
+        if !(link.received == key.received || whole(&link.received) && whole(&key.received)) {
+            return None;
+        }
+        let parent = description.tables.iter().find(|t| t.name == step.parent)?;
+        // A table whose own time is derived is read through as it stands.
+        let mut table = parent.source.clone();
+        table.derived_time = None;
+        steps.push(DerivedTimeStep {
+            link: step.link.clone(),
+            table,
+            key: step.parent_column.clone(),
+        });
+        at = &step.parent;
+    }
+    let read = column(at, &derived.read)?;
+    let (reading, received) = match &read.received {
+        ColumnType::Timestamp { zone: None, .. } | ColumnType::Date32 => {
+            (TimeReading::Time, read.received.clone())
+        }
+        received if whole(received) => (TimeReading::Yyyymmdd, ColumnType::Date32),
+        _ => return None,
+    };
+    Some((
+        DerivedTimeColumn {
+            column: derived.column.clone(),
+            steps,
+            read: derived.read.clone(),
+            reading,
+        },
+        received,
+    ))
+}
+
+/// Whether a column of `received` holds whole numbers: an integer, or a
+/// decimal of no fraction.
+fn whole(received: &ColumnType) -> bool {
+    matches!(
+        received,
+        ColumnType::Int8
+            | ColumnType::Int16
+            | ColumnType::Int32
+            | ColumnType::Int64
+            | ColumnType::Uint8
+            | ColumnType::Uint16
+            | ColumnType::Uint32
+            | ColumnType::Uint64
+            | ColumnType::Decimal128 { scale: 0, .. }
+            | ColumnType::Decimal256 { scale: 0, .. }
+    )
+}
+
+/// Warns, as a read computing the time does ([`Times::read`]), where whole
+/// numbers a source reads as a time of `graph`'s ([`operational`]) name no
+/// date, and are no time: how many such rows the table holding them has,
+/// of how many, and up to three of the numbers.
+pub(crate) async fn warn_unread(asker: &Asker, graph: &Graph) -> Result<(), CoreError> {
+    for table in &graph.tables {
+        let Some(time) = table.source.derived_time.as_deref() else {
+            continue;
+        };
+        if time.reading != TimeReading::Yyyymmdd {
+            continue;
+        }
+        let mut holder = time
+            .steps
+            .last()
+            .map_or_else(|| table.source.clone(), |step| step.table.clone());
+        holder.derived_time = None;
+        let mut numbers = holder.clone();
+        numbers.derived_time = Some(Box::new(DerivedTimeColumn {
+            column: time.column.clone(),
+            steps: Vec::new(),
+            read: time.read.clone(),
+            reading: TimeReading::Yyyymmdd,
+        }));
+        let unread_only = vec![
+            Filter::NotNull {
+                column: time.read.clone(),
+            },
+            Filter::IsNull {
+                column: time.column.clone(),
+            },
+        ];
+        let unread = super::row_count(
+            &crate::describe::ask(
+                asker,
+                DataRequest::CountRows {
+                    table: numbers.clone(),
+                    filters: unread_only.clone(),
+                },
+            )
+            .await?,
+        )?;
+        if unread == 0 {
+            continue;
+        }
+        let rows = super::row_count(
+            &crate::describe::ask(
+                asker,
+                DataRequest::CountRows {
+                    table: holder,
+                    filters: Vec::new(),
+                },
+            )
+            .await?,
+        )?;
+        let read = one_batch(
+            &crate::describe::ask(
+                asker,
+                DataRequest::Scan {
+                    table: numbers,
+                    columns: vec![time.read.clone()],
+                    filters: unread_only,
+                    limit: Some(3),
+                },
+            )
+            .await?,
+        )?;
+        let mut examples: Vec<Scalar> = Vec::new();
+        if read.num_columns() > 0 {
+            for row in 0..read.num_rows() {
+                let example = Scalar::Utf8(
+                    arrow_cast::display::array_value_to_string(read.column(0), row)
+                        .map_err(|_| internal("a whole number could not be shown"))?,
+                );
+                if !examples.contains(&example) {
+                    examples.push(example);
+                }
+            }
+        }
+        let count = |n: u64| Detail::Scalar(Scalar::UInt64(n));
+        asker.warn(CoreWarning {
+            fields: [
+                ("table".to_owned(), Detail::text(&table.name)),
+                ("column".to_owned(), Detail::text(&time.column)),
+                ("unread".to_owned(), count(unread)),
+                ("rows".to_owned(), count(rows)),
+                ("examples".to_owned(), Detail::List(examples)),
+            ]
+            .into(),
+            ..CoreWarning::new(
+                Sentence::TimeValuesUnread,
+                "a time column's values were read as no time and dropped",
+            )
+        });
+    }
+    Ok(())
 }
 
 /// Each table of `derived` read as the run reads it from here on

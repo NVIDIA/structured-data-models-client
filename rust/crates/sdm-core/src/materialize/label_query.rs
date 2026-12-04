@@ -155,7 +155,7 @@ pub(crate) async fn extract(
         inputs.description = folded.description;
     }
     let derived_times = if frames.is_none() {
-        let (operational, derived) = sdm_schema::derive::operational(&inputs.description);
+        let (operational, derived) = super::derived::operational(asker, &inputs.description)?;
         inputs.description = operational;
         derived
     } else {
@@ -273,6 +273,7 @@ pub(crate) async fn extract(
     times.frames = frames.clone();
     times.text_utc |= frames.is_some();
     super::derived::register(asker, &graph, &times, &derived_times)?;
+    super::derived::warn_unread(asker, &graph).await?;
     // The link the entity names, read through its member filter.
     if let Some(named) = &validated.link
         && let Some(masked) =

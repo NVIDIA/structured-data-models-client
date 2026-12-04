@@ -3657,7 +3657,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // computed and held once the run reads times (below); a frame graph's
     // tables were given it as the graph was prepared.
     let derived_times = if frames.is_none() {
-        let (operational, derived) = sdm_schema::derive::operational(&description);
+        let (operational, derived) = derived::operational(asker, &description)?;
         description = operational;
         derived
     } else {
@@ -3903,6 +3903,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     read_times.frames = frames.clone();
     read_times.text_utc |= frames.is_some();
     derived::register(asker, &graph, &read_times, &derived_times)?;
+    derived::warn_unread(asker, &graph).await?;
     // The link the entity names, read through its member filter: before
     // the tables of values, which read the same rows.
     if let Some(named) = &validated.link

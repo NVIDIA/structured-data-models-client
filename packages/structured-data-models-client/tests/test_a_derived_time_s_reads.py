@@ -16,12 +16,13 @@ from __future__ import annotations
 
 import re
 import warnings
+from pathlib import Path
 from typing import Any
 
 import duckdb
 import pyarrow as pa
 import pytest
-from generated_sources import arrow
+from generated_sources import arrow, opened
 from shop_on_three_sources import ANCHOR, KEYS, LINKS, tables
 from sql_source import Engine, SqlSource
 
@@ -154,8 +155,31 @@ def test_a_number_naming_no_date_inside_the_bounds_is_still_no_time() -> None:
     )
 
 
+def test_a_number_naming_no_date_is_said_on_every_source() -> None:
+    connection = shop()
+    connection.execute(
+        'UPDATE orders SET date_id = 20240230 WHERE order_id IN '
+        '(SELECT order_id FROM orders WHERE user_id = 1 LIMIT 3)'
+    )
+    for source in (Recording(connection, ()), DuckDBSource(connection)):
+        with warnings.catch_warnings(record=True) as said:
+            warnings.simplefilter('always')
+            schema = Schema.from_source(
+                source,
+                primary_keys=KEYS,
+                time_columns={'orders': 'date_id'},
+                relationships=LINKS,
+            )
+            PredictiveQuery(COUNT, schema).materialize(
+                indices=[1, 2], model=KumoRelational(), anchor_time=ANCHOR
+            )
+        unread = [w for w in said if 'TIME_VALUES_UNREAD' in str(w.message)]
+        assert unread, [str(w.message) for w in said]
+        assert '20240230' in str(unread[0].message)
+
+
 @pytest.mark.parametrize('time', ['date_id', 'date_id.date'])
-def test_duckdb_reads_no_table_whole_for_a_derived_time(time: str) -> None:
+def test_duckdb_computes_a_derived_time_itself(time: str) -> None:
     connection = shop()
     own = labels(DuckDBSource(shop()), 'at')
     connection.execute("CALL enable_logging('QueryLog')")
@@ -163,6 +187,17 @@ def test_duckdb_reads_no_table_whole_for_a_derived_time(time: str) -> None:
     got = labels(DuckDBSource(connection), time)
 
     assert got == own
+    logged = [
+        sql
+        for (sql,) in connection.execute(
+            "SELECT message FROM duckdb_logs WHERE type = 'QueryLog'"
+        ).fetchall()
+    ]
+    # The time is a column DuckDB computes as it reads `orders`, as a
+    # timestamp of the table's own would be read: the labels' totals are
+    # summed along the path by DuckDB, never from rows read here.
+    assert any('"__kumo_d0".*' in sql for sql in logged)
+    assert any('"__kumo_d0".*' in sql and 'GROUP BY' in sql for sql in logged)
     # A read of `orders` with no condition asks one column at most (its
     # time's, for the table's time bounds): every other read is by key.
     whole = [
@@ -173,6 +208,16 @@ def test_duckdb_reads_no_table_whole_for_a_derived_time(time: str) -> None:
         if re.search(r'FROM "orders"\s*$', sql.strip().rstrip(';'))
     ]
     assert all(sql.count('"') <= 4 for sql in whole), whole
+
+
+@pytest.mark.parametrize('time', ['date_id', 'date_id.date'])
+def test_postgres_computes_a_derived_time_itself(
+    time: str, tmp_path: Path
+) -> None:
+    # Postgres types a window's bounds by the table's own columns; a
+    # derived time is none of them, and its bounds are read as timestamps.
+    with opened('postgres', tables(), tmp_path) as source:
+        assert labels(source, time) == labels(source, 'at')
 
 
 @pytest.mark.parametrize('kind', ['DECIMAL(10, 0)', 'HUGEINT'])
@@ -200,13 +245,14 @@ def test_yyyymmdd_numbers_with_a_fraction_are_refused_by_name() -> None:
 
 
 @pytest.mark.parametrize('optional', ['draws', 'scan-only'])
-def test_an_entity_timed_by_its_key_is_drawn_in_memory_with_its_checks(
+def test_an_entity_timed_by_its_key_is_drawn_with_its_checks(
     optional: str,
 ) -> None:
     # `dates` is timed by its YYYYMMDD key. The filter counts rows in a
     # window, which a source drawing its own sample would be sent as a
     # check: the run draws this table itself, applies the check in memory,
-    # and says no condition went with the draw.
+    # and says no condition went with the draw. DuckDB computes such a time
+    # itself, as a column of the table's own, so it is sent the check.
     query = (
         'PREDICT COUNT(orders.*, 0, 7, days) FOR EACH dates.date_id '
         'WHERE COUNT(orders.*, -INF, 0, days) > 0'
@@ -220,5 +266,6 @@ def test_an_entity_timed_by_its_key_is_drawn_in_memory_with_its_checks(
         assert len(got)
         # Only days some order fell on are examples.
         assert {day for day, _, _ in got} <= ordered
+        in_source = isinstance(source, DuckDBSource)
         for part in request.context_report.parts:
-            assert part.filtered_at_source is False
+            assert part.filtered_at_source is in_source
