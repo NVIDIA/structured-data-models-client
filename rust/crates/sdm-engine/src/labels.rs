@@ -263,6 +263,126 @@ fn decimal_mean(values: impl Iterator<Item = i128>, n: usize, scale: i8) -> f32 
     exact_to_f32(negative, limbs, n as u64, scale)
 }
 
+/// The exact sum of float32 values, in units of 2**-149 (the smallest
+/// float32 step), held in six 64-bit limbs whose carries are settled at
+/// the end: no rounding happens until [`FloatSum::to_f32`], so the order
+/// of the values never changes the answer. Infinities are counted apart;
+/// NaN never reaches a sum (a NaN row has no value).
+#[derive(Clone, Copy, Default)]
+struct FloatSum {
+    limbs: [i128; 6],
+    positive_infinity: bool,
+    negative_infinity: bool,
+}
+
+impl FloatSum {
+    fn of(values: impl Iterator<Item = f32>) -> Self {
+        let mut sum = Self::default();
+        for value in values {
+            sum.add(value);
+        }
+        sum
+    }
+
+    fn add(&mut self, value: f32) {
+        if value.is_infinite() {
+            if value > 0.0 {
+                self.positive_infinity = true;
+            } else {
+                self.negative_infinity = true;
+            }
+            return;
+        }
+        let bits = value.to_bits();
+        let exponent = (bits >> 23) & 0xff;
+        let fraction = bits & 0x7f_ffff;
+        // value = mantissa * 2**(shift - 149)
+        let (mantissa, shift) = if exponent == 0 {
+            (fraction, 0)
+        } else {
+            (fraction | 0x80_0000, exponent - 1)
+        };
+        if mantissa == 0 {
+            return;
+        }
+        let piece = u128::from(mantissa) << (shift % 64);
+        let at = (shift / 64) as usize;
+        let (low, high) = ((piece as u64) as i128, (piece >> 64) as i128);
+        if value < 0.0 {
+            self.limbs[at] -= low;
+            self.limbs[at + 1] -= high;
+        } else {
+            self.limbs[at] += low;
+            self.limbs[at + 1] += high;
+        }
+    }
+
+    /// The sum over `divisor`, rounded once to the nearest float32 (ties to
+    /// even). Both infinities give NaN, one gives itself; an exact zero is
+    /// +0; a sum past float32's range is an infinity.
+    fn to_f32(self, divisor: u64) -> f32 {
+        match (self.positive_infinity, self.negative_infinity) {
+            (true, true) => return f32::NAN,
+            (true, false) => return f32::INFINITY,
+            (false, true) => return f32::NEG_INFINITY,
+            (false, false) => {}
+        }
+        // Settle the carries into a 384-bit two's complement number.
+        let mut words = [0_u64; 6];
+        let mut carry = 0_i128;
+        for (at, limb) in self.limbs.iter().enumerate() {
+            let total = limb + carry;
+            words[at] = total.rem_euclid(1 << 64) as u64;
+            carry = total.div_euclid(1 << 64);
+        }
+        let negative = carry < 0;
+        if negative {
+            let mut add = true;
+            for word in &mut words {
+                *word = !*word;
+                if add {
+                    let (sum, over) = word.overflowing_add(1);
+                    *word = sum;
+                    add = over;
+                }
+            }
+        }
+        // Long division by the divisor, most significant word first.
+        let divisor = divisor.max(1);
+        let mut quotient = [0_u64; 6];
+        let mut remainder = 0_u128;
+        for at in (0..6).rev() {
+            let current = (remainder << 64) | u128::from(words[at]);
+            quotient[at] = (current / u128::from(divisor)) as u64;
+            remainder = current % u128::from(divisor);
+        }
+        let bit = |at: u32| (quotient[(at / 64) as usize] >> (at % 64)) & 1 == 1;
+        let top = (0..384_u32).rev().find(|&at| bit(at));
+        // Keep 24 significant bits, never finer than 2**-149.
+        let keep = top.map_or(0, |top| top.saturating_sub(23));
+        let mut mantissa: u64 = (keep..keep + 25)
+            .filter(|&at| at < 384 && bit(at))
+            .map(|at| 1_u64 << (at - keep))
+            .sum();
+        // What is cut below `keep`, against half of one kept step.
+        let remainder = remainder as u64;
+        let (half, above_half) = if keep == 0 {
+            let twice = u128::from(remainder) * 2;
+            (twice == u128::from(divisor), twice > u128::from(divisor))
+        } else {
+            let guard = bit(keep - 1);
+            let sticky = remainder != 0 || (0..keep - 1).any(&bit);
+            (guard && !sticky, guard && sticky)
+        };
+        if above_half || (half && mantissa & 1 == 1) {
+            mantissa += 1;
+        }
+        let magnitude = mantissa as f64 * 2_f64.powi(keep as i32 - 149);
+        let value = magnitude as f32;
+        if negative { -value } else { value }
+    }
+}
+
 /// `aggregation` of `values` for each of `examples` examples: the rows of
 /// example `batch[row]` whose value is present and whose time is in its
 /// window ([`Bounds`]), in row order. A decimal's sum and average are
@@ -544,10 +664,9 @@ impl Groups {
 /// `aggregation` of `values`, one for each row of `groups`, for each of its
 /// examples: the rows of its window ([`Bounds`]) whose value is present and
 /// that `kept` keeps (every row where it is `None`), as `execute_filter`
-/// hands `execute_aggregation` only the rows whose condition holds. Each
-/// example's rows are taken in row order wherever the order can change
-/// the answer (a float's sum, an integer's mean), so the answer is the
-/// one a copy of each row for each example gives, bit for bit.
+/// hands `execute_aggregation` only the rows whose condition holds. No
+/// answer depends on the rows' order: sums and means are exact and rounded
+/// once ([`FloatSum`], [`decimal_sum`]).
 pub fn fold(
     aggregation: Aggregation,
     groups: &Groups,
@@ -560,14 +679,6 @@ pub fn fold(
         return Err(misaligned());
     }
     let examples = groups.examples();
-    // Whether the rows' order can change the answer: a float's sum, mean,
-    // or extreme (which of an equal -0 and +0 comes first), and an
-    // integer's mean, a float64 Kahan sum.
-    let ordered = match values {
-        Values::Float(_) => aggregation != Aggregation::Count,
-        Values::Int(_) => aggregation == Aggregation::Avg,
-        Values::Decimal { .. } | Values::Ones(_) => false,
-    };
     let mut out = Aggregated {
         values: vec![0_f32; examples],
         present: vec![false; examples],
@@ -583,9 +694,6 @@ pub fn fold(
                 .map(|&row| row as usize)
                 .filter(|&row| values.present(row) && kept.is_none_or(|k| k[row])),
         );
-        if ordered {
-            rows.sort_unstable();
-        }
         (out.values[example], out.present[example]) = of_rows(aggregation, values, &rows);
     }
     Ok(out)
@@ -626,11 +734,9 @@ fn of_rows(aggregation: Aggregation, values: &Values, rows: &[usize]) -> (f32, b
             Values::Ones(_) => f32::from(u8::from(!rows.is_empty())),
         },
         Aggregation::Sum => match values {
-            Values::Float(v) => kahan_f32(rows.iter().map(|&r| v[r].unwrap_or(0.0))).0,
-            Values::Int(v) => {
-                rows.iter()
-                    .fold(0_i64, |s, &r| s.wrapping_add(v[r].unwrap_or(0))) as f32
-            }
+            Values::Float(v) => FloatSum::of(rows.iter().map(|&r| v[r].unwrap_or(0.0))).to_f32(1),
+            // An integer's exact sum, rounded once: it never wraps.
+            Values::Int(v) => decimal_sum(rows.iter().map(|&r| i128::from(v[r].unwrap_or(0))), 0),
             Values::Ones(_) => rows.len() as i64 as f32,
             Values::Decimal {
                 values: v, scale, ..
@@ -638,13 +744,13 @@ fn of_rows(aggregation: Aggregation, values: &Values, rows: &[usize]) -> (f32, b
         },
         Aggregation::Avg => match values {
             Values::Float(v) => {
-                let (sum, n) = kahan_f32(rows.iter().map(|&r| v[r].unwrap_or(0.0)));
-                sum / (n as i64 as f32)
+                FloatSum::of(rows.iter().map(|&r| v[r].unwrap_or(0.0))).to_f32(rows.len() as u64)
             }
-            Values::Int(v) => {
-                let (sum, n) = kahan_f64(rows.iter().map(|&r| v[r].unwrap_or(0) as f64));
-                (sum / (n as i64 as f64)) as f32
-            }
+            Values::Int(v) => decimal_mean(
+                rows.iter().map(|&r| i128::from(v[r].unwrap_or(0))),
+                rows.len(),
+                0,
+            ),
             Values::Ones(_) => 1.0,
             // A decimal's mean, at its scale, whatever the total.
             Values::Decimal {
@@ -660,9 +766,16 @@ fn of_rows(aggregation: Aggregation, values: &Values, rows: &[usize]) -> (f32, b
                     } else {
                         f32::INFINITY
                     };
+                    // -0 counts as below +0, so the row order never
+                    // decides which of the two is picked.
                     for &r in rows {
                         let value = v[r].unwrap_or(0.0);
-                        if (max && value > best) || (!max && value < best) {
+                        let zeros = value == 0.0 && best == 0.0;
+                        let above = value > best
+                            || (zeros && best.is_sign_negative() && !value.is_sign_negative());
+                        let below = value < best
+                            || (zeros && !best.is_sign_negative() && value.is_sign_negative());
+                        if (max && above) || (!max && below) {
                             best = value;
                         }
                     }
@@ -685,40 +798,6 @@ fn of_rows(aggregation: Aggregation, values: &Values, rows: &[usize]) -> (f32, b
         }
     };
     (value, true)
-}
-
-/// The float32 Kahan sum of `values`, in order, and their count, as
-/// pandas' grouped sum and mean compute it: a compensation that turns NaN
-/// is reset to 0.
-fn kahan_f32(values: impl Iterator<Item = f32>) -> (f32, usize) {
-    let (mut sum, mut compensation, mut n) = (0_f32, 0_f32, 0_usize);
-    for value in values {
-        let y = value - compensation;
-        let t = sum + y;
-        compensation = (t - sum) - y;
-        if compensation.is_nan() {
-            compensation = 0.0;
-        }
-        sum = t;
-        n += 1;
-    }
-    (sum, n)
-}
-
-/// [`kahan_f32`] at float64, for an integer's mean.
-fn kahan_f64(values: impl Iterator<Item = f64>) -> (f64, usize) {
-    let (mut sum, mut compensation, mut n) = (0_f64, 0_f64, 0_usize);
-    for value in values {
-        let y = value - compensation;
-        let t = sum + y;
-        compensation = (t - sum) - y;
-        if compensation.is_nan() {
-            compensation = 0.0;
-        }
-        sum = t;
-        n += 1;
-    }
-    (sum, n)
 }
 
 /// A comparison a condition makes.
@@ -1824,23 +1903,117 @@ mod tests {
         assert_eq!(avg.values[1], 1.75);
     }
 
-    #[test]
-    fn kahan_s_compensation_keeps_what_a_plain_sum_loses() {
-        // A plain float32 sum of 1e8 and eight 1.0s stays 1e8; the
-        // compensated one is 1e8 + 8, as pandas sums it.
-        let mut v = vec![Some(1e8_f32)];
-        v.extend(std::iter::repeat_n(Some(1.0_f32), 8));
-        let n = v.len();
-        let out = aggregate(
-            Aggregation::Sum,
+    fn one(aggregation: Aggregation, values: Values) -> f32 {
+        let n = match &values {
+            Values::Float(v) => v.len(),
+            Values::Int(v) => v.len(),
+            _ => unreachable!(),
+        };
+        aggregate(
+            aggregation,
             1,
             &vec![0; n],
-            &Values::Float(v),
+            &values,
             &vec![Some(0); n],
             bounds(&[0]),
         )
-        .unwrap();
-        assert_eq!(out.values[0], 100_000_008.0);
+        .unwrap()
+        .values[0]
+    }
+
+    fn floats(values: &[f32]) -> Values {
+        Values::Float(values.iter().map(|&v| Some(v)).collect())
+    }
+
+    #[test]
+    fn a_float_sum_is_exact_and_rounded_once() {
+        // A plain float32 sum of 1e8 and eight 1.0s stays 1e8.
+        let mut v = vec![1e8_f32];
+        v.extend(std::iter::repeat_n(1.0_f32, 8));
+        assert_eq!(one(Aggregation::Sum, floats(&v)), 100_000_008.0);
+        // Large values that cancel leave the small one exactly.
+        for order in [[1e8, -1e8, 3.3], [3.3, 1e8, -1e8], [1e8, 3.3, -1e8]] {
+            assert_eq!(one(Aggregation::Sum, floats(&order)), 3.3_f32);
+        }
+    }
+
+    #[test]
+    fn a_float_sum_rounds_a_midpoint_to_even_and_past_it_up() {
+        // 2**24 + 1 lies halfway between two float32s: to the even one.
+        assert_eq!(
+            one(Aggregation::Sum, floats(&[16_777_216.0, 1.0])),
+            16_777_216.0
+        );
+        // A little more than halfway rounds up.
+        let past = floats(&[16_777_216.0, 1.0, 2_f32.powi(-20)]);
+        assert_eq!(one(Aggregation::Sum, past), 16_777_218.0);
+        // A mean rounds once: 4 / 3.
+        assert_eq!(
+            one(Aggregation::Avg, floats(&[1.0, 1.0, 2.0])),
+            4.0_f32 / 3.0
+        );
+        // The smallest steps add exactly.
+        let tiny = f32::from_bits(1);
+        assert_eq!(
+            one(Aggregation::Sum, floats(&[tiny, tiny])),
+            f32::from_bits(2)
+        );
+    }
+
+    #[test]
+    fn a_float_sum_is_the_same_in_any_row_order() {
+        let mut state = 7_u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            state
+        };
+        let values: Vec<f32> = (0..500)
+            .map(|_| {
+                let x = next();
+                let scale = 2_f32.powi((x % 60) as i32 - 30);
+                (((x >> 8) % 2_000_001) as f32 - 1_000_000.0) * scale
+            })
+            .collect();
+        let sum = one(Aggregation::Sum, floats(&values)).to_bits();
+        let mean = one(Aggregation::Avg, floats(&values)).to_bits();
+        let mut shuffled = values.clone();
+        for _ in 0..20 {
+            for at in (1..shuffled.len()).rev() {
+                let other = (next() % (at as u64 + 1)) as usize;
+                shuffled.swap(at, other);
+            }
+            assert_eq!(one(Aggregation::Sum, floats(&shuffled)).to_bits(), sum);
+            assert_eq!(one(Aggregation::Avg, floats(&shuffled)).to_bits(), mean);
+        }
+    }
+
+    #[test]
+    fn infinities_and_zeros_have_one_answer() {
+        let inf = f32::INFINITY;
+        assert!(one(Aggregation::Sum, floats(&[inf, 1.0])).is_infinite());
+        assert!(one(Aggregation::Sum, floats(&[inf, -inf])).is_nan());
+        assert_eq!(one(Aggregation::Sum, floats(&[f32::MAX, f32::MAX])), inf);
+        // -0 is below +0 for MIN and MAX in either order.
+        for order in [[-0.0_f32, 0.0], [0.0, -0.0]] {
+            assert!(one(Aggregation::Max, floats(&order)).is_sign_positive());
+            assert!(one(Aggregation::Min, floats(&order)).is_sign_negative());
+        }
+    }
+
+    #[test]
+    fn an_integer_sum_never_wraps_and_its_mean_is_exact() {
+        let big = Values::Int(vec![Some(i64::MAX), Some(i64::MAX)]);
+        assert_eq!(one(Aggregation::Sum, big), 1.844_674_4e19_f32);
+        let mean = Values::Int(vec![Some(i64::MAX), Some(i64::MAX), Some(-3)]);
+        let exact = (2.0 * i64::MAX as f64 - 3.0) / 3.0;
+        assert_eq!(one(Aggregation::Avg, mean), exact as f32);
+        let order = |v: Vec<i64>| Values::Int(v.into_iter().map(Some).collect());
+        assert_eq!(
+            one(Aggregation::Avg, order(vec![1, 2, 4])).to_bits(),
+            one(Aggregation::Avg, order(vec![4, 1, 2])).to_bits(),
+        );
     }
 
     #[test]
