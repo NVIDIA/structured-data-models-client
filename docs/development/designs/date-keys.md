@@ -14,12 +14,15 @@ So the key needs its own column, and the real column stays the time.
 ## Rule
 
 - A key of one date or timestamp column is allowed.
+- A key of one time-of-day column is refused: the same time repeats every day. It can still be one part of a key of several.
 - The key goes to the model as a hidden text column built by the shared codec, as a key of several columns does. The real column stays the time column.
 - A link to it is built the same way at both ends, so it matches by the exact value; a date and a midnight timestamp match.
 - When the client asks a source for rows by key, it turns the hidden values back into the real column's type, zone and unit.
 - A link from a column of another kind (text, a number) to a date key is refused by name.
 - Rows after the anchor are hidden as for any time column.
-- Predicting for each row of a date-keyed table (`FOR EACH balances.snapshot`) is not built yet: it is refused by name (rule `date_key_entity`, B44). This is a known gap, not a final rule: the query has an answer, and SQLite, which holds a date as text, already answers it. B44 maps the entity column to the folded key and turns folded values back into the column's type in the results.
+- Predicting for each row of a date-keyed table (`FOR EACH balances.snapshot`) is answered (B44).
+  The query check reads the entity as the folded key, so it is an ordinary key everywhere after.
+  Indices are given as the dates the column holds and folded like its rows; labels give the entity back as the column's own values.
 - No API change.
 
 ## Tests
@@ -29,6 +32,6 @@ Labels checked against pandas on frames, DuckDB, Postgres, SQLite and two custom
 - the key is also the time column: `SUM(balances.balance, 0, 30, days) FOR EACH accounts`;
 - a table linking to the key joins by the exact value: `COUNT(events.*, 0, 30, days) FOR EACH accounts`;
 - a text column linking to a date key is refused;
-- `FOR EACH balances.snapshot` is refused by name.
+- `FOR EACH balances.snapshot` is answered, and scoring takes the dates as indices.
 
 Known, tracked apart: SQLite windows a time held as text as if its fraction of a second or its zone offset were not there (B43, any time column); a custom Source reads no zoned time (B34).

@@ -210,6 +210,34 @@ fn unfolded_keys(asker: &Asker, given: &KeySet, folded: &Folded) -> Result<KeySe
     crate::materialize::key_set(asker, batch)
 }
 
+/// The column `key` was folded from, where it is a key of one column
+/// folded into a hidden column (`date-keys.md`); `columns` are its table's.
+pub(crate) fn folded_from<'a>(
+    key: &str,
+    columns: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
+    columns
+        .into_iter()
+        .find(|c| sdm_contract::names::folded_key(&[(*c).to_owned()]) == key)
+        .map(str::to_owned)
+}
+
+/// `folded`, a column of keys folded from one column, as that column's own
+/// values in `data_type` (`date-keys.md`).
+pub(crate) fn unfolded_column(
+    folded: &ArrayRef,
+    data_type: &DataType,
+) -> Result<ArrayRef, CoreError> {
+    let values = folded
+        .as_string_opt::<i32>()
+        .ok_or_else(|| internal("a folded key is not text"))?;
+    let part = sdm_engine::fold::decode(values, 1)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| internal("a folded key of one column reads back as no part"))?;
+    as_held(part, data_type)
+}
+
 /// A decoded key part as the table holds it: a time is decoded as UTC
 /// nanoseconds with no zone, so it is given back its unit and its zone
 /// without moving the instant; any other part is cast to the held type.

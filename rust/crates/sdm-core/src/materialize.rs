@@ -4439,7 +4439,39 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         // table, where the reference casts them, after its sample
         // (`pd.Series(indices, dtype=train_pkey.dtype)`): an entity that does
         // not cast is the caller's error, never the core's.
-        let indices = keys::cast(&indices, entity_key.data_type())?;
+        // A key folded from one column (`date-keys.md`): the entities are
+        // given as that column's values, folded as its rows are.
+        let folded_from =
+            crate::folding::folded_from(&key, entity.columns.iter().map(|c| c.name.as_str()));
+        let indices = match folded_from {
+            Some(column) => {
+                let held = match &frames {
+                    Some(frames) => frames.column_type(&asked.entity_table, &column)?,
+                    None => entity
+                        .column(&column)
+                        .map(|c| c.received.to_arrow())
+                        .ok_or_else(|| internal("a folded key's column is not in the graph"))?,
+                };
+                let typed = match held {
+                    DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) => {
+                        arrow_cast::cast(&indices, &held).map_err(|_| {
+                            invalid(
+                                Sentence::EntityUncast,
+                                "an entity to predict for does not cast to the type of the entity table's key",
+                                "indices",
+                            )
+                        })?
+                    }
+                    _ => keys::cast(&indices, &held)?,
+                };
+                Arc::new(sdm_engine::fold::encode_arrays(
+                    &[typed],
+                    &[column],
+                    &[false],
+                )?) as ArrayRef
+            }
+            None => keys::cast(&indices, entity_key.data_type())?,
+        };
         let entity_end = entity
             .end_time_column
             .as_ref()

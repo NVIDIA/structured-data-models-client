@@ -22,8 +22,8 @@ import pytest
 from generated_sources import opened
 from test_window_on import SOURCES, _partner, check
 
-from sdm_client import PredictiveQuery, Relationship, Schema
-from sdm_client.errors import StructuredDataError, UnsupportedRequestError
+from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
+from sdm_client.errors import StructuredDataError
 
 DAY = pd.Timedelta(days=1)
 START = pd.Timestamp('2024-01-01')
@@ -188,24 +188,82 @@ def test_a_link_to_a_date_key_joins_by_the_exact_value(
     check(got, expected)
 
 
+@pytest.mark.parametrize('kind', KINDS)
 @pytest.mark.parametrize('source', SOURCES)
-def test_predicting_for_each_date_key_is_refused_by_name(
-    source: str, tmp_path: Path
+def test_predicting_for_each_date_key_is_answered(
+    source: str, kind: str, tmp_path: Path, request: pytest.FixtureRequest
 ) -> None:
-    """Not built yet (B44): refused by name, never read as a column of
-    values or failed inside the client. SQLite holds the date as text, an
-    ordinary key, so it is answered there."""
+    """One prediction per snapshot (B44): the entity is the date key, its
+    own time is its key, and each label counts its events in the window,
+    the entity given back as the date it holds."""
+    known(request, source, kind)
+    data = world(kind)
+    held = data['balances'].snapshot
+    instant = dict(zip(utc(held), held, strict=True))
+    e = data['events'].assign(t=data['events']['at'])
+
+    def expected(entity: Any, anchor: pd.Timestamp) -> int:
+        mine = e.snapshot == instant[utc(pd.Series([entity]))[0]]
+        return int((mine & in_window(e.t, anchor)).sum())
+
+    got = labels(
+        'PREDICT COUNT(events.*, 0, 30, days) FOR EACH balances.snapshot',
+        source,
+        tmp_path,
+        data,
+        events_timed=True,
+    )
+    assert len(got) > 0
+    for entity, anchor, target in zip(
+        got['ENTITY'], got['ANCHOR_TIMESTAMP'], got['TARGET'], strict=True
+    ):
+        anchor = pd.Timestamp(anchor).tz_localize(None)
+        assert target == expected(entity, anchor), (entity, anchor)
+
+
+@pytest.mark.parametrize('kind', KINDS)
+@pytest.mark.parametrize('source', SOURCES)
+def test_scoring_snapshots_takes_their_dates_as_indices(
+    source: str, kind: str, tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
+    """The entities scored are given as the dates the key holds (B44)."""
+    known(request, source, kind)
+    data = world(kind)
+    picked = list(data['balances'].snapshot[150:153])
     if source == 'sqlite':
-        pytest.skip('SQLite holds a date as text: an ordinary key')
-    with pytest.raises(UnsupportedRequestError) as raised:
-        labels(
-            'PREDICT COUNT(events.*, 0, 30, days) FOR EACH balances.snapshot',
-            source,
-            tmp_path,
-            world('date'),
-            events_timed=True,
+        # SQLite holds the key as the text it was written as, an ordinary
+        # key, so the entities are given as that text.
+        picked = [str(p) for p in picked]
+    given: dict[str, Any] = {
+        'primary_keys': {
+            'accounts': 'account_id',
+            'balances': 'snapshot',
+            'events': 'event_id',
+        },
+        'time_columns': {'balances': 'snapshot'},
+        'relationships': [
+            Relationship('balances', 'account_id', 'accounts', 'account_id'),
+            Relationship('events', 'snapshot', 'balances', 'snapshot'),
+        ],
+    }
+    ctx: Any = (
+        _partner(data)
+        if source == 'partner'
+        else opened(source, data, tmp_path)
+    )
+    with ctx as db:
+        schema = (
+            Schema.from_data(data, **given)
+            if db is None
+            else Schema.from_source(db, **given)
         )
-    assert raised.value.details.get('rule') == 'date_key_entity'
+        schema['events'].time_column = 'at'
+        request_ = PredictiveQuery(
+            'PREDICT COUNT(events.*, 0, 30, days) FOR EACH balances.snapshot',
+            schema,
+        ).materialize(indices=picked, model=KumoRelational())
+    table = request_.payloads[0]['predict']['instance_table']
+    assert len(table['rows']) == len(picked)
 
 
 @pytest.mark.parametrize('source', SOURCES)

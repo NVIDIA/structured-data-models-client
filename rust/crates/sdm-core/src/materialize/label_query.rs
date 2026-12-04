@@ -448,6 +448,16 @@ pub(crate) async fn extract(
         .filter(|i| keys[*i].is_some() && seen.insert(keys[*i].clone()))
         .collect();
     let entity_key = take(named(&sampled, key)?, &kept)?;
+    // A key folded from one column (`date-keys.md`) is given back as that
+    // column's own values.
+    let shown_key =
+        match crate::folding::folded_from(key, entity.columns.iter().map(|c| c.name.as_str())) {
+            Some(column) => {
+                let held = column_type(&graph, frames.as_ref(), &entity.name, &column)?;
+                crate::folding::unfolded_column(&entity_key, &held)?
+            }
+            None => entity_key.clone(),
+        };
     let entity_time = entity
         .time_column
         .as_ref()
@@ -535,7 +545,7 @@ pub(crate) async fn extract(
     let key_positions: Vec<usize> = positions.iter().map(|i| examples.index[*i]).collect();
     let target = target_array(labelled.labels.truncated(positions.len()), &output_type)?;
     result(
-        take(&entity_key, &key_positions)?,
+        take(&shown_key, &key_positions)?,
         positions.iter().map(|i| examples.anchors[*i]).collect(),
         target,
     )

@@ -305,6 +305,7 @@ fn resolve_here(
     let definition = schema_definition(schema).map_err(halted)?;
     // What the entity names, and the tables of a column's values joined
     // into the schema, worked out once before the query is resolved.
+    entity_on_folded_key(schema, &parsed.query.entity_column_obj());
     let entity = parsed.query.entity_column();
     let planner = sdm_plan::Planner::new(schema, &column_ref(&entity), via).map_err(halted)?;
     let joined = joined_definition(&planner).map_err(halted)?;
@@ -808,6 +809,25 @@ fn name(value: &Option<String>) -> Option<String> {
 
 /// The validator's schema of `schema`, folded: every link is of one
 /// column, and one that is not is the core's own fault.
+/// `FOR EACH t.c` where `c` is the one column of a key folded into a hidden
+/// column, as a key of one date or timestamp column is (`date-keys.md`):
+/// the entity is that key, so the query is read on the folded key, as
+/// every lookup by the key already is; results give the column's own
+/// values back.
+fn entity_on_folded_key(schema: &SchemaGraph, node: &NodeRef) {
+    let Some(named) = ast::column_name(node) else {
+        return;
+    };
+    let folded = names::folded_key(std::slice::from_ref(&named.col_name));
+    let keyed = schema
+        .table(&named.table_name)
+        .and_then(|t| t.single_key())
+        .is_some_and(|key| key == folded);
+    if keyed && let Kind::Column { name, .. } = &mut node.borrow_mut().kind {
+        name.col_name = folded;
+    }
+}
+
 fn schema_definition(schema: &SchemaGraph) -> Result<parser::SchemaDefinition, CoreError> {
     use parser::schema::{Column, TableDefinition};
     Ok(parser::SchemaDefinition {
