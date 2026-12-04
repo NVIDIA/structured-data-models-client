@@ -955,6 +955,7 @@ class CoreQuery:
     refusal: StructuredDataError | None
     columns: QueryColumns | None = None
     via: tuple[str, ...] = ()
+    window_on: str | None = None
 
     def to_string(self) -> str:
         r"""The query's text, which the request keeps as its query."""
@@ -964,4 +965,4 @@ class CoreQuery:
         r"""The query as materialize sends it: its text, with ``via``."""
         from sdm_client._rust import codec
 
-        return codec.question(self.text, self.via)
+        return codec.question(self.text, self.via, self.window_on)

@@ -145,7 +145,8 @@ class AggregationAlongAChainTest {
   record Label(long entity, int anchor, double label) {}
 
   static List<Label> contextLabels(String query, List<Relationship> links) throws Exception {
-    Request request = PredictiveQuery.parse(query).materialize(schema(links),
+    Schema built = schema(links);
+    Request request = OwnClock.of(query, built).materialize(built,
         MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL).indices(List.of(0L))
             .anchorTime(ANCHOR.plusDays(90)).contextAnchorTime(ANCHOR).build());
     var payload = (Map<String, Object>) Json.read(request.payloads().get(0).getBytes(StandardCharsets.UTF_8));

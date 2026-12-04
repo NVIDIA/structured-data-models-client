@@ -45,6 +45,7 @@ from composite_backends import (
     World,
     held,
 )
+from generated_sources import own_clock
 
 from sdm_client import (
     KumoRelational,
@@ -551,7 +552,9 @@ def ask(got: Opened, query: str, **options: Any) -> Answer:
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
         try:
-            predictive = PredictiveQuery(query, got.schema)
+            predictive = PredictiveQuery(
+                query, got.schema, **own_clock(query, got.schema)
+            )
             answer.request = predictive.materialize(**options)
         except StructuredDataError as error:
             answer.error = error

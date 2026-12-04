@@ -37,7 +37,11 @@ def _profile(profile: str) -> dict[str, Any]:
 
 
 def validate(
-    text: str, schema: dict[str, Any], profile: str, via: Sequence[str] = ()
+    text: str,
+    schema: dict[str, Any],
+    profile: str,
+    via: Sequence[str] = (),
+    window_on: str | None = None,
 ) -> tuple[bool, list[str], list[dict[str, Any]], QueryFacts | None, str]:
     """Return validity, diagnostics, deferred warnings, resolved query facts,
     and the core's remedy of a refusal in this client's words (`` <words>``,
@@ -54,7 +58,7 @@ def validate(
         'profile': _profile(profile),
     }
     attachments = {
-        1: codec.attachment(codec.question(text, via)),
+        1: codec.attachment(codec.question(text, via, window_on)),
         2: codec.attachment(schema),
     }
     kept: list[dict[str, Any]] = []

@@ -56,6 +56,7 @@
 //! P1B-3), and the requests and policies it needs of its provider before
 //! anything is fetched.
 
+mod clock;
 pub(crate) mod derived;
 pub(crate) mod examples;
 pub(crate) mod frames;
@@ -839,6 +840,38 @@ fn shape(node: &PqlNode, entity_table: &str, plan: &Plan) -> Result<Shape, CoreE
                 ),
             };
             let window = window.ok_or_else(|| invariant(Invariant::AggregationHasWindow))?;
+            // A window counting the rows of a table the path reaches going
+            // down, by its clock (`window-clock.md`): each of the
+            // aggregated table's rows read up from them, counted once.
+            if let Some(clock) = counted_clock(plan, &column.table) {
+                let read = |name: &str| read_up(plan, clock, name);
+                let filter = match &target.kind {
+                    NodeKind::Filter { condition, .. } => {
+                        Some(Box::new(condition_shape(condition, &|node| {
+                            operand(node, &clock.counted, plan)
+                        })?))
+                    }
+                    _ => None,
+                };
+                let (aggregation, column) = match (aggregation, column.column.as_str()) {
+                    (Some(labels::Aggregation::Count), "*") => (
+                        Some(labels::Aggregation::CountDistinct),
+                        Some(aggregated_key(plan, clock)?),
+                    ),
+                    (aggregation, "*") => (aggregation, None),
+                    (aggregation, name) => (aggregation, Some(read(name)?)),
+                };
+                return Ok(Shape::Aggregated(Windowed {
+                    aggregation,
+                    latest,
+                    table: clock.counted.clone(),
+                    path: planned(plan, &clock.counted, entity_table)?,
+                    column,
+                    filter,
+                    start: window.start.map(|start| Offset::of(start, window.unit)),
+                    end: Offset::of(window.end, window.unit),
+                }));
+            }
             let path = planned(plan, &column.table, entity_table)?;
             Ok(Shape::Aggregated(Windowed {
                 aggregation,
@@ -888,6 +921,26 @@ fn target_shape(node: &PqlNode, entity: &str, plan: &Plan) -> Result<Shape, Core
             ),
         };
         let window = window.ok_or_else(|| assumed(Rule::StaticLinkPrediction))?;
+        if let Some(clock) = counted_clock(plan, &column.table) {
+            let filter = match &target.kind {
+                NodeKind::Filter { condition, .. } => {
+                    Some(Box::new(condition_shape(condition, &|node| {
+                        operand(node, &clock.counted, plan)
+                    })?))
+                }
+                _ => None,
+            };
+            return Ok(Shape::Links(Windowed {
+                aggregation: None,
+                latest: None,
+                table: clock.counted.clone(),
+                path: planned(plan, &clock.counted, entity)?,
+                column: Some(read_up(plan, clock, &column.column)?),
+                filter,
+                start: window.start.map(|start| Offset::of(start, window.unit)),
+                end: Offset::of(window.end, window.unit),
+            }));
+        }
         let path = planned(plan, &column.table, entity)?;
         return Ok(Shape::Links(Windowed {
             aggregation: None,
@@ -901,6 +954,37 @@ fn target_shape(node: &PqlNode, entity: &str, plan: &Plan) -> Result<Shape, Core
         }));
     }
     shape(node, entity, plan)
+}
+
+/// The clock of a target window over `table` that counts the rows of
+/// another table (`window-clock.md`); none where it counts `table`'s own.
+fn counted_clock<'p>(plan: &'p Plan, table: &str) -> Option<&'p sdm_contract::plan::Clock> {
+    plan.clocks
+        .iter()
+        .find(|c| c.table == table && c.counted != c.table)
+}
+
+/// `column` of `clock.table`, as read up on the rows `clock` counts.
+fn read_up(
+    plan: &Plan,
+    clock: &sdm_contract::plan::Clock,
+    column: &str,
+) -> Result<String, CoreError> {
+    match plan.reference(&clock.counted, &clock.table) {
+        Some((index, reference)) if reference.uses == Use::Read => {
+            Ok(names::reference_column(index, column))
+        }
+        _ => Err(invariant(Invariant::FilterOperandOnItsTable)),
+    }
+}
+
+/// The aggregated table's key as read up on the rows `clock` counts, by
+/// which each of its rows counts once.
+fn aggregated_key(plan: &Plan, clock: &sdm_contract::plan::Clock) -> Result<String, CoreError> {
+    match clock.key.as_slice() {
+        [key] => read_up(plan, clock, key),
+        _ => Err(not_yet("count_through_a_table_with_no_single_key")),
+    }
 }
 
 /// The path the plan holds from `table`, the aggregated table, to
@@ -3690,6 +3774,19 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         sdm_schema::assemble::mark_keys(&mut description);
     }
     kept_checks(&description)?;
+    // Each target window's clock, the time of the table it counts
+    // (`window-clock.md`).
+    if let Some(timed) = clock::timed(&description, &query, &facts, &*zones)? {
+        match &frames {
+            None => description = timed,
+            Some(graph) => {
+                let times = Times::for_frames(crate::describe::text_reader(&facts)?);
+                let (graph, timed) = graph.timed(asker, &times, &timed)?;
+                frames = Some(graph);
+                description = timed;
+            }
+        }
+    }
     // Each key of several columns, and each foreign key of several, folded
     // into one hidden column of its table, which the graph, the query and
     // the labels read as any other key; a source's rows are read with the
@@ -7669,6 +7766,7 @@ mod tests {
             link_warnings: vec![],
             choices: vec![],
             references: vec![],
+            clocks: vec![],
         }
     }
 

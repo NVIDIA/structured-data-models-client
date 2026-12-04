@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
-from generated_sources import opened
+from generated_sources import opened, own_clock
 
 from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
 from sdm_client.errors import StructuredDataError
@@ -152,7 +152,9 @@ def asked(
                 )
                 for (table, column), stype in (stypes or {}).items():
                     schema[table][column].stype = stype
-                request = PredictiveQuery(query, schema).materialize(**options)
+                request = PredictiveQuery(
+                    query, schema, **own_clock(query, schema)
+                ).materialize(**options)
         except StructuredDataError as error:
             return Asked(None, error, [str(w.message) for w in caught])
     return Asked(request, None, [str(w.message) for w in caught])

@@ -6087,9 +6087,104 @@
           "reason": "Exact class-label identity and presentation are tested here; this does not expand general model dtype admission."
         }
       }
+    },
+    {
+      "id": "window-clock",
+      "apis": {
+        "python": [
+          "PredictiveQuery"
+        ],
+        "java": [
+          "PredictiveQuery.windowOn"
+        ]
+      },
+      "tests": {
+        "python": [
+          "packages/structured-data-models-client/tests/test_window_on.py::test_window_on_picks_the_order_date",
+          "packages/structured-data-models-client/tests/test_window_on.py::test_two_clocks_on_the_path_are_refused_naming_both",
+          "packages/structured-data-models-client/tests/test_ambiguous_links.py::test_naming_a_link_predicts_for_the_table_it_points_at"
+        ],
+        "java": [
+          "java/src/test/java/com/nvidia/sdm/WindowOnTest.java#twoClocksAreRefusedUntilWindowOnPicksOne"
+        ]
+      },
+      "gate": "local",
+      "ownership": {
+        "paths": [
+          "rust/crates/sdm-plan/src/clock.rs",
+          "rust/crates/sdm-core/src/materialize/clock.rs"
+        ],
+        "operations": [
+          "validate_query",
+          "materialize",
+          "materialize_frames",
+          "labels_source",
+          "labels_frames"
+        ]
+      },
+      "scope": {
+        "scenarios": {
+          "refs": [],
+          "reason": "Which table a window counts by is a query option; its focused tests check labels against pandas on every source."
+        },
+        "input_paths": {
+          "refs": [],
+          "reason": "window_on travels with the query text on every input route; its focused tests cover the routes."
+        },
+        "type_contracts": {
+          "refs": [],
+          "reason": "This group does not define dtype or semantic-type admission."
+        }
+      }
+    },
+    {
+      "id": "path-choice",
+      "apis": {
+        "python": [
+          "PredictiveQuery"
+        ],
+        "java": [
+          "PredictiveQuery.via"
+        ]
+      },
+      "tests": {
+        "python": [
+          "packages/structured-data-models-client/tests/test_ambiguous_links.py::test_naming_a_link_predicts_for_the_table_it_points_at"
+        ],
+        "java": [
+          "java/src/test/java/com/nvidia/sdm/PathChoiceTest.java#via_picks_the_other_path"
+        ]
+      },
+      "gate": "local",
+      "ownership": {
+        "paths": [
+          "rust/crates/sdm-plan/src/choose.rs"
+        ],
+        "operations": [
+          "validate_query",
+          "materialize",
+          "materialize_frames",
+          "labels_source",
+          "labels_frames"
+        ]
+      },
+      "scope": {
+        "scenarios": {
+          "refs": [],
+          "reason": "Which path a query follows is a query option; its focused tests check the path picked and the refusal."
+        },
+        "input_paths": {
+          "refs": [],
+          "reason": "via travels with the query text on every input route; its focused tests cover the routes."
+        },
+        "type_contracts": {
+          "refs": [],
+          "reason": "This group does not define dtype or semantic-type admission."
+        }
+      }
     }
   ],
-  "public_api_snapshot_sha256": "ddee36b0fc0127f76f02b08fb360ec190d8769e9c911bb376c43e03916fa61d8",
+  "public_api_snapshot_sha256": "688e576cf7e42753bede486e4e0fa92d6f1b900fce0ab306ad79558440a28a7e",
   "api_inventory": {
     "python": {
       "sdm_api.Endpoint": {
@@ -6903,7 +6998,17 @@
         "capability": "results-merge"
       },
       "sdm_client.PredictiveQuery": {
-        "capability": "direct-dtypes-options"
+        "capability": "window-clock",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_window_on.py::test_window_on_picks_the_order_date",
+            "behavior": "window_on names the table whose time the target window counts by, and labels match a pandas computation on every source."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_ambiguous_links.py::test_naming_a_link_predicts_for_the_table_it_points_at",
+            "behavior": "via names the link columns the query paths must use."
+          }
+        ]
       },
       "sdm_client.PredictiveQuery.labels": {
         "capability": "labels-only",
@@ -10501,6 +10606,24 @@
       "com.nvidia.sdm.PredictiveQuery": {
         "capability": "direct-dtypes-options"
       },
+      "com.nvidia.sdm.PredictiveQuery#public com.nvidia.sdm.PredictiveQuery via(java.util.List<java.lang.String>);": {
+        "capability": "path-choice",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/PathChoiceTest.java#via_picks_the_other_path",
+            "behavior": "via names the link columns the query paths must use."
+          }
+        ]
+      },
+      "com.nvidia.sdm.PredictiveQuery#public com.nvidia.sdm.PredictiveQuery windowOn(java.lang.String);": {
+        "capability": "window-clock",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/WindowOnTest.java#twoClocksAreRefusedUntilWindowOnPicksOne",
+            "behavior": "windowOn names the table whose time the target window counts by, giving the labels Python gives."
+          }
+        ]
+      },
       "com.nvidia.sdm.PredictiveQuery#public com.nvidia.sdm.Request materialize(com.nvidia.sdm.RelationalMaterializer, com.nvidia.sdm.MaterializeOptions);": {
         "capability": "direct-dtypes-options"
       },
@@ -10518,6 +10641,24 @@
       },
       "com.nvidia.sdm.PredictiveQuery#public java.lang.String toString();": {
         "capability": "direct-dtypes-options"
+      },
+      "com.nvidia.sdm.PredictiveQuery#public java.lang.String windowOn();": {
+        "capability": "window-clock",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/WindowOnTest.java#twoClocksAreRefusedUntilWindowOnPicksOne",
+            "behavior": "windowOn names the table whose time the target window counts by, giving the labels Python gives."
+          }
+        ]
+      },
+      "com.nvidia.sdm.PredictiveQuery#public java.util.List<java.lang.String> via();": {
+        "capability": "path-choice",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/PathChoiceTest.java#via_picks_the_other_path",
+            "behavior": "via names the link columns the query paths must use."
+          }
+        ]
       },
       "com.nvidia.sdm.PredictiveQuery#public org.apache.arrow.vector.table.Table labels(com.nvidia.sdm.Schema, com.nvidia.sdm.LabelsOptions);": {
         "capability": "labels-only"
@@ -11912,6 +12053,16 @@
       "base_commit": "33dfa332f45507ae2a814fc5f9f13557c84d449d",
       "record": "api_inventory/python/sdm_connectors.Source.namespace",
       "reason": "Removed with sdm_connectors.Source in 2.0: sdm_client.Source declares a source's traits through capabilities(); connection and namespace are on the built-in classes."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_contracts/window-clock",
+      "reason": "Added: window_on (Python PredictiveQuery(window_on=), Java PredictiveQuery.windowOn) picks the table whose time a target window counts by, where several on the path have one (window-clock.md)."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_contracts/path-choice",
+      "reason": "Added: via (Python PredictiveQuery(via=), Java PredictiveQuery.via) names the link columns a query's paths must use (path-choice.md)."
     }
   ],
   "capabilities": [

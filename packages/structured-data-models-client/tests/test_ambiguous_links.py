@@ -25,6 +25,7 @@ import warnings
 
 import pandas as pd
 import pytest
+from generated_sources import own_clock
 
 from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
 
@@ -112,7 +113,9 @@ def materialize(query: str, described: Schema, indices: list[int]):
     """The request, and the route warnings materializing it gave."""
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
-        request = PredictiveQuery(query, described).materialize(
+        request = PredictiveQuery(
+            query, described, **own_clock(query, described)
+        ).materialize(
             indices=indices,
             model=KumoRelational(),
             anchor_time=_days(90),
@@ -555,7 +558,9 @@ def test_a_condition_mixing_the_linking_table_and_the_entity_is_lifted():
     described = schema(TWO_LINKS, orders=rows, addresses=zoned_addresses())
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
-        request = PredictiveQuery(query, described).materialize(
+        request = PredictiveQuery(
+            query, described, **own_clock(query, described)
+        ).materialize(
             indices=[ADDRESS_IDS[0]],
             model=KumoRelational(),
             anchor_time=_days(90),

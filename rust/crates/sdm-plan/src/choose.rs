@@ -614,6 +614,7 @@ mod tests {
             link_warnings: vec![],
             choices: vec![choice.clone()],
             references: vec![],
+            clocks: vec![],
         };
         // The three shortest paths, each once.
         let needed = reach_needed(&plan);
@@ -649,6 +650,7 @@ mod tests {
                 columns: vec!["city".into()],
                 found: vec![plain, role.clone()],
             }],
+            clocks: vec![],
         };
         assert_eq!(reach_needed(&plan).len(), 2);
         let said = choose_references(&mut plan, &[10, 90]);

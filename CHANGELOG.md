@@ -9,6 +9,14 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **A window counts by one clock, and `window_on` picks it.**
+  A window used to count by the aggregated table's own time alone: "top categories per customer" was refused because products have no purchase time, and with `products.created_at` it counted products created in the window that the customer ever bought.
+  Now the clock is the time of the one table on the query's path from the entity to the target that has one, its own time column or one set in `time_columns`; the entity's own table never counts.
+  Where it counts another table's rows (order items for products), each target row counts once.
+  With no such table, or several, the query is refused and lists them (`PQL_TIME_TABLE_HAS_NO_TIME_COLUMN`, `PQL_TIME_WINDOW_SEVERAL_CLOCKS`).
+  `PredictiveQuery(text, schema, window_on='orders')` in Python, and `PredictiveQuery.parse(text).windowOn("orders")` in Java, pick one (`PQL_TIME_WINDOW_ON_NOT_A_CANDIDATE` when it is not on the path).
+  A query whose target table and a parent on its path both have a time, which used to count by the target's own time, now asks which.
+  Contract 90 carries `window_on` with the query, beside `via`.
 - **When two tables are joined by more than one path, the query follows the one most rows follow, and `via` picks another.**
   An aggregation used to pick the path whose link columns were most filled in, by a margin of 10 points, and a column read on another table the first path by name, so the target and a filter could follow different paths, and keys naming no row counted as reaching one.
   Now, among the paths of the first kind with the fewest links, the run follows the one along which the most rows of the counted table reach a row of the other, counted on the rows themselves with requests every source answers; equal counts fall to the first by name.

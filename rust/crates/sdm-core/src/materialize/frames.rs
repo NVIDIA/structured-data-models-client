@@ -73,7 +73,17 @@ impl FrameGraph {
     pub(super) fn with_tables(
         &self,
         graph: &Graph,
+        replaced: BTreeMap<String, RecordBatch>,
+    ) -> Result<FrameGraph, CoreError> {
+        self.with_tables_described(graph, replaced, self.0.description.clone())
+    }
+
+    /// [`FrameGraph::with_tables`], the graph described by `description`.
+    pub(super) fn with_tables_described(
+        &self,
+        graph: &Graph,
         mut replaced: BTreeMap<String, RecordBatch>,
+        description: SourceDescription,
     ) -> Result<FrameGraph, CoreError> {
         let mut input = BTreeMap::new();
         let mut primary_keys = BTreeMap::new();
@@ -94,7 +104,7 @@ impl FrameGraph {
         };
         let snapshot = Snapshot::new_frame(&native, input, None, BTreeMap::new())?;
         Ok(FrameGraph(Arc::new(Owner {
-            description: self.0.description.clone(),
+            description,
             snapshot,
             graph: graph.clone(),
             types: self.0.types.clone(),

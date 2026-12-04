@@ -190,7 +190,7 @@ fn diagnostic_rules_return_their_named_errors() {
             "schema-3",
             "RELATIONAL",
             r###"PREDICT COUNT(people.*, 0, 30, days) FOR EACH people.person_id"###,
-            &["PQL_TIME_TABLE_HAS_NO_TIME_COLUMN"],
+            &["PQL_JOIN_MISSING_FOREIGN_KEY"],
         ),
         (
             "schema-1",

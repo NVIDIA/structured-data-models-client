@@ -88,6 +88,10 @@ class PredictiveQuery:
             ``'table.column'``, where two tables are joined by more than one
             path. Without it the client picks the path most rows follow and
             warns, naming the ``via`` that picks each other path.
+        window_on: The table whose time a window in the target counts by,
+            where several tables on the query's path have a time, e.g.
+            ``window_on='orders'``. Where exactly one does, it is used and
+            this need not be given.
 
     Raises:
         StructuredDataError: If the query is empty or the data is invalid.
@@ -99,6 +103,7 @@ class PredictiveQuery:
         data: Schema | Mapping[str, pd.DataFrame],
         *,
         via: Sequence[str] | None = None,
+        window_on: str | None = None,
     ) -> None:
         if not isinstance(query, str) or not query.strip():
             raise StructuredDataError(
@@ -115,6 +120,13 @@ class PredictiveQuery:
             )
         self.text = query
         self.via: tuple[str, ...] = () if via is None else tuple(via)
+        if window_on is not None and (
+            not isinstance(window_on, str) or not window_on.strip()
+        ):
+            raise StructuredDataError(
+                'window_on must be a table name or None', code='INVALID_REQUEST'
+            )
+        self.window_on = window_on
         self.schema = (
             data if isinstance(data, Schema) else Schema.from_data(dict(data))
         )
@@ -153,6 +165,7 @@ class PredictiveQuery:
             random_seed,
             max_iterations,
             self.via,
+            self.window_on,
         )
 
     def materialize(
@@ -626,7 +639,11 @@ class PredictiveQuery:
         from sdm_client._rust.spec import held_schema
 
         accepted, messages, held, resolved, remedy = s0.validate(
-            self.text, held_schema(self.schema), profile, self.via
+            self.text,
+            held_schema(self.schema),
+            profile,
+            self.via,
+            **({} if self.window_on is None else {'window_on': self.window_on}),
         )
         if not accepted:
             raise self._refusal(messages, profile, remedy)
@@ -639,6 +656,7 @@ class PredictiveQuery:
             refusal=None,
             columns=None if resolved is None else resolved.columns,
             via=self.via,
+            window_on=self.window_on,
         )
 
     def _refusal(
@@ -742,6 +760,8 @@ class PredictiveQuery:
 
     def __repr__(self) -> str:
         via = f', via={list(self.via)!r}' if self.via else ''
+        if self.window_on is not None:
+            via += f', window_on={self.window_on!r}'
         return f'PredictiveQuery({self.text!r}, {self.schema!r}{via})'
 
 

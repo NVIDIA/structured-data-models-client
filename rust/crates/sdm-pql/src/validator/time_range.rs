@@ -142,7 +142,10 @@ impl TimeRangeValidator<'_> {
         let window = ast::aggr_time_range(node);
         let node_text = ast::to_string(node);
         let table = self.schema.table_or_empty(&target_table_name);
-        if table.time_col.is_none() && window.is_some() {
+        // A target's window may count by another table's time on its path:
+        // the core's plan decides it, and refuses where none or several
+        // apply (`window-clock.md`).
+        if table.time_col.is_none() && window.is_some() && !(is_label && query_name == TARGET) {
             response.errors.push(ValidationError::new(
                 "Table missing a time column",
                 format!(

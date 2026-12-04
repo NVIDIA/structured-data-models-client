@@ -23,6 +23,7 @@ import warnings
 
 import pandas as pd
 import pytest
+from generated_sources import own_clock
 
 from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
 from sdm_client.errors import StructuredDataError
@@ -89,7 +90,8 @@ def build(tables, links) -> Schema:
 
 
 def materialize(query: str, tables, links):
-    return PredictiveQuery(query, build(tables, links)).materialize(
+    built = build(tables, links)
+    return PredictiveQuery(query, built, **own_clock(query, built)).materialize(
         indices=[1, 2], model=KumoRelational()
     )
 
@@ -312,9 +314,9 @@ def down_labels(query: str, tables: dict[str, pd.DataFrame], links) -> tuple:
                 **{k: v for k, v in TIMES.items() if k in tables},
             },
         )
-        request = PredictiveQuery(query, schema).materialize(
-            indices=[1, 2], model=KumoRelational()
-        )
+        request = PredictiveQuery(
+            query, schema, **own_clock(query, schema)
+        ).materialize(indices=[1, 2], model=KumoRelational())
     table = request.payloads[0]['context']['instance_table']
     rows = pd.DataFrame(table['rows'], columns=table['columns'])
     return rows, [str(w.message) for w in caught]
@@ -409,7 +411,7 @@ def test_a_grandparent_is_read_down_two_links():
         'PREDICT SUM(C.c_amt, 0, 30, days) FOR EACH A.a_id',
     ]:
         assert (
-            PredictiveQuery(text, schema)
+            PredictiveQuery(text, schema, **own_clock(text, schema))
             .materialize(indices=[1, 2], model=KumoRelational())
             .predict_rows
             == 2

@@ -349,11 +349,21 @@ def encode(message: dict[str, Any]) -> bytes:
     return data
 
 
-def question(text: str, via: Sequence[str] = ()) -> Any:
-    r"""A query as the core reads it (contract 89): its text alone where it
-    gives no ``via``, else its text and the link columns its paths must use
-    (``docs/development/designs/path-choice.md``)."""
-    return text if not via else {'text': text, 'via': list(via)}
+def question(
+    text: str, via: Sequence[str] = (), window_on: str | None = None
+) -> Any:
+    r"""A query as the core reads it (contract 90): its text alone where it
+    gives neither, else its text, the link columns its paths must use
+    (``docs/development/designs/path-choice.md``) and the table whose time
+    its target's windows count by (``docs/development/designs/window-clock.md``)."""
+    if not via and window_on is None:
+        return text
+    asked: dict[str, Any] = {'text': text}
+    if via:
+        asked['via'] = list(via)
+    if window_on is not None:
+        asked['window_on'] = window_on
+    return asked
 
 
 def attachment(

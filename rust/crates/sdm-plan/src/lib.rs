@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 mod choose;
+mod clock;
 mod entity;
 mod hops;
 mod order;
@@ -30,6 +31,7 @@ use sdm_contract::plan::{
 use sdm_contract::{CoreError, CoreWarning, Detail, Sentence, names};
 
 pub use choose::{choose, choose_references, reach_needed};
+pub use clock::clock;
 pub use hops::{End, Hop, hops};
 pub use search::MOST_LINKS;
 
@@ -391,6 +393,7 @@ impl Planner {
             link_warnings,
             choices,
             references: read,
+            clocks: Vec::new(),
         }
     }
 }

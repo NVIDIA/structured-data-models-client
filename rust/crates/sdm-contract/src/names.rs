@@ -111,7 +111,7 @@ pub fn is_value_table(name: &str) -> bool {
 
 /// The table and column whose values the table of values `name` holds,
 /// read back from its name ([`value_table`]); none for any other table.
-fn value_table_parts(name: &str) -> Option<(String, String)> {
+pub fn value_table_parts(name: &str) -> Option<(String, String)> {
     let hex = name.strip_prefix(VALUE_TABLE_PREFIX)?;
     let (table, column) = hex.split_once('_')?;
     Some((unhex(table)?, unhex(column)?))
@@ -131,6 +131,12 @@ pub fn derived_time(written: &str) -> String {
 /// The time column a [`derived_time`] column was made from.
 fn derived_time_parts(name: &str) -> Option<String> {
     unhex(name.strip_prefix(DERIVED_TIME_PREFIX)?)
+}
+
+/// The time column as the caller wrote it (`order_id.order_date`) where
+/// `name` is a [`derived_time`] column; none for any other name.
+pub fn derived_time_written(name: &str) -> Option<String> {
+    derived_time_parts(name)
 }
 
 /// A table's size feature where it is a table of values: how many member

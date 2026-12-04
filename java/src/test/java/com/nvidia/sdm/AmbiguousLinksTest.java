@@ -178,7 +178,7 @@ class AmbiguousLinksTest {
   record Label(long entity, int anchor, double label) {}
 
   static Map<String, Object> payload(String query, Schema schema, List<Long> indices) throws Exception {
-    Request request = PredictiveQuery.parse(query).materialize(schema,
+    Request request = OwnClock.of(query, schema).materialize(schema,
         MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL).indices(indices)
             .anchorTime(ANCHOR.plusDays(90)).contextAnchorTime(ANCHOR).build());
     return (Map<String, Object>) Json.read(request.payloads().get(0).getBytes(StandardCharsets.UTF_8));

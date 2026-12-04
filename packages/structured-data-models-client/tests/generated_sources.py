@@ -308,3 +308,19 @@ def opened(
                 yield PostgresSource(connection, schema=namespace)
             finally:
                 connection.execute(f'DROP SCHEMA {namespace} CASCADE')
+
+
+def own_clock(query: str, schema: Any) -> dict[str, str]:
+    """`window_on` naming `query`'s target table where it has a time of its
+    own: what these tests mean by a window (`window-clock.md`); none where
+    it has none, so the client's own rule applies."""
+    import re
+
+    found = re.search(
+        r'\b(?:SUM|COUNT|AVG|MIN|MAX|FIRST|LAST|COUNT_DISTINCT|LIST_DISTINCT)\((\w+)\.',
+        query,
+    )
+    if found is None or found.group(1) not in schema.tables:
+        return {}
+    table = found.group(1)
+    return {'window_on': table} if schema[table].time_column else {}

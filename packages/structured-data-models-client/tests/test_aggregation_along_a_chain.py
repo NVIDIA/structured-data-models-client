@@ -27,6 +27,7 @@ import warnings
 
 import pandas as pd
 import pytest
+from generated_sources import own_clock
 
 from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
 
@@ -160,7 +161,10 @@ def labels_and_warnings(
     """The context's labels, and the route warnings materializing gave."""
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
-        request = PredictiveQuery(query, schema(links, **tables)).materialize(
+        built = schema(links, **tables)
+        request = PredictiveQuery(
+            query, built, **own_clock(query, built)
+        ).materialize(
             indices=[0],
             model=KumoRelational(),
             anchor_time=_days(90),
@@ -528,6 +532,7 @@ def test_labels_alone_are_read_along_a_chain():
         query = PredictiveQuery(
             'PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid',
             schema(TWO_HOPS),
+            window_on='details',
         )
         frame = query.labels(10, anchor_time=ANCHOR)
     assert len(frame), 'no example was labelled'
@@ -591,7 +596,9 @@ def source_labels_and_warnings(
 ) -> tuple[pd.DataFrame, list[str]]:
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
-        request = PredictiveQuery(query, described).materialize(
+        request = PredictiveQuery(
+            query, described, **own_clock(query, described)
+        ).materialize(
             indices=[0],
             model=KumoRelational(),
             anchor_time=_days(90),

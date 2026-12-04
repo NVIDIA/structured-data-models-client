@@ -144,6 +144,24 @@ pub(crate) async fn extract(
         sdm_schema::assemble::mark_keys(&mut inputs.description);
     }
     kept_checks(&inputs.description)?;
+    // Each target window's clock, the time of the table it counts
+    // (`window-clock.md`).
+    if let Some(timed) = super::clock::timed(
+        &inputs.description,
+        &inputs.query,
+        &inputs.facts,
+        &*inputs.zones,
+    )? {
+        match &frames {
+            None => inputs.description = timed,
+            Some(graph) => {
+                let times = Times::for_frames(crate::describe::text_reader(&inputs.facts)?);
+                let (graph, description) = graph.timed(asker, &times, &timed)?;
+                frames = Some(graph);
+                inputs.description = description;
+            }
+        }
+    }
     // Each key of several columns folded into one hidden column, which
     // every read of a source folds alike (`composite-keys.md`). A frame
     // graph's description was folded as the graph was prepared.

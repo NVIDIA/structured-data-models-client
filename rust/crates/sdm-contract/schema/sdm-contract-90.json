@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/89",
+  "$id": "sdm-contract/90",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -8380,8 +8380,13 @@
               "type": "array",
               "items": {
                 "type": "string"
-              },
-              "default": []
+              }
+            },
+            "window_on": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [

@@ -39,9 +39,12 @@ public final class PredictiveQuery {
   private final String text;
   private final List<String> via;
 
-  private PredictiveQuery(String text, List<String> via) {
+  private final String windowOn;
+
+  private PredictiveQuery(String text, List<String> via, String windowOn) {
     this.text = text;
     this.via = via;
+    this.windowOn = windowOn;
   }
 
   /**
@@ -55,7 +58,7 @@ public final class PredictiveQuery {
       throw new StructuredDataException(
           "query must be a non-empty string", "INVALID_REQUEST", Map.of(), null);
     }
-    return new PredictiveQuery(text, List.of());
+    return new PredictiveQuery(text, List.of(), null);
   }
 
   /**
@@ -87,7 +90,7 @@ public final class PredictiveQuery {
           "via must be a list of link columns, such as [\"orders.store_id\"]",
           "INVALID_REQUEST", Map.of(), null);
     }
-    return new PredictiveQuery(text, List.copyOf(links));
+    return new PredictiveQuery(text, List.copyOf(links), windowOn);
   }
 
   /** The link columns this query's paths must use; empty where none are given. */
@@ -97,11 +100,32 @@ public final class PredictiveQuery {
 
   /** The query as the core reads it (contract 89): its text alone, or its text and {@link #via()}. */
   Object question() {
-    if (via.isEmpty()) return text;
+    if (via.isEmpty() && windowOn == null) return text;
     Map<String, Object> asked = new LinkedHashMap<>();
     asked.put("text", text);
-    asked.put("via", via);
+    if (!via.isEmpty()) asked.put("via", via);
+    if (windowOn != null) asked.put("window_on", windowOn);
     return asked;
+  }
+
+  /**
+   * This query with its target's windows counting by the time of {@code table}, where several
+   * tables on the query's path have a time, as Python's {@code window_on} does. Where exactly one
+   * does, it is used and this need not be given ({@code docs/development/designs/window-clock.md}).
+   *
+   * @throws StructuredDataException {@code INVALID_REQUEST} when the name is null or blank
+   */
+  public PredictiveQuery windowOn(String table) {
+    if (table == null || blank(table)) {
+      throw new StructuredDataException(
+          "window_on must be a table name", "INVALID_REQUEST", Map.of(), null);
+    }
+    return new PredictiveQuery(text, via, table);
+  }
+
+  /** The table named by {@link #windowOn(String)}, or null. */
+  public String windowOn() {
+    return windowOn;
   }
 
   /**
@@ -381,6 +405,7 @@ public final class PredictiveQuery {
 
   @Override
   public String toString() {
-    return "PredictiveQuery(" + text + (via.isEmpty() ? "" : ", via=" + via) + ")";
+    return "PredictiveQuery(" + text + (via.isEmpty() ? "" : ", via=" + via)
+        + (windowOn == null ? "" : ", windowOn=" + windowOn) + ")";
   }
 }

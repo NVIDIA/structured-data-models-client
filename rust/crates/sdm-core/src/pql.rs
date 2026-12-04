@@ -259,6 +259,7 @@ fn resolve_here(
     zones: &dyn Zones,
 ) -> Result<Validation, Halted> {
     let via = &query.via;
+    let window_on = query.window_on.as_deref();
     let query = query.text.as_str();
     // Resolve the current year up front; propagate a zone or clock error
     // only if a literal needs a two-digit year placed.
@@ -401,7 +402,7 @@ fn resolve_here(
             aggregated.push(pair);
         }
     }
-    let plan = planner.plan(&aggregated, &references);
+    let mut plan = planner.plan(&aggregated, &references);
     // A `via` no path of the query can use is refused before any row is
     // read (`path-choice.md`).
     if let Some(message) = planner.via_refusal() {
@@ -417,6 +418,35 @@ fn resolve_here(
         );
         return Ok(Validation::refused(found, warnings));
     }
+    // Each target window's clock (`window-clock.md`): where it counts the
+    // rows of a table its path reaches going down, the aggregation is
+    // counted there, the aggregated table's columns read up.
+    let clocks = match target_clocks(&query, &plan, schema, window_on) {
+        Ok(clocks) => clocks,
+        Err(refused) => return Ok(Validation::refused(vec![refused], warnings)),
+    };
+    if clocks.iter().any(|c| c.counted != c.table) {
+        for clock in clocks.iter().filter(|c| c.counted != c.table) {
+            let home = plan
+                .paths
+                .iter()
+                .find(|p| p.start == clock.table)
+                .map(|p| p.goal.clone())
+                .unwrap_or_default();
+            let pair = (clock.counted.clone(), home);
+            if !aggregated.contains(&pair) {
+                aggregated.push(pair);
+            }
+            for (table, column) in read_up(&query, clock, schema) {
+                let read = (clock.counted.clone(), table, column);
+                if !references.contains(&read) {
+                    references.push(read);
+                }
+            }
+        }
+        plan = planner.plan(&aggregated, &references);
+    }
+    plan.clocks = clocks;
     let refusals = check_capabilities(&features(&query, Some(&plan), schema), profile);
     if refusals.is_empty() {
         // A query rewritten onto a table of a column's values is written
@@ -938,6 +968,182 @@ fn span(span: Option<parser::Span>) -> Option<Span> {
         end_row: at(span.end_row),
         end_col: at(span.end_col),
     })
+}
+
+/// The clock of each windowed aggregation of `query`'s target, in order
+/// (`window-clock.md`), or the refusal of the first that has none.
+fn target_clocks(
+    query: &CheckedQuery,
+    plan: &Plan,
+    schema: &SchemaGraph,
+    window_on: Option<&str>,
+) -> Result<Vec<sdm_contract::plan::Clock>, PqlDiagnostic> {
+    let mut found: Vec<(String, String, bool, bool)> = Vec::new();
+    walk(&query.target, &mut |node| {
+        let NodeKind::Join {
+            target, lhs_key, ..
+        } = &node.kind
+        else {
+            return;
+        };
+        let NodeKind::Aggregation {
+            aggregation,
+            target,
+            window: Some(_),
+            ..
+        } = &target.kind
+        else {
+            return;
+        };
+        if let Some(aggregated) = aggregated_table(target) {
+            // Whether the rows' values add up: each row must then count
+            // once, which counting another table's rows does not keep.
+            let adds = matches!(aggregation, Aggregation::Sum | Aggregation::Avg)
+                || (matches!(aggregation, Aggregation::Count)
+                    && counted_column(target).is_some_and(|c| c != "*"));
+            let wildcard = counted_column(target) == Some("*");
+            let pair = (aggregated.to_owned(), lhs_key.table.clone(), adds, wildcard);
+            if !found.contains(&pair) {
+                found.push(pair);
+            }
+        }
+    });
+    let mut clocks = Vec::new();
+    for (table, home, adds, wildcard) in found {
+        let Some(path) = plan.path(&table, &home) else {
+            continue;
+        };
+        let clock = sdm_plan::clock(schema, path, window_on)
+            .map_err(|refused| no_clock(&table, refused, wildcard))?;
+        if adds && clock.counted != clock.table {
+            return Err(PqlDiagnostic {
+                code: parser::codes::TIME_TABLE_HAS_NO_TIME_COLUMN.to_owned(),
+                message: format!(
+                    "The window over '{table}' counts the rows of '{}' by the time of '{}', and a \
+                     sum, an average or a count of a column over '{table}' read that way is not \
+                     supported yet. Aggregate '{}' instead, or count '{table}' with COUNT(*) or \
+                     COUNT_DISTINCT.",
+                    clock.counted, clock.timed, clock.counted
+                ),
+                severity: Severity::Error,
+                span: None,
+                remedy: None,
+            });
+        }
+        clocks.push(clock);
+    }
+    Ok(clocks)
+}
+
+/// The column an aggregation counts, its filter set aside.
+fn counted_column(target: &PqlNode) -> Option<&str> {
+    match &target.kind {
+        NodeKind::Column { column } => Some(column.column.as_str()),
+        NodeKind::Filter { target, .. } => counted_column(target),
+        _ => None,
+    }
+}
+
+/// The refusal of a window over `table` with no clock.
+fn no_clock(table: &str, refused: sdm_contract::plan::NoClock, wildcard: bool) -> PqlDiagnostic {
+    use sdm_contract::plan::NoClock;
+    let listed = |candidates: &[String]| candidates.join(", ");
+    let (code, message) = match refused {
+        NoClock::None => (
+            parser::codes::TIME_TABLE_HAS_NO_TIME_COLUMN,
+            format!(
+                "No table on the path from the entity to '{table}' has a time, so the window has \
+                 nothing to count by. Set one, e.g. time_columns={{'{table}': '<column>'}}, or \
+                 time_columns={{'{table}': '<link column>.<column>'}} for a time of a table it \
+                 points at{}.",
+                if wildcard {
+                    ". There is no static form of this query to fall back on: a wildcard is only \
+                     legal inside COUNT, so ask about a column of the entity table instead"
+                } else {
+                    ", or ask about a column of the entity table instead of an aggregation"
+                }
+            ),
+        ),
+        NoClock::Several { candidates } => (
+            parser::codes::TIME_WINDOW_SEVERAL_CLOCKS,
+            format!(
+                "Several tables on the path from the entity to '{table}' have a time ({}), so \
+                 the window's clock is not clear. Name one with window_on, e.g. \
+                 window_on='{}'.",
+                listed(&candidates),
+                candidates.first().cloned().unwrap_or_default()
+            ),
+        ),
+        NoClock::NotACandidate { asked, candidates } => (
+            parser::codes::TIME_WINDOW_ON_NOT_A_CANDIDATE,
+            if candidates.is_empty() {
+                format!(
+                    "window_on='{asked}' names no table with a time on the path from the \
+                     entity to '{table}', and none has one. Set one with time_columns."
+                )
+            } else {
+                format!(
+                    "window_on='{asked}' names no table with a time on the path from the \
+                     entity to '{table}' (the entity's own table never counts). Name one of: {}.",
+                    listed(&candidates)
+                )
+            },
+        ),
+        NoClock::NotUpward { timed, candidates } => (
+            parser::codes::TIME_WINDOW_ON_NOT_A_CANDIDATE,
+            format!(
+                "window_on='{timed}' is not one time for each row the window over '{table}' \
+                 counts. Name one of: {}.",
+                listed(&candidates)
+            ),
+        ),
+        NoClock::OwnTimeElsewhere { counted, timed } => (
+            parser::codes::TIME_WINDOW_ON_NOT_A_CANDIDATE,
+            format!(
+                "window_on='{timed}' would count the rows of '{counted}' by another time than \
+                 their own, which is not supported yet. Use window_on='{counted}'."
+            ),
+        ),
+    };
+    PqlDiagnostic {
+        code: code.to_owned(),
+        message,
+        severity: Severity::Error,
+        span: None,
+        remedy: None,
+    }
+}
+
+/// The columns a target's window over `clock.table` reads, each read up
+/// from the rows it counts (`clock.counted`), as (their table, the
+/// column): the aggregated column, its filter's columns, and the
+/// aggregated table's key, by which each of its rows counts once.
+fn read_up(
+    query: &CheckedQuery,
+    clock: &sdm_contract::plan::Clock,
+    schema: &SchemaGraph,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    walk(&query.target, &mut |node| {
+        if let NodeKind::Column { column } = &node.kind
+            && column.table != clock.counted
+            && column.column != "*"
+        {
+            let read = (column.table.clone(), column.column.clone());
+            if !out.contains(&read) {
+                out.push(read);
+            }
+        }
+    });
+    if let Some(found) = schema.table(&clock.table) {
+        for key in &found.key {
+            let read = (clock.table.clone(), key.clone());
+            if !out.contains(&read) {
+                out.push(read);
+            }
+        }
+    }
+    out
 }
 
 /// Each aggregation of `query` joined to another table, as (the
