@@ -413,6 +413,84 @@ fn aggregations_answered_since_step_8_are_accepted() {
     }
 }
 
+/// The comparisons an entity filter makes of the rows of one table many
+/// of which one entity reaches are met by one such row together, as SQL's
+/// `EXISTS` reads them: the validation says one count over the whole
+/// expression, never one count each (`sdm_pql::exists`). `NOT` bounds the
+/// count; a comparison of the entity's own row stays outside it; and a
+/// table of no time, counted on the rows its route turns at, is met by
+/// the same row as their own comparisons.
+#[test]
+fn comparisons_of_one_table_are_one_count_in_the_entity_filter() {
+    let head = "PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id WHERE ";
+    for (filter, want) in [
+        (
+            "orders.status = 'paid' AND orders.amount > 100",
+            vec![
+                "COUNT(orders.* WHERE (orders.status = 'paid') AND (orders.amount > 100), -INF, 0, days) > 0",
+            ],
+        ),
+        (
+            "orders.status = 'paid' OR orders.amount > 100",
+            vec![
+                "COUNT(orders.* WHERE (orders.status = 'paid') OR (orders.amount > 100), -INF, 0, days) > 0",
+            ],
+        ),
+        (
+            "NOT (orders.status = 'paid' AND orders.amount > 100)",
+            vec![
+                "COUNT(orders.* WHERE (orders.status = 'paid') AND (orders.amount > 100), -INF, 0, days) > 0",
+            ],
+        ),
+        (
+            "orders.status = 'paid' AND users.age > 30 AND orders.amount > 100",
+            vec![
+                "COUNT(orders.* WHERE (orders.status = 'paid') AND (orders.amount > 100), -INF, 0, days) > 0",
+            ],
+        ),
+        (
+            "orders.amount > 100 AND (orders.status = 'paid' OR users.age > 30)",
+            vec![
+                "COUNT(orders.* WHERE (orders.amount > 100) AND (orders.status = 'paid'), -INF, 0, days) > 0",
+                "COUNT(orders.* WHERE orders.amount > 100, -INF, 0, days) > 0",
+            ],
+        ),
+        (
+            "orders.amount > 100 AND NOT orders.status = 'paid'",
+            vec![
+                "COUNT(orders.* WHERE orders.amount > 100, -INF, 0, days) > 0",
+                "COUNT(orders.* WHERE orders.status = 'paid', -INF, 0, days) > 0",
+            ],
+        ),
+        (
+            "products.category = 'a' AND orders.amount > 100 AND reviews.rating > 3",
+            vec![
+                "COUNT(orders.* WHERE (products.category = 'a') AND (orders.amount > 100), -INF, 0, days) > 0",
+                "COUNT(reviews.* WHERE reviews.rating > 3, -INF, 0, days) > 0",
+            ],
+        ),
+    ] {
+        let text = format!("{head}{filter}");
+        let got = resolve(
+            &text,
+            &schema("schema-1"),
+            &profile("RELATIONAL"),
+            &facts(),
+            &NoZones,
+        )
+        .unwrap();
+        assert!(got.query.is_some(), "{text}: {:?}", got.diagnostics);
+        let said: Vec<_> = got
+            .warnings
+            .iter()
+            .filter(|w| w.sentence == sdm_contract::Sentence::FilterReadAsCount)
+            .map(|w| w.fields["counted"].clone())
+            .collect();
+        let want: Vec<_> = want.into_iter().map(sdm_contract::Detail::text).collect();
+        assert_eq!(said, want, "{text}");
+    }
+}
+
 /// Any number of entity IDs is a query: the list's length bounds nothing,
 /// since the entities scored are the call's indices.
 #[test]

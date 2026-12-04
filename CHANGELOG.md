@@ -23,6 +23,8 @@ these packages. The three Python distributions share one version.
 - **An entity filter on a column many rows hold for each entity means some such row.**
   `FOR EACH customers.customer_id WHERE orders.status = 'paid'` was refused (`PQL_JOIN_EVENT_COLUMN_IN_ENTITY_FILTER`): an order is one of many for its customer.
   It now holds for a customer some of whose orders up to the example's anchor time is paid, as `COUNT(orders.* WHERE orders.status = 'paid', -INF, 0, days) > 0` does, and the client warns with `FILTER_CHOSE_EXAMPLES` (`filter_read_as_count`), naming that count.
+  Comparisons of the same table are met by one row together, as SQL's `EXISTS` reads them: `orders.status = 'paid' AND orders.amount > 100` keeps a customer one of whose orders is both, never one with a paid order and another over 100, and the warning names the one count `COUNT(orders.* WHERE (orders.status = 'paid') AND (orders.amount > 100), -INF, 0, days) > 0`.
+  `NOT` stands outside the count: `NOT (orders.status = 'paid' AND orders.amount > 100)` keeps a customer none of whose orders is both, and a comparison of the customer's own row is read beside the count.
   Contract 87 adds the warning.
   Where the query's target has no window, or the table has no time column, the filter is refused as before.
 - **A ranking's filter, and a list or labels read along a chain of links, are answered.**

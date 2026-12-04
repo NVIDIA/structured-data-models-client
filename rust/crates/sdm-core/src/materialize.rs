@@ -111,6 +111,7 @@ use sdm_request::options::{self, AskedAnchor, AskedSeed, Kind as Task};
 use sdm_request::payload::{self, Sampled};
 
 use crate::describe::{ask, describe};
+use crate::pql::exists;
 use crate::profiles::{Profile, Rule};
 use crate::run::{ArrowData, Asker, Attachment, Budget, internal};
 
@@ -943,76 +944,122 @@ fn operand(node: &PqlNode, home: &str, plan: &Plan) -> Result<Shape, CoreError> 
 }
 
 /// The entity filter `node` as a [`Shape`], as [`condition_shape`] reads
-/// it, except a condition on a column of a table many of whose rows one
-/// entity reaches: read as whether some such row, up to the example's
-/// anchor time, meets it, the count `COUNT(t.* WHERE <condition>, -INF, 0,
-/// days) > 0` the validation warns it means (owner decision D5, 3 Dec).
+/// it, except the comparisons of a table many of whose rows one entity
+/// reaches: read as whether some one such row, up to the example's anchor
+/// time, meets the boolean expression they make together, the count
+/// `COUNT(t.* WHERE <expression>, -INF, 0, days) > 0` the validation warns
+/// it means (owner decision D5, 3 Dec; [`exists::scope`]).
 fn entity_filter_shape(
     node: &PqlNode,
     entity_table: &str,
     plan: &Plan,
 ) -> Result<Shape, CoreError> {
+    let key = |leaf: &&PqlNode| counted_on(leaf, entity_table, plan);
+    scoped_shape(&exists::scope(&formula(node), &key), entity_table, plan)
+}
+
+/// `node`, a condition, `NOT`, `AND` or `OR`, as a [`exists::Formula`] of
+/// its conditions.
+fn formula(node: &PqlNode) -> exists::Formula<&PqlNode> {
+    use exists::{Formula, Op};
     match &node.kind {
-        NodeKind::Condition {
-            target, op, value, ..
-        } if column_of(target).is_some_and(|c| {
-            c.table != entity_table
-                && plan
-                    .reference(entity_table, &c.table)
-                    .is_some_and(|(_, r)| r.uses == Use::Exists)
-        }) =>
-        {
-            let column =
-                column_of(target).ok_or_else(|| invariant(Invariant::WellFormedCondition))?;
-            // Counted on the rows of the table the route turns at where the
-            // plan counts there (a table of no time of its own), the column
-            // read up their links; else on the table's own rows.
-            let turn = plan
-                .reference(entity_table, &column.table)
-                .and_then(|(_, r)| r.path.turn())
-                .filter(|turn| {
-                    plan.path(&column.table, entity_table).is_none()
-                        && plan.path(turn, entity_table).is_some()
-                });
-            let (counted, read) = match turn {
-                Some(turn) => (turn.to_owned(), operand(target, turn, plan)?),
-                None => (column.table.clone(), Shape::Column(column.column.clone())),
-            };
-            let meets = Shape::Condition {
-                target: Box::new(read),
-                test: test_of(*op, value)?,
-            };
-            Ok(Shape::Condition {
-                target: Box::new(Shape::Aggregated(Windowed {
-                    aggregation: Some(labels::Aggregation::Count),
-                    latest: None,
-                    table: counted.clone(),
-                    path: planned(plan, &counted, entity_table)?,
-                    column: None,
-                    filter: Some(Box::new(meets)),
-                    start: None,
-                    end: Offset::of(0, sdm_contract::pql::TimeUnit::Days),
-                })),
-                test: Test::Compare(labels::RelOp::Gt, Some(labels::Constant::Int(0))),
-            })
-        }
-        NodeKind::Logical { op, left, right } => {
-            let left = Box::new(entity_filter_shape(left, entity_table, plan)?);
-            let op = match op {
-                sdm_contract::pql::LogicalOp::Not => return Ok(Shape::Not(left)),
-                sdm_contract::pql::LogicalOp::And => labels::BoolOp::And,
-                sdm_contract::pql::LogicalOp::Or => labels::BoolOp::Or,
-            };
-            let right = right
-                .as_ref()
-                .ok_or_else(|| invariant(Invariant::WellFormedCondition))?;
-            Ok(Shape::Both {
-                op,
-                left,
-                right: Box::new(entity_filter_shape(right, entity_table, plan)?),
-            })
-        }
-        _ => condition_shape(node, &|node| shape(node, entity_table, plan)),
+        NodeKind::Logical {
+            op: sdm_contract::pql::LogicalOp::Not,
+            left,
+            right: None,
+        } => Formula::Not(Box::new(formula(left))),
+        NodeKind::Logical {
+            op,
+            left,
+            right: Some(right),
+        } if *op != sdm_contract::pql::LogicalOp::Not => Formula::Both(
+            if *op == sdm_contract::pql::LogicalOp::And {
+                Op::And
+            } else {
+                Op::Or
+            },
+            Box::new(formula(left)),
+            Box::new(formula(right)),
+        ),
+        _ => Formula::Leaf(node),
+    }
+}
+
+/// Where `node` is a condition of the entity filter on a column of a
+/// table many of whose rows one entity of `entity_table` reaches: the
+/// table whose rows it is counted on. That of the table the route turns
+/// at where the plan counts there (a table of no time of its own), the
+/// column read up their links; else the column's own.
+fn counted_on(node: &PqlNode, entity_table: &str, plan: &Plan) -> Option<String> {
+    let NodeKind::Condition { target, .. } = &node.kind else {
+        return None;
+    };
+    let column = column_of(target)?;
+    let (_, reference) = plan
+        .reference(entity_table, &column.table)
+        .filter(|(_, r)| column.table != entity_table && r.uses == Use::Exists)?;
+    let turn = reference.path.turn().filter(|turn| {
+        plan.path(&column.table, entity_table).is_none() && plan.path(turn, entity_table).is_some()
+    });
+    Some(turn.unwrap_or(&column.table).to_owned())
+}
+
+/// `scoped` as a [`Shape`]: each existence a count of the rows meeting
+/// its expression, each operand read on them ([`operand`]), up to the
+/// anchor, above zero.
+fn scoped_shape(
+    scoped: &exists::Scoped<&PqlNode, String>,
+    entity_table: &str,
+    plan: &Plan,
+) -> Result<Shape, CoreError> {
+    use exists::Scoped;
+    Ok(match scoped {
+        Scoped::Leaf(node) => condition_shape(node, &|node| shape(node, entity_table, plan))?,
+        Scoped::Some(counted, met) => Shape::Condition {
+            target: Box::new(Shape::Aggregated(Windowed {
+                aggregation: Some(labels::Aggregation::Count),
+                latest: None,
+                table: counted.clone(),
+                path: planned(plan, counted, entity_table)?,
+                column: None,
+                filter: Some(Box::new(met_shape(met, counted, plan)?)),
+                start: None,
+                end: Offset::of(0, sdm_contract::pql::TimeUnit::Days),
+            })),
+            test: Test::Compare(labels::RelOp::Gt, Some(labels::Constant::Int(0))),
+        },
+        Scoped::Not(inner) => Shape::Not(Box::new(scoped_shape(inner, entity_table, plan)?)),
+        Scoped::Both(op, left, right) => Shape::Both {
+            op: bool_op(*op),
+            left: Box::new(scoped_shape(left, entity_table, plan)?),
+            right: Box::new(scoped_shape(right, entity_table, plan)?),
+        },
+    })
+}
+
+/// `met`, the expression some row of `counted` meets, as a filter of
+/// those rows.
+fn met_shape(
+    met: &exists::Formula<&PqlNode>,
+    counted: &str,
+    plan: &Plan,
+) -> Result<Shape, CoreError> {
+    use exists::Formula;
+    Ok(match met {
+        Formula::Leaf(node) => condition_shape(node, &|target| operand(target, counted, plan))?,
+        Formula::Not(inner) => Shape::Not(Box::new(met_shape(inner, counted, plan)?)),
+        Formula::Both(op, left, right) => Shape::Both {
+            op: bool_op(*op),
+            left: Box::new(met_shape(left, counted, plan)?),
+            right: Box::new(met_shape(right, counted, plan)?),
+        },
+    })
+}
+
+fn bool_op(op: exists::Op) -> labels::BoolOp {
+    match op {
+        exists::Op::And => labels::BoolOp::And,
+        exists::Op::Or => labels::BoolOp::Or,
     }
 }
 

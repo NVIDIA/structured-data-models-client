@@ -11,10 +11,12 @@ use std::collections::BTreeSet;
 
 use crate::ast::{self, Kind, NodeRef};
 use crate::codes;
+use crate::exists::{self, Formula, Scoped};
 use crate::query::ParsedQuery;
 use crate::response::{Counted, Span, ValidationError, ValidationResponse};
 use crate::routes::{Followed, Reached, Routes};
 use crate::schema::{ColumnKey, Link, SchemaDefinition};
+use crate::types::BoolOp;
 
 /// A join could not be built: the merge of two windows overflowed, which
 /// Python raises rather than reports.
@@ -108,8 +110,11 @@ impl<'a> JoinValidator<'a> {
         self.target_filter_example = self.get_target_filter_example(query);
         self.target_condition = matches!(query.target_ast.borrow().kind, Kind::Condition { .. })
             .then(|| ast::to_string(&query.target_ast));
-        let (entity_ast, entity_response) =
+        let (entity_ast, mut entity_response) =
             self.infer_joins(&query.entity_ast, &entity_table, Context::EntityFilter)?;
+        if let Kind::Filter { condition, .. } = &entity_ast.borrow().kind {
+            entity_response.counted = self.counted(condition, &entity_table);
+        }
         query.entity_ast = entity_ast;
         let (target_ast, target_response) =
             self.infer_joins(&query.target_ast, &entity_table, Context::Target)?;
@@ -151,15 +156,15 @@ impl<'a> JoinValidator<'a> {
         Some(ast::to_string(&query.target_ast).replacen(&target_column, &filtered, 1))
     }
 
-    /// Where `condition`, a condition of the entity filter on the entity's
-    /// rows of `home`, tests `target`, a column of a table that holds many
-    /// rows for each entity, and the target has a window: the count it is
-    /// read as ([`Counted`], owner decision D5, 3 Dec), of the rows of that
-    /// table where it has a time column, else of the rows of the table the
-    /// route to it turns at going down and then up ([`Routes::turn`]),
-    /// where that one has, each reading the column up its links. None
-    /// otherwise, where the column is one value or is refused.
-    fn read_as_exists(&self, condition: &NodeRef, target: &NodeRef, home: &str) -> Option<Counted> {
+    /// Where `target`, the column a condition of the entity filter on the
+    /// entity's rows of `home` tests, is of a table that holds many rows
+    /// for each entity, and the target has a window: the table whose rows
+    /// the condition is counted on (owner decision D5, 3 Dec), that one
+    /// where it has a time column, else the table the route to it turns at
+    /// going down and then up ([`Routes::turn`]), where that one has, each
+    /// reading the column up its links. None otherwise, where the column is
+    /// one value or is refused.
+    fn counted_on(&self, target: &NodeRef, home: &str) -> Option<String> {
         let table = ast::column_name(target)?.table_name;
         if table == home
             || !self.allow_temporal_entity_filter
@@ -172,21 +177,39 @@ impl<'a> JoinValidator<'a> {
                 .table(name)
                 .is_some_and(|t| t.time_col.is_some())
         };
-        let counted = if timed(&table) {
-            table
+        if timed(&table) {
+            Some(table)
         } else {
-            self.routes.turn(home, &table).filter(|turn| timed(turn))?
+            self.routes.turn(home, &table).filter(|turn| timed(turn))
+        }
+    }
+
+    /// The counts `condition`, the entity filter on the rows of `home`,
+    /// is read as: one for each boolean expression whose comparisons are
+    /// counted on the rows of one table, held by some one of its rows
+    /// together ([`exists::scope`]), each as [`Counted`].
+    fn counted(&self, condition: &NodeRef, home: &str) -> Vec<Counted> {
+        let key = |leaf: &NodeRef| match &leaf.borrow().kind {
+            Kind::Condition { target, .. } => self.counted_on(target, home),
+            _ => None,
         };
-        let written = ast::to_string(condition);
-        Some(Counted {
-            counted: format!(
-                "COUNT({}.* WHERE {written}, -INF, 0, days) > 0",
-                crate::names::quote_name(&counted)
-            ),
-            condition: written,
-            table: counted,
-            home: home.to_owned(),
-        })
+        let mut found = Vec::new();
+        each_existence(
+            &exists::scope(&formula(condition), &key),
+            &mut |table, met| {
+                let written = written(met);
+                found.push(Counted {
+                    counted: format!(
+                        "COUNT({}.* WHERE {written}, -INF, 0, days) > 0",
+                        crate::names::quote_name(table)
+                    ),
+                    condition: written,
+                    table: table.to_owned(),
+                    home: home.to_owned(),
+                });
+            },
+        );
+        found
     }
 
     /// The refusal of `node`, a column of `table`, which holds many rows
@@ -476,10 +499,11 @@ impl<'a> JoinValidator<'a> {
                 return Ok((joined, response));
             }
             Shape::Condition(target) => {
+                // Read as a count, each with the comparisons of its rows
+                // beside it ([`Self::counted`]).
                 if context == Context::EntityFilter
-                    && let Some(counted) = self.read_as_exists(node, &target, source_table)
+                    && self.counted_on(&target, source_table).is_some()
                 {
-                    response.counted.push(counted);
                     return Ok((node.clone(), response));
                 }
                 let (new_target, target_response) =
@@ -539,4 +563,63 @@ fn missing(node: &NodeRef, explanation: &str) -> ValidationResponse {
 /// Whether the subtree holds an aggregation.
 pub fn contains_aggregation(node: &NodeRef) -> bool {
     ast::is_aggregation(node) || ast::children(node).iter().any(contains_aggregation)
+}
+
+/// `condition` as a [`Formula`] of its comparisons and whatever else it
+/// joins by `AND`, `OR` and `NOT`.
+fn formula(condition: &NodeRef) -> Formula<NodeRef> {
+    match &condition.borrow().kind {
+        Kind::Logical {
+            left,
+            op: BoolOp::Not,
+            right: None,
+        } => Formula::Not(Box::new(formula(left))),
+        Kind::Logical {
+            left,
+            op,
+            right: Some(right),
+        } if *op != BoolOp::Not => Formula::Both(
+            if *op == BoolOp::And {
+                exists::Op::And
+            } else {
+                exists::Op::Or
+            },
+            Box::new(formula(left)),
+            Box::new(formula(right)),
+        ),
+        _ => Formula::Leaf(condition.clone()),
+    }
+}
+
+/// Each existence of `scoped`, in order, with the table it counts.
+fn each_existence(
+    scoped: &Scoped<NodeRef, String>,
+    found: &mut dyn FnMut(&str, &Formula<NodeRef>),
+) {
+    match scoped {
+        Scoped::Leaf(_) => {}
+        Scoped::Some(table, met) => found(table, met),
+        Scoped::Not(inner) => each_existence(inner, found),
+        Scoped::Both(_, left, right) => {
+            each_existence(left, found);
+            each_existence(right, found);
+        }
+    }
+}
+
+/// `formula` as the query's text writes it ([`ast::to_string`]).
+fn written(formula: &Formula<NodeRef>) -> String {
+    match formula {
+        Formula::Leaf(node) => ast::to_string(node),
+        Formula::Not(inner) => format!("NOT ({})", written(inner)),
+        Formula::Both(op, left, right) => format!(
+            "({}) {} ({})",
+            written(left),
+            match op {
+                exists::Op::And => "AND",
+                exists::Op::Or => "OR",
+            },
+            written(right)
+        ),
+    }
 }

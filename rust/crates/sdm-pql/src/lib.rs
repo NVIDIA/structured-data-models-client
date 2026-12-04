@@ -21,6 +21,7 @@ pub mod conversions;
 pub mod dates;
 pub mod dor;
 pub mod escapes;
+pub mod exists;
 pub mod float_repr;
 pub mod lexer;
 pub mod literal;

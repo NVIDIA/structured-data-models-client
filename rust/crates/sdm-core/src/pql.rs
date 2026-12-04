@@ -42,6 +42,9 @@ use sdm_contract::{
 use sdm_engine::time::{Instant, Zones};
 use sdm_pql as parser;
 use sdm_pql::ast::{self, ConstValue, Kind, NodeRef};
+/// How an entity filter's comparisons of rows many of which one entity
+/// reaches are met together, shared with the materializer.
+pub(crate) use sdm_pql::exists;
 use sdm_pql::literal::Literal;
 use sdm_pql::types as t;
 
