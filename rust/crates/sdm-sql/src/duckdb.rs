@@ -299,6 +299,16 @@ impl SqlDialect for Duckdb {
         format!("day(last_day({date}))")
     }
 
+    /// `make_date` of the number's parts, a day its month does not have
+    /// null by `try`, which also holds the casts: several times cheaper
+    /// than the portable reading.
+    fn named_date(&self, value: &str) -> Option<String> {
+        let number = format!("CAST({value} AS BIGINT)");
+        Some(format!(
+            "try(make_date({number} // 10000, {number} // 100 % 100, {number} % 100))"
+        ))
+    }
+
     fn derived(&self, _request: &DataRequest, relation: &Relation, source: &str) -> Option<String> {
         Some(self.projected(relation, source))
     }

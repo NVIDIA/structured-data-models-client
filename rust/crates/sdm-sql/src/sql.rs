@@ -355,6 +355,14 @@ pub(crate) trait SqlDialect: Sync {
         format!("EXTRACT(DAY FROM ({date} + INTERVAL '1 month' - INTERVAL '1 day'))")
     }
 
+    /// `value`, a whole number written `YYYYMMDD` within 10101 and
+    /// 99991231, as the date it names, null where it names none, where the
+    /// dialect writes it more cheaply than [`yyyymmdd_date`] does; none, the
+    /// default, reads it so.
+    fn named_date(&self, _value: &str) -> Option<String> {
+        None
+    }
+
     // --- statement shapes that differ -------------------------------------------
 
     /// The row count of `table` (rendered) where `filtered` holds (the
@@ -767,6 +775,9 @@ fn aliased(text: &str, alias: &str) -> String {
 /// so no part fails on any value, whichever parts the database computes
 /// first; the condition then keeps only a number naming a date.
 pub(crate) fn yyyymmdd_date(d: &dyn SqlDialect, value: &str) -> String {
+    if let Some(date) = d.named_date(value) {
+        return format!("(CASE WHEN {value} BETWEEN 10101 AND 99991231 THEN {date} END)");
+    }
     let held = format!("CAST(LEAST(GREATEST({value}, 10101), 99991231) AS BIGINT)");
     let year = d.whole_div(&held, "10000");
     let month = format!("({} % 100)", d.whole_div(&held, "100"));
