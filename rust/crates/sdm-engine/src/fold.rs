@@ -61,14 +61,17 @@ fn escape(text: &str, out: &mut String) {
 /// Each value of one part, written with its tag; `None` for a null.
 fn written(name: &str, array: &ArrayRef, exact: bool) -> Result<Vec<Option<String>>, CoreError> {
     let len = array.len();
+    // A NaN part is a missing part, as a null is, so its row is no key
+    // (`composite-key-fixes.md`, rule 1).
     let number = |key: Key| match key {
-        Key::Int(value) => format!("i{value}"),
-        Key::Decimal { value, scale } => format!("d{value}e{scale}"),
-        Key::Float(bits) => format!("f{bits:016x}"),
+        Key::Float(bits) if f64::from_bits(bits).is_nan() => None,
+        Key::Int(value) => Some(format!("i{value}")),
+        Key::Decimal { value, scale } => Some(format!("d{value}e{scale}")),
+        Key::Float(bits) => Some(format!("f{bits:016x}")),
         Key::Text(text) => {
             let mut out = String::from("n");
             escape(&text, &mut out);
-            out
+            Some(out)
         }
     };
     Ok(match array.data_type() {
@@ -76,7 +79,7 @@ fn written(name: &str, array: &ArrayRef, exact: bool) -> Result<Vec<Option<Strin
             let text = arrow_cast_utf8(array);
             keys::read_numbers(&text)?
                 .into_iter()
-                .map(|key| key.map(number))
+                .map(|key| key.and_then(number))
                 .collect()
         }
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
@@ -131,7 +134,7 @@ fn written(name: &str, array: &ArrayRef, exact: bool) -> Result<Vec<Option<Strin
         other if keys::supported(other) => keys::read(array)
             .map_err(|_| refused(name, other))?
             .into_iter()
-            .map(|key| key.map(number))
+            .map(|key| key.and_then(number))
             .collect(),
         other => return Err(refused(name, other)),
     })

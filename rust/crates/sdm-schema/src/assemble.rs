@@ -62,13 +62,14 @@ pub(crate) fn can_identify(dtype: Dtype) -> bool {
 }
 
 /// Whether `column` can be one part of a key of `parts` columns: as
-/// [`can_identify`] for a key of one column; for a key of several, a date,
-/// a timestamp or a decimal as well, by its data type or by the type it was
-/// received as, each of which folds exactly (`composite-keys.md`).
+/// [`can_identify`] for a key of one column; for a key of several, a
+/// boolean, a date, a timestamp or a decimal as well, by its data type or
+/// by the type it was received as, each of which folds exactly
+/// (`composite-key-fixes.md`, rule 2).
 pub(crate) fn can_identify_part(column: &DescribedColumn, parts: usize) -> bool {
     can_identify(column.dtype)
         || (parts > 1
-            && (column.dtype == Dtype::Date
+            && (matches!(column.dtype, Dtype::Date | Dtype::Bool)
                 || matches!(
                     column.received,
                     ColumnType::Date32
@@ -318,6 +319,48 @@ fn assemble_described(
         // each column of exact numbers read as the links given read it.
         read_exact_numbers(&mut described, given);
         let mut kept = Vec::new();
+        // One relationship per part of a key of several columns does not
+        // link that key (`composite-key-fixes.md`, rule 5): refused with
+        // the way to link it, never read as links to each part's values.
+        for link in given {
+            let [foreign, referenced] = link.as_slice() else {
+                continue;
+            };
+            let parts = given.iter().filter(|other| {
+                matches!(other.as_slice(), [f, r]
+                    if f.table == foreign.table
+                        && r.table == referenced.table
+                        && r.column != referenced.column)
+            });
+            if to_one_part(&described, link)
+                && parts
+                    .into_iter()
+                    .any(|other| to_one_part(&described, other))
+            {
+                return Err(invalid(
+                    Sentence::LinkCompositeKey,
+                    "relationships name the parts of a key of several columns one by one",
+                    "relationships",
+                )
+                .with_field("source_table", Detail::text(&foreign.table))
+                .with_field("source_column", Detail::text(&foreign.column))
+                .with_field("target_table", Detail::text(&referenced.table))
+                .with_field("target_column", Detail::text(&referenced.column))
+                .with_field("reason", Detail::text("composite_key"))
+                .with_field(
+                    "key",
+                    Detail::List(
+                        described
+                            .iter()
+                            .find(|t| t.name == referenced.table)
+                            .map_or_else(Vec::new, |t| t.primary_key.clone())
+                            .into_iter()
+                            .map(Scalar::Utf8)
+                            .collect(),
+                    ),
+                ));
+            }
+        }
         for link in given {
             if fold::is_composite(link) {
                 keep(&described, link, &mut composite, &mut warnings);
@@ -340,6 +383,21 @@ fn assemble_described(
         // state it, and giving them is no word on it (`composite-keys.md`).
         for link in declared.iter().filter(|link| fold::is_composite(link)) {
             keep(&described, link, &mut composite, &mut warnings);
+        }
+        // And those found by name, which the caller's relationships cannot
+        // state either, so giving them removes none (`composite-key-fixes.md`,
+        // rule 6), as `Schema(tables, relationships)` keeps them.
+        if infer_by_name {
+            for link in fold::links_by_name(&described) {
+                let (foreign, referenced) = fold::ends(&link);
+                let held_already = composite.iter().any(|kept| {
+                    let (f, r) = fold::ends(kept);
+                    f[0].table == foreign[0].table && r[0].table == referenced[0].table
+                });
+                if !held_already {
+                    keep(&described, &link, &mut composite, &mut warnings);
+                }
+            }
         }
         kept
     } else {
@@ -387,6 +445,15 @@ fn assemble_described(
                 Ok(()) => links.push(link),
                 // A link inferred or declared names columns the tables hold.
                 Err(Unjoinable::Missing) => {}
+                // A declared link to one part of a key of several columns
+                // reads that part's values, as one the caller gives does
+                // (`composite-key-fixes.md`, rule 4).
+                Err(Unjoinable::NotTheKey)
+                    if to_one_part(&described, &link)
+                        && joins_by_types(&described, &link, &HostTypes::default()) =>
+                {
+                    links.push(link);
+                }
                 Err(why) => warnings.push(cannot_join(&described, &link, why)),
             }
         }
@@ -1138,6 +1205,19 @@ pub fn joins(
 /// the schema holds: a link to that column's values, also where the table
 /// is keyed by several columns and the link names one of them
 /// (`composite-keys.md`, point 7).
+/// Whether `link` refers to one column of its target's primary key of
+/// several columns.
+fn to_one_part(tables: &[DescribedTable], link: &[ColumnRef]) -> bool {
+    let [_, referenced] = link else {
+        return false;
+    };
+    tables.iter().any(|t| {
+        t.name == referenced.table
+            && t.primary_key.len() > 1
+            && t.primary_key.contains(&referenced.column)
+    })
+}
+
 fn links_to_a_value(tables: &[DescribedTable], link: &[ColumnRef]) -> bool {
     let [_, referenced] = link else {
         return false;

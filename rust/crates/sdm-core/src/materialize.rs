@@ -3865,7 +3865,16 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             // The key's type as the rows hold it: a frame's own, else the
             // type the provider hands over.
             let key = match &frames {
-                Some(frames) => frames.column_type(&asked.entity_table, &asked.entity_column)?,
+                // A table of the values of one column (a value entity, such
+                // as one part of a key of several) holds that column's type
+                // (`composite-key-fixes.md`): the frames hold the column,
+                // never the table of its values.
+                Some(frames) => match sdm_contract::names::decode(&asked.entity_table) {
+                    Some(sdm_contract::names::Hidden::ValueTable { table, column }) => {
+                        frames.column_type(&table, &column)?
+                    }
+                    _ => frames.column_type(&asked.entity_table, &asked.entity_column)?,
+                },
                 None => graph
                     .table(&asked.entity_table)
                     .and_then(|t| t.column(&asked.entity_column))

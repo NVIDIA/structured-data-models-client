@@ -155,6 +155,12 @@ fn ordered(
     }
     let target = table(tables, &referenced[0].table).ok_or(None)?;
     let key = &target.primary_key;
+    if key.is_empty() {
+        // The target's key was left out, which its own warning says by its
+        // columns and why; this link adds no word naming an empty key
+        // (`composite-key-fixes.md`, rule 7).
+        return Err(None);
+    }
     let wanted: BTreeSet<&str> = referenced.iter().map(|c| c.column.as_str()).collect();
     if key.len() != referenced.len()
         || wanted != key.iter().map(String::as_str).collect::<BTreeSet<_>>()

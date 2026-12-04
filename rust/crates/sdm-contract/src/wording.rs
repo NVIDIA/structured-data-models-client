@@ -576,7 +576,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"{source_table}.{source_column} -> {target_table}.{target_column} does not join to a primary key: table {target_table!r} has no primary key. A relationship points at the key that identifies a row, so set that key first if it is not the one inference found"#,
         ),
         S::LinkCompositeKey => said(
-            r#"{source_table}.{source_column} -> {target_table}.{target_column} points at {target_table!r}, whose primary key is {key!r}. An edge joins one column to one key, so a table with a composite key cannot be the target of a relationship"#,
+            r#"{source_table}.{source_column} -> {target_table}.{target_column} points at {target_table!r}, whose primary key is {key!r}. An edge joins one column to one key, so a table with a composite key cannot be the target of a relationship. To link a key of several columns, name the referring columns as the key's columns are named, or declare the foreign key in the source"#,
         ),
         S::LinkTypes => said(
             r#"{source_table}.{source_column} -> {target_table}.{target_column} joins {source_dtype!r} to {target_dtype!r}, which cannot match. Give both columns the same kind of value"#,
@@ -620,7 +620,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"{table}.{column} identifies a row, but {missing:,} row(s) have no value for it. Those rows cannot be scored and the model will not see them; fill or drop them, or name a different primary key."#,
         ),
         S::KeyNoValueColumns => said(
-            r#"{table}.{columns!d} identifies a row, but {missing:,} row(s) have no value for it. Those rows cannot be scored and the model will not see them; fill or drop them, or name a different primary key."#,
+            r#"the primary key of {table!r}, {columns!l}, has {missing:,} row(s) with no value in part of it. Those rows are no key: they cannot be scored, the model will not see them, and a row pointing at them links to nothing; fill or drop them, or name a different primary key."#,
         ),
         S::KeyRepeatsColumn => said(
             r#"{table}.{column} identifies a row {repeats:,} time(s) it has already been used, e.g. {example!p}. Those rows are indistinguishable to the model. Name a different primary key if this column is a foreign key rather than an identifier."#,

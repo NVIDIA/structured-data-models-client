@@ -132,10 +132,11 @@ pub fn hold(
         let key = table.primary_key.clone();
         let repeats = count.repeats();
         let is_stated = stated.contains(&table.name);
-        // A key of several columns is only ever named, never declared:
-        // the catalog's is read as no key (`crate::infer::preview`).
-        let declared =
-            !is_stated && matches!(key.as_slice(), [one] if table.declared.contains(one));
+        // Declared: a key of one column the catalog declares, or any key of
+        // several not named, since inference never makes one: the catalog
+        // declared it (`composite-key-fixes.md`, rule 1).
+        let declared = !is_stated
+            && (key.len() > 1 || matches!(key.as_slice(), [one] if table.declared.contains(one)));
         let name = table.name.clone();
         let refused = |sentence: Sentence, message: &'static str| {
             let (field, columns) = named(&key);
@@ -155,7 +156,10 @@ pub fn hold(
                 declined.push((*at, key[0].clone(), count));
                 continue;
             }
-        } else if count.missing > 0 && is_stated {
+        } else if count.missing > 0 && is_stated && key.len() == 1 {
+            // A key of several columns with a missing part in a row is kept:
+            // that row is no key, said below with its count
+            // (`composite-key-fixes.md`, rule 1).
             return Err(refused(
                 by_columns(
                     &key,
@@ -172,7 +176,9 @@ pub fn hold(
                 .unique
                 .iter()
                 .any(|set| !set.is_empty() && set.iter().all(|c| key.contains(c)));
-            let unenforced = declared && !enforced;
+            // The sentence naming the source's unenforced key names one
+            // column; a key of several is said by its columns.
+            let unenforced = declared && !enforced && key.len() == 1;
             let sentence = if unenforced {
                 // The source declares the key and does not hold its rows to
                 // it, which the reference says of the source by name.
@@ -280,48 +286,20 @@ pub fn hold_frame(
             "frame key counts exceed their population",
         ));
     }
-    if count.missing > 0 && table.primary_key.len() > 1 {
-        if count.missing_columns.is_empty()
+    // A key of several columns with a missing part in a row keeps: that row
+    // is no key, counted by the rules below (`composite-key-fixes.md`,
+    // rule 1). Only observations that disagree with the key are refused.
+    if count.missing > 0
+        && table.primary_key.len() > 1
+        && (count.missing_columns.is_empty()
             || count
                 .missing_columns
                 .iter()
-                .any(|c| !table.primary_key.contains(c))
-        {
-            return Err(CoreError::protocol(
-                Sentence::InvalidMessage,
-                "frame key missing-column observations disagree with the key",
-            ));
-        }
-        return Err(CoreError::new(
-            Sentence::FrameKeyMissingParts,
-            "frame key contains missing parts",
-        )
-        .with_field("table", Detail::text(name))
-        .with_field(
-            "columns",
-            Detail::List(
-                table
-                    .primary_key
-                    .iter()
-                    .cloned()
-                    .map(sdm_contract::Scalar::Utf8)
-                    .collect(),
-            ),
-        )
-        .with_field(
-            "parts",
-            Detail::List(
-                count
-                    .missing_columns
-                    .iter()
-                    .cloned()
-                    .map(sdm_contract::Scalar::Utf8)
-                    .collect(),
-            ),
-        )
-        .with_field(
-            "missing",
-            Detail::Scalar(sdm_contract::Scalar::UInt64(count.missing)),
+                .any(|c| !table.primary_key.contains(c)))
+    {
+        return Err(CoreError::protocol(
+            Sentence::InvalidMessage,
+            "frame key missing-column observations disagree with the key",
         ));
     }
     let inferred = crate::infer::InferredTable {
