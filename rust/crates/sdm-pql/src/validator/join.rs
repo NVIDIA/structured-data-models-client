@@ -287,7 +287,11 @@ impl<'a> JoinValidator<'a> {
             {
                 self.value_target(node, home, table, &turn)
             }
-            (Reached::Exists, Context::Target | Context::Aggregation) => {
+            // A filter of an aggregation's rows holds where some reached
+            // row meets it (SQL `EXISTS`, owner decision B2;
+            // `one-row-links.md`).
+            (Reached::Exists, Context::Aggregation) => ValidationResponse::default(),
+            (Reached::Exists, Context::Target) => {
                 let column = ast::column_name(node)
                     .map(|c| c.col_name)
                     .unwrap_or_default();
@@ -533,6 +537,27 @@ impl<'a> JoinValidator<'a> {
                     *target = new_target;
                 }
                 response = response.merge(target_response);
+                // Comparisons of one table many of whose rows an aggregated
+                // row reaches are met by one row only side by side in one
+                // AND or one OR with no NOT on them.
+                let key = |leaf: &NodeRef| match &leaf.borrow().kind {
+                    Kind::Condition { target, .. } => ast::column_name(target)
+                        .map(|c| c.table_name)
+                        .filter(|table| {
+                            *table != target_table
+                                && self.routes.reference(&target_table, table) == Reached::Exists
+                        }),
+                    _ => None,
+                };
+                let shaped = formula(&condition);
+                if context == Context::Aggregation
+                    && let Some(table) = exists::repeated(&shaped, &key).into_iter().next()
+                {
+                    return Ok((
+                        node.clone(),
+                        repeated_in_filter(&condition, &table, &target_table),
+                    ));
+                }
                 let (new_condition, condition_response) =
                     self.infer_joins(&condition, &target_table, context)?;
                 if let Kind::Filter { condition, .. } = &mut node.borrow_mut().kind {
@@ -610,6 +635,28 @@ fn each_existence(
             each_existence(right, found);
         }
     }
+}
+
+/// The `PQL_JOIN_REPEATED_TABLE_NEEDS_COUNT` refusal of `condition`, an
+/// aggregation's filter on the rows of `home`, which compares `table`'s
+/// rows, many for each row of `home`, other than side by side in one `AND`
+/// or one `OR` with no `NOT` on them.
+fn repeated_in_filter(condition: &NodeRef, table: &str, home: &str) -> ValidationResponse {
+    let shown = crate::names::quote_name(table);
+    ValidationResponse::error(ValidationError::new(
+        "Invalid filter",
+        format!(
+            "{}: The filter '{}' compares rows of table '{shown}' more than once, other than \
+             side by side in one AND or one OR with no NOT on them. Table '{shown}' can hold \
+             many rows for each '{home}' row, so it is not plain whether one row must meet \
+             these comparisons together or each may be met by a row of its own. Write the \
+             comparisons one row must meet together side by side in one AND.",
+            loc_start(condition),
+            ast::to_string(condition)
+        ),
+        codes::JOIN_REPEATED_TABLE_NEEDS_COUNT,
+        span(condition),
+    ))
 }
 
 /// `formula` as the query's text writes it ([`ast::to_string`]).

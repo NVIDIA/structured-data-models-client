@@ -98,12 +98,6 @@ KNOWN: list[Known] = [
         'table with no time is refused for want of a time column, not read '
         'on the timed rows that reach it',
     ),
-    Known(
-        lambda case: case.question.filter == 'linked-down',
-        'owner decision D5 (open): a filter on a column many rows reached '
-        'down a link hold is refused as before, not read as some row '
-        'reached meeting it',
-    ),
 ]
 
 

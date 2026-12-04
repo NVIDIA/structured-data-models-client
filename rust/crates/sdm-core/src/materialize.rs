@@ -373,6 +373,21 @@ struct Windowed {
     /// for a window open to the past (`-INF`).
     start: Option<Offset>,
     end: Offset,
+    /// Each "some row" test its filter holds: a column of the aggregated
+    /// rows read as whether some row of another table, many of whose rows
+    /// one aggregated row reaches, meets a condition (`one-row-links.md`).
+    exists: Vec<Exists>,
+}
+
+/// One "some row" test of an aggregation's filter: the hidden column of
+/// the aggregated rows it is read into, the reference whose path reaches
+/// the other table, and the condition some reached row meets, over that
+/// table's own columns.
+#[derive(Debug, Clone)]
+struct Exists {
+    name: String,
+    reference: usize,
+    met: Shape,
 }
 
 /// What a condition tests its operand against.
@@ -857,12 +872,12 @@ fn shape(node: &PqlNode, entity_table: &str, plan: &Plan) -> Result<Shape, CoreE
             };
             // A column of the aggregated table, or its rows a filter
             // chooses (`execute_filter`).
+            let mut exists = Vec::new();
             let (column, filter) = match &target.kind {
                 NodeKind::Filter { target, condition } => {
                     let column =
                         column_of(target).ok_or_else(|| invariant(Invariant::AggregatesAColumn))?;
-                    let filter =
-                        condition_shape(condition, &|node| operand(node, &column.table, plan))?;
+                    let filter = filter_shape(condition, &column.table, plan, &mut exists)?;
                     (column, Some(Box::new(filter)))
                 }
                 _ => (
@@ -901,6 +916,7 @@ fn shape(node: &PqlNode, entity_table: &str, plan: &Plan) -> Result<Shape, CoreE
                     filter,
                     start: window.start.map(|start| Offset::of(start, window.unit)),
                     end: Offset::of(window.end, window.unit),
+                    exists: Vec::new(),
                 }));
             }
             let path = planned(plan, &column.table, entity_table)?;
@@ -913,6 +929,7 @@ fn shape(node: &PqlNode, entity_table: &str, plan: &Plan) -> Result<Shape, CoreE
                 filter,
                 start: window.start.map(|start| Offset::of(start, window.unit)),
                 end: Offset::of(window.end, window.unit),
+                exists,
             }))
         }
         NodeKind::Condition { .. } | NodeKind::Logical { .. } => {
@@ -935,15 +952,19 @@ fn target_shape(node: &PqlNode, entity: &str, plan: &Plan) -> Result<Shape, Core
         ..
     } = &node.kind
     {
+        let mut exists = Vec::new();
         let (column, filter) = match &target.kind {
             NodeKind::Filter { target, condition } => {
                 let column =
                     column_of(target).ok_or_else(|| invariant(Invariant::AggregatesAColumn))?;
                 (
                     column,
-                    Some(Box::new(condition_shape(condition, &|node| {
-                        operand(node, &column.table, plan)
-                    })?)),
+                    Some(Box::new(filter_shape(
+                        condition,
+                        &column.table,
+                        plan,
+                        &mut exists,
+                    )?)),
                 )
             }
             _ => (
@@ -970,6 +991,7 @@ fn target_shape(node: &PqlNode, entity: &str, plan: &Plan) -> Result<Shape, Core
                 filter,
                 start: window.start.map(|start| Offset::of(start, window.unit)),
                 end: Offset::of(window.end, window.unit),
+                exists: Vec::new(),
             }));
         }
         let path = planned(plan, &column.table, entity)?;
@@ -982,6 +1004,7 @@ fn target_shape(node: &PqlNode, entity: &str, plan: &Plan) -> Result<Shape, Core
             filter,
             start: window.start.map(|start| Offset::of(start, window.unit)),
             end: Offset::of(window.end, window.unit),
+            exists,
         }));
     }
     shape(node, entity, plan)
@@ -1142,6 +1165,7 @@ fn scoped_shape(
                 filter: Some(Box::new(met_shape(met, counted, plan)?)),
                 start: None,
                 end: Offset::of(0, sdm_contract::pql::TimeUnit::Days),
+                exists: Vec::new(),
             })),
             test: Test::Compare(labels::RelOp::Gt, Some(labels::Constant::Int(0))),
         },
@@ -1169,6 +1193,70 @@ fn met_shape(
             op: bool_op(*op),
             left: Box::new(met_shape(left, counted, plan)?),
             right: Box::new(met_shape(right, counted, plan)?),
+        },
+    })
+}
+
+/// An aggregation's filter `node` over the rows of `home` as a [`Shape`]:
+/// each comparison of a table many of whose rows one row of `home`
+/// reaches read as whether some reached row meets it, the comparisons of
+/// one such table side by side in one `AND` met by one row together
+/// ([`exists::scope`], as the entity filter reads them); each such test
+/// a hidden column of `home`'s rows, recorded in `found`
+/// (`one-row-links.md`).
+fn filter_shape(
+    node: &PqlNode,
+    home: &str,
+    plan: &Plan,
+    found: &mut Vec<Exists>,
+) -> Result<Shape, CoreError> {
+    let key = |leaf: &&PqlNode| -> Option<usize> {
+        let NodeKind::Condition { target, .. } = &leaf.kind else {
+            return None;
+        };
+        let column = column_of(target)?;
+        if column.table == home {
+            return None;
+        }
+        plan.reference(home, &column.table)
+            .filter(|(_, r)| r.uses == Use::Exists)
+            .map(|(index, _)| index)
+    };
+    let scoped = exists::scope(&formula(node), &key);
+    filter_scoped(&scoped, home, plan, found)
+}
+
+fn filter_scoped(
+    scoped: &exists::Scoped<&PqlNode, usize>,
+    home: &str,
+    plan: &Plan,
+    found: &mut Vec<Exists>,
+) -> Result<Shape, CoreError> {
+    use exists::Scoped;
+    Ok(match scoped {
+        Scoped::Leaf(node) => condition_shape(node, &|node| operand(node, home, plan))?,
+        Scoped::Some(reference, met) => {
+            let table = &plan
+                .references
+                .get(*reference)
+                .ok_or_else(|| internal("a filter's test names no reference"))?
+                .table;
+            let name = names::reference_column(*reference, &format!("some{}", found.len()));
+            found.push(Exists {
+                name: name.clone(),
+                reference: *reference,
+                met: met_shape(met, table, plan)?,
+            });
+            Shape::Condition {
+                target: Box::new(Shape::Column(name)),
+                test: Test::Compare(labels::RelOp::Eq, Some(labels::Constant::Bool(true))),
+            }
+        }
+        Scoped::Not(inner) => Shape::Not(Box::new(filter_scoped(inner, home, plan, found)?)),
+        Scoped::Both(op, left, right) => Shape::Both {
+            op: bool_op(*op),
+            left: Box::new(filter_scoped(left, home, plan, found)?),
+            right: Box::new(filter_scoped(right, home, plan, found)?),
         },
     })
 }
@@ -5820,6 +5908,12 @@ pub(crate) struct Extension<'g> {
     tables: Vec<&'g Table>,
     /// The column read where the path ends.
     column: String,
+    /// For a "some row" test ([`Exists`]): the condition some row reached
+    /// meets, read into a boolean column named `name`.
+    met: Option<Shape>,
+    /// For a "some row" test: the table each step reaches, none for a
+    /// table of values, which no source holds.
+    reached: Vec<Option<&'g Table>>,
 }
 
 impl Extension<'_> {
@@ -5850,13 +5944,18 @@ fn held_by(plan: &Plan, home: &str, column: &str) -> Result<(String, String), Co
     })
 }
 
-/// The column of a link of one column walked up: its own, on the child.
+/// The column of the table a step leaves from that the step joins on, a
+/// link of one column: walked up, the child's link column; walked down to
+/// a child keyed by the link ([`PathStep::keyed`]), the parent's key the
+/// child's key holds, by which the child's one row is looked up.
+///
+/// [`PathStep::keyed`]: sdm_contract::plan::PathStep::keyed
 fn link_column(step: &sdm_contract::plan::PathStep) -> Result<String, CoreError> {
-    let (child, _) = step
+    let (child, parent) = step
         .link
         .single()
         .ok_or_else(|| internal("a link of several columns was read as a link of one"))?;
-    Ok(child.to_owned())
+    Ok(if step.up { child } else { parent }.to_owned())
 }
 
 /// The read along a reference of `plan` that the column `name` of its
@@ -5895,7 +5994,42 @@ fn extension<'g>(
         tables,
         path,
         column,
+        met: None,
+        reached: Vec::new(),
     }))
+}
+
+/// The read of `test`, a "some row" test of an aggregation's filter,
+/// along its reference's path.
+fn exists_extension<'g>(
+    graph: &'g Graph,
+    plan: &Plan,
+    test: &Exists,
+) -> Result<Extension<'g>, CoreError> {
+    let reference = plan
+        .references
+        .get(test.reference)
+        .ok_or_else(|| internal("a filter's test names no reference"))?;
+    let path = reference.path.clone();
+    let first = path
+        .steps
+        .first()
+        .ok_or_else(|| internal("a reference follows no link"))?;
+    let reached = path
+        .tables()
+        .into_iter()
+        .skip(1)
+        .map(|table| graph.table(table))
+        .collect();
+    Ok(Extension {
+        name: test.name.clone(),
+        start: link_column(first)?,
+        tables: Vec::new(),
+        path,
+        column: test.name.clone(),
+        met: Some(test.met.clone()),
+        reached,
+    })
 }
 
 /// The reads along references of `plan` that `columns`, the columns
@@ -6078,12 +6212,20 @@ fn fetches<'g>(
         if let Some(filter) = &windowed.filter {
             filter.entity_columns(&mut columns);
         }
+        for test in &windowed.exists {
+            columns.remove(&test.name);
+        }
         // A column of another table is read along its reference's path,
         // from the column of the aggregated table the path starts from,
         // which the aggregated table's read holds. Each aggregation's in
         // its order, after those of the aggregations before it on the same
         // path.
-        let references = extensions(graph, plan, &mut columns)?;
+        let mut references = extensions(graph, plan, &mut columns)?;
+        for test in &windowed.exists {
+            let read = exists_extension(graph, plan, test)?;
+            columns.insert(read.start.clone());
+            references.push(read);
+        }
         match out.iter_mut().find(|f| f.key() == key) {
             Some(fetch) => {
                 fetch.start = earliest(fetch.start, windowed.start);
@@ -6794,6 +6936,16 @@ async fn extended(
     let mut fields: Vec<arrow_schema::FieldRef> = rows.schema().fields().iter().cloned().collect();
     let mut columns = rows.columns().to_vec();
     for read in reads {
+        if let Some(met) = &read.met {
+            let values = some_row(asker, times, read, met, named(&rows, &read.start)?).await?;
+            fields.push(Arc::new(arrow_schema::Field::new(
+                &read.name,
+                DataType::Boolean,
+                false,
+            )));
+            columns.push(values);
+            continue;
+        }
         let mut values = Arc::clone(named(&rows, &read.start)?);
         for (at, table) in read.tables.iter().enumerate() {
             let column = match read.path.steps.get(at + 1) {
@@ -6826,6 +6978,72 @@ async fn extended(
     }
     RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns)
         .map_err(|_| internal("rows with a column read along a path do not align"))
+}
+
+/// For each of the rows whose column `read.start` holds `start`, whether
+/// some row its reference's path reaches meets `met` (SQL `EXISTS`): one
+/// read for each step, by the keys held there, each (row, key) pair kept
+/// once; a table of values costs no read. Plain true or false: a row
+/// reaching no row, or none meeting `met`, is false. The rows reached are
+/// read as they are now (`one-row-links.md`).
+async fn some_row(
+    asker: &Asker,
+    times: &Times,
+    read: &Extension<'_>,
+    met: &Shape,
+    start: &ArrayRef,
+) -> Result<ArrayRef, CoreError> {
+    let rows = start.len();
+    let (mut keys, which) = distinct_keys(start)?;
+    let mut pairs: Vec<(usize, usize)> = which
+        .iter()
+        .enumerate()
+        .filter_map(|(row, key)| key.map(|key| (row, key)))
+        .collect();
+    let last = read.path.steps.len() - 1;
+    for (at, step) in read.path.steps.iter().enumerate() {
+        let by = (!step.up).then_some(&step.link);
+        if at < last && step.up && step.through_values {
+            // A table of values: the value held is its key.
+            continue;
+        }
+        let table = read.reached[at]
+            .ok_or_else(|| internal("a table of a reference is not in the graph"))?;
+        if at < last {
+            let column = link_column(&read.path.steps[at + 1])?;
+            let (batch, of) = step_batch(
+                asker,
+                times,
+                table,
+                by,
+                &keys,
+                std::slice::from_ref(&column),
+            )
+            .await?;
+            (keys, pairs) = paired(&pairs, named(&batch, &column)?, &of)?;
+            continue;
+        }
+        let mut wanted = BTreeSet::new();
+        met.entity_columns(&mut wanted);
+        let wanted: Vec<String> = wanted.into_iter().collect();
+        let (batch, of) = step_batch(asker, times, table, by, &keys, &wanted).await?;
+        let truth = labels::truth(&row_condition(met, &batch)?)?;
+        let mut key_holds = vec![false; keys.len()];
+        for (row, key) in of.iter().enumerate() {
+            if let Some(key) = key
+                && truth.values[row]
+                && truth.mask[row]
+            {
+                key_holds[*key] = true;
+            }
+        }
+        let mut held = vec![false; rows];
+        for (row, key) in pairs.iter() {
+            held[*row] |= key_holds[*key];
+        }
+        return Ok(Arc::new(arrow_array::BooleanArray::from(held)));
+    }
+    Err(internal("a reference follows no link"))
 }
 
 /// The keys of the aggregated table's joining column that `fetch`'s route
@@ -6975,6 +7193,98 @@ async fn step_rows(
     };
     let found = Arc::clone(named(&rows, column)?);
     Ok((found, batch.into_iter().map(Some).collect()))
+}
+
+/// The `columns` of each row of `table` the keys held reach, and, for
+/// each, the position of its key, as [`step_rows`] reads one column.
+async fn step_batch(
+    asker: &Asker,
+    times: &Times,
+    table: &Table,
+    by: Option<&GraphLink>,
+    keys: &ArrayRef,
+    columns: &[String],
+) -> Result<(RecordBatch, Vec<Option<usize>>), CoreError> {
+    let names: Vec<&str> = columns.iter().map(String::as_str).collect();
+    let (rows, batch) = match (&times.frames, by) {
+        // A step down from a table of values, which the frames do not
+        // hold: the child's rows whose link column holds a key.
+        (Some(frames), Some(edge)) if names::is_value_table(&edge.parent) => holding(
+            &frames.admitted(&table.name)?,
+            edge.column()?,
+            keys,
+            columns,
+        )?,
+        (Some(frames), Some(edge)) => frames.linked(edge, keys, columns)?,
+        (Some(frames), None) => frames.keyed(table, keys, columns)?,
+        (None, Some(edge)) => {
+            let rows = keyed_rows(asker, table, edge.column()?, &names, keys).await?;
+            let batch = batches(&rows, keys.len())?;
+            (rows, batch)
+        }
+        (None, None) => {
+            let rows = keyed_rows(asker, table, &graph_key(table)?, &names, keys).await?;
+            let batch = batches(&rows, keys.len())?;
+            (rows, batch)
+        }
+    };
+    Ok((rows, batch.into_iter().map(Some).collect()))
+}
+
+/// The `columns` of the rows of `rows` whose `column` holds one of
+/// `keys`, each with its key's position; a null holds none.
+fn holding(
+    rows: &RecordBatch,
+    column: &str,
+    keys: &ArrayRef,
+    columns: &[String],
+) -> Result<(RecordBatch, Vec<usize>), CoreError> {
+    let held = named(rows, column)?;
+    let field = arrow_row::SortField::new(keys.data_type().clone());
+    let converter = arrow_row::RowConverter::new(vec![field])
+        .map_err(|_| internal("keys could not be compared"))?;
+    let held = arrow_cast::cast(held, keys.data_type())
+        .map_err(|_| internal("a link column could not be read as its keys"))?;
+    let wanted = converter
+        .convert_columns(std::slice::from_ref(keys))
+        .map_err(|_| internal("keys could not be compared"))?;
+    let have = converter
+        .convert_columns(std::slice::from_ref(&held))
+        .map_err(|_| internal("keys could not be compared"))?;
+    let mut at: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+    for key in 0..keys.len() {
+        if keys.is_valid(key) {
+            at.entry(wanted.row(key).as_ref().to_vec()).or_insert(key);
+        }
+    }
+    let mut picked = Vec::new();
+    let mut batch = Vec::new();
+    for row in 0..held.len() {
+        if held.is_valid(row)
+            && let Some(&key) = at.get(have.row(row).as_ref())
+        {
+            picked.push(u32::try_from(row).map_err(|_| internal("too many rows"))?);
+            batch.push(key);
+        }
+    }
+    let indices = UInt32Array::from(picked);
+    let mut fields = Vec::with_capacity(columns.len());
+    let mut arrays = Vec::with_capacity(columns.len());
+    for name in columns {
+        let array = named(rows, name)?;
+        fields.push(arrow_schema::Field::new(
+            name,
+            array.data_type().clone(),
+            true,
+        ));
+        arrays.push(
+            arrow_select::take::take(array.as_ref(), &indices, None)
+                .map_err(|_| internal("rows could not be taken"))?,
+        );
+    }
+    let out = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), arrays)
+        .map_err(|_| internal("rows taken do not align"))?;
+    Ok((out, batch))
 }
 
 /// The pairs `pairs` reach through a step: each (entity, key) to each value
@@ -7856,6 +8166,7 @@ mod tests {
                 filter: None,
                 start: Some(Offset::of(0, TimeUnit::Days)),
                 end: Offset::of(30, TimeUnit::Days),
+                exists: Vec::new(),
             })),
             test: Test::Compare(op, Some(labels::Constant::Int(0))),
         }

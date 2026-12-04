@@ -234,7 +234,7 @@ pub(crate) async fn extract(
         .filter(|key| *key == asked.entity_column)
         .ok_or_else(|| not_yet("entity_key"))?;
     let key_type = column_type(&graph, frames.as_ref(), &entity.name, key)?;
-    let output_type = target_type(&asked, &graph, frames.as_ref())?;
+    let output_type = target_type(&asked, &plan, &graph, frames.as_ref())?;
     let seed = match inputs.seed {
         Some(seed) => seed,
         None if inputs.unseeded => {
@@ -606,6 +606,7 @@ fn column_type(
 
 fn target_type(
     asked: &Asked,
+    plan: &Plan,
     graph: &Graph,
     frames: Option<&frames::FrameGraph>,
 ) -> Result<DataType, CoreError> {
@@ -620,7 +621,10 @@ fn target_type(
         }
         Shape::Condition { .. } | Shape::Both { .. } | Shape::Not(_) => DataType::Boolean,
         Shape::Column(column) => {
-            let dtype = column_type(graph, frames, &asked.entity_table, column)?;
+            // A static target read along a reference is the column of the
+            // table it reaches ([`super::held_by`]).
+            let (table, column) = super::held_by(plan, &asked.entity_table, column)?;
+            let dtype = column_type(graph, frames, &table, &column)?;
             // Ask the actual target conversion about an empty column. This also
             // refuses unsupported target storage without sampling any rows.
             let target =

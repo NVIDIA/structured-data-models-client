@@ -220,7 +220,10 @@ impl View {
 
     /// The path of `links`, walked from `start` to `goal`.
     fn path(&self, start: &str, goal: &str, links: &[Link]) -> JoinPath {
-        path(start, goal, links, &self.values)
+        path(start, goal, links, &self.values).with_keyed(&|link| {
+            link.child_columns.len() == 1
+                && self.pkey(&link.child) == Some(link.child_columns[0].as_str())
+        })
     }
 
     /// The routes by which the rows of `start` reach those of `goal`, and

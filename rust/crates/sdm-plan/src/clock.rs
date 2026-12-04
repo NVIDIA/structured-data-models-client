@@ -253,6 +253,7 @@ mod tests {
             link: link.clone(),
             up,
             through_values: false,
+            keyed: false,
             estimate: None,
         }
     }

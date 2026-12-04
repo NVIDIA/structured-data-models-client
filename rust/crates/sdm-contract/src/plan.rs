@@ -106,14 +106,14 @@ impl Plan {
 /// asked of (`data-model-design.md`, 2.1 and 2.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Use {
-    /// Every step of the path goes up a link, none through a table of
-    /// values: each row reaches at most one row, so the column has one
-    /// value, null where a link on the way is null or dangling.
+    /// Every step of the path reaches at most one row: up a link (not
+    /// through a table of values), or down a link to a child whose key it
+    /// is (a one-to-one table); so the column has one value, null where a
+    /// link on the way is null or dangling.
     Read,
-    /// The path walks a link down, or through a table of values: a row
-    /// may reach many, so the column has no one value; refused, as before
-    /// (OWNER DECISION D5, open: a condition on it may come to hold where
-    /// some row reached meets it).
+    /// The path walks a link down to a child not keyed by it, or through
+    /// a table of values: a row may reach many, so the column has no one
+    /// value; read as whether some row reached meets a condition.
     Exists,
 }
 
@@ -137,9 +137,15 @@ pub struct Reference {
 }
 
 impl Use {
-    /// How a column at the end of `path` is read.
+    /// How a column at the end of `path` is read: one value where every
+    /// step reaches at most one row, a step up a link (not into a table of
+    /// values) or down a link to a child keyed by it.
     pub fn of(path: &JoinPath) -> Use {
-        if path.steps.iter().all(|s| s.up && !s.through_values) {
+        if path
+            .steps
+            .iter()
+            .all(|s| (s.up && !s.through_values) || (!s.up && s.keyed))
+        {
             Use::Read
         } else {
             Use::Exists
@@ -189,6 +195,10 @@ pub struct PathStep {
     /// straight down out of it: the two count as one step, as the link to a
     /// repeated column they stand for is one link.
     pub through_values: bool,
+    /// Whether the step, walked down, reaches at most one child row: the
+    /// link's child columns are the child table's whole key (a one-to-one
+    /// table). Never set on a step walked up.
+    pub keyed: bool,
     /// How many rows the step reads; none until a plan is costed.
     pub estimate: Option<RowEstimate>,
 }
@@ -235,10 +245,21 @@ impl JoinPath {
                     link,
                     up,
                     through_values,
+                    keyed: false,
                     estimate: None,
                 })
                 .collect(),
         }
+    }
+
+    /// The path with each step walked down marked [`PathStep::keyed`]
+    /// where `keyed` says the link's child columns are its child's key.
+    #[must_use]
+    pub fn with_keyed(mut self, keyed: &dyn Fn(&GraphLink) -> bool) -> JoinPath {
+        for step in &mut self.steps {
+            step.keyed = !step.up && keyed(&step.link);
+        }
+        self
     }
 
     /// How many links the whole path follows.
