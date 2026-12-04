@@ -516,9 +516,19 @@ impl Memory {
             }
             DescribePart::Keys => {
                 let keys = &one()?.keys;
+                // The keys come from DuckDB's catalog, which holds its rows
+                // to every primary and unique key, so the answer says so: a
+                // key it leaves unsaid is read as not enforced
+                // (`composite-key-fixes.md`, rule 3).
                 vec![
                     text(c::KIND, keys.iter().map(|k| k.kind.clone()).collect()),
                     names(c::COLUMNS, keys.iter().map(|k| &k.columns)),
+                    flags(
+                        c::ENFORCED,
+                        keys.iter()
+                            .map(|k| k.kind == c::KIND_PRIMARY || k.kind == c::KIND_UNIQUE)
+                            .collect(),
+                    ),
                 ]
             }
             DescribePart::ForeignKeys => {

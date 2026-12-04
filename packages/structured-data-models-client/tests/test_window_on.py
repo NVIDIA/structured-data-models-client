@@ -29,6 +29,9 @@ from sdm_client.errors import StructuredDataError
 from sdm_client.provider import Capabilities, FilterKind, Scan
 
 SOURCES = ['frames', 'duckdb', 'postgres', 'sqlite', 'custom', 'partner']
+# The sources that need no service: the compatibility gate runs the two
+# tests it names on these alone, and Postgres gets them in its own test.
+LOCAL = [source for source in SOURCES if source != 'postgres']
 DAY = pd.Timedelta(days=1)
 START = pd.Timestamp('2024-01-01')
 
@@ -341,7 +344,7 @@ def test_an_untimed_bridge_is_timed_by_its_order(
     check(labels(BRIDGE, source, tmp_path, data=data), expected)
 
 
-@pytest.mark.parametrize('source', SOURCES)
+@pytest.mark.parametrize('source', LOCAL)
 def test_two_clocks_on_the_path_are_refused_naming_both(
     source: str, tmp_path: Path
 ) -> None:
@@ -352,11 +355,20 @@ def test_two_clocks_on_the_path_are_refused_naming_both(
     assert 'orders' in text and 'products' in text and 'window_on' in text
 
 
-@pytest.mark.parametrize('source', SOURCES)
+@pytest.mark.parametrize('source', LOCAL)
 def test_window_on_picks_the_order_date(source: str, tmp_path: Path) -> None:
     data = world(products_timed=True)
     got = labels(PRODUCTS, source, tmp_path, data=data, window_on='orders')
     check(got, products_bought(data))
+
+
+def test_the_clock_rules_on_postgres(tmp_path: Path) -> None:
+    for check_one, folder in (
+        (test_two_clocks_on_the_path_are_refused_naming_both, 'refused'),
+        (test_window_on_picks_the_order_date, 'picked'),
+    ):
+        (tmp_path / folder).mkdir()
+        check_one('postgres', tmp_path / folder)
 
 
 @pytest.mark.parametrize('source', SOURCES)
