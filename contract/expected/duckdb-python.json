@@ -211,6 +211,7 @@
     "s0.boundary.escapes": {"code": null, "error": null, "result": "success", "stage": "materialize"},
     "s0.boundary.start-past-64kb": {"code": null, "error": null, "result": "success", "stage": "materialize"},
     "s0.refuse.date-impossible": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "materialize"},
+    "s0.refuse.join-repeated-table": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "materialize"},
     "s0.refuse.parse-syntax": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "materialize"},
     "s0.refuse.target-foreign-key": {"code": null, "error": null, "result": "success", "stage": "materialize"},
     "s0.refuse.task-forecast-zero": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "materialize"},

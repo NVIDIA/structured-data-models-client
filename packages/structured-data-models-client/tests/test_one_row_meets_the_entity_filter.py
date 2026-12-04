@@ -3,28 +3,33 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """An entity filter's comparisons of one table many of whose rows one
-entity reaches are met by one such row together.
+entity reaches, side by side in one `AND`, are met by one such row
+together; any other repeat of that table is refused.
 
 `FOR EACH customers.customer_id WHERE orders.status = 'paid' AND
 orders.amount > 100` keeps a customer some one of whose orders, up to the
 anchor, is paid and over 100, as SQL's `EXISTS` reads it: never a customer
 with a paid order of 50 and another, open, of 200. Each comparison was read
 as a count of its own and the counts joined, so that customer was kept.
-A row is shared only within an `AND` group holding a comparison of orders
-outside any `NOT`, where a negated one is read on the same order; `OR`
-never shares one, so `customers.vip = 1 OR orders.status = 'paid' OR
-orders.amount > 100` keeps a VIP with no orders whatever the order and
-grouping of its operands. `NOT (a AND b)` keeps a customer none of whose
-orders meets both, `NOT a` one none of whose orders meets `a`, and `NOT a
-AND NOT b` one with neither kind of order. A comparison of the customer's
-own row is one value for each, read outside the count. A store has no time
-of its own, so a comparison of an order's store is counted on the orders,
-and met by the same order as theirs.
+
+The owner's rules (4 Dec): a comparison of such a table holds where some
+row meets it, `NOT` before it where none does; comparisons of one table
+may repeat only side by side in one `AND` or one `OR`, with no `NOT` on or
+above them. In the `AND` they share one row; the `OR` never shares one, so
+`customers.vip = 1 OR orders.status = 'paid' OR orders.amount > 100` keeps
+a VIP with no orders whatever the order and grouping of its operands. Any
+other repeat, such as `orders.amount > 100 AND NOT orders.status = 'paid'`,
+is refused, and the message gives both rewrites: one count for one row,
+and a count for each comparison. A comparison of the customer's own row is
+one value for each, read outside the count. A store has no time of its
+own, so a comparison of an order's store is counted on the orders, and met
+by the same order as theirs.
 
 Each context is checked against a direct computation at every anchor, on
 frames, a source of the caller's own that only scans, one that also looks
-rows up by key with SQL of its own, and DuckDB; and the warning names the
-one count the filter means, which keeps the same customers.
+rows up by key with SQL of its own, and DuckDB; the warning names the one
+count the filter means, which keeps the same customers; and each refusal's
+two rewrites keep what they say.
 """
 
 from __future__ import annotations
@@ -49,6 +54,7 @@ from sdm_client import (
     Schema,
 )
 from sdm_client import provider as p
+from sdm_client.errors import StructuredDataError
 
 ANCHOR = pd.Timestamp('2024-03-01')
 CONTEXT = pd.Timestamp('2024-02-01')
@@ -125,47 +131,45 @@ CASES: dict[str, tuple[str, Callable[[pd.DataFrame, bool], bool]]] = {
         "orders.status = 'paid' OR orders.amount > 100",
         some(lambda o: paid(o) | big(o)),
     ),
-    'not over and': (
-        "NOT (orders.status = 'paid' AND orders.amount > 100)",
-        lambda o, vip: not (paid(o) & big(o)).any(),
-    ),
     'not': (
         "NOT orders.status = 'paid'",
         lambda o, vip: not paid(o).any(),
     ),
-    'nested': (
-        "(orders.status = 'paid' OR stores.region = 'W') "
-        'AND orders.amount > 100',
-        some(lambda o: (paid(o) | west(o)) & big(o)),
+    'not beside the own row': (
+        "NOT orders.status = 'paid' AND customers.vip = 1",
+        lambda o, vip: vip and not paid(o).any(),
     ),
     'own row beside': (
         "orders.status = 'paid' AND customers.vip = 1 AND orders.amount < 100",
         lambda o, vip: vip and bool((paid(o) & (o['amount'] < 100)).any()),
     ),
-    'own row within': (
-        "orders.amount > 100 AND (orders.status = 'paid' OR customers.vip = 1)",
-        lambda o, vip: bool((big(o) & (paid(o) | vip)).any()),
-    ),
-    'not beside': (
-        "orders.amount > 100 AND NOT orders.status = 'paid'",
-        some(lambda o: big(o) & ~paid(o)),
-    ),
-    'not and not': (
-        "NOT orders.status = 'paid' AND NOT orders.amount > 100",
-        lambda o, vip: not paid(o).any() and not big(o).any(),
-    ),
     'own row or': (
         "customers.vip = 1 OR orders.status = 'paid' OR orders.amount > 100",
         lambda o, vip: vip or bool((paid(o) | big(o)).any()),
     ),
-    'not over own row and': (
-        "NOT (orders.status = 'paid' AND customers.vip = 1) "
-        'AND orders.amount > 100',
-        lambda o, vip: bool((big(o) & ~(paid(o) & vip)).any()),
+    'and within or': (
+        "(orders.status = 'paid' AND orders.amount > 100) OR customers.vip = 1",
+        lambda o, vip: vip or bool((paid(o) & big(o)).any()),
     ),
     'store and order': (
         "stores.region = 'W' AND orders.amount > 100",
         some(lambda o: west(o) & big(o)),
+    ),
+}
+
+#: Filters repeating orders other than side by side in one AND or one OR
+#: with no NOT on them: refused.
+REFUSED = {
+    'not over and': "NOT (orders.status = 'paid' AND orders.amount > 100)",
+    'not over or': "NOT (orders.status = 'paid' OR orders.amount > 100)",
+    'not beside': "orders.amount > 100 AND NOT orders.status = 'paid'",
+    'not and not': "NOT orders.status = 'paid' AND NOT orders.amount > 100",
+    'or within and': (
+        "(orders.status = 'paid' OR stores.region = 'W') "
+        'AND orders.amount > 100'
+    ),
+    'own row within': (
+        "orders.amount > 100 AND (orders.status = 'paid' OR customers.vip = 1)"
     ),
 }
 
@@ -189,21 +193,6 @@ REWRITTEN: dict[str, tuple[list[str], Callable[[pd.DataFrame, bool], bool]]] = {
             "(orders.amount > 100 AND customers.vip = 0) AND orders.status = 'paid'",
         ],
         lambda o, vip: not vip and bool((paid(o) & big(o)).any()),
-    ),
-    'and with a negation': (
-        [
-            "orders.amount > 100 AND NOT orders.status = 'paid'",
-            "NOT orders.status = 'paid' AND orders.amount > 100",
-        ],
-        CASES['not beside'][1],
-    ),
-    'negations alone': (
-        [
-            "NOT orders.status = 'paid' AND NOT orders.amount > 100",
-            "NOT orders.amount > 100 AND NOT orders.status = 'paid'",
-            "NOT (orders.status = 'paid' OR orders.amount > 100)",
-        ],
-        CASES['not and not'][1],
     ),
 }
 
@@ -283,6 +272,13 @@ def asked(
     return pairs, [str(w.message) for w in caught]
 
 
+def refusal(kind: str, where: str) -> StructuredDataError:
+    """The refusal of the filter `where`."""
+    with pytest.raises(StructuredDataError) as refused:
+        asked(kind, where)
+    return refused.value
+
+
 def kept(
     keeps: Callable[[pd.DataFrame, bool], bool], anchors: set[pd.Timestamp]
 ) -> set[tuple[int, pd.Timestamp]]:
@@ -357,3 +353,44 @@ def test_the_warning_names_the_one_count_the_filter_means(kind: str) -> None:
     assert len(told) == 1, said
     assert counted in told[0]
     assert asked(kind, counted)[0] == got
+
+
+@pytest.mark.parametrize('kind', SOURCES)
+@pytest.mark.parametrize('case', list(REFUSED))
+def test_any_other_repeat_is_refused_with_both_rewrites(
+    case: str, kind: str
+) -> None:
+    error = refusal(kind, REFUSED[case])
+
+    assert error.code == 'INVALID_REQUEST'
+    text = str(error)
+    assert "compares rows of table 'orders' more than once" in text
+    assert "For one row meeting them together, use '" in text
+    assert 'COUNT(orders.* WHERE (' in text
+    assert 'For each met by any row, use ' in text
+
+
+@pytest.mark.parametrize('kind', SOURCES)
+def test_each_rewrite_a_refusal_offers_keeps_what_it_says(kind: str) -> None:
+    text = str(refusal(kind, REFUSED['not beside']))
+    together = (
+        'COUNT(orders.* WHERE (orders.amount > 100) AND '
+        "(NOT (orders.status = 'paid')), -INF, 0, days) > 0"
+    )
+    apart = (
+        '(COUNT(orders.* WHERE orders.amount > 100, -INF, 0, days) > 0) AND '
+        "(NOT (COUNT(orders.* WHERE orders.status = 'paid', "
+        '-INF, 0, days) > 0))'
+    )
+    assert f"use '{together}'" in text
+    assert f"use '{apart}'" in text
+
+    one, _ = asked(kind, together)
+    each, _ = asked(kind, apart)
+
+    anchors = {a for _, a in one} | {a for _, a in each}
+    assert one == kept(some(lambda o: big(o) & ~paid(o)), anchors)
+    assert each == kept(
+        lambda o, vip: bool(big(o).any()) and not paid(o).any(), anchors
+    )
+    assert one != each

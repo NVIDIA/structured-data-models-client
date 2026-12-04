@@ -39,6 +39,7 @@ class BindingTest {
         Map.entry("s0.boundary.digits-4301", "PQL_VALUE_INVALID_LITERAL"),
         Map.entry("s0.boundary.escape-truncated", "PQL_VALUE_INVALID_LITERAL"),
         Map.entry("s0.refuse.date-impossible", "PQL_VALUE_INVALID_LITERAL"),
+        Map.entry("s0.refuse.join-repeated-table", "PQL_JOIN_REPEATED_TABLE_NEEDS_COUNT"),
         Map.entry("s0.refuse.parse-syntax", "PQL_PARSE_SYNTAX"),
         Map.entry("s0.refuse.task-forecast-zero", "PQL_TASK_FORECAST_NOT_POSITIVE"),
         Map.entry("s0.refuse.time-past-window", "PQL_TIME_PAST_NOT_ALLOWED"),

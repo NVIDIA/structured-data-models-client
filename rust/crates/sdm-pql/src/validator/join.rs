@@ -113,7 +113,7 @@ impl<'a> JoinValidator<'a> {
         let (entity_ast, mut entity_response) =
             self.infer_joins(&query.entity_ast, &entity_table, Context::EntityFilter)?;
         if let Kind::Filter { condition, .. } = &entity_ast.borrow().kind {
-            entity_response.counted = self.counted(condition, &entity_table);
+            entity_response = entity_response.merge(self.counted(condition, &entity_table));
         }
         query.entity_ast = entity_ast;
         let (target_ast, target_response) =
@@ -185,31 +185,36 @@ impl<'a> JoinValidator<'a> {
     }
 
     /// The counts `condition`, the entity filter on the rows of `home`,
-    /// is read as: one for each boolean expression whose comparisons are
-    /// counted on the rows of one table, held by some one of its rows
-    /// together ([`exists::scope`]), each as [`Counted`].
-    fn counted(&self, condition: &NodeRef, home: &str) -> Vec<Counted> {
+    /// is read as: one for each comparison of a table many of whose rows
+    /// an entity reaches, the comparisons of one table side by side in one
+    /// `AND` held by some one of its rows together ([`exists::scope`]),
+    /// each as [`Counted`]. Refused where it repeats such a table in any
+    /// other way ([`exists::repeated`]).
+    fn counted(&self, condition: &NodeRef, home: &str) -> ValidationResponse {
         let key = |leaf: &NodeRef| match &leaf.borrow().kind {
             Kind::Condition { target, .. } => self.counted_on(target, home),
             _ => None,
         };
+        let formula = formula(condition);
+        if let Some(table) = exists::repeated(&formula, &key).into_iter().next() {
+            return repeated_table(condition, &formula, &table, home, &|leaf| {
+                key(leaf).as_ref() == Some(&table)
+            });
+        }
         let mut found = Vec::new();
-        each_existence(
-            &exists::scope(&formula(condition), &key),
-            &mut |table, met| {
-                let written = written(met);
-                found.push(Counted {
-                    counted: format!(
-                        "COUNT({}.* WHERE {written}, -INF, 0, days) > 0",
-                        crate::names::quote_name(table)
-                    ),
-                    condition: written,
-                    table: table.to_owned(),
-                    home: home.to_owned(),
-                });
-            },
-        );
-        found
+        each_existence(&exists::scope(&formula, &key), &mut |table, met| {
+            let written = written(met);
+            found.push(Counted {
+                counted: counted_text(table, &written),
+                condition: written,
+                table: table.to_owned(),
+                home: home.to_owned(),
+            });
+        });
+        ValidationResponse {
+            counted: found,
+            ..ValidationResponse::default()
+        }
     }
 
     /// The refusal of `node`, a column of `table`, which holds many rows
@@ -609,17 +614,113 @@ fn each_existence(
 
 /// `formula` as the query's text writes it ([`ast::to_string`]).
 fn written(formula: &Formula<NodeRef>) -> String {
+    written_with(formula, &|node| ast::to_string(node))
+}
+
+/// `formula` as the query's text writes it, each leaf written by `leaf`.
+fn written_with(formula: &Formula<NodeRef>, leaf: &dyn Fn(&NodeRef) -> String) -> String {
     match formula {
-        Formula::Leaf(node) => ast::to_string(node),
-        Formula::Not(inner) => format!("NOT ({})", written(inner)),
+        Formula::Leaf(node) => leaf(node),
+        Formula::Not(inner) => format!("NOT ({})", written_with(inner, leaf)),
         Formula::Both(op, left, right) => format!(
             "({}) {} ({})",
-            written(left),
+            written_with(left, leaf),
             match op {
                 exists::Op::And => "AND",
                 exists::Op::Or => "OR",
             },
-            written(right)
+            written_with(right, leaf)
         ),
     }
+}
+
+/// `COUNT(<table>.* WHERE <condition>, -INF, 0, days) > 0`.
+fn counted_text(table: &str, condition: &str) -> String {
+    format!(
+        "COUNT({}.* WHERE {condition}, -INF, 0, days) > 0",
+        crate::names::quote_name(table)
+    )
+}
+
+/// The `PQL_JOIN_REPEATED_TABLE_NEEDS_COUNT` refusal of `condition`, the
+/// entity filter, which compares `table`'s rows, many for each row of
+/// `home`, at the leaves `mine` names, other than side by side in one
+/// `AND` or one `OR` with no `NOT` on them: whether one row meets them
+/// together or each its own is not plain. It shows both rewrites: the
+/// smallest part holding them all as one count, and each as a count.
+fn repeated_table(
+    condition: &NodeRef,
+    formula: &Formula<NodeRef>,
+    table: &str,
+    home: &str,
+    mine: &dyn Fn(&NodeRef) -> bool,
+) -> ValidationResponse {
+    fn holds(formula: &Formula<NodeRef>, mine: &dyn Fn(&NodeRef) -> bool) -> usize {
+        match formula {
+            Formula::Leaf(node) => usize::from(mine(node)),
+            Formula::Not(inner) => holds(inner, mine),
+            Formula::Both(_, left, right) => holds(left, mine) + holds(right, mine),
+        }
+    }
+    /// `formula` with the smallest part holding all `all` of the leaves
+    /// `mine` names written as one count.
+    fn one_row(
+        formula: &Formula<NodeRef>,
+        all: usize,
+        table: &str,
+        mine: &dyn Fn(&NodeRef) -> bool,
+    ) -> String {
+        match formula {
+            Formula::Not(inner) if holds(inner, mine) == all => {
+                format!("NOT ({})", one_row(inner, all, table, mine))
+            }
+            Formula::Both(op, left, right)
+                if holds(left, mine) == all || holds(right, mine) == all =>
+            {
+                let side = |part: &Formula<NodeRef>| {
+                    if holds(part, mine) == all {
+                        one_row(part, all, table, mine)
+                    } else {
+                        written(part)
+                    }
+                };
+                format!(
+                    "({}) {} ({})",
+                    side(left),
+                    match op {
+                        exists::Op::And => "AND",
+                        exists::Op::Or => "OR",
+                    },
+                    side(right)
+                )
+            }
+            _ if holds(formula, mine) == all => counted_text(table, &written(formula)),
+            _ => written(formula),
+        }
+    }
+    let together = one_row(formula, holds(formula, mine), table, mine);
+    let apart = written_with(formula, &|node| {
+        let text = ast::to_string(node);
+        if mine(node) {
+            counted_text(table, &text)
+        } else {
+            text
+        }
+    });
+    let shown = crate::names::quote_name(table);
+    ValidationResponse::error(ValidationError::new(
+        "Invalid entity filter",
+        format!(
+            "{}: The entity filter condition '{}' compares rows of table '{shown}' more than \
+             once, other than side by side in one AND or one OR with no NOT on them. Table \
+             '{shown}' can hold many rows for each '{home}', so it is not plain whether one \
+             row must meet these comparisons together or each may be met by a row of its own. \
+             For one row meeting them together, use '{together}'. For each met by any row, \
+             use '{apart}'.",
+            loc_start(condition),
+            ast::to_string(condition)
+        ),
+        codes::JOIN_REPEATED_TABLE_NEEDS_COUNT,
+        span(condition),
+    ))
 }

@@ -414,15 +414,15 @@ fn aggregations_answered_since_step_8_are_accepted() {
 }
 
 /// The comparisons an entity filter makes of the rows of one table many
-/// of which one entity reaches are met by one such row together, as SQL's
-/// `EXISTS` reads them: the validation says one count over each `AND`
-/// group, never one count each (`sdm_pql::exists`). `OR` never shares a
-/// row; a negated comparison shares the row only beside one that is not;
-/// a comparison of the entity's own row stays outside the count; and a
-/// table of no time, counted on the rows its route turns at, is met by
-/// the same row as their own comparisons.
+/// of which one entity reaches (`sdm_pql::exists`, owner, 4 Dec): side by
+/// side in one `AND` they are met by one row, which the validation says as
+/// one count; in one `OR`, and a single one under `NOT`, each is a count
+/// of its own; a comparison of the entity's own row stays outside the
+/// count; a table of no time, counted on the rows its route turns at, is
+/// met by the same row as their own comparisons; and another table's rows
+/// are met apart.
 #[test]
-fn comparisons_of_one_table_are_one_count_in_the_entity_filter() {
+fn comparisons_of_one_table_side_by_side_are_one_count_in_the_entity_filter() {
     let head = "PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id WHERE ";
     for (filter, want) in [
         (
@@ -439,35 +439,13 @@ fn comparisons_of_one_table_are_one_count_in_the_entity_filter() {
             ],
         ),
         (
-            "NOT orders.status = 'paid' AND NOT orders.amount > 100",
-            vec![
-                "COUNT(orders.* WHERE orders.status = 'paid', -INF, 0, days) > 0",
-                "COUNT(orders.* WHERE orders.amount > 100, -INF, 0, days) > 0",
-            ],
-        ),
-        (
-            "NOT (orders.status = 'paid' AND orders.amount > 100)",
-            vec![
-                "COUNT(orders.* WHERE (orders.status = 'paid') AND (orders.amount > 100), -INF, 0, days) > 0",
-            ],
+            "NOT orders.status = 'paid' AND users.age > 30",
+            vec!["COUNT(orders.* WHERE orders.status = 'paid', -INF, 0, days) > 0"],
         ),
         (
             "orders.status = 'paid' AND users.age > 30 AND orders.amount > 100",
             vec![
                 "COUNT(orders.* WHERE (orders.status = 'paid') AND (orders.amount > 100), -INF, 0, days) > 0",
-            ],
-        ),
-        (
-            "orders.amount > 100 AND (orders.status = 'paid' OR users.age > 30)",
-            vec![
-                "COUNT(orders.* WHERE (orders.amount > 100) AND (orders.status = 'paid'), -INF, 0, days) > 0",
-                "COUNT(orders.* WHERE orders.amount > 100, -INF, 0, days) > 0",
-            ],
-        ),
-        (
-            "orders.amount > 100 AND NOT orders.status = 'paid'",
-            vec![
-                "COUNT(orders.* WHERE (orders.amount > 100) AND (NOT (orders.status = 'paid')), -INF, 0, days) > 0",
             ],
         ),
         (
@@ -496,6 +474,61 @@ fn comparisons_of_one_table_are_one_count_in_the_entity_filter() {
             .collect();
         let want: Vec<_> = want.into_iter().map(sdm_contract::Detail::text).collect();
         assert_eq!(said, want, "{text}");
+    }
+}
+
+/// Any other repeat of such a table is refused, by its own code, naming
+/// both rewrites: one count for one row, a count for each.
+#[test]
+fn any_other_repeat_of_one_table_is_refused_with_both_rewrites() {
+    let head = "PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id WHERE ";
+    for (filter, together, apart) in [
+        (
+            "orders.amount > 100 AND NOT orders.status = 'paid'",
+            "COUNT(orders.* WHERE (orders.amount > 100) AND (NOT (orders.status = 'paid')), -INF, 0, days) > 0",
+            "(COUNT(orders.* WHERE orders.amount > 100, -INF, 0, days) > 0) AND (NOT (COUNT(orders.* WHERE orders.status = 'paid', -INF, 0, days) > 0))",
+        ),
+        (
+            "NOT (orders.status = 'paid' AND orders.amount > 100)",
+            "NOT (COUNT(orders.* WHERE (orders.status = 'paid') AND (orders.amount > 100), -INF, 0, days) > 0)",
+            "NOT ((COUNT(orders.* WHERE orders.status = 'paid', -INF, 0, days) > 0) AND (COUNT(orders.* WHERE orders.amount > 100, -INF, 0, days) > 0))",
+        ),
+        (
+            "NOT orders.status = 'paid' AND NOT orders.amount > 100",
+            "COUNT(orders.* WHERE (NOT (orders.status = 'paid')) AND (NOT (orders.amount > 100)), -INF, 0, days) > 0",
+            "(NOT (COUNT(orders.* WHERE orders.status = 'paid', -INF, 0, days) > 0)) AND (NOT (COUNT(orders.* WHERE orders.amount > 100, -INF, 0, days) > 0))",
+        ),
+        (
+            "orders.amount > 100 AND (orders.status = 'paid' OR users.age > 30)",
+            "COUNT(orders.* WHERE (orders.amount > 100) AND ((orders.status = 'paid') OR (users.age > 30)), -INF, 0, days) > 0",
+            "(COUNT(orders.* WHERE orders.amount > 100, -INF, 0, days) > 0) AND ((COUNT(orders.* WHERE orders.status = 'paid', -INF, 0, days) > 0) OR (users.age > 30))",
+        ),
+    ] {
+        let text = format!("{head}{filter}");
+        let got = resolve(
+            &text,
+            &schema("schema-1"),
+            &profile("RELATIONAL"),
+            &facts(),
+            &NoZones,
+        )
+        .unwrap();
+        assert!(got.query.is_none(), "{text}");
+        let refusal = got
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "PQL_JOIN_REPEATED_TABLE_NEEDS_COUNT")
+            .unwrap_or_else(|| panic!("{text}: {:?}", got.diagnostics));
+        assert!(
+            refusal.message.contains(&format!("use '{together}'")),
+            "{}",
+            refusal.message
+        );
+        assert!(
+            refusal.message.contains(&format!("use '{apart}'")),
+            "{}",
+            refusal.message
+        );
     }
 }
 
