@@ -47,6 +47,32 @@ class KitRun(p.Source):
             json.loads(self._kit.capabilities())
         )
 
+    def _cores_capabilities(self) -> dict[str, bool]:
+        r"""What the kit declares that the public capabilities have no
+        place for: that it reads the core's grouped and masked relations
+        and its derived times, and answers its join path totals."""
+        declared = json.loads(self._kit.capabilities())
+        return {
+            name: True
+            for name in ('grouped_relations', 'derived_times', 'join_paths')
+            if declared.get(name) is True
+        }
+
+    def _answer_wire(
+        self, wire: Mapping[str, Any], keys: Mapping[int, Any]
+    ) -> p.ArrowStream:
+        r"""The answer to a request as the core wrote it, ``wire``, its key
+        sets ``keys`` by attachment: a request naming the core's own
+        relations, which no public request holds."""
+        core = native()
+        try:
+            answer: p.ArrowStream = self._kit.answer(
+                json.dumps(wire).encode(), dict(keys), self._run
+            )
+        except core.CoreError as refused:
+            raise errors.refusal(refused.control, refused.attachments) from None
+        return answer
+
     def answer(
         self, request: p.DataRequest, expected: pa.Schema | None
     ) -> p.ArrowStream:

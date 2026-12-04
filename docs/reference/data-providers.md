@@ -154,9 +154,13 @@ Each uses only the public API, and turns every request it declares into one Trin
 - `count_rows` is a `count(*)`, which writes every filter, since a count is exact.
 - `sample_entities` orders the rows by a hash of each key and the seed, so the same seed draws the same rows.
 - `lookup` joins the seeds' key set to the table, with a key limit, so a large key set reaches it as several lookups.
+- `neighbors` joins the seeds' key set to the table within each seed's window, and keeps the first rows of each seed with `row_number()` where the request limits them.
+- `time_bounds` and `column_ranges` are `min`, `max` and `count`, one query each.
+- Where a request reads a column as a time (`time_bounds`, and `neighbors` with a window or a time order), the source first reads the column's type from `information_schema`, which says how to read it: a timestamp with a zone at its UTC instant, any other at its wall clock.
+- `fallback_text_order` is `BINARY_UTF8`, since Trino compares text by its bytes, as the fallback does; without it, a text or UUID key was refused.
 - `failure` reads Trino's error codes into the `FailureFacts` they mean, such as a table that does not exist.
 
-Every other request, `neighbors` among them, is answered by the client from scans within the declared fallback.
+The two requests left, `key_counts` and `repeated_key`, are answered by the client from scans within the declared fallback.
 Each value is written as a literal of its `Value.type`, so a decimal keeps its precision and a timestamp its unit.
 [`test_trino_source.py`](../../packages/structured-data-models-client/tests/test_trino_source.py) and [`TrinoProviderTest.java`](../../java/src/test/java/com/nvidia/sdm/TrinoProviderTest.java) run them against a Trino server named by `SDM_TRINO_TEST_URL`: they build a schema, materialize queries keeping exactly the examples the data holds, split a key set past the key limit, and fail an operation over a dropped table with `PROVIDER_ERROR`.
 
@@ -169,7 +173,16 @@ Each value is written as a literal of its `Value.type`, so a decimal keeps its p
 | `preview`, `count_rows`, `key_counts`, `time_bounds`, `column_ranges`, `repeated_key`, `sample_entities`, `neighbors`, `lookup` | The source, where it declares the request in `Capabilities.optional`; otherwise the client, in memory, from scans, within `Capabilities.fallback` |
 
 Without a fallback, every request the source does not declare fails with `UNSUPPORTED_REQUEST`, so a source answering only `describe` and `scan` declares one.
+`max_rows` holds each scan on its own: a request reading several tables, such as `key_counts` over every table of a schema, may read each table up to it.
+`max_bytes` holds everything one request holds at once: its seeds, the rows of every scan it reads, and its answer.
+Past either, the request fails with `UNSUPPORTED_REQUEST`, rule `fallback_limit`.
 Declaring `sample_entities` lets the source draw samples itself, which matters for a large table: the fallback reads the whole table to sample it.
+
+A source that declares any request comparing text must also declare its text order, `fallback_text_order` (Java `fallbackTextOrder`).
+Every optional request but `preview`, `count_rows` and `time_bounds` can compare text: a text key, a UUID key, a key of a column's values, or a time stored as text.
+Within one operation some of these requests reach the source and others the fallback, which compares text by its UTF-8 bytes, and the two must agree on which text comes first, or one request would read rows another skips.
+So a source that answers such a request and declares no text order is refused with `UNSUPPORTED_REQUEST` as soon as the fallback would compare text for it.
+Declare `BINARY_UTF8` where the engine compares text by its bytes, as Trino does with no collation; an engine comparing by a locale's collation answers every such request itself, and so declares every one of them, or none.
 
 `expected` is the exact schema the answer must have, for the requests whose answer the client shapes: `describe` and `key_counts`.
 For the others it is empty, and the answer holds the columns the request names, in order, typed as the source stores them.
@@ -182,6 +195,49 @@ The client reads a timestamp with a zone at its UTC instant, a date at its midni
 The client reads `capabilities()` once at the start of each operation, before any request of it, so a source may keep what it learns within one operation, as the built-in sources keep the namespace they settle.
 
 A `scan` or `preview` with a `limit` asks for at most that many rows, any of them.
+
+### The `neighbors` answer
+
+A `neighbors` request asks, for each seed, for the rows of `table` that hold the seed's key.
+The seeds come as a key set (`seeds`): the key's columns (`key`, or `key_1`, `key_2`, ... for a key of several columns), `batch`, each seed's position, and any time columns the window reads.
+The answer has one row for each pair of a seed and a row of the table holding its key, every part of the key present and equal.
+Its first column is `__kumo_batch__` (`BATCH_COLUMN`), the seed's `batch` value, of the key set's `batch` type and never null.
+The columns the request names follow, in order, each of the column's own type.
+A seed whose key no row holds gives no row, and a key held by several seeds gives its rows once for each of them.
+
+`window`, where given, keeps a row for a seed only if the row's `window.column`, read as a time, lies within the seed's bounds.
+Each bound is a seed column, a `timestamp[ns]` without a zone, inclusive or not as the bound says.
+The row's time is read as the client reads it: a timestamp at its wall clock, a timestamp with a zone at its UTC instant, a date at its midnight.
+A row whose time is null, or a seed whose bound is null, keeps nothing.
+
+`per_seed`, where given, keeps at most that many rows for each `batch` value, the first in `order`, and the answer is then sorted by `batch` and that order.
+`order` is a list of terms, each a column, ascending or descending, with nulls first or last; a term with `as_timestamp` orders by the column read as a time, as the window reads it.
+The client builds the terms so that they order the rows completely.
+`per_seed` is a count (`Count`), a negative number (`AllBut`), which keeps no row, or an expression in the source's own SQL (`SqlLimit`), which a source over SQL may write as the bound on each row's rank.
+Without `per_seed` there is no `order`, and the rows may come in any order.
+In SQL, the answer is the seeds joined to the table on the key and the window, with `row_number() OVER (PARTITION BY batch ORDER BY ...)` kept to the limit where one is given, as [`trino_source.py`](../../packages/structured-data-models-client/tests/trino_source.py) writes it.
+
+A `column_ranges` answer is one row: `count`, the table's rows, then for each column asked, in order, `min` and `max`, its smallest and largest value of the column's own type (null where no row holds one), and `count`, the rows holding a value.
+
+## Making a source fast
+
+A source that answers only `describe` and `scan` is complete: the client answers every other request in memory, from scans.
+Each of those scans reads every row of the table the request names, so on a large table the reads, not the model, take most of the time.
+Declaring an optional request in `Capabilities.optional` and answering it moves that work to the engine, which reads only what the answer needs:
+
+| Request | What declaring it saves |
+|---|---|
+| `neighbors` | The rows related to each seed are read by a join, where the fallback reads the whole table for each request. It is asked for every table a query aggregates, once per hop, so it matters most. |
+| `lookup` | The row of each seed's key is read by a join, where the fallback reads the whole table. |
+| `sample_entities` | The sample is drawn by the engine, where the fallback reads the whole table to draw it. |
+| `time_bounds` | One `min` and `max` per time column, where the fallback reads the whole column. |
+| `column_ranges` | One `min`, `max` and `count` per column, where the fallback reads the whole columns. |
+| `count_rows`, `preview` | A count, or a few rows, where the fallback reads the whole table. |
+
+Measured on one machine, over tables of 10 million rows, the Trino example declaring `neighbors`, `time_bounds` and `column_ranges` took a query aggregating over several hops from 76 s to 37 s, and a query whose entities are the values of a column from 128 s to 40 s.
+The built-in DuckDB source took 25 s to 51 s on the same queries.
+A source that declares a request must answer it exactly as the client would: the same rows, and, with `per_seed`, the same order.
+Running the same queries with and without the request declared, and comparing the requests they make, checks that, as [`test_trino_source.py`](../../packages/structured-data-models-client/tests/test_trino_source.py) does.
 
 ## Describe answers
 
@@ -224,7 +280,7 @@ Each default is a plain source of tables, so a source declares only what differs
 | `compares_stored_times` | `comparesStoredTimes` | Compare a window's bounds with the stored text of its column |
 | `nan_is_missing` | `nanIsMissing` | Read a NaN as missing, and `-0.0` as `0.0` |
 | `opaque_vendor` | `opaqueVendor` | The vendor whose opaque Arrow extension types the source hands over |
-| `fallback_text_order` | `fallbackTextOrder` | How the source compares text, where the fallback compares it |
+| `fallback_text_order` | `fallbackTextOrder` | How the source compares text, where the fallback compares it by its bytes; needed only by a source that also answers a request comparing text itself |
 
 A built-in source's `capabilities()` returns what its engine declares, in the same type.
 
@@ -232,9 +288,16 @@ A built-in source's `capabilities()` returns what its engine declares, in the sa
 
 A `scan` or `sample_entities` carries the conditions its rows must meet; all of them hold.
 
-**Always applied.** `KeyIn` (the row's key is one of a key set's), `TimeRange` and `NotNull` reach every source, which applies them: the client relies on the rows it gets meeting them.
+**Always applied.** `NotNull` reaches every source, which applies it: the client relies on the rows it gets meeting it.
+
+**Keys and times, where declared.** Where the client answers a request in memory from a scan, the scan carries `KeyIn` (the row's key is one of a key set's) only to a source declaring `In`, and `TimeRange` only to one declaring `Compare`.
+A source declaring neither is scanned whole, as before, and the client keeps the rows it needs itself.
+A key set, a `KeyIn`'s or a `neighbors` or `lookup`'s seeds, can be read as often as a source needs: each read of its `reader` (Java: each call of `reader()`) is a new stream of every row, from the first, independent of any other.
 
 **Applied where declared.** Value filters reach a source only where it declares their kind in `Capabilities.filters`: comparisons (`Compare`), `In`, `IsNull`, `OR` (`AnyOf`), `AND` (`AllOf`), and the window check `HasRows`.
+A `HasRows` holds for a row whose `column` is the `key` of at least `at_least` rows of its `table` meeting its `filters`.
+Along a route of several tables it is nested: its `filters` hold another `HasRows` for the next table on the route, whose `column` is a column of the table the outer one reads.
+Writing each filter in `filters` as its own condition, as for the row's own filters, answers the nested form.
 The client applies every value filter itself to the rows it gets, so a source may return more rows than a value filter holds for, but never fewer.
 A source whose engine cannot write a value may leave that filter out, which only widens its read.
 Declaring a kind the engine handles makes a selective query read fewer rows.

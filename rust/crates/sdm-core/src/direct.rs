@@ -1071,6 +1071,13 @@ pub(crate) fn assemble_frame_schema(
     for warning in assembled.warnings {
         asker.warn(warning);
     }
+    for warning in sdm_schema::frame_advice::advice(
+        &assembled.description,
+        &input.observed,
+        input.relationships.is_some(),
+    ) {
+        asker.warn(warning);
+    }
     let held = read.hold(&assembled.description);
     value(asker, &held)
 }

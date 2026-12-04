@@ -89,6 +89,10 @@ public final class Schema {
     return RelBench.load(name, options);
   }
 
+  /** The values a frame schema's advice shows as this host holds them: a repeated key value. */
+  private static final Host.Call FRAME_ADVICE =
+      new Host.Call(null, null, Map.of("frame_key_example", fields -> fields.get("example")));
+
   /** Describe named in-memory Arrow tables, taking owned snapshots before returning. */
   public static Schema fromData(Map<String, org.apache.arrow.vector.table.Table> tables) {
     Objects.requireNonNull(tables, "tables");
@@ -107,7 +111,7 @@ public final class Schema {
     }
     Map<String, Object> operation = Map.of("op", "describe_frame_tables", "names", 1, "tables", ids);
     try (Host.Finished finished = com.nvidia.sdm.internal.ArrowFrames.run(operation,
-        Map.of(1, Host.attachment(new ArrayList<>(data.keySet()))), imports, Host.Call.none())) {
+        Map.of(1, Host.attachment(new ArrayList<>(data.keySet()))), imports, FRAME_ADVICE)) {
       Schema schema = held(com.nvidia.sdm.internal.ArrowTabular.value(finished), null);
       schema.data = java.util.Collections.unmodifiableMap(data);
       return schema;
@@ -217,9 +221,35 @@ public final class Schema {
     return new MetadataReport(tables().stream().map(Table::metadataReport).toList());
   }
 
-  /** Snapshot existing directed relationships. */
+  /**
+   * Snapshot existing directed relationships. A link between keys of several columns, which
+   * {@link #relationships()} does not list, follows them, each end's columns written {@code (a, b)}.
+   */
   public LinkReport linkReport() {
-    return new LinkReport(relationships().stream().map(r -> new LinkMetadata(r.sourceTable(), r.sourceColumn(), r.targetTable(), r.targetColumn())).toList());
+    List<LinkMetadata> links = new ArrayList<>(relationships().stream()
+        .map(r -> new LinkMetadata(r.sourceTable(), r.sourceColumn(), r.targetTable(), r.targetColumn())).toList());
+    for (List<Map<String, Object>> link : compositeLinks()) {
+      int half = link.size() / 2;
+      links.add(new LinkMetadata((String) link.get(0).get("table"), columnsText(link.subList(0, half)),
+          (String) link.get(half).get("table"), columnsText(link.subList(half, link.size()))));
+    }
+    return new LinkReport(links);
+  }
+
+  /**
+   * The links between keys of several columns the schema keeps privately, each the foreign key's
+   * columns then the referenced key's ({@code composite-keys.md}); never among its relationships.
+   */
+  @SuppressWarnings("unchecked")
+  List<List<Map<String, Object>>> compositeLinks() {
+    if (inference == null || !(inference.get("composite_links") instanceof List<?> links)) return List.of();
+    List<List<Map<String, Object>>> out = new ArrayList<>();
+    for (Object link : links) out.add((List<Map<String, Object>>) link);
+    return out;
+  }
+
+  private static String columnsText(List<Map<String, Object>> ends) {
+    return "(" + String.join(", ", ends.stream().map(e -> (String) e.get("column")).toList()) + ")";
   }
 
   /** Its tables, in order. */
@@ -332,7 +362,7 @@ public final class Schema {
       }
       try (Host.Finished finished = com.nvidia.sdm.internal.ArrowFrames.run(
           Map.of("op", "describe_frame_tables", "names", 1, "tables", ids),
-          Map.of(1, Host.attachment(names)), imports, Host.Call.none())) {
+          Map.of(1, Host.attachment(names)), imports, FRAME_ADVICE)) {
         candidate = held(com.nvidia.sdm.internal.ArrowTabular.value(finished), null);
       }
     }
@@ -586,23 +616,6 @@ public final class Schema {
     return schema;
   }
 
-  @SuppressWarnings("unchecked")
-  Map<String, Object> queryShape() {
-    Map<String, String> dtypeNames = (Map<String, String>) NativeCore.load().get("dtype_names");
-    List<Object> named = new ArrayList<>();
-    for (Table table : tables) {
-      Map<String, Object> value = new LinkedHashMap<>();
-      value.put("name", table.name());
-      value.put("columns", table.columns().stream().filter(c -> dtypeNames.containsKey(c.dtype())).map(c ->
-          Map.of("name", c.name(), "dtype", dtypeNames.get(c.dtype()), "stype", c.stype())).toList());
-      value.put("primary_key", table.primaryKey().size() == 1 ? table.primaryKey().get(0) : null);
-      value.put("time_column", table.timeColumn().orElse(null));
-      value.put("end_time_column", table.endTimeColumn().orElse(null));
-      named.add(value);
-    }
-    return Map.of("tables", named, "links", links(relationships));
-  }
-
   /** Relationships as the contract writes links, each {@code [foreign key, referenced key]}. */
   static List<List<Object>> links(List<Relationship> relationships) {
     List<List<Object>> links = new ArrayList<>();
@@ -746,22 +759,34 @@ public final class Schema {
     return read;
   }
 
+  /**
+   * Two schemas are equal when their tables, relationships, source and links between keys of
+   * several columns are; the rest of what the core recorded of their inference is not compared.
+   */
   @Override
   public boolean equals(Object other) {
     return other instanceof Schema schema
         && tables.equals(schema.tables)
         && relationships.equals(schema.relationships)
+        && compositeLinks().equals(schema.compositeLinks())
         && source == schema.source;
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(tables, relationships, System.identityHashCode(source));
+    return Objects.hash(tables, relationships, compositeLinks(), System.identityHashCode(source));
   }
 
   @Override
   public String toString() {
-    return "Schema(" + tables + ", relationships=" + relationships + ")";
+    List<String> composite = new ArrayList<>();
+    for (List<Map<String, Object>> link : compositeLinks()) {
+      int half = link.size() / 2;
+      composite.add(link.get(0).get("table") + " " + columnsText(link.subList(0, half)) + " -> "
+          + link.get(half).get("table") + " " + columnsText(link.subList(half, link.size())));
+    }
+    return "Schema(" + tables + ", relationships=" + relationships
+        + (composite.isEmpty() ? "" : ", composite links=" + composite) + ")";
   }
 
   static String text(byte[] bytes) {

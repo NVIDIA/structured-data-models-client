@@ -58,7 +58,6 @@ use sdm_contract::data::{
 use sdm_contract::ops::Dtype;
 use sdm_contract::{ColumnType, CoreError, Detail, Scalar, Sentence};
 
-use crate::mt19937::{HASH_PRIME, coefficients};
 use crate::plan::SqlParam;
 use crate::quote::{identifier, text};
 use crate::sql::{self, Sample, SeedRead, SqlDialect};
@@ -217,11 +216,38 @@ impl SqlDialect for Sqlite {
         None
     }
 
+    /// The cutoff spelled as the column's stored text is, as a window's
+    /// bound is ([`Spelling`]).
+    fn cutoff_literal(&self, nanos: i64, stored: Option<&str>) -> Option<String> {
+        let literal = crate::sql::timestamp_literal(&Scalar::Timestamp {
+            unit: sdm_contract::Unit::Ns,
+            zone: None,
+            value: nanos,
+        })?;
+        // `TIMESTAMP 'YYYY-MM-DD HH:MM:SS.ffffff'`, as ADBC ingests a
+        // nanosecond bound: `YYYY-MM-DDTHH:MM:SS.fffffffff`.
+        let inner = literal.strip_prefix("TIMESTAMP '")?.strip_suffix('\'')?;
+        let ingested = format!(
+            "{}T{}{:03}",
+            &inner[..10],
+            &inner[11..],
+            nanos.rem_euclid(1_000)
+        );
+        Some(
+            stored
+                .map_or_else(Spelling::default, Spelling::of)
+                .spell(&text(&ingested)),
+        )
+    }
+
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
             opaque_vendor: None,
             reads_nan_as_missing: false,
             derived_relations: true,
+            grouped_relations: true,
+            derived_times: false,
+            join_paths: true,
             neighbor_lookback: false,
             keys_optional: false,
             key_enforcement: false,
@@ -342,11 +368,11 @@ impl SqlDialect for Sqlite {
                 let key = identifier(one);
                 format!(
                     "CASE WHEN {integer} THEN {} ELSE {} END, CASE WHEN {integer} THEN {key} END, rowid",
-                    seeded_hash(seed, &key),
-                    seeded_hash(seed, "rowid"),
+                    crate::sql::seeded_hash(seed, &key),
+                    crate::sql::seeded_hash(seed, "rowid"),
                 )
             }
-            _ => format!("{}, rowid", seeded_hash(seed, "rowid")),
+            _ => format!("{}, rowid", crate::sql::seeded_hash(seed, "rowid")),
         };
         vec![format!(
             "SELECT {}\nFROM {}{}\nORDER BY {order} LIMIT {}",
@@ -516,16 +542,6 @@ fn held(relations: &[Relation]) -> String {
         })
         .collect();
     selects.join("\nUNION ALL\n")
-}
-
-/// The seeded hash of `reference`, an integer expression, under the
-/// coefficients of `seed` (register RS-2, the reference's `_seeded_hash`):
-/// a cubic polynomial modulo 2**31 - 1, written as the reference writes it.
-fn seeded_hash(seed: u128, reference: &str) -> String {
-    let p = HASH_PRIME;
-    let [c0, c1, c2, c3] = coefficients(seed);
-    let x = format!("(({reference} % {p} + {p}) % {p})");
-    format!("(((({c3} * {x} + {c2}) % {p}) * {x} + {c1}) % {p} * {x} + {c0}) % {p}")
 }
 
 /// Whether the seeded draw hashes a key of one column rather than the
@@ -718,7 +734,9 @@ fn marked(seeds: &KeySet, name: &str, key: &str) -> bool {
 /// The data type a SQLite column's declared type fixes, as the reference
 /// reads it (`SQLiteTable._to_dtype`, SQLite's affinity rules in their
 /// order): `INT` an integer, `TEXT`, `CHAR` or `CLOB` text, `REAL`, `FLOA`
-/// or `DOUB` a float; none for any other (numeric affinity) and for an
+/// or `DOUB` a float; then `BOOL` a boolean, which SQLite stores as 0 or 1
+/// and the reference read as an integer, so `flag = true` is typed as the
+/// column was declared; none for any other (numeric affinity) and for an
 /// `INTERVAL`, whose values say.
 fn declared_dtype(declared: &str) -> Option<Dtype> {
     let declared = declared.trim().to_ascii_uppercase();
@@ -739,6 +757,8 @@ fn declared_dtype(declared: &str) -> Option<Dtype> {
         .any(|t| declared.contains(t))
     {
         Some(Dtype::Float)
+    } else if declared.contains("BOOL") {
+        Some(Dtype::Bool)
     } else {
         None
     }
@@ -943,6 +963,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_declared_type_fixes_a_column_s_data_type_by_its_affinity_then_bool() {
+        for (declared, dtype) in [
+            ("INTEGER", Some(Dtype::Int)),
+            ("varchar(10)", Some(Dtype::String)),
+            ("DOUBLE", Some(Dtype::Float)),
+            ("BOOLEAN", Some(Dtype::Bool)),
+            ("bool", Some(Dtype::Bool)),
+            ("INTERVAL", None),
+            ("NUMERIC", None),
+            ("", None),
+        ] {
+            assert_eq!(declared_dtype(declared), dtype, "{declared}");
+        }
+    }
+
+    #[test]
     fn a_stored_time_s_spelling_is_read_as_the_reference_reads_it() {
         let spelled = |s: &str| {
             let s = Spelling::of(s);
@@ -988,8 +1024,8 @@ mod tests {
     #[test]
     fn the_reference_s_hash_of_its_default_seed() {
         assert_eq!(
-            seeded_hash(42, "\"user_id\""),
-            "((((787846414 * ((\"user_id\" % 2147483647 + 2147483647) % 2147483647) + 1935803228) % 2147483647) * ((\"user_id\" % 2147483647 + 2147483647) % 2147483647) + 1273642419) % 2147483647 * ((\"user_id\" % 2147483647 + 2147483647) % 2147483647) + 1608637542) % 2147483647"
+            crate::sql::seeded_hash(42, "\"user_id\""),
+            "((((787846414 * ((CAST(\"user_id\" AS BIGINT) % 2147483647 + 2147483647) % 2147483647) + 1935803228) % 2147483647) * ((CAST(\"user_id\" AS BIGINT) % 2147483647 + 2147483647) % 2147483647) + 1273642419) % 2147483647 * ((CAST(\"user_id\" AS BIGINT) % 2147483647 + 2147483647) % 2147483647) + 1608637542) % 2147483647"
         );
     }
 }

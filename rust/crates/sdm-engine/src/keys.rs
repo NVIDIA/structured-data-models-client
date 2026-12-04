@@ -26,7 +26,7 @@ use arrow_array::types::{
     Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow_array::{Array, ArrayRef};
-use arrow_schema::DataType;
+use arrow_schema::{DataType, TimeUnit};
 use sdm_contract::data::{WrittenNumber, written_number};
 use sdm_contract::types::ColumnType;
 use sdm_contract::{CoreError, Detail, Scalar, Sentence};
@@ -78,11 +78,15 @@ impl Key {
 }
 
 /// Whether a key of `data_type` is sampled: the integers, text and, from
-///, the floats and a `decimal128` of no negative scale.
+///, the floats and a `decimal128` of no negative scale; and a boolean or a
+/// timestamp, which key a table of a column's values
+/// (`per-value-entities.md`).
 pub fn supported(data_type: &DataType) -> bool {
     matches!(
         data_type,
-        DataType::Int8
+        DataType::Boolean
+            | DataType::Timestamp(_, _)
+            | DataType::Int8
             | DataType::Int16
             | DataType::Int32
             | DataType::Int64
@@ -139,8 +143,48 @@ pub fn read(array: &ArrayRef) -> Result<Vec<Option<Key>>, CoreError> {
                 .map(|i| (!values.is_null(i)).then(|| Key::float(values.value(i))))
                 .collect()
         }
+        // A boolean as 0 or 1, and a time as its nanoseconds, whatever its
+        // unit, so two arrays of one instant hold one key.
+        DataType::Boolean => {
+            let values = array.as_boolean();
+            (0..values.len())
+                .map(|i| (!values.is_null(i)).then(|| Key::Int(i128::from(values.value(i)))))
+                .collect()
+        }
+        DataType::Timestamp(unit, _) => {
+            let nanos = nanos_of(*unit);
+            (0..array.len())
+                .map(|i| {
+                    (!array.is_null(i)).then(|| Key::Int(i128::from(tick(array, *unit, i)) * nanos))
+                })
+                .collect()
+        }
         _ => return Err(not_yet("key_type")),
     })
+}
+
+/// The ticks of the time at `row` of `array`, a timestamp of `unit`.
+fn tick(array: &ArrayRef, unit: TimeUnit, row: usize) -> i64 {
+    use arrow_array::types::{
+        TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+        TimestampSecondType,
+    };
+    match unit {
+        TimeUnit::Second => array.as_primitive::<TimestampSecondType>().value(row),
+        TimeUnit::Millisecond => array.as_primitive::<TimestampMillisecondType>().value(row),
+        TimeUnit::Microsecond => array.as_primitive::<TimestampMicrosecondType>().value(row),
+        TimeUnit::Nanosecond => array.as_primitive::<TimestampNanosecondType>().value(row),
+    }
+}
+
+/// The nanoseconds of one tick of `unit`.
+fn nanos_of(unit: TimeUnit) -> i128 {
+    match unit {
+        TimeUnit::Second => 1_000_000_000,
+        TimeUnit::Millisecond => 1_000_000,
+        TimeUnit::Microsecond => 1_000,
+        TimeUnit::Nanosecond => 1,
+    }
 }
 
 /// The keys `array` holds where its text writes numbers: a column of
@@ -245,6 +289,11 @@ enum Target {
     Float {
         single: bool,
     },
+    /// A timestamp of `unit`.
+    Time {
+        unit: TimeUnit,
+    },
+    Bool,
 }
 
 impl Target {
@@ -262,6 +311,8 @@ impl Target {
             DataType::Utf8 => Some(Target::Text),
             DataType::Float32 => Some(Target::Float { single: true }),
             DataType::Float64 => Some(Target::Float { single: false }),
+            DataType::Timestamp(unit, _) => Some(Target::Time { unit: *unit }),
+            DataType::Boolean => Some(Target::Bool),
             DataType::Decimal128(precision, scale) if *scale >= 0 && *scale as u8 <= *precision => {
                 Some(Target::Decimal {
                     precision: *precision,
@@ -276,6 +327,8 @@ impl Target {
 /// One entity as the host handed it over.
 enum Entity<'a> {
     Null,
+    /// A time, as its nanoseconds since the epoch, its zone aside.
+    Time(i128),
     Int(i128),
     /// A float, with its text as the reference writes it ([`float_text`]):
     /// `1e16` is `1e+16`.
@@ -321,6 +374,16 @@ fn entity(entities: &ArrayRef, row: usize) -> Entity<'_> {
             Entity::Float(value, float_text(value, false))
         }
         DataType::Boolean => Entity::Bool(entities.as_boolean().value(row)),
+        DataType::Timestamp(unit, _) => {
+            Entity::Time(i128::from(tick(entities, *unit, row)) * nanos_of(*unit))
+        }
+        DataType::Date32 => Entity::Time(
+            i128::from(
+                entities
+                    .as_primitive::<arrow_array::types::Date32Type>()
+                    .value(row),
+            ) * 86_400_000_000_000,
+        ),
         DataType::Utf8 => Entity::Text(entities.as_string::<i32>().value(row)),
         DataType::LargeUtf8 => Entity::Text(entities.as_string::<i64>().value(row)),
         DataType::Decimal128(_, scale) => {
@@ -414,6 +477,7 @@ fn read_decimal(text: &str, scale: i8) -> Result<i128, Uncast> {
 /// One cast value of the key's type.
 enum Cast {
     Null,
+    Bool(bool),
     Int(i128),
     Text(String),
     Float(f64),
@@ -444,6 +508,18 @@ fn cast_one(entity: Entity<'_>, target: Target) -> Result<Cast, Uncast> {
     match (entity, target) {
         (Entity::Null, _) => Ok(Cast::Null),
         (Entity::Other, _) => Err(Uncast::Type),
+        // A time keys only a time, at the key's unit exactly; a boolean
+        // only a boolean, or 0 or 1.
+        (Entity::Time(nanos), Target::Time { unit, .. }) => {
+            let per = nanos_of(unit);
+            if nanos % per != 0 {
+                return Err(Uncast::Inexact);
+            }
+            in_range(nanos / per, i64::MIN.into(), i64::MAX.into())
+        }
+        (Entity::Bool(value), Target::Bool) => Ok(Cast::Bool(value)),
+        (Entity::Int(value @ (0 | 1)), Target::Bool) => Ok(Cast::Bool(value == 1)),
+        (_, Target::Time { .. } | Target::Bool) | (Entity::Time(_), _) => Err(Uncast::Type),
         // An infinity is text (`inf`, `-inf`), as the reference casts it.
         (Entity::Float(_, text), Target::Text) => Ok(Cast::Text(text)),
         (Entity::Float(value, _), _) if !value.is_finite() => Err(Uncast::NotFinite),
@@ -806,8 +882,66 @@ pub fn cast(entities: &ArrayRef, key: &DataType) -> Result<ArrayRef, CoreError> 
                     .map_err(|_| not_yet("key_type"))?,
             )
         }
+        DataType::Boolean => Arc::new(arrow_array::BooleanArray::from(
+            cast.iter()
+                .map(|value| match value {
+                    Cast::Bool(v) => Some(*v),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+        )),
+        DataType::Timestamp(unit, zone) => {
+            let values: Vec<Option<i64>> = cast
+                .iter()
+                .map(|value| match value {
+                    Cast::Int(v) => i64::try_from(*v).ok(),
+                    _ => None,
+                })
+                .collect();
+            macro_rules! times {
+                ($t:ty) => {
+                    Arc::new(
+                        arrow_array::PrimitiveArray::<$t>::from(values)
+                            .with_timezone_opt(zone.clone()),
+                    ) as ArrayRef
+                };
+            }
+            match unit {
+                TimeUnit::Second => times!(arrow_array::types::TimestampSecondType),
+                TimeUnit::Millisecond => times!(arrow_array::types::TimestampMillisecondType),
+                TimeUnit::Microsecond => times!(arrow_array::types::TimestampMicrosecondType),
+                TimeUnit::Nanosecond => times!(arrow_array::types::TimestampNanosecondType),
+            }
+        }
         _ => return Err(not_yet("key_type")),
     })
+}
+
+/// One entity the caller gave, as a scalar a refusal names it by: an
+/// integer, a float or text as itself, any other unnamed (null).
+pub fn named(array: &dyn Array, row: usize) -> Scalar {
+    use arrow_array::types::{
+        Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type,
+        UInt64Type,
+    };
+    if array.is_null(row) {
+        return Scalar::Null;
+    }
+    match array.data_type() {
+        DataType::Int8 => Scalar::Int8(array.as_primitive::<Int8Type>().value(row)),
+        DataType::Int16 => Scalar::Int16(array.as_primitive::<Int16Type>().value(row)),
+        DataType::Int32 => Scalar::Int32(array.as_primitive::<Int32Type>().value(row)),
+        DataType::Int64 => Scalar::Int64(array.as_primitive::<Int64Type>().value(row)),
+        DataType::UInt8 => Scalar::UInt8(array.as_primitive::<UInt8Type>().value(row)),
+        DataType::UInt16 => Scalar::UInt16(array.as_primitive::<UInt16Type>().value(row)),
+        DataType::UInt32 => Scalar::UInt32(array.as_primitive::<UInt32Type>().value(row)),
+        DataType::UInt64 => Scalar::UInt64(array.as_primitive::<UInt64Type>().value(row)),
+        DataType::Utf8 => Scalar::Utf8(array.as_string::<i32>().value(row).to_owned()),
+        DataType::LargeUtf8 => Scalar::Utf8(array.as_string::<i64>().value(row).to_owned()),
+        DataType::Utf8View => Scalar::Utf8(array.as_string_view().value(row).to_owned()),
+        DataType::Float64 => Scalar::Float64(array.as_primitive::<Float64Type>().value(row)),
+        _ => Scalar::Null,
+    }
 }
 
 #[cfg(test)]

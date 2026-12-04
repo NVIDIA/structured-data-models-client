@@ -193,7 +193,7 @@ impl Lag {
                     }
                 };
                 Ok(LagColumn {
-                    name: format!("__kumo_arl{k}__"),
+                    name: sdm_contract::names::lag(k),
                     values,
                 })
             })

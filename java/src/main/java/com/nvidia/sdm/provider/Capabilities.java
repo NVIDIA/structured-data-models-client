@@ -383,7 +383,11 @@ public final class Capabilities {
       return this;
     }
 
-    /** The limits within which the core answers undeclared optional requests in memory. */
+    /**
+     * The limits within which the core answers undeclared optional requests in memory: {@code
+     * maxRows} holds each scan, a table's rows, on its own; {@code maxBytes} everything one request
+     * holds at once.
+     */
     public Builder fallback(long maxRows, long maxBytes) {
       fallback = Optional.of(new Fallback(maxRows, maxBytes));
       return this;
@@ -391,7 +395,9 @@ public final class Capabilities {
 
     /**
      * Declares the value filters the source applies to a sample or scan; the core sends it no other
-     * kind, and checks every row it keeps itself.
+     * kind, and checks every row it keeps itself. A scan's key filter ({@code KeyIn}) is sent only
+     * to a source declaring {@code IN}, and its time range ({@code TimeRange}) only to one
+     * declaring {@code COMPARE}.
      */
     public Builder filters(DataRequest.FilterKind... kinds) {
       filters.addAll(List.of(kinds));

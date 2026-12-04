@@ -42,6 +42,7 @@ CORE_CRATES = (
     'sdm-contract',
     'sdm-core',
     'sdm-pql',
+    'sdm-plan',
     'sdm-data',
     'sdm-sql',
     'sdm-schema',
@@ -51,7 +52,13 @@ CORE_CRATES = (
     'sdm-host',
 )
 PARSER_CRATE = 'sdm-pql'
-SQL_FREE_CRATES = ('sdm-schema', 'sdm-engine', 'sdm-request', 'sdm-core')
+SQL_FREE_CRATES = (
+    'sdm-schema',
+    'sdm-plan',
+    'sdm-engine',
+    'sdm-request',
+    'sdm-core',
+)
 DEV_CRATES = ('sdm-testkit',)
 ALLOWLIST = Path('scripts/rust_core/emulation-allowlist.txt')
 
@@ -937,6 +944,7 @@ def check_sql(root: Path) -> list[str]:
 DIALECT_FREE_CRATES = (
     'sdm-contract',
     'sdm-core',
+    'sdm-plan',
     'sdm-data',
     'sdm-request',
     'sdm-schema',

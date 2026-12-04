@@ -4,6 +4,7 @@
 
 package com.nvidia.sdm.provider;
 
+import com.nvidia.sdm.internal.ArrowData;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -407,12 +408,24 @@ public sealed interface DataRequest {
   /**
    * A set of keys, as Arrow rows: {@code schema} declares its columns, each with what the core notes
    * of it in its field metadata (such as the joined key's declared type), which a source may ignore.
-   * A provider reads {@code reader} once; the library closes it.
+   *
+   * <p>Each call of {@link #reader()} returns a new reader of every row, from the first, so a
+   * source may read the key set as often as it needs, and hold several readers of it at once, read
+   * in any order. The library closes every reader still open once the request is answered.
+   *
+   * <p>The key set holds its rows: constructing one reads {@code reader} whole and closes it.
    */
   record KeySet(Schema schema, ArrowReader reader) {
     public KeySet {
       Objects.requireNonNull(schema, "schema");
       Objects.requireNonNull(reader, "reader");
+      reader = ArrowData.rereadable(reader);
+    }
+
+    /** A new reader of the key set's rows, from the first, independent of any other. */
+    @Override
+    public ArrowReader reader() {
+      return ((ArrowData.Rereadable) reader).open();
     }
 
     /** The key set's column names, in order: what each column means to the request. */

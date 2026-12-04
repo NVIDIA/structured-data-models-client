@@ -244,17 +244,16 @@ fn a_key_the_reference_refuses_is_refused_at_the_assignment() {
     for (edit, why) in [
         (key("users", Some(&[])), "empty"),
         (key("users", Some(&["nope"])), "a column the table lacks"),
-        (
-            key("users", Some(&["signup"])),
-            "a time column, which no key holds",
-        ),
-        (key("orders", Some(&["ts"])), "the time column"),
         (key("nope", Some(&["age"])), "a table the schema lacks"),
     ] {
         let result = made(shop(), &edit);
         assert!(result.is_err(), "{why}");
         refused(result, "primary_key");
     }
+    // A date or timestamp column, even the time column, is a key
+    // (`date-keys.md`).
+    assert!(made(shop(), &key("users", Some(&["signup"]))).is_ok());
+    assert!(made(shop(), &key("orders", Some(&["ts"]))).is_ok());
     // A value no contract type holds (a set, a number) is refused as the
     // reference refuses it.
     refused(
@@ -267,12 +266,14 @@ fn a_key_the_reference_refuses_is_refused_at_the_assignment() {
         ),
         "primary_key",
     );
-    // A column that is the time column is refused for that, not its type,
-    // where the type would identify a row: text named both.
+    // A column that is the time column may be the key too (step 8): text
+    // named both stays the time.
     let mut text_time = shop();
     text_time.tables[0].time_column = Some("country".into());
-    let error = made(text_time, &key("users", Some(&["country"]))).unwrap_err();
-    assert_eq!(error.fields.get("column"), Some(&Detail::text("country")));
+    let done = made(text_time, &key("users", Some(&["country"]))).unwrap();
+    let users = table(&done.description, "users");
+    assert_eq!(users.primary_key, ["country"]);
+    assert_eq!(users.time_column.as_deref(), Some("country"));
 }
 
 #[test]
@@ -303,8 +304,8 @@ fn a_time_column_set_means_a_timestamp_the_caller_chose() {
         meaning(&done.description, "users", "country").0,
         Stype::Timestamp
     );
-    // A foreign key named as the time column means a timestamp before the
-    // schema joins on it, and stays an identifier (`_mark_key_columns`).
+    // A date foreign key named as the time column keeps meaning a
+    // timestamp: it travels folded (`date-keys.md`).
     let mut shop = shop();
     shop.tables[1].columns[1] = column("user_id", Dtype::Date, Stype::Id);
     shop.tables[1].columns[1].stype_before_key = Some(Stype::Timestamp);
@@ -312,7 +313,7 @@ fn a_time_column_set_means_a_timestamp_the_caller_chose() {
     let done = made(shop, &time("orders", Some("user_id"))).unwrap();
     assert_eq!(
         meaning(&done.description, "orders", "user_id"),
-        (Stype::Id, Some(Stype::Timestamp))
+        (Stype::Timestamp, None)
     );
 }
 
@@ -330,13 +331,20 @@ fn a_time_column_cleared_changes_nothing_else() {
 
 #[test]
 fn a_time_column_the_reference_refuses_is_refused_at_the_assignment() {
-    for edit in [
-        time("users", Some("nope")),
-        time("users", Some("user_id")),
-        time("users", Some("age")),
-        time("nope", Some("signup")),
-    ] {
+    for edit in [time("users", Some("nope")), time("nope", Some("signup"))] {
         refused(made(shop(), &edit), "time_column");
+    }
+    // The key, and whole numbers written `YYYYMMDD`, may time the table
+    // (step 8): each keeps what it means.
+    for column in ["user_id", "age"] {
+        let done = made(shop(), &time("users", Some(column))).unwrap();
+        let users = table(&done.description, "users");
+        assert_eq!(users.time_column.as_deref(), Some(column));
+        assert_eq!(users.primary_key, ["user_id"]);
+        assert_ne!(
+            meaning(&done.description, "users", column).0,
+            Stype::Timestamp
+        );
     }
     refused(
         made(
@@ -477,8 +485,10 @@ fn the_relationships_are_checked_settled_and_warned_of() {
     .unwrap();
     let codes: Vec<&str> = done.warnings.iter().map(|w| w.code.as_str()).collect();
     assert_eq!(codes, ["TABLES_NAME_EACH_OTHER"]);
+    // A link to a column that is not the key goes through a table of its
+    // values (`per-value-entities.md`, issue 5).
+    assert!(made(shop(), &links(&[("orders", "user_id", "users", "age")])).is_ok());
     for refused_links in [
-        links(&[("orders", "user_id", "users", "age")]),
         links(&[("orders", "nope", "users", "user_id")]),
         links(&[("orders", "user_id", "nope", "user_id")]),
         links(&[("orders", "ts", "users", "user_id")]),
@@ -496,7 +506,7 @@ fn a_refused_edit_changes_nothing() {
     // a host that keeps its schema on a refusal keeps the reference's.
     let bad = links(&[
         ("orders", "order_id", "users", "user_id"),
-        ("orders", "user_id", "users", "age"),
+        ("orders", "user_id", "users", "nope"),
     ]);
     assert!(made(shop(), &bad).is_err());
     let bad = key("users", Some(&["age", "nope"]));

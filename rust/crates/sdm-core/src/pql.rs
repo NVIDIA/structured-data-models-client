@@ -25,20 +25,27 @@
 use std::collections::BTreeSet;
 
 use sdm_contract::facts::LocalZone;
+use sdm_contract::graph::{GraphLink, SchemaGraph};
+use sdm_contract::names;
 use sdm_contract::ops::{
-    ColumnRef, Dtype, PqlDiagnostic, QueryColumns, QueryFacts, QuerySchema, QueryValidation,
-    Severity, Span, Stype,
+    ColumnRef, Dtype, PqlDiagnostic, QueryColumns, QueryFacts, QueryValidation, Severity, Span,
+    Stype,
 };
+use sdm_contract::plan::{EntityPlan, Followed, Plan, Use};
 use sdm_contract::pql::{
-    Aggregation, ConditionOp, EntityClause, LogicalOp, NodeKind, NodeType, PqlLiteral, PqlNode,
-    ProblemType, QueryMode, TimeUnit, ValidatedQuery, Window,
+    Aggregation, CheckedQuery, ConditionOp, EntityClause, LogicalOp, NamedLink, NodeKind, NodeType,
+    PqlLiteral, PqlNode, ProblemType, QueryMode, TimeUnit, ValueEntity, Window,
 };
+use sdm_contract::question::Question;
 use sdm_contract::{
     CoreError, CoreWarning, Detail, HostFacts, Scalar, Sentence, Unit, WarningCode,
 };
 use sdm_engine::time::{Instant, Zones};
 use sdm_pql as parser;
 use sdm_pql::ast::{self, ConstValue, Kind, NodeRef};
+/// How an entity filter's comparisons of rows many of which one entity
+/// reaches are met together, shared with the materializer.
+pub(crate) use sdm_pql::exists;
 use sdm_pql::literal::Literal;
 use sdm_pql::types as t;
 
@@ -55,7 +62,7 @@ pub struct Validation {
     /// Errors first, then warnings, each in the order PQL gave them.
     pub diagnostics: Vec<PqlDiagnostic>,
     /// The query, when it has no errors.
-    pub query: Option<ValidatedQuery>,
+    pub query: Option<CheckedQuery>,
     /// The query, when it has no errors, written back as the reference's
     /// `ValidatedPredictiveQuery.to_string` writes it.
     pub text: Option<String>,
@@ -74,24 +81,29 @@ pub struct Validation {
     /// (`str(query.entity_ast.condition)`), which its notices and its
     /// refusal of a sample left empty quote.
     pub entity_filter: Option<String>,
+    /// The query's plan, when it has no errors: the path each aggregation
+    /// follows, the tables of values it is answered with, and the choices
+    /// among paths a run that gathers labels makes and says.
+    pub plan: Option<Plan>,
 }
 
 impl Validation {
     fn refused(diagnostics: Vec<PqlDiagnostic>, warnings: Vec<CoreWarning>) -> Self {
         Validation {
-            diagnostics,
+            diagnostics: diagnostics.into_iter().map(with_instead).collect(),
             query: None,
             text: None,
             warnings,
             steps: None,
             ranking: None,
             entity_filter: None,
+            plan: None,
         }
     }
 
     /// The answer `validate_query` gives over `schema`: an accepted
     /// query's facts and its text as written back with it.
-    pub fn to_result(&self, schema: &QuerySchema) -> QueryValidation {
+    pub fn to_result(&self, schema: &SchemaGraph) -> QueryValidation {
         QueryValidation {
             accepted: self.query.is_some(),
             diagnostics: self.diagnostics.clone(),
@@ -104,22 +116,15 @@ impl Validation {
 
     /// The facts of the accepted query a host reads ([`QueryFacts`],
     /// ); `None` when the query was refused.
-    pub fn facts(&self, schema: &QuerySchema) -> Option<QueryFacts> {
+    pub fn facts(&self, schema: &SchemaGraph) -> Option<QueryFacts> {
         let query = self.query.as_ref()?;
-        let features = features(query, schema);
+        let features = features(query, self.plan.as_ref(), schema);
         Some(QueryFacts {
             columns: match (&query.entity.kind, &query.target.kind) {
                 (NodeKind::Column { column: entity }, NodeKind::Column { column: target }) => {
                     schema
-                        .tables
-                        .iter()
-                        .find(|table| table.name == target.table)
-                        .and_then(|table| {
-                            table
-                                .columns
-                                .iter()
-                                .find(|column| column.name == target.column)
-                        })
+                        .table(&target.table)
+                        .and_then(|table| table.column(&target.column))
                         .map(|column| {
                             Box::new(QueryColumns {
                                 entity: entity.clone(),
@@ -146,13 +151,13 @@ impl Validation {
 /// deep as the parser takes is answered and freed on a caller's thread of
 /// any size.
 pub fn validate(
-    query: &str,
-    schema: &QuerySchema,
+    query: impl Into<Question>,
+    schema: &SchemaGraph,
     profile: &Profile,
     facts: &HostFacts,
     zones: &dyn Zones,
 ) -> Result<(QueryValidation, Vec<CoreWarning>), CoreError> {
-    let (validation, warnings) = validate_warned(query, schema, profile, facts, zones);
+    let (validation, warnings) = validate_warned(query.into(), schema, profile, facts, zones);
     validation.map(|validation| (validation, warnings))
 }
 
@@ -162,14 +167,18 @@ pub fn validate(
 /// the literals read before the error keep their warnings, as the
 /// reference's reader gives each as it reads it (carried row U1).
 pub fn validate_warned(
-    query: &str,
-    schema: &QuerySchema,
+    query: impl Into<Question>,
+    schema: &SchemaGraph,
     profile: &Profile,
     facts: &HostFacts,
     zones: &dyn Zones,
 ) -> (Result<QueryValidation, CoreError>, Vec<CoreWarning>) {
+    // Each key of several columns folded into its one column, as a run reads
+    // the schema (`composite-keys.md`).
+    let schema = &sdm_schema::graph::folded(schema);
     on_adapter_stack(|| {
-        let resolved = resolve_here(query, schema, profile, facts, zones);
+        let query = query.into();
+        let resolved = resolve_here(&query, schema, profile, facts, zones);
         match resolved {
             Ok(validation) => (Ok(validation.to_result(schema)), validation.warnings),
             Err(Halted { error, warnings }) => (Err(*error), warnings),
@@ -231,22 +240,27 @@ pub fn on_adapter_stack<R>(f: impl FnOnce() -> R) -> R {
 /// drops it: a caller holding a deep one drops it on the adapter's stack
 /// too, as [`validate`] does.
 pub fn resolve(
-    query: &str,
-    schema: &QuerySchema,
+    query: impl Into<Question>,
+    schema: &SchemaGraph,
     profile: &Profile,
     facts: &HostFacts,
     zones: &dyn Zones,
 ) -> Result<Validation, CoreError> {
-    on_adapter_stack(|| resolve_here(query, schema, profile, facts, zones).map_err(|h| *h.error))
+    let schema = &sdm_schema::graph::folded(schema);
+    let query = query.into();
+    on_adapter_stack(|| resolve_here(&query, schema, profile, facts, zones).map_err(|h| *h.error))
 }
 
 fn resolve_here(
-    query: &str,
-    schema: &QuerySchema,
+    query: &Question,
+    schema: &SchemaGraph,
     profile: &Profile,
     facts: &HostFacts,
     zones: &dyn Zones,
 ) -> Result<Validation, Halted> {
+    let via = &query.via;
+    let window_on = query.window_on.as_deref();
+    let query = query.text.as_str();
     // Resolve the current year up front; propagate a zone or clock error
     // only if a literal needs a two-digit year placed.
     let year = local_year(facts, zones);
@@ -287,35 +301,214 @@ fn resolve_here(
     if !refused.is_empty() {
         return Ok(Validation::refused(refused, warnings));
     }
-    let filters = parser::Filters {
-        key_columns: profile.capabilities.key_columns_in_filters,
-        timestamp_columns: profile.capabilities.timestamp_columns_in_filters,
+    let permits = permits(&profile.capabilities);
+    let definition = schema_definition(schema).map_err(halted)?;
+    // What the entity names, and the tables of a column's values joined
+    // into the schema, worked out once before the query is resolved.
+    entity_on_folded_key(schema, &parsed.query.entity_column_obj());
+    let entity = parsed.query.entity_column();
+    let planner = sdm_plan::Planner::new(schema, &column_ref(&entity), via).map_err(halted)?;
+    let joined = joined_definition(&planner).map_err(halted)?;
+    let routes = PlannedRoutes {
+        planner: &planner,
+        failed: std::cell::RefCell::new(None),
     };
-    let validated = match parser::resolve(parsed, &schema_definition(schema), mode, filters) {
+    let resolving = parser::Resolving {
+        schema: &definition,
+        joined: &joined,
+        link: match planner.entity() {
+            EntityPlan::Link(link) => Some(parser_link(link).map_err(halted)?),
+            _ => None,
+        },
+        tables: planner
+            .tables()
+            .iter()
+            .map(|t| parser::validator::values::ValueTable {
+                name: t.name.clone(),
+                key: t.key.clone(),
+                columns: t.columns.iter().map(column_key).collect(),
+                entity: t.entity.as_ref().map(column_key),
+                member: None,
+                lifted: Vec::new(),
+            })
+            .collect(),
+        routes: &routes,
+    };
+    let resolved = parser::resolve(parsed, resolving, mode, permits);
+    // A path the validator could not be given is the core's own fault,
+    // never a query's.
+    if let Some(error) = routes.failed.take() {
+        return Err(halted(error));
+    }
+    let validated = match resolved {
         parser::Resolved::Accepted(validated) => validated,
         parser::Resolved::Refused(response) => {
             return Ok(Validation::refused(diagnostics(&response), warnings));
         }
     };
-    let query = validated_query(&validated).map_err(halted)?;
+    let query = checked_query(&validated).map_err(halted)?;
     let mut found = diagnostics(&validated.validation_response);
-    let refusals = check_capabilities(&features(&query, schema), profile);
+    // Each condition of the entity filter on a column many rows hold for
+    // one entity, read as a count of them (owner decision D5).
+    let mut counted_warnings = Vec::new();
+    for counted in &validated.validation_response.counted {
+        counted_warnings.push(
+            CoreWarning::new(
+                Sentence::FilterReadAsCount,
+                "an entity filter on a column many rows hold for each entity is read as a count",
+            )
+            .with_fields([
+                ("table", Detail::text(names::shown_table(&counted.table))),
+                ("home", Detail::text(names::shown_table(&counted.home))),
+                ("condition", Detail::text(&counted.condition)),
+                ("counted", Detail::text(&counted.counted)),
+            ]),
+        );
+    }
+    // The plan, made before the capabilities are checked, which read the
+    // tables its paths pass.
+    let mut references = references(&query);
+    let mut aggregated = aggregations(&query);
+    // A column of a table many of whose rows one entity reaches, in the
+    // entity filter, is read as a count of the rows meeting its condition
+    // up to the anchor (owner decision D5, 3 Dec): its rows follow the path
+    // that count's would. A table with no time column of its own is counted
+    // on the rows of the table its route turns at, where that one has one,
+    // the column read up their links ([`JoinPath::turn`]).
+    let timed = |name: &str| {
+        schema
+            .tables
+            .iter()
+            .any(|t| t.name == name && t.time_column.is_some())
+    };
+    for (home, table, column) in references.clone() {
+        let Some(reference) = planner
+            .reference(&home, &table)
+            .filter(|r| r.uses == Use::Exists)
+        else {
+            continue;
+        };
+        let counted = match reference.path.turn() {
+            Some(turn) if !timed(&table) && timed(turn) => {
+                let read = (turn.to_owned(), table.clone(), column.clone());
+                if !references.contains(&read) {
+                    references.push(read);
+                }
+                turn.to_owned()
+            }
+            _ => table.clone(),
+        };
+        let pair = (counted, home.clone());
+        if !aggregated.contains(&pair) {
+            aggregated.push(pair);
+        }
+    }
+    let mut plan = planner.plan(&aggregated, &references);
+    // A `via` no path of the query can use is refused before any row is
+    // read (`path-choice.md`).
+    if let Some(message) = planner.via_refusal() {
+        found.insert(
+            0,
+            PqlDiagnostic {
+                code: parser::codes::VIA_NOT_USABLE.to_owned(),
+                message,
+                severity: Severity::Error,
+                span: None,
+                remedy: None,
+            },
+        );
+        return Ok(Validation::refused(found, warnings));
+    }
+    // Each target window's clock (`window-clock.md`): where it counts the
+    // rows of a table its path reaches going down, the aggregation is
+    // counted there, the aggregated table's columns read up.
+    let clocks = match target_clocks(&query, &plan, schema, window_on) {
+        Ok(clocks) => clocks,
+        Err(refused) => return Ok(Validation::refused(vec![refused], warnings)),
+    };
+    if clocks.iter().any(|c| c.counted != c.table) {
+        for clock in clocks.iter().filter(|c| c.counted != c.table) {
+            let home = plan
+                .paths
+                .iter()
+                .find(|p| p.start == clock.table)
+                .map(|p| p.goal.clone())
+                .unwrap_or_default();
+            let pair = (clock.counted.clone(), home);
+            if !aggregated.contains(&pair) {
+                aggregated.push(pair);
+            }
+            for (table, column) in read_up(&query, clock, schema) {
+                let read = (clock.counted.clone(), table, column);
+                if !references.contains(&read) {
+                    references.push(read);
+                }
+            }
+        }
+        plan = planner.plan(&aggregated, &references);
+    }
+    plan.clocks = clocks;
+    let refusals = check_capabilities(&features(&query, Some(&plan), schema), profile);
     if refusals.is_empty() {
-        let steps = per_step(&validated).map_err(halted)?;
+        // A query rewritten onto a table of a column's values is written
+        // back, planned in steps and quoted as the caller wrote it.
+        let written = parser::ValidatedQuery {
+            query: validated
+                .asked
+                .as_deref()
+                .unwrap_or(&validated.query)
+                .clone(),
+            ..validated.clone()
+        };
+        let steps = per_step(&written).map_err(halted)?;
+        let mut warnings = warnings;
+        warnings.extend(counted_warnings);
         return Ok(Validation {
             diagnostics: found,
             query: Some(query),
-            text: Some(validated.query.to_string_with(false, false)),
+            text: Some(written.query.to_string_with(false, false)),
             warnings,
             steps,
-            ranking: per_candidate(&validated),
-            entity_filter: entity_filter(&validated),
+            ranking: per_candidate(&written),
+            entity_filter: entity_filter(&written),
+            plan: Some(plan),
         });
     }
     let later = found.split_off(found.iter().take_while(|d| is_error(d)).count());
     found.extend(refusals);
     found.extend(later);
     Ok(Validation::refused(found, warnings))
+}
+
+/// What the query validator permits of a model with `can`.
+fn permits(can: &crate::profiles::Capabilities) -> parser::Permits {
+    parser::Permits {
+        key_columns: can.key_columns_in_filters,
+        timestamp_columns: can.timestamp_columns_in_filters,
+        static_multilabel: can.static_multilabel,
+        multilabel: can.multilabel,
+        static_link_prediction: can.static_link_prediction,
+        text_order: can.text_order,
+        any_column_in_filters: can.any_column_in_filters,
+        non_numeric_aggregation: can.non_numeric_aggregation,
+        list_distinct_anywhere: can.list_distinct_anywhere,
+        nested_aggregation: can.nested_aggregation,
+        key_references: can.key_references,
+    }
+}
+
+/// `diagnostic`, an error of the unsupported list's, saying what to ask
+/// instead where its entry says it ([`crate::profiles::UNSUPPORTED`]).
+fn with_instead(mut diagnostic: PqlDiagnostic) -> PqlDiagnostic {
+    if is_error(&diagnostic)
+        && let Some(instead) = crate::profiles::UNSUPPORTED
+            .iter()
+            .find(|u| matches!(u.code, crate::profiles::Code::Pql(code) if code == diagnostic.code))
+            .and_then(|u| u.instead)
+    {
+        diagnostic.message = format!("{} {instead}", diagnostic.message);
+    }
+    diagnostic
 }
 
 /// A forecast as the client's `_per_step` splits it, kept compact: how
@@ -426,7 +619,15 @@ fn per_candidate(validated: &parser::ValidatedQuery) -> Option<RankingPlan> {
             let Kind::Aggregation { target, .. } = &aggregation.borrow().kind else {
                 return None;
             };
-            let text = ast::to_string(target);
+            // The rows ranked may be chosen by a filter, whose condition
+            // each candidate's question keeps.
+            let (target, condition) = match &target.borrow().kind {
+                Kind::Filter { target, condition } => {
+                    (target.clone(), Some(ast::to_string(condition)))
+                }
+                _ => (target.clone(), None),
+            };
+            let text = ast::to_string(&target);
             // The table and the column ranked: the column node's own, held
             // apart; the text split at its first dot where the target
             // is no lone column, as the client splits it.
@@ -449,6 +650,7 @@ fn per_candidate(validated: &parser::ValidatedQuery) -> Option<RankingPlan> {
                 target: text,
                 table,
                 column,
+                condition,
                 window,
                 entity: format!("{} {}", query.for_each, ast::to_string(&query.entity_ast)),
             })
@@ -605,9 +807,30 @@ fn name(value: &Option<String>) -> Option<String> {
     value.clone().filter(|v| !v.is_empty())
 }
 
-fn schema_definition(schema: &QuerySchema) -> parser::SchemaDefinition {
-    use parser::schema::{Column, ColumnKey, ColumnKeyGroup, TableDefinition};
-    parser::SchemaDefinition {
+/// The validator's schema of `schema`, folded: every link is of one
+/// column, and one that is not is the core's own fault.
+/// `FOR EACH t.c` where `c` is the one column of a key folded into a hidden
+/// column, as a key of one date or timestamp column is (`date-keys.md`):
+/// the entity is that key, so the query is read on the folded key, as
+/// every lookup by the key already is; results give the column's own
+/// values back.
+fn entity_on_folded_key(schema: &SchemaGraph, node: &NodeRef) {
+    let Some(named) = ast::column_name(node) else {
+        return;
+    };
+    let folded = names::folded_key(std::slice::from_ref(&named.col_name));
+    let keyed = schema
+        .table(&named.table_name)
+        .and_then(|t| t.single_key())
+        .is_some_and(|key| key == folded);
+    if keyed && let Kind::Column { name, .. } = &mut node.borrow_mut().kind {
+        name.col_name = folded;
+    }
+}
+
+fn schema_definition(schema: &SchemaGraph) -> Result<parser::SchemaDefinition, CoreError> {
+    use parser::schema::{Column, TableDefinition};
+    Ok(parser::SchemaDefinition {
         tables: schema
             .tables
             .iter()
@@ -618,29 +841,80 @@ fn schema_definition(schema: &QuerySchema) -> parser::SchemaDefinition {
                     .map(|c| Column {
                         name: c.name.clone(),
                         stype: parser_stype(c.stype),
-                        dtype: parser_dtype(c.dtype),
+                        dtype: validated_dtype(c.dtype, c.stype),
                     })
                     .collect();
                 let definition = TableDefinition {
                     cols,
-                    pkey: name(&table.primary_key),
+                    pkey: table.single_key().map(str::to_owned),
                     time_col: name(&table.time_column),
                     end_time_col: name(&table.end_time_column),
+                    values_of: None,
                 };
                 (table.name.clone(), definition)
             })
             .collect(),
-        col_groups: schema
+        links: schema
             .links
             .iter()
-            .map(|group| ColumnKeyGroup {
-                columns: group
-                    .iter()
-                    .map(|c| ColumnKey::new(&c.table, &c.column))
-                    .collect(),
+            .map(parser_link)
+            .collect::<Result<_, CoreError>>()?,
+        left_out: schema
+            .left_out
+            .iter()
+            .map(|l| parser::schema::LeftOut {
+                table: l.table.clone(),
+                column: l.column.clone(),
+                dtype: l.dtype.clone(),
             })
             .collect(),
+    })
+}
+
+/// A column's data type as the validator reads it: a column of text that
+/// means a time is read as a time wherever the core reads it (`Times`), so
+/// the validator types it as one, and a comparison of it with a date is
+/// one of two times, as the reference reads such a column once its tables
+/// are loaded.
+fn validated_dtype(dtype: Dtype, stype: Stype) -> t::Dtype {
+    match (dtype, stype) {
+        (Dtype::String, Stype::Timestamp) => t::Dtype::Time,
+        _ => parser_dtype(dtype),
     }
+}
+
+/// A link of one column, as the validator holds it; one of several is the
+/// core's own fault.
+fn parser_link(link: &GraphLink) -> Result<parser::schema::Link, CoreError> {
+    let (child, parent) = link
+        .single()
+        .ok_or_else(|| internal("a link of several columns reached the validator unfolded"))?;
+    Ok(parser::schema::Link {
+        from: parser::schema::ColumnKey::new(&link.child, child),
+        to: parser::schema::ColumnKey::new(&link.parent, parent),
+    })
+}
+
+/// The validator's schema of the graph `planner` joined the tables of
+/// values into, each naming the column whose values it holds.
+fn joined_definition(planner: &sdm_plan::Planner) -> Result<parser::SchemaDefinition, CoreError> {
+    let mut joined = schema_definition(planner.graph())?;
+    for (name, table) in &mut joined.tables {
+        if planner.is_value_table(name) {
+            table.values_of = planner
+                .tables()
+                .iter()
+                .find(|t| t.name == *name)
+                .and_then(|t| t.columns.last())
+                .map(column_key);
+        }
+    }
+    Ok(joined)
+}
+
+/// A column, as the validator holds it.
+fn column_key(column: &ColumnRef) -> parser::schema::ColumnKey {
+    parser::schema::ColumnKey::new(&column.table, &column.column)
 }
 
 macro_rules! same_names {
@@ -716,29 +990,302 @@ fn span(span: Option<parser::Span>) -> Option<Span> {
     })
 }
 
+/// The clock of each windowed aggregation of `query`'s target, in order
+/// (`window-clock.md`), or the refusal of the first that has none.
+fn target_clocks(
+    query: &CheckedQuery,
+    plan: &Plan,
+    schema: &SchemaGraph,
+    window_on: Option<&str>,
+) -> Result<Vec<sdm_contract::plan::Clock>, PqlDiagnostic> {
+    let mut found: Vec<(String, String, bool, bool)> = Vec::new();
+    walk(&query.target, &mut |node| {
+        let NodeKind::Join {
+            target, lhs_key, ..
+        } = &node.kind
+        else {
+            return;
+        };
+        let NodeKind::Aggregation {
+            aggregation,
+            target,
+            window: Some(_),
+            ..
+        } = &target.kind
+        else {
+            return;
+        };
+        if let Some(aggregated) = aggregated_table(target) {
+            // Whether the rows' values add up: each row must then count
+            // once, which counting another table's rows does not keep.
+            let adds = matches!(aggregation, Aggregation::Sum | Aggregation::Avg)
+                || (matches!(aggregation, Aggregation::Count)
+                    && counted_column(target).is_some_and(|c| c != "*"));
+            let wildcard = counted_column(target) == Some("*");
+            let pair = (aggregated.to_owned(), lhs_key.table.clone(), adds, wildcard);
+            if !found.contains(&pair) {
+                found.push(pair);
+            }
+        }
+    });
+    let mut clocks = Vec::new();
+    for (table, home, adds, wildcard) in found {
+        let Some(path) = plan.path(&table, &home) else {
+            continue;
+        };
+        let clock = sdm_plan::clock(schema, path, window_on)
+            .map_err(|refused| no_clock(&table, refused, wildcard))?;
+        if adds && clock.counted != clock.table {
+            return Err(PqlDiagnostic {
+                code: parser::codes::TIME_TABLE_HAS_NO_TIME_COLUMN.to_owned(),
+                message: format!(
+                    "The window over '{table}' counts the rows of '{}' by the time of '{}', and a \
+                     sum, an average or a count of a column over '{table}' read that way is not \
+                     supported yet. Aggregate '{}' instead, or count '{table}' with COUNT(*) or \
+                     COUNT_DISTINCT.",
+                    clock.counted, clock.timed, clock.counted
+                ),
+                severity: Severity::Error,
+                span: None,
+                remedy: None,
+            });
+        }
+        clocks.push(clock);
+    }
+    Ok(clocks)
+}
+
+/// The column an aggregation counts, its filter set aside.
+fn counted_column(target: &PqlNode) -> Option<&str> {
+    match &target.kind {
+        NodeKind::Column { column } => Some(column.column.as_str()),
+        NodeKind::Filter { target, .. } => counted_column(target),
+        _ => None,
+    }
+}
+
+/// The refusal of a window over `table` with no clock.
+fn no_clock(table: &str, refused: sdm_contract::plan::NoClock, wildcard: bool) -> PqlDiagnostic {
+    use sdm_contract::plan::NoClock;
+    let listed = |candidates: &[String]| candidates.join(", ");
+    let (code, message) = match refused {
+        NoClock::None => (
+            parser::codes::TIME_TABLE_HAS_NO_TIME_COLUMN,
+            format!(
+                "No table on the path from the entity to '{table}' has a time, so the window has \
+                 nothing to count by. Set one, e.g. time_columns={{'{table}': '<column>'}}, or \
+                 time_columns={{'{table}': '<link column>.<column>'}} for a time of a table it \
+                 points at{}.",
+                if wildcard {
+                    ". There is no static form of this query to fall back on: a wildcard is only \
+                     legal inside COUNT, so ask about a column of the entity table instead"
+                } else {
+                    ", or ask about a column of the entity table instead of an aggregation"
+                }
+            ),
+        ),
+        NoClock::Several { candidates } => (
+            parser::codes::TIME_WINDOW_SEVERAL_CLOCKS,
+            format!(
+                "Several tables on the path from the entity to '{table}' have a time ({}), so \
+                 the window's clock is not clear. Name one with window_on, e.g. \
+                 window_on='{}'.",
+                listed(&candidates),
+                candidates.first().cloned().unwrap_or_default()
+            ),
+        ),
+        NoClock::NotACandidate { asked, candidates } => (
+            parser::codes::TIME_WINDOW_ON_NOT_A_CANDIDATE,
+            if candidates.is_empty() {
+                format!(
+                    "window_on='{asked}' names no table with a time on the path from the \
+                     entity to '{table}', and none has one. Set one with time_columns."
+                )
+            } else {
+                format!(
+                    "window_on='{asked}' names no table with a time on the path from the \
+                     entity to '{table}' (the entity's own table never counts). Name one of: {}.",
+                    listed(&candidates)
+                )
+            },
+        ),
+        NoClock::NotUpward { timed, candidates } => (
+            parser::codes::TIME_WINDOW_ON_NOT_A_CANDIDATE,
+            format!(
+                "window_on='{timed}' is not one time for each row the window over '{table}' \
+                 counts. Name one of: {}.",
+                listed(&candidates)
+            ),
+        ),
+        NoClock::OwnTimeElsewhere { counted, timed } => (
+            parser::codes::TIME_WINDOW_ON_NOT_A_CANDIDATE,
+            format!(
+                "window_on='{timed}' would count the rows of '{counted}' by another time than \
+                 their own, which is not supported yet. Use window_on='{counted}'."
+            ),
+        ),
+    };
+    PqlDiagnostic {
+        code: code.to_owned(),
+        message,
+        severity: Severity::Error,
+        span: None,
+        remedy: None,
+    }
+}
+
+/// The columns a target's window over `clock.table` reads, each read up
+/// from the rows it counts (`clock.counted`), as (their table, the
+/// column): the aggregated column, its filter's columns, and the
+/// aggregated table's key, by which each of its rows counts once.
+fn read_up(
+    query: &CheckedQuery,
+    clock: &sdm_contract::plan::Clock,
+    schema: &SchemaGraph,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    walk(&query.target, &mut |node| {
+        if let NodeKind::Column { column } = &node.kind
+            && column.table != clock.counted
+            && column.column != "*"
+        {
+            let read = (column.table.clone(), column.column.clone());
+            if !out.contains(&read) {
+                out.push(read);
+            }
+        }
+    });
+    if let Some(found) = schema.table(&clock.table) {
+        for key in &found.key {
+            let read = (clock.table.clone(), key.clone());
+            if !out.contains(&read) {
+                out.push(read);
+            }
+        }
+    }
+    out
+}
+
+/// Each aggregation of `query` joined to another table, as (the
+/// aggregated table, the table it is joined to), in the order the query
+/// names them, outer first: what the plan finds a path for.
+fn aggregations(query: &CheckedQuery) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for part in [
+        Some(&query.entity),
+        Some(&query.target),
+        query.assuming.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        walk(part, &mut |node| {
+            let NodeKind::Join {
+                target, lhs_key, ..
+            } = &node.kind
+            else {
+                return;
+            };
+            let NodeKind::Aggregation { target, .. } = &target.kind else {
+                return;
+            };
+            if let Some(aggregated) = aggregated_table(target) {
+                pairs.push((aggregated.to_owned(), lhs_key.table.clone()));
+            }
+        });
+    }
+    pairs
+}
+
+/// Each column of another table `query` reads, as (the table it is read
+/// on, the table holding it, the column), in the order the query names
+/// them, outer first: inside an aggregation's filter, read on the rows it
+/// aggregates; elsewhere, on the entity's row (`data-model-design.md`,
+/// 2.5).
+fn references(query: &CheckedQuery) -> Vec<(String, String, String)> {
+    fn read<'a>(node: &'a PqlNode, home: Option<&'a str>, out: &mut Vec<(String, String, String)>) {
+        match &node.kind {
+            NodeKind::Aggregation { target, .. } => {
+                if let NodeKind::Filter { target, condition } = &target.kind
+                    && let Some(aggregated) = aggregated_table(target)
+                {
+                    read(condition, Some(aggregated), out);
+                }
+            }
+            NodeKind::Column { column } => {
+                if let Some(home) = home
+                    && column.table != home
+                    && column.column != "*"
+                {
+                    out.push((home.to_owned(), column.table.clone(), column.column.clone()));
+                }
+            }
+            _ => {
+                for child in children(node) {
+                    read(child, home, out);
+                }
+            }
+        }
+    }
+    let entity = match &query.entity.kind {
+        NodeKind::Filter { target, .. } => target,
+        _ => &query.entity,
+    };
+    let entity_table = match &entity.kind {
+        NodeKind::Column { column } => Some(column.table.as_str()),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    for part in [
+        Some(&query.entity),
+        Some(&query.target),
+        query.assuming.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        read(part, entity_table, &mut out);
+    }
+    out
+}
+
+/// The table an aggregation's rows are of: its column's, or the column a
+/// filter of it chooses rows of.
+fn aggregated_table(target: &PqlNode) -> Option<&str> {
+    match &target.kind {
+        NodeKind::Column { column } => Some(column.table.as_str()),
+        NodeKind::Filter { target, .. } => aggregated_table(target),
+        _ => None,
+    }
+}
+
 /// A response's errors, then its warnings.
 fn diagnostics(response: &parser::ValidationResponse) -> Vec<PqlDiagnostic> {
+    // Messages name tables of values as the caller's columns, never by
+    // their internal names.
     let errors = response.errors.iter().map(|e| PqlDiagnostic {
         code: e.code.to_owned(),
-        message: e.message.clone(),
+        message: names::shown(&e.message),
         severity: Severity::Error,
         span: span(e.span),
+        remedy: None,
     });
     let warnings = response.warnings.iter().map(|w| PqlDiagnostic {
         code: w.code.to_owned(),
-        message: w.message.clone(),
+        message: names::shown(&w.message),
         severity: Severity::Warning,
         span: span(w.span),
+        remedy: None,
     });
     errors.chain(warnings).collect()
 }
 
-// --- The validated query -----------------------------------------------------
+// --- The checked query -------------------------------------------------------
 
-fn validated_query(validated: &parser::ValidatedQuery) -> Result<ValidatedQuery, CoreError> {
+fn checked_query(validated: &parser::ValidatedQuery) -> Result<CheckedQuery, CoreError> {
     let q = &validated.query;
     let optional = |n: &Option<NodeRef>| n.as_ref().map(node).transpose();
-    Ok(ValidatedQuery {
+    Ok(CheckedQuery {
         entity: node(&q.entity_ast)?,
         target: node(&q.target_ast)?,
         assuming: optional(&q.whatif_ast)?,
@@ -766,11 +1313,99 @@ fn validated_query(validated: &parser::ValidatedQuery) -> Result<ValidatedQuery,
         },
         evaluate: q.evaluate,
         explain: q.explain,
+        value_entity: validated
+            .values
+            .iter()
+            .find(|t| t.entity.is_some())
+            .map(value_entity)
+            .transpose()?,
+        link: validated.link.as_deref().map(named_link).transpose()?,
     })
 }
 
-/// The parser holds a column's table and column apart, as the contract
-/// does, so neither is ever split on a dot.
+/// The table of a column's values the query predicts for, in the
+/// checked-query format: what the query reads of it, its definition being
+/// the plan's.
+fn value_entity(table: &parser::validator::values::ValueTable) -> Result<ValueEntity, CoreError> {
+    Ok(ValueEntity {
+        table: table.name.clone(),
+        entity: table
+            .entity
+            .as_ref()
+            .map(column_ref)
+            .ok_or_else(|| internal("a table of values predicted for names no column"))?,
+        member: table.member.as_ref().map(node).transpose()?,
+        lifted: table.lifted.iter().map(column_ref).collect(),
+    })
+}
+
+/// A link named as the entity, in the validated-query format.
+fn named_link(named: &parser::validator::links::NamedLink) -> Result<NamedLink, CoreError> {
+    Ok(NamedLink {
+        from: column_ref(&named.link.from),
+        to: column_ref(&named.link.to),
+        member: named.member.as_ref().map(node).transpose()?,
+        lifted: named.lifted.iter().map(column_ref).collect(),
+    })
+}
+
+/// The routes the validator asks for, as the planner finds them; the
+/// first path whose link the validator could not be given, an internal
+/// error the run ends with.
+struct PlannedRoutes<'p> {
+    planner: &'p sdm_plan::Planner,
+    failed: std::cell::RefCell<Option<CoreError>>,
+}
+
+impl parser::Routes for PlannedRoutes<'_> {
+    fn first(&self, start: &str, goal: &str) -> (Option<parser::schema::Link>, parser::Followed) {
+        let (path, followed) = self.planner.first(start, goal);
+        // The planner's links are of one column, as the graph it searched;
+        // one that is not is kept as the core's fault, never read as no
+        // route.
+        let last = path
+            .and_then(|p| p.links().last().cloned())
+            .and_then(|link| match parser_link(&link) {
+                Ok(link) => Some(link),
+                Err(error) => {
+                    self.failed.borrow_mut().get_or_insert(error);
+                    None
+                }
+            });
+        let followed = match followed {
+            Followed::Unnamed => parser::Followed::Unnamed,
+            Followed::Named => parser::Followed::Named,
+            Followed::NotUsed => parser::Followed::NotUsed,
+            Followed::NotFollowed => parser::Followed::NotFollowed,
+        };
+        (last, followed)
+    }
+
+    fn up_path(&self, start: &str, goal: &str) -> Vec<String> {
+        self.planner.up_path(start, goal)
+    }
+
+    fn most_links(&self) -> usize {
+        sdm_plan::MOST_LINKS
+    }
+
+    fn reference(&self, home: &str, table: &str) -> parser::Reached {
+        match self.planner.reference(home, table) {
+            None => parser::Reached::Missing,
+            Some(reference) => match reference.uses {
+                Use::Read => parser::Reached::Read,
+                Use::Exists => parser::Reached::Exists,
+            },
+        }
+    }
+
+    fn turn(&self, home: &str, table: &str) -> Option<String> {
+        self.planner
+            .reference(home, table)
+            .and_then(|r| r.path.turn().map(str::to_owned))
+    }
+}
+
 fn column_ref(name: &parser::schema::ColumnKey) -> ColumnRef {
     ColumnRef {
         table: name.table_name.clone(),
@@ -898,7 +1533,6 @@ fn node(n: &NodeRef) -> Result<PqlNode, CoreError> {
             target,
             aggr,
             aggr_time_range,
-            group_by,
             time_col,
         } => NodeKind::Aggregation {
             aggregation: aggregation(*aggr),
@@ -907,7 +1541,6 @@ fn node(n: &NodeRef) -> Result<PqlNode, CoreError> {
                 .as_ref()
                 .map(|r| window(&r.borrow()))
                 .transpose()?,
-            group_by: group_by.as_ref().map(column_ref),
             time_column: time_col.as_ref().map(column_ref),
         },
         Kind::Join {
@@ -989,8 +1622,10 @@ fn through_join(node: &PqlNode) -> &PqlNode {
     }
 }
 
-/// What `query` needs of a model, read off the validated query.
-pub fn features(query: &ValidatedQuery, schema: &QuerySchema) -> QueryFeatures {
+/// What `query` needs of a model, read off the validated query and
+/// `plan`, its plan: the paths its aggregations follow and those its
+/// columns of other tables are read along.
+pub fn features(query: &CheckedQuery, plan: Option<&Plan>, schema: &SchemaGraph) -> QueryFeatures {
     let parts = [
         Some(&query.entity),
         Some(&query.target),
@@ -1007,12 +1642,28 @@ pub fn features(query: &ValidatedQuery, schema: &QuerySchema) -> QueryFeatures {
             _ => {}
         });
     }
+    let references = plan.map_or(&[][..], |p| &p.references[..]);
+    // A column of another table is read through its links.
+    follows_foreign_key |= !references.is_empty();
+    // The tables a path passes through are read too.
+    let paths = plan.map_or(&[][..], |p| &p.paths[..]);
+    for path in paths.iter().chain(references.iter().map(|r| &r.path)) {
+        for link in path.links() {
+            tables.insert(link.child.clone());
+            tables.insert(link.parent.clone());
+        }
+    }
     let entity_column = match &query.entity.kind {
         NodeKind::Filter { target, .. } => target,
         _ => &query.entity,
     };
+    // A table of a column's values stands for the table holding the column.
     let entity_table = match &entity_column.kind {
-        NodeKind::Column { column } => column.table.clone(),
+        NodeKind::Column { column } => query
+            .value_entity
+            .as_ref()
+            .filter(|v| v.table == column.table)
+            .map_or_else(|| column.table.clone(), |v| v.entity.table.clone()),
         _ => String::new(),
     };
     let target = through_join(&query.target);
@@ -1032,7 +1683,7 @@ pub fn features(query: &ValidatedQuery, schema: &QuerySchema) -> QueryFeatures {
 
 /// Whether `target` is a `LIST_DISTINCT` over a linked column that is not
 /// its table's primary key.
-fn ranks_foreign_key(target: &PqlNode, schema: &QuerySchema) -> bool {
+fn ranks_foreign_key(target: &PqlNode, schema: &SchemaGraph) -> bool {
     let NodeKind::Aggregation {
         aggregation: Aggregation::ListDistinct,
         target: aggregated,
@@ -1049,13 +1700,13 @@ fn ranks_foreign_key(target: &PqlNode, schema: &QuerySchema) -> bool {
         },
         _ => return false,
     };
-    let Some(table) = schema.tables.iter().find(|t| t.name == column.table) else {
+    let Some(table) = schema.table(&column.table) else {
         return false;
     };
-    if name(&table.primary_key).as_deref() == Some(column.column.as_str()) {
+    if table.single_key() == Some(column.column.as_str()) {
         return false;
     }
-    schema.links.iter().flatten().any(|c| c == column)
+    schema.is_linked(&column.table, &column.column)
 }
 
 /// A name as the query language spells it, in backticks where a bare name
@@ -1318,6 +1969,33 @@ mod tests {
     use sdm_contract::facts::PlatformFacts;
     use sdm_engine::time::UnknownZone;
 
+    #[test]
+    fn the_validator_knows_a_table_of_values_by_the_contract_s_name() {
+        let name = names::value_table("orders", "item");
+        assert!(parser::names::is_value_table(&name));
+        assert!(!parser::names::is_value_table("orders"));
+    }
+
+    #[test]
+    fn a_diagnostic_names_a_folded_key_by_its_columns() {
+        // Registered in the CHANGELOG: the query's diagnostics name a key
+        // of several columns by its columns, as run errors already did.
+        let key = names::folded_key(&["a".into(), "b".into()]);
+        let response = parser::ValidationResponse {
+            errors: vec![parser::ValidationError::new(
+                "title",
+                format!("a message about t.{key}"),
+                "PQL_SCHEMA_UNKNOWN_COLUMN",
+                None,
+            )],
+            ..Default::default()
+        };
+        assert_eq!(
+            diagnostics(&response)[0].message,
+            "a message about t.(a, b)"
+        );
+    }
+
     /// Zones that hold only New York, from `jiff`'s bundled database.
     struct NewYork;
 
@@ -1344,6 +2022,7 @@ mod tests {
                 strftime_pads_year: false,
             },
             date_literal_range: None,
+            memory: None,
         }
     }
 
@@ -1368,15 +2047,16 @@ mod tests {
     /// read, as the reference's reader stops there too.
     #[test]
     fn a_day_first_literal_read_before_an_error_keeps_its_warning() {
-        let schema: QuerySchema = serde_json::from_value(serde_json::json!({
-            "tables": [{"name": "t", "columns": [
-                {"name": "id", "dtype": "int", "stype": "ID"},
-                {"name": "c", "dtype": "int", "stype": "categorical"},
-                {"name": "ts", "dtype": "time", "stype": "timestamp"}],
-             "primary_key": "id", "time_column": "ts", "end_time_column": null}],
+        let held: sdm_contract::ops::HeldSchema = serde_json::from_value(serde_json::json!({
+            "tables": [{"name": "t", "source": {"source": ["t"]}, "columns": [
+                {"name": "id", "dtype": "int", "stype": "ID", "stype_before_key": null},
+                {"name": "c", "dtype": "int", "stype": "categorical", "stype_before_key": null},
+                {"name": "ts", "dtype": "time", "stype": "timestamp", "stype_before_key": null}],
+             "primary_key": ["id"], "time_column": "ts"}],
             "links": [],
         }))
         .unwrap();
+        let schema = sdm_schema::graph::from_held(&held).unwrap();
         let profile = Profile::resolve(&sdm_contract::ops::ProfileSpec {
             name: sdm_contract::ops::ProfileName::Relational,
             model: None,

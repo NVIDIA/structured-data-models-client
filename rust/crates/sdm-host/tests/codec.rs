@@ -44,6 +44,7 @@ fn start(model: String) -> ControlMessage {
                 strftime_pads_year: false,
             },
             date_literal_range: None,
+            memory: None,
         },
         operation: Operation::ValidateQuery(ValidateQuery {
             query: AttachmentId(1),
@@ -119,6 +120,7 @@ fn done_with_message_of(size: usize) -> ControlMessage {
                 message: "m".repeat(size),
                 severity: Severity::Error,
                 span: None,
+                remedy: None,
             }],
             query: None,
         }),

@@ -12,7 +12,7 @@
 //!
 //! The control cap bounds a message's envelope only. A field
 //! whose size grows with what the user hands in (query text, a
-//! [`QuerySchema`], a [`SourceDescription`], the tables a source is
+//! [`HeldSchema`], a [`SourceDescription`], the tables a source is
 //! described by) travels as a bytes attachment holding the UTF-8 JSON of the
 //! same serde type, which the message names by [`AttachmentId`]; the field's
 //! documentation names the type. No inline field grows with column, table or
@@ -71,6 +71,11 @@ pub enum Operation {
     CheckDirectShape(crate::direct::DirectInput),
     CheckDirectCell(crate::direct::DirectInput),
     CheckColumn(crate::direct::DirectInput),
+    /// The links between keys of several columns a schema's tables make
+    /// by their columns' names alone (`composite-keys.md`, point 6): a
+    /// [`HeldSchema`] in, the links as [`SchemaInference::composite_links`]
+    /// holds them out.
+    CompositeLinksByName(crate::direct::DirectInput),
     CheckDirectOption(crate::direct::DirectInput),
     CheckDirectResponseField(crate::direct::DirectInput),
     RestoreDirectResponse(crate::direct::DirectInput),
@@ -162,6 +167,7 @@ impl Operation {
             Operation::CheckDirectShape(_) => "check_direct_shape",
             Operation::CheckDirectCell(_) => "check_direct_cell",
             Operation::CheckColumn(_) => "check_column",
+            Operation::CompositeLinksByName(_) => "composite_links_by_name",
             Operation::CheckDirectOption(_) => "check_direct_option",
             Operation::CheckDirectResponseField(_) => "check_direct_response_field",
             Operation::RestoreDirectResponse(_) => "restore_direct_response",
@@ -335,6 +341,7 @@ impl Operation {
             | Operation::FeatureImportance(v)
             | Operation::PlanResultMerge(v)
             | Operation::CheckColumn(v)
+            | Operation::CompositeLinksByName(v)
             | Operation::CheckDirectOption(v)
             | Operation::CheckDirectResponseField(v)
             | Operation::RestoreDirectResponse(v)
@@ -465,39 +472,25 @@ pub struct CheckColumn {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ValidateQuery {
-    /// The query text: a bytes attachment of a JSON string.
+    /// The query: a bytes attachment of a JSON [`crate::question::Question`],
+    /// its text alone where it gives no `via`.
     pub query: AttachmentId,
-    /// A bytes attachment of a [`QuerySchema`] as JSON.
+    /// A bytes attachment of a [`HeldSchema`] as JSON: the schema the
+    /// host holds, as it sends `materialize` and `edit_schema`, which the
+    /// core reads as the query's graph (`sdm_schema::graph::from_held`).
     pub schema: AttachmentId,
     pub profile: ProfileSpec,
 }
 
-/// The schema a query is resolved against: names and types, no rows.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// A column a schema left out of its table, whose values have no scalar
+/// form (a list, binary or a duration).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct QuerySchema {
-    /// The tables, in order.
-    pub tables: Vec<QueryTable>,
-    /// Groups of linked columns, such as a primary key and its foreign keys.
-    pub links: Vec<Vec<ColumnRef>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct QueryTable {
-    pub name: String,
-    pub columns: Vec<QueryColumn>,
-    pub primary_key: Option<String>,
-    pub time_column: Option<String>,
-    pub end_time_column: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct QueryColumn {
-    pub name: String,
-    pub dtype: Dtype,
-    pub stype: Stype,
+pub struct LeftOutColumn {
+    pub table: String,
+    pub column: String,
+    /// The column's data type, as the contract names it.
+    pub dtype: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
@@ -645,6 +638,20 @@ pub struct PqlDiagnostic {
     pub message: String,
     pub severity: Severity,
     pub span: Option<Span>,
+    /// How to resolve the refusal in the caller's schema, where the core can
+    /// say: a note ([`crate::Code::Note`]) each host words. Left out, none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remedy: Option<PqlRemedy>,
+}
+
+/// A remedy of a query's refusal: its sentence, a note's, and the fields its
+/// template names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PqlRemedy {
+    pub sentence: crate::Sentence,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, crate::Detail>,
 }
 
 #[derive(
@@ -971,6 +978,16 @@ pub struct SchemaInference {
     pub time_declared: BTreeSet<String>,
     pub times: BTreeMap<String, InferredTime>,
     pub links: Vec<LinkOrigin>,
+    /// The links between keys of several columns (`composite-keys.md`),
+    /// each the foreign key's columns, then the referenced key's, both in
+    /// the referenced key's order. Kept here, never among the schema's
+    /// links of one column; absent on older saved schemas, which hold none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub composite_links: Vec<Vec<ColumnRef>>,
+    /// The columns describing the source left out, in table order; absent
+    /// on older saved schemas and where none was left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOutColumn>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1283,7 +1300,8 @@ pub struct Materialize {
     /// A bytes attachment of a [`HeldSchema`] as JSON: the schema to
     /// sample, as the host holds it (contract v28).
     pub schema: AttachmentId,
-    /// The query text: a bytes attachment of a JSON string.
+    /// The query: a bytes attachment of a JSON [`crate::question::Question`],
+    /// its text alone where it gives no `via`.
     pub query: AttachmentId,
     /// The entities to predict for: an Arrow attachment of one column.
     pub indices: Option<AttachmentId>,
@@ -1648,7 +1666,8 @@ pub struct RequestState {
     /// A bytes attachment of the request's payload as JSON, as
     /// `materialize` wrote it or as the host holds it since.
     pub payload: AttachmentId,
-    /// The query text: a bytes attachment of a JSON string.
+    /// The query: a bytes attachment of a JSON [`crate::question::Question`],
+    /// its text alone where it gives no `via`.
     pub query: AttachmentId,
     /// A forecast (`FORECAST n TIMEFRAMES`), which the core asks as one
     /// regression per step, the window moved a span along at each (
@@ -1712,7 +1731,8 @@ pub struct RankingPart {
     /// A bytes attachment of this question's payload as JSON, as
     /// [`RequestState::payload`].
     pub payload: AttachmentId,
-    /// This question's text: a bytes attachment of a JSON string.
+    /// This question: a bytes attachment of a JSON
+    /// [`crate::question::Question`].
     pub query: AttachmentId,
     /// The id this question's call carries, as [`ForecastStep::request_id`];
     /// `materialize` writes none, and `predict` refuses a later candidate's
@@ -1771,8 +1791,8 @@ pub struct HeldRequest {
     /// request holds it: the request's own, a forecast's first step's, or a
     /// ranking's first question's.
     pub payload: AttachmentId,
-    /// The first call's question's text: a bytes attachment of a JSON
-    /// string.
+    /// The first call's question: a bytes attachment of a JSON
+    /// [`crate::question::Question`].
     pub query: AttachmentId,
     /// The later calls of a request asked in several, in order, as
     /// [`RequestState::batches`]. Absent for a request of one call.
@@ -1806,7 +1826,8 @@ pub struct HeldCall {
 pub struct HeldPart {
     /// A bytes attachment of this part's payload as JSON.
     pub payload: AttachmentId,
-    /// This part's question's text: a bytes attachment of a JSON string.
+    /// This part's question: a bytes attachment of a JSON
+    /// [`crate::question::Question`].
     pub query: AttachmentId,
     /// The id this part's call carries, as [`ForecastStep::request_id`].
     pub request_id: String,
@@ -2060,6 +2081,10 @@ pub struct Attachments {
     pub checkdirectcell_input: crate::direct::cell::DirectCellInput,
     #[schemars(rename = "CheckColumn.input")]
     pub checkcolumn_input: CheckColumn,
+    #[schemars(rename = "CompositeLinksByName.input")]
+    pub compositelinksbyname_input: HeldSchema,
+    #[schemars(rename = "DirectValue.composite_links")]
+    pub directvalue_composite_links: Vec<Vec<ColumnRef>>,
     #[schemars(rename = "CheckDirectOption.input")]
     pub checkdirectoption_input: crate::direct::DirectOptionObservation,
     #[schemars(rename = "ObserveDirectDtype.input")]
@@ -2194,9 +2219,9 @@ pub struct Attachments {
     pub layoutdirect_input: crate::direct::DirectLayoutInput,
 
     #[schemars(rename = "ValidateQuery.query")]
-    pub validate_query_query: String,
+    pub validate_query_query: crate::question::Question,
     #[schemars(rename = "ValidateQuery.schema")]
-    pub validate_query_schema: QuerySchema,
+    pub validate_query_schema: HeldSchema,
     #[schemars(rename = "DescribeSource.source")]
     pub describe_source_source: SourceSpec,
     #[schemars(rename = "DescribedSource.description")]
@@ -2212,7 +2237,7 @@ pub struct Attachments {
     #[schemars(rename = "Materialize.schema")]
     pub materialize_schema: HeldSchema,
     #[schemars(rename = "Materialize.query")]
-    pub materialize_query: String,
+    pub materialize_query: crate::question::Question,
     #[schemars(rename = "Materialize.values")]
     pub materialize_values: CallValues,
     #[schemars(rename = "Materialize.candidates")]
@@ -2222,27 +2247,27 @@ pub struct Attachments {
     #[schemars(rename = "RequestState.payload")]
     pub request_state_payload: StatePayload,
     #[schemars(rename = "RequestState.query")]
-    pub request_state_query: String,
+    pub request_state_query: crate::question::Question,
     #[schemars(rename = "ForecastStep.payload")]
     pub forecast_step_payload: StatePayload,
     #[schemars(rename = "ForecastStep.query")]
-    pub forecast_step_query: String,
+    pub forecast_step_query: crate::question::Question,
     #[schemars(rename = "RequestBatch.payload")]
     pub request_batch_payload: StatePayload,
     #[schemars(rename = "RankingPart.payload")]
     pub ranking_part_payload: StatePayload,
     #[schemars(rename = "RankingPart.query")]
-    pub ranking_part_query: String,
+    pub ranking_part_query: crate::question::Question,
     #[schemars(rename = "HeldRequest.payload")]
     pub held_request_payload: StatePayload,
     #[schemars(rename = "HeldRequest.query")]
-    pub held_request_query: String,
+    pub held_request_query: crate::question::Question,
     #[schemars(rename = "HeldCall.payload")]
     pub held_call_payload: StatePayload,
     #[schemars(rename = "HeldPart.payload")]
     pub held_part_payload: StatePayload,
     #[schemars(rename = "HeldPart.query")]
-    pub held_part_query: String,
+    pub held_part_query: crate::question::Question,
     #[schemars(rename = "HeldRanking.candidates")]
     pub held_ranking_candidates: Vec<GivenCandidate>,
     #[schemars(rename = "Predicted.metadata")]

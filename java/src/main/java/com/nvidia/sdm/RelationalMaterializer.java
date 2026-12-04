@@ -62,7 +62,7 @@ public final class RelationalMaterializer implements AutoCloseable {
     if (options.indices() == null) throw new StructuredDataException(
         "materialize() needs indices naming the rows to score", "INVALID_REQUEST", Map.of(), null);
     Map<String, Object> input = new LinkedHashMap<>();
-    input.put("query", query.text());
+    input.put("query", query.question());
     input.put("candidates", PredictiveQuery.candidates(options.candidates()));
     input.put("anchor_time", options.anchorTime() == MaterializeOptions.EACH_ENTITY ? null : PredictiveQuery.timestamp(options.anchorTime()));
     input.put("anchor_entity", options.anchorTime() == MaterializeOptions.EACH_ENTITY);
@@ -89,7 +89,7 @@ public final class RelationalMaterializer implements AutoCloseable {
     if (closed) throw new StructuredDataException("this materializer was closed", "INVALID_CONFIGURATION", Map.of(), null);
     try (Host.Finished finished = Host.run(
         Map.of("op", "labels_frames", "graph", 1, "input", 2),
-        Map.of(1, graph(), 2, Host.attachment(options.input(query.text()))))) {
+        Map.of(1, graph(), 2, Host.attachment(options.input(query.question()))))) {
       return PredictiveQuery.labelTable(finished);
     }
   }

@@ -12,6 +12,7 @@
 
 use sdm_contract::data::AttachmentId;
 use sdm_contract::ops::{GivenCandidate, HeldPart, HeldRequest};
+use sdm_contract::question::Question;
 use sdm_contract::{CoreError, Sentence};
 use sdm_request::ranking;
 
@@ -38,7 +39,8 @@ fn part(
     held_part: HeldPart,
 ) -> Result<(Vec<u8>, String, String), CoreError> {
     let payload = bytes(attachments, held_part.payload)?;
-    let query: String = take_json(attachments, held_part.query)?;
+    let query: Question = take_json(attachments, held_part.query)?;
+    let query = query.text;
     Ok((payload, query, held_part.request_id))
 }
 
@@ -50,7 +52,8 @@ pub(crate) fn rebuilt(
     attachments: &mut Attachments,
 ) -> Result<Asked, CoreError> {
     let payload = bytes(attachments, held.payload)?;
-    let query: String = take_json(attachments, held.query)?;
+    let query: Question = take_json(attachments, held.query)?;
+    let query = query.text;
     let asked_in = [
         held.batches.is_some(),
         held.forecast.is_some(),

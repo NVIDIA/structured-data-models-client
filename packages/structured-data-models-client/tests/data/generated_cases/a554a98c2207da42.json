@@ -1,0 +1,462 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "labels": [
+   {
+    "2023-12-02": [
+     [
+      {
+       "type": "str",
+       "value": "002cde1a-2aef-a42c-0000-000000000005"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "22cac079-e877-1fef-0000-000000000002"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "26d31edc-603b-6c9f-0000-000000000000"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "2eb01257-fe20-a691-0000-000000000001"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "3436f1d3-51c0-0dd3-0000-000000000004"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "36dfb62f-d939-bd7c-0000-000000000006"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "3bd83a01-e3d5-affb-0000-000000000003"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ]
+    ],
+    "2024-01-01": [
+     [
+      {
+       "type": "str",
+       "value": "002cde1a-2aef-a42c-0000-000000000005"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "22cac079-e877-1fef-0000-000000000002"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "26d31edc-603b-6c9f-0000-000000000000"
+      },
+      {
+       "type": "float",
+       "value": 1.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "2eb01257-fe20-a691-0000-000000000001"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "3436f1d3-51c0-0dd3-0000-000000000004"
+      },
+      {
+       "type": "float",
+       "value": 1.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "36dfb62f-d939-bd7c-0000-000000000006"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "3bd83a01-e3d5-affb-0000-000000000003"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ]
+    ],
+    "2024-01-31": [
+     [
+      {
+       "type": "str",
+       "value": "002cde1a-2aef-a42c-0000-000000000005"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "22cac079-e877-1fef-0000-000000000002"
+      },
+      {
+       "type": "float",
+       "value": 2.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "26d31edc-603b-6c9f-0000-000000000000"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "2eb01257-fe20-a691-0000-000000000001"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "3436f1d3-51c0-0dd3-0000-000000000004"
+      },
+      {
+       "type": "float",
+       "value": 1.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "36dfb62f-d939-bd7c-0000-000000000006"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "3bd83a01-e3d5-affb-0000-000000000003"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "str",
+       "value": "002cde1a-2aef-a42c-0000-000000000005"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "22cac079-e877-1fef-0000-000000000002"
+      },
+      {
+       "type": "float",
+       "value": 1.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "26d31edc-603b-6c9f-0000-000000000000"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "2eb01257-fe20-a691-0000-000000000001"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "3436f1d3-51c0-0dd3-0000-000000000004"
+      },
+      {
+       "type": "float",
+       "value": 1.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "36dfb62f-d939-bd7c-0000-000000000006"
+      },
+      {
+       "type": "float",
+       "value": 0.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "3bd83a01-e3d5-affb-0000-000000000003"
+      },
+      {
+       "type": "float",
+       "value": 1.0
+      }
+     ]
+    ]
+   }
+  ],
+  "task": "regression"
+ },
+ "indices": [
+  {
+   "type": "str",
+   "value": "26d31edc-603b-6c9f-0000-000000000000"
+  },
+  {
+   "type": "str",
+   "value": "2eb01257-fe20-a691-0000-000000000001"
+  },
+  {
+   "type": "str",
+   "value": "22cac079-e877-1fef-0000-000000000002"
+  },
+  {
+   "type": "str",
+   "value": "3bd83a01-e3d5-affb-0000-000000000003"
+  },
+  {
+   "type": "str",
+   "value": "3436f1d3-51c0-0dd3-0000-000000000004"
+  },
+  {
+   "type": "str",
+   "value": "002cde1a-2aef-a42c-0000-000000000005"
+  },
+  {
+   "type": "str",
+   "value": "36dfb62f-d939-bd7c-0000-000000000006"
+  }
+ ],
+ "keys": {
+  "countries": [
+   "countries_id"
+  ],
+  "d0": [
+   "d0_id"
+  ],
+  "facts": [
+   "fid"
+  ],
+  "p1": [
+   "p1_id"
+  ],
+  "p2": [
+   "p2_id"
+  ],
+  "q1": [
+   "q1_id"
+  ]
+ },
+ "links": [
+  [
+   "p1",
+   "p2_id",
+   "p2",
+   "p2_id"
+  ],
+  [
+   "p2",
+   "countries_id",
+   "countries",
+   "countries_id"
+  ],
+  [
+   "p1",
+   "prev_p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "q1",
+   "p2_id",
+   "p2",
+   "p2_id"
+  ],
+  [
+   "facts",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "facts",
+   "q1_id",
+   "q1",
+   "q1_id"
+  ],
+  [
+   "facts",
+   "d0_id",
+   "d0",
+   "d0_id"
+  ]
+ ],
+ "name": "d2_up_plain_uuid_entity-key_time-timestamp_star1_diamond_hub_self-link-count-float-numerical-whole-10..40-where-linked-text-sqlite-s0",
+ "query": "PREDICT COUNT(facts.* WHERE d0.city = 'Paris', 10, 40, days) FOR EACH p2.p2_id",
+ "settings": {
+  "depth": "2",
+  "diamond": "True",
+  "dtype": "float",
+  "entity": "key",
+  "filter": "linked-text",
+  "first": "plain",
+  "hub": "True",
+  "key": "uuid",
+  "nulls": "False",
+  "orphan": "False",
+  "reach": "up",
+  "seed": "0",
+  "self_link": "True",
+  "snowflake": "False",
+  "source": "sqlite",
+  "star": "1",
+  "stype": "numerical",
+  "target": "COUNT",
+  "time": "timestamp",
+  "window": "(10, 40)"
+ },
+ "spans": {
+  "countries": [
+   0,
+   1280
+  ],
+  "d0": [
+   1280,
+   1512
+  ],
+  "facts": [
+   2792,
+   12088
+  ],
+  "p1": [
+   14880,
+   2632
+  ],
+  "p2": [
+   17512,
+   2024
+  ],
+  "q1": [
+   19536,
+   1992
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "numerical"
+  ]
+ ],
+ "tables": [
+  "countries",
+  "d0",
+  "facts",
+  "p1",
+  "p2",
+  "q1"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}

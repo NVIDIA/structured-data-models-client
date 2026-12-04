@@ -49,6 +49,9 @@ use arrow_array::{
     Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
 };
 use arrow_schema::{DataType, Field, Schema};
+use sdm_contract::names::{
+    INSTANCE_ID, INSTANCE_TABLE, TARGET as WIRE_TARGET, is_entity_reference,
+};
 use sdm_contract::{CoreError, Detail, Scalar, Sentence};
 use sdm_wire::json::{Value, is_integer_token};
 use sdm_wire::response::{PredictionResponse, Refused, integer_text, numeric_text};
@@ -99,16 +102,6 @@ pub const CONTEXT_ROWS_DEFAULT: usize = 10_000;
 
 /// The context the mode that explains takes at most (`context_rows_fast`).
 pub const CONTEXT_ROWS_FAST: usize = 1_000;
-
-/// What the wire calls the target column whatever the question was.
-const WIRE_TARGET: &str = "TARGET";
-
-/// What the wire calls the column holding the entity a row is about, by
-/// its prefix.
-const ENTITY_REF: &str = "__kumo_entity_ref";
-
-/// What the wire calls the column a row is answered under.
-const INSTANCE_ID: &str = "instance_id";
 
 /// The shapes a request may need of a model (`SHAPE_CAPABILITIES`), in the
 /// reference's order.
@@ -324,7 +317,7 @@ fn classifies(kind: &str) -> bool {
 
 /// One half's instance table: its column names and its rows.
 fn instance_table<'a>(payload: &'a Value, half: &str) -> Option<(Vec<&'a str>, &'a [Value])> {
-    let table = payload.get(half)?.get("instance_table")?;
+    let table = payload.get(half)?.get(INSTANCE_TABLE)?;
     let Some(Value::Array(columns)) = table.get("columns") else {
         return None;
     };
@@ -538,6 +531,23 @@ fn target_values<'a>(payload: &'a Value, column: Option<&str>) -> Option<Vec<&'a
                 _ => None,
             })
             .collect(),
+    )
+}
+
+/// How many of the context's rows answer a binary question yes: its
+/// target true. None where the payload holds no context with a target.
+pub fn context_positives(payload: &Value) -> Option<usize> {
+    let column = payload
+        .get("task")
+        .and_then(|t| t.get("target"))
+        .and_then(|t| t.get("column_name"))
+        .and_then(Value::as_text);
+    let values = target_values(payload, column)?;
+    Some(
+        values
+            .iter()
+            .filter(|v| matches!(v, Value::Bool(true)))
+            .count(),
     )
 }
 
@@ -1212,7 +1222,7 @@ pub(crate) fn layout_with_answers(
 ) -> Result<Part, CoreError> {
     let (names, rows) = instance_table(payload, "predict").ok_or_else(|| bad_payload("predict"))?;
     let horizon = forecast_horizon(payload)?;
-    let (placed, text_ids) = match names.iter().position(|n| n.starts_with(ENTITY_REF)) {
+    let (placed, text_ids) = match names.iter().position(|n| is_entity_reference(n)) {
         Some(reference) => {
             let dtype = key_dtype(payload, names[reference]);
             let text_ids = dtype.as_deref() == Some("string");
@@ -2168,7 +2178,7 @@ fn key_dtype(payload: &Value, reference: &str) -> Option<String> {
 /// The dtype of the payload's entity key, as [`key_dtype`] finds it.
 fn entity_dtype(payload: &Value) -> Option<String> {
     let (names, _) = instance_table(payload, "predict")?;
-    let reference = names.iter().find(|n| n.starts_with(ENTITY_REF))?;
+    let reference = names.iter().find(|n| is_entity_reference(n))?;
     key_dtype(payload, reference)
 }
 

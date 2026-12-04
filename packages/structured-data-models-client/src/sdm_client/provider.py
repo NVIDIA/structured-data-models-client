@@ -44,8 +44,9 @@ from __future__ import annotations
 
 import abc
 import enum
+import threading
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import FrozenInstanceError, dataclass
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
@@ -262,8 +263,9 @@ class ArrowStream(Protocol):
 
 @dataclass(frozen=True)
 class Fallback:
-    r"""The most rows and bytes the core reads to answer a request in
-    memory."""
+    r"""The most rows the core reads of one table, and the most bytes it
+    holds, to answer a request in memory: ``max_rows`` holds each scan on
+    its own, ``max_bytes`` everything one request holds at once."""
 
     max_rows: int
     max_bytes: int
@@ -320,10 +322,17 @@ class Capabilities:
         filters: The value filters the source applies to a sample or
             scan; the core sends it no other kind, and checks every row it
             keeps itself, so a source may return more rows than a value
-            filter holds for but never fewer.
+            filter holds for but never fewer. A scan's key filter
+            (:class:`KeyIn`) is sent only to a source declaring ``IN``, and
+            its time range (:class:`TimeRange`) only to one declaring
+            ``COMPARE``.
         fallback_text_order: How the source compares text, where the core's
-            in-memory fallback compares text for it; ``None``, and such a
-            comparison is refused by name.
+            in-memory fallback compares text for it. The fallback compares
+            text by its bytes; a source that answers a request comparing
+            text itself (any optional request but ``preview``,
+            ``count_rows`` and ``time_bounds``) declares the same order,
+            or the fallback refuses such a comparison by name. A source
+            answering none compares no text, and need not declare it.
         text_times: How the core reads a time the source stores as text;
             ``None``, and it refuses to.
         index_advice: Which indexes serve the sampler's reads; ``None``,
@@ -576,20 +585,54 @@ class Relation:
         return self.parts[-1]
 
 
-@dataclass(frozen=True, eq=False)
 class KeySet:
     r"""A set of keys the core sent: its columns, and its rows as a
-    pyarrow stream, which can be read once.
+    pyarrow stream, which a source may read as often as it needs.
+
+    Each read of ``reader`` is a new stream of every row, from the first,
+    so a source may read the key set again, and hold several streams of it
+    at once, read in any order. The key set reads the ``reader`` it is
+    built from whole, once, when it is first read.
 
     Attributes:
         schema: The key set's columns, as the core declares them, each with
             what the core notes of it in its field metadata (such as the
             joined key's declared type), which a source may ignore.
-        reader: The key set's rows.
     """
 
+    __slots__ = ('_given', '_lock', '_rows', 'schema')
+
     schema: pa.Schema
-    reader: pa.RecordBatchReader
+    _given: pa.RecordBatchReader | None
+    _rows: pa.Table | None
+    _lock: threading.Lock
+
+    def __init__(self, schema: pa.Schema, reader: pa.RecordBatchReader) -> None:
+        object.__setattr__(self, 'schema', schema)
+        object.__setattr__(self, '_given', reader)
+        object.__setattr__(self, '_rows', None)
+        object.__setattr__(self, '_lock', threading.Lock())
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise FrozenInstanceError(f'cannot assign to field {name!r}')
+
+    def __delattr__(self, name: str) -> None:
+        raise FrozenInstanceError(f'cannot delete field {name!r}')
+
+    def __repr__(self) -> str:
+        return f'KeySet(schema={self.schema!r})'
+
+    @property
+    def reader(self) -> pa.RecordBatchReader:
+        r"""A new stream of the key set's rows, from the first."""
+        with self._lock:
+            rows = self._rows
+            if rows is None:
+                assert self._given is not None
+                rows = self._given.read_all()
+                object.__setattr__(self, '_rows', rows)
+                object.__setattr__(self, '_given', None)
+        return rows.to_reader()
 
     @property
     def columns(self) -> tuple[str, ...]:

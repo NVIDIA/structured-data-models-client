@@ -44,7 +44,8 @@ CASES = {
     'rank.candidates-empty': 'no candidate to rank, refused',
     'rank.candidates-not-a-ranking': 'candidates beside a query that '
     'ranks nothing, refused',
-    'rank.most-parts': 'more candidates than MOST_PARTS, refused',
+    'rank.most-parts': 'more candidates than MOST_PARTS, each asked; the '
+    'reference refused them, a cost guard with no answer missing (DEPARTED)',
     'rank.batched': 'the batched-ranking refusal (more entities than '
     'one call scores)',
     'rank.unscored-candidate': 'a candidate whose context '
@@ -225,7 +226,6 @@ REFUSED_FOR = {
     'rank.no-candidates': 'they have to be named',
     'rank.candidates-empty': 'candidates is empty',
     'rank.candidates-not-a-ranking': 'does not rank anything',
-    'rank.most-parts': '201 candidates means 201 calls',
     'rank.batched': 'A part is not batched',
     # Gathered with no entity ceiling, and refused only for the entities
     # from 8, which name no user.
@@ -248,6 +248,7 @@ def test_each_case_is_refused_for_the_argument_it_names() -> None:
         case_id
         for case_id, (case, _) in cases().items()
         if case['expect']['stage'] == 'materialize'
+        and case['expect']['outcome'] == 'refusal'
     }
     assert set(recorded) == at_materialize == set(REFUSED_FOR)
     assert recorded.keys() == recorder().CONTROLS.keys()
@@ -368,7 +369,7 @@ def test_current_client_decomposes_rankings_and_refuses_invalid_arguments(
                 body['task']['target']['column_name']
                 not in body['predict']['instance_table']['columns']
             )
-        if expect['outcome'] == 'success':
+        if expect['outcome'] == 'success' and expect['stage'] == 'predict':
             # One call per candidate, each candidate's membership in the
             # window the label, over the context the anchors gather.
             shop().assert_sent(case, runner().load_bases(), sent)
@@ -479,7 +480,10 @@ def test_unscored_and_duplicate_candidates_do_not_make_extra_calls() -> None:
     assert result['outcome'] == 'result'
     assert result['unscored'] == {'list': [{'int': '9'}]}
     assert len(result['calls']) == 2
-    assert result['notices'] == ['SDMWarning']
+    # Materializing warns that no context example reaches candidate 9
+    # (CANDIDATES_WITHOUT_POSITIVES); predict, that it is left unscored
+    # (CANDIDATES_UNSCORED).
+    assert result['notices'] == ['SDMWarning', 'SDMWarning']
     _assert_remaining_candidate_scores(result, [0, 1])
     for item in result['items']:
         assert {'int': '9'} not in item['prediction']['list']

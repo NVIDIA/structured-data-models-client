@@ -485,7 +485,7 @@
           "labels": "(self, size: 'int', *, anchor_time: 'pd.Timestamp | str | None' = None, random_seed: 'int | None' = 42, max_iterations: 'int' = 10) -> 'pd.DataFrame'",
           "materialize": "(self, *, indices: 'Sequence[Any] | None' = None, predict: 'pd.DataFrame | None' = None, num_context_samples: 'int | None' = None, model: 'str | Model | None' = None, candidates: 'Sequence[Any] | None' = None, task: 'str | None' = None, **options: 'Any') -> 'Request'"
         },
-        "signature": "(query: 'str', data: 'Schema | Mapping[str, pd.DataFrame]') -> 'None'"
+        "signature": "(query: 'str', data: 'Schema | Mapping[str, pd.DataFrame]', *, via: 'Sequence[str] | None' = None, window_on: 'str | None' = None) -> 'None'"
       },
       "RelationalTask": {
         "bases": [],
@@ -766,7 +766,7 @@
       },
       "__version__": {
         "kind": "str",
-        "value": "2.0.0"
+        "value": "2.0.1rc1"
       },
       "build_timeseries": {
         "kind": "callable",
@@ -1149,10 +1149,12 @@
         "bases": [],
         "kind": "class",
         "public_attributes": [
-          "columns"
+          "columns",
+          "reader",
+          "schema"
         ],
         "public_methods": {},
-        "signature": "(schema: 'pa.Schema', reader: 'pa.RecordBatchReader') -> None"
+        "signature": "(schema: 'pa.Schema', reader: 'pa.RecordBatchReader') -> 'None'"
       },
       "Lookup": {
         "bases": [
@@ -1511,7 +1513,7 @@
       },
       "__version__": {
         "kind": "str",
-        "value": "2.0.0"
+        "value": "2.0.1rc1"
       },
       "quote_ident": {
         "kind": "callable",

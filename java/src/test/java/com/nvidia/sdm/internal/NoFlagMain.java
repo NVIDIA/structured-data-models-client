@@ -7,6 +7,7 @@ package com.nvidia.sdm.internal;
 import com.nvidia.sdm.PredictiveQuery;
 import com.nvidia.sdm.StructuredDataException;
 import java.util.List;
+import java.util.Map;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.ipc.ArrowReader;
@@ -19,18 +20,19 @@ public final class NoFlagMain {
   private NoFlagMain() {}
 
   public static void main(String[] arguments) throws Exception {
-    QuerySchema schema =
-        new QuerySchema(
+    Map<String, Object> schema =
+        Map.of(
+            "tables",
             List.of(
-                new QuerySchema.Table(
-                    "users",
+                Map.of(
+                    "name", "users",
+                    "source", Map.of("source", List.of("users")),
+                    "columns",
                     List.of(
-                        new QuerySchema.Column("id", "int", "ID"),
-                        new QuerySchema.Column("age", "float", "numerical")),
-                    "id",
-                    null,
-                    null)),
-            List.of());
+                        Map.of("name", "id", "dtype", "int", "stype", "ID"),
+                        Map.of("name", "age", "dtype", "float", "stype", "numerical")),
+                    "primary_key", List.of("id"))),
+            "links", List.of());
     boolean accepted =
         QueryValidation.validate("PREDICT users.age FOR EACH users.id", schema, Profile.RELATIONAL)
             .accepted();

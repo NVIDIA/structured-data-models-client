@@ -15,8 +15,12 @@
 
 pub mod assemble;
 pub mod catalog;
+pub mod derive;
 pub mod direct;
 pub mod edit;
+pub mod fold;
+pub mod frame_advice;
+pub mod graph;
 pub mod held;
 pub mod infer;
 pub mod keys;

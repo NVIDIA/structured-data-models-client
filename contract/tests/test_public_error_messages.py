@@ -57,7 +57,6 @@ NAMED: dict[str, list[str]] = {
     'wording.key-missing-table': ["'nope'", "['orders', 'users']"],
     'wording.key-none': ["'users'", 'empty primary key'],
     'wording.key-number': ['primary key', '5'],
-    'wording.time-key': ["'user_id'", "'users'", 'primary key'],
     'wording.time-missing-column': [
         "'orders'",
         "'nope'",
@@ -70,12 +69,10 @@ NAMED: dict[str, list[str]] = {
     ],
     # G15, at the schema's edits.
     'edit.key-missing-column': ["'users'", "'nope'"],
-    'edit.key-time-column': ["'ts'", 'primary key'],
+    'edit.time-column-not-a-time': ["'price'", "'timestamp'"],
     'edit.leave-out-the-key': ['orders.order_id', 'primary key'],
-    'edit.link-not-the-key': ['orders.user_id', 'users.age', "'user_id'"],
     'edit.meaning-not-carried': ["'country'", "'numerical'"],
     'edit.meaning-unknown': ["'banana'", 'semantic type'],
-    'edit.time-column-not-a-time': ["'age'", "'timestamp'"],
     # The generic refusals at materialize and predict.
     'date.day-first-then-packed': ['99999-01-01'],
     'empty.indices': ['indices'],
@@ -88,7 +85,6 @@ NAMED: dict[str, list[str]] = {
         'send the column as strings',
     ],
     'rank.entities-by-candidates.at': ["'users'", '499', 'candidate 0'],
-    'rule.composite-key-given': ['orders'],
     'sample.anchor-entity.context-time': ["'entity'", 'context'],
     'sample.anchor-entity.no-time-column': ["'users'", 'time column'],
     'sample.anchor-entity.temporal': ["'entity'", 'static'],

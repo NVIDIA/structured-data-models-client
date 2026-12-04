@@ -11,6 +11,7 @@ import com.nvidia.sdm.provider.DataRequest.AllOf;
 import com.nvidia.sdm.provider.DataRequest.AnyOf;
 import com.nvidia.sdm.provider.DataRequest.Bound;
 import com.nvidia.sdm.provider.DataRequest.Compare;
+import com.nvidia.sdm.provider.DataRequest.ColumnRanges;
 import com.nvidia.sdm.provider.DataRequest.CountRows;
 import com.nvidia.sdm.provider.DataRequest.Describe;
 import com.nvidia.sdm.provider.DataRequest.Filter;
@@ -21,11 +22,14 @@ import com.nvidia.sdm.provider.DataRequest.IsNull;
 import com.nvidia.sdm.provider.DataRequest.KeyIn;
 import com.nvidia.sdm.provider.DataRequest.KeySet;
 import com.nvidia.sdm.provider.DataRequest.Lookup;
+import com.nvidia.sdm.provider.DataRequest.Neighbors;
 import com.nvidia.sdm.provider.DataRequest.NotNull;
 import com.nvidia.sdm.provider.DataRequest.Preview;
 import com.nvidia.sdm.provider.DataRequest.Relation;
 import com.nvidia.sdm.provider.DataRequest.SampleEntities;
 import com.nvidia.sdm.provider.DataRequest.Scan;
+import com.nvidia.sdm.provider.DataRequest.TieTerm;
+import com.nvidia.sdm.provider.DataRequest.TimeBounds;
 import com.nvidia.sdm.provider.DataRequest.TimeRange;
 import com.nvidia.sdm.provider.DataRequest.Value;
 import com.nvidia.sdm.provider.FailureFacts;
@@ -103,10 +107,14 @@ import org.apache.arrow.vector.types.pojo.Schema;
  *   <li>{@code sample_entities}: the rows ordered by a hash of each key and the seed, so the same
  *       seed draws the same rows.
  *   <li>{@code lookup}: the seeds' key set joined to the table, one row per seed.
+ *   <li>{@code neighbors}: the seeds' key set joined to the table within each seed's window, with,
+ *       where asked, the first rows of each seed by a window function.
+ *   <li>{@code time_bounds} and {@code column_ranges}: the smallest and largest values, by {@code
+ *       min} and {@code max}.
  * </ul>
  *
- * <p>Every other request ({@code neighbors} among them) is answered by the client in memory, from
- * scans, within the declared fallback. {@link #failure} reads Trino's error codes into what they
+ * <p>The few requests left ({@code key_counts} and {@code repeated_key}, read once a schema is
+ * built) are answered by the client in memory, from scans, within the declared fallback. {@link #failure} reads Trino's error codes into what they
  * mean to the client, such as a table that does not exist.
  *
  * <pre>{@code
@@ -152,11 +160,17 @@ public final class TrinoSource implements Source {
                 OptionalRequest.PREVIEW,
                 OptionalRequest.COUNT_ROWS,
                 OptionalRequest.SAMPLE_ENTITIES,
-                OptionalRequest.LOOKUP)
+                OptionalRequest.LOOKUP,
+                OptionalRequest.NEIGHBORS,
+                OptionalRequest.TIME_BOUNDS,
+                OptionalRequest.COLUMN_RANGES)
             .filters(filters.toArray(FilterKind[]::new))
             .maxKeysPerRequest(maxKeysPerRequest)
             // The client answers every other request from scans, within these limits.
             .fallback(10_000_000, 1L << 31)
+            // Trino compares VARCHAR by its UTF-8 bytes, with no collation, as the fallback does; a
+            // source that answers a request comparing text (here lookup and sample_entities) says so.
+            .fallbackTextOrder(Capabilities.TextOrder.BINARY_UTF8)
             .namespace(List.of(catalog, schema))
             .build();
   }
@@ -209,6 +223,15 @@ public final class TrinoSource implements Source {
     }
     if (request instanceof Lookup lookup) {
       return lookup(lookup, allocator);
+    }
+    if (request instanceof Neighbors neighbors) {
+      return neighbors(neighbors, allocator);
+    }
+    if (request instanceof TimeBounds bounds) {
+      return timeBounds(bounds, allocator);
+    }
+    if (request instanceof ColumnRanges ranges) {
+      return columnRanges(ranges, allocator);
     }
     // The client sends no request this source did not declare.
     throw new UnsupportedOperationException(request.name());
@@ -278,35 +301,18 @@ public final class TrinoSource implements Source {
    * key, and the columns of one of them.
    */
   private ArrowReader lookup(Lookup request, BufferAllocator allocator) throws Exception {
-    int width = request.key().size();
-    // The seed key set's columns: the key's (key, or key_1, key_2, ...) and each seed's batch.
-    List<String> keys = new ArrayList<>();
-    if (width == 1) keys.add(DataRequest.SEED_KEY);
-    else for (int i = 1; i <= width; i++) keys.add(DataRequest.SEED_KEY + "_" + i);
-    keys.add(DataRequest.SEED_BATCH);
-    List<String> tuples =
-        keyRows(request.seeds(), keys).stream()
-            .map(row -> row.stream().map(TrinoSource::literal).collect(Collectors.joining(", ", "(", ")")))
-            .toList();
-    // A VALUES list of no row is no SQL: no seed, an empty seed table.
-    String values =
-        tuples.isEmpty()
-            ? "(" + String.join(", ", java.util.Collections.nCopies(width + 1, "NULL")) + ")"
-            : String.join(", ", tuples);
-    var seeded = new ArrayList<String>();
     var on = new ArrayList<String>();
-    for (int i = 0; i < width; i++) {
-      seeded.add("k" + i);
+    for (int i = 0; i < request.key().size(); i++)
       on.add("t." + quoted(request.key().get(i)) + " = s.k" + i);
-    }
     String picked =
         request.columns().stream()
             .map(c -> ", arbitrary(t." + quoted(c) + ") AS " + quoted(c))
             .collect(Collectors.joining());
     String sql =
         "SELECT s.batch AS " + quoted(DataRequest.BATCH_COLUMN) + ", count(*) AS "
-            + quoted(DataRequest.MATCHES_COLUMN) + picked + " FROM (VALUES " + values + ") AS s("
-            + String.join(", ", seeded) + ", batch) JOIN " + table(request.table()) + " AS t ON "
+            + quoted(DataRequest.MATCHES_COLUMN) + picked + " FROM "
+            + seeds(request.seeds(), request.key().size(), List.of()) + " JOIN "
+            + table(request.table()) + " AS t ON "
             + String.join(" AND ", on) + " GROUP BY s.batch ORDER BY s.batch";
     // The batch column is of the seed key set's batch type.
     Field batch = request.seeds().schema().findField(DataRequest.SEED_BATCH);
@@ -316,6 +322,174 @@ public final class TrinoSource implements Source {
       fields.set(0, new Field(DataRequest.BATCH_COLUMN, batch.getFieldType(), null));
       return arrow(new Schema(fields), rowsOf(result), allocator);
     }
+  }
+
+  /**
+   * The rows of the table each seed's key and window hold, after the seed's batch position; with
+   * a limit per seed, at most that many of each batch, the first in the request's order, the answer
+   * ordered by batch and then that order, as the client's own answer is.
+   */
+  private ArrowReader neighbors(Neighbors request, BufferAllocator allocator) throws Exception {
+    // The seed columns the window's bounds read, each once.
+    List<String> times = new ArrayList<>();
+    Optional<DataRequest.Window> window = request.window();
+    window.ifPresent(
+        w -> {
+          for (var bound : List.of(w.lower(), w.upper()))
+            bound
+                .map(DataRequest.SeedBound::seedColumn)
+                .filter(c -> !times.contains(c))
+                .ifPresent(times::add);
+        });
+    List<String> within = new ArrayList<>();
+    for (int i = 0; i < request.key().size(); i++)
+      within.add("t." + quoted(request.key().get(i)) + " = s.k" + i);
+    boolean readsTimes =
+        window.isPresent() || request.order().stream().anyMatch(TieTerm::asTimestamp);
+    Map<String, String> declared = readsTimes ? types(request.table()) : Map.of();
+    if (window.isPresent()) {
+      // A row whose time is null, or a seed whose bound is, keeps none.
+      String time = asTime("t." + quoted(window.get().column()), declared.get(window.get().column()));
+      window.get().lower().ifPresent(
+          b -> within.add(time + (b.inclusive() ? " >= " : " > ") + "s.w" + times.indexOf(b.seedColumn())));
+      window.get().upper().ifPresent(
+          b -> within.add(time + (b.inclusive() ? " <= " : " < ") + "s.w" + times.indexOf(b.seedColumn())));
+    }
+    String projected =
+        request.columns().stream().map(c -> ", t." + quoted(c)).collect(Collectors.joining());
+    String rank = "";
+    if (request.perSeed().isPresent()) {
+      String order =
+          request.order().stream().map(t -> orderTerm(t, declared)).collect(Collectors.joining(", "));
+      rank = ", row_number() OVER (PARTITION BY s.batch ORDER BY " + order + ") AS \"__rank\"";
+    }
+    String joined =
+        "SELECT s.batch AS " + quoted(DataRequest.BATCH_COLUMN) + projected + rank + " FROM "
+            + seeds(request.seeds(), request.key().size(), times) + " JOIN "
+            + table(request.table()) + " AS t ON " + String.join(" AND ", within);
+    String sql = joined;
+    if (request.perSeed().isPresent()) {
+      List<String> answered = new ArrayList<>(List.of(DataRequest.BATCH_COLUMN));
+      answered.addAll(request.columns());
+      sql =
+          "SELECT " + names(answered) + " FROM (" + joined + ") WHERE \"__rank\" <= "
+              + limit(request.perSeed().get()) + " ORDER BY "
+              + quoted(DataRequest.BATCH_COLUMN) + ", \"__rank\"";
+    }
+    // The batch column is of the seed key set's batch type, never null.
+    ArrowType batch = request.seeds().schema().findField(DataRequest.SEED_BATCH).getType();
+    try (Statement statement = connection.createStatement();
+        ResultSet result = statement.executeQuery(sql)) {
+      List<Field> fields = fields(result.getMetaData());
+      fields.set(0, new Field(DataRequest.BATCH_COLUMN, FieldType.notNullable(batch), null));
+      return arrow(new Schema(fields), rowsOf(result), allocator);
+    }
+  }
+
+  /**
+   * For each column, in order, its position and its smallest and largest time, each as a wall
+   * clock to the microsecond, as the client reads it: a date at its midnight, a time with a zone at
+   * its UTC instant.
+   */
+  private ArrowReader timeBounds(TimeBounds request, BufferAllocator allocator) throws Exception {
+    Map<List<String>, Map<String, String>> declared = new java.util.HashMap<>();
+    List<String> selects = new ArrayList<>();
+    for (int at = 0; at < request.columns().size(); at++) {
+      DataRequest.TableColumn column = request.columns().get(at);
+      Map<String, String> types = declared.get(column.table().parts());
+      if (types == null) {
+        types = types(column.table());
+        declared.put(column.table().parts(), types);
+      }
+      String time = asTime(quoted(column.column()), types.get(column.column()));
+      selects.add(
+          "SELECT " + at + " AS table_index, min(" + time + ") AS min_date, max(" + time
+              + ") AS max_date FROM " + table(column.table()));
+    }
+    return query(String.join(" UNION ALL ", selects) + " ORDER BY table_index", allocator);
+  }
+
+  /**
+   * One row: the table's rows, then each column's smallest value, largest value and rows holding
+   * a value, in order.
+   */
+  private ArrowReader columnRanges(ColumnRanges request, BufferAllocator allocator)
+      throws Exception {
+    String ranged =
+        request.columns().stream()
+            .map(TrinoSource::quoted)
+            .map(c -> ", min(" + c + ") AS \"min\", max(" + c + ") AS \"max\", count(" + c
+                + ") AS \"count\"")
+            .collect(Collectors.joining());
+    return query(
+        "SELECT count(*) AS \"count\"" + ranged + " FROM " + table(request.table()), allocator);
+  }
+
+  /** Each column of a table and the type Trino declares it, which says how to read a time. */
+  private Map<String, String> types(Relation relation) throws SQLException {
+    Map<String, String> types = new java.util.HashMap<>();
+    for (List<Object> row :
+        rows(
+            "SELECT column_name, data_type FROM " + quoted(catalog)
+                + ".information_schema.columns WHERE table_schema = " + text(schema)
+                + " AND table_name = " + text(relation.table())))
+      types.put((String) row.get(0), (String) row.get(1));
+    return types;
+  }
+
+  /**
+   * A time column as the client reads its values: a wall clock to the microsecond, a time with a
+   * zone at its UTC instant, a date at its midnight.
+   */
+  private static String asTime(String column, String declared) {
+    if (declared.contains("with time zone")) column = column + " AT TIME ZONE 'UTC'";
+    return "CAST(" + column + " AS TIMESTAMP(6))";
+  }
+
+  private static String orderTerm(TieTerm term, Map<String, String> declared) {
+    String column = "t." + quoted(term.column());
+    String value = term.asTimestamp() ? asTime(column, declared.get(term.column())) : column;
+    return value + (term.descending() ? " DESC" : " ASC")
+        + (term.nullsLast() ? " NULLS LAST" : " NULLS FIRST");
+  }
+
+  /**
+   * The bound on a row's rank within its seed: a count; a negative number as written, which no
+   * rank meets, so it keeps no row, as the client's own answer keeps none; an expression in Trino's
+   * SQL as the caller wrote it.
+   */
+  private static String limit(DataRequest.NeighborLimit perSeed) {
+    if (perSeed instanceof DataRequest.Count count) return Long.toString(count.count());
+    if (perSeed instanceof DataRequest.AllBut allBut) return allBut.value();
+    return "(" + ((DataRequest.SqlLimit) perSeed).expression() + ")";
+  }
+
+  /**
+   * A seed key set as a Trino relation {@code s}: its key's columns as {@code k0}, {@code k1}, ...,
+   * {@code batch}, and the seed time columns {@code times} as {@code w0}, {@code w1}, ...; a VALUES
+   * list of no row is no SQL, so no seed is one row of nulls, which joins nothing.
+   */
+  private static String seeds(KeySet keys, int width, List<String> times) throws Exception {
+    List<String> named = new ArrayList<>();
+    List<String> aliases = new ArrayList<>();
+    if (width == 1) named.add(DataRequest.SEED_KEY);
+    else for (int i = 1; i <= width; i++) named.add(DataRequest.SEED_KEY + "_" + i);
+    for (int i = 0; i < width; i++) aliases.add("k" + i);
+    named.add(DataRequest.SEED_BATCH);
+    aliases.add("batch");
+    for (int i = 0; i < times.size(); i++) {
+      named.add(times.get(i));
+      aliases.add("w" + i);
+    }
+    List<String> tuples =
+        keyRows(keys, named).stream()
+            .map(row -> row.stream().map(TrinoSource::literal).collect(Collectors.joining(", ", "(", ")")))
+            .toList();
+    String values =
+        tuples.isEmpty()
+            ? "(" + String.join(", ", java.util.Collections.nCopies(named.size(), "NULL")) + ")"
+            : String.join(", ", tuples);
+    return "(VALUES " + values + ") AS s(" + String.join(", ", aliases) + ")";
   }
 
   /** Each row of a key set as typed values, its {@code columns} in order. */

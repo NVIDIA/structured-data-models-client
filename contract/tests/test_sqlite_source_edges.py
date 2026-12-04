@@ -164,7 +164,7 @@ def _simple_request(
 
 
 def _relational_schema(
-    answer: dict[str, Any], *, fractions: bool = False, composite: bool = False
+    answer: dict[str, Any], *, fractions: bool = False
 ) -> None:
     tables = {table['name']: table for table in answer['schema']['tables']}
     assert set(tables) == {'users', 'orders'}
@@ -175,7 +175,7 @@ def _relational_schema(
     feature = (
         ('score', 'int64', 'numerical')
         if fractions
-        else ('country', 'string', 'text' if composite else 'categorical')
+        else ('country', 'string', 'categorical')
     )
     assert tables['users']['columns'] == [
         {'name': 'user_id', 'dtype': 'int64', 'stype': 'ID'},
@@ -364,7 +364,13 @@ def test_composite_key_does_not_make_its_first_column_unique(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     got = _on_the_core(monkeypatch, 'composite-key')
-    _relational_schema(got, composite=True)
+    # The declared key of two columns is kept whole (`composite-keys.md`),
+    # so `user_id` alone is no key and `orders.user_id` links nothing: the
+    # aggregation reaches no `users` row and is refused.
+    tables = {table['name']: table for table in got['schema']['tables']}
+    assert tables['users']['primary_key'] == ['user_id', 'country']
+    assert tables['orders']['primary_key'] == 'order_id'
+    assert got['schema']['links'] == []
     assert got['outcome'] == {
         'result': 'refusal',
         'stage': 'materialize',

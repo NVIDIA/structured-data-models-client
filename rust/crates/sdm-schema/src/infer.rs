@@ -566,11 +566,15 @@ pub fn preview(
     )
 }
 
-/// The single-column keys a table's catalog declares, as inference reads
-/// them: its primary key's, and the columns the source keeps unique.
+/// The keys a table's catalog declares, as inference reads them: its
+/// primary key, whole, and the columns the source keeps unique.
 struct Keyed {
-    /// The one column of each declared primary key of one column.
-    primary: BTreeSet<String>,
+    /// The declared primary key, whole and in its declared order: the
+    /// catalog's primary-key constraint, else the columns its listing flags,
+    /// in table order. Catalogs differ in which of the two they fill
+    /// (Databricks and Snowflake give the constraint only, SQLite the flags),
+    /// so this is the one place a key is read from either.
+    primary: Vec<String>,
     /// The one column of each primary, unique or partial unique key of one
     /// column, enforced or not, and each column the source keeps unique by
     /// itself: the columns the catalog makes a key of.
@@ -605,8 +609,19 @@ impl Keyed {
             false,
         );
         declared.extend(catalog.iter().filter(|c| c.unique).map(|c| c.name.clone()));
+        let primary = constraints
+            .iter()
+            .find(|c| c.kind == KeyKind::Primary)
+            .map(|c| c.columns.clone())
+            .unwrap_or_else(|| {
+                catalog
+                    .iter()
+                    .filter(|c| c.primary_key)
+                    .map(|c| c.name.clone())
+                    .collect()
+            });
         Keyed {
-            primary: single(&[KeyKind::Primary], false),
+            primary,
             declared,
             unique,
         }
@@ -644,7 +659,7 @@ impl Keyed {
                 column_type(relation, &declared.name, &field.data_type().to_string())
             })?,
         };
-        let is_primary = declared.primary_key || self.primary.contains(&declared.name);
+        let is_primary = self.primary.contains(&declared.name);
         Ok(SourceFacts {
             relation: relation.clone(),
             dtype,
@@ -786,7 +801,6 @@ fn preview_with(
         return Err(empty_table(source));
     }
     let keyed = Keyed::of(catalog, constraints);
-    let declared_primary = &keyed.primary;
     let kept_unique = catalog.iter().filter(|c| c.unique).map(|c| c.name.clone());
     let unique = constraints
         .iter()
@@ -803,7 +817,6 @@ fn preview_with(
     let mut left_out = Vec::new();
     let mut unread_times = Vec::new();
     let mut day_first = Vec::new();
-    let mut primary = Vec::new();
     for (index, declared) in catalog.iter().enumerate() {
         let field = schema.field(index);
         let facts = keyed.facts(source, declared, field, constraints)?;
@@ -844,10 +857,6 @@ fn preview_with(
         let stype = stype_of(&declared.name, dtype, &sample, times, &mut guessed)?;
         if let Some(format) = guessed {
             day_first.push((declared.name.clone(), format));
-        }
-        let is_primary = declared.primary_key || declared_primary.contains(&declared.name);
-        if is_primary {
-            primary.push(declared.name.clone());
         }
         columns.push(InferredColumn {
             name: declared.name.clone(),
@@ -901,11 +910,15 @@ fn preview_with(
         samples.push(sample);
     }
 
-    // The catalog's key, when it declares exactly one single-column one,
-    // then its one unique column, then a guess from names and values; each
-    // makes its column an identifier. A column left out is never the key.
+    // The catalog's primary key, whole, then its one unique column, then a
+    // guess from names and values; each makes its columns identifiers. A key
+    // with a column left out is no key: never a part of one in its place.
     let held = |n: &&String| columns.iter().any(|c| &c.name == *n);
-    let primary: Vec<String> = primary.iter().filter(held).cloned().collect();
+    let primary: Vec<String> = if keyed.primary.iter().all(|n| held(&n)) {
+        keyed.primary.clone()
+    } else {
+        Vec::new()
+    };
     let unique_columns: Vec<&String> = catalog
         .iter()
         .map(|c| &c.name)
@@ -916,29 +929,43 @@ fn preview_with(
         Keying::Inferred { stated } => stated,
         Keying::Never => true,
     };
+    // A primary key of several columns is kept whole, in its declared order
+    // (`composite-keys.md`).
+    let several: Option<Vec<String>> = (primary.len() > 1).then(|| primary.clone());
     let (key, tied_keys) = match (keying, primary.as_slice(), unique_columns.as_slice()) {
-        (Keying::Never, _, _) => (None, Vec::new()),
-        (_, [one], _) => (Some(one.clone()), Vec::new()),
-        (_, _, [one]) => (Some((*one).clone()), Vec::new()),
+        (Keying::Never, _, _) => (Vec::new(), Vec::new()),
+        (_, [one], _) => (vec![one.clone()], Vec::new()),
+        _ if several.is_some() => (several.clone().unwrap_or_default(), Vec::new()),
+        (_, _, [one]) => (vec![(*one).clone()], Vec::new()),
         _ => match guess_key(name, &columns, &samples) {
-            Guess::Key(key) => (Some(key), Vec::new()),
-            Guess::None => (None, Vec::new()),
-            Guess::Tied(tied) => (None, tied),
+            Guess::Key(key) => (vec![key], Vec::new()),
+            Guess::None => (Vec::new(), Vec::new()),
+            Guess::Tied(tied) => (Vec::new(), tied),
         },
     };
     let mut key = key;
-    if let Some(found) = key.clone() {
-        let column = columns
-            .iter_mut()
-            .find(|c| c.name == found)
-            .expect("the key is a column of the table");
-        if !matches!(column.dtype, Dtype::Int | Dtype::Float | Dtype::String) {
-            if !key_stated {
-                return Err(not_yet("key_type"));
-            }
-            // The caller's key replaces it: none is inferred.
-            key = None;
-        } else {
+    let parts = key.len();
+    let identifies = |dtype: Dtype| {
+        matches!(dtype, Dtype::Int | Dtype::Float | Dtype::String)
+            || (parts > 1 && matches!(dtype, Dtype::Date | Dtype::Time | Dtype::Bool))
+    };
+    if key.iter().any(|found| {
+        columns
+            .iter()
+            .find(|c| &c.name == found)
+            .is_some_and(|c| !identifies(c.dtype))
+    }) {
+        if !key_stated && parts == 1 {
+            return Err(not_yet("key_type"));
+        }
+        // The caller's key replaces it: none is inferred.
+        key = Vec::new();
+    }
+    for found in &key {
+        if let Some(column) = columns.iter_mut().find(|c| &c.name == found)
+            && !crate::fold::folds_alone(column.dtype)
+            && (parts == 1 || matches!(column.dtype, Dtype::Int | Dtype::Float | Dtype::String))
+        {
             column.stype = Stype::Id;
         }
     }
@@ -952,7 +979,7 @@ fn preview_with(
             unread_times,
             day_first,
             tied_keys,
-            primary_key: key.into_iter().collect(),
+            primary_key: key,
             time: TimeChoice::default(),
             time_column: None,
             unique,
@@ -1511,10 +1538,11 @@ pub fn first_values_past_the_years(
 }
 
 /// The timestamps a table's time column is chosen among, in table order:
-/// every column of a timestamp's meaning but the key.
+/// every column of a timestamp's meaning but a key of only it; a part of a
+/// key of several columns may be the time (`composite-keys.md`, point 9).
 fn candidates(columns: &[InferredColumn], key: &[String]) -> Vec<usize> {
     (0..columns.len())
-        .filter(|&i| columns[i].stype == Stype::Timestamp && !key.contains(&columns[i].name))
+        .filter(|&i| columns[i].stype == Stype::Timestamp && key != [columns[i].name.clone()])
         .collect()
 }
 

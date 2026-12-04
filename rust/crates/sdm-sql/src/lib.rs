@@ -29,6 +29,7 @@ mod key_text;
 mod keys;
 pub mod kit;
 mod mt19937;
+mod path;
 mod pg_values;
 pub mod plan;
 mod postgres;
@@ -586,6 +587,12 @@ fn in_namespace(request: &DataRequest, namespace: &[String]) -> DataRequest {
     for relation in request.relations_mut() {
         if relation.source.len() == 1 {
             relation.source.splice(0..0, namespace.iter().cloned());
+        }
+        // A grouped relation's sides are the source's tables.
+        for side in relation.nested_mut() {
+            if side.source.len() == 1 {
+                side.source.splice(0..0, namespace.iter().cloned());
+            }
         }
     }
     request

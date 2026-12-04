@@ -11,8 +11,9 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use sdm_contract::ErrorCode;
+use sdm_contract::graph::GraphLink;
 use sdm_engine::frames::{Snapshot, Walked};
-use sdm_engine::graph::{Edge, Graph, Table};
+use sdm_engine::graph::{Graph, Table};
 use sdm_engine::random::Mt19937;
 
 fn integers(values: Vec<i64>) -> ArrayRef {
@@ -33,11 +34,7 @@ fn snapshot() -> (Graph, Snapshot) {
                 end_time_column: None,
             })
             .collect(),
-        edges: vec![Edge {
-            src: "orders".to_owned(),
-            fkey: "user_id".to_owned(),
-            dst: "users".to_owned(),
-        }],
+        edges: vec![GraphLink::one("orders", "user_id", "users", "id")],
     };
     // Row 1 is removed as a repeated primary key. A serialized reference
     // must never revive it even though its index is within the Arrow batch.

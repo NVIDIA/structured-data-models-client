@@ -25,7 +25,7 @@ public final class LabelsOptions {
 
   public static Builder builder(long size) { return new Builder(size); }
 
-  Map<String, Object> input(String query) {
+  Map<String, Object> input(Object query) {
     Map<String, Object> input = new LinkedHashMap<>();
     input.put("query", query);
     input.put("size", size);

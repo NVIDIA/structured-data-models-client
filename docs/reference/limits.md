@@ -31,7 +31,7 @@ The client checks these:
 
 | Check | Value |
 |---|---|
-| calls a question asked in parts makes (`sdm_client.decompose.MOST_PARTS`) | 200, one per candidate or step |
+| calls a forecast makes (`sdm_client.decompose.MOST_PARTS`) | 200, one per step; a ranking makes one per candidate, however many |
 | `top_k` | at most 20 |
 | a response body | at most 64 MiB |
 | a call through Databricks model serving | 16 MB on the wrapped envelope, the gateway's own limit, checked before sending |
@@ -41,7 +41,7 @@ The answers already paid for are carried on the error as `details['answered']`, 
 A forecast keeps its answered steps the same way, under `details['answered']`, numbered by step, with how many under `details['parts_answered']`.
 A ranking keeps only the count, because an order over some of its candidates is a different answer.
 
-**A question asked in parts is not batched.** A ranking is asked as one call per candidate and a forecast as one per step, and `MOST_PARTS` counts those calls.
+**A question asked in parts is not batched.** A ranking is asked as one call per candidate and a forecast as one per step; `MOST_PARTS` counts a forecast's calls.
 More entities than one call scores is refused for both, before anything is gathered.
 
 ## Aggregation windows open after the anchor and close on their last day

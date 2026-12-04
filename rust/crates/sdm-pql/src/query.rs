@@ -200,6 +200,19 @@ impl ParsedQuery {
 pub struct ValidatedQuery {
     pub query: ParsedQuery,
     pub validation_response: ValidationResponse,
+    /// The tables of values the query was resolved with
+    /// ([`crate::validator::values`]); none for most.
+    pub values: Vec<crate::validator::values::ValueTable>,
+    /// The query as the caller wrote it, where it was rewritten onto a
+    /// table of values or onto the key a named link refers to: what its
+    /// text is written back from.
+    pub asked: Option<Box<ParsedQuery>>,
+    /// The link the entity names, `FOR EACH T.c` where `c` is a
+    /// single-column foreign key ([`crate::validator::links`]): the query
+    /// is rewritten onto the key it refers to, and each aggregation
+    /// reaching that key's table follows a route up to `T`, then this
+    /// link.
+    pub link: Option<Box<crate::validator::links::NamedLink>>,
 }
 
 impl ValidatedQuery {

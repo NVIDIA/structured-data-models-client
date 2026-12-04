@@ -4,11 +4,12 @@
 
 //! Operation dispatch: a typed operation to the body of its run.
 
+use sdm_contract::question::Question;
 use std::sync::Arc;
 
 use sdm_contract::ops::{
-    GivenCandidate, HeldSchema, Operation, OperationResult, QuerySchema, REQUEST_STATE_VERSION,
-    RequestState, SAMPLER_STATE_VERSION, SamplerMemo, SchemaEdit, SourceSpec,
+    GivenCandidate, HeldSchema, Operation, OperationResult, REQUEST_STATE_VERSION, RequestState,
+    SAMPLER_STATE_VERSION, SamplerMemo, SchemaEdit, SourceSpec,
 };
 use sdm_contract::run::StartRun;
 use sdm_contract::{CONTRACT_VERSION, CoreError, Detail, HeldState, HostFacts, Scalar, Sentence};
@@ -60,7 +61,8 @@ pub fn start(
     check_attachments(&start.operation.attachments(), &attachments)?;
     let mut attachments = attachments;
     let facts = start.facts;
-    Ok(match start.operation {
+    let memory = facts.memory;
+    let run = match start.operation {
         Operation::AnalyzeColumns(request) => {
             Run::new(move |asker| async move { crate::columns::run(&asker, request, attachments) })
         }
@@ -250,6 +252,20 @@ pub fn start(
                 crate::direct::value(&asker, &true)
             })
         }
+        Operation::CompositeLinksByName(request) => {
+            let held: sdm_contract::ops::HeldSchema = take_json(&mut attachments, request.input)?;
+            Run::new(move |asker| async move {
+                let read = sdm_schema::held::read(held, &std::collections::BTreeMap::new(), true)?;
+                let links: Vec<Vec<sdm_contract::ops::ColumnRef>> =
+                    sdm_schema::fold::links_by_name(&read.description.tables)
+                        .into_iter()
+                        .filter_map(|link| {
+                            sdm_schema::fold::settled(&read.description.tables, &link).ok()
+                        })
+                        .collect();
+                crate::direct::value(&asker, &links)
+            })
+        }
         Operation::CheckDirectOption(request) => {
             let input: sdm_contract::direct::DirectOptionObservation =
                 take_json(&mut attachments, request.input)?;
@@ -422,8 +438,9 @@ pub fn start(
             })
         }
         Operation::ValidateQuery(request) => {
-            let query: String = take_json(&mut attachments, request.query)?;
-            let schema: QuerySchema = take_json(&mut attachments, request.schema)?;
+            let query: Question = take_json(&mut attachments, request.query)?;
+            let held: HeldSchema = take_json(&mut attachments, request.schema)?;
+            let schema = sdm_schema::graph::from_held(&held)?;
             let zones = Arc::clone(&zones);
             Run::new(move |asker| async move {
                 let profile = Profile::resolve(&request.profile);
@@ -439,7 +456,9 @@ pub fn start(
         }
         Operation::DescribeSource(request) => {
             let source: SourceSpec = take_json(&mut attachments, request.source)?;
-            let access = root.data_access(&request.provider)?;
+            let access = root
+                .data_access(&request.provider)?
+                .reading_text_by(crate::describe::text_reader(&facts)?);
             let check_keys = request.check_keys;
             let zones = Arc::clone(&zones);
             Run::with_data(access, move |asker| async move {
@@ -519,7 +538,8 @@ pub fn start(
         Operation::Test(operation) => {
             crate::test_ops::run(root, operation, &mut attachments, facts, zones)?
         }
-    })
+    };
+    Ok(run.held_to(memory))
 }
 
 /// What `state`, the request state `materialize` answered, asks of
@@ -551,7 +571,8 @@ fn from_state(
     };
     // The query rides with the state: the constant-context notice names the
     // target from it where the wire calls it TARGET.
-    let query: String = take_json(attachments, request_state.query)?;
+    let query: Question = take_json(attachments, request_state.query)?;
+    let query = query.text;
     // A forecast's later steps, each as the first is.
     let forecast = match &request_state.forecast {
         None => None,
@@ -561,7 +582,8 @@ fn from_state(
                 let Some(Attachment::Bytes(payload)) = attachments.remove(&step.payload) else {
                     return Err(internal("the payload is not the bytes named"));
                 };
-                let query: String = take_json(attachments, step.query)?;
+                let query: Question = take_json(attachments, step.query)?;
+                let query = query.text;
                 // Each step's call carries its own id.
                 let Some(request_id) = step.request_id.clone() else {
                     return Err(CoreError::new(
@@ -604,7 +626,8 @@ fn from_state(
                 let Some(Attachment::Bytes(payload)) = attachments.remove(&part.payload) else {
                     return Err(internal("the payload is not the bytes named"));
                 };
-                let query: String = take_json(attachments, part.query)?;
+                let query: Question = take_json(attachments, part.query)?;
+                let query = query.text;
                 let Some(request_id) = part.request_id.clone() else {
                     return Err(CoreError::new(
                         Sentence::StateUnread,
@@ -682,7 +705,7 @@ pub(crate) fn materialize(
             // at the run's start, where a column with no facts is read from
             // the source (`crate::discover`).
             let held: HeldSchema = take_json(&mut attachments, request.schema)?;
-            let query: String = take_json(&mut attachments, request.query)?;
+            let query: Question = take_json(&mut attachments, request.query)?;
             let indices = match request.indices {
                 Some(id) => match attachments.remove(&id) {
                     Some(Attachment::Arrow(data)) => Some(data),
@@ -756,7 +779,9 @@ pub(crate) fn materialize(
                     })?)
                 }
             };
-            let access = root.data_access(&request.provider)?;
+            let access = root
+                .data_access(&request.provider)?
+                .reading_text_by(crate::describe::text_reader(&facts)?);
             let provider = request.provider;
             // The run's inputs, once the schema is read (below) and its
             // fingerprint taken: the memo is read only if it was made under

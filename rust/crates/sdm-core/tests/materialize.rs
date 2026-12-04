@@ -20,8 +20,8 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema};
 use sdm_contract::data::{
     AttachmentId, BATCH_COLUMN, DataLayer, DataRequest, DescribePart, Determinism, FetchPlan,
-    IndexAdvice, MATCHES_COLUMN, NullOrder, OptionalRequest, ProviderCapabilities, ProviderChoice,
-    TextTimes, catalog_columns,
+    IndexAdvice, MATCHES_COLUMN, NullOrder, OptionalRequest, PATH_COUNT, PATH_GROUP, PATH_HIGH,
+    PATH_LOW, PATH_VALUE, ProviderCapabilities, ProviderChoice, TextTimes, catalog_columns,
 };
 use sdm_contract::facts::PlatformFacts;
 use sdm_contract::ops::{
@@ -60,6 +60,7 @@ fn facts() -> HostFacts {
             strftime_pads_year: false,
         },
         date_literal_range: None,
+        memory: None,
     }
 }
 
@@ -174,6 +175,9 @@ fn host() -> ProviderChoice {
             samples_by_key_dtype: false,
             reads_nan_as_missing: false,
             derived_relations: false,
+            grouped_relations: false,
+            derived_times: false,
+            join_paths: false,
             neighbor_lookback: false,
             keys_optional: false,
             key_enforcement: false,
@@ -715,48 +719,33 @@ fn what_the_core_does_not_materialize_yet_is_refused_by_name() {
     ]);
     let mut run = materialize(host(), &parent, QUERY, None).unwrap();
     assert!(matches!(run.next(), Ok(Step::Fetch { .. })));
-    // A key of several columns, of a table no link refers to: refused as
-    // the reference's SQL samplers refuse every such table, before anything
-    // is read, where the reference first reads the source's fold of it
-    //, an invalid request naming the table and its key's columns.
-    let mut composite = shop();
-    composite.tables[0].primary_key = vec!["order_id".into(), "user_id".into()];
-    let mut run = materialize(host(), &composite, QUERY, None).unwrap();
-    let err = run.next().unwrap_err();
-    assert_eq!(err.code, ErrorCode::InvalidRequest, "{err:?}");
-    assert_eq!(err.fields["field"], Detail::text("schema"));
-    assert_eq!(err.fields["table"], Detail::text("orders"));
-    assert_eq!(
-        err.fields["columns"],
-        Detail::List(vec![
-            Scalar::Utf8("order_id".into()),
-            Scalar::Utf8("user_id".into())
-        ])
-    );
-    assert!(!err.fields.contains_key("rule"), "{err:?}");
-    // A float among the key's columns is refused before anything is read.
+    // A key of several columns is folded into one column for the run
+    // (`composite-keys.md`): a table no link refers to, the entity's
+    // table, whose key the query no longer names (its column is a table of
+    // values), and a table a link refers to by one column of its key (a
+    // link to that column's values), each reaches its first read.
+    for (table, key) in [
+        (0, ["order_id", "user_id"]),
+        (1, ["user_id", "age"]),
+        (1, ["user_id", "country"]),
+    ] {
+        let mut composite = shop();
+        composite.tables[table].primary_key = key.iter().map(|k| (*k).to_owned()).collect();
+        let mut run = materialize(host(), &composite, QUERY, None).unwrap();
+        let next = run.next();
+        assert!(
+            matches!(next, Ok(Step::Fetch { .. })),
+            "{}: {key:?}: {next:?}",
+            composite.tables[table].name
+        );
+    }
+    // A float among a key's columns is kept; the query, which sums that
+    // key's column, is refused by the language's own rule, not the key.
     let mut composite = shop();
     composite.tables[0].primary_key = vec!["order_id".into(), "price".into()];
     let mut run = materialize(host(), &composite, QUERY, None).unwrap();
     let err = run.next().unwrap_err();
-    assert_eq!(err.code, ErrorCode::InvalidRequest, "{err:?}");
-    // A query whose entity's table is keyed so is refused as the
-    // reference's language refuses it, with no key, before anything is
-    // read.
-    let mut composite = shop();
-    composite.tables[1].primary_key = vec!["user_id".into(), "age".into()];
-    composite.links.clear();
-    let mut run = materialize(host(), &composite, QUERY, None).unwrap();
-    let err = run.next().unwrap_err();
-    assert_eq!(err.code, ErrorCode::InvalidRequest, "{err:?}");
-    // One a link refers to is the reference's refusal of a relationship
-    // that cannot join, before anything is read.
-    let mut composite = shop();
-    composite.tables[1].primary_key = vec!["user_id".into(), "country".into()];
-    let mut run = materialize(host(), &composite, QUERY, None).unwrap();
-    let err = run.next().unwrap_err();
-    assert_eq!(err.code, ErrorCode::InvalidRequest, "{err:?}");
-    assert_eq!(err.fields["field"], Detail::text("relationships"));
+    assert_eq!(err.sentence, Sentence::Unresolved, "{err:?}");
 }
 
 /// A link target asked without candidates is refused before anything is
@@ -849,16 +838,12 @@ fn the_schema_is_held_to_the_reference_s_consistency_check() {
     let err = run.next().unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidRequest, "{err:?}");
     // A time column the schema joins on, which keeps its identifier's
-    // meaning: the engine's table refuses it, and so does the core, before
-    // anything is read (it read the source's CAST of the key before).
+    // meaning: whole numbers, read as `YYYYMMDD` dates (step 8), so the
+    // run goes on to read the source.
     let mut joined = shop();
     joined.tables[0].time_column = Some("user_id".into());
     let mut run = materialize(host(), &joined, QUERY, None).unwrap();
-    let err = run.next().unwrap_err();
-    assert_eq!(err.code, ErrorCode::InvalidRequest, "{err:?}");
-    assert_eq!(err.fields["field"], Detail::text("time_column"));
-    assert_eq!(err.fields["table"], Detail::text("orders"));
-    assert_eq!(err.fields["column"], Detail::text("user_id"));
+    assert!(matches!(run.next(), Ok(Step::Fetch { .. })));
 }
 
 /// The tables of `description` named otherwise than the source names them:
@@ -1067,6 +1052,30 @@ fn try_steps_sampling(
                     answer.push((BATCH_COLUMN, Arc::new(Int64Array::from(rows))));
                     answer.push((MATCHES_COLUMN, Arc::new(Int64Array::from(vec![1_i64; n]))));
                     data(answer)
+                }
+                // A join path's totals in one statement: each example its
+                // own group, reaching no row, as the empty neighbor read above.
+                DataRequest::PathTotals { path, .. } => {
+                    let Some(Attachment::Arrow(seeds)) = run.take_attachment(path.seeds.attachment)
+                    else {
+                        panic!("the path's seeds are attached");
+                    };
+                    let n = seeds.batches[0].num_rows();
+                    let zeros = || Arc::new(Int64Array::from(vec![0_i64; n])) as ArrayRef;
+                    data(vec![
+                        (
+                            BATCH_COLUMN,
+                            Arc::new(Int64Array::from_iter_values(0..n as i64)),
+                        ),
+                        (
+                            PATH_GROUP,
+                            Arc::new(Int64Array::from_iter_values(0..n as i64)),
+                        ),
+                        (PATH_COUNT, zeros()),
+                        (PATH_HIGH, zeros()),
+                        (PATH_LOW, zeros()),
+                        (PATH_VALUE, Arc::new(Int64Array::from(vec![None::<i64>; n]))),
+                    ])
                 }
                 other => panic!("{other:?}"),
             };
@@ -2319,7 +2328,11 @@ fn the_coverage_warning_is_given_on_every_run_that_meets_it() {
     for _ in 0..2 {
         let mut run = materialize(host(), &shop_born(), QUERY, None).unwrap();
         let (_, warnings) = try_steps_sampling(&mut run, &|| indexes(&[]), &sample).unwrap();
-        assert_eq!(warnings, ["MISSING_INDICES", "CONTEXT_COVERAGE"]);
+        // Followed by where the examples drawn were lost, on every run.
+        assert_eq!(
+            warnings,
+            ["MISSING_INDICES", "CONTEXT_COVERAGE", "CONTEXT_SHORT"]
+        );
     }
 }
 

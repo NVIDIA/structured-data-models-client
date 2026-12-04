@@ -1,0 +1,212 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "labels": [
+   {
+    "2024-01-01": [
+     [
+      {
+       "type": "str",
+       "value": "Paris"
+      },
+      {
+       "type": "float",
+       "value": 8.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "Rome"
+      },
+      {
+       "type": "float",
+       "value": 8.0
+      }
+     ]
+    ],
+    "2024-01-31": [
+     [
+      {
+       "type": "str",
+       "value": "Paris"
+      },
+      {
+       "type": "float",
+       "value": 29.5
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "Rome"
+      },
+      {
+       "type": "float",
+       "value": 29.5
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "str",
+       "value": "Lyon"
+      },
+      {
+       "type": "float",
+       "value": 38.5
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "Nice"
+      },
+      {
+       "type": "float",
+       "value": 38.5
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "Paris"
+      },
+      {
+       "type": "float",
+       "value": 6.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "paris"
+      },
+      {
+       "type": "float",
+       "value": 6.0
+      }
+     ]
+    ]
+   }
+  ],
+  "task": "regression"
+ },
+ "indices": [
+  {
+   "type": "str",
+   "value": "Lyon"
+  },
+  {
+   "type": "str",
+   "value": "Nice"
+  },
+  {
+   "type": "str",
+   "value": "Paris"
+  },
+  {
+   "type": "str",
+   "value": "Rome"
+  },
+  {
+   "type": "str",
+   "value": "paris"
+  }
+ ],
+ "keys": {
+  "cards": [
+   "cards_id"
+  ],
+  "d0": [
+   "d0_id"
+  ],
+  "facts": [
+   "fid"
+  ],
+  "p1": [
+   "p1_id"
+  ]
+ },
+ "links": [
+  [
+   "facts",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "facts",
+   "d0_id",
+   "d0",
+   "d0_id"
+  ],
+  [
+   "cards",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ]
+ ],
+ "name": "d1_shared_plain_int_entity-value_time-timestamp_star1-max-float-numerical-nulls-0..30-where-linked-text-frames-s0",
+ "query": "PREDICT MAX(facts.value WHERE d0.city = 'Paris', 0, 30, days) FOR EACH cards.city",
+ "settings": {
+  "depth": "1",
+  "diamond": "False",
+  "dtype": "float",
+  "entity": "value",
+  "filter": "linked-text",
+  "first": "plain",
+  "hub": "False",
+  "key": "int",
+  "nulls": "True",
+  "orphan": "False",
+  "reach": "shared",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "frames",
+  "star": "1",
+  "stype": "numerical",
+  "target": "MAX",
+  "time": "timestamp",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "cards": [
+   0,
+   1592
+  ],
+  "d0": [
+   1592,
+   1248
+  ],
+  "facts": [
+   2840,
+   5824
+  ],
+  "p1": [
+   8664,
+   1240
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "numerical"
+  ]
+ ],
+ "tables": [
+  "cards",
+  "d0",
+  "facts",
+  "p1"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}

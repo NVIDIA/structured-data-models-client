@@ -1,0 +1,2771 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": [
+  {
+   "type": "int",
+   "value": 1
+  },
+  {
+   "type": "int",
+   "value": 2
+  },
+  {
+   "type": "int",
+   "value": 3
+  },
+  {
+   "type": "int",
+   "value": 4
+  },
+  {
+   "type": "int",
+   "value": 5
+  },
+  {
+   "type": "int",
+   "value": 6
+  },
+  {
+   "type": "int",
+   "value": 7
+  }
+ ],
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "labels": [
+   {
+    "2023-12-02": [
+     [
+      {
+       "type": "int",
+       "value": 10
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 12
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 8
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-01-01": [
+     [
+      {
+       "type": "int",
+       "value": 10
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 12
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 8
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-01-31": [
+     [
+      {
+       "type": "int",
+       "value": 10
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 12
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 8
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "int",
+       "value": 10
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 12
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 8
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ]
+   },
+   {
+    "2023-12-02": [
+     [
+      {
+       "type": "int",
+       "value": 10
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 12
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 8
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-01-01": [
+     [
+      {
+       "type": "int",
+       "value": 10
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 12
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 8
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-01-31": [
+     [
+      {
+       "type": "int",
+       "value": 10
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 12
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 8
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "int",
+       "value": 10
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 12
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 8
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ]
+   },
+   {
+    "2023-12-02": [
+     [
+      {
+       "type": "int",
+       "value": 10
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 12
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 8
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-01-01": [
+     [
+      {
+       "type": "int",
+       "value": 10
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 12
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 8
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-01-31": [
+     [
+      {
+       "type": "int",
+       "value": 10
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 12
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 8
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "int",
+       "value": 10
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 12
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 8
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ]
+   },
+   {
+    "2023-12-02": [
+     [
+      {
+       "type": "int",
+       "value": 10
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 12
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 8
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-01-01": [
+     [
+      {
+       "type": "int",
+       "value": 10
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "bool",
+       "value": true
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 12
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 8
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-01-31": [
+     [
+      {
+       "type": "int",
+       "value": 10
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 12
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 8
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "int",
+       "value": 10
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 12
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 8
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ]
+   },
+   {
+    "2023-12-02": [
+     [
+      {
+       "type": "int",
+       "value": 10
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 12
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 8
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-01-01": [
+     [
+      {
+       "type": "int",
+       "value": 10
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 12
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 8
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-01-31": [
+     [
+      {
+       "type": "int",
+       "value": 10
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 12
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 8
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "int",
+       "value": 10
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 12
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 8
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ]
+   },
+   {
+    "2023-12-02": [
+     [
+      {
+       "type": "int",
+       "value": 10
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 12
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 8
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-01-01": [
+     [
+      {
+       "type": "int",
+       "value": 10
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 12
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 8
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-01-31": [
+     [
+      {
+       "type": "int",
+       "value": 10
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 12
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 8
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "int",
+       "value": 10
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 12
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 8
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ]
+   },
+   {
+    "2023-12-02": [
+     [
+      {
+       "type": "int",
+       "value": 10
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 12
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 8
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-01-01": [
+     [
+      {
+       "type": "int",
+       "value": 10
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 12
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 8
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-01-31": [
+     [
+      {
+       "type": "int",
+       "value": 10
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 12
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 8
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "int",
+       "value": 10
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 11
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 12
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 7
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 8
+      },
+      {
+       "type": "bool",
+       "value": false
+      }
+     ]
+    ]
+   }
+  ],
+  "task": "ranking"
+ },
+ "indices": [
+  {
+   "type": "int",
+   "value": 1
+  },
+  {
+   "type": "int",
+   "value": 2
+  },
+  {
+   "type": "int",
+   "value": 3
+  },
+  {
+   "type": "int",
+   "value": 4
+  },
+  {
+   "type": "int",
+   "value": 5
+  },
+  {
+   "type": "int",
+   "value": 6
+  },
+  {
+   "type": "int",
+   "value": 7
+  },
+  {
+   "type": "int",
+   "value": 8
+  },
+  {
+   "type": "int",
+   "value": 9
+  },
+  {
+   "type": "int",
+   "value": 10
+  },
+  {
+   "type": "int",
+   "value": 11
+  },
+  {
+   "type": "int",
+   "value": 12
+  }
+ ],
+ "keys": {
+  "d0": [
+   "d0_id"
+  ],
+  "facts": [
+   "fid"
+  ],
+  "p1": [
+   "p1_id"
+  ],
+  "returns": [
+   "returns_id"
+  ]
+ },
+ "links": [
+  [
+   "facts",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "facts",
+   "d0_id",
+   "d0",
+   "d0_id"
+  ],
+  [
+   "returns",
+   "fid",
+   "facts",
+   "fid"
+  ]
+ ],
+ "name": "d1_down_plain_int_entity-key_time-yyyymmdd_star1-rank-int-categorical-nulls-0..30-where-linked-text-frames-s0",
+ "query": "PREDICT LIST_DISTINCT(facts.d0_id WHERE d0.city = 'Paris', 0, 30, days) RANK TOP 2 FOR EACH returns.returns_id",
+ "settings": {
+  "depth": "1",
+  "diamond": "False",
+  "dtype": "int",
+  "entity": "key",
+  "filter": "linked-text",
+  "first": "plain",
+  "hub": "False",
+  "key": "int",
+  "nulls": "True",
+  "orphan": "False",
+  "reach": "down",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "frames",
+  "star": "1",
+  "stype": "categorical",
+  "target": "rank",
+  "time": "yyyymmdd",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "d0": [
+   0,
+   1248
+  ],
+  "facts": [
+   1248,
+   5816
+  ],
+  "p1": [
+   7064,
+   1240
+  ],
+  "returns": [
+   8304,
+   1696
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "categorical"
+  ]
+ ],
+ "tables": [
+  "d0",
+  "facts",
+  "p1",
+  "returns"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}

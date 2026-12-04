@@ -19,11 +19,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sdm_contract::data::Relation;
+use sdm_contract::names;
 use sdm_contract::ops::{
     DescribedColumn, DescribedTable, Dtype, HeldColumn, HeldSchema, HeldTable, SourceDescription,
     SourceFacts,
 };
-use sdm_contract::{ColumnType, CoreError, Detail, Sentence};
+use sdm_contract::{ColumnType, CoreError, Detail, Scalar, Sentence};
 
 use crate::assemble::invalid;
 
@@ -288,6 +289,7 @@ fn read_with_frame_widths(
     by_type: bool,
     frame_widths: bool,
 ) -> Result<Read, CoreError> {
+    refuse_reserved(&held)?;
     let mut tables = Vec::with_capacity(held.tables.len());
     let mut unfacted = BTreeSet::new();
     let mut missing_dtypes = BTreeSet::new();
@@ -386,6 +388,53 @@ fn read_with_frame_widths(
         retyped,
         types,
     })
+}
+
+/// Refuses `held` where a table or a column of it takes a name the core
+/// reserves ([`names::is_reserved`]), but a column named as the wire names
+/// one of its own ([`names::WIRE_RESERVED`]), which a request refuses with
+/// a new name to take instead: naming each as `table` or `table.column`,
+/// sorted, with the prefix and the reason, `reserved_name` or
+/// `reserved_names` by their count, for the host's words. The one check of
+/// a host's names against the core's own, made as a host's schema enters
+/// the core ([`read`], [`read_frame`] and [`crate::graph::from_held`]),
+/// before anything else is read of it, so no name of the caller's is ever
+/// read as a hidden one.
+pub fn refuse_reserved(held: &HeldSchema) -> Result<(), CoreError> {
+    let mut reserved: Vec<String> = Vec::new();
+    for table in &held.tables {
+        if names::is_reserved(&table.name) {
+            reserved.push(table.name.clone());
+        }
+        for column in &table.columns {
+            if names::is_reserved(&column.name)
+                && !names::WIRE_RESERVED.contains(&column.name.as_str())
+            {
+                reserved.push(format!("{}.{}", table.name, column.name));
+            }
+        }
+    }
+    if reserved.is_empty() {
+        return Ok(());
+    }
+    reserved.sort_unstable();
+    reserved.dedup();
+    let (reason, sentence) = if reserved.len() > 1 {
+        ("reserved_names", Sentence::ReservedNames)
+    } else {
+        ("reserved_name", Sentence::ReservedName)
+    };
+    Err(CoreError::new(
+        sentence,
+        "a table's or column's name starts with the prefix the core reserves",
+    )
+    .with_field("field", Detail::text("schema"))
+    .with_field("reason", Detail::text(reason))
+    .with_field("prefix", Detail::text(names::RESERVED_PREFIX))
+    .with_field(
+        "reserved",
+        Detail::List(reserved.into_iter().map(Scalar::Utf8).collect()),
+    ))
 }
 
 /// Read native frame metadata without applying warehouse float-width canonicalization.

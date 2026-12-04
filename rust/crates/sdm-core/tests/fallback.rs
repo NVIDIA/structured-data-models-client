@@ -20,13 +20,14 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use sdm_contract::data::{
-    AttachmentId, BATCH_COLUMN, DataRequest, Determinism, FallbackLimits, Filter, KeySet,
-    MATCHES_COLUMN, OptionalRequest, ProviderCapabilities, ProviderChoice, ProviderError,
+    AttachmentId, BATCH_COLUMN, DataRequest, Determinism, FallbackLimits, Filter, FilterKind,
+    KeySet, MATCHES_COLUMN, OptionalRequest, ProviderCapabilities, ProviderChoice, ProviderError,
     SeedBound, TableColumn, TableKey, TieBreak, TieTerm, Window,
 };
 use sdm_contract::ops::{OperationResult, QueryValidation};
 use sdm_contract::{ColumnType, CoreError, Detail, ErrorCode, ErrorKind, Scalar, Step, Unit};
 use sdm_core::{ArrowData, Asker, Attachment, CompositionRoot, FetchResult, Reply, Run};
+use sdm_engine::time::text::Reader;
 
 const US: i64 = 1_000_000;
 
@@ -90,6 +91,9 @@ fn host(optional: &[OptionalRequest], fallback: Option<FallbackLimits>) -> Provi
             samples_by_key_dtype: false,
             reads_nan_as_missing: false,
             derived_relations: false,
+            grouped_relations: false,
+            derived_times: false,
+            join_paths: false,
             neighbor_lookback: false,
             keys_optional: false,
             key_enforcement: false,
@@ -133,7 +137,9 @@ fn run_with(
     let kept: Arc<Mutex<Option<ArrowData>>> = Arc::default();
     let into = Arc::clone(&kept);
     let mut run = Run::with_data(
-        root.data_access(&provider).unwrap(),
+        root.data_access(&provider)
+            .unwrap()
+            .reading_text_by(Reader::new(2024)),
         move |asker: Asker| async move {
             let mut request = request;
             if let Some(seeds) = seeds {
@@ -214,9 +220,10 @@ fn scan_of(rows: RecordBatch) -> impl Fn(&DataRequest) -> FetchResult {
                     let column = rows.column_by_name(column).unwrap();
                     kept.retain(|&row| column.is_valid(row as usize));
                 }
-                // A value filter may return more rows than it holds for:
-                // this host applies none.
+                // A value, key or time filter may return more rows than
+                // it holds for: this host applies none.
                 other if other.kind().is_some() => {}
+                Filter::KeyIn { .. } | Filter::TimeRange { .. } => {}
                 other => panic!("{other:?}"),
             }
         }
@@ -360,11 +367,68 @@ fn neighbors_keep_each_seeds_latest_rows_within_its_window() {
         text(&answer, "v"),
         ["b", "a", "d", "c", "b"].map(|v| Some(v.to_owned()))
     );
-    // One scan of the columns the request reads, each once.
-    let [DataRequest::Scan { columns, .. }] = ran.asked.as_slice() else {
+    // One scan of the columns the request reads, each once, of the whole
+    // table: the host declares no `in` or `compare`, so is sent no key
+    // filter or time range, as a source of its own written to apply only
+    // a not-null filter expects.
+    let [
+        DataRequest::Scan {
+            columns, filters, ..
+        },
+    ] = ran.asked.as_slice()
+    else {
         panic!("{:?}", ran.asked)
     };
     assert_eq!(columns, &["user", "v", "at"]);
+    assert_eq!(filters, &[]);
+    // A host declaring them is asked for the rows whose key a seed holds,
+    // within the widest window, a day wider each way, and gives the same
+    // answer.
+    let mut provider = host(&[], Some(limits(1_000, 1 << 30)));
+    let ProviderChoice { capabilities } = &mut provider;
+    capabilities.filters = [FilterKind::In, FilterKind::Compare].into();
+    let ran = run_with(
+        provider,
+        neighbors(true, Some(2), &seeds),
+        Some(seeds.clone()),
+        scan_of(table()),
+    );
+    assert_eq!(ran.answer.unwrap(), answer);
+    let [
+        DataRequest::Scan {
+            columns, filters, ..
+        },
+    ] = ran.asked.as_slice()
+    else {
+        panic!("{:?}", ran.asked)
+    };
+    assert_eq!(columns, &["user", "v", "at"]);
+    let [
+        Filter::KeyIn { columns: keyed, .. },
+        Filter::TimeRange {
+            column,
+            lower,
+            upper,
+        },
+    ] = filters.as_slice()
+    else {
+        panic!("{filters:?}")
+    };
+    assert_eq!(keyed, &["user"]);
+    assert_eq!(column, "at");
+    let day = 86_400_000_000_000_i64;
+    assert_eq!(lower, &None);
+    assert_eq!(
+        upper,
+        &Some(sdm_contract::data::Bound {
+            value: sdm_contract::Scalar::Timestamp {
+                unit: sdm_contract::types::Unit::Ns,
+                zone: None,
+                value: 100_000_000_000 + day,
+            },
+            inclusive: true,
+        })
+    );
 }
 
 #[test]
@@ -649,10 +713,32 @@ fn a_sample_draws_from_the_rows_its_value_filters_keep_where_the_host_applies_no
 }
 
 #[test]
+fn a_count_sends_its_host_only_the_filters_it_declares() {
+    // A host declaring no value filter: the count's `all_of` is applied
+    // here to the rows its scan reads, never sent.
+    let both = Filter::AllOf {
+        filters: vec![older_than(1), older_than(2)],
+    };
+    let ran = fallback(
+        DataRequest::CountRows {
+            table: "events".into(),
+            filters: vec![both],
+        },
+        None,
+    );
+    let [DataRequest::Scan { filters, .. }] = ran.asked.as_slice() else {
+        panic!("{:?}", ran.asked)
+    };
+    assert_eq!(filters, &[]);
+    // The one row of user 3.
+    assert_eq!(int64(&ran.answer.unwrap(), "rows"), [Some(1)]);
+}
+
+#[test]
 fn a_host_declaring_a_value_filter_gets_it_on_its_scan() {
     let mut provider = host(&[], Some(limits(1_000, 1 << 30)));
     let ProviderChoice { capabilities } = &mut provider;
-    capabilities.filters = [sdm_contract::data::FilterKind::Compare].into();
+    capabilities.filters = [FilterKind::Compare].into();
     let mut request = sample(10, 7);
     let DataRequest::SampleEntities { filters, .. } = &mut request else {
         unreachable!()
@@ -715,6 +801,28 @@ fn rows_past_the_limit_fail_by_name_and_no_scan_moves_more() {
 }
 
 #[test]
+fn a_scan_no_row_limit_bounds_is_sent_without_a_limit() {
+    // As when the provider declares no fallback limits: a LIMIT of the
+    // largest u64 is past what Postgres takes.
+    let ran = run_with(
+        host(&[], Some(limits(u64::MAX, 1 << 30))),
+        DataRequest::TimeBounds {
+            columns: vec![TableColumn {
+                table: "events".into(),
+                column: "at".into(),
+            }],
+        },
+        None,
+        scan_of(table()),
+    );
+    assert!(ran.answer.is_ok());
+    let [DataRequest::Scan { limit, .. }] = ran.asked.as_slice() else {
+        panic!("{:?}", ran.asked)
+    };
+    assert_eq!(*limit, None);
+}
+
+#[test]
 fn bytes_past_the_limit_fail_by_name() {
     let ran = run_with(
         host(&[], Some(limits(1_000, 32))),
@@ -747,6 +855,35 @@ fn a_time_the_fallback_does_not_read_fails_by_name() {
     assert_eq!(error.code, ErrorCode::UnsupportedRequest);
     assert_eq!(field(error, "rule"), Some(&Detail::text("fallback")));
     assert_eq!(field(error, "field"), Some(&Detail::text("columns")));
+}
+
+#[test]
+fn a_time_held_as_text_is_read_by_the_reading_the_source_declares() {
+    // `day` holds dates as text; a source declaring how its text times
+    // read has them read so, as every other read of them is.
+    let mut provider = host(&[], Some(limits(1_000, 1 << 30)));
+    provider.capabilities.text_times = Some(sdm_contract::data::TextTimes::ClientRules);
+    let ran = run_with(
+        provider,
+        DataRequest::TimeBounds {
+            columns: vec![TableColumn {
+                table: "events".into(),
+                column: "day".into(),
+            }],
+        },
+        None,
+        scan_of(table()),
+    );
+    let answer = ran.answer.unwrap();
+    // 2024-01-01 at midnight, in microseconds.
+    let midnight = 1_704_067_200_000_000;
+    for column in [1, 2] {
+        let bound = answer
+            .column(column)
+            .as_primitive::<TimestampMicrosecondType>()
+            .value(0);
+        assert_eq!(bound, midnight);
+    }
 }
 
 #[test]
@@ -924,23 +1061,32 @@ fn a_range_budget_refusal_can_recover_with_preview_in_the_same_run() {
 }
 
 #[test]
-fn text_comparisons_require_compatible_declared_collation_but_preview_does_not() {
+fn text_comparisons_need_a_declared_order_only_where_the_source_compares_text_itself() {
+    let repeated = || DataRequest::RepeatedKey {
+        table: "events".into(),
+        key: vec!["v".into()],
+    };
+    // A source answering only `describe` and `scan` compares no text
+    // itself: every comparison is the fallback's, by its bytes, so no
+    // order need be declared.
     let mut provider = host(&[], Some(limits(100, 1 << 20)));
-    let ProviderChoice { capabilities } = &mut provider;
-    capabilities.fallback_text_order = None;
-    let rejected = run_with(
-        provider.clone(),
-        DataRequest::RepeatedKey {
-            table: "events".into(),
-            key: vec!["v".into()],
-        },
-        None,
-        scan_of(table()),
-    );
+    provider.capabilities.fallback_text_order = None;
+    let answered = run_with(provider, repeated(), None, scan_of(table()));
+    assert!(answered.answer.is_ok());
+    // One answering a lookup itself compares text its own way: the
+    // fallback compares it by bytes only where the source declares the
+    // same order, and refuses by name otherwise.
+    let mut provider = host(&[OptionalRequest::Lookup], Some(limits(100, 1 << 20)));
+    provider.capabilities.fallback_text_order = None;
+    let rejected = run_with(provider.clone(), repeated(), None, scan_of(table()));
+    let error = refusal(&rejected);
+    assert_eq!(error.code, ErrorCode::UnsupportedRequest);
+    assert_eq!(field(error, "rule"), Some(&Detail::text("fallback")));
     assert_eq!(
-        field(refusal(&rejected), "field"),
+        field(error, "field"),
         Some(&Detail::text("fallback_text_order"))
     );
+    // A preview compares nothing.
     let preview = run_with(
         provider,
         DataRequest::Preview {
@@ -952,14 +1098,14 @@ fn text_comparisons_require_compatible_declared_collation_but_preview_does_not()
         scan_of(table()),
     );
     assert_eq!(preview.answer.unwrap().num_rows(), 2);
-    // The fixture explicitly declares exact UTF-8 comparisons: distinct
-    // cases and accents are not silently collapsed like locale collations.
-    let binary = fallback(
-        DataRequest::RepeatedKey {
-            table: "events".into(),
-            key: vec!["v".into()],
-        },
-        None,
+    // Declared exact UTF-8 comparisons: distinct cases and accents are
+    // not silently collapsed like locale collations.
+    let mut provider = host(&[OptionalRequest::Lookup], Some(limits(100, 1 << 20)));
+    provider.capabilities.fallback_text_order =
+        Some(sdm_contract::data::FallbackTextOrder::BinaryUtf8);
+    assert!(
+        run_with(provider, repeated(), None, scan_of(table()))
+            .answer
+            .is_ok()
     );
-    assert!(binary.answer.is_ok());
 }

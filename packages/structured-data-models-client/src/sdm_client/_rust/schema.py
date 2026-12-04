@@ -52,7 +52,6 @@ def from_source(
             a ``Relationship``, which the contract cannot carry; a source
             holding no table, named as the reference names it.
     """
-    from sdm_client.schema import Relationship
 
     # A table is named by a str (P1B-74, the owner's): JSON would write
     # another key as its text, so the host refuses it before the run.
@@ -91,23 +90,7 @@ def from_source(
         },
     }
     if relationships is not None:
-        links = list(relationships)
-        for link in links:
-            if not isinstance(link, Relationship):
-                raise StructuredDataError(
-                    f'a relationship must be a Relationship, got '
-                    f'{type(link).__name__}: {link!r}. Build one with '
-                    f'Relationship(source_table, source_column, '
-                    f'target_table, target_column)',
-                    code='INVALID_REQUEST',
-                )
-        given: Any = [
-            [
-                {'table': link.source_table, 'column': link.source_column},
-                {'table': link.target_table, 'column': link.target_column},
-            ]
-            for link in links
-        ]
+        given: Any = [codec.given_link(link) for link in relationships]
         spec['relationships'] = given
     choice, provider = host_providers.chosen(source)
     operation = {

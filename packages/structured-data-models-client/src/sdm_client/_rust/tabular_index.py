@@ -382,6 +382,9 @@ def _array(
                 '3.1.0': True,
                 # pandas/_libs/algos.pyx is unchanged from the audited 3.1.0 tag.
                 '3.1.1': True,
+                # Unchanged again: 3.1.2 changes no sorting or algos code
+                # (SIMD moments, timestamps and window aggregations only).
+                '3.1.2': True,
             }
             if pd.__version__ not in probe_policies:
                 raise NativeBoundaryError(

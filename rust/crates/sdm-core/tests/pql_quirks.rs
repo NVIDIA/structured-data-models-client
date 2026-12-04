@@ -241,9 +241,12 @@ fn integer_limits_are_not_rounded_through_floats() {
         &B.replace("0, 30", "-2147483648, 0"),
         "PQL_TIME_PAST_NOT_ALLOWED",
     );
-    refuse(
-        "PREDICT LIST_DISTINCT(orders.product_id, 0, 30, days) RANK TOP 2147483648 FOR EACH users.user_id",
-        "PQL_MODEL_TOP_K_TOO_LARGE",
+    // A ranking keeps any number of the candidates it is given (owner,
+    // 1 Dec); one past them keeps them all.
+    assert!(
+        read("PREDICT LIST_DISTINCT(orders.product_id, 0, 30, days) RANK TOP 2147483648 FOR EACH users.user_id")
+            .query
+            .is_some()
     );
 }
 

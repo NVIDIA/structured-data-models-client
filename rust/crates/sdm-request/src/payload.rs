@@ -47,6 +47,9 @@ use arrow_array::types::{
 };
 use arrow_array::{Array, ArrayRef};
 use arrow_schema::{DataType, TimeUnit};
+use sdm_contract::names::{
+    self, ANCHOR_TIME, INSTANCE_ID, INSTANCE_TABLE, NODE_ID, TARGET, entity_reference,
+};
 use sdm_contract::ops::Stype;
 use sdm_contract::{CoreError, Detail, Scalar, Sentence};
 use sdm_engine::labels::Labels;
@@ -58,22 +61,6 @@ use sdm_wire::payload::{
 
 use crate::options::{Kind, Options, RunMode};
 
-/// The column of every table that names the example a row belongs to.
-pub const INSTANCE_ID: &str = "instance_id";
-/// The key a related table without one of its own is given.
-pub const NODE_ID: &str = "__node_id";
-/// The instance table's column naming each example's entity, numbered.
-pub const ENTITY_REFERENCE: &str = "__kumo_entity_ref";
-/// The instance table's column holding each example's anchor time.
-pub const ANCHOR_TIME: &str = "__kumo_anchor_time";
-/// The instance table's label column.
-pub const TARGET: &str = "TARGET";
-/// The name the request's table of examples goes by, as a refusal of one
-/// of its cells names it (the reference's `_serialize_frame`).
-pub const INSTANCE_TABLE: &str = "instance_table";
-/// The names the wire gives its own columns, which a column of the data
-/// may not take (the client's `_RESERVED`).
-pub const RESERVED: [&str; 2] = [INSTANCE_ID, ANCHOR_TIME];
 /// `pd.Timestamp.min` in nanoseconds: an anchor every example has at this
 /// value is no anchor at all.
 const NO_ANCHOR: i64 = -9_223_372_036_854_775_807;
@@ -1029,7 +1016,7 @@ fn build_mode(
     // keep clear of (`occupied`).
     let mut occupied = vec![INSTANCE_ID.to_owned(), TARGET.to_owned()];
     occupied.extend(sampled.lags.iter().map(|lag| lag.name.clone()));
-    let reference = unique_name(&occupied, &format!("{ENTITY_REFERENCE}_0"));
+    let reference = unique_name(&occupied, &entity_reference(0));
     occupied.push(reference.clone());
     let mut instance = Frame {
         columns: vec![int_column(INSTANCE_ID, 0..examples)],
@@ -1079,7 +1066,7 @@ fn build_mode(
                 _ => None,
             })
             .ok_or_else(|| internal("the link target key was not sampled"))?;
-        let name = unique_name(&occupied, &format!("{ENTITY_REFERENCE}_1"));
+        let name = unique_name(&occupied, &entity_reference(1));
         occupied.push(name.clone());
         let dtype = match key_dtype(array)? {
             Dtype::Float32 => Dtype::Float64,
@@ -1258,11 +1245,19 @@ fn build_mode(
             .into_iter()
             .map(|v| v.unwrap_or(Value::Null))
             .collect();
+        // A link whose column is its own table's key (a one-to-one
+        // extension table) is written as a copy of that column, since one
+        // column cannot be both a table's key and a link in the request.
+        let fkey = if link.fkey == frames[src].2 {
+            names::link_copy(&link.fkey)
+        } else {
+            link.fkey.clone()
+        };
         // A float32 key's foreign key is a float64, as pandas types the
         // column the reference fills with the keys as Python floats (
         // each value is written widened either way).
         let column = FrameColumn {
-            name: link.fkey.clone(),
+            name: fkey.clone(),
             dtype: if key_dtype == Dtype::Float32 {
                 Dtype::Float64
             } else {
@@ -1271,14 +1266,14 @@ fn build_mode(
             cells,
         };
         let frame = &mut frames[src].1;
-        match frame.columns.iter_mut().find(|c| c.name == link.fkey) {
+        match frame.columns.iter_mut().find(|c| c.name == fkey) {
             Some(slot) => *slot = column,
             None => frame.columns.push(column),
         }
-        frames[src].3.push((link.fkey.clone(), Stype::Id));
+        frames[src].3.push((fkey.clone(), Stype::Id));
         relationships.push(Relationship {
             source_table: Some(link.src.clone()),
-            source_columns: vec![link.fkey.clone()],
+            source_columns: vec![fkey],
             target_table: link.dst.clone(),
             target_columns: vec![dst_key.clone()],
         });
@@ -1348,6 +1343,18 @@ fn build_mode(
             &reference,
         )?
     };
+    // The context rows sent: those left once the rows that answer the
+    // question are taken out (`context-all-scored.md`). None left is no
+    // request: refused here, where it is known, with the same words a
+    // prediction uses, never sent empty.
+    let context_rows = (0..num_train).filter(|i| !answered.contains(i)).count();
+    if num_train > 0 && context_rows == 0 {
+        return Err(
+            CoreError::new(Sentence::NoContextRows, "no context rows are left")
+                .with_field("model", Detail::text("kumo-relational"))
+                .with_field("context_rows", Detail::Scalar(Scalar::UInt64(0))),
+        );
+    }
     let half = |context: bool| -> Half {
         let in_half = |instance: usize| {
             (instance < num_train) == context && !(context && answered.contains(&instance))
@@ -1426,7 +1433,7 @@ fn build_mode(
     };
     let metadata = Metadata {
         source_query: (!sampled.source_query.is_empty()).then(|| sampled.source_query.clone()),
-        num_context_examples: num_train as u64,
+        num_context_examples: context_rows as u64,
         num_prediction_examples: sampled.num_test as u64,
     };
     let model = "kumo-relational".to_owned();

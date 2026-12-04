@@ -659,6 +659,14 @@ const JSON: &[(&str, &str)] = &[
         "DirectValue.plan_result_merge",
     ),
     ("Operation/check_column.input", "CheckColumn.input"),
+    (
+        "Operation/composite_links_by_name.input",
+        "CompositeLinksByName.input",
+    ),
+    (
+        "OperationResult/direct_value.value",
+        "DirectValue.composite_links",
+    ),
     ("Operation/check_direct_cell.input", "CheckDirectCell.input"),
     (
         "Operation/check_direct_option.input",
@@ -1082,9 +1090,9 @@ fn a_field_added_to_an_attachment_fails_the_lock() {
         "SourceDescription",
         "DescribedTable",
         "DescribedColumn",
-        "QuerySchema",
-        "QueryTable",
-        "QueryColumn",
+        "HeldSchema",
+        "HeldTable",
+        "HeldColumn",
         "ColumnRef",
         "StatePayload",
         "EndpointMetadata",

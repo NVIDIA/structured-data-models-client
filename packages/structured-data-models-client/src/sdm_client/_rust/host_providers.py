@@ -65,7 +65,15 @@ def chosen(source: p.Source) -> tuple[dict[str, Any], HostProvider]:
             'Source.capabilities() must return a Capabilities, got '
             f'{type(declared).__name__}'
         )
-    choice = {'provider': 'host', 'capabilities': capabilities(declared)}
+    wire = capabilities(declared)
+    # The built-in SQL kit reads the core's grouped and masked relations, its
+    # derived times and its join path totals, which no source's public
+    # capabilities declare.
+    from sdm_client._rust.sql_kit import KitRun
+
+    if isinstance(source, KitRun):
+        wire.update(source._cores_capabilities())
+    choice = {'provider': 'host', 'capabilities': wire}
     return choice, HostProvider(source)
 
 
@@ -91,9 +99,19 @@ class HostProvider:
     def __call__(
         self, step: dict[str, Any], keys: Mapping[int, Any] | None = None
     ) -> p.ArrowStream:
-        request = read_request(step['request'], keys or {})
+        from sdm_client._rust.sql_kit import KitRun
+
         expected = expected_schema(step['plan'].get('expect'))
-        answer = self._source.answer(request, expected)
+        if isinstance(self._source, KitRun) and _names_the_cores(
+            step['request']
+        ):
+            # The core's own relations go to the built-in kit as the core
+            # wrote them: a public request has no place for them.
+            readers = {at: _reader(key) for at, key in (keys or {}).items()}
+            answer = self._source._answer_wire(step['request'], readers)
+        else:
+            request = read_request(step['request'], keys or {})
+            answer = self._source.answer(request, expected)
         if not isinstance(answer, p.ArrowStream):
             raise TypeError(
                 f'Source.answer() returned a {type(answer).__name__}; '
@@ -115,6 +133,25 @@ class HostProvider:
         if not isinstance(told, p.ProviderFailure):
             return None
         return failure(told)
+
+
+#: The core's own requests, which only the built-in SQL kit answers.
+_CORES_REQUESTS = frozenset({'path_totals'})
+
+
+def _names_the_cores(wire: Any) -> bool:
+    r"""Whether a request's JSON is one of the core's own requests or names
+    a grouped or masked relation or a derived time, the core's own, which
+    only the built-in SQL kit reads."""
+    if isinstance(wire, Mapping) and wire.get('request') in _CORES_REQUESTS:
+        return True
+    if isinstance(wire, Mapping):
+        if 'group' in wire or 'mask' in wire or 'derived_time' in wire:
+            return True
+        return any(_names_the_cores(value) for value in wire.values())
+    if isinstance(wire, list):
+        return any(_names_the_cores(value) for value in wire)
+    return False
 
 
 # --- refusals ----------------------------------------------------------------
@@ -296,6 +333,34 @@ def read_request(
 ) -> p.DataRequest:
     r"""The contract's ``DataRequest`` JSON as the public request it is,
     each key set it names one of ``keys``, by attachment."""
+    return _read_request(wire, _KeySetsRead(keys))
+
+
+class _KeySetsRead:
+    r"""The key sets a read request names, by attachment id: an attachment
+    named twice is one key set's rows, read once."""
+
+    def __init__(self, given: Mapping[int, Any]) -> None:
+        self._given = given
+        self._read: dict[int, p.KeySet] = {}
+
+    def key_set(self, wire: Mapping[str, Any]) -> p.KeySet:
+        attachment = wire['attachment']
+        if attachment not in self._given:
+            raise ValueError('a request names a key set the core did not give')
+        schema = pa.schema([_field(column) for column in wire['columns']])
+        first = self._read.get(attachment)
+        if first is None:
+            first = p.KeySet(
+                schema=schema, reader=_reader(self._given[attachment])
+            )
+            self._read[attachment] = first
+        if first.schema.equals(schema, check_metadata=True):
+            return first
+        return p.KeySet(schema=schema, reader=first.reader)
+
+
+def _read_request(wire: Mapping[str, Any], keys: _KeySetsRead) -> p.DataRequest:
     kind = wire['request']
     if kind == 'describe':
         return p.Describe(
@@ -397,11 +462,11 @@ def _relation(wire: Mapping[str, Any]) -> p.Relation:
     )
 
 
-def _filters(wire: Any, keys: Mapping[int, Any]) -> tuple[p.Filter, ...]:
+def _filters(wire: Any, keys: _KeySetsRead) -> tuple[p.Filter, ...]:
     return tuple(_filter(each, keys) for each in wire or ())
 
 
-def _filter(wire: Mapping[str, Any], keys: Mapping[int, Any]) -> p.Filter:
+def _filter(wire: Mapping[str, Any], keys: _KeySetsRead) -> p.Filter:
     kind = wire['filter']
     if kind == 'key_in':
         return p.KeyIn(tuple(wire['columns']), _key_set(wire['keys'], keys))
@@ -442,14 +507,8 @@ def _bound(wire: Mapping[str, Any] | None) -> p.Bound | None:
     return p.Bound(_value(wire['value']), wire['inclusive'] is True)
 
 
-def _key_set(wire: Mapping[str, Any], keys: Mapping[int, Any]) -> p.KeySet:
-    attachment = wire['attachment']
-    if attachment not in keys:
-        raise ValueError('a request names a key set the core did not give')
-    return p.KeySet(
-        schema=pa.schema([_field(column) for column in wire['columns']]),
-        reader=_reader(keys[attachment]),
-    )
+def _key_set(wire: Mapping[str, Any], keys: _KeySetsRead) -> p.KeySet:
+    return keys.key_set(wire)
 
 
 def _reader(stream: Any) -> pa.RecordBatchReader:
@@ -512,10 +571,10 @@ class _KeySets:
         self._ids: dict[int, int] = {}
 
     def write(self, keys: p.KeySet) -> dict[str, Any]:
-        at = self._ids.get(id(keys.reader))
+        at = self._ids.get(id(keys))
         if at is None:
             at = len(self.given) + 1
-            self._ids[id(keys.reader)] = at
+            self._ids[id(keys)] = at
             self.given[at] = keys.reader
         return {
             'attachment': at,

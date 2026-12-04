@@ -265,6 +265,9 @@ class Diagnostic:
     code: str
     message: str
     severity: str
+    #: How to resolve the refusal in the caller's schema, as a note the
+    #: core words (its ``sentence`` and ``fields``); none where it cannot.
+    remedy: Mapping[str, Any] | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -280,13 +283,20 @@ def _validated(read: dict[str, Any]) -> Validated:
     diagnostics = []
     for each in _list(read['diagnostics'], 'diagnostics'):
         found = _fields(
-            each, 'a diagnostic', ('code', 'message', 'severity'), ('span',)
+            each,
+            'a diagnostic',
+            ('code', 'message', 'severity'),
+            ('span', 'remedy'),
         )
+        remedy = found['remedy']
+        if remedy is not None and not isinstance(remedy, Mapping):
+            raise CodecError('remedy is not an object')
         diagnostics.append(
             Diagnostic(
                 code=_text(found['code'], 'code'),
                 message=_text(found['message'], 'message'),
                 severity=_text(found['severity'], 'severity'),
+                remedy=remedy,
             )
         )
     return Validated(
@@ -944,7 +954,15 @@ class CoreQuery:
     num_forecasts: int | None
     refusal: StructuredDataError | None
     columns: QueryColumns | None = None
+    via: tuple[str, ...] = ()
+    window_on: str | None = None
 
     def to_string(self) -> str:
-        r"""The query's text, which materialize sends."""
+        r"""The query's text, which the request keeps as its query."""
         return self.text
+
+    def question(self) -> Any:
+        r"""The query as materialize sends it: its text, with ``via``."""
+        from sdm_client._rust import codec
+
+        return codec.question(self.text, self.via, self.window_on)

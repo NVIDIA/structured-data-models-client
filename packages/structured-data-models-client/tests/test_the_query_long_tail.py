@@ -74,8 +74,15 @@ def _payloads(request: Request | StructuredDataError) -> list[Any]:
     [
         'EVALUATE ' + COUNT,
         'EXPLAIN ' + COUNT,
-        COUNT.replace('FOR EACH users.user_id', 'FOR users.user_id = 3'),
-        COUNT.replace('FOR EACH users.user_id', 'FOR users.user_id IN (5, 6)'),
+        # The list names every index: it narrows nothing (D6).
+        COUNT.replace(
+            'FOR EACH users.user_id', 'FOR users.user_id IN (0, 1, 5, 6)'
+        ),
+        # Any number of IDs: 1001 was refused as over a limit of 1000.
+        COUNT.replace(
+            'FOR EACH users.user_id',
+            f'FOR users.user_id IN ({", ".join(map(str, range(1001)))})',
+        ),
     ],
 )
 def test_a_prefix_or_the_entities_named_gather_the_plain_query_s_request(

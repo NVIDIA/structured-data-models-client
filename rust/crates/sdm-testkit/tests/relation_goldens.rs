@@ -56,6 +56,9 @@ fn relation(parts: &[&str]) -> Relation {
         columns: Vec::new(),
         filter: None,
         found: false,
+        group: None,
+        mask: None,
+        derived_time: None,
         source: parts.iter().map(|p| (*p).to_owned()).collect(),
     }
 }

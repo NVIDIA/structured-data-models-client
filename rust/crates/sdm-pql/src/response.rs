@@ -90,12 +90,28 @@ impl ValidationWarning {
     }
 }
 
+/// A condition of the entity filter on a column of `table`, which holds
+/// many rows for each row of `home`, the entity's table: read as some such
+/// row up to the example's anchor time meeting it, as `counted`, the count
+/// it means, does (owner decision D5, 3 Dec). The caller warns of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Counted {
+    pub table: String,
+    pub home: String,
+    /// The condition, as the query writes it.
+    pub condition: String,
+    /// `COUNT(<table>.* WHERE <condition>, -INF, 0, days) > 0`.
+    pub counted: String,
+}
+
 /// Everything validation has to say about one query.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ValidationResponse {
     pub warnings: Vec<ValidationWarning>,
     pub errors: Vec<ValidationError>,
     pub info_items: Vec<ValidationInfo>,
+    /// Each condition of the entity filter read as a count ([`Counted`]).
+    pub counted: Vec<Counted>,
 }
 
 impl ValidationResponse {
@@ -121,6 +137,7 @@ impl ValidationResponse {
         self.warnings.extend(other.warnings);
         self.errors.extend(other.errors);
         self.info_items.extend(other.info_items);
+        self.counted.extend(other.counted);
         self
     }
 

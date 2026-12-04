@@ -7,8 +7,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, cast
 
-from sdm_client._rust import edits, spec
-from sdm_client.errors import StructuredDataError
+from sdm_client._rust import codec, edits, spec
 
 if TYPE_CHECKING:
     from sdm_client.schema import Relationship, Schema
@@ -65,33 +64,10 @@ def infer(schema: Schema, links: bool) -> Schema:
 def link_edit(
     schema: Schema, relationship: Relationship, remove: bool
 ) -> Schema:
-    from sdm_client.schema import Relationship
-
-    if not isinstance(relationship, Relationship) or any(
-        not isinstance(name, str)
-        for name in (
-            relationship.source_table,
-            relationship.source_column,
-            relationship.target_table,
-            relationship.target_column,
-        )
-    ):
-        raise StructuredDataError(
-            'relationship must contain four names', code='INVALID_REQUEST'
-        )
     return changed(
         schema,
         {
             'edit': 'remove_link' if remove else 'add_link',
-            'link': [
-                {
-                    'table': relationship.source_table,
-                    'column': relationship.source_column,
-                },
-                {
-                    'table': relationship.target_table,
-                    'column': relationship.target_column,
-                },
-            ],
+            'link': codec.given_link(relationship),
         },
     )

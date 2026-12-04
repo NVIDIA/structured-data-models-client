@@ -1,0 +1,177 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "code": "INVALID_REQUEST",
+  "one_of": [
+   "which cannot be predicted",
+   "Aggregations of text columns are not supported",
+   "Aggregations of timestamp columns are not supported"
+  ],
+  "refusal": "unpredictable",
+  "says": []
+ },
+ "indices": [
+  {
+   "type": "str",
+   "value": "2e78cebf-145c-7802-0000-000000000000"
+  },
+  {
+   "type": "str",
+   "value": "0c3313fe-fea0-c749-0000-000000000002"
+  },
+  {
+   "type": "str",
+   "value": "241f56f4-09fc-b973-0000-000000000004"
+  }
+ ],
+ "keys": {
+  "d0": [
+   "d0_id"
+  ],
+  "d1": [
+   "d1_id"
+  ],
+  "facts": [
+   "fid"
+  ],
+  "facts_promos": [
+   "link_id"
+  ],
+  "p1": [
+   "p1_id"
+  ],
+  "p2": [
+   "p2_id"
+  ],
+  "p3": [
+   "p3_id"
+  ],
+  "promos": [
+   "promos_id"
+  ]
+ },
+ "links": [
+  [
+   "p2",
+   "p3_id",
+   "p3",
+   "p3_id"
+  ],
+  [
+   "p1",
+   "p2_id",
+   "p2",
+   "p2_id"
+  ],
+  [
+   "facts",
+   "city",
+   "p1",
+   "city"
+  ],
+  [
+   "facts",
+   "d0_id",
+   "d0",
+   "d0_id"
+  ],
+  [
+   "facts",
+   "d1_id",
+   "d1",
+   "d1_id"
+  ],
+  [
+   "facts_promos",
+   "fid",
+   "facts",
+   "fid"
+  ],
+  [
+   "facts_promos",
+   "promos_id",
+   "promos",
+   "promos_id"
+  ]
+ ],
+ "name": "d3_bridge_value_uuid_entity-key_time-yyyymmdd_star2-static-timestamp-timestamp-nulls-0..30-where-key-sqlite-s0",
+ "query": "PREDICT promos.value FOR EACH promos.promos_id",
+ "settings": {
+  "depth": "3",
+  "diamond": "False",
+  "dtype": "timestamp",
+  "entity": "key",
+  "filter": "key",
+  "first": "value",
+  "hub": "False",
+  "key": "uuid",
+  "nulls": "True",
+  "orphan": "False",
+  "reach": "bridge",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "sqlite",
+  "star": "2",
+  "stype": "timestamp",
+  "target": "static",
+  "time": "yyyymmdd",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "d0": [
+   0,
+   1512
+  ],
+  "d1": [
+   1512,
+   1512
+  ],
+  "facts": [
+   3024,
+   10480
+  ],
+  "facts_promos": [
+   13504,
+   4120
+  ],
+  "p1": [
+   17624,
+   2168
+  ],
+  "p2": [
+   19792,
+   2096
+  ],
+  "p3": [
+   21888,
+   1512
+  ],
+  "promos": [
+   23400,
+   1736
+  ]
+ },
+ "stypes": [
+  [
+   "promos",
+   "value",
+   "timestamp"
+  ]
+ ],
+ "tables": [
+  "d0",
+  "d1",
+  "facts",
+  "facts_promos",
+  "p1",
+  "p2",
+  "p3",
+  "promos"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}

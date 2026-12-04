@@ -1,0 +1,135 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "labels": [
+   {
+    "2024-03-01": [
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "str",
+       "value": "paris"
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "str",
+       "value": "paris"
+      }
+     ]
+    ]
+   }
+  ],
+  "task": "multiclass_classification"
+ },
+ "indices": [
+  {
+   "type": "int",
+   "value": 1
+  },
+  {
+   "type": "int",
+   "value": 3
+  },
+  {
+   "type": "int",
+   "value": 5
+  },
+  {
+   "type": "int",
+   "value": 7
+  }
+ ],
+ "keys": {
+  "countries": [
+   "countries_id"
+  ],
+  "facts": [
+   "fid"
+  ],
+  "p1": [
+   "p1_id"
+  ]
+ },
+ "links": [
+  [
+   "p1",
+   "countries_id",
+   "countries",
+   "countries_id"
+  ],
+  [
+   "facts",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ]
+ ],
+ "name": "d1_up_plain_int_entity-key_time-timestamp_hub-parent-static-text-categorical-nulls-0..30-postgres-s0",
+ "query": "PREDICT countries.city FOR EACH p1.p1_id",
+ "settings": {
+  "depth": "1",
+  "diamond": "False",
+  "dtype": "text",
+  "entity": "key",
+  "filter": "none",
+  "first": "plain",
+  "hub": "True",
+  "key": "int",
+  "nulls": "True",
+  "orphan": "False",
+  "reach": "up",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "postgres",
+  "star": "0",
+  "stype": "categorical",
+  "target": "parent-static",
+  "time": "timestamp",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "countries": [
+   0,
+   1144
+  ],
+  "facts": [
+   1144,
+   5344
+  ],
+  "p1": [
+   6488,
+   1528
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "categorical"
+  ],
+  [
+   "countries",
+   "city",
+   "categorical"
+  ]
+ ],
+ "tables": [
+  "countries",
+  "facts",
+  "p1"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}

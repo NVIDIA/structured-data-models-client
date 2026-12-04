@@ -178,6 +178,19 @@ struct Shared {
     /// The time since the run started as the host last told it
     /// ([`Run::tell_elapsed`]); the core reads no clock of its own.
     elapsed: std::time::Duration,
+    /// The memory the host's process may still take, as the host read it
+    /// when the run started ([`Run::held_to`]); none where it cannot tell.
+    memory: Option<sdm_contract::facts::MemoryFact>,
+    /// The relations the run holds in memory, by the relation a request
+    /// names them by ([`Asker::hold`]): every request naming one is
+    /// answered from its rows, never by the host.
+    held: BTreeMap<Relation, RecordBatch>,
+    /// The tables whose time the run derives, by the relation a request
+    /// names them by ([`Asker::derive_time`]).
+    derived: BTreeMap<Relation, Arc<crate::materialize::derived::DerivedTime>>,
+    /// The hidden columns the run's schema folds keys of several columns
+    /// into ([`Asker::fold`]), which every request is read through.
+    folds: Option<Arc<crate::folding::Folds>>,
 }
 
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -250,27 +263,40 @@ impl Asker {
         let shared = lock(&self.shared);
         let catalog = matches!(request, DataRequest::Describe { .. });
         for relation in request.relations_mut() {
-            let named = relation.clone();
-            if let Some(pinned) = shared.pinned.get(&named) {
-                relation.source = pinned.source.clone();
-            }
-            // A catalog read names the table itself.
-            if catalog {
-                continue;
-            }
-            if let Some(columns) = shared.guarded.get(&named) {
-                relation.found = true;
-                relation.columns = columns
-                    .iter()
-                    .map(|name| RelationColumn {
-                        name: name.clone(),
-                        column: Some(name.clone()),
-                        expression: None,
-                    })
-                    .collect();
+            Self::guard_one(&shared, relation, catalog);
+            // A grouped relation's sides are tables of the source.
+            for side in relation.nested_mut() {
+                Self::guard_one(&shared, side, catalog);
             }
         }
         request
+    }
+
+    /// `relation` read where the run pinned it, and as the columns the
+    /// catalog read for it, by the relation as the source names it.
+    fn guard_one(shared: &Shared, relation: &mut Relation, catalog: bool) {
+        if relation.group.is_some() {
+            return;
+        }
+        let named = relation.plain();
+        if let Some(pinned) = shared.pinned.get(&named) {
+            relation.source = pinned.source.clone();
+        }
+        // A catalog read names the table itself.
+        if catalog {
+            return;
+        }
+        if let Some(columns) = shared.guarded.get(&named) {
+            relation.found = true;
+            relation.columns = columns
+                .iter()
+                .map(|name| RelationColumn {
+                    name: name.clone(),
+                    column: Some(name.clone()),
+                    expression: None,
+                })
+                .collect();
+        }
     }
 
     /// The schema as the source holds it at this run, once the run has read
@@ -312,11 +338,167 @@ impl Asker {
     ///; a request the plan refuses, or an operation that names no
     /// provider, is the error.
     pub fn fetch(&self, request: DataRequest) -> Result<Ask, CoreError> {
+        if let Some(ask) = self.derived_time(&request)? {
+            return Ok(ask);
+        }
+        // A request naming a hidden column of a key of several columns is
+        // asked with the key's columns, and its answer folded back
+        // (`composite-keys.md`); a relation the run holds holds the hidden
+        // columns itself.
+        let folds = lock(&self.shared).folds.clone();
+        if let Some(folds) = folds
+            && !self.holds_any(&request)
+            && let Some((asked, unfold)) = crate::folding::rewrite(self, &folds, &request)?
+        {
+            let inner = self.fetch_unfolded(asked)?;
+            return Ok(match unfold {
+                None => inner,
+                Some(unfold) => Ask {
+                    shared: Arc::clone(&self.shared),
+                    state: AskState::Fallback(Box::pin(async move { unfold.apply(inner.await) })),
+                    budget: None,
+                    raw: false,
+                },
+            });
+        }
+        self.fetch_unfolded(request)
+    }
+
+    /// Reads the table `relation` names with the hidden time column `time`
+    /// derives for the rest of the run (`materialize::derived`).
+    pub(crate) fn derive_time(
+        &self,
+        relation: Relation,
+        time: Arc<crate::materialize::derived::DerivedTime>,
+    ) {
+        lock(&self.shared).derived.insert(relation, time);
+    }
+
+    /// Whether the run derives the time of the table `relation` names
+    /// ([`Asker::derive_time`]).
+    pub(crate) fn derives(&self, relation: &Relation) -> bool {
+        lock(&self.shared).derived.contains_key(relation)
+    }
+
+    /// The time the run derives of the table `relation` names, where it
+    /// derives one ([`Asker::derive_time`]).
+    pub(crate) fn derived(
+        &self,
+        relation: &Relation,
+    ) -> Option<Arc<crate::materialize::derived::DerivedTime>> {
+        lock(&self.shared).derived.get(relation).cloned()
+    }
+
+    /// The answer to `request` where it names a table whose time the run
+    /// derives and the source cannot answer it as asked: a `scan` or a
+    /// `lookup` naming the time asked without it and the time computed on
+    /// the rows returned; a `neighbors` naming the time, and any other
+    /// request, by the in-memory fallback, which reads the table by such
+    /// scans. None where the source answers it as asked.
+    fn derived_time(&self, request: &DataRequest) -> Result<Option<Ask>, CoreError> {
+        let shared = lock(&self.shared);
+        if shared.derived.is_empty()
+            || !request
+                .relations()
+                .iter()
+                .any(|(_, relation)| shared.derived.contains_key(*relation))
+        {
+            return Ok(None);
+        }
+        let own = match request {
+            DataRequest::Scan { table, .. }
+            | DataRequest::Lookup { table, .. }
+            | DataRequest::Neighbors { table, .. } => shared.derived.get(table).cloned(),
+            _ => None,
+        };
+        drop(shared);
+        let answer = |answer: std::pin::Pin<Box<dyn Future<Output = Reply> + Send>>| Ask {
+            shared: Arc::clone(&self.shared),
+            state: AskState::Fallback(answer),
+            budget: None,
+            raw: false,
+        };
+        match (request, own) {
+            (
+                DataRequest::Scan {
+                    columns, filters, ..
+                },
+                Some(time),
+            ) => {
+                let hidden = time.column();
+                let named = columns.iter().any(|c| c == hidden)
+                    || filters.iter().any(|f| f.columns().contains(&hidden));
+                Ok(named.then(|| {
+                    answer(Box::pin(crate::materialize::derived::scan(
+                        self.clone(),
+                        time,
+                        request.clone(),
+                    )))
+                }))
+            }
+            // A scan of another table naming this one in a nested filter
+            // is the source's, as the core sends no such filter on a time
+            // it derives.
+            (DataRequest::Scan { .. }, None) => Ok(None),
+            (DataRequest::Lookup { columns, .. }, Some(time)) => {
+                Ok(columns.iter().any(|c| c == time.column()).then(|| {
+                    answer(Box::pin(crate::materialize::derived::lookup(
+                        self.clone(),
+                        time,
+                        request.clone(),
+                    )))
+                }))
+            }
+            (
+                DataRequest::Neighbors {
+                    columns,
+                    window,
+                    order,
+                    ..
+                },
+                Some(time),
+            ) if !columns.iter().any(|c| c == time.column())
+                && window.as_ref().is_none_or(|w| w.column != time.column())
+                && order
+                    .as_ref()
+                    .is_none_or(|o| o.0.iter().all(|t| t.column != time.column())) =>
+            {
+                Ok(None)
+            }
+            _ => self.fallback(request).map(Some),
+        }
+    }
+
+    /// Whether `request` reads a relation the run holds ([`Asker::hold`]).
+    fn holds_any(&self, request: &DataRequest) -> bool {
+        let shared = lock(&self.shared);
+        !shared.held.is_empty()
+            && request
+                .relations()
+                .iter()
+                .any(|(_, relation)| shared.held.contains_key(*relation))
+    }
+
+    /// Reads every later request through `folds`, the hidden columns of the
+    /// run's schema (`composite-keys.md`).
+    pub(crate) fn fold(&self, folds: crate::folding::Folds) {
+        lock(&self.shared).folds = (!folds.is_empty()).then(|| Arc::new(folds));
+    }
+
+    /// The Arrow data attached as `id`, taken from the run.
+    pub(crate) fn taken(&self, id: AttachmentId) -> Result<ArrowData, CoreError> {
+        self.take_attached(id)
+    }
+
+    fn fetch_unfolded(&self, request: DataRequest) -> Result<Ask, CoreError> {
         let Some(data) = &self.data else {
             return Err(internal(
                 "the operation asked for data and names no provider",
             ));
         };
+        if let Some(ask) = self.in_memory(&request)? {
+            return Ok(ask);
+        }
         let request = self.guarded(request);
         let limits = match data.route(&request)? {
             Route::Plan(plan) => {
@@ -338,6 +520,121 @@ impl Asker {
             state: AskState::Fallback(Box::pin(crate::fallback::answer(
                 self.clone(),
                 request,
+                limits,
+                seeds,
+            ))),
+            budget: None,
+            raw: false,
+        })
+    }
+
+    /// Holds `rows` as the relation `relation` for the rest of the run:
+    /// a table the run made itself, such as a table of a column's values,
+    /// or a table it reads through a filter of its own
+    /// (`per-value-entities.md`, the `Scan` fallback). Every request naming
+    /// it is answered from these rows, a `scan` directly and any other by
+    /// the in-memory fallback over them, whatever the provider declares.
+    pub(crate) fn hold(&self, relation: Relation, rows: RecordBatch) {
+        lock(&self.shared).held.insert(relation, rows);
+    }
+
+    /// Whether the run holds `relation` in memory ([`Asker::hold`]).
+    /// Whether the run's schema folds a key of several columns of any of
+    /// `relations` into a hidden column (`composite-keys.md`).
+    pub(crate) fn folds_any<'r>(&self, mut relations: impl Iterator<Item = &'r Relation>) -> bool {
+        let folds = lock(&self.shared).folds.clone();
+        folds.is_some_and(|folds| relations.any(|relation| folds.folds(relation)))
+    }
+
+    pub(crate) fn holds(&self, relation: &Relation) -> bool {
+        lock(&self.shared).held.contains_key(relation)
+    }
+
+    /// The answer to `request` from the relations the run holds, where it
+    /// names one: a `scan`'s rows, projected and cut to its limit; any
+    /// other request by the in-memory fallback over them, which reads
+    /// them by scans answered here.
+    fn in_memory(&self, request: &DataRequest) -> Result<Option<Ask>, CoreError> {
+        let shared = lock(&self.shared);
+        if shared.held.is_empty()
+            || !request
+                .relations()
+                .iter()
+                .any(|(_, relation)| shared.held.contains_key(*relation))
+        {
+            return Ok(None);
+        }
+        if let DataRequest::Scan {
+            table,
+            columns,
+            filters,
+            limit,
+        } = request
+        {
+            let rows = shared
+                .held
+                .get(table)
+                .ok_or_else(|| internal("a scan names a held relation beside another"))?;
+            let mut rows = rows.clone();
+            if !filters.is_empty() {
+                let mask = crate::value_filter::may_hold(&rows, filters)?;
+                rows = arrow_select::filter::filter_record_batch(&rows, &mask.into())
+                    .map_err(|_| internal("a held relation's filters do not apply"))?;
+            }
+            if let Some(limit) = limit {
+                let most = usize::try_from(*limit).unwrap_or(usize::MAX);
+                rows = rows.slice(0, rows.num_rows().min(most));
+            }
+            let indices: Vec<usize> = columns
+                .iter()
+                .map(|name| {
+                    rows.schema()
+                        .index_of(name)
+                        .map_err(|_| internal("a scan of a held relation names a column it lacks"))
+                })
+                .collect::<Result<_, _>>()?;
+            let rows = rows
+                .project(&indices)
+                .map_err(|_| internal("a held relation's columns do not project"))?;
+            let data = ArrowData::new(rows.schema(), vec![rows]);
+            return Ok(Some(Ask {
+                shared: Arc::clone(&self.shared),
+                state: AskState::Fallback(Box::pin(std::future::ready(Reply::Fetch(
+                    FetchResult::Data(data),
+                )))),
+                budget: None,
+                raw: false,
+            }));
+        }
+        drop(shared);
+        self.fallback(request).map(Some)
+    }
+
+    /// `request` answered by the in-memory fallback, whatever the provider
+    /// declares.
+    fn fallback(&self, request: &DataRequest) -> Result<Ask, CoreError> {
+        let seeds = match request {
+            DataRequest::Neighbors { seeds, .. } | DataRequest::Lookup { seeds, .. } => {
+                Some(self.take_attached(seeds.attachment)?)
+            }
+            _ => None,
+        };
+        // The provider's own limits on the fallback where it declares
+        // them; else the memory the process may still take, where the host
+        // read it.
+        let memory = lock(&self.shared).memory;
+        let limits = match self.capabilities()?.fallback {
+            Some(limits) => limits,
+            None => sdm_contract::data::FallbackLimits {
+                max_rows: u64::MAX,
+                max_bytes: memory.map_or(u64::MAX, |memory| memory.available),
+            },
+        };
+        Ok(Ask {
+            shared: Arc::clone(&self.shared),
+            state: AskState::Fallback(Box::pin(crate::fallback::answer(
+                self.clone(),
+                request.clone(),
                 limits,
                 seeds,
             ))),
@@ -594,9 +891,21 @@ impl Asker {
         lock(&self.shared).elapsed
     }
 
+    /// The memory the host's process may still take, as the host read it
+    /// when the run started; none where it cannot tell.
+    pub fn memory(&self) -> Option<sdm_contract::facts::MemoryFact> {
+        lock(&self.shared).memory
+    }
+
     /// Gives a warning, after every warning given before it.
+    /// Gives `warning`, once a run: a call made of parts, such as a
+    /// ranking's question per candidate, says each thing it notices once,
+    /// not once a part.
     pub fn warn(&self, warning: CoreWarning) {
-        lock(&self.shared).warnings.push(warning);
+        let mut shared = lock(&self.shared);
+        if !shared.warnings.contains(&warning) {
+            shared.warnings.push(warning);
+        }
     }
 
     /// Keeps `memo` as what the run leaves the host, in place of any kept
@@ -676,6 +985,11 @@ pub struct Ask {
 pub(crate) struct Budget {
     pub(crate) rows: u64,
     pub(crate) bytes: u64,
+    /// What the answer holds, in bytes, counted as its Arrow data's bytes
+    /// times `copies`, and `per_row` for each row: the memory its reader
+    /// goes on to hold for it. 1 and 0 hold the Arrow data alone.
+    pub(crate) copies: u64,
+    pub(crate) per_row: u64,
     pub(crate) past_rows: CoreError,
     pub(crate) past_bytes: CoreError,
 }
@@ -691,7 +1005,12 @@ impl Budget {
             crate::memory::batch_bytes(batch).map(|size| bytes.saturating_add(size))
         });
         match bytes {
-            Ok(bytes) => (bytes > self.bytes).then(|| self.past_bytes.clone()),
+            Ok(bytes) => {
+                let held = bytes
+                    .saturating_mul(self.copies)
+                    .saturating_add((rows as u64).saturating_mul(self.per_row));
+                (held > self.bytes).then(|| self.past_bytes.clone())
+            }
             Err(error) => Some(error),
         }
     }
@@ -1109,7 +1428,9 @@ impl Run {
             }
             Poll::Ready(Err(err)) => {
                 self.state = State::Finished;
-                Err(err)
+                // No message shows a hidden column of a key of several
+                // columns (`composite-keys.md`, point 10).
+                Err(sdm_contract::names::shown_error(err))
             }
             Poll::Pending => {
                 let mut shared = lock(&self.shared);
@@ -1162,6 +1483,13 @@ impl Run {
     /// does; nothing is dropped, relabelled or filled. Each page of a paged
     /// answer is held to it as it arrives, as a whole answer is. A
     /// discovery request takes the schema the data declares.
+    /// The run, its reads held to `memory`, the memory the host read its
+    /// process may still take when the run started (`HostFacts::memory`).
+    pub fn held_to(self, memory: Option<sdm_contract::facts::MemoryFact>) -> Run {
+        lock(&self.shared).memory = memory;
+        self
+    }
+
     /// The time since the run started, in nanoseconds by the host's
     /// monotonic clock, as the host reads it with a reply: the core reads
     /// no clock. A time earlier than one told before leaves it as it was.
@@ -1270,6 +1598,9 @@ impl Run {
     /// them after every call, whether it succeeded or not.
     pub fn take_warnings(&mut self) -> Vec<CoreWarning> {
         mem::take(&mut lock(&self.shared).warnings)
+            .into_iter()
+            .map(sdm_contract::names::shown_warning)
+            .collect()
     }
 
     /// Takes an attachment a step names (a key set, a model call's body).
@@ -1399,6 +1730,31 @@ mod tests {
             tables: vec![],
             part: DescribePart::Tables,
         }
+    }
+
+    #[test]
+    fn a_runs_error_and_warning_name_tables_of_values_as_the_callers_columns() {
+        // Registered in the CHANGELOG: run errors and warnings name a table
+        // of values as the column whose values it holds, as the query's
+        // diagnostics already did.
+        let values = sdm_contract::names::value_table("customers", "city");
+        let mut run = Run::new(move |asker| async move {
+            asker.warn(sdm_contract::CoreWarning::new(
+                sdm_contract::Sentence::SessionCleanup,
+                format!("a warning about {values}"),
+            ));
+            Err(sdm_contract::CoreError::new(
+                sdm_contract::Sentence::SchemaLinkUnread,
+                format!("an error about {values}"),
+            ))
+        });
+        let err = run.next().unwrap_err();
+        assert_eq!(err.message, "an error about values of customers.city");
+        let warnings = run.take_warnings();
+        assert_eq!(
+            warnings[0].message,
+            "a warning about values of customers.city"
+        );
     }
 
     #[test]

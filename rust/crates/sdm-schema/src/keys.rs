@@ -77,7 +77,7 @@ fn number(n: u64) -> Detail {
 /// A repeated value as a field: a key of one column's scalar, a key of
 /// several's list of them, in the key's order (the reference shows a
 /// tuple); null where none was read.
-fn shown(example: &Option<Vec<Scalar>>) -> Detail {
+pub(crate) fn shown(example: &Option<Vec<Scalar>>) -> Detail {
     match example.as_deref() {
         Some([one]) => Detail::Scalar(one.clone()),
         Some(parts) if !parts.is_empty() => Detail::List(parts.to_vec()),
@@ -132,10 +132,11 @@ pub fn hold(
         let key = table.primary_key.clone();
         let repeats = count.repeats();
         let is_stated = stated.contains(&table.name);
-        // A key of several columns is only ever named, never declared:
-        // the catalog's is read as no key (`crate::infer::preview`).
-        let declared =
-            !is_stated && matches!(key.as_slice(), [one] if table.declared.contains(one));
+        // Declared: a key of one column the catalog declares, or any key of
+        // several not named, since inference never makes one: the catalog
+        // declared it (`composite-key-fixes.md`, rule 1).
+        let declared = !is_stated
+            && (key.len() > 1 || matches!(key.as_slice(), [one] if table.declared.contains(one)));
         let name = table.name.clone();
         let refused = |sentence: Sentence, message: &'static str| {
             let (field, columns) = named(&key);
@@ -155,7 +156,10 @@ pub fn hold(
                 declined.push((*at, key[0].clone(), count));
                 continue;
             }
-        } else if count.missing > 0 && is_stated {
+        } else if count.missing > 0 && is_stated && key.len() == 1 {
+            // A key of several columns with a missing part in a row is kept:
+            // that row is no key, said below with its count
+            // (`composite-key-fixes.md`, rule 1).
             return Err(refused(
                 by_columns(
                     &key,
@@ -172,7 +176,9 @@ pub fn hold(
                 .unique
                 .iter()
                 .any(|set| !set.is_empty() && set.iter().all(|c| key.contains(c)));
-            let unenforced = declared && !enforced;
+            // The sentence naming the source's unenforced key names one
+            // column; a key of several is said by its columns.
+            let unenforced = declared && !enforced && key.len() == 1;
             let sentence = if unenforced {
                 // The source declares the key and does not hold its rows to
                 // it, which the reference says of the source by name.
@@ -280,48 +286,20 @@ pub fn hold_frame(
             "frame key counts exceed their population",
         ));
     }
-    if count.missing > 0 && table.primary_key.len() > 1 {
-        if count.missing_columns.is_empty()
+    // A key of several columns with a missing part in a row keeps: that row
+    // is no key, counted by the rules below (`composite-key-fixes.md`,
+    // rule 1). Only observations that disagree with the key are refused.
+    if count.missing > 0
+        && table.primary_key.len() > 1
+        && (count.missing_columns.is_empty()
             || count
                 .missing_columns
                 .iter()
-                .any(|c| !table.primary_key.contains(c))
-        {
-            return Err(CoreError::protocol(
-                Sentence::InvalidMessage,
-                "frame key missing-column observations disagree with the key",
-            ));
-        }
-        return Err(CoreError::new(
-            Sentence::FrameKeyMissingParts,
-            "frame key contains missing parts",
-        )
-        .with_field("table", Detail::text(name))
-        .with_field(
-            "columns",
-            Detail::List(
-                table
-                    .primary_key
-                    .iter()
-                    .cloned()
-                    .map(sdm_contract::Scalar::Utf8)
-                    .collect(),
-            ),
-        )
-        .with_field(
-            "parts",
-            Detail::List(
-                count
-                    .missing_columns
-                    .iter()
-                    .cloned()
-                    .map(sdm_contract::Scalar::Utf8)
-                    .collect(),
-            ),
-        )
-        .with_field(
-            "missing",
-            Detail::Scalar(sdm_contract::Scalar::UInt64(count.missing)),
+                .any(|c| !table.primary_key.contains(c)))
+    {
+        return Err(CoreError::protocol(
+            Sentence::InvalidMessage,
+            "frame key missing-column observations disagree with the key",
         ));
     }
     let inferred = crate::infer::InferredTable {
@@ -395,17 +373,26 @@ pub fn count_frame(
     }
     let mut distinct = BTreeSet::new();
     let mut missing = 0;
+    // The first row repeating a key already held: the example a refusal
+    // shows, as the count of a source's key shows one.
+    let mut repeated = None;
     for row in 0..rows {
         let key = columns
             .iter()
             .map(|column| column[row].as_ref())
             .collect::<Option<Vec<_>>>();
         if let Some(key) = key {
-            distinct.insert(key);
+            if !distinct.insert(key) && repeated.is_none() {
+                repeated = Some(row);
+            }
         } else {
             missing += 1;
         }
     }
+    let example = match repeated {
+        Some(row) => Some(row_of(schema, batches, names, row)?),
+        None => None,
+    };
     Ok(sdm_contract::frames::FrameKeyCount {
         rows: rows as u64,
         distinct: distinct.len() as u64,
@@ -416,6 +403,40 @@ pub fn count_frame(
             .filter(|(_, values)| values.iter().any(Option::is_none))
             .map(|(name, _)| name.clone())
             .collect(),
-        example: None,
+        example,
     })
+}
+
+/// The key's values at `row` of the frame, counted across its batches, one
+/// scalar per column in the key's order.
+fn row_of(
+    schema: &arrow_schema::Schema,
+    batches: &[RecordBatch],
+    names: &[String],
+    mut row: usize,
+) -> Result<Vec<Scalar>, CoreError> {
+    let batch = batches
+        .iter()
+        .find(|batch| {
+            let here = row < batch.num_rows();
+            if !here {
+                row -= batch.num_rows();
+            }
+            here
+        })
+        .ok_or_else(|| {
+            CoreError::protocol(Sentence::InvalidMessage, "frame key row is past its rows")
+        })?;
+    names
+        .iter()
+        .map(|name| {
+            let index = schema.index_of(name).map_err(|_| {
+                CoreError::protocol(
+                    Sentence::InvalidMessage,
+                    "frame edit key is absent from Arrow data",
+                )
+            })?;
+            Ok(values::scalar(batch.column(index).as_ref(), row).unwrap_or(Scalar::Null))
+        })
+        .collect()
 }

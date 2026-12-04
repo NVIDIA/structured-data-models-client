@@ -4,9 +4,8 @@
 
 //! Small authored schema inputs shared by PQL behavior tests.
 use sdm_contract::facts::PlatformFacts;
-use sdm_contract::ops::{
-    ColumnRef, Dtype, ProfileName, QueryColumn, QuerySchema, QueryTable, Stype,
-};
+use sdm_contract::graph::{GraphColumn, GraphLink, GraphTable, SchemaGraph};
+use sdm_contract::ops::{Dtype, ProfileName, Stype};
 use sdm_contract::{HostFacts, Scalar, Unit};
 use sdm_core::profiles::Profile;
 pub struct NoZones;
@@ -32,6 +31,7 @@ pub fn facts() -> HostFacts {
             strftime_pads_year: false,
         },
         date_literal_range: None,
+        memory: None,
     }
 }
 
@@ -51,15 +51,15 @@ fn table(
     key: &str,
     time: Option<&str>,
     columns: &[(&str, Dtype, Stype)],
-) -> QueryTable {
-    QueryTable {
+) -> GraphTable {
+    GraphTable {
         name: name.into(),
-        primary_key: Some(key.into()),
+        key: vec![key.into()],
         time_column: time.map(str::to_owned),
         end_time_column: None,
         columns: columns
             .iter()
-            .map(|(name, dtype, stype)| QueryColumn {
+            .map(|(name, dtype, stype)| GraphColumn {
                 name: (*name).into(),
                 dtype: *dtype,
                 stype: *stype,
@@ -67,19 +67,19 @@ fn table(
             .collect(),
     }
 }
-fn link(columns: &[(&str, &str)]) -> Vec<ColumnRef> {
-    columns
-        .iter()
-        .map(|(table, column)| ColumnRef {
-            table: (*table).into(),
-            column: (*column).into(),
-        })
-        .collect()
+/// A link: `child.column` holds values of `parent`'s key column.
+fn link(child: (&str, &str), parent: (&str, &str)) -> GraphLink {
+    GraphLink {
+        child: child.0.into(),
+        child_columns: vec![child.1.into()],
+        parent: parent.0.into(),
+        parent_columns: vec![parent.1.into()],
+    }
 }
 
-pub fn schema(name: &str) -> QuerySchema {
-    match name {
-        "schema-1" => QuerySchema {
+pub fn schema(name: &str) -> SchemaGraph {
+    sdm_schema::graph::with_hidden(match name {
+        "schema-1" => SchemaGraph {
             tables: vec![
                 table(
                     "users",
@@ -133,19 +133,15 @@ pub fn schema(name: &str) -> QuerySchema {
                 ),
             ],
             links: vec![
-                link(&[
-                    ("orders", "user_id"),
-                    ("reviews", "user_id"),
-                    ("users", "user_id"),
-                ]),
-                link(&[
-                    ("orders", "product_id"),
-                    ("products", "product_id"),
-                    ("reviews", "product_id"),
-                ]),
+                link(("orders", "user_id"), ("users", "user_id")),
+                link(("reviews", "user_id"), ("users", "user_id")),
+                link(("orders", "product_id"), ("products", "product_id")),
+                link(("reviews", "product_id"), ("products", "product_id")),
             ],
+            left_out: vec![],
+            ..SchemaGraph::default()
         },
-        "schema-2" => QuerySchema {
+        "schema-2" => SchemaGraph {
             tables: vec![
                 table(
                     "Order Lines",
@@ -168,12 +164,14 @@ pub fn schema(name: &str) -> QuerySchema {
                     ],
                 ),
             ],
-            links: vec![link(&[
-                ("Customers", "Customer ID"),
+            links: vec![link(
                 ("Order Lines", "Customer ID"),
-            ])],
+                ("Customers", "Customer ID"),
+            )],
+            left_out: vec![],
+            ..SchemaGraph::default()
         },
-        "schema-3" => QuerySchema {
+        "schema-3" => SchemaGraph {
             tables: vec![table(
                 "people",
                 "person_id",
@@ -187,8 +185,10 @@ pub fn schema(name: &str) -> QuerySchema {
                 ],
             )],
             links: vec![],
+            left_out: vec![],
+            ..SchemaGraph::default()
         },
-        "schema-4" => QuerySchema {
+        "schema-4" => SchemaGraph {
             tables: vec![
                 table(
                     "people",
@@ -210,11 +210,13 @@ pub fn schema(name: &str) -> QuerySchema {
                 ),
             ],
             links: vec![
-                link(&[("people", "person_id"), ("trips", "rider_id")]),
-                link(&[("people", "person_id"), ("trips", "driver_id")]),
+                link(("trips", "rider_id"), ("people", "person_id")),
+                link(("trips", "driver_id"), ("people", "person_id")),
             ],
+            left_out: vec![],
+            ..SchemaGraph::default()
         },
-        "schema-5" => QuerySchema {
+        "schema-5" => SchemaGraph {
             tables: vec![
                 table(
                     "customers",
@@ -249,11 +251,13 @@ pub fn schema(name: &str) -> QuerySchema {
                 ),
             ],
             links: vec![
-                link(&[("customers", "customer_id"), ("orders", "customer_id")]),
-                link(&[("items", "order_id"), ("orders", "order_id")]),
+                link(("orders", "customer_id"), ("customers", "customer_id")),
+                link(("items", "order_id"), ("orders", "order_id")),
             ],
+            left_out: vec![],
+            ..SchemaGraph::default()
         },
-        "schema-6" => QuerySchema {
+        "schema-6" => SchemaGraph {
             tables: vec![table(
                 "employees",
                 "employee_id",
@@ -265,12 +269,14 @@ pub fn schema(name: &str) -> QuerySchema {
                     ("hired_at", Dtype::Time, Stype::Timestamp),
                 ],
             )],
-            links: vec![link(&[
-                ("employees", "employee_id"),
+            links: vec![link(
                 ("employees", "manager_id"),
-            ])],
+                ("employees", "employee_id"),
+            )],
+            left_out: vec![],
+            ..SchemaGraph::default()
         },
-        "schema-7" => QuerySchema {
+        "schema-7" => SchemaGraph {
             tables: vec![
                 table(
                     "members",
@@ -302,10 +308,12 @@ pub fn schema(name: &str) -> QuerySchema {
                 ),
             ],
             links: vec![
-                link(&[("likes", "member_id"), ("members", "member_id")]),
-                link(&[("items", "item_id"), ("likes", "item_id")]),
+                link(("likes", "member_id"), ("members", "member_id")),
+                link(("likes", "item_id"), ("items", "item_id")),
             ],
+            left_out: vec![],
+            ..SchemaGraph::default()
         },
         _ => panic!("unknown test schema {name}"),
-    }
+    })
 }

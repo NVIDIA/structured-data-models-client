@@ -1,0 +1,288 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "labels": [
+   {
+    "2023-12-02": [
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "float",
+       "value": 22.5
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "float",
+       "value": 22.5
+      }
+     ]
+    ],
+    "2024-01-01": [
+     [
+      {
+       "type": "int",
+       "value": 1
+      },
+      {
+       "type": "float",
+       "value": 38.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "float",
+       "value": 1.5
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "float",
+       "value": 1.5
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 4
+      },
+      {
+       "type": "float",
+       "value": 38.0
+      }
+     ]
+    ],
+    "2024-01-31": [
+     [
+      {
+       "type": "int",
+       "value": 1
+      },
+      {
+       "type": "float",
+       "value": 35.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "float",
+       "value": 21.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "float",
+       "value": 21.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 4
+      },
+      {
+       "type": "float",
+       "value": 35.0
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "int",
+       "value": 1
+      },
+      {
+       "type": "float",
+       "value": 32.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 2
+      },
+      {
+       "type": "float",
+       "value": 32.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "float",
+       "value": 32.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 4
+      },
+      {
+       "type": "float",
+       "value": 32.0
+      }
+     ]
+    ]
+   }
+  ],
+  "task": "multiclass_classification"
+ },
+ "indices": [
+  {
+   "type": "int",
+   "value": 1
+  },
+  {
+   "type": "int",
+   "value": 2
+  },
+  {
+   "type": "int",
+   "value": 3
+  },
+  {
+   "type": "int",
+   "value": 4
+  },
+  {
+   "type": "int",
+   "value": 5
+  }
+ ],
+ "keys": {
+  "brands": [
+   "brands_id"
+  ],
+  "dates": [
+   "date_id"
+  ],
+  "facts": [
+   "fid"
+  ],
+  "listings": [
+   "listings_id"
+  ],
+  "p1": [
+   "p1_id"
+  ]
+ },
+ "links": [
+  [
+   "facts",
+   "date_id",
+   "dates",
+   "date_id"
+  ],
+  [
+   "facts",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "listings",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "listings",
+   "brands_id",
+   "brands",
+   "brands_id"
+  ]
+ ],
+ "name": "d1_two-turn_plain_int_entity-link_time-linked-max-float-ID-nulls-0..30-custom-s0",
+ "query": "PREDICT MAX(facts.value, 0, 30, days) FOR EACH listings.brands_id",
+ "settings": {
+  "depth": "1",
+  "diamond": "False",
+  "dtype": "float",
+  "entity": "link",
+  "filter": "none",
+  "first": "plain",
+  "hub": "False",
+  "key": "int",
+  "nulls": "True",
+  "orphan": "False",
+  "reach": "two-turn",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "custom",
+  "star": "0",
+  "stype": "ID",
+  "target": "MAX",
+  "time": "linked",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "brands": [
+   0,
+   1192
+  ],
+  "dates": [
+   1192,
+   1048
+  ],
+  "facts": [
+   2240,
+   5128
+  ],
+  "listings": [
+   7368,
+   1944
+  ],
+  "p1": [
+   9312,
+   1240
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "ID"
+  ]
+ ],
+ "tables": [
+  "brands",
+  "dates",
+  "facts",
+  "listings",
+  "p1"
+ ],
+ "times": {
+  "facts": "date_id.date"
+ }
+}

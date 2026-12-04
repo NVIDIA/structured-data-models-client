@@ -698,11 +698,6 @@ def test_three_seeded_calls_send_whole_requests() -> None:
         },
         'output': {'fields': ['prediction'], 'prediction_statistic': 'median'},
         'inference': {'run_mode': 'fast', 'use_prediction_time': False},
-        'metadata': {
-            'num_context_examples': len(TINY_SAMPLE),
-            'num_prediction_examples': 1,
-            'source_query': TINY['pql'],
-        },
     }
     expected = []
     for scored in TINY['materialize']['indices']:
@@ -714,6 +709,13 @@ def test_three_seeded_calls_send_whole_requests() -> None:
         expected.append(
             {
                 **shared,
+                # The context sent is the sample less the user scored, and
+                # the request counts what it sends.
+                'metadata': {
+                    'num_context_examples': len(context),
+                    'num_prediction_examples': 1,
+                    'source_query': TINY['pql'],
+                },
                 'context': half(
                     context, ['instance_id', '__kumo_entity_ref_0', 'TARGET']
                 ),

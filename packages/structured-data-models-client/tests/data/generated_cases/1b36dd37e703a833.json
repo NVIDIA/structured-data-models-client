@@ -1,0 +1,202 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "labels": [
+   {
+    "2024-01-31": [
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "float",
+       "value": 21.5
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "float",
+       "value": 21.5
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 8
+      },
+      {
+       "type": "float",
+       "value": 21.5
+      }
+     ]
+    ],
+    "2024-03-01": [
+     [
+      {
+       "type": "int",
+       "value": 3
+      },
+      {
+       "type": "float",
+       "value": 75.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 5
+      },
+      {
+       "type": "float",
+       "value": 75.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 6
+      },
+      {
+       "type": "float",
+       "value": 32.0
+      }
+     ],
+     [
+      {
+       "type": "int",
+       "value": 8
+      },
+      {
+       "type": "float",
+       "value": 75.0
+      }
+     ]
+    ]
+   }
+  ],
+  "task": "regression"
+ },
+ "indices": [
+  {
+   "type": "int",
+   "value": 1
+  },
+  {
+   "type": "int",
+   "value": 2
+  },
+  {
+   "type": "int",
+   "value": 3
+  },
+  {
+   "type": "int",
+   "value": 4
+  },
+  {
+   "type": "int",
+   "value": 5
+  },
+  {
+   "type": "int",
+   "value": 6
+  },
+  {
+   "type": "int",
+   "value": 7
+  },
+  {
+   "type": "int",
+   "value": 8
+  },
+  {
+   "type": "int",
+   "value": 9
+  }
+ ],
+ "keys": {
+  "cards": [
+   "cards_id"
+  ],
+  "facts": [
+   "fid"
+  ],
+  "p1": [
+   "p1_id"
+  ]
+ },
+ "links": [
+  [
+   "facts",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "cards",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ]
+ ],
+ "name": "d1_shared_plain_int_entity-key_time-timestamp-sum-float-numerical-nulls-0..30-where-entity-linked-custom-s0",
+ "query": "PREDICT SUM(facts.value, 0, 30, days) FOR EACH cards.cards_id WHERE facts.status = 'paid'",
+ "settings": {
+  "depth": "1",
+  "diamond": "False",
+  "dtype": "float",
+  "entity": "key",
+  "filter": "entity-linked",
+  "first": "plain",
+  "hub": "False",
+  "key": "int",
+  "nulls": "True",
+  "orphan": "False",
+  "reach": "shared",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "custom",
+  "star": "0",
+  "stype": "numerical",
+  "target": "SUM",
+  "time": "timestamp",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "cards": [
+   0,
+   1600
+  ],
+  "facts": [
+   1600,
+   5128
+  ],
+  "p1": [
+   6728,
+   1240
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "numerical"
+  ]
+ ],
+ "tables": [
+  "cards",
+  "facts",
+  "p1"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}

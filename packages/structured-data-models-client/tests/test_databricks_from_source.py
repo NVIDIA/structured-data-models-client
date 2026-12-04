@@ -26,6 +26,22 @@ import pytest
 
 from sdm_client import DatabricksSource, Schema
 
+
+@pytest.fixture(autouse=True)
+def _step_by_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    r"""The fake warehouse answers the step-by-step reads' statements
+    (`step_reads.py`, imported here, since another test loads this module
+    alone, its folder not on the path)."""
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).parent))
+    try:
+        from step_reads import withhold_join_paths
+    finally:
+        sys.path.pop(0)
+    withhold_join_paths(monkeypatch)
+
+
 ROOT = Path(__file__).resolve().parents[3]
 
 # Both routes project posexplode's position, with the core widening it to i64.
@@ -130,7 +146,7 @@ _SHOP_QUERIES = [
     ),
     (
         'describe/keys',
-        "SELECT tc.constraint_type, tc.constraint_name, kcu.column_name FROM `main`.information_schema.table_constraints tc JOIN `main`.information_schema.key_column_usage kcu ON tc.constraint_catalog = kcu.constraint_catalog AND tc.constraint_schema = kcu.constraint_schema AND tc.constraint_name = kcu.constraint_name WHERE tc.table_schema = lower(?) AND tc.table_name = lower(?) AND tc.constraint_type IN ('PRIMARY KEY', 'UNIQUE')",
+        "SELECT tc.constraint_type, tc.constraint_name, kcu.column_name FROM `main`.information_schema.table_constraints tc JOIN `main`.information_schema.key_column_usage kcu ON tc.constraint_catalog = kcu.constraint_catalog AND tc.constraint_schema = kcu.constraint_schema AND tc.constraint_name = kcu.constraint_name WHERE tc.table_schema = lower(?) AND tc.table_name = lower(?) AND tc.constraint_type IN ('PRIMARY KEY', 'UNIQUE') ORDER BY tc.constraint_name, kcu.ordinal_position",
         ['shop', 'orders'],
     ),
     (
@@ -145,7 +161,7 @@ _SHOP_QUERIES = [
     ),
     (
         'describe/keys',
-        "SELECT tc.constraint_type, tc.constraint_name, kcu.column_name FROM `main`.information_schema.table_constraints tc JOIN `main`.information_schema.key_column_usage kcu ON tc.constraint_catalog = kcu.constraint_catalog AND tc.constraint_schema = kcu.constraint_schema AND tc.constraint_name = kcu.constraint_name WHERE tc.table_schema = lower(?) AND tc.table_name = lower(?) AND tc.constraint_type IN ('PRIMARY KEY', 'UNIQUE')",
+        "SELECT tc.constraint_type, tc.constraint_name, kcu.column_name FROM `main`.information_schema.table_constraints tc JOIN `main`.information_schema.key_column_usage kcu ON tc.constraint_catalog = kcu.constraint_catalog AND tc.constraint_schema = kcu.constraint_schema AND tc.constraint_name = kcu.constraint_name WHERE tc.table_schema = lower(?) AND tc.table_name = lower(?) AND tc.constraint_type IN ('PRIMARY KEY', 'UNIQUE') ORDER BY tc.constraint_name, kcu.ordinal_position",
         ['shop', 'users'],
     ),
     (
@@ -155,12 +171,12 @@ _SHOP_QUERIES = [
     ),
     (
         'describe/foreign_keys',
-        "SELECT tc.constraint_name, kcu.column_name, ccu.table_catalog, ccu.table_schema, ccu.table_name, ccu.column_name FROM `main`.information_schema.table_constraints tc JOIN `main`.information_schema.referential_constraints rc ON tc.constraint_catalog = rc.constraint_catalog AND tc.constraint_schema = rc.constraint_schema AND tc.constraint_name = rc.constraint_name JOIN `main`.information_schema.key_column_usage kcu ON tc.constraint_catalog = kcu.constraint_catalog AND tc.constraint_schema = kcu.constraint_schema AND tc.constraint_name = kcu.constraint_name JOIN `main`.information_schema.constraint_column_usage ccu ON rc.unique_constraint_catalog = ccu.constraint_catalog AND rc.unique_constraint_schema = ccu.constraint_schema AND rc.unique_constraint_name = ccu.constraint_name WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = lower(?) AND tc.table_name = lower(?)",
+        "SELECT tc.constraint_name, kcu.column_name, rk.table_catalog, rk.table_schema, rk.table_name, rk.column_name FROM `main`.information_schema.table_constraints tc JOIN `main`.information_schema.referential_constraints rc ON tc.constraint_catalog = rc.constraint_catalog AND tc.constraint_schema = rc.constraint_schema AND tc.constraint_name = rc.constraint_name JOIN `main`.information_schema.key_column_usage kcu ON tc.constraint_catalog = kcu.constraint_catalog AND tc.constraint_schema = kcu.constraint_schema AND tc.constraint_name = kcu.constraint_name JOIN `main`.information_schema.key_column_usage rk ON rc.unique_constraint_catalog = rk.constraint_catalog AND rc.unique_constraint_schema = rk.constraint_schema AND rc.unique_constraint_name = rk.constraint_name AND rk.ordinal_position = kcu.position_in_unique_constraint WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = lower(?) AND tc.table_name = lower(?) ORDER BY tc.constraint_name, kcu.ordinal_position",
         ['shop', 'orders'],
     ),
     (
         'describe/foreign_keys',
-        "SELECT tc.constraint_name, kcu.column_name, ccu.table_catalog, ccu.table_schema, ccu.table_name, ccu.column_name FROM `main`.information_schema.table_constraints tc JOIN `main`.information_schema.referential_constraints rc ON tc.constraint_catalog = rc.constraint_catalog AND tc.constraint_schema = rc.constraint_schema AND tc.constraint_name = rc.constraint_name JOIN `main`.information_schema.key_column_usage kcu ON tc.constraint_catalog = kcu.constraint_catalog AND tc.constraint_schema = kcu.constraint_schema AND tc.constraint_name = kcu.constraint_name JOIN `main`.information_schema.constraint_column_usage ccu ON rc.unique_constraint_catalog = ccu.constraint_catalog AND rc.unique_constraint_schema = ccu.constraint_schema AND rc.unique_constraint_name = ccu.constraint_name WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = lower(?) AND tc.table_name = lower(?)",
+        "SELECT tc.constraint_name, kcu.column_name, rk.table_catalog, rk.table_schema, rk.table_name, rk.column_name FROM `main`.information_schema.table_constraints tc JOIN `main`.information_schema.referential_constraints rc ON tc.constraint_catalog = rc.constraint_catalog AND tc.constraint_schema = rc.constraint_schema AND tc.constraint_name = rc.constraint_name JOIN `main`.information_schema.key_column_usage kcu ON tc.constraint_catalog = kcu.constraint_catalog AND tc.constraint_schema = kcu.constraint_schema AND tc.constraint_name = kcu.constraint_name JOIN `main`.information_schema.key_column_usage rk ON rc.unique_constraint_catalog = rk.constraint_catalog AND rc.unique_constraint_schema = rk.constraint_schema AND rc.unique_constraint_name = rk.constraint_name AND rk.ordinal_position = kcu.position_in_unique_constraint WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = lower(?) AND tc.table_name = lower(?) ORDER BY tc.constraint_name, kcu.ordinal_position",
         ['shop', 'users'],
     ),
     (
@@ -317,7 +333,7 @@ class _Warehouse:
         # the immutable old recording still carries the same six values.
         input_text = text.replace(
             'kcu.column_name AS source_column', 'kcu.column_name'
-        ).replace('ccu.column_name AS referenced_column', 'ccu.column_name')
+        ).replace('rk.column_name AS referenced_column', 'rk.column_name')
         key = (input_text, json.dumps(parameters))
         if key not in self._answers:
             raise AssertionError(
@@ -328,7 +344,7 @@ class _Warehouse:
             names = list(found.column_names)
             if 'kcu.column_name AS source_column' in text:
                 names[1] = 'source_column'
-            if 'ccu.column_name AS referenced_column' in text:
+            if 'rk.column_name AS referenced_column' in text:
                 names[5] = 'referenced_column'
             found = found.rename_columns(names)
         return found
@@ -1537,7 +1553,8 @@ def test_a_column_the_source_does_not_hold_is_left_out_of_every_read(
     the sampler reserves (``__kumo_``) or like a session word (``user``), is
     never read: the old route leaves it out silently, the core refuses it
     by name, the source holding no such column (plan B, the owner's item
-    1)."""
+    1), or, for a reserved name, as the schema enters the core, before the
+    source is asked anything."""
     from sdm_client import Column
     from sdm_client.errors import StructuredDataError
 
@@ -1549,7 +1566,10 @@ def test_a_column_the_source_does_not_hold_is_left_out_of_every_read(
     mark = len(connection.calls)
     with pytest.raises(StructuredDataError) as refused:
         _materialized(schema)
-    _assert_no_such_column(refused.value, 'users', column)
+    if column.startswith('__kumo_'):
+        assert f'users.{column} uses a name reserved' in str(refused.value)
+    else:
+        _assert_no_such_column(refused.value, 'users', column)
     assert not any(f'`{column}`' in text for text, _ in connection.calls[mark:])
 
 
@@ -1675,21 +1695,15 @@ _SIDES = {
         _linked('orders', 'nothing', 'users', 'user_id'),
         'before',
     ),
-    'link_to_a_column_not_the_key': (
-        _linked('orders', 'price', 'users', 'age'),
-        'before',
-    ),
     'link_types_on_the_caller_s_types': (
         _retyped('orders', 'user_id', 'string', 'ID', unlinked=True),
         'before',
     ),
-    'primary_key_as_foreign_key': (_keyed('orders', 'user_id'), 'after'),
     'time_column_type': (_retyped('orders', 'ts', 'string', 'text'), 'after'),
     'meaning_on_the_source_s_type': (
         _retyped('users', 'age', 'string', 'text'),
         'after',
     ),
-    'composite_key': (_keyed('orders', ['order_id', 'user_id']), 'after'),
     'link_from_a_column_the_source_lacks': (
         _added('orders', 'buyer', True),
         'after',

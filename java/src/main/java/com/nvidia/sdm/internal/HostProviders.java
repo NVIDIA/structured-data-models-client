@@ -27,13 +27,14 @@ import java.time.LocalTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Base64;
-import java.util.IdentityHashMap;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.function.Function;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.ipc.ArrowReader;
@@ -75,7 +76,13 @@ public final class HostProviders {
     }
     Map<String, Object> choice = new LinkedHashMap<>();
     choice.put("provider", "host");
-    choice.put("capabilities", capabilities(declared));
+    Map<String, Object> wire = capabilities(declared);
+    // The built-in SQL kit reads the core's grouped and masked relations and answers its join path
+    // totals, which no source's public capabilities declare.
+    if (source instanceof KitRun kit) {
+      wire.putAll(kit.coresCapabilities());
+    }
+    choice.put("capabilities", wire);
     return new Providers.Chosen(choice, new Adapter(source));
   }
 
@@ -99,6 +106,9 @@ public final class HostProviders {
     }
   }
 
+  /** The core's own requests, which only the built-in SQL kit answers. */
+  private static final Set<String> CORES_REQUESTS = Set.of("path_totals");
+
   /** The run loop's provider over a source: each fetch read into a request and asked of it. */
   static final class Adapter implements Host.Provider {
     private final Source source;
@@ -115,8 +125,13 @@ public final class HostProviders {
       Map<String, Object> plan = (Map<String, Object>) step.get("plan");
       Optional<Schema> expected = expected((Map<String, Object>) plan.get("expect"));
       Map<String, Object> wire = (Map<String, Object>) step.get("request");
-      DataRequest request = Requests.read(wire, id -> keySet(keys, id));
       try {
+        // The core's own relations go to the built-in kit as the core wrote them: a public request
+        // has no place for them.
+        if (source instanceof KitRun kit && namesTheCores(wire)) {
+          return kit.answerWire(wire, keys, allocator);
+        }
+        DataRequest request = Requests.read(wire, id -> keySet(keys, id));
         return source.answer(request, expected, allocator);
       } catch (NativeError refused) {
         // The core's own error, raised by the source: its refusal by name.
@@ -128,6 +143,30 @@ public final class HostProviders {
     @Override
     public Map<String, Object> failure(Exception failure) {
       return HostProviders.failure(source.failure(failure));
+    }
+
+    /**
+     * Whether a request's JSON is one of the core's own requests (its join path totals) or names a
+     * grouped or masked relation or a derived time, the core's own.
+     */
+    @SuppressWarnings("unchecked")
+    private static boolean namesTheCores(Object wire) {
+      // An immutable set refuses to be asked for null: a nested map names no request.
+      if (wire instanceof Map<?, ?> map
+          && map.get("request") instanceof String kind
+          && CORES_REQUESTS.contains(kind)) {
+        return true;
+      }
+      if (wire instanceof Map<?, ?> map) {
+        if (map.containsKey("group") || map.containsKey("mask") || map.containsKey("derived_time")) {
+          return true;
+        }
+        return map.values().stream().anyMatch(Adapter::namesTheCores);
+      }
+      if (wire instanceof List<?> list) {
+        return list.stream().anyMatch(Adapter::namesTheCores);
+      }
+      return false;
     }
 
     private static ArrowReader keySet(Map<Integer, ArrowReader> keys, int id) {
@@ -343,9 +382,16 @@ public final class HostProviders {
   public static final class Requests {
     private Requests() {}
 
-    /** The request {@code wire} is, each key set it names the reader {@code keys} gives by id. */
+    /**
+     * The request {@code wire} is, each key set it names read from the reader {@code given} gives
+     * by id.
+     */
     @SuppressWarnings("unchecked")
-    public static DataRequest read(Map<String, Object> wire, Function<Integer, ArrowReader> keys) {
+    public static DataRequest read(Map<String, Object> wire, Function<Integer, ArrowReader> given) {
+      // Each attachment read once, every key set naming it reading the same rows.
+      Map<Integer, ArrowReader> held = new HashMap<>();
+      Function<Integer, ArrowReader> keys =
+          id -> held.computeIfAbsent(id, at -> ArrowData.rereadable(given.apply(at)));
       String kind = (String) wire.get("request");
       return switch (kind) {
         case "describe" -> new DataRequest.Describe(
@@ -502,17 +548,18 @@ public final class HostProviders {
     /** The key sets a written request names, each by the id it is given in order, once each. */
     private static final class KeySets {
       private final Map<Integer, ArrowReader> given;
-      private final Map<ArrowReader, Integer> ids = new IdentityHashMap<>();
+      // A key set equals another of the same columns and rows, the same attachment read twice.
+      private final Map<KeySet, Integer> ids = new HashMap<>();
 
       KeySets(Map<Integer, ArrowReader> given) {
         this.given = given;
       }
 
       Map<String, Object> write(KeySet keys) {
-        Integer at = ids.get(keys.reader());
+        Integer at = ids.get(keys);
         if (at == null) {
           at = ids.size() + 1;
-          ids.put(keys.reader(), at);
+          ids.put(keys, at);
           given.put(at, keys.reader());
         }
         Map<String, Object> wire = new LinkedHashMap<>();

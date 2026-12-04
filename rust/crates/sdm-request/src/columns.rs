@@ -4,6 +4,8 @@
 
 //! Associations between labelled context and its target, independent of model inference.
 //! The engine owns eligibility, graph interpretation and cohorts; hosts render rows.
+use sdm_contract::names::is_entity_reference;
+use sdm_contract::names::{INSTANCE_ID, INSTANCE_TABLE};
 use sdm_contract::{
     CoreError, Sentence,
     columns::{ColumnAnalysis, ColumnRow},
@@ -16,7 +18,6 @@ const CATEGORIES: usize = 500;
 const CLASSES: usize = 30;
 const OTHER: &str = "OTHER(*)";
 const NA: &str = "N/A";
-const ENTITY_REF: &str = "__kumo_entity_ref";
 fn invalid(reason: &str) -> CoreError {
     CoreError::new(
         Sentence::InvalidMessage,
@@ -666,7 +667,7 @@ pub fn analyze(payload: &Value) -> Result<ColumnAnalysis, CoreError> {
     }
     let schema = field(payload, "schema")?;
     let context = field(payload, "context")?;
-    let instance = Table::read(field(context, "instance_table")?)?;
+    let instance = Table::read(field(context, INSTANCE_TABLE)?)?;
     let target = text(field(field(task, "target")?, "column_name")?)?;
     let at = instance.at(target)?;
     let kept = instance
@@ -720,7 +721,7 @@ pub fn analyze(payload: &Value) -> Result<ColumnAnalysis, CoreError> {
     };
     if let Some(related) = context.get("related_tables") {
         let hops = crate::gradients::context_hops(schema, context)?;
-        let id = instance.at("instance_id")?;
+        let id = instance.at(INSTANCE_ID)?;
         let mut entities = BTreeMap::new();
         for (e, &r) in kept.iter().enumerate() {
             if entities.insert(key(&instance.rows[r][id])?, e).is_some() {
@@ -752,10 +753,10 @@ pub fn analyze(payload: &Value) -> Result<ColumnAnalysis, CoreError> {
         }
         for (name, value) in members(related)? {
             let table = Table::read(value)?;
-            let id = table.at("instance_id")?;
+            let id = table.at(INSTANCE_ID)?;
             let described = field(field(schema, "related_tables")?, name)?;
             let mut exclusions = excluded.remove(name).unwrap_or_default();
-            exclusions.insert("instance_id".into());
+            exclusions.insert(INSTANCE_ID.into());
             exclusions.extend(listed(described.get("primary_key")));
             let distances = hops
                 .get(name.as_str())
@@ -778,7 +779,7 @@ pub fn analyze(payload: &Value) -> Result<ColumnAnalysis, CoreError> {
             )?;
         }
     } else {
-        let described = field(schema, "instance_table")?;
+        let described = field(schema, INSTANCE_TABLE)?;
         let mut excluded = listed(described.get("primary_key"))
             .into_iter()
             .collect::<BTreeSet<_>>();
@@ -789,7 +790,7 @@ pub fn analyze(payload: &Value) -> Result<ColumnAnalysis, CoreError> {
             .map(|(e, &r)| (r, e, 0))
             .collect::<Vec<_>>();
         analysis.table(
-            "instance_table",
+            INSTANCE_TABLE,
             &instance,
             described,
             &selected,
@@ -967,7 +968,7 @@ pub fn sent(payloads: &[Value]) -> Result<Value, CoreError> {
     let Some(first) = payloads.first() else {
         return Err(invalid("empty analysis request"));
     };
-    let entity_of = |table: &Table<'_>| table.names.iter().position(|c| c.starts_with(ENTITY_REF));
+    let entity_of = |table: &Table<'_>| table.names.iter().position(|c| is_entity_reference(c));
     let first_context = field(first, "context")?;
     if payloads.len() == 1
         || entity_of(&Table::read(field(first_context, "instance_table")?)?).is_none()

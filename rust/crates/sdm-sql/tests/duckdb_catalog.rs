@@ -330,13 +330,13 @@ fn a_scan_and_a_count_of_rows_render() {
         }),
         r#"SELECT COUNT(*) AS "rows" FROM "t" WHERE "k" IS NOT NULL"#
     );
+    // A time range of no bounds writes none.
     let ranged = vec![sdm_contract::data::Filter::TimeRange {
         column: "ts".into(),
         lower: None,
         upper: None,
     }];
-    let err = Sql::new().plan(&scan(ranged, None), &duckdb()).unwrap_err();
-    assert_eq!(err.code, ErrorCode::UnsupportedRequest);
+    assert_eq!(text(&scan(ranged, None)), r#"SELECT "c", "k" FROM "t""#);
 }
 
 /// A table whose name, in any case, is the one the seeds are bound by is

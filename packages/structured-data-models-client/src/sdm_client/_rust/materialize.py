@@ -344,7 +344,7 @@ def gather(
     }
     attachments = {
         1: codec.attachment(held_schema(schema)),
-        2: codec.attachment(query.to_string()),
+        2: codec.attachment(query.question()),
         3: _indices(indices),
         # Values retain their types, including nonfinite numeric tokens in
         # this option attachment only; the core owns their admission.

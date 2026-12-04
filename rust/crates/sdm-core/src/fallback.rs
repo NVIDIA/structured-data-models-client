@@ -14,14 +14,15 @@
 //! (`microsecond_time_bounds`) for `time_bounds`.
 //!
 //! Limits fail loudly by name, never by reading on or cutting short: each
-//! scan asks for one row past what is left of `max_rows`, so no scan moves
-//! more than the limit allows, each page of a scan is held to what is left
-//! of both limits as it arrives, so none is asked for past them, and more
-//! rows than the limit, or more bytes of Arrow data held (the seeds, every
-//! scan and the answer) than `max_bytes`, end the run with `UNSUPPORTED_REQUEST` naming the request,
+//! scan asks for one row past `max_rows`, so no scan moves more than the
+//! limit allows, each page of a scan is held to the row limit and to what
+//! is left of the byte limit as it arrives, so none is asked for past them,
+//! and a scan of more rows than the limit (each table a request reads is
+//! held to it on its own), or more bytes of Arrow data held (the seeds,
+//! every scan and the answer) than `max_bytes`, end the run with `UNSUPPORTED_REQUEST` naming the request,
 //! the rule `fallback_limit`, the `limit` and its `most`. A value the fallback does
-//! not read (a time in a column that is neither a zone-less timestamp nor a
-//! date, a key joined to seeds of another type, a column the row format
+//! not read (a time in a column that is neither a timestamp, a
+//! date nor text the source declares a reading of, a key joined to seeds of another type, a column the row format
 //! does not order) ends the run the same way, rule `fallback`, naming the
 //! `field`, never silently answered otherwise. A provider's failure of a scan is the
 //! request's answer, as the provider's own failure of the request would be.
@@ -37,16 +38,16 @@
 //! the row format's order, shuffled by the registered stream under the
 //! request's seed (RS-1, `numpy.random.default_rng(seed)`), the first `n`
 //! kept, so it is the same rows on every provider holding the same data.
-//! Times are read as the pushdowns' `CAST(column AS TIMESTAMP)` reads them:
-//! a zone-less timestamp at microseconds (a finer unit truncated toward
-//! zero, as DuckDB casts it), a date at its midnight.
+//! Times are read as UTC instants at microseconds: a zone-less timestamp as
+//! it is, one held in a zone as its UTC instant (`zoned-times.md`), a finer
+//! unit truncated toward zero, a date at its midnight.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+    Int64Type, TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
     TimestampSecondType,
 };
 use arrow_array::{
@@ -60,10 +61,11 @@ use arrow_select::concat::concat_batches;
 use arrow_select::take::take;
 use sdm_contract::catalog::CatalogAnswer;
 use sdm_contract::data::{
-    BATCH_COLUMN, DataRequest, DescribePart, ExpectedSchema, FallbackLimits, Filter,
-    MATCHES_COLUMN, ProviderError, Relation, SEED_BATCH, TieBreak, Window, refused, seed_integer,
-    seed_key_columns,
+    BATCH_COLUMN, Bound, DataRequest, DescribePart, ExpectedSchema, FallbackLimits, Filter,
+    FilterKind, MATCHES_COLUMN, OptionalRequest, ProviderError, Relation, SEED_BATCH, SeedBound,
+    TieBreak, Window, refused, seed_integer, seed_key_columns,
 };
+use sdm_contract::types::Unit;
 use sdm_contract::{CoreError, Detail, Scalar, Sentence};
 use sdm_engine::random::{Entropy, default_rng};
 
@@ -83,7 +85,6 @@ pub(crate) async fn answer(
         asker: &asker,
         request: &request,
         limits,
-        rows: 0,
         bytes: 0,
     };
     match answered(&mut held, seeds).await {
@@ -112,7 +113,6 @@ struct Held<'a> {
     asker: &'a Asker,
     request: &'a DataRequest,
     limits: FallbackLimits,
-    rows: u64,
     bytes: u64,
 }
 
@@ -134,12 +134,41 @@ impl Held<'_> {
         filters: Vec<Filter>,
         most: Option<u64>,
     ) -> Result<Scanned, Failed> {
-        let left = self.limits.max_rows.saturating_sub(self.rows);
-        let limit = left.saturating_add(1).min(most.unwrap_or(u64::MAX));
+        // The filters the provider applies go with the scan
+        // ([`applied_by`]); the rest are applied here to the rows read, so
+        // a source is never sent a filter it does not declare.
+        // A time the run derives takes its time range whatever the source
+        // declares: the run applies it to the rows read, bounding them at
+        // the source where it can (`materialize::derived`).
+        let declared = &self.asker.capabilities()?.filters;
+        let derived = self.asker.derives(table);
+        let (sent, kept): (Vec<Filter>, Vec<Filter>) = filters.into_iter().partition(|f| {
+            applied_by(f, declared) || (derived && matches!(f, Filter::TimeRange { .. }))
+        });
+        let mut columns = columns;
+        for filter in &kept {
+            columns.extend(filter.columns().into_iter().map(str::to_owned));
+        }
+        let columns = unique(&columns);
+        let filters = sent;
+        // The row limit holds each scan, a table's rows, on its own: a
+        // request reading several tables (`key_counts` of every table of
+        // a schema) may read each up to the limit. The byte limit holds
+        // everything the request holds at once.
+        let left = self.limits.max_rows;
+        // No limit where neither the row limit nor `most` bounds the scan:
+        // a source is never sent a limit past what it can take (Postgres
+        // refuses a LIMIT past a bigint).
+        let limit = match (left.checked_add(1), most) {
+            (Some(past), Some(most)) => Some(past.min(most)),
+            (past, most) => past.or(most),
+        };
         // Held to what is left of both limits as each page arrives.
         let budget = Budget {
             rows: left,
             bytes: self.limits.max_bytes.saturating_sub(self.bytes),
+            copies: 1,
+            per_row: 0,
             past_rows: over(self.request, "max_rows", self.limits.max_rows),
             past_bytes: over(self.request, "max_bytes", self.limits.max_bytes),
         };
@@ -150,7 +179,7 @@ impl Held<'_> {
                     table: table.clone(),
                     columns,
                     filters,
-                    limit: Some(limit),
+                    limit,
                 },
                 budget,
             )?
@@ -165,8 +194,7 @@ impl Held<'_> {
         };
         let batch = concat_batches(&data.schema, &data.batches)
             .map_err(|_| internal("a scan's pages do not make one batch"))?;
-        self.rows = self.rows.saturating_add(batch.num_rows() as u64);
-        if self.rows > self.limits.max_rows {
+        if batch.num_rows() as u64 > self.limits.max_rows {
             return Err(over(self.request, "max_rows", self.limits.max_rows).into());
         }
         self.hold(&batch)?;
@@ -176,16 +204,41 @@ impl Held<'_> {
         } else {
             batch.schema()
         };
-        Ok(Scanned { batch, received })
+        let mut scanned = Scanned { batch, received };
+        if !kept.is_empty() {
+            let mask = crate::value_filter::may_hold(&scanned.batch, &kept)?;
+            scanned.batch = arrow_select::filter::filter_record_batch(&scanned.batch, &mask.into())
+                .map_err(|_| internal("the fallback's own filters do not apply"))?;
+        }
+        Ok(scanned)
     }
 
     // Only columns compared by the core need compatible collation. Feature
     // text merely projected by lookup/neighbor reads does not.
     fn check_text_order(&self, batch: &RecordBatch) -> Result<(), CoreError> {
+        // A relation the run holds in memory compares its text by its
+        // bytes, as the core made it; so does a table whose time the run
+        // derives, every comparison of its time the core's.
+        if self
+            .request
+            .relations()
+            .iter()
+            .all(|(_, relation)| self.asker.holds(relation) || self.asker.derives(relation))
+        {
+            return Ok(());
+        }
+        let capabilities = self.asker.capabilities()?;
         if matches!(
-            self.asker.capabilities()?.fallback_text_order,
+            capabilities.fallback_text_order,
             Some(sdm_contract::data::FallbackTextOrder::BinaryUtf8)
         ) {
+            return Ok(());
+        }
+        // The fallback compares text by its bytes. Only a source that
+        // compares text itself, in a request it answers, can compare it
+        // otherwise; one answering none leaves every comparison of the run
+        // to the core, so there is no other order to agree with.
+        if !capabilities.optional.iter().copied().any(compares_text) {
             return Ok(());
         }
         let compared: Vec<&str> = match self.request {
@@ -227,7 +280,8 @@ impl Held<'_> {
         }
         for field in batch.schema().fields() {
             if compared.contains(&field.name().as_str()) && holds_text(field.data_type()) {
-                return Err(refused(
+                return Err(not_kept(
+                    Sentence::FallbackTextOrder,
                     self.request,
                     "fallback_text_order",
                     "fallback text comparisons require declared binary UTF-8 equality and ordering",
@@ -235,6 +289,38 @@ impl Held<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The times of `array`, in microseconds, as [`wall_us`] reads them; a
+    /// time held as text read as the run reads one, by the reading the
+    /// source declares (`ProviderCapabilities::text_times`) and the run's
+    /// reader, a blank value holding no time.
+    fn times_us(&self, field: &str, array: &ArrayRef) -> Result<Vec<Option<i64>>, CoreError> {
+        let text = match array.data_type() {
+            DataType::Utf8 => array.as_string::<i32>().iter().collect::<Vec<_>>(),
+            DataType::LargeUtf8 => array.as_string::<i64>().iter().collect(),
+            _ => return wall_us(self.request, field, array),
+        };
+        let reading = self.asker.capabilities()?.text_times;
+        let (Some(reading), Some(reader)) =
+            (reading, self.asker.data().and_then(|d| d.text_reader()))
+        else {
+            return wall_us(self.request, field, array);
+        };
+        let utc = reading == sdm_contract::data::TextTimes::ClientRules;
+        reader
+            .column(&text, utc)
+            .map_err(crate::materialize::text_unread)?
+            .into_iter()
+            .map(|at| {
+                // Truncated toward zero, as a nanosecond timestamp is.
+                at.map(|at| {
+                    at.to_count(TimeUnit::Nanosecond, field)
+                        .map(|ns| ns / 1_000)
+                })
+                .transpose()
+            })
+            .collect()
     }
 
     /// Holds `batch`'s Arrow data against the byte limit.
@@ -364,7 +450,7 @@ async fn answered(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<Arrow
                     .scan(&column.table, vec![column.column.clone()], vec![], None)
                     .await?;
                 let index = scanned.index(&column.column)?;
-                let times = wall_us(request, "columns", scanned.batch.column(index))?;
+                let times = held.times_us("columns", scanned.batch.column(index))?;
                 positions.push(i32::try_from(at).map_err(|_| internal("too many columns"))?);
                 lows.push(times.iter().flatten().min().copied());
                 highs.push(times.iter().flatten().max().copied());
@@ -401,23 +487,12 @@ async fn answered(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<Arrow
                     refused(request, "seed", "a sample's seed is a non-negative integer")
                 })?;
             let projected = unique(columns);
-            // The value filters the provider applies go with the scan; the
-            // rest are applied here, before the draw, so the sample is of
-            // the rows that may meet them all.
-            let declared = &held.asker.capabilities()?.filters;
-            let (sent, kept): (Vec<Filter>, Vec<Filter>) =
-                filters.iter().cloned().partition(|f| f.taken_by(declared));
-            let mut read = projected.clone();
-            for filter in &kept {
-                read.extend(filter.columns().into_iter().map(str::to_owned));
-            }
-            let mut scanned = held.scan(table, unique(&read), sent, None).await?;
-            if !kept.is_empty() {
-                let mask = crate::value_filter::may_hold(&scanned.batch, &kept)?;
-                scanned.batch =
-                    arrow_select::filter::filter_record_batch(&scanned.batch, &mask.into())
-                        .map_err(|_| internal("the fallback's value filters do not apply"))?;
-            }
+            // The filters the provider does not apply are applied by the
+            // scan, before the draw, so the sample is of the rows that may
+            // meet them all.
+            let scanned = held
+                .scan(table, projected.clone(), filters.clone(), None)
+                .await?;
             // A defined ordering of the same data: every projected column,
             // by the row format's order, so equal rows are equal in all.
             let rows = ordered_rows(request, "columns", &scanned.columns(&projected)?)?;
@@ -463,13 +538,34 @@ async fn answered(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<Arrow
             if let Some(TieBreak(terms)) = order {
                 asked.extend(terms.iter().map(|t| t.column.clone()));
             }
-            let scanned = held.scan(table, unique(&asked), vec![], None).await?;
-            let mut pairs = joined(request, &scanned, key, &seeds)?;
+            let mut filters: Vec<Filter> = key_in(held, key, &seeds)?.into_iter().collect();
+            if let Some(window) = window
+                && let Some(range) = time_range(held, table, window, &seeds)?
+            {
+                filters.push(range);
+            }
+            // A table whose time the run derives, of a source answering
+            // `neighbors`: its rows for the seeds' keys asked as such, the
+            // time read on them, and the windows and limits applied here;
+            // else the rows a scan for the keys returns. A built-in SQL
+            // source applies no key filter in a scan, so a scan would read
+            // every entity's rows where the seeds are a few of them.
+            let capabilities = held.asker.capabilities()?;
+            let (scanned, mut pairs) = match held.asker.derived(table) {
+                Some(time) if capabilities.optional.contains(&OptionalRequest::Neighbors) => {
+                    neighbors_of(held, &time, table, key, unique(&asked), &seeds).await?
+                }
+                _ => {
+                    let scanned = held.scan(table, unique(&asked), filters, None).await?;
+                    let pairs = joined(request, &scanned, key, &seeds)?;
+                    (scanned, pairs)
+                }
+            };
             if let Some(window) = window {
-                pairs = within(request, &scanned, &seeds, window, pairs)?;
+                pairs = within(held, &scanned, &seeds, window, pairs)?;
             }
             if let (Some(limit), Some(TieBreak(terms))) = (limit, order) {
-                pairs = first_per_seed(request, &scanned, &seeds, terms, limit, pairs)?;
+                pairs = first_per_seed(held, &scanned, &seeds, terms, limit, pairs)?;
             }
             let mut out = Out::default();
             out.batch(&seeds, &pairs)?;
@@ -487,7 +583,8 @@ async fn answered(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<Arrow
             let seeds = seeds_of(held, seeds)?;
             let mut asked = key.clone();
             asked.extend(columns.iter().cloned());
-            let scanned = held.scan(table, unique(&asked), vec![], None).await?;
+            let filters = key_in(held, key, &seeds)?.into_iter().collect();
+            let scanned = held.scan(table, unique(&asked), filters, None).await?;
             let pairs = joined(request, &scanned, key, &seeds)?;
             // One row per batch holding a match, with the count of matches
             // over the batch, in the order the batches first match.
@@ -538,6 +635,9 @@ async fn answered(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<Arrow
         DataRequest::Describe { .. } | DataRequest::Scan { .. } => {
             Err(internal("a request every provider answers reached the fallback").into())
         }
+        DataRequest::PathTotals { .. } => {
+            Err(internal("a join path read reached the fallback").into())
+        }
     }
 }
 
@@ -572,6 +672,227 @@ async fn first_column(held: &Held<'_>, table: &Relation) -> Result<String, Faile
     }
 }
 
+/// Whether a provider declaring the value filters `declared` applies
+/// `filter` in a scan: a not-null filter always; a key filter where it
+/// declares `in`, and a time range where it declares `compare`, the
+/// conditions they are; a value filter where it declares its kind. A
+/// source of its own written to apply only what it declares, such as a
+/// not-null filter alone, so still reads every scan it is sent.
+fn applied_by(filter: &Filter, declared: &BTreeSet<FilterKind>) -> bool {
+    match filter {
+        Filter::KeyIn { .. } => declared.contains(&FilterKind::In),
+        Filter::TimeRange { .. } => declared.contains(&FilterKind::Compare),
+        other => other.taken_by(declared),
+    }
+}
+
+/// The scan's filter to the rows whose `key` one of `seeds` holds, so a
+/// scan for a few keys returns their rows, not the whole table; none
+/// where the provider does not apply it ([`applied_by`]), which then
+/// scans the whole table. [`joined`] still pairs each row with its seeds.
+/// A key set past the provider's keys per request is asked in parts.
+fn key_in(
+    held: &Held<'_>,
+    key: &[String],
+    seeds: &RecordBatch,
+) -> Result<Option<Filter>, CoreError> {
+    if !held.asker.capabilities()?.filters.contains(&FilterKind::In) {
+        return Ok(None);
+    }
+    let names = seed_key_columns(key.len());
+    let mut fields = Vec::with_capacity(key.len());
+    let mut arrays = Vec::with_capacity(key.len());
+    for (column, name) in key.iter().zip(&names) {
+        let array = seed_column(seeds, name)?;
+        fields.push(Field::new(column, array.data_type().clone(), true));
+        arrays.push(array);
+    }
+    let keys = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
+        .map_err(|_| internal("the seeds' keys do not make one batch"))?;
+    Ok(Some(Filter::KeyIn {
+        columns: key.to_vec(),
+        keys: crate::materialize::key_set(held.asker, keys)?,
+    }))
+}
+
+/// A day, in nanoseconds: how far a scan's time range is widened past the
+/// seeds' bounds, so a date column, or a timestamp the source holds in a
+/// zone, compares on the safe side ([`within`] keeps each seed's rows
+/// exactly).
+const DAY_NS: i64 = 86_400_000_000_000;
+
+/// The scan's filter to the rows whose window column is within the
+/// widest of `seeds`' windows, widened by a day each way; always for a
+/// table whose time the run derives, else none where the
+/// provider does not apply it ([`applied_by`]), where both bounds are
+/// open, or where the column may hold its times as text, which a time
+/// range does not compare: where the source declares a reading of text
+/// times and the column's declared type names no time or date.
+fn time_range(
+    held: &Held<'_>,
+    table: &Relation,
+    window: &Window,
+    seeds: &RecordBatch,
+) -> Result<Option<Filter>, CoreError> {
+    // A time the run derives is a timestamp the run compares itself
+    // (`materialize::derived`).
+    let derived = held.asker.derives(table);
+    if !derived
+        && !held
+            .asker
+            .capabilities()?
+            .filters
+            .contains(&FilterKind::Compare)
+    {
+        return Ok(None);
+    }
+    let timed = window.source_type.as_deref().is_some_and(|declared| {
+        let declared = declared.to_ascii_lowercase();
+        declared.contains("timestamp") || declared.contains("date")
+    });
+    if !derived && held.asker.capabilities()?.text_times.is_some() && !timed {
+        return Ok(None);
+    }
+    let widest = |bound: &Option<SeedBound>, lower: bool| -> Result<Option<i64>, CoreError> {
+        let Some(bound) = bound else { return Ok(None) };
+        let column = seed_column(seeds, &bound.seed_column)?;
+        let DataType::Timestamp(TimeUnit::Nanosecond, None) = column.data_type() else {
+            return Err(internal(
+                "a window bound's seed column is not a timestamp[ns]",
+            ));
+        };
+        let values = column.as_primitive::<TimestampNanosecondType>();
+        Ok(if lower {
+            values
+                .iter()
+                .flatten()
+                .min()
+                .map(|at| at.saturating_sub(DAY_NS))
+        } else {
+            values
+                .iter()
+                .flatten()
+                .max()
+                .map(|at| at.saturating_add(DAY_NS))
+        })
+    };
+    let bound = |at: i64| Bound {
+        value: Scalar::Timestamp {
+            unit: Unit::Ns,
+            zone: None,
+            value: at,
+        },
+        inclusive: true,
+    };
+    let lower = widest(&window.lower, true)?;
+    let upper = widest(&window.upper, false)?;
+    if lower.is_none() && upper.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(Filter::TimeRange {
+        column: window.column.clone(),
+        lower: lower.map(bound),
+        upper: upper.map(bound),
+    }))
+}
+
+/// The rows of `table`, whose time the run derives (`time`), holding a key
+/// of `seeds`, asked of the source as a `neighbors` of no window, limit
+/// or order, `asked` read with the time's own column in place of the
+/// time, and the time read on them; and each seed's rows, as [`joined`]
+/// pairs them, of its own batch. The windows and limits are the caller's
+/// to apply.
+async fn neighbors_of(
+    held: &mut Held<'_>,
+    time: &crate::materialize::derived::DerivedTime,
+    table: &Relation,
+    key: &[String],
+    asked: Vec<String>,
+    seeds: &RecordBatch,
+) -> Result<(Scanned, Vec<(u32, u32)>), Failed> {
+    let mut columns: Vec<String> = asked
+        .into_iter()
+        .filter(|c| c != time.column() && !key.contains(c))
+        .collect();
+    columns.push(time.raw().to_owned());
+    let columns = unique(&columns);
+    let answer = held
+        .asker
+        .fetch(DataRequest::Neighbors {
+            table: table.clone(),
+            key: key.to_vec(),
+            columns,
+            seeds: crate::materialize::key_set(held.asker, seeds.clone())?,
+            window: None,
+            per_seed: None,
+            order: None,
+        })?
+        .await;
+    let data = match answer {
+        Reply::Fetch(FetchResult::Data(data)) => data,
+        Reply::Fetch(FetchResult::Error(error)) => return Err(Failed::Provider(error)),
+        Reply::Fetch(FetchResult::Refused(error)) => return Err(Failed::Core(error)),
+        _ => return Err(internal("a neighbors read is not answered with data").into()),
+    };
+    let batch = concat_batches(&data.schema, &data.batches)
+        .map_err(|_| internal("a neighbors read's pages do not make one batch"))?;
+    held.hold(&batch)?;
+    let batches = crate::materialize::batches(&batch, seeds.num_rows())?;
+    // The answer names each row's seed by its batch; the keys, which the
+    // answer leaves out, are the seed's.
+    let seed_batch = arrow_cast::cast(&seed_column(seeds, SEED_BATCH)?, &DataType::Int64)
+        .map_err(|_| internal("a seed's batch is not an integer"))?;
+    let seed_batch = seed_batch.as_primitive::<Int64Type>();
+    let mut of_batch: BTreeMap<i64, u32> = BTreeMap::new();
+    for row in 0..seeds.num_rows() {
+        if seed_batch.is_valid(row) {
+            of_batch
+                .entry(seed_batch.value(row))
+                .or_insert(position(row));
+        }
+    }
+    let seed_rows: Vec<u32> = batches
+        .iter()
+        .map(|b| {
+            i64::try_from(*b)
+                .ok()
+                .and_then(|b| of_batch.get(&b).copied())
+                .ok_or_else(|| internal("a neighbors row names no seed's batch"))
+        })
+        .collect::<Result<_, _>>()?;
+    let rows = time.derive(held.asker, &batch).await?;
+    let mut fields: Vec<Field> = rows
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.as_ref().clone())
+        .collect();
+    let mut arrays = rows.columns().to_vec();
+    let indices = UInt32Array::from(seed_rows.clone());
+    for (column, name) in key.iter().zip(seed_key_columns(key.len())) {
+        let values = take(seed_column(seeds, &name)?.as_ref(), &indices, None)
+            .map_err(|_| internal("a seed's key could not be taken"))?;
+        fields.push(Field::new(column, values.data_type().clone(), true));
+        arrays.push(values);
+    }
+    let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
+        .map_err(|_| internal("a neighbors read's keys do not align with its rows"))?;
+    // Seed by seed, the answer's order within each, as [`joined`] pairs.
+    let mut pairs: Vec<(u32, u32)> = seed_rows
+        .into_iter()
+        .enumerate()
+        .map(|(row, seed)| (seed, position(row)))
+        .collect();
+    pairs.sort_by_key(|&(seed, _)| seed);
+    Ok((
+        Scanned {
+            received: batch.schema(),
+            batch,
+        },
+        pairs,
+    ))
+}
+
 /// A request's seeds, as one batch, held against the byte limit.
 fn seeds_of(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<RecordBatch, CoreError> {
     let seeds =
@@ -604,16 +925,27 @@ fn joined(
             continue;
         }
         // Integers of two widths, compared as the exact integers they are.
-        let (Some(widened_t), Some(widened_s)) = (integers(t), integers(s)) else {
+        if let (Some(widened_t), Some(widened_s)) = (integers(t), integers(s)) {
+            *t = widened_t;
+            *s = widened_s;
+            continue;
+        }
+        // Numbers of two kinds (a float key to an integer one), compared as
+        // the one key codec writes them, so `3.0` meets `3` and a NaN meets
+        // nothing (`composite-key-fixes.md`, B23).
+        if numeric(t.data_type()) && numeric(s.data_type()) {
+            *t = Arc::new(sdm_engine::fold::key_values(t)?);
+            *s = Arc::new(sdm_engine::fold::key_values(s)?);
+            continue;
+        }
+        {
             return Err(not_kept(
                 Sentence::FallbackSeedTypes,
                 request,
                 "seeds",
-                "the in-memory fallback joins a key only to seeds of its own type, or integers to integers",
+                "the in-memory fallback joins a key only to seeds of its own type, or numbers to numbers",
             ));
-        };
-        *t = widened_t;
-        *s = widened_s;
+        }
     }
     let table: Vec<ArrayRef> = table.iter().map(compared).collect();
     let seed: Vec<ArrayRef> = seed.iter().map(compared).collect();
@@ -636,6 +968,13 @@ fn joined(
         }
     }
     Ok(pairs)
+}
+
+/// Whether `data_type` holds numbers: integers, floats or decimals.
+fn numeric(data_type: &DataType) -> bool {
+    data_type.is_integer()
+        || data_type.is_floating()
+        || matches!(data_type, DataType::Decimal128(..))
 }
 
 /// An integer column (of any width, signed or not, or a decimal of scale
@@ -674,14 +1013,13 @@ fn integers(array: &ArrayRef) -> Option<ArrayRef> {
 /// The pairs whose row's window column, read as a time, is within its
 /// seed's bounds; a null on either side is within none.
 fn within(
-    request: &DataRequest,
+    held: &Held<'_>,
     scanned: &Scanned,
     seeds: &RecordBatch,
     window: &Window,
     pairs: Vec<(u32, u32)>,
 ) -> Result<Vec<(u32, u32)>, CoreError> {
-    let times = wall_us(
-        request,
+    let times = held.times_us(
         "window",
         scanned.batch.column(scanned.index(&window.column)?),
     )?;
@@ -726,13 +1064,14 @@ fn within(
 /// (`order`'s terms over the pair's row, each read as a time where it says
 /// so), the scan's order breaking ties, ordered by batch, then that order.
 fn first_per_seed(
-    request: &DataRequest,
+    held: &Held<'_>,
     scanned: &Scanned,
     seeds: &RecordBatch,
     terms: &[sdm_contract::data::TieTerm],
     limit: u64,
     pairs: Vec<(u32, u32)>,
 ) -> Result<Vec<(u32, u32)>, CoreError> {
+    let request = held.request;
     let seed_at = UInt32Array::from(pairs.iter().map(|&(seed, _)| seed).collect::<Vec<_>>());
     let row_at = UInt32Array::from(pairs.iter().map(|&(_, row)| row).collect::<Vec<_>>());
     let taken = |array: &ArrayRef, at: &UInt32Array| {
@@ -745,7 +1084,7 @@ fn first_per_seed(
     for term in terms {
         let column = scanned.batch.column(scanned.index(&term.column)?);
         let values = if term.as_timestamp {
-            let times = wall_us(request, "order", column)?;
+            let times = held.times_us("order", column)?;
             let times: ArrayRef = Arc::new(TimestampMicrosecondArray::from(times));
             taken(&times, &row_at)?
         } else {
@@ -802,9 +1141,10 @@ fn seed_column(seeds: &RecordBatch, name: &str) -> Result<ArrayRef, CoreError> {
         .ok_or_else(|| internal("the seeds lack a column the request names"))
 }
 
-/// `array`'s values in microseconds, as `CAST(column AS TIMESTAMP)` reads
-/// them: a zone-less timestamp of any unit (a finer one truncated toward
-/// zero) or a date at its midnight; any other type is not read, by name.
+/// `array`'s values in microseconds: a timestamp of any unit (a finer one
+/// truncated toward zero), one held in a zone read as its UTC instant, as
+/// frames and the built-in sources read it (`zoned-times.md`), or a date at
+/// its midnight; any other type is not read, by name.
 fn wall_us(
     request: &DataRequest,
     field: &str,
@@ -825,7 +1165,9 @@ fn wall_us(
             .collect::<Result<Vec<_>, _>>()
     };
     match array.data_type() {
-        DataType::Timestamp(unit, None) => match unit {
+        // Arrow holds a zoned timestamp's UTC instant; the zone only says
+        // how to show it.
+        DataType::Timestamp(unit, _) => match unit {
             TimeUnit::Second => scaled(
                 array.as_primitive::<TimestampSecondType>().iter().collect(),
                 1_000_000,
@@ -866,7 +1208,7 @@ fn wall_us(
             Sentence::FallbackTimeType,
             request,
             field,
-            "the in-memory fallback reads a time only from a zone-less timestamp or a date",
+            "the in-memory fallback reads a time only from a timestamp or a date",
         )),
     }
 }
@@ -993,6 +1335,22 @@ fn not_kept(sentence: Sentence, request: &DataRequest, field: &str, message: &st
         .with_field("field", Detail::text(field))
 }
 
+/// Whether a source answering `request` itself compares text in it, for
+/// equality or order: every optional request but a preview, a count of
+/// rows and the bounds of a time.
+fn compares_text(request: sdm_contract::data::OptionalRequest) -> bool {
+    use sdm_contract::data::OptionalRequest as R;
+    match request {
+        R::Preview | R::CountRows | R::TimeBounds => false,
+        R::KeyCounts
+        | R::ColumnRanges
+        | R::RepeatedKey
+        | R::SampleEntities
+        | R::Neighbors
+        | R::Lookup => true,
+    }
+}
+
 /// The refusal of a column the fallback does not order, naming the
 /// request's `field`.
 fn unordered(request: &DataRequest, field: &str) -> CoreError {
@@ -1059,7 +1417,7 @@ fn equal_rows(request: &DataRequest, field: &str, arrays: &[ArrayRef]) -> Result
 /// as `0.0`, and every NaN as one NaN, as DuckDB and Postgres compare them
 /// (SQLite stores a NaN as null). Arrow's row format orders by the bits,
 /// telling them apart. Any other array is as it is.
-fn compared(array: &ArrayRef) -> ArrayRef {
+pub(crate) fn compared(array: &ArrayRef) -> ArrayRef {
     use arrow_array::types::{Float32Type, Float64Type};
     macro_rules! alike {
         ($t:ty, $f:ty) => {

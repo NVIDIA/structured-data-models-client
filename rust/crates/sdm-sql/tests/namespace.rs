@@ -65,6 +65,9 @@ fn a_postgres_namespace_lists_and_reads_under_its_schema() {
         columns: Vec::new(),
         filter: None,
         found: false,
+        group: None,
+        mask: None,
+        derived_time: None,
         source: vec!["other".into(), "orders".into()],
     };
     assert!(text(&preview(named), &under).contains(r#"FROM "other"."orders""#));

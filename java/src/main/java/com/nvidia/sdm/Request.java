@@ -199,7 +199,7 @@ public final class Request {
       Map<String, Object> operation = Map.of("op", "validate_query", "query", 1, "schema", 2,
           "profile", Map.of("name", "RELATIONAL"));
       try (Host.Finished finished = Host.run(operation,
-          Map.of(1, Host.attachment(query), 2, Host.attachment(schema.queryShape())))) {
+          Map.of(1, Host.attachment(query), 2, Host.attachment(schema.toHeld())))) {
         Results.Validated result = (Results.Validated) Results.expect(finished.result(), "validate_query");
         if (!result.accepted() || result.query() == null) throw Snapshots.invalid("snapshot query is not accepted", null);
         request = new Request(schema, com.nvidia.sdm.internal.MaterializedRequest.restored(state, attachments),
@@ -345,7 +345,7 @@ public final class Request {
       Map<String, Object> operation = Map.of("op", "validate_query", "query", 1, "schema", 2,
           "profile", Map.of("name", "RELATIONAL"));
       try (Host.Finished finished = Host.run(operation,
-          Map.of(1, Host.attachment(text), 2, Host.attachment(schema.queryShape())))) {
+          Map.of(1, Host.attachment(text), 2, Host.attachment(schema.toHeld())))) {
         Results.Validated validated = (Results.Validated) Results.expect(finished.result(), "validate_query");
         if (!validated.accepted() || validated.query() == null)
           throw new StructuredDataException("core produced an invalid request part", "INTERNAL_ERROR", Map.of(), null);
