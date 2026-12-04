@@ -136,7 +136,6 @@ SEQUENCES: dict[str, list[Edit]] = {
     ],
     'refused': [
         lambda s: setattr(s['users'], 'primary_key', 'nope'),
-        lambda s: setattr(s['users'], 'primary_key', 'signup'),
         lambda s: setattr(s['orders'], 'primary_key', []),
         lambda s: setattr(s['orders'], 'primary_key', {'order_id'}),
         lambda s: setattr(s['orders'], 'primary_key', 7),

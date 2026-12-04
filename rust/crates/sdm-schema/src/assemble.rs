@@ -67,8 +67,11 @@ pub(crate) fn can_identify(dtype: Dtype) -> bool {
 /// well, by its data type or by the type it was received as
 /// (`composite-key-fixes.md`, rule 2).
 pub(crate) fn can_identify_part(column: &DescribedColumn, parts: usize) -> bool {
+    // A time of day alone repeats every day, so it names no row; it can
+    // still be one part of a key of several.
+    let time_of_day = matches!(column.received, ColumnType::Time64 { .. });
     can_identify(column.dtype)
-        || matches!(column.dtype, Dtype::Date | Dtype::Time)
+        || (matches!(column.dtype, Dtype::Date | Dtype::Time) && !time_of_day)
         || (parts > 1
             && (matches!(column.dtype, Dtype::Date | Dtype::Time | Dtype::Bool)
                 || matches!(
@@ -1967,6 +1970,15 @@ mod tests {
             assert!(can_identify_part(&part, 2), "{dtype:?}");
             assert!(can_identify_part(&part, 1), "{dtype:?}");
         }
+        // A time of day is a part of a key of several, never a key alone.
+        let clock = column(
+            Dtype::Time,
+            ColumnType::Time64 {
+                unit: sdm_contract::types::Unit::Us,
+            },
+        );
+        assert!(can_identify_part(&clock, 2));
+        assert!(!can_identify_part(&clock, 1));
         let flag = column(Dtype::Bool, ColumnType::Null);
         assert!(can_identify_part(&flag, 2));
         assert!(!can_identify_part(&flag, 1));

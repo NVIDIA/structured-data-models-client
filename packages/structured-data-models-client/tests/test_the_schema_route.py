@@ -827,7 +827,6 @@ def test_keys_and_time_columns_named_are_applied_as_the_old_route_does(
     [
         {'primary_keys': {'nowhere': 'id'}},
         {'primary_keys': {'users': 'nothing'}},
-        {'primary_keys': {'orders': 'ts'}},
         {'time_columns': {'nowhere': 'ts'}},
         {'time_columns': {'orders': 'nothing'}},
         {'time_columns': {'orders': 'price'}},

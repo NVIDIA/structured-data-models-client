@@ -77,11 +77,11 @@ def test_the_time_column_can_also_be_the_primary_key():
     assert built['users'].time_column == 'when'
 
 
-def test_a_timestamp_cannot_be_a_primary_key_at_all():
+def test_a_timestamp_can_be_a_primary_key():
+    """A key of one timestamp column identifies a row (`date-keys.md`)."""
     built = schema()
-    with pytest.raises(StructuredDataError) as error:
-        built['users'].primary_key = 'joined'
-    assert 'cannot identify a row' in str(error.value)
+    built['users'].primary_key = 'joined'
+    assert built['users'].primary_key == 'joined'
 
 
 def test_the_primary_key_can_also_be_the_time_column():

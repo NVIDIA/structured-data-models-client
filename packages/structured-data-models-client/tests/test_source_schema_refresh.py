@@ -183,12 +183,13 @@ EDITABLE_TYPES = {
     'float64': ('key', 'meaning', 'link'),
     'float32': ('key', 'meaning', 'link'),
     'float': ('key', 'meaning', 'link'),
-    'timestamp[s]': ('time',),
-    'timestamp[ms]': ('time',),
-    'timestamp[us]': ('time',),
-    'timestamp[ns]': ('time',),
-    'date': ('time',),
-    'time': ('time',),
+    # A key of one date or timestamp column (`date-keys.md`).
+    'timestamp[s]': ('key', 'time'),
+    'timestamp[ms]': ('key', 'time'),
+    'timestamp[us]': ('key', 'time'),
+    'timestamp[ns]': ('key', 'time'),
+    'date': ('key', 'time'),
+    'time': ('key', 'time'),
     'string': ('key', 'time', 'meaning'),
     'bool': (),  # Cannot construct a Boolean ID column.
     'decimal(9, 2)': ('key', 'time', 'meaning'),
@@ -236,7 +237,8 @@ def test_added_column_edits_follow_declared_dtype_rules(
         table['extra'].stype,
         len(schema.relationships),
     ) == {
-        'key': ('extra', 'ts', 'ID', 1),
+        # A date or timestamp key keeps meaning a time (`date-keys.md`).
+        'key': ('extra', 'ts', 'ID' if initial == 'ID' else 'timestamp', 1),
         'time': ('order_id', 'extra', timed, 1),
         'meaning': ('order_id', 'ts', 'categorical', 1),
         'link': ('order_id', 'ts', 'ID', 2),
