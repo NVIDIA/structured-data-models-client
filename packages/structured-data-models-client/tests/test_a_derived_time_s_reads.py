@@ -193,21 +193,26 @@ def test_duckdb_computes_a_derived_time_itself(time: str) -> None:
             "SELECT message FROM duckdb_logs WHERE type = 'QueryLog'"
         ).fetchall()
     ]
+    # DuckDB 1.x logs each statement as it renders it back, its plain
+    # identifiers unquoted; 2.x logs the text it was given. Either is read.
+    computed = re.compile(r'"?__kumo_d0"?\.\*')
     # The time is a column DuckDB computes as it reads `orders`, as a
     # timestamp of the table's own would be read: the labels' totals are
     # summed along the path by DuckDB, never from rows read here.
-    assert any('"__kumo_d0".*' in sql for sql in logged)
-    assert any('"__kumo_d0".*' in sql and 'GROUP BY' in sql for sql in logged)
+    assert any(computed.search(sql) for sql in logged)
+    assert any(computed.search(sql) and 'GROUP BY' in sql for sql in logged)
     # A read of `orders` with no condition asks one column at most (its
     # time's, for the table's time bounds): every other read is by key.
     whole = [
         sql
-        for (sql,) in connection.execute(
-            "SELECT message FROM duckdb_logs WHERE type = 'QueryLog'"
-        ).fetchall()
-        if re.search(r'FROM "orders"\s*$', sql.strip().rstrip(';'))
+        for sql in logged
+        if re.search(r'FROM "?orders"?\s*$', sql.strip().rstrip(';'))
     ]
-    assert all(sql.count('"') <= 4 for sql in whole), whole
+    columns = ('order_id', 'user_id', 'at', 'amount', 'item', 'date_id')
+    assert all(
+        sum(bool(re.search(rf'\b{c}\b', sql)) for c in columns) <= 1
+        for sql in whole
+    ), whole
 
 
 @pytest.mark.parametrize('time', ['date_id', 'date_id.date'])
