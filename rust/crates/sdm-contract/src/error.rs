@@ -1119,6 +1119,7 @@ sentences! {
     RouteChosenMany = "route_chosen_many", W::RouteChosen;
     RouteSharedParent = "route_shared_parent", W::RouteChosen;
     RouteSharedParentMany = "route_shared_parent_many", W::RouteChosen;
+    RouteSharedParentChosen = "route_shared_parent_chosen", W::RouteChosen;
     RouteBothWays = "route_both_ways", W::RouteChosen;
     RouteChosenSameLastLink = "route_chosen_same_last_link", W::RouteChosen;
     RouteChosenSameLastLinkMany = "route_chosen_same_last_link_many", W::RouteChosen;

@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/88",
+  "$id": "sdm-contract/89",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -598,7 +598,7 @@
           "$ref": "#/$defs/DirectLayoutInput"
         },
         "ValidateQuery.query": {
-          "type": "string"
+          "$ref": "#/$defs/Question"
         },
         "ValidateQuery.schema": {
           "$ref": "#/$defs/HeldSchema"
@@ -625,7 +625,7 @@
           "$ref": "#/$defs/HeldSchema"
         },
         "Materialize.query": {
-          "type": "string"
+          "$ref": "#/$defs/Question"
         },
         "Materialize.values": {
           "$ref": "#/$defs/CallValues"
@@ -643,13 +643,13 @@
           "$ref": "#/$defs/StatePayload"
         },
         "RequestState.query": {
-          "type": "string"
+          "$ref": "#/$defs/Question"
         },
         "ForecastStep.payload": {
           "$ref": "#/$defs/StatePayload"
         },
         "ForecastStep.query": {
-          "type": "string"
+          "$ref": "#/$defs/Question"
         },
         "RequestBatch.payload": {
           "$ref": "#/$defs/StatePayload"
@@ -658,13 +658,13 @@
           "$ref": "#/$defs/StatePayload"
         },
         "RankingPart.query": {
-          "type": "string"
+          "$ref": "#/$defs/Question"
         },
         "HeldRequest.payload": {
           "$ref": "#/$defs/StatePayload"
         },
         "HeldRequest.query": {
-          "type": "string"
+          "$ref": "#/$defs/Question"
         },
         "HeldCall.payload": {
           "$ref": "#/$defs/StatePayload"
@@ -673,7 +673,7 @@
           "$ref": "#/$defs/StatePayload"
         },
         "HeldPart.query": {
-          "type": "string"
+          "$ref": "#/$defs/Question"
         },
         "HeldRanking.candidates": {
           "type": "array",
@@ -8316,7 +8316,7 @@
       "type": "object",
       "properties": {
         "query": {
-          "type": "string"
+          "$ref": "#/$defs/Question"
         },
         "size": {
           "type": "integer",
@@ -8362,6 +8362,32 @@
         "query",
         "size",
         "max_iterations"
+      ]
+    },
+    "Question": {
+      "description": "How a [`Question`] is written: its text alone, or its text and `via`.",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "via": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "default": []
+            }
+          },
+          "required": [
+            "text"
+          ]
+        }
       ]
     },
     "Seed": {
@@ -8476,7 +8502,7 @@
       "type": "object",
       "properties": {
         "query": {
-          "type": "string"
+          "$ref": "#/$defs/Question"
         },
         "candidates": {
           "type": [
@@ -13591,7 +13617,7 @@
           "type": "object",
           "properties": {
             "query": {
-              "description": "The query text: a bytes attachment of a JSON string.",
+              "description": "The query: a bytes attachment of a JSON [`crate::question::Question`],\nits text alone where it gives no `via`.",
               "$ref": "#/$defs/AttachmentId"
             },
             "schema": {
@@ -14954,7 +14980,7 @@
               "$ref": "#/$defs/AttachmentId"
             },
             "query": {
-              "description": "The query text: a bytes attachment of a JSON string.",
+              "description": "The query: a bytes attachment of a JSON [`crate::question::Question`],\nits text alone where it gives no `via`.",
               "$ref": "#/$defs/AttachmentId"
             },
             "indices": {
@@ -15741,7 +15767,7 @@
           "$ref": "#/$defs/AttachmentId"
         },
         "query": {
-          "description": "The query text: a bytes attachment of a JSON string.",
+          "description": "The query: a bytes attachment of a JSON [`crate::question::Question`],\nits text alone where it gives no `via`.",
           "$ref": "#/$defs/AttachmentId"
         },
         "forecast": {
@@ -15898,7 +15924,7 @@
           "$ref": "#/$defs/AttachmentId"
         },
         "query": {
-          "description": "This question's text: a bytes attachment of a JSON string.",
+          "description": "This question: a bytes attachment of a JSON\n[`crate::question::Question`].",
           "$ref": "#/$defs/AttachmentId"
         },
         "request_id": {
@@ -15926,7 +15952,7 @@
           "$ref": "#/$defs/AttachmentId"
         },
         "query": {
-          "description": "The first call's question's text: a bytes attachment of a JSON\nstring.",
+          "description": "The first call's question: a bytes attachment of a JSON\n[`crate::question::Question`].",
           "$ref": "#/$defs/AttachmentId"
         },
         "batches": {
@@ -15995,7 +16021,7 @@
           "$ref": "#/$defs/AttachmentId"
         },
         "query": {
-          "description": "This part's question's text: a bytes attachment of a JSON string.",
+          "description": "This part's question: a bytes attachment of a JSON\n[`crate::question::Question`].",
           "$ref": "#/$defs/AttachmentId"
         },
         "request_id": {
@@ -16850,6 +16876,7 @@
         "route_chosen_many",
         "route_shared_parent",
         "route_shared_parent_many",
+        "route_shared_parent_chosen",
         "route_both_ways",
         "route_chosen_same_last_link",
         "route_chosen_same_last_link_many",

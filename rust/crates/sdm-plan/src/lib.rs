@@ -22,14 +22,14 @@ mod search;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use sdm_contract::graph::SchemaGraph;
+use sdm_contract::graph::{GraphLink, SchemaGraph};
 use sdm_contract::ops::ColumnRef;
 use sdm_contract::plan::{
     Choice, EntityPlan, Followed, JoinPath, Plan, QueryTable, Reference, Use,
 };
-use sdm_contract::{CoreError, CoreWarning, Detail, Sentence};
+use sdm_contract::{CoreError, CoreWarning, Detail, Sentence, names};
 
-pub use choose::{choose, counts_needed, reference_warnings};
+pub use choose::{choose, choose_references, reach_needed};
 pub use hops::{End, Hop, hops};
 pub use search::MOST_LINKS;
 
@@ -46,13 +46,34 @@ pub struct Planner {
     values: BTreeSet<String>,
     view: search::View,
     named: Option<search::Link>,
+    /// The links the query's `via` names, each as written and, where it
+    /// names a link of the graph, that link (`path-choice.md`).
+    via: Vec<(String, Option<GraphLink>)>,
+    /// What the routes found made of `via`.
+    via_seen: RefCell<ViaSeen>,
     routes: RefCell<Found>,
+}
+
+/// What the routes of one query made of its `via`: the links used, the
+/// links two of which no single route uses together, and every link column
+/// some route of the query passes, which a refusal lists.
+#[derive(Default)]
+struct ViaSeen {
+    used: BTreeSet<usize>,
+    apart: Option<Vec<usize>>,
+    usable: BTreeSet<String>,
 }
 
 impl Planner {
     /// The plan of a query predicting for each `entity` over `graph`,
-    /// folded so every link is of one column (`composite-keys.md`).
-    pub fn new(graph: &SchemaGraph, entity: &ColumnRef) -> Result<Planner, CoreError> {
+    /// folded so every link is of one column (`composite-keys.md`), whose
+    /// paths must use the links `via` names, each `table.column`, where a
+    /// path of the query can (`path-choice.md`).
+    pub fn new(
+        graph: &SchemaGraph,
+        entity: &ColumnRef,
+        via: &[String],
+    ) -> Result<Planner, CoreError> {
         if graph.links.iter().any(|l| l.single().is_none()) {
             return Err(CoreError::new(
                 Sentence::Internal,
@@ -98,8 +119,26 @@ impl Planner {
             }),
             _ => None,
         };
+        let via = via
+            .iter()
+            .map(|written| {
+                let link = written.split_once('.').and_then(|(table, column)| {
+                    resolved
+                        .graph
+                        .links
+                        .iter()
+                        .find(|l| {
+                            l.child == table && l.single().is_some_and(|(child, _)| child == column)
+                        })
+                        .cloned()
+                });
+                (written.clone(), link)
+            })
+            .collect();
         Ok(Planner {
             entity: resolved.entity,
+            via,
+            via_seen: RefCell::new(ViaSeen::default()),
             view: search::View::new(keys, links, values.clone()),
             graph: resolved.graph,
             tables: resolved.tables,
@@ -141,11 +180,101 @@ impl Planner {
         if let Some(found) = self.routes.borrow().get(&key) {
             return found.clone();
         }
-        let (paths, followed) = self.view.entity_routes(self.named.as_ref(), start, goal);
+        let (paths, followed) = self
+            .via_routes(start, goal)
+            .unwrap_or_else(|| self.view.entity_routes(self.named.as_ref(), start, goal));
         self.routes
             .borrow_mut()
             .insert(key, (paths.clone(), followed));
         (paths, followed)
+    }
+
+    /// The routes from `start` to `goal` that use every link of `via` some
+    /// route between them can use, of the first kind among them; none
+    /// where `via` names no such link, or where no one route uses them
+    /// all, which [`Planner::via_refusal`] then says.
+    fn via_routes(&self, start: &str, goal: &str) -> Option<(Vec<JoinPath>, Followed)> {
+        if self.via.is_empty() {
+            return None;
+        }
+        let all = self.view.all_routes(start, goal);
+        let uses = |path: &JoinPath, link: &GraphLink| path.steps.iter().any(|s| s.link == *link);
+        let mut seen = self.via_seen.borrow_mut();
+        for path in &all {
+            for link in path.links() {
+                seen.usable.insert(names::shown(&format!(
+                    "{}.{}",
+                    link.child,
+                    link.child_columns.join(", ")
+                )));
+            }
+        }
+        let applicable: Vec<usize> = self
+            .via
+            .iter()
+            .enumerate()
+            .filter_map(|(at, (_, link))| {
+                let link = link.as_ref()?;
+                all.iter().any(|p| uses(p, link)).then_some(at)
+            })
+            .collect();
+        if applicable.is_empty() {
+            return None;
+        }
+        let kept: Vec<JoinPath> = all
+            .iter()
+            .filter(|p| {
+                applicable
+                    .iter()
+                    .all(|&at| self.via[at].1.as_ref().is_some_and(|l| uses(p, l)))
+            })
+            .cloned()
+            .collect();
+        if kept.is_empty() {
+            seen.apart.get_or_insert(applicable);
+            return None;
+        }
+        seen.used.extend(applicable);
+        Some((order::first_kind(kept), Followed::Unnamed))
+    }
+
+    /// Why the query's `via` cannot be used, once its routes are found: a
+    /// column that is no link, a link no route of the query uses, or links
+    /// no single route uses together; and the link columns its routes use.
+    /// None where every link of `via` was used.
+    pub fn via_refusal(&self) -> Option<String> {
+        let seen = self.via_seen.borrow();
+        let quoted = |at: &usize| format!("'{}'", self.via[*at].0);
+        let mut why = Vec::new();
+        for (at, (written, link)) in self.via.iter().enumerate() {
+            if link.is_none() {
+                why.push(format!("'{written}' is not a link column"));
+            } else if !seen.used.contains(&at)
+                && seen.apart.as_ref().is_none_or(|a| !a.contains(&at))
+            {
+                why.push(format!("no route of this query uses the link '{written}'"));
+            }
+        }
+        if let Some(apart) = &seen.apart {
+            let named: Vec<String> = apart.iter().map(quoted).collect();
+            why.push(format!(
+                "no single route uses the links {} together",
+                named.join(" and ")
+            ));
+        }
+        if why.is_empty() {
+            return None;
+        }
+        let usable: Vec<String> = seen.usable.iter().map(|l| format!("'{l}'")).collect();
+        let listed = if usable.is_empty() {
+            "none".to_owned()
+        } else {
+            usable.join(", ")
+        };
+        Some(format!(
+            "via cannot be used: {}. Link columns the routes of this query use: {listed}.",
+            why.join("; ")
+        ))
     }
 
     /// The path an aggregation of `start` follows to `goal` where the data

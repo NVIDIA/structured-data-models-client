@@ -72,7 +72,7 @@ pub struct MaterializeFrames {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FrameCall {
-    pub query: String,
+    pub query: crate::question::Question,
     pub candidates: Option<Vec<GivenCandidate>>,
     pub anchor_time: Option<Scalar>,
     pub seed: Option<Seed>,

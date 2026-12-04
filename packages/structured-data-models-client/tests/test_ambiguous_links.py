@@ -235,6 +235,7 @@ def test_naming_a_link_predicts_for_the_table_it_points_at(column):
 # --- leaving the link open: a fixed pick and a warning ---------------------
 
 ALPHABETICAL = 'since its link columns come first in alphabetical order'
+REACH = "since more of the counted table's rows reach a row of the other"
 
 
 def route(column: str) -> str:
@@ -247,16 +248,16 @@ def assert_one_route_warning(
     assert len(caught) == 1, caught
     text = caught[0]
     assert f'the labels follow {chosen}, {rule}' in text, text
-    listed = text.split('Routes found: ')[1].split('. To choose')[0]
+    listed = text.split('Routes found: ')[1].split('. To follow another')[0]
     assert listed == '; '.join(found), text
-    assert 'FOR EACH <table>.<link column>' in text, text
+    assert 'give the query via: via=[' in text, text
     assert 'such as FOR EACH orders.' in text, text
 
 
 @pytest.mark.parametrize('order', ['as written', 'reversed'])
 def test_leaving_the_link_open_follows_one_by_the_tie_rules_and_warns(order):
-    """Neither link is named as the key it points to, and ship-to misses one
-    order in 32, under ten points: bill-to comes first by name."""
+    """Ship-to misses one order in 32, so bill-to reaches more orders and is
+    followed (`path-choice.md`)."""
     relationships = TWO_LINKS if order == 'as written' else TWO_LINKS[::-1]
     labels, caught = labels_and_warnings(
         count_for_each('addresses.address_id'), relationships
@@ -264,7 +265,7 @@ def test_leaving_the_link_open_follows_one_by_the_tie_rules_and_warns(order):
     assert_every_address_at_the_anchor(labels)
     assert labels.label.tolist() == expected(labels, BILL_TO)
     assert_one_route_warning(
-        caught, route(BILL_TO), ALPHABETICAL, [route(BILL_TO), route(SHIP_TO)]
+        caught, route(BILL_TO), REACH, [route(BILL_TO), route(SHIP_TO)]
     )
 
 

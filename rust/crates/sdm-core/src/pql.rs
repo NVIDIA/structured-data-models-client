@@ -36,6 +36,7 @@ use sdm_contract::pql::{
     Aggregation, CheckedQuery, ConditionOp, EntityClause, LogicalOp, NamedLink, NodeKind, NodeType,
     PqlLiteral, PqlNode, ProblemType, QueryMode, TimeUnit, ValueEntity, Window,
 };
+use sdm_contract::question::Question;
 use sdm_contract::{
     CoreError, CoreWarning, Detail, HostFacts, Scalar, Sentence, Unit, WarningCode,
 };
@@ -150,13 +151,13 @@ impl Validation {
 /// deep as the parser takes is answered and freed on a caller's thread of
 /// any size.
 pub fn validate(
-    query: &str,
+    query: impl Into<Question>,
     schema: &SchemaGraph,
     profile: &Profile,
     facts: &HostFacts,
     zones: &dyn Zones,
 ) -> Result<(QueryValidation, Vec<CoreWarning>), CoreError> {
-    let (validation, warnings) = validate_warned(query, schema, profile, facts, zones);
+    let (validation, warnings) = validate_warned(query.into(), schema, profile, facts, zones);
     validation.map(|validation| (validation, warnings))
 }
 
@@ -166,7 +167,7 @@ pub fn validate(
 /// the literals read before the error keep their warnings, as the
 /// reference's reader gives each as it reads it (carried row U1).
 pub fn validate_warned(
-    query: &str,
+    query: impl Into<Question>,
     schema: &SchemaGraph,
     profile: &Profile,
     facts: &HostFacts,
@@ -176,7 +177,8 @@ pub fn validate_warned(
     // the schema (`composite-keys.md`).
     let schema = &sdm_schema::graph::folded(schema);
     on_adapter_stack(|| {
-        let resolved = resolve_here(query, schema, profile, facts, zones);
+        let query = query.into();
+        let resolved = resolve_here(&query, schema, profile, facts, zones);
         match resolved {
             Ok(validation) => (Ok(validation.to_result(schema)), validation.warnings),
             Err(Halted { error, warnings }) => (Err(*error), warnings),
@@ -238,23 +240,26 @@ pub fn on_adapter_stack<R>(f: impl FnOnce() -> R) -> R {
 /// drops it: a caller holding a deep one drops it on the adapter's stack
 /// too, as [`validate`] does.
 pub fn resolve(
-    query: &str,
+    query: impl Into<Question>,
     schema: &SchemaGraph,
     profile: &Profile,
     facts: &HostFacts,
     zones: &dyn Zones,
 ) -> Result<Validation, CoreError> {
     let schema = &sdm_schema::graph::folded(schema);
-    on_adapter_stack(|| resolve_here(query, schema, profile, facts, zones).map_err(|h| *h.error))
+    let query = query.into();
+    on_adapter_stack(|| resolve_here(&query, schema, profile, facts, zones).map_err(|h| *h.error))
 }
 
 fn resolve_here(
-    query: &str,
+    query: &Question,
     schema: &SchemaGraph,
     profile: &Profile,
     facts: &HostFacts,
     zones: &dyn Zones,
 ) -> Result<Validation, Halted> {
+    let via = &query.via;
+    let query = query.text.as_str();
     // Resolve the current year up front; propagate a zone or clock error
     // only if a literal needs a two-digit year placed.
     let year = local_year(facts, zones);
@@ -300,7 +305,7 @@ fn resolve_here(
     // What the entity names, and the tables of a column's values joined
     // into the schema, worked out once before the query is resolved.
     let entity = parsed.query.entity_column();
-    let planner = sdm_plan::Planner::new(schema, &column_ref(&entity)).map_err(halted)?;
+    let planner = sdm_plan::Planner::new(schema, &column_ref(&entity), via).map_err(halted)?;
     let joined = joined_definition(&planner).map_err(halted)?;
     let routes = PlannedRoutes {
         planner: &planner,
@@ -397,6 +402,21 @@ fn resolve_here(
         }
     }
     let plan = planner.plan(&aggregated, &references);
+    // A `via` no path of the query can use is refused before any row is
+    // read (`path-choice.md`).
+    if let Some(message) = planner.via_refusal() {
+        found.insert(
+            0,
+            PqlDiagnostic {
+                code: parser::codes::VIA_NOT_USABLE.to_owned(),
+                message,
+                severity: Severity::Error,
+                span: None,
+                remedy: None,
+            },
+        );
+        return Ok(Validation::refused(found, warnings));
+    }
     let refusals = check_capabilities(&features(&query, Some(&plan), schema), profile);
     if refusals.is_empty() {
         // A query rewritten onto a table of a column's values is written

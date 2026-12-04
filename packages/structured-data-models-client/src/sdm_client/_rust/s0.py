@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from sdm_client._rust import errors, results
@@ -36,7 +37,7 @@ def _profile(profile: str) -> dict[str, Any]:
 
 
 def validate(
-    text: str, schema: dict[str, Any], profile: str
+    text: str, schema: dict[str, Any], profile: str, via: Sequence[str] = ()
 ) -> tuple[bool, list[str], list[dict[str, Any]], QueryFacts | None, str]:
     """Return validity, diagnostics, deferred warnings, resolved query facts,
     and the core's remedy of a refusal in this client's words (`` <words>``,
@@ -53,7 +54,7 @@ def validate(
         'profile': _profile(profile),
     }
     attachments = {
-        1: codec.attachment(text),
+        1: codec.attachment(codec.question(text, via)),
         2: codec.attachment(schema),
     }
     kept: list[dict[str, Any]] = []

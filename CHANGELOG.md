@@ -9,6 +9,14 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- **When two tables are joined by more than one path, the query follows the one most rows follow, and `via` picks another.**
+  An aggregation used to pick the path whose link columns were most filled in, by a margin of 10 points, and a column read on another table the first path by name, so the target and a filter could follow different paths, and keys naming no row counted as reaching one.
+  Now, among the paths of the first kind with the fewest links, the run follows the one along which the most rows of the counted table reach a row of the other, counted on the rows themselves with requests every source answers; equal counts fall to the first by name.
+  One path serves the target and every filter on the same two tables.
+  The warning names the path taken, every path found, and the `via` that picks each other one.
+  `PredictiveQuery(text, schema, via=['promotions.product_id'])` in Python, and `PredictiveQuery.parse(text).via(List.of("promotions.product_id"))` in Java, name the link columns the paths must use; the PQL text is unchanged.
+  A `via` that is not a link, that no path of the query uses, or whose links no one path uses together, is refused as `PQL_VIA_NOT_USABLE` before any row is read, naming the link columns the query's paths use.
+  Contract 89 carries `via` with the query, and adds the warning `route_shared_parent_chosen`.
 - **A built-in SQL source computes a time read through a link or from `YYYYMMDD` numbers itself.**
   DuckDB, Postgres, Snowflake and Databricks now read such a time as one more column of the table, the date its number names or the column its links lead to, joined in the source's own SQL, so a label's totals and windows are summed by the source as for a timestamp column of the table's own; the client no longer computes the time on the rows it reads there.
   On 5 million orders in DuckDB, 10,000 context examples took 13 s timed by `YYYYMMDD` numbers or through a link, and now take about 6.5 s, as a timestamp column does.

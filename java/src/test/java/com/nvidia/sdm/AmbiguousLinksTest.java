@@ -317,6 +317,7 @@ class AmbiguousLinksTest {
   // --- leaving the link open: a fixed pick and a warning ------------------------------------------
 
   static final String ALPHABETICAL = "since its link columns come first in alphabetical order";
+  static final String REACH = "since more of the counted table's rows reach a row of the other";
 
   static String route(String column) {
     return "orders -> addresses (orders." + column + ")";
@@ -326,8 +327,8 @@ class AmbiguousLinksTest {
     assertEquals(1, said.size(), said::toString);
     String text = said.get(0);
     assertTrue(text.contains("the labels follow " + chosen + ", " + rule), text);
-    assertTrue(text.contains("Routes found: " + String.join("; ", found) + ". To choose"), text);
-    assertTrue(text.contains("FOR EACH <table>.<link column>"), text);
+    assertTrue(text.contains("Routes found: " + String.join("; ", found) + ". To follow another"), text);
+    assertTrue(text.contains("give the query via: via=["), text);
     assertTrue(text.contains("such as FOR EACH orders."), text);
   }
 
@@ -339,7 +340,8 @@ class AmbiguousLinksTest {
       var got = said(countForEach("addresses.address_id"), order);
       assertEveryAddressAtTheAnchor(got.labels());
       assertEquals(expected(got.labels(), BILL_TO), values(got.labels()));
-      assertOneRouteWarning(got.warnings(), route(BILL_TO), ALPHABETICAL, List.of(route(BILL_TO), route(SHIP_TO)));
+      // Ship-to misses the last order, so bill-to reaches more (`path-choice.md`).
+      assertOneRouteWarning(got.warnings(), route(BILL_TO), REACH, List.of(route(BILL_TO), route(SHIP_TO)));
     }
   }
 

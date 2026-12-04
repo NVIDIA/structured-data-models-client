@@ -472,7 +472,8 @@ pub struct CheckColumn {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ValidateQuery {
-    /// The query text: a bytes attachment of a JSON string.
+    /// The query: a bytes attachment of a JSON [`crate::question::Question`],
+    /// its text alone where it gives no `via`.
     pub query: AttachmentId,
     /// A bytes attachment of a [`HeldSchema`] as JSON: the schema the
     /// host holds, as it sends `materialize` and `edit_schema`, which the
@@ -1299,7 +1300,8 @@ pub struct Materialize {
     /// A bytes attachment of a [`HeldSchema`] as JSON: the schema to
     /// sample, as the host holds it (contract v28).
     pub schema: AttachmentId,
-    /// The query text: a bytes attachment of a JSON string.
+    /// The query: a bytes attachment of a JSON [`crate::question::Question`],
+    /// its text alone where it gives no `via`.
     pub query: AttachmentId,
     /// The entities to predict for: an Arrow attachment of one column.
     pub indices: Option<AttachmentId>,
@@ -1664,7 +1666,8 @@ pub struct RequestState {
     /// A bytes attachment of the request's payload as JSON, as
     /// `materialize` wrote it or as the host holds it since.
     pub payload: AttachmentId,
-    /// The query text: a bytes attachment of a JSON string.
+    /// The query: a bytes attachment of a JSON [`crate::question::Question`],
+    /// its text alone where it gives no `via`.
     pub query: AttachmentId,
     /// A forecast (`FORECAST n TIMEFRAMES`), which the core asks as one
     /// regression per step, the window moved a span along at each (
@@ -1728,7 +1731,8 @@ pub struct RankingPart {
     /// A bytes attachment of this question's payload as JSON, as
     /// [`RequestState::payload`].
     pub payload: AttachmentId,
-    /// This question's text: a bytes attachment of a JSON string.
+    /// This question: a bytes attachment of a JSON
+    /// [`crate::question::Question`].
     pub query: AttachmentId,
     /// The id this question's call carries, as [`ForecastStep::request_id`];
     /// `materialize` writes none, and `predict` refuses a later candidate's
@@ -1787,8 +1791,8 @@ pub struct HeldRequest {
     /// request holds it: the request's own, a forecast's first step's, or a
     /// ranking's first question's.
     pub payload: AttachmentId,
-    /// The first call's question's text: a bytes attachment of a JSON
-    /// string.
+    /// The first call's question: a bytes attachment of a JSON
+    /// [`crate::question::Question`].
     pub query: AttachmentId,
     /// The later calls of a request asked in several, in order, as
     /// [`RequestState::batches`]. Absent for a request of one call.
@@ -1822,7 +1826,8 @@ pub struct HeldCall {
 pub struct HeldPart {
     /// A bytes attachment of this part's payload as JSON.
     pub payload: AttachmentId,
-    /// This part's question's text: a bytes attachment of a JSON string.
+    /// This part's question: a bytes attachment of a JSON
+    /// [`crate::question::Question`].
     pub query: AttachmentId,
     /// The id this part's call carries, as [`ForecastStep::request_id`].
     pub request_id: String,
@@ -2214,7 +2219,7 @@ pub struct Attachments {
     pub layoutdirect_input: crate::direct::DirectLayoutInput,
 
     #[schemars(rename = "ValidateQuery.query")]
-    pub validate_query_query: String,
+    pub validate_query_query: crate::question::Question,
     #[schemars(rename = "ValidateQuery.schema")]
     pub validate_query_schema: HeldSchema,
     #[schemars(rename = "DescribeSource.source")]
@@ -2232,7 +2237,7 @@ pub struct Attachments {
     #[schemars(rename = "Materialize.schema")]
     pub materialize_schema: HeldSchema,
     #[schemars(rename = "Materialize.query")]
-    pub materialize_query: String,
+    pub materialize_query: crate::question::Question,
     #[schemars(rename = "Materialize.values")]
     pub materialize_values: CallValues,
     #[schemars(rename = "Materialize.candidates")]
@@ -2242,27 +2247,27 @@ pub struct Attachments {
     #[schemars(rename = "RequestState.payload")]
     pub request_state_payload: StatePayload,
     #[schemars(rename = "RequestState.query")]
-    pub request_state_query: String,
+    pub request_state_query: crate::question::Question,
     #[schemars(rename = "ForecastStep.payload")]
     pub forecast_step_payload: StatePayload,
     #[schemars(rename = "ForecastStep.query")]
-    pub forecast_step_query: String,
+    pub forecast_step_query: crate::question::Question,
     #[schemars(rename = "RequestBatch.payload")]
     pub request_batch_payload: StatePayload,
     #[schemars(rename = "RankingPart.payload")]
     pub ranking_part_payload: StatePayload,
     #[schemars(rename = "RankingPart.query")]
-    pub ranking_part_query: String,
+    pub ranking_part_query: crate::question::Question,
     #[schemars(rename = "HeldRequest.payload")]
     pub held_request_payload: StatePayload,
     #[schemars(rename = "HeldRequest.query")]
-    pub held_request_query: String,
+    pub held_request_query: crate::question::Question,
     #[schemars(rename = "HeldCall.payload")]
     pub held_call_payload: StatePayload,
     #[schemars(rename = "HeldPart.payload")]
     pub held_part_payload: StatePayload,
     #[schemars(rename = "HeldPart.query")]
-    pub held_part_query: String,
+    pub held_part_query: crate::question::Question,
     #[schemars(rename = "HeldRanking.candidates")]
     pub held_ranking_candidates: Vec<GivenCandidate>,
     #[schemars(rename = "Predicted.metadata")]

@@ -2,18 +2,18 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Which path an aggregation follows when its table reaches the other by
-//! more than one, chosen by the rules of [`crate::order`] in order until
-//! one is left: fewest links; coverage (OWNER DECISION D1); fewest role
-//! links; the first by its link columns, as text.
+//! Which path an aggregation, or a column read on another table, follows
+//! when its table reaches the other by more than one, chosen by the rules
+//! of [`crate::order`] in order until one is left: the first kind; fewest
+//! links; the most rows reaching the other table (reach, OWNER DECISION
+//! D1); the first by its link columns, as text.
 //!
-//! The planner orders the paths by rules 1, 3 and 4, which need no data,
-//! and the plan holds the first. Coverage is the core's to read, once per
-//! request, for the links [`counts_needed`] names alone: by one
-//! `key_counts` request on a source, or from the frames in memory; it
-//! hands the shares back to [`choose`]. Whenever there is more than one
+//! The planner orders the paths by the rules that need no data, and the
+//! plan holds the first. Reach is the core's to read, once per request,
+//! for the paths [`reach_needed`] names alone; it hands the counts back to
+//! [`choose`] and [`choose_references`]. Whenever there is more than one
 //! path, the run warns, naming the path followed, the rule that chose it,
-//! and every path found.
+//! every path found, and the `via` that picks each other one.
 //!
 //! Where no path goes only upward from the aggregated table to the
 //! entity's, the paths are those that meet the entity's rows at a shared
@@ -23,12 +23,11 @@
 //! which it knows only once the labels are read
 //! ([`Decision::after_labels`]).
 
-use sdm_contract::graph::GraphLink;
 use sdm_contract::names;
-use sdm_contract::plan::{Choice, Decision, JoinPath, Plan};
+use sdm_contract::plan::{Choice, Decision, JoinPath, Plan, Reference, Use};
 use sdm_contract::{CoreWarning, Detail, Scalar, Sentence};
 
-use crate::order::{Rule, column_text, decide, shortest, up_links};
+use crate::order::{Rule, column_text, decide, shortest};
 
 fn count(n: usize) -> Detail {
     Detail::Scalar(Scalar::UInt64(u64::try_from(n).unwrap_or(u64::MAX)))
@@ -37,41 +36,60 @@ fn count(n: usize) -> Detail {
 /// The most routes a warning lists; it counts the rest.
 const ROUTES_LISTED: usize = 10;
 
-/// The links whose share of rows holding a key decides a choice of `plan`:
-/// the links walked up of each choice's shortest paths, where more than
-/// one is shortest, each once, in the choices' order. Empty where no
-/// choice needs the data: no count is read.
-pub fn counts_needed(plan: &Plan) -> Vec<GraphLink> {
-    let mut measured: Vec<GraphLink> = Vec::new();
-    for choice in &plan.choices {
-        let shortest = shortest(choice);
+/// The paths whose reach decides a choice of `plan`: the shortest paths of
+/// each choice, and of each column read on another table, where more than
+/// one is shortest, each once, in the plan's order. Empty where no choice
+/// needs the data: no row is read.
+pub fn reach_needed(plan: &Plan) -> Vec<JoinPath> {
+    let mut needed: Vec<JoinPath> = Vec::new();
+    let choices = plan.choices.iter().cloned().chain(
+        plan.references
+            .iter()
+            .filter(|r| chosen_alone(plan, r))
+            .map(|r| Choice {
+                paths: r.found.clone(),
+            }),
+    );
+    for choice in choices {
+        let shortest = shortest(&choice);
         if shortest.len() > 1 {
-            for link in shortest.iter().flat_map(|r| up_links(r)) {
-                if !measured.contains(link) {
-                    measured.push(link.clone());
+            for path in shortest {
+                if !needed.contains(path) {
+                    needed.push(path.clone());
                 }
             }
         }
     }
-    measured
+    needed
 }
 
-/// The path these rules choose for each choice of `plan`, `shares` the
-/// share of rows holding a key of each link [`counts_needed`] named, in
-/// its order; `plan` made to hold the chosen paths. One decision per
-/// choice, in the choices' order.
-pub fn choose(plan: &mut Plan, shares: &[f64]) -> Vec<Decision> {
-    let measured = counts_needed(plan);
-    let share_of = |link: &GraphLink| {
-        measured
+/// Whether `reference` is chosen on its own, not along the path of an
+/// aggregation of the same two tables.
+fn chosen_alone(plan: &Plan, reference: &Reference) -> bool {
+    reference.found.len() > 1 && plan.path(&reference.home, &reference.table).is_none()
+}
+
+/// The reach of `path`, of those [`reach_needed`] named, in its order.
+fn reach_of<'a>(plan: &Plan, reach: &'a [u64]) -> impl Fn(&JoinPath) -> u64 + 'a {
+    let needed = reach_needed(plan);
+    move |path: &JoinPath| {
+        needed
             .iter()
-            .position(|l| l == link)
-            .and_then(|at| shares.get(at).copied())
-            .unwrap_or(1.0)
-    };
+            .position(|p| p == path)
+            .and_then(|at| reach.get(at).copied())
+            .unwrap_or(0)
+    }
+}
+
+/// The path these rules choose for each choice of `plan`, `reach` the
+/// rows each path [`reach_needed`] named brings to the other table, in its
+/// order; `plan` made to hold the chosen paths. One decision per choice,
+/// in the choices' order.
+pub fn choose(plan: &mut Plan, reach: &[u64]) -> Vec<Decision> {
+    let reach_of = reach_of(plan, reach);
     let mut decisions = Vec::new();
     for choice in &plan.choices {
-        let (chosen, rule) = decide(choice, Some(&share_of));
+        let (chosen, rule) = decide(choice, Some(&reach_of));
         decisions.push(Decision {
             validated: choice.paths[0].key(),
             chosen: chosen.clone(),
@@ -92,15 +110,30 @@ pub fn choose(plan: &mut Plan, shares: &[f64]) -> Vec<Decision> {
     decisions
 }
 
-/// The warnings of the columns `plan` reads of other tables, each
-/// reference's in the order the query names them: where its table is
-/// reached by more than one path of the kind chosen, the path read along,
-/// the rule that chose it by the schema alone and every path found (not
-/// where the two tables are an aggregation's pair, whose own warning says
-/// so).
-pub fn reference_warnings(plan: &Plan) -> Vec<CoreWarning> {
+/// Each column `plan` reads of another table reached by more than one
+/// path, not along an aggregation of the same two tables, made to follow
+/// the path the rules choose, `reach` as [`choose`] takes it; and its
+/// warning, in the order the query names them: the path read along, the
+/// rule that chose it, every path found and the `via` that picks each
+/// other one. A path read another way than the query was checked with
+/// (one row or many) is never taken: the reference keeps its own.
+pub fn choose_references(plan: &mut Plan, reach: &[u64]) -> Vec<CoreWarning> {
+    let reach_of = reach_of(plan, reach);
     let mut said = Vec::new();
-    for reference in &plan.references {
+    let alone: Vec<usize> = (0..plan.references.len())
+        .filter(|&at| chosen_alone(plan, &plan.references[at]))
+        .collect();
+    for at in alone {
+        let reference = &plan.references[at];
+        let choice = Choice {
+            paths: reference.found.clone(),
+        };
+        let (chosen, rule) = decide(&choice, Some(&reach_of));
+        let chosen = if Use::of(chosen) == reference.uses {
+            chosen.clone()
+        } else {
+            reference.path.clone()
+        };
         let table = names::shown_table(&reference.table);
         let column = reference
             .columns
@@ -108,49 +141,77 @@ pub fn reference_warnings(plan: &Plan) -> Vec<CoreWarning> {
             .map(|c| format!("{table}.{c}"))
             .collect::<Vec<_>>()
             .join(", ");
-        let aggregated = plan.path(&reference.home, &reference.table).is_some();
-        if reference.found.len() > 1 && !aggregated {
-            let choice = Choice {
-                paths: reference.found.clone(),
-            };
-            let (_, rule) = decide(&choice, None);
-            let more = choice.paths.len().saturating_sub(ROUTES_LISTED);
-            let (sentence, message) = if more == 0 {
-                (
-                    Sentence::ReferenceRouteChosen,
-                    "a column of another table is reached by more than one route",
-                )
-            } else {
-                (
-                    Sentence::ReferenceRouteChosenMany,
-                    "a column of another table is reached by more than ten routes",
-                )
-            };
-            said.push(
-                CoreWarning::new(sentence, message).with_fields([
-                    ("home", Detail::text(names::shown_table(&reference.home))),
-                    ("table", Detail::text(&table)),
-                    ("column", Detail::text(&column)),
-                    ("chosen", Detail::text(route_text(&reference.path))),
-                    ("rule", Detail::text(rule.code())),
-                    ("decided_by", Detail::text(rule.said())),
-                    (
-                        "routes",
-                        Detail::List(
-                            choice
-                                .paths
-                                .iter()
-                                .take(ROUTES_LISTED)
-                                .map(|r| Scalar::Utf8(route_text(r)))
-                                .collect(),
-                        ),
-                    ),
-                    ("more", count(more)),
-                ]),
-            );
-        }
+        let more = choice.paths.len().saturating_sub(ROUTES_LISTED);
+        let (sentence, message) = if more == 0 {
+            (
+                Sentence::ReferenceRouteChosen,
+                "a column of another table is reached by more than one route",
+            )
+        } else {
+            (
+                Sentence::ReferenceRouteChosenMany,
+                "a column of another table is reached by more than ten routes",
+            )
+        };
+        said.push(CoreWarning::new(sentence, message).with_fields([
+            ("home", Detail::text(names::shown_table(&reference.home))),
+            ("table", Detail::text(&table)),
+            ("column", Detail::text(&column)),
+            ("chosen", Detail::text(route_text(&chosen))),
+            ("rule", Detail::text(rule.code())),
+            ("decided_by", Detail::text(rule.said())),
+            ("routes", routes_listed(&choice)),
+            ("more", count(more)),
+            ("picks", picks(&choice, &chosen)),
+        ]));
+        plan.references[at].path = chosen;
     }
     said
+}
+
+/// The paths of `choice` a warning lists, at most [`ROUTES_LISTED`].
+fn routes_listed(choice: &Choice) -> Detail {
+    Detail::List(
+        choice
+            .paths
+            .iter()
+            .take(ROUTES_LISTED)
+            .map(|r| Scalar::Utf8(route_text(r)))
+            .collect(),
+    )
+}
+
+/// The `via` that picks each path of `choice` but `chosen`, as the caller
+/// writes it, `via=['promotions.customer_id']`, at most
+/// [`ROUTES_LISTED`]: the last link of the path that no other path of the
+/// choice uses, where one does; else every link of the path.
+fn picks(choice: &Choice, chosen: &JoinPath) -> Detail {
+    let listed = choice
+        .paths
+        .iter()
+        .filter(|p| *p != chosen)
+        .take(ROUTES_LISTED)
+        .map(|path| {
+            let own = path.steps.iter().rev().map(|s| &s.link).find(|link| {
+                choice
+                    .paths
+                    .iter()
+                    .filter(|p| p.steps.iter().any(|s| s.link == **link))
+                    .count()
+                    == 1
+            });
+            let links: Vec<String> = match own {
+                Some(link) => vec![names::shown(&column_text(link))],
+                None => path
+                    .links()
+                    .map(|l| names::shown(&column_text(l)))
+                    .collect(),
+            };
+            let quoted: Vec<String> = links.iter().map(|l| format!("'{l}'")).collect();
+            Scalar::Utf8(format!("via=[{}]", quoted.join(", ")))
+        })
+        .collect();
+    Detail::List(listed)
 }
 
 /// A route as a message names it: its tables in the order walked, each
@@ -212,6 +273,11 @@ fn warning(choice: &Choice, chosen: &JoinPath, rule: Rule) -> CoreWarning {
             "the aggregated table reaches the entity's by more than ten routes, all ending with \
              the same link",
         ),
+        (Some(_), 0, _) if choice.paths.len() > 1 => (
+            Sentence::RouteSharedParentChosen,
+            "the aggregated table reaches the entity's only through a shared parent, by more \
+             than one route",
+        ),
         (Some(_), 0, _) => (
             Sentence::RouteSharedParent,
             "the aggregated table reaches the entity's only through a shared parent",
@@ -228,18 +294,9 @@ fn warning(choice: &Choice, chosen: &JoinPath, rule: Rule) -> CoreWarning {
         ("chosen", Detail::text(route_text(chosen))),
         ("rule", Detail::text(rule.code())),
         ("decided_by", Detail::text(rule.said())),
-        (
-            "routes",
-            Detail::List(
-                choice
-                    .paths
-                    .iter()
-                    .take(ROUTES_LISTED)
-                    .map(|r| Scalar::Utf8(route_text(r)))
-                    .collect(),
-            ),
-        ),
+        ("routes", routes_listed(choice)),
         ("more", count(more)),
+        ("picks", picks(choice, chosen)),
     ]);
     match chosen.shared_parent() {
         // The entity's own link to the parent is never offered as the
@@ -261,6 +318,7 @@ fn warning(choice: &Choice, chosen: &JoinPath, rule: Rule) -> CoreWarning {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sdm_contract::graph::GraphLink;
     use sdm_contract::plan::Use;
 
     fn link(from: &str, to: &str) -> GraphLink {
@@ -323,14 +381,16 @@ mod tests {
         }
     }
 
-    fn by(shares: &[(&str, f64)]) -> impl Fn(&GraphLink) -> f64 {
-        let shares: Vec<(String, f64)> = shares.iter().map(|(c, s)| ((*c).into(), *s)).collect();
-        move |l: &GraphLink| {
-            let name = column_text(l);
-            shares
+    /// The reach of each path, by its first link's column; 100 where
+    /// `reach` names none.
+    fn by(reach: &[(&str, u64)]) -> impl Fn(&JoinPath) -> u64 {
+        let reach: Vec<(String, u64)> = reach.iter().map(|(c, r)| ((*c).into(), *r)).collect();
+        move |path: &JoinPath| {
+            let name = column_text(&path.steps[0].link);
+            reach
                 .iter()
                 .find(|(c, _)| *c == name)
-                .map_or(1.0, |(_, s)| *s)
+                .map_or(100, |(_, r)| *r)
         }
     }
 
@@ -365,26 +425,33 @@ mod tests {
     }
 
     #[test]
-    fn clearly_more_coverage_decides() {
+    fn the_most_rows_reaching_decides() {
         let choice = choice();
         let (chosen, rule) = decide(
             &choice,
-            Some(&by(&[
-                ("events.order_id", 0.5),
-                ("events.a_order_id", 0.55),
-            ])),
+            Some(&by(&[("events.order_id", 50), ("events.a_order_id", 99)])),
         );
-        assert_eq!(rule, Rule::Coverage);
-        // A role link, past the plain name and the first by name.
+        assert_eq!(rule, Rule::Reach);
         assert_eq!(chosen.steps[0].link.child_columns[0], "b_order_id");
     }
 
     #[test]
-    fn a_small_difference_in_coverage_leaves_the_plain_name_to_decide() {
+    fn equal_reach_falls_to_the_first_by_name() {
+        // The planner hands paths over in the schema's order (`first_kind`).
+        let mut choice = choice();
+        choice.paths.sort_by_cached_key(crate::order::order_key);
+        let (chosen, rule) = decide(&choice, Some(&by(&[])));
+        assert_eq!(rule, Rule::Alphabetical);
+        assert_eq!(chosen.steps[0].link.child_columns[0], "a_order_id");
+    }
+
+    #[test]
+    fn reach_never_beats_fewer_links() {
         let choice = choice();
-        let (chosen, rule) = decide(&choice, Some(&by(&[("events.order_id", 0.95)])));
-        assert_eq!(rule, Rule::PlainName);
-        assert_eq!(chosen.steps[0].link.child_columns[0], "order_id");
+        // The longer path reaches more rows, and still loses.
+        let (chosen, rule) = decide(&choice, Some(&by(&[("events.shop_id", 1000)])));
+        assert_ne!(chosen.steps[0].link.child_columns[0], "shop_id");
+        assert_eq!(rule, Rule::Alphabetical);
     }
 
     #[test]
@@ -440,11 +507,16 @@ mod tests {
         let said = warning(&choice, chosen, rule);
         assert_eq!(said.sentence, Sentence::RouteChosen);
         assert_eq!(said.fields["last_link"], Detail::text("orders.ship_to"));
-        // Chosen by coverage, the other is offered.
-        let (chosen, rule) = decide(&choice, Some(&by(&[("orders.bill_to", 0.5)])));
-        assert_eq!(rule, Rule::Coverage);
+        // Chosen by reach, the other is offered, as the link to name and
+        // as the `via` that picks it.
+        let (chosen, rule) = decide(&choice, Some(&by(&[("orders.bill_to", 50)])));
+        assert_eq!(rule, Rule::Reach);
         let said = warning(&choice, chosen, rule);
         assert_eq!(said.fields["last_link"], Detail::text("orders.bill_to"));
+        assert_eq!(
+            said.fields["picks"],
+            Detail::List(vec![Scalar::Utf8("via=['orders.bill_to']".into())])
+        );
     }
 
     #[test]
@@ -469,8 +541,12 @@ mod tests {
             text.contains("differ only before their last link"),
             "{text}"
         );
-        assert!(text.contains("out of the schema"), "{text}");
+        assert!(text.contains("give the query via"), "{text}");
         assert!(!text.contains("FOR EACH"), "{text}");
+        assert_eq!(
+            said.fields["picks"],
+            Detail::List(vec![Scalar::Utf8("via=['details.b_order_id']".into())])
+        );
     }
 
     /// Transactions and cards meet at customers, two links, or at
@@ -505,7 +581,7 @@ mod tests {
         assert_eq!(rule, Rule::FewestLinks);
         assert_eq!(chosen.shared_parent(), Some("customers"));
         let said = warning(&choice, chosen, rule);
-        assert_eq!(said.sentence, Sentence::RouteSharedParent);
+        assert_eq!(said.sentence, Sentence::RouteSharedParentChosen);
         assert_eq!(said.fields["parent"], Detail::text("customers"));
         assert_eq!(said.fields["entity"], Detail::text("cards"));
         assert!(!said.fields.contains_key("last_link"), "{said:?}");
@@ -530,7 +606,7 @@ mod tests {
     }
 
     #[test]
-    fn the_plan_asks_the_counts_it_needs_and_holds_the_path_chosen() {
+    fn the_plan_asks_the_reach_it_needs_and_holds_the_path_chosen() {
         let choice = choice();
         let mut plan = Plan {
             paths: vec![choice.paths[0].clone()],
@@ -539,38 +615,28 @@ mod tests {
             choices: vec![choice.clone()],
             references: vec![],
         };
-        // The up links of the three shortest paths, each once.
-        let needed = counts_needed(&plan);
-        let names: Vec<String> = needed.iter().map(column_text).collect();
-        assert_eq!(
-            names,
-            [
-                "events.order_id",
-                "orders.user_id",
-                "events.a_order_id",
-                "events.b_order_id"
-            ]
-        );
-        let shares = [0.5, 1.0, 0.55, 1.0];
-        let [decision] = choose(&mut plan, &shares).try_into().unwrap();
+        // The three shortest paths, each once.
+        let needed = reach_needed(&plan);
+        assert_eq!(needed, choice.paths[..3]);
+        let [decision] = choose(&mut plan, &[50, 60, 70]).try_into().unwrap();
         assert_eq!(decision.validated, choice.paths[0].key());
-        assert_eq!(decision.chosen, choice.paths[2]);
+        assert_eq!(decision.chosen, needed[2]);
         assert!(!decision.after_labels);
-        assert_eq!(decision.warning.fields["rule"], Detail::text("coverage"));
-        assert_eq!(plan.paths, [choice.paths[2].clone()]);
+        assert_eq!(decision.warning.fields["rule"], Detail::text("reach"));
+        assert_eq!(plan.paths, [needed[2].clone()]);
         // No choice among the shortest: nothing to count.
         plan.choices = vec![Choice {
             paths: vec![choice.paths[0].clone(), choice.paths[3].clone()],
         }];
-        assert!(counts_needed(&plan).is_empty());
+        assert!(reach_needed(&plan).is_empty());
     }
 
     #[test]
-    fn a_reference_reached_two_ways_is_warned_of() {
+    fn a_reference_reached_two_ways_follows_the_most_rows_and_is_warned_of() {
         use sdm_contract::plan::Reference;
         let role = up(vec![link("sales.ship_store_id", "stores.store_id")]);
         let plain = up(vec![link("sales.store_id", "stores.store_id")]);
-        let plan = Plan {
+        let mut plan = Plan {
             paths: vec![],
             tables: vec![],
             link_warnings: vec![],
@@ -581,17 +647,19 @@ mod tests {
                 path: plain.clone(),
                 uses: Use::Read,
                 columns: vec!["city".into()],
-                found: vec![plain, role],
+                found: vec![plain, role.clone()],
             }],
         };
-        let said = reference_warnings(&plan);
+        assert_eq!(reach_needed(&plan).len(), 2);
+        let said = choose_references(&mut plan, &[10, 90]);
         assert_eq!(said.len(), 1);
         assert_eq!(said[0].sentence, Sentence::ReferenceRouteChosen);
-        assert_eq!(said[0].fields["rule"], Detail::text("plain_name"));
+        assert_eq!(said[0].fields["rule"], Detail::text("reach"));
         assert_eq!(said[0].fields["column"], Detail::text("stores.city"));
         assert_eq!(
             said[0].fields["chosen"],
-            Detail::text("sales -> stores (sales.store_id)")
+            Detail::text("sales -> stores (sales.ship_store_id)")
         );
+        assert_eq!(plan.references[0].path, role);
     }
 }

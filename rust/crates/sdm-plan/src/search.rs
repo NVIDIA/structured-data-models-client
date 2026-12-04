@@ -206,6 +206,18 @@ impl View {
         )
     }
 
+    /// Every route of any kind by which the rows of `start` reach those of
+    /// `goal`, in no order: what a `via` chooses among.
+    pub fn all_routes(&self, start: &str, goal: &str) -> Vec<JoinPath> {
+        let most = MOST_LINKS + usize::from(self.values.contains(goal));
+        let links = self.links(start, goal);
+        walks(&links, start, goal, most, &self.values)
+            .into_iter()
+            .map(|route| self.path(start, goal, &route))
+            .filter(|path| kind(path).is_some())
+            .collect()
+    }
+
     /// The path of `links`, walked from `start` to `goal`.
     fn path(&self, start: &str, goal: &str, links: &[Link]) -> JoinPath {
         path(start, goal, links, &self.values)

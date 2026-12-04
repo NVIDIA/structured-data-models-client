@@ -3,24 +3,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Every rule by which one path is chosen among several, in one place
-//! (`data-model-design.md`, 2.6).
+//! (`path-choice.md`).
 //!
-//! OWNER DECISION D1 (`data-model-design.md`, 2.6 and 5.1): a path is
-//! chosen by rules that read the schema alone, in this order: its kind
+//! OWNER DECISION D1 (4 Dec): a path is chosen in this order: its kind
 //! ([`RouteKind`]: up, down, one turn, two turns, then down-up-down); the
-//! fewest links; the fewest role links; its steps as text. Until the
-//! owner answers D1, an aggregation also applies coverage after the fewest
-//! links: a path whose links hold a key on clearly fewer rows than the
-//! best's is left aside ([`CLEARLY`]). Answering D1 changes this module
-//! and nothing else of the choice.
+//! fewest links; then, among the paths still tied, the most rows of the
+//! counted table reaching an entity along it (its reach, which the core
+//! reads and hands in); then its steps as text. The first two read the
+//! schema alone, so data never changes a path's kind or length. A `via`
+//! given with the query leaves only the paths using its links before any
+//! of these rules ([`crate::Planner::new`]).
 
 use sdm_contract::graph::GraphLink;
 use sdm_contract::names;
 use sdm_contract::plan::{Choice, JoinPath};
-
-/// The difference in coverage, as a share of rows, that decides among an
-/// aggregation's paths (OWNER DECISION D1).
-const CLEARLY: f64 = 0.10;
 
 /// The kind of a path, by the directions its links are walked from the
 /// table it starts at, searched in this order: up only; down only; one
@@ -58,19 +54,10 @@ pub(crate) fn kind(path: &JoinPath) -> Option<RouteKind> {
     }
 }
 
-/// How many links of `path` are role links: a column not named as the
-/// key it points to (`return_order_id` to `orders.order_id`).
-pub(crate) fn role_links(path: &JoinPath) -> usize {
-    path.links()
-        .filter(|l| l.child_columns != l.parent_columns)
-        .count()
-}
-
 /// The order the rules that read the schema alone put paths of one kind
-/// in: fewest links; then fewest role links; then by the columns its links
-/// follow (`table.column`, in the path's order) and their directions,
-/// compared as text.
-pub(crate) fn order_key(path: &JoinPath) -> (usize, usize, Vec<(String, bool)>) {
+/// in: fewest links; then by the columns its links follow (`table.column`,
+/// in the path's order) and their directions, compared as text.
+pub(crate) fn order_key(path: &JoinPath) -> (usize, Vec<(String, bool)>) {
     let steps = path
         .steps
         .iter()
@@ -79,7 +66,7 @@ pub(crate) fn order_key(path: &JoinPath) -> (usize, usize, Vec<(String, bool)>) 
             (format!("{}.{column}", s.link.child), !s.up)
         })
         .collect();
-    (path.steps_len(), role_links(path), steps)
+    (path.steps_len(), steps)
 }
 
 /// The paths of the first kind any of `paths` is, in the order the rules
@@ -100,8 +87,7 @@ pub(crate) fn first_kind(paths: Vec<JoinPath>) -> Vec<JoinPath> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Rule {
     FewestLinks,
-    Coverage,
-    PlainName,
+    Reach,
     Alphabetical,
     /// There was one path, through a shared parent.
     Only,
@@ -111,8 +97,7 @@ impl Rule {
     pub(crate) fn code(self) -> &'static str {
         match self {
             Rule::FewestLinks => "fewest_links",
-            Rule::Coverage => "coverage",
-            Rule::PlainName => "plain_name",
+            Rule::Reach => "reach",
             Rule::Alphabetical => "alphabetical",
             Rule::Only => "only",
         }
@@ -121,25 +106,17 @@ impl Rule {
     pub(crate) fn said(self) -> &'static str {
         match self {
             Rule::FewestLinks => "it has the fewest links",
-            Rule::Coverage => {
-                "its links hold a key on clearly more rows than those of the other routes as short"
-            }
-            Rule::PlainName => {
-                "its link columns are named as the keys they point to, where those of the other \
-                 routes as short are not"
+            Rule::Reach => {
+                "more of the counted table's rows reach a row of the other table along it than \
+                 along the other routes as short"
             }
             Rule::Alphabetical => {
-                "its link columns come first in alphabetical order among the routes as short"
+                "its link columns come first in alphabetical order among the routes as short that \
+                 reach as many rows"
             }
             Rule::Only => "it is the only route found",
         }
     }
-}
-
-/// The links of `path` it walks up, which coverage is read over: a link
-/// walked down says nothing of how many rows reach the entity.
-pub(crate) fn up_links(path: &JoinPath) -> impl Iterator<Item = &GraphLink> {
-    path.steps.iter().filter(|s| s.up).map(|s| &s.link)
 }
 
 /// The paths of `choice` with the fewest links.
@@ -163,13 +140,13 @@ pub(crate) fn column_text(link: &GraphLink) -> String {
 }
 
 /// The path the rules leave of `choice`, whose paths are in
-/// [`first_kind`]'s order, and the rule that left it alone. `shares`, each
-/// link's share of its table's rows that hold a key, applies coverage
-/// after the fewest links; none, for a column read through a link, leaves
+/// [`first_kind`]'s order, and the rule that left it alone. `reach`, the
+/// rows of the counted table each path brings to a row of the other,
+/// decides among the paths as short; none, before the data is read, leaves
 /// the schema alone to choose (OWNER DECISION D1).
 pub(crate) fn decide<'c>(
     choice: &'c Choice,
-    shares: Option<&dyn Fn(&GraphLink) -> f64>,
+    reach: Option<&dyn Fn(&JoinPath) -> u64>,
 ) -> (&'c JoinPath, Rule) {
     let mut left = shortest(choice);
     if choice.paths.len() == 1 {
@@ -178,20 +155,12 @@ pub(crate) fn decide<'c>(
     if left.len() == 1 {
         return (left[0], Rule::FewestLinks);
     }
-    if let Some(share) = shares {
-        // The share of the first table's rows that reach the entity, were
-        // each link's keys missing independently of the others'.
-        let covered = |route: &JoinPath| up_links(route).map(share).product::<f64>();
-        let best = left.iter().map(|r| covered(r)).fold(f64::MIN, f64::max);
-        left.retain(|r| best - covered(r) < CLEARLY);
+    if let Some(reach) = reach {
+        let best = left.iter().map(|r| reach(r)).max().unwrap_or(0);
+        left.retain(|r| reach(r) == best);
         if left.len() == 1 {
-            return (left[0], Rule::Coverage);
+            return (left[0], Rule::Reach);
         }
-    }
-    let fewest = left.iter().map(|r| role_links(r)).min().unwrap_or(0);
-    left.retain(|r| role_links(r) == fewest);
-    if left.len() == 1 {
-        return (left[0], Rule::PlainName);
     }
     // The paths are ordered by their link columns; a link of a key of
     // several columns is ordered by its real columns, never by the hidden

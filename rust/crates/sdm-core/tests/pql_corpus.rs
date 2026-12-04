@@ -368,7 +368,7 @@ fn diagnostic_rules_return_their_named_errors() {
         ),
     ];
     for (which, model, text, expected) in cases {
-        let got = resolve(text, &schema(which), &profile(model), &facts(), &NoZones).unwrap();
+        let got = resolve(*text, &schema(which), &profile(model), &facts(), &NoZones).unwrap();
         assert!(got.query.is_none(), "{text}");
         let codes: Vec<_> = got
             .diagnostics

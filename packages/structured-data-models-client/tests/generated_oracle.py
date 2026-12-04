@@ -20,16 +20,14 @@ search:
   ends in one more step up, into those values. No table twice, so no
   cycle; a link from a table to
   itself only as a whole route of one step up; at most six links.
-- **Choice within the kind,** rules in order until one route is left:
-  fewest links; coverage, the product over its up steps of the share of
-  rows whose walked-from columns hold a value, leaving aside a route 10
-  points or more below the best; fewest role links (a link column not
-  named as the key it points at); first by its steps, `table.column` and
-  then the direction.
+- **Choice within the kind,** rules in order until one route is left
+  (`path-choice.md`): fewest links; reach, the most rows of the route's
+  first table that join a row of its last along it; first by its steps,
+  `table.column` and then the direction.
 - **A column of another table** (`data-model-design.md`, 2.5): read on
   the row of the table it is asked of, its home (the aggregated table
   inside an aggregation's filter, else the entity's), along a route
-  chosen by the same kinds and rules without coverage, the schema alone;
+  chosen by the same kinds and rules;
   where the home and the table are an aggregation's pair, its route. A
   route of links up alone reads one value (null where a link is null or
   dangling); any other route tests whether some row it reaches holds the
@@ -83,7 +81,6 @@ import numpy as np
 import pandas as pd
 
 MOST_LINKS = 6
-CLEARLY = 0.10
 
 #: The semantic types a column may be declared as, by its data type.
 MEANINGS = {
@@ -119,10 +116,6 @@ class Link:
     #: Points at a column that repeats in the parent and is not its key:
     #: stands for a table of the values.
     value: bool
-
-    @property
-    def role(self) -> bool:
-        return self.child_columns != self.parent_columns
 
     @property
     def named(self) -> str:
@@ -267,12 +260,9 @@ def every_route(
     return found
 
 
-def share(tables: dict[str, pd.DataFrame], step: Step) -> float:
-    frame = tables[step.start]
-    if not len(frame):
-        return 0.0
-    held = frame[list(step.start_columns)].notna().all(axis=1)
-    return float(held.sum()) / len(frame)
+def reach(tables: dict[str, pd.DataFrame], route: Route) -> int:
+    """How many rows of the route's first table join a row of its last."""
+    return len(set(walk(tables, route, route[0].start)['row']))
 
 
 def choose(
@@ -283,30 +273,10 @@ def choose(
     fewest = min(len(r) for r in left)
     left = [r for r in left if len(r) == fewest]
     if len(left) > 1:
-        covered = [math.prod(share(tables, s) for s in r if s.up) for r in left]
-        best = max(covered)
-        left = [
-            r for r, c in zip(left, covered, strict=True) if best - c < CLEARLY
-        ]
-    if len(left) > 1:
-        roles = min(sum(s.link.role for s in r) for r in left)
-        left = [r for r in left if sum(s.link.role for s in r) == roles]
+        reached_rows = [reach(tables, r) for r in left]
+        best = max(reached_rows)
+        left = [r for r, n in zip(left, reached_rows, strict=True) if n == best]
     return min(left, key=lambda r: [s.shown for s in r])
-
-
-def choose_by_schema(found: list[Route]) -> Route:
-    """The route the rules that read the schema alone leave: the first
-    kind, fewest links, fewest role links, first by its steps."""
-    best_kind = min(kind(r) for r in found)  # type: ignore[type-var]
-    left = [r for r in found if kind(r) == best_kind]
-    return min(
-        left,
-        key=lambda r: (
-            len(r),
-            sum(s.link.role for s in r),
-            [s.shown for s in r],
-        ),
-    )
 
 
 def reached(
@@ -325,7 +295,7 @@ def reached(
     found = every_route(links, home, table)
     if not found:
         return None
-    route = choose_by_schema(found)
+    route = choose(case.grown.tables, found)
     if aggregated and home == 'facts' and aggregated[-1].end == table:
         route = aggregated
     tables = case.grown.tables

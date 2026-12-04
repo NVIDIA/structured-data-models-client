@@ -281,24 +281,32 @@ class AggregationAlongAChainTest {
 
   static final String SHIPMENTS_ROUTE = "details -> shipments -> territories (details.shid, shipments.tid)";
   static final String FEWEST_LINKS = "since it has the fewest links";
-  static final String COVERAGE = "since its links hold a key on clearly more rows";
-  static final String PLAIN_NAME = "since its link columns are named as the keys they point to";
+  static final String REACH = "since more of the counted table's rows reach a row of the other";
   static final String ALPHABETICAL = "since its link columns come first in alphabetical order";
+
+  /**
+   * How many details reach a territory through their order by {@code column} ({@code
+   * path-choice.md}): the order exists and names a territory.
+   */
+  static long reach(String column) {
+    List<Object> keys = table("details").get(column), territories = table("orders").get("tid");
+    return keys.stream().filter(k -> k != null && territories.get(((Long) k).intValue()) != null).count();
+  }
 
   static void assertOneRouteWarning(List<String> said, String chosen, String rule, List<String> found) {
     assertEquals(1, said.size(), said::toString);
     String text = said.get(0);
     assertTrue(text.contains("the labels follow " + chosen + ", " + rule), text);
-    // Routes that differ at their last link are chosen among by naming one as the entity; routes
-    // sharing it cannot be, and the warning says how to leave a link out of the schema instead.
+    // Every other route is offered as the via that picks it; routes that differ at their last link
+    // may also be chosen by naming it as the entity, and routes sharing it say so.
+    assertTrue(text.contains("give the query via: via=["), text);
     long lastLinks = found.stream().map(r -> r.substring(r.lastIndexOf(' ') + 1)).distinct().count();
     if (lastLinks > 1) {
-      assertTrue(text.contains("Routes found: " + String.join("; ", found) + ". To choose"), text);
-      assertTrue(text.contains("FOR EACH <table>.<link column>"), text);
+      assertTrue(text.contains("Routes found: " + String.join("; ", found) + ". To follow another"), text);
+      assertTrue(text.contains("FOR EACH"), text);
     } else {
       assertTrue(text.contains("Routes found: " + String.join("; ", found) + ". The routes differ only before"),
           text);
-      assertTrue(text.contains("out of the schema"), text);
       assertFalse(text.contains("FOR EACH"), text);
     }
   }
@@ -314,9 +322,9 @@ class AggregationAlongAChainTest {
 
   /**
    * details.oid misses a row and orders.tid one in twelve, so the route through orders reaches
-   * about 89% of details and the one through shipments every detail: clearly more, in either order.
+   * about 89% of details and the one through shipments every detail: more rows, in either order.
    */
-  @Test void coverageChoosesAmongRoutesAsShort() throws Exception {
+  @Test void reachChoosesAmongRoutesAsShort() throws Exception {
     List<Relationship> links = new ArrayList<>(TWO_HOPS);
     links.addAll(List.of(DETAILS_TO_SHIPMENTS, SHIPMENTS_TO_TERRITORIES));
     List<Relationship> reversed = new ArrayList<>(links);
@@ -328,31 +336,39 @@ class AggregationAlongAChainTest {
       var want = expected(got.labels(), throughShipments, true, "details");
       assertEquals(want, values(got.labels()));
       assertNotEquals(expected(got.labels(), TWO_HOPS, true, "details"), want);
-      assertOneRouteWarning(got.warnings(), SHIPMENTS_ROUTE, COVERAGE, List.of(ORDERS_ROUTE, SHIPMENTS_ROUTE));
+      assertOneRouteWarning(got.warnings(), SHIPMENTS_ROUTE, REACH, List.of(ORDERS_ROUTE, SHIPMENTS_ROUTE));
     }
   }
 
-  /** details.b_oid covers as many rows, but details.oid is named as the key it points to. */
-  @Test void aLinkNamedAsItsKeyComesBeforeARoleLink() throws Exception {
+  /**
+   * details.b_oid points at the next order: the route reaching more details is followed, the first
+   * by name where they reach as many, whatever the names say of keys.
+   */
+  @Test void routesAsShortFollowTheOneReachingMoreThenTheFirstByName() throws Exception {
+    var byRole = new Relationship("details", "b_oid", "orders", "oid");
     List<Relationship> links = new ArrayList<>();
-    links.add(new Relationship("details", "b_oid", "orders", "oid"));
+    links.add(byRole);
     links.addAll(TWO_HOPS);
     var got = said("PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid", links);
-    assertEquals(expected(got.labels(), TWO_HOPS, true, "details"), values(got.labels()));
-    assertOneRouteWarning(got.warnings(), ORDERS_ROUTE, PLAIN_NAME, List.of(ORDERS_ROUTE,
-        "details -> orders -> territories (details.b_oid, orders.tid)"));
+    boolean plain = reach("oid") > reach("b_oid");
+    var followed = plain ? TWO_HOPS : List.of(byRole, ORDERS_TO_TERRITORIES);
+    assertEquals(expected(got.labels(), followed, true, "details"), values(got.labels()));
+    String role = "details -> orders -> territories (details.b_oid, orders.tid)";
+    assertOneRouteWarning(got.warnings(), plain ? ORDERS_ROUTE : role,
+        reach("oid") == reach("b_oid") ? ALPHABETICAL : REACH, List.of(role, ORDERS_ROUTE));
   }
 
-  /** Two role links into orders, alike in all else: details.a_oid comes before details.b_oid. */
-  @Test void roleLinksAlikeInAllElseFollowTheFirstByName() throws Exception {
+  /** Two links into orders reaching as many details as each other follow the first by name. */
+  @Test void linksAlikeInReachFollowTheFirstByName() throws Exception {
     var got = said("PREDICT COUNT(details.*, 0, 30, days) FOR EACH territories.tid", List.of(
-        new Relationship("details", "b_oid", "orders", "oid"),
+        new Relationship("details", "oid", "orders", "oid"),
         new Relationship("details", "a_oid", "orders", "oid"), ORDERS_TO_TERRITORIES));
     // a_oid holds what oid holds, so the labels are oid's.
+    assertEquals(reach("oid"), reach("a_oid"));
     assertEquals(expected(got.labels(), TWO_HOPS, false, "details"), values(got.labels()));
     String route = "details -> orders -> territories (details.%s, orders.tid)";
     assertOneRouteWarning(got.warnings(), route.formatted("a_oid"), ALPHABETICAL,
-        List.of(route.formatted("a_oid"), route.formatted("b_oid")));
+        List.of(route.formatted("a_oid"), route.formatted("oid")));
   }
 
   @Test void oneRouteGivesNoRouteWarning() throws Exception {

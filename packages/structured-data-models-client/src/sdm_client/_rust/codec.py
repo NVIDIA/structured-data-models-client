@@ -349,6 +349,13 @@ def encode(message: dict[str, Any]) -> bytes:
     return data
 
 
+def question(text: str, via: Sequence[str] = ()) -> Any:
+    r"""A query as the core reads it (contract 89): its text alone where it
+    gives no ``via``, else its text and the link columns its paths must use
+    (``docs/development/designs/path-choice.md``)."""
+    return text if not via else {'text': text, 'via': list(via)}
+
+
 def attachment(
     value: Any, *, named: bool = False, option_values: bool = False
 ) -> bytes:

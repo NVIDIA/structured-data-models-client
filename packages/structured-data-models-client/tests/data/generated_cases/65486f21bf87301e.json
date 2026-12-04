@@ -5,6 +5,28 @@
  "expected": {
   "labels": [
    {
+    "2024-01-31": [
+     [
+      {
+       "type": "str",
+       "value": "Paris"
+      },
+      {
+       "type": "float",
+       "value": 2.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "paris"
+      },
+      {
+       "type": "float",
+       "value": 2.0
+      }
+     ]
+    ],
     "2024-03-01": [
      [
       {
@@ -13,7 +35,7 @@
       },
       {
        "type": "float",
-       "value": 4.5
+       "value": 30.5
       }
      ],
      [
@@ -23,7 +45,17 @@
       },
       {
        "type": "float",
-       "value": 37.5
+       "value": 38.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "paris"
+      },
+      {
+       "type": "float",
+       "value": 38.0
       }
      ]
     ]

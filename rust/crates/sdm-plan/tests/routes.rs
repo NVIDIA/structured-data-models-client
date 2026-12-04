@@ -90,7 +90,7 @@ fn text(path: &JoinPath) -> String {
 }
 
 fn routes(graph: &SchemaGraph, entity: &str, start: &str) -> (Vec<String>, Followed) {
-    let planner = Planner::new(graph, &at(entity)).unwrap();
+    let planner = Planner::new(graph, &at(entity), &[]).unwrap();
     let goal = match planner.entity() {
         EntityPlan::Link(link) => link.parent.clone(),
         EntityPlan::Values(name) => name.clone(),
@@ -254,7 +254,7 @@ fn a_named_link_is_followed_last_or_said_not_to_be() {
 }
 
 #[test]
-fn a_plain_link_beats_role_links_which_tie_by_their_columns() {
+fn links_as_short_tie_by_their_columns_whatever_their_names() {
     let roles = shape(
         &[
             ("users", "user_id", None, &["name"]),
@@ -276,7 +276,7 @@ fn a_plain_link_beats_role_links_which_tie_by_their_columns() {
     assert_eq!(
         routes(&roles, "users.user_id", "events"),
         found(
-            &["^events.user_id", "^events.k00", "^events.k01"],
+            &["^events.k00", "^events.k01", "^events.user_id"],
             Followed::Unnamed
         )
     );
@@ -285,9 +285,9 @@ fn a_plain_link_beats_role_links_which_tie_by_their_columns() {
         routes(&roles, "profiles.user_id", "events"),
         found(
             &[
-                "^events.user_id vprofiles.user_id",
                 "^events.k00 vprofiles.user_id",
                 "^events.k01 vprofiles.user_id",
+                "^events.user_id vprofiles.user_id",
             ],
             Followed::Unnamed
         )
@@ -319,7 +319,7 @@ fn a_table_of_values_is_passed_as_one_step_up() {
             Followed::Unnamed
         )
     );
-    let planner = Planner::new(&values, &at("regions.region_id")).unwrap();
+    let planner = Planner::new(&values, &at("regions.region_id"), &[]).unwrap();
     let (paths, _) = planner.routes("facts", "regions");
     assert_eq!(paths[0].steps_len(), 2);
     assert!(paths[0].steps[0].through_values);
@@ -331,7 +331,7 @@ fn a_table_of_values_is_passed_as_one_step_up() {
 
 #[test]
 fn the_upward_path_a_refusal_names_is_the_shortest_however_long() {
-    let planner = Planner::new(&shop(), &at("countries.country_id")).unwrap();
+    let planner = Planner::new(&shop(), &at("countries.country_id"), &[]).unwrap();
     assert_eq!(
         planner.up_path("cards", "countries"),
         ["cards", "customers", "countries"]

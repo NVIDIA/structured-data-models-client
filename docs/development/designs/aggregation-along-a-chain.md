@@ -1,5 +1,7 @@
 # Aggregation along a chain of links
 
+Path choice among several routes is now `path-choice.md`: the most rows reached wins, and `via` picks a route. Where this page says otherwise, that page holds.
+
 Status: reviewed, approved with changes (folded in below). Tie handling changed by owner decision: warn, do not refuse.
 
 Principle (owner, 1 Dec): when the graph allows several answers, pick the best by fixed rules and warn, naming the choice, the alternatives and how to choose another. Refuse only when there is no answer at all.

@@ -36,9 +36,9 @@ def core(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     validated: list[str] = []
     real = s0.validate
 
-    def spy(text: str, definition: Any, profile: Any) -> Any:
+    def spy(text: str, definition: Any, profile: Any, via: Any = ()) -> Any:
         validated.append(text)
-        return real(text, definition, profile)
+        return real(text, definition, profile, via)
 
     monkeypatch.setattr(s0, 'validate', spy)
     return validated

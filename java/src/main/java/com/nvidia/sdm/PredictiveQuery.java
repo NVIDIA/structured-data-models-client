@@ -37,9 +37,11 @@ import java.util.function.Function;
  */
 public final class PredictiveQuery {
   private final String text;
+  private final List<String> via;
 
-  private PredictiveQuery(String text) {
+  private PredictiveQuery(String text, List<String> via) {
     this.text = text;
+    this.via = via;
   }
 
   /**
@@ -53,7 +55,7 @@ public final class PredictiveQuery {
       throw new StructuredDataException(
           "query must be a non-empty string", "INVALID_REQUEST", Map.of(), null);
     }
-    return new PredictiveQuery(text);
+    return new PredictiveQuery(text, List.of());
   }
 
   /**
@@ -69,6 +71,37 @@ public final class PredictiveQuery {
   /** The query's text, as given. */
   public String text() {
     return text;
+  }
+
+  /**
+   * This query with {@code links}, the link columns its paths must use, each {@code
+   * "table.column"}, where two tables are joined by more than one path, as Python's {@code via}
+   * is. Without it the client picks the path most rows follow and warns, naming the {@code via}
+   * that picks each other path ({@code docs/development/designs/path-choice.md}).
+   *
+   * @throws StructuredDataException {@code INVALID_REQUEST} when a link column is null or blank
+   */
+  public PredictiveQuery via(List<String> links) {
+    if (links == null || links.stream().anyMatch(l -> l == null || blank(l))) {
+      throw new StructuredDataException(
+          "via must be a list of link columns, such as [\"orders.store_id\"]",
+          "INVALID_REQUEST", Map.of(), null);
+    }
+    return new PredictiveQuery(text, List.copyOf(links));
+  }
+
+  /** The link columns this query's paths must use; empty where none are given. */
+  public List<String> via() {
+    return via;
+  }
+
+  /** The query as the core reads it (contract 89): its text alone, or its text and {@link #via()}. */
+  Object question() {
+    if (via.isEmpty()) return text;
+    Map<String, Object> asked = new LinkedHashMap<>();
+    asked.put("text", text);
+    asked.put("via", via);
+    return asked;
   }
 
   /**
@@ -89,7 +122,7 @@ public final class PredictiveQuery {
     SourceRun chosen = SourceRun.of(schema.source());
     try (Host.Finished finished = Host.run(
         Map.of("op", "labels_source", "provider", chosen.choice(), "schema", 1, "input", 2),
-        Map.of(1, Host.attachment(schema.toHeld()), 2, Host.attachment(options.input(text))),
+        Map.of(1, Host.attachment(schema.toHeld()), 2, Host.attachment(options.input(question()))),
         new Host.Call(chosen.provider(), null, chosen.held()))) {
       return labelTable(finished);
     }
@@ -210,7 +243,7 @@ public final class PredictiveQuery {
     operation.put("options", List.of());
     Map<Integer, Object> attachments = new LinkedHashMap<>();
     attachments.put(1, Host.attachment(schema.toHeld()));
-    attachments.put(2, Host.attachment(text));
+    attachments.put(2, Host.attachment(question()));
     attachments.put(3, Indices.column(options.indices(), ArrowData.allocator()));
     attachments.put(5, Host.optionAttachment(values(options)));
     if (options.candidates() != null) {
@@ -348,6 +381,6 @@ public final class PredictiveQuery {
 
   @Override
   public String toString() {
-    return "PredictiveQuery(" + text + ")";
+    return "PredictiveQuery(" + text + (via.isEmpty() ? "" : ", via=" + via) + ")";
   }
 }

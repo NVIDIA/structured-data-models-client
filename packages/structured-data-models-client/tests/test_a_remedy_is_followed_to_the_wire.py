@@ -75,11 +75,11 @@ def two_ways_to_one_table() -> Schema:
     return schema
 
 
-def test_an_ambiguous_link_is_followed_by_its_plain_name_and_said(
+def test_an_ambiguous_link_is_followed_and_said_with_the_via_for_the_other(
     two_ways_to_one_table: Schema,
 ) -> None:
-    """No longer refused, so there is no remedy to follow: orders.user_id is
-    named as the key it points to, and is followed over ship_user_id."""
+    """No longer refused, so there is no remedy to follow: one of the two
+    links is followed, and the warning names the via for the other."""
     query = PredictiveQuery(
         'PREDICT SUM(orders.price, 0, 30, days) FOR EACH users.user_id',
         two_ways_to_one_table,
@@ -96,10 +96,16 @@ def test_an_ambiguous_link_is_followed_by_its_plain_name_and_said(
     ]
     assert len(said) == 1, said
     assert 'unlink(' not in said[0]
+    followed = (
+        'ship_user_id'
+        if 'follow orders -> users (orders.ship_user_id)' in said[0]
+        else 'user_id'
+    )
+    other = 'user_id' if followed == 'ship_user_id' else 'ship_user_id'
     assert (
-        'the labels follow orders -> users (orders.user_id), since its link '
-        'columns are named as the keys they point to' in said[0]
+        f'the labels follow orders -> users (orders.{followed})' in said[0]
     ), said
+    assert f"via=['orders.{other}']" in said[0], said
 
 
 def test_a_refusal_written_any_other_way_keeps_its_words() -> None:

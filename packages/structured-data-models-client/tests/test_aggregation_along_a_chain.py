@@ -334,9 +334,15 @@ SHIPMENTS_ROUTE = (
     'details -> shipments -> territories (details.shid, shipments.tid)'
 )
 FEWEST_LINKS = 'since it has the fewest links'
-COVERAGE = 'since its links hold a key on clearly more rows'
-PLAIN_NAME = 'since its link columns are named as the keys they point to'
+REACH = "since more of the counted table's rows reach a row of the other"
 ALPHABETICAL = 'since its link columns come first in alphabetical order'
+
+
+def reach(frame: pd.DataFrame, column: str) -> int:
+    """How many details reach a territory through their order by
+    `column` (`path-choice.md`): the order exists and names a territory."""
+    placed = orders().set_index('oid')['tid'].dropna()
+    return int(frame[column].isin(placed.index).sum())
 
 
 def assert_one_route_warning(
@@ -346,17 +352,17 @@ def assert_one_route_warning(
     text = caught[0]
     assert f'the labels follow {chosen}, {rule}' in text, text
     listed = text.split('Routes found: ')[1]
-    # Routes that differ at their last link are chosen among by naming
-    # one as the entity; routes sharing it cannot be, and the warning says
-    # how to leave a link out of the schema instead.
+    # Every other route is offered as the `via` that picks it; routes that
+    # differ at their last link may also be chosen by naming it as the
+    # entity, and routes sharing it say so.
+    assert 'give the query via: via=[' in text, text
     last_links = {route.rsplit(', ', 1)[-1].rstrip(')') for route in found}
     if len(last_links) > 1:
-        assert listed.split('. To choose')[0] == '; '.join(found), text
-        assert 'FOR EACH <table>.<link column>' in text, text
+        assert listed.split('. To follow another')[0] == '; '.join(found), text
+        assert 'FOR EACH' in text, text
     else:
         assert listed.split('. The routes differ')[0] == '; '.join(found), text
         assert 'differ only before their last link' in text, text
-        assert 'out of the schema' in text, text
         assert 'FOR EACH' not in text, text
 
 
@@ -373,10 +379,10 @@ def with_links_named(*names: str, shifted: str | None = None) -> pd.DataFrame:
 
 
 @pytest.mark.parametrize('order', ['as written', 'reversed'])
-def test_coverage_chooses_among_routes_as_short(order):
+def test_reach_chooses_among_routes_as_short(order):
     """details.oid misses a row and orders.tid one in twelve, so the route
     through orders reaches about 89% of details; the one through shipments
-    reaches every detail: more than ten points clearly more."""
+    reaches every detail: more rows, so it is followed."""
     links = TWO_HOPS + [DETAILS_TO_SHIPMENTS, SHIPMENTS_TO_TERRITORIES]
     if order == 'reversed':
         links = links[::-1]
@@ -390,28 +396,29 @@ def test_coverage_chooses_among_routes_as_short(order):
     assert labels.label.tolist() == want
     assert want != expected(labels, TWO_HOPS, 'SUM')
     assert_one_route_warning(
-        caught, SHIPMENTS_ROUTE, COVERAGE, [ORDERS_ROUTE, SHIPMENTS_ROUTE]
+        caught, SHIPMENTS_ROUTE, REACH, [ORDERS_ROUTE, SHIPMENTS_ROUTE]
     )
 
 
-def test_a_link_named_as_its_key_comes_before_a_role_link():
-    """details.a_oid comes first by name and covers as many rows, but
-    details.oid is named as the key it points to."""
+def test_a_link_named_as_its_key_has_no_say():
+    """details.a_oid holds what details.oid holds, so both reach as many
+    rows; a_oid comes first by name, whatever the names say of keys."""
     labels, caught = labels_and_warnings(
         'PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid',
         [Relationship('details', 'a_oid', 'orders', 'oid')] + TWO_HOPS,
-        details=with_links_named(shifted='a_oid'),
+        details=with_links_named('a_oid'),
     )
     assert labels.label.tolist() == expected(labels, TWO_HOPS, 'SUM')
     by_role = 'details -> orders -> territories (details.a_oid, orders.tid)'
     assert_one_route_warning(
-        caught, ORDERS_ROUTE, PLAIN_NAME, [ORDERS_ROUTE, by_role]
+        caught, by_role, ALPHABETICAL, [by_role, ORDERS_ROUTE]
     )
 
 
-def test_role_links_alike_in_all_else_follow_the_first_by_name():
-    """Two foreign keys from details into orders, both role links, holding a
-    key in the same rows: details.a_oid comes before details.b_oid."""
+def test_routes_as_short_follow_the_one_reaching_more_then_the_first_by_name():
+    """Two foreign keys from details into orders, holding a key in the same
+    rows, b_oid pointing at the next order: the one reaching more details
+    is followed, details.a_oid where they reach as many."""
     labels, caught = labels_and_warnings(
         'PREDICT COUNT(details.*, 0, 30, days) FOR EACH territories.tid',
         [
@@ -421,13 +428,17 @@ def test_role_links_alike_in_all_else_follow_the_first_by_name():
         ],
         details=with_links_named('a_oid', shifted='b_oid'),
     )
-    # a_oid holds what oid holds, so the labels are oid's.
-    assert labels.label.tolist() == expected(labels, TWO_HOPS, 'COUNT')
+    frame = with_links_named('a_oid', shifted='b_oid')
+    a, b = reach(frame, 'a_oid'), reach(frame, 'b_oid')
     route = 'details -> orders -> territories (details.{}_oid, orders.tid)'
+    if a >= b:
+        # a_oid holds what oid holds, so the labels are oid's.
+        assert labels.label.tolist() == expected(labels, TWO_HOPS, 'COUNT')
+    chosen = route.format('a' if a >= b else 'b')
     assert_one_route_warning(
         caught,
-        route.format('a'),
-        ALPHABETICAL,
+        chosen,
+        ALPHABETICAL if a == b else REACH,
         [route.format('a'), route.format('b')],
     )
 
@@ -634,8 +645,9 @@ def test_a_key_repeated_in_a_middle_table_counts_each_row_once():
     assert labels.label.tolist() == expected(labels, TWO_HOPS, 'SUM')
 
 
-def test_a_database_source_measures_coverage_with_its_key_counts():
-    """The same choice as from frames, its coverage counted by the source."""
+def test_a_database_source_counts_reach_on_its_rows():
+    """The same choice as from frames, its reach counted on the source's
+    rows."""
     links = TWO_HOPS + [DETAILS_TO_SHIPMENTS, SHIPMENTS_TO_TERRITORIES]
     labels, caught = source_labels_and_warnings(
         'PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid',
@@ -646,6 +658,6 @@ def test_a_database_source_measures_coverage_with_its_key_counts():
     assert_one_route_warning(
         caught,
         SHIPMENTS_ROUTE,
-        COVERAGE,
+        REACH,
         [ORDERS_ROUTE, SHIPMENTS_ROUTE],
     )

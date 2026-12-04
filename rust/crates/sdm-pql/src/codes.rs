@@ -73,6 +73,10 @@ pub const JOIN_EVENT_COLUMN_IN_ENTITY_FILTER: &str = "PQL_JOIN_EVENT_COLUMN_IN_E
 /// reaches other than side by side in one `AND` or one `OR` with no `NOT`
 /// on them (owner, 4 Dec): no `codes.py` counterpart.
 pub const JOIN_REPEATED_TABLE_NEEDS_COUNT: &str = "PQL_JOIN_REPEATED_TABLE_NEEDS_COUNT";
+/// A `via` given with the query that no path of the query can use: a
+/// column that is no link, a link no path uses, or links no single path
+/// uses together (`path-choice.md`): no `codes.py` counterpart.
+pub const VIA_NOT_USABLE: &str = "PQL_VIA_NOT_USABLE";
 pub const MODEL_FOR_REQUIRES_PRETRAINED: &str = "PQL_MODEL_FOR_REQUIRES_PRETRAINED";
 pub const MODEL_ENTITY_IDS_REQUIRE_PRETRAINED: &str = "PQL_MODEL_ENTITY_IDS_REQUIRE_PRETRAINED";
 pub const MODEL_FOR_REQUIRES_ENTITY_IDS: &str = "PQL_MODEL_FOR_REQUIRES_ENTITY_IDS";
@@ -109,7 +113,7 @@ pub const VALUE_INT_OUT_OF_RANGE: &str = "PQL_VALUE_INT_OUT_OF_RANGE";
 pub const VALUE_INVALID_LITERAL: &str = "PQL_VALUE_INVALID_LITERAL";
 
 /// Every code, in the order `codes.py` defines them.
-pub const ALL: [&str; 88] = [
+pub const ALL: [&str; 89] = [
     PARSE_SYNTAX,
     SCHEMA_UNKNOWN_TABLE,
     SCHEMA_UNKNOWN_COLUMN,
@@ -164,6 +168,7 @@ pub const ALL: [&str; 88] = [
     JOIN_AMBIGUOUS_TARGET_VALUE,
     JOIN_EVENT_COLUMN_IN_ENTITY_FILTER,
     JOIN_REPEATED_TABLE_NEEDS_COUNT,
+    VIA_NOT_USABLE,
     MODEL_FOR_REQUIRES_PRETRAINED,
     MODEL_ENTITY_IDS_REQUIRE_PRETRAINED,
     MODEL_FOR_REQUIRES_ENTITY_IDS,

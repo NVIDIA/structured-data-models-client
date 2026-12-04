@@ -3,9 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Where a generated case's tables are read from: frames, DuckDB, SQLite,
-Postgres (where `SDM_POSTGRES_TEST_DSN` names a server), and a source of
-the caller's own, `InMemorySource`, written against the public `Source`
-interface alone (`docs/reference/data-providers.md`).
+Postgres (where `SDM_POSTGRES_TEST_DSN` names a server), and sources of
+the caller's own, `InMemorySource` and `PartnerLikeSource`, written
+against the public `Source` interface alone
+(`docs/reference/data-providers.md`).
 
 `stored` is each table as the source holds it, which is what the oracle
 reads: SQLite has no decimal or time type, so a decimal is held as a
@@ -36,6 +37,7 @@ from sdm_client.provider import (
     Describe,
     DescribePart,
     Fallback,
+    FilterKind,
     KeyIn,
     NotNull,
     Scan,
@@ -121,6 +123,34 @@ class InMemorySource(Source):
         else:
             rows = []
         return pa.Table.from_pylist(rows, schema=expected)
+
+
+class PartnerLikeSource(InMemorySource):
+    """A source of the caller's own that is not SQL, as a partner writes
+    one: it declares the ``IN`` and ``COMPARE`` filters but applies none,
+    returning more rows than asked (the contract allows more, never
+    fewer), and answers every scan shuffled, in small batches."""
+
+    def capabilities(self) -> Capabilities:
+        return Capabilities(
+            fallback=Fallback(max_rows=10_000_000, max_bytes=2**31),
+            text_times=TextTimes.CLIENT_RULES,
+            filters=frozenset({FilterKind.IN, FilterKind.COMPARE}),
+        )
+
+    def answer(self, request: Any, expected: Any) -> Any:
+        if not isinstance(request, Scan):
+            return super().answer(request, expected)
+        table = self.tables[request.table.table].select(list(request.columns))
+        order = pa.array(
+            sorted(range(table.num_rows), key=lambda i: (i * 7919) % 104729)
+        )
+        table = table.take(order)
+        if request.limit is not None:
+            table = table.slice(0, request.limit)
+        return pa.Table.from_batches(
+            table.to_batches(max_chunksize=7), schema=table.schema
+        )
 
 
 def _holds(table: pa.Table, condition: Any) -> Any:
@@ -211,6 +241,8 @@ def opened(
         yield None
     elif source == 'custom':
         yield InMemorySource({n: arrow(f) for n, f in tables.items()})
+    elif source == 'partner':
+        yield PartnerLikeSource({n: arrow(f) for n, f in tables.items()})
     elif source == 'duckdb':
         duckdb = pytest.importorskip('duckdb')
         from sdm_client import DuckDBSource

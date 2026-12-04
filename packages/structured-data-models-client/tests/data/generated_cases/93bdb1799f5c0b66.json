@@ -9,11 +9,31 @@
      [
       {
        "type": "str",
-       "value": "Paris"
+       "value": "Nice"
       },
       {
        "type": "float",
        "value": 39.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "Paris"
+      },
+      {
+       "type": "float",
+       "value": -1.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "paris"
+      },
+      {
+       "type": "float",
+       "value": -1.0
       }
      ]
     ],
@@ -22,6 +42,16 @@
       {
        "type": "str",
        "value": "Paris"
+      },
+      {
+       "type": "float",
+       "value": 27.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "paris"
       },
       {
        "type": "float",
@@ -37,13 +67,23 @@
       },
       {
        "type": "float",
-       "value": 38.0
+       "value": 37.0
       }
      ],
      [
       {
        "type": "str",
        "value": "Paris"
+      },
+      {
+       "type": "float",
+       "value": 38.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "paris"
       },
       {
        "type": "float",
@@ -59,13 +99,23 @@
       },
       {
        "type": "float",
-       "value": 31.0
+       "value": 34.0
       }
      ],
      [
       {
        "type": "str",
        "value": "Paris"
+      },
+      {
+       "type": "float",
+       "value": 39.0
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "paris"
       },
       {
        "type": "float",

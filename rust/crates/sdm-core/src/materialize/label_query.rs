@@ -9,12 +9,13 @@ use arrow_array::{
 };
 use arrow_buffer::{OffsetBuffer, ScalarBuffer};
 use arrow_schema::Field as ArrowField;
+use sdm_contract::question::Question;
 
 /// Only label inputs: no model options, request state, neighbors or scoring rows.
 pub(crate) struct Inputs {
     pub frames: Option<frames::FrameGraph>,
     pub description: SourceDescription,
-    pub query: String,
+    pub query: Question,
     pub pending: Option<sdm_contract::ops::HeldSchema>,
     pub types: sdm_schema::assemble::HostTypes,
     pub facts: HostFacts,
@@ -184,7 +185,7 @@ pub(crate) async fn extract(
     let validated = validation
         .query
         .as_ref()
-        .ok_or_else(|| unresolved(&inputs.query, &validation.diagnostics))?;
+        .ok_or_else(|| unresolved(&inputs.query.text, &validation.diagnostics))?;
     if validation.ranking.is_some() {
         return Err(not_yet("ranking_labels"));
     }

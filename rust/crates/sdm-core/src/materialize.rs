@@ -62,9 +62,11 @@ pub(crate) mod frames;
 pub(crate) mod label_query;
 mod path;
 mod pushdown;
+mod reach;
 mod routes;
 mod values;
 
+use sdm_contract::question::Question;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -166,7 +168,7 @@ pub use sdm_contract::ops::REQUEST_STATE_VERSION;
 pub(crate) struct Inputs {
     pub frames: Option<frames::FrameGraph>,
     pub description: SourceDescription,
-    pub query: String,
+    pub query: Question,
     pub indices: Option<ArrowData>,
     /// The rows a ranking is over (`Materialize.candidates`), as the host
     /// gave them.
@@ -3235,7 +3237,7 @@ pub(crate) async fn run(asker: Asker, inputs: Inputs) -> Result<OperationResult,
     let (steps, ranked, facts, links) = resolved(&inputs);
     // A ranking, asked as one binary question per candidate.
     if let Some(plan) = ranked {
-        if crate::pql::explained_query(&inputs.query).is_some() {
+        if crate::pql::explained_query(&inputs.query.text).is_some() {
             return Err(CoreError::new(
                 Sentence::ModelLacksOutputs,
                 "explanations are unavailable for client-assembled candidate rankings",
@@ -3361,7 +3363,8 @@ pub(crate) async fn run(asker: Asker, inputs: Inputs) -> Result<OperationResult,
     let mut gathered = Vec::with_capacity(bound as usize);
     for step in 1..=bound {
         let mut asked = inputs.clone();
-        asked.query = steps.step(u64::from(step));
+        // Each step is asked with the query's `via` (`path-choice.md`).
+        asked.query.text = steps.step(u64::from(step));
         asked.memo = None;
         let tagged = |e: CoreError| in_step(e, step, bound);
         let done = one(&asker, asked).await;
@@ -3749,7 +3752,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     let (Some(validated), Some(source_query), Some(mut plan)) =
         (validation.query, validation.text, validation.plan)
     else {
-        return Err(unresolved(&query, &validation.diagnostics));
+        return Err(unresolved(&query.text, &validation.diagnostics));
     };
     // The tables of a column's values the query was resolved with, each
     // added to the graph with its links (`per-value-entities.md`).

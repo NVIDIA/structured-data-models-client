@@ -2,15 +2,16 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Which path an aggregation follows when its table reaches the entity's
-//! by more than one: the planner chooses (`sdm_plan::choose`), by rules
-//! that read each link's share of rows holding a key. This module reads
-//! those shares, once per request, for the links the plan names alone
-//! (`sdm_plan::counts_needed`): by counts of rows asked together of a source, or
-//! from the frames in memory. It then makes each windowed aggregation
-//! follow the path chosen, and gives each choice's warning: at once, or,
-//! for a path through a shared parent, once the labels are read and how
-//! many of the entity's rows reach no parent is known ([`SharedWarning`]).
+//! Which path an aggregation, or a column read on another table, follows
+//! when its table reaches the other by more than one: the planner chooses
+//! (`sdm_plan::choose`, `sdm_plan::choose_references`), by rules that read
+//! how many rows each path brings to the other table, its reach
+//! (`path-choice.md`). This module reads the reach, once per request, of
+//! the paths the plan names alone (`sdm_plan::reach_needed`), through
+//! [`super::reach`]. It then makes each windowed aggregation follow the
+//! path chosen, and gives each choice's warning: at once, or, for a path
+//! through a shared parent, once the labels are read and how many of the
+//! entity's rows reach no parent is known ([`SharedWarning`]).
 
 use sdm_contract::plan::{PathKey, Plan};
 
@@ -46,8 +47,9 @@ pub(super) async fn choose(
     asked: &mut Asked,
     plan: &mut Plan,
 ) -> Result<Vec<SharedWarning>, CoreError> {
-    let shared = chosen(asker, frames, graph, asked, plan).await?;
-    for warning in sdm_plan::reference_warnings(plan) {
+    let reach = super::reach::reach(asker, frames, graph, &sdm_plan::reach_needed(plan)).await?;
+    let shared = chosen(asker, asked, plan, &reach);
+    for warning in sdm_plan::choose_references(plan, &reach) {
         asker.warn(warning);
     }
     for warning in read_as_now(asked, plan) {
@@ -96,19 +98,9 @@ fn read_as_now(asked: &Asked, plan: &Plan) -> Vec<CoreWarning> {
         .collect()
 }
 
-async fn chosen(
-    asker: &Asker,
-    frames: Option<&FrameGraph>,
-    graph: &Graph,
-    asked: &mut Asked,
-    plan: &mut Plan,
-) -> Result<Vec<SharedWarning>, CoreError> {
+fn chosen(asker: &Asker, asked: &mut Asked, plan: &mut Plan, reach: &[u64]) -> Vec<SharedWarning> {
     let mut shared = Vec::new();
-    if plan.choices.is_empty() {
-        return Ok(shared);
-    }
-    let shares = coverage(asker, frames, graph, &sdm_plan::counts_needed(plan)).await?;
-    for decision in sdm_plan::choose(plan, &shares) {
+    for decision in sdm_plan::choose(plan, reach) {
         // A column read on the aggregated rows of the table the
         // aggregation reaches follows the path it follows, where it is
         // read the same way along it.
@@ -139,82 +131,5 @@ async fn chosen(
             asker.warn(decision.warning);
         }
     }
-    Ok(shared)
-}
-
-/// The share of each of `links`' table's rows that hold a value of its
-/// column: from the frames, or by counts of the source's rows, all asked
-/// in one step.
-async fn coverage(
-    asker: &Asker,
-    frames: Option<&FrameGraph>,
-    graph: &Graph,
-    links: &[GraphLink],
-) -> Result<Vec<f64>, CoreError> {
-    let share = |rows: u64, present: u64| {
-        if rows == 0 {
-            0.0
-        } else {
-            present as f64 / rows as f64
-        }
-    };
-    if links.is_empty() {
-        return Ok(Vec::new());
-    }
-    if let Some(frames) = frames {
-        return links
-            .iter()
-            .map(|l| {
-                let (rows, present) = frames.non_null(&l.child, l.column()?)?;
-                Ok(share(rows as u64, present as u64))
-            })
-            .collect();
-    }
-    // Each table's rows and each link's rows holding a value, counted
-    // together in one step: `COUNT(*)` and `COUNT(column)`, never the
-    // distinct values a key count reads, which no share needs.
-    let mut tables: Vec<&str> = Vec::new();
-    for link in links {
-        if !tables.contains(&link.child.as_str()) {
-            tables.push(&link.child);
-        }
-    }
-    let source = |name: &str| {
-        graph
-            .table(name)
-            .map(|table| table.source.clone())
-            .ok_or_else(|| internal("a table of a route is not in the graph"))
-    };
-    let mut requests = Vec::with_capacity(tables.len() + links.len());
-    for table in &tables {
-        requests.push(DataRequest::CountRows {
-            table: source(table)?,
-            filters: vec![],
-        });
-    }
-    for link in links {
-        requests.push(DataRequest::CountRows {
-            table: source(&link.child)?,
-            filters: vec![sdm_contract::data::Filter::NotNull {
-                column: link.column()?.to_owned(),
-            }],
-        });
-    }
-    let counts = crate::describe::ask_all_vec(asker, requests)
-        .await?
-        .iter()
-        .map(row_count)
-        .collect::<Result<Vec<u64>, CoreError>>()?;
-    let (rows, present) = counts.split_at(tables.len());
-    links
-        .iter()
-        .zip(present)
-        .map(|(link, &present)| {
-            let at = tables
-                .iter()
-                .position(|t| *t == link.child)
-                .ok_or_else(|| internal("a link's table was not counted"))?;
-            Ok(share(rows[at], present))
-        })
-        .collect()
+    shared
 }

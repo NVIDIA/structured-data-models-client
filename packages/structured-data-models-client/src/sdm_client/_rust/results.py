@@ -954,7 +954,14 @@ class CoreQuery:
     num_forecasts: int | None
     refusal: StructuredDataError | None
     columns: QueryColumns | None = None
+    via: tuple[str, ...] = ()
 
     def to_string(self) -> str:
-        r"""The query's text, which materialize sends."""
+        r"""The query's text, which the request keeps as its query."""
         return self.text
+
+    def question(self) -> Any:
+        r"""The query as materialize sends it: its text, with ``via``."""
+        from sdm_client._rust import codec
+
+        return codec.question(self.text, self.via)

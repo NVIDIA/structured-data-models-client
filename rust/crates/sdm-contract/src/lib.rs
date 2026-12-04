@@ -33,6 +33,7 @@ pub mod names;
 pub mod ops;
 pub mod plan;
 pub mod pql;
+pub mod question;
 pub mod rebind;
 pub mod result;
 pub mod run;
@@ -60,7 +61,7 @@ pub use scalar::Scalar;
 pub use types::{ColumnType, Field, Unit};
 
 /// The contract version this build speaks.
-pub const CONTRACT_VERSION: u32 = 88;
+pub const CONTRACT_VERSION: u32 = 89;
 
 /// The JSON Schema of [`ControlMessage`], as committed: pretty-printed, with
 /// a trailing newline. Its `$defs` hold [`ops::Attachments`] too, the JSON

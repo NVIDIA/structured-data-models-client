@@ -731,7 +731,7 @@ fn a_long_and_or_or_chain_is_refused_at_the_depth_limit_in_bounded_time() {
             for op in ["AND", "OR"] {
                 let started = std::time::Instant::now();
                 let validation =
-                    validate(&chain(op, 10_000), &shop(), &relational, &facts(), &NoZones)
+                    validate(chain(op, 10_000), &shop(), &relational, &facts(), &NoZones)
                         .unwrap()
                         .0;
                 assert!(!validation.accepted, "{op}");

@@ -320,7 +320,7 @@ fn node_order_decides_between_an_out_of_range_and_another_bad_literal() {
     );
     // A D8 literal built first is still refused by name.
     let error = validate(
-        &filtered("orders.ts > 20240101-01-01 AND orders.ts < 1600-01-01"),
+        filtered("orders.ts > 20240101-01-01 AND orders.ts < 1600-01-01"),
         &shop(),
         &relational,
         &declared,
@@ -337,7 +337,7 @@ fn node_order_decides_between_an_out_of_range_and_another_bad_literal() {
 /// warnings the reading gave.
 fn read_literal(literal: &str, facts: &HostFacts) -> (Option<String>, Vec<CoreWarning>) {
     let validation = resolve(
-        &filtered(&format!("orders.ts > {literal}")),
+        filtered(&format!("orders.ts > {literal}")),
         &shop(),
         &profile(ProfileName::Relational),
         facts,

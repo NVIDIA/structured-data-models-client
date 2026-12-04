@@ -236,7 +236,7 @@ fn found() -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for (name, graph) in schemas() {
         for entity in entities(&graph) {
-            let Ok(planner) = Planner::new(&graph, &at(&entity)) else {
+            let Ok(planner) = Planner::new(&graph, &at(&entity), &[]) else {
                 out.insert(format!("{name} | {entity}"), "unplanned".to_owned());
                 continue;
             };
@@ -279,7 +279,9 @@ fn digest(text: &str) -> u64 {
 /// The pairs reached before routes down, up and down were searched, with
 /// their routes, as (how many, [`digest`] of their lines): read at the
 /// commit before, as this test's failure prints them there.
-const BEFORE: (usize, u64) = (4508, 0x36f9_ec78_bd22_aee2);
+/// Retaken when owner decision D1 dropped the rule that put a link named
+/// like its key first: routes as short now tie by their columns alone.
+const BEFORE: (usize, u64) = (4508, 0x043f_c90d_95f2_a9b4);
 
 #[test]
 fn every_pair_reached_before_is_reached_as_before() {

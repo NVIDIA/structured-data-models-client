@@ -4,6 +4,7 @@
 
 //! Operation dispatch: a typed operation to the body of its run.
 
+use sdm_contract::question::Question;
 use std::sync::Arc;
 
 use sdm_contract::ops::{
@@ -437,7 +438,7 @@ pub fn start(
             })
         }
         Operation::ValidateQuery(request) => {
-            let query: String = take_json(&mut attachments, request.query)?;
+            let query: Question = take_json(&mut attachments, request.query)?;
             let held: HeldSchema = take_json(&mut attachments, request.schema)?;
             let schema = sdm_schema::graph::from_held(&held)?;
             let zones = Arc::clone(&zones);
@@ -570,7 +571,8 @@ fn from_state(
     };
     // The query rides with the state: the constant-context notice names the
     // target from it where the wire calls it TARGET.
-    let query: String = take_json(attachments, request_state.query)?;
+    let query: Question = take_json(attachments, request_state.query)?;
+    let query = query.text;
     // A forecast's later steps, each as the first is.
     let forecast = match &request_state.forecast {
         None => None,
@@ -580,7 +582,8 @@ fn from_state(
                 let Some(Attachment::Bytes(payload)) = attachments.remove(&step.payload) else {
                     return Err(internal("the payload is not the bytes named"));
                 };
-                let query: String = take_json(attachments, step.query)?;
+                let query: Question = take_json(attachments, step.query)?;
+                let query = query.text;
                 // Each step's call carries its own id.
                 let Some(request_id) = step.request_id.clone() else {
                     return Err(CoreError::new(
@@ -623,7 +626,8 @@ fn from_state(
                 let Some(Attachment::Bytes(payload)) = attachments.remove(&part.payload) else {
                     return Err(internal("the payload is not the bytes named"));
                 };
-                let query: String = take_json(attachments, part.query)?;
+                let query: Question = take_json(attachments, part.query)?;
+                let query = query.text;
                 let Some(request_id) = part.request_id.clone() else {
                     return Err(CoreError::new(
                         Sentence::StateUnread,
@@ -701,7 +705,7 @@ pub(crate) fn materialize(
             // at the run's start, where a column with no facts is read from
             // the source (`crate::discover`).
             let held: HeldSchema = take_json(&mut attachments, request.schema)?;
-            let query: String = take_json(&mut attachments, request.query)?;
+            let query: Question = take_json(&mut attachments, request.query)?;
             let indices = match request.indices {
                 Some(id) => match attachments.remove(&id) {
                     Some(Attachment::Arrow(data)) => Some(data),

@@ -118,7 +118,7 @@ def _gather_locked(
 
     anchor = options.get('anchor_time')
     call = {
-        'query': query.to_string(),
+        'query': query.question(),
         'candidates': None if candidates is None else _candidates(candidates),
         'anchor_time': _anchor(anchor),
         'anchor_entity': isinstance(anchor, str) and anchor == 'entity',

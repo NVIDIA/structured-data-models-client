@@ -84,6 +84,10 @@ class PredictiveQuery:
     Args:
         query: PQL query text.
         data: A schema or mapping of table names to DataFrames.
+        via: The link columns the query's paths must use, each
+            ``'table.column'``, where two tables are joined by more than one
+            path. Without it the client picks the path most rows follow and
+            warns, naming the ``via`` that picks each other path.
 
     Raises:
         StructuredDataError: If the query is empty or the data is invalid.
@@ -93,12 +97,24 @@ class PredictiveQuery:
         self,
         query: str,
         data: Schema | Mapping[str, pd.DataFrame],
+        *,
+        via: Sequence[str] | None = None,
     ) -> None:
         if not isinstance(query, str) or not query.strip():
             raise StructuredDataError(
                 'query must be a non-empty string', code='INVALID_REQUEST'
             )
+        if via is not None and (
+            isinstance(via, str)
+            or not isinstance(via, Sequence)
+            or not all(isinstance(v, str) and v.strip() for v in via)
+        ):
+            raise StructuredDataError(
+                "via must be a list of link columns, such as ['orders.store_id']",
+                code='INVALID_REQUEST',
+            )
         self.text = query
+        self.via: tuple[str, ...] = () if via is None else tuple(via)
         self.schema = (
             data if isinstance(data, Schema) else Schema.from_data(dict(data))
         )
@@ -136,6 +152,7 @@ class PredictiveQuery:
             anchor_time,
             random_seed,
             max_iterations,
+            self.via,
         )
 
     def materialize(
@@ -609,7 +626,7 @@ class PredictiveQuery:
         from sdm_client._rust.spec import held_schema
 
         accepted, messages, held, resolved, remedy = s0.validate(
-            self.text, held_schema(self.schema), profile
+            self.text, held_schema(self.schema), profile, self.via
         )
         if not accepted:
             raise self._refusal(messages, profile, remedy)
@@ -621,6 +638,7 @@ class PredictiveQuery:
             num_forecasts=None if resolved is None else resolved.num_forecasts,
             refusal=None,
             columns=None if resolved is None else resolved.columns,
+            via=self.via,
         )
 
     def _refusal(
@@ -723,7 +741,8 @@ class PredictiveQuery:
         return table, name
 
     def __repr__(self) -> str:
-        return f'PredictiveQuery({self.text!r}, {self.schema!r})'
+        via = f', via={list(self.via)!r}' if self.via else ''
+        return f'PredictiveQuery({self.text!r}, {self.schema!r}{via})'
 
 
 #: `PREDICT <table>.<column>` is the plain column target, which is the only

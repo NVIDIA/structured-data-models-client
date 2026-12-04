@@ -133,10 +133,12 @@ fn role_links_tie_in_order_of_their_columns_whatever_the_schema_s_order() {
 }
 
 #[test]
-fn a_plain_link_comes_before_role_links() {
+fn a_plain_link_and_role_links_are_ordered_by_name_alone() {
+    // Owner decision D1 (`path-choice.md`): a link named like its key has
+    // no say; before the data is read, the first by name.
     let validation = read(2, true);
-    assert_eq!(followed(&validation), ["user_id"]);
-    assert_eq!(offered(&validation), [["user_id"], ["k00"], ["k01"]]);
+    assert_eq!(followed(&validation), ["k00"]);
+    assert_eq!(offered(&validation), [["k00"], ["k01"], ["user_id"]]);
 }
 
 #[test]
