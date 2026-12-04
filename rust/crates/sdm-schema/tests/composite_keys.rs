@@ -224,7 +224,7 @@ fn a_date_timestamp_or_time_column_may_be_one_part_of_a_key_of_several() {
     let snapshots = &applied.description.tables[0];
     assert_eq!(snapshots.primary_key, ["account_id", "snapshot_date"]);
     assert_eq!(snapshots.time_column.as_deref(), Some("snapshot_date"));
-    // The time column alone stays refused as a key.
+    // The time column alone is a key too (`date-keys.md`).
     assert!(
         assemble::assemble_frames(
             SourceDescription {
@@ -237,7 +237,7 @@ fn a_date_timestamp_or_time_column_may_be_one_part_of_a_key_of_several() {
             &BTreeMap::new(),
             None,
         )
-        .is_err()
+        .is_ok()
     );
 }
 

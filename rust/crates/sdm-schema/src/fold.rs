@@ -377,18 +377,33 @@ pub fn operational(description: &SourceDescription) -> Folded {
         .as_ref()
         .map(|state| retained(&description.tables, &state.composite_links))
         .unwrap_or_default();
+    let alone = |table: &str, key: &[String]| keyed_alone(&description.tables, table, key);
+    // Each link of one column to a key folded alone folds at both ends
+    // (`date-keys.md`).
+    let to_alone: Vec<&Link> = description
+        .links
+        .iter()
+        .filter(|link| match link.as_slice() {
+            [_, referenced] => alone(&referenced.table, std::slice::from_ref(&referenced.column)),
+            _ => false,
+        })
+        .collect();
     let folds = hidden_columns(
-        description
-            .tables
-            .iter()
-            .map(|t| (t.name.clone(), t.primary_key.clone())),
-        links.iter().map(|link| {
+        description.tables.iter().map(|t| {
+            (
+                t.name.clone(),
+                t.primary_key.clone(),
+                alone(&t.name, &t.primary_key),
+            )
+        }),
+        links.iter().chain(to_alone.iter().copied()).map(|link| {
             let (foreign, referenced) = ends(link);
             (
                 foreign[0].table.clone(),
                 column_names(foreign),
                 referenced[0].table.clone(),
                 column_names(referenced),
+                alone(&referenced[0].table, &column_names(referenced)),
             )
         }),
     );
@@ -401,12 +416,13 @@ pub fn operational(description: &SourceDescription) -> Folded {
         }
     }
     for table in &mut out.tables {
-        if table.primary_key.len() > 1 {
+        if table.primary_key.len() > 1 || alone(&table.name, &table.primary_key) {
             table.primary_key = vec![names::folded_key(&table.primary_key)];
         }
     }
-    for link in links {
-        let (foreign, referenced) = ends(&link);
+    out.links.retain(|link| !to_alone.contains(&link));
+    for link in links.iter().chain(to_alone.iter().copied()) {
+        let (foreign, referenced) = ends(link);
         let folded = vec![
             ColumnRef {
                 table: foreign[0].table.clone(),
@@ -436,8 +452,8 @@ pub fn operational(description: &SourceDescription) -> Folded {
 /// for a run's description ([`operational`]) and for the graph
 /// ([`crate::graph`]) alike.
 pub fn hidden_columns(
-    keys: impl IntoIterator<Item = (String, Vec<String>)>,
-    links: impl IntoIterator<Item = (String, Vec<String>, String, Vec<String>)>,
+    keys: impl IntoIterator<Item = (String, Vec<String>, bool)>,
+    links: impl IntoIterator<Item = (String, Vec<String>, String, Vec<String>, bool)>,
 ) -> Vec<FoldedKey> {
     let mut folds: Vec<FoldedKey> = Vec::new();
     let mut add = |table: String, parts: Vec<String>| {
@@ -450,18 +466,38 @@ pub fn hidden_columns(
             folds.push(fold);
         }
     };
-    for (table, key) in keys {
-        if key.len() > 1 {
+    for (table, key, alone) in keys {
+        if key.len() > 1 || alone {
             add(table, key);
         }
     }
-    for (child, child_columns, parent, parent_columns) in links {
-        if child_columns.len() > 1 {
+    for (child, child_columns, parent, parent_columns, alone) in links {
+        if child_columns.len() > 1 || alone {
             add(child, child_columns);
             add(parent, parent_columns);
         }
     }
     folds
+}
+
+/// Whether a key of one column must still be folded: a date or a
+/// timestamp identifies a row exactly, but the model's identifiers are
+/// numbers and text, so such a key travels as its folded text
+/// (`date-keys.md`).
+pub fn folds_alone(dtype: Dtype) -> bool {
+    matches!(dtype, Dtype::Date | Dtype::Time)
+}
+
+/// Whether `table`'s key `key` is one column that [`folds_alone`].
+fn keyed_alone(tables: &[DescribedTable], table: &str, key: &[String]) -> bool {
+    let [one] = key else {
+        return false;
+    };
+    tables
+        .iter()
+        .find(|t| t.name == table && t.primary_key.as_slice() == key)
+        .and_then(|t| t.columns.iter().find(|c| &c.name == one))
+        .is_some_and(|c| folds_alone(c.dtype))
 }
 
 /// The composite links `inference` holds, where it holds any.

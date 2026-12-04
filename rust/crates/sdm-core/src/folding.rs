@@ -17,8 +17,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
+use arrow_array::types::{
+    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+    TimestampSecondType,
+};
 use arrow_array::{Array, ArrayRef, RecordBatch};
-use arrow_schema::{DataType, Field as ArrowField, Schema};
+use arrow_schema::{DataType, Field as ArrowField, Schema, TimeUnit};
 use sdm_contract::data::{DataRequest, Filter, KeySet, Relation, SEED_KEY, TieBreak, TieTerm};
 use sdm_contract::graph::FoldedKey as Fold;
 use sdm_contract::ops::SourceDescription;
@@ -139,6 +143,115 @@ fn filters(given: &[Filter], folds: &BTreeMap<String, Folded>) -> Result<Vec<Fil
         }
     }
     Ok(out)
+}
+
+/// `given` with each key-set filter on one folded column asked of the
+/// key's parts, its folded values read back into them ([`seeds`]), as a
+/// request's own seeds are (`date-keys.md`).
+fn key_sets(
+    asker: &Asker,
+    given: &[Filter],
+    folds: &BTreeMap<String, Folded>,
+) -> Result<Vec<Filter>, CoreError> {
+    given
+        .iter()
+        .map(|f| match f {
+            Filter::KeyIn { columns, keys } => match columns.as_slice() {
+                [one] if folds.contains_key(one) => {
+                    let folded = &folds[one];
+                    Ok(Filter::KeyIn {
+                        columns: folded.parts.clone(),
+                        keys: unfolded_keys(asker, keys, folded)?,
+                    })
+                }
+                _ => Ok(f.clone()),
+            },
+            other => Ok(other.clone()),
+        })
+        .collect()
+}
+
+/// `given`, a key set of one column of folded values, as a key set of the
+/// key's parts, each named as the part and cast to the type the table
+/// holds it in, so the provider compares like with like.
+fn unfolded_keys(asker: &Asker, given: &KeySet, folded: &Folded) -> Result<KeySet, CoreError> {
+    let data = asker.taken(given.attachment)?;
+    let mut parts_of: Vec<Vec<ArrayRef>> = vec![Vec::new(); folded.parts.len()];
+    for batch in &data.batches {
+        let values = batch
+            .column(0)
+            .as_string_opt::<i32>()
+            .ok_or_else(|| internal("a folded key set is not text"))?;
+        let parts = sdm_engine::fold::decode(values, folded.parts.len())?;
+        for (at, (part, data_type)) in parts.into_iter().zip(&folded.types).enumerate() {
+            let part = as_held(part, data_type)?;
+            parts_of[at].push(part);
+        }
+    }
+    let mut fields = Vec::with_capacity(folded.parts.len());
+    let mut columns: Vec<ArrayRef> = Vec::with_capacity(folded.parts.len());
+    for (name, arrays) in folded.parts.iter().zip(parts_of) {
+        let refs: Vec<&dyn Array> = arrays.iter().map(|a| a.as_ref()).collect();
+        let joined = if refs.is_empty() {
+            arrow_array::new_empty_array(&DataType::Utf8)
+        } else {
+            arrow_select::concat::concat(&refs)
+                .map_err(|_| internal("a folded key set does not join"))?
+        };
+        fields.push(Arc::new(ArrowField::new(
+            name,
+            joined.data_type().clone(),
+            true,
+        )));
+        columns.push(joined);
+    }
+    let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
+        .map_err(|_| internal("an unfolded key set does not build"))?;
+    crate::materialize::key_set(asker, batch)
+}
+
+/// A decoded key part as the table holds it: a time is decoded as UTC
+/// nanoseconds with no zone, so it is given back its unit and its zone
+/// without moving the instant; any other part is cast to the held type.
+fn as_held(part: ArrayRef, data_type: &DataType) -> Result<ArrayRef, CoreError> {
+    if data_type == &DataType::Null || part.data_type() == data_type {
+        return Ok(part);
+    }
+    let failed = || internal("a folded key part does not read back as its column's type");
+    if let DataType::Timestamp(unit, zone) = data_type
+        && matches!(part.data_type(), DataType::Timestamp(_, None))
+    {
+        let naive =
+            arrow_cast::cast(&part, &DataType::Timestamp(*unit, None)).map_err(|_| failed())?;
+        let zone = zone.clone();
+        return Ok(match unit {
+            TimeUnit::Second => Arc::new(
+                naive
+                    .as_primitive::<TimestampSecondType>()
+                    .clone()
+                    .with_timezone_opt(zone),
+            ),
+            TimeUnit::Millisecond => Arc::new(
+                naive
+                    .as_primitive::<TimestampMillisecondType>()
+                    .clone()
+                    .with_timezone_opt(zone),
+            ),
+            TimeUnit::Microsecond => Arc::new(
+                naive
+                    .as_primitive::<TimestampMicrosecondType>()
+                    .clone()
+                    .with_timezone_opt(zone),
+            ),
+            TimeUnit::Nanosecond => Arc::new(
+                naive
+                    .as_primitive::<TimestampNanosecondType>()
+                    .clone()
+                    .with_timezone_opt(zone),
+            ),
+        });
+    }
+    arrow_cast::cast(&part, data_type).map_err(|_| failed())
 }
 
 /// Nested filters, inside a value filter, as the provider is asked them.
@@ -323,11 +436,7 @@ fn seeds(asker: &Asker, given: &KeySet, folded: &Folded) -> Result<KeySet, CoreE
                 .ok_or_else(|| internal("a folded key set is not text"))?;
             let parts = sdm_engine::fold::decode(values, folded.parts.len())?;
             for ((part, name), data_type) in parts.into_iter().zip(&names).zip(&folded.types) {
-                let part = if data_type == &DataType::Null || part.data_type() == data_type {
-                    part
-                } else {
-                    arrow_cast::cast(&part, data_type).unwrap_or(part)
-                };
+                let part = as_held(part, data_type)?;
                 these.push(Arc::new(ArrowField::new(
                     name,
                     part.data_type().clone(),
@@ -403,11 +512,12 @@ pub(crate) fn rewrite(
                 return Ok(None);
             };
             let asked = expanded(columns, f);
+            let given = key_sets(asker, given, f)?;
             (
                 DataRequest::Scan {
                     table: table.clone(),
                     columns: asked.clone(),
-                    filters: filters(given, f)?,
+                    filters: filters(&given, f)?,
                     limit: *limit,
                 },
                 Some(Unfold::new(columns, &asked, f)),

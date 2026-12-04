@@ -115,14 +115,27 @@ pub fn from_description(description: &SourceDescription) -> Result<SchemaGraph, 
 /// column that is not its table's key make, over the graph folded
 /// ([`value_tables`]). Every graph is built through it.
 pub fn with_hidden(mut graph: SchemaGraph) -> SchemaGraph {
+    let alone = |table: &str, key: &[String]| {
+        let [one] = key else { return false };
+        graph
+            .tables
+            .iter()
+            .find(|t| t.name == table && t.key.as_slice() == key)
+            .and_then(|t| t.column(one))
+            .is_some_and(|c| crate::fold::folds_alone(c.dtype))
+    };
     graph.folds = hidden_columns(
-        graph.tables.iter().map(|t| (t.name.clone(), t.key.clone())),
+        graph
+            .tables
+            .iter()
+            .map(|t| (t.name.clone(), t.key.clone(), alone(&t.name, &t.key))),
         graph.links.iter().map(|l| {
             (
                 l.child.clone(),
                 l.child_columns.clone(),
                 l.parent.clone(),
                 l.parent_columns.clone(),
+                alone(&l.parent, &l.parent_columns),
             )
         }),
     );
@@ -187,10 +200,16 @@ fn value_tables(graph: &SchemaGraph) -> Vec<SchemaValueTable> {
 /// ([`SchemaGraph::folds`]) added last to its table. A graph with neither
 /// is as it is.
 pub fn folded(graph: &SchemaGraph) -> SchemaGraph {
-    let several = |columns: &[String]| columns.len() > 1;
-    if !graph.tables.iter().any(|t| several(&t.key))
-        && !graph.links.iter().any(|l| several(&l.child_columns))
-    {
+    // A key, or a link's end, is folded where the graph holds its fold:
+    // every key of several columns, and a key of one date or timestamp
+    // column (`date-keys.md`).
+    let folded_at = |table: &str, columns: &[String]| {
+        graph
+            .folds
+            .iter()
+            .any(|f| f.table == table && f.parts.as_slice() == columns)
+    };
+    if graph.folds.is_empty() {
         return graph.clone();
     }
     let mut out = graph.clone();
@@ -206,13 +225,15 @@ pub fn folded(graph: &SchemaGraph) -> SchemaGraph {
         }
     }
     for table in &mut out.tables {
-        if several(&table.key) {
+        if !table.key.is_empty() && folded_at(&table.name, &table.key) {
             table.key = vec![folded_key(&table.key)];
         }
     }
     for at in 0..graph.links.len() {
         let link = &graph.links[at];
-        if !several(&link.child_columns) {
+        if !(folded_at(&link.child, &link.child_columns)
+            && folded_at(&link.parent, &link.parent_columns))
+        {
             continue;
         }
         let source = folded_key(&link.child_columns);

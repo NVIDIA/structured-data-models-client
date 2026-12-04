@@ -82,6 +82,23 @@ impl Planner {
                 "a link of several columns reached the planner unfolded",
             ));
         }
+        // A key of one date or timestamp column travels folded
+        // (`date-keys.md`); predicting for each of its rows is not built
+        // yet, and is refused by name rather than read as a column of
+        // values.
+        let folded_alone = sdm_contract::names::folded_key(std::slice::from_ref(&entity.column));
+        if graph
+            .table(&entity.table)
+            .and_then(|t| t.single_key())
+            .is_some_and(|key| key == folded_alone)
+        {
+            return Err(CoreError::new(
+                Sentence::NotYetMaterialize,
+                "materializing this request takes a rule this core does not hold yet",
+            )
+            .with_field("operation", sdm_contract::Detail::text("materialize"))
+            .with_field("rule", sdm_contract::Detail::text("date_key_entity")));
+        }
         let resolved = entity::entity(graph, entity);
         let values: BTreeSet<String> = resolved.values.iter().cloned().collect();
         let keys = resolved

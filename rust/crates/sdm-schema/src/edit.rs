@@ -653,8 +653,10 @@ fn assign(
     if meaning == Stype::Timestamp
         && shape.time_column.is_none()
         && shape.end_time_column.as_deref() != Some(column)
-        && !shape.primary_key.iter().any(|k| k == column)
+        && (!shape.primary_key.iter().any(|k| k == column)
+            || crate::fold::folds_alone(shape.columns[index].dtype))
     {
+        // A date or timestamp key can also be the time (`date-keys.md`).
         shape.time_column = Some(column.to_owned());
     }
     if meaning == Stype::Id {

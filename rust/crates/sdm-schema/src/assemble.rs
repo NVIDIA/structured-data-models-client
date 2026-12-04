@@ -62,12 +62,13 @@ pub(crate) fn can_identify(dtype: Dtype) -> bool {
 }
 
 /// Whether `column` can be one part of a key of `parts` columns: as
-/// [`can_identify`] for a key of one column; for a key of several, a
-/// boolean, a date, a timestamp or a decimal as well, by its data type or
-/// by the type it was received as, each of which folds exactly
+/// [`can_identify`], or a date or a timestamp, which folds exactly
+/// (`date-keys.md`); for a key of several, a boolean or a decimal as
+/// well, by its data type or by the type it was received as
 /// (`composite-key-fixes.md`, rule 2).
 pub(crate) fn can_identify_part(column: &DescribedColumn, parts: usize) -> bool {
     can_identify(column.dtype)
+        || matches!(column.dtype, Dtype::Date | Dtype::Time)
         || (parts > 1
             && (matches!(column.dtype, Dtype::Date | Dtype::Time | Dtype::Bool)
                 || matches!(
@@ -783,7 +784,9 @@ fn apply_described_keys_and_times(
                 key.contains(&c.name)
                     && (key.len() == 1 || time.as_deref() != Some(c.name.as_str()))
             })
-            .filter(|c| key.len() == 1 || can_identify(c.dtype))
+            // A date or timestamp, alone or as a part, keeps its meaning: it
+            // travels folded (`date-keys.md`) and can be the time column.
+            .filter(|c| can_identify(c.dtype))
         {
             if keyed.stype != Stype::Id {
                 keyed.stype_before_key = Some(keyed.stype);
@@ -1388,6 +1391,17 @@ pub fn mark_keys(description: &mut SourceDescription) {
         let keys = joined.remove(&table.name).unwrap_or_default();
         for column in &mut table.columns {
             if keys.contains(&column.name) {
+                // A date or timestamp key or foreign key keeps its meaning;
+                // it travels folded (`date-keys.md`).
+                if crate::fold::folds_alone(column.dtype) {
+                    let before = column.stype_before_key.take();
+                    if column.stype == Stype::Id
+                        && let Some(before) = before
+                    {
+                        column.stype = before;
+                    }
+                    continue;
+                }
                 if column.stype != Stype::Id {
                     column.stype_before_key = Some(column.stype);
                     column.stype = Stype::Id;
@@ -1944,14 +1958,18 @@ mod tests {
     }
 
     #[test]
-    fn a_time_date_or_boolean_is_a_part_of_a_key_of_several_only() {
+    fn a_time_or_date_is_a_key_alone_and_a_boolean_only_a_part() {
         // A host names a timestamp `timestamp[us]`, read as `Dtype::Time`,
-        // with no received type to go by (`composite-key-fixes.md`).
-        for dtype in [Dtype::Date, Dtype::Time, Dtype::Bool] {
+        // with no received type to go by (`composite-key-fixes.md`); a
+        // date or a timestamp key travels folded (`date-keys.md`).
+        for dtype in [Dtype::Date, Dtype::Time] {
             let part = column(dtype, ColumnType::Null);
             assert!(can_identify_part(&part, 2), "{dtype:?}");
-            assert!(!can_identify_part(&part, 1), "{dtype:?}");
+            assert!(can_identify_part(&part, 1), "{dtype:?}");
         }
+        let flag = column(Dtype::Bool, ColumnType::Null);
+        assert!(can_identify_part(&flag, 2));
+        assert!(!can_identify_part(&flag, 1));
         assert!(!can_identify_part(
             &column(Dtype::Timedelta, ColumnType::Null),
             2

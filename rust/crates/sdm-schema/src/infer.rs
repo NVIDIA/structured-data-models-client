@@ -963,6 +963,7 @@ fn preview_with(
     }
     for found in &key {
         if let Some(column) = columns.iter_mut().find(|c| &c.name == found)
+            && !crate::fold::folds_alone(column.dtype)
             && (parts == 1 || matches!(column.dtype, Dtype::Int | Dtype::Float | Dtype::String))
         {
             column.stype = Stype::Id;

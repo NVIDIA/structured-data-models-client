@@ -724,12 +724,11 @@ fn keys_and_time_columns_named_are_applied_and_checked() {
     let tables = named(&[], &[("orders", None)]).unwrap();
     assert_eq!(tables[0].time_column, None);
     assert_eq!(tables[0].columns[3].stype, Stype::Timestamp);
-    // A key may then be the column that was the time column.
-    let tables = named(&[("orders", &["ts"])], &[("orders", None)]);
-    assert!(
-        tables.is_err(),
-        "the keys are applied before the times, as the reference applies them"
-    );
+    // A timestamp may be the key, alone (`date-keys.md`): it keeps meaning
+    // a timestamp, and travels to the model folded.
+    let tables = named(&[("orders", &["ts"])], &[("orders", None)]).unwrap();
+    assert_eq!(tables[0].primary_key, ["ts"]);
+    assert_eq!(tables[0].columns[3].stype, Stype::Timestamp);
     let rule = |result: Result<Vec<InferredTable>, sdm_contract::CoreError>| {
         let err = result.unwrap_err();
         (
@@ -746,10 +745,8 @@ fn keys_and_time_columns_named_are_applied_and_checked() {
         rule(named(&[("users", &["nothing"])], &[])),
         invalid("primary_keys")
     );
-    assert_eq!(
-        rule(named(&[("orders", &["ts"])], &[])),
-        invalid("primary_keys")
-    );
+    // A date key, also the time column, is answered (`date-keys.md`).
+    assert!(named(&[("orders", &["ts"])], &[]).is_ok());
     assert_eq!(rule(named(&[("users", &[])], &[])), invalid("primary_keys"));
     assert_eq!(
         rule(named(&[], &[("nowhere", Some("ts"))])),

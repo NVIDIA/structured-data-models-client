@@ -310,6 +310,14 @@ fn in_source(
     let mut at = derived.table.as_str();
     let mut steps = Vec::with_capacity(derived.steps.len());
     for step in &derived.steps {
+        // A link through a folded key joins on a column the source does not
+        // hold; such a time is computed by the client instead (`date-keys.md`).
+        if [&step.link, &step.parent_column]
+            .iter()
+            .any(|c| c.starts_with(sdm_contract::names::FOLDED_PREFIX))
+        {
+            return None;
+        }
         let link = column(at, &step.link)?;
         let key = column(&step.parent, &step.parent_column)?;
         if !(link.received == key.received || whole(&link.received) && whole(&key.received)) {
