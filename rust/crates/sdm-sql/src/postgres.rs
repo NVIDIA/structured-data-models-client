@@ -869,6 +869,15 @@ fn float_text(value: f64) -> String {
     }
 }
 
+/// Whether `window`'s column holds instants (`timestamp with time zone`),
+/// by the catalog's declaration of it.
+fn zoned(window: &sdm_contract::data::Window) -> bool {
+    window.source_type.as_deref().is_some_and(|t| {
+        let kind = t.trim().to_lowercase();
+        kind.starts_with("timestamptz") || kind.starts_with("timestamp with time zone")
+    })
+}
+
 /// The common table expression, named as `read`'s key set, that unpacks
 /// the key set bound as `$1` (the module's binding): one row per JSON row,
 /// each key column read as [`key_type`] says, else in the type the table
@@ -974,10 +983,19 @@ fn seed_cte(read: &SeedRead<'_>) -> Result<String, CoreError> {
                 })
             {
                 let alias = format!("w{position}");
+                // A seed time is a UTC instant written with no zone; a
+                // column holding instants (`timestamptz`) would read it in
+                // the session's zone, so it is read as UTC. A column of no
+                // zone or a date ignores the offset and keeps its wall clock.
+                let value = if window.is_some_and(zoned) {
+                    format!("to_jsonb(({}) || '+00:00')", path.text)
+                } else {
+                    path.json.clone()
+                };
                 timed.push(format!(
                     "\n  CROSS JOIN LATERAL jsonb_populate_record(b.base, jsonb_build_object({}, {})) AS {alias}",
                     text(&window_column[0]),
-                    path.json
+                    value
                 ));
                 format!("{alias}.{}", identifier(&window_column[0]))
             } else {

@@ -10,6 +10,7 @@ Frames and the built-in sources already answered.
 
 - A time held in a zone is read as its UTC instant, as frames and the built-in sources read it.
 - A window then counts the same rows on every source, across a daylight-saving change.
+- Whatever zone a database session is set to (B45): on Postgres, a seed time sent to a `timestamptz` column carries `+00:00`, so the session's zone never shifts it; a column of no zone or a date ignores the offset.
 - No API change.
 
 ## Where it lives
