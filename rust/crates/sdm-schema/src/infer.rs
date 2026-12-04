@@ -947,7 +947,7 @@ fn preview_with(
     let parts = key.len();
     let identifies = |dtype: Dtype| {
         matches!(dtype, Dtype::Int | Dtype::Float | Dtype::String)
-            || (parts > 1 && matches!(dtype, Dtype::Date | Dtype::Bool))
+            || (parts > 1 && matches!(dtype, Dtype::Date | Dtype::Time | Dtype::Bool))
     };
     if key.iter().any(|found| {
         columns

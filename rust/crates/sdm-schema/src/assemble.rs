@@ -69,7 +69,7 @@ pub(crate) fn can_identify(dtype: Dtype) -> bool {
 pub(crate) fn can_identify_part(column: &DescribedColumn, parts: usize) -> bool {
     can_identify(column.dtype)
         || (parts > 1
-            && (matches!(column.dtype, Dtype::Date | Dtype::Bool)
+            && (matches!(column.dtype, Dtype::Date | Dtype::Time | Dtype::Bool)
                 || matches!(
                     column.received,
                     ColumnType::Date32
@@ -1922,4 +1922,39 @@ pub(crate) fn two_ways(links: &[Link]) -> Vec<CoreWarning> {
         ));
     }
     warnings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn column(dtype: Dtype, received: ColumnType) -> DescribedColumn {
+        DescribedColumn {
+            name: "part".into(),
+            received,
+            dtype,
+            stype: Stype::Categorical,
+            stype_before_key: None,
+            nullable: true,
+            unique: false,
+            declared_type: None,
+            catalog: None,
+            exact_number: None,
+        }
+    }
+
+    #[test]
+    fn a_time_date_or_boolean_is_a_part_of_a_key_of_several_only() {
+        // A host names a timestamp `timestamp[us]`, read as `Dtype::Time`,
+        // with no received type to go by (`composite-key-fixes.md`).
+        for dtype in [Dtype::Date, Dtype::Time, Dtype::Bool] {
+            let part = column(dtype, ColumnType::Null);
+            assert!(can_identify_part(&part, 2), "{dtype:?}");
+            assert!(!can_identify_part(&part, 1), "{dtype:?}");
+        }
+        assert!(!can_identify_part(
+            &column(Dtype::Timedelta, ColumnType::Null),
+            2
+        ));
+    }
 }
