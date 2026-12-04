@@ -21,7 +21,7 @@
 //! held to it on its own), or more bytes of Arrow data held (the seeds,
 //! every scan and the answer) than `max_bytes`, end the run with `UNSUPPORTED_REQUEST` naming the request,
 //! the rule `fallback_limit`, the `limit` and its `most`. A value the fallback does
-//! not read (a time in a column that is neither a zone-less timestamp, a
+//! not read (a time in a column that is neither a timestamp, a
 //! date nor text the source declares a reading of, a key joined to seeds of another type, a column the row format
 //! does not order) ends the run the same way, rule `fallback`, naming the
 //! `field`, never silently answered otherwise. A provider's failure of a scan is the
@@ -38,9 +38,9 @@
 //! the row format's order, shuffled by the registered stream under the
 //! request's seed (RS-1, `numpy.random.default_rng(seed)`), the first `n`
 //! kept, so it is the same rows on every provider holding the same data.
-//! Times are read as the pushdowns' `CAST(column AS TIMESTAMP)` reads them:
-//! a zone-less timestamp at microseconds (a finer unit truncated toward
-//! zero, as DuckDB casts it), a date at its midnight.
+//! Times are read as UTC instants at microseconds: a zone-less timestamp as
+//! it is, one held in a zone as its UTC instant (`zoned-times.md`), a finer
+//! unit truncated toward zero, a date at its midnight.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -1141,9 +1141,10 @@ fn seed_column(seeds: &RecordBatch, name: &str) -> Result<ArrayRef, CoreError> {
         .ok_or_else(|| internal("the seeds lack a column the request names"))
 }
 
-/// `array`'s values in microseconds, as `CAST(column AS TIMESTAMP)` reads
-/// them: a zone-less timestamp of any unit (a finer one truncated toward
-/// zero) or a date at its midnight; any other type is not read, by name.
+/// `array`'s values in microseconds: a timestamp of any unit (a finer one
+/// truncated toward zero), one held in a zone read as its UTC instant, as
+/// frames and the built-in sources read it (`zoned-times.md`), or a date at
+/// its midnight; any other type is not read, by name.
 fn wall_us(
     request: &DataRequest,
     field: &str,
@@ -1164,7 +1165,9 @@ fn wall_us(
             .collect::<Result<Vec<_>, _>>()
     };
     match array.data_type() {
-        DataType::Timestamp(unit, None) => match unit {
+        // Arrow holds a zoned timestamp's UTC instant; the zone only says
+        // how to show it.
+        DataType::Timestamp(unit, _) => match unit {
             TimeUnit::Second => scaled(
                 array.as_primitive::<TimestampSecondType>().iter().collect(),
                 1_000_000,
@@ -1205,7 +1208,7 @@ fn wall_us(
             Sentence::FallbackTimeType,
             request,
             field,
-            "the in-memory fallback reads a time only from a zone-less timestamp or a date",
+            "the in-memory fallback reads a time only from a timestamp or a date",
         )),
     }
 }
