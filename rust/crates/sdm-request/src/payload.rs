@@ -1343,6 +1343,18 @@ fn build_mode(
             &reference,
         )?
     };
+    // The context rows sent: those left once the rows that answer the
+    // question are taken out (`context-all-scored.md`). None left is no
+    // request: refused here, where it is known, with the same words a
+    // prediction uses, never sent empty.
+    let context_rows = (0..num_train).filter(|i| !answered.contains(i)).count();
+    if num_train > 0 && context_rows == 0 {
+        return Err(
+            CoreError::new(Sentence::NoContextRows, "no context rows are left")
+                .with_field("model", Detail::text("kumo-relational"))
+                .with_field("context_rows", Detail::Scalar(Scalar::UInt64(0))),
+        );
+    }
     let half = |context: bool| -> Half {
         let in_half = |instance: usize| {
             (instance < num_train) == context && !(context && answered.contains(&instance))
@@ -1421,7 +1433,7 @@ fn build_mode(
     };
     let metadata = Metadata {
         source_query: (!sampled.source_query.is_empty()).then(|| sampled.source_query.clone()),
-        num_context_examples: num_train as u64,
+        num_context_examples: context_rows as u64,
         num_prediction_examples: sampled.num_test as u64,
     };
     let model = "kumo-relational".to_owned();
