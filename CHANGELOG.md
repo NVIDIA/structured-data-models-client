@@ -7,6 +7,11 @@ these packages. The three Python distributions share one version.
 
 ## Unreleased
 
+### Fixed
+
+- **Snowflake samples ignored `random_seed`.**
+  The draw now orders by a hash of the key and the seed (`ORDER BY HASH(<key>, <seed>) LIMIT <n>`) instead of `SAMPLE ROW`, which takes no seed, so the same seed gives the same rows on Snowflake as on the other sources, and the `SEED_IGNORED` warning is no longer raised for Snowflake sources.
+
 ## 2.0.0 - 2026-11-25
 
 2.0 moves the client's core logic into one shared Rust engine and adds Java support.

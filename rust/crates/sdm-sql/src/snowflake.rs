@@ -25,8 +25,10 @@
 //!   row adapter builds (the connector gives them as rows only), each read
 //!   by its position in the result, as the reference reads the rows;
 //! - an exact aggregate row count, also supporting views (approved P3D-2/3);
-//! - an entity sample `SAMPLE ROW (<n> ROWS)`, at most 1,000,000 rows,
-//!   which takes no seed (owner option C);
+//! - an entity sample drawn by a hash of the key and the seed
+//!   (`ORDER BY HASH(<key>, <seed>) LIMIT <n>`), at most 1,000,000 rows:
+//!   `SAMPLE ROW` takes no seed, so the draw orders by the hash instead,
+//!   and the same seed gives the same rows;
 //! - a declared type read by the reference's type map ([`declared_dtype`]);
 //! - the connector's Arrow conformed as the reference reads its frames
 //!   ([`conform`]);
@@ -58,7 +60,7 @@ use sdm_contract::catalog::{
 use sdm_contract::data::{
     DataRequest, DescribePart, Determinism, ExpectedSchema, FailureFacts, MARKED, MATCHES_COLUMN,
     NullOrder, ProviderCapabilities, ProviderError, Relation, SEED_BATCH, SEED_COUNT_UNREAD,
-    SEED_KEY, SEED_KEY_UNIQUE, TextTimes, field,
+    SEED_KEY, SEED_KEY_UNIQUE, TextTimes, field, seed_integer,
 };
 use sdm_contract::ops::Dtype;
 use sdm_contract::types::ColumnType;
@@ -81,7 +83,8 @@ const MOST_PARTS: usize = 3;
 const NAMESPACE_DEPTH: usize = 2;
 
 /// Snowflake's limit on the rows `SAMPLE ROW` draws, which the reference
-/// caps a sample at (`SNOW/sampler.py:92`).
+/// caps a sample at (`SNOW/sampler.py:92`); the seeded draw keeps the
+/// same cap on its `LIMIT`.
 const MOST_SAMPLED: u64 = 1_000_000;
 
 /// The connector's errno for an object Snowflake cannot resolve, SQL
@@ -119,10 +122,10 @@ impl SqlDialect for Snowflake {
             optional: sql::rendered(),
             filters: sdm_contract::data::FilterKind::ALL.into(),
             max_keys_per_request: None,
-            // `SAMPLE ROW (n ROWS)` takes no seed (owner option C).
-            // A seed the caller names is said to be ignored.
-            sampling: Determinism::Unseeded,
-            // Any seed is taken, and none is written.
+            // The draw orders by a hash of the key and the seed, so the
+            // same seed gives the same rows.
+            sampling: Determinism::SeededStable,
+            // Any seed is taken: it is written as the hash's last argument.
             max_seed: u64::MAX,
             // The reference's engine reads a SQL source's text times one by
             // one (register DT-7).
@@ -136,7 +139,7 @@ impl SqlDialect for Snowflake {
             fallback_text_order: None,
             fallback: None,
             derived_relations: true,
-            // The sample's size is its own `n ROWS`.
+            // The sample's size is its own `LIMIT`.
             sample_rows: false,
             // A neighbor read looks back by the tables' rows and time span
             // (`SNOW/sampler.py:281-305`).
@@ -319,33 +322,38 @@ impl SqlDialect for Snowflake {
         format!("COUNT(DISTINCT {})", quoted.join(", "))
     }
 
-    /// `SAMPLE ROW` ignores the optional seed.
-    fn sample_seed(&self, _request: &DataRequest, _seed: &Scalar) -> Result<i128, CoreError> {
-        Ok(0)
+    /// A sample's seed is an integer, written into the draw's hash.
+    fn sample_seed(&self, request: &DataRequest, seed: &Scalar) -> Result<i128, CoreError> {
+        seed_integer(seed).ok_or_else(|| {
+            sdm_contract::data::refused(request, "seed", "a sample's seed is an integer")
+        })
     }
 
-    /// The reference's sample of an entity table (`_sample_entity_table`):
-    /// the columns asked for, from `SAMPLE ROW (<n> ROWS)`, `n` at most
-    /// Snowflake's limit, then each not-null filter (`SAMPLE` before
-    /// `WHERE`, so the filters thin the sample, as they do the reference's).
-    /// With a value filter, which may keep few rows, the filters come
-    /// first, in a subquery, and the sample is of the rows they keep; a
-    /// subquery's sample takes no seed, as this dialect's takes none.
+    /// A sample of an entity table (`_sample_entity_table`), drawn by
+    /// seed: the columns asked for, from the rows meeting each filter,
+    /// ordered by a hash of the key and the seed, the first `n`, `n` at
+    /// most Snowflake's `SAMPLE ROW` limit, which the reference caps a
+    /// sample at. `SAMPLE ROW` itself takes no seed (Snowflake takes
+    /// `SEED` only with `SYSTEM` sampling, which draws blocks, not a
+    /// fixed number of rows), so the draw orders by the hash instead:
+    /// the same seed gives the same rows, as a seeded draw on the other
+    /// sources does. The filters stand in the `WHERE` clause, before
+    /// the ordering, so a value filter thins the rows drawn from, as
+    /// it did the reference's subquery sample.
     fn sample(&self, sample: &Sample<'_>) -> Vec<String> {
-        if !sample.value_filtered {
-            return vec![format!(
-                "SELECT {}\nFROM {}\nSAMPLE ROW ({} ROWS){}",
-                sample.projected,
-                sample.table,
-                sample.n.min(MOST_SAMPLED),
-                sample.filtered
-            )];
-        }
+        let key = sample
+            .key
+            .iter()
+            .map(|c| self.identifier(c))
+            .collect::<Vec<_>>()
+            .join(", ");
         vec![format!(
-            "SELECT {}\nFROM (SELECT *\nFROM {}{}) t\nSAMPLE ROW ({} ROWS)",
+            "SELECT {}\nFROM {}{}\nORDER BY HASH({}, {})\nLIMIT {}",
             sample.projected,
             sample.table,
             sample.filtered,
+            key,
+            sample.seed,
             sample.n.min(MOST_SAMPLED),
         )]
     }
@@ -1426,6 +1434,79 @@ mod tests {
         assert_eq!(
             bound_keys(Arc::new(fraction)).unwrap(),
             ["0.1", "-0.25", "null"]
+        );
+    }
+
+    #[test]
+    fn sampling_is_seeded() {
+        assert_eq!(Snowflake.capabilities().sampling, Determinism::SeededStable);
+    }
+
+    #[test]
+    fn a_sample_seed_is_the_integer_given() {
+        let request = DataRequest::SampleEntities {
+            rows: None,
+            table: Relation::of(vec!["d".into(), "s".into(), "users".into()]),
+            key: vec!["user_id".into()],
+            n: 1,
+            seed: Scalar::UInt64(42),
+            columns: vec!["user_id".into()],
+            filters: vec![],
+            key_dtype: None,
+        };
+        assert_eq!(
+            Snowflake
+                .sample_seed(&request, &Scalar::UInt64(42))
+                .unwrap(),
+            42
+        );
+        assert!(
+            Snowflake
+                .sample_seed(&request, &Scalar::Float64(1.5))
+                .is_err()
+        );
+    }
+
+    /// A sample drawn over a table, for the draw's statement tests.
+    fn draw(key: &[&str], n: u64, seed: i128, filtered: &str) -> Vec<String> {
+        let relation = Relation::of(vec!["d".into(), "s".into(), "users".into()]);
+        let key: Vec<String> = key.iter().map(|c| (*c).to_owned()).collect();
+        Snowflake.sample(&Sample {
+            relation: &relation,
+            table: "\"d\".\"s\".\"users\"".to_owned(),
+            key: &key,
+            n,
+            seed,
+            projected: key
+                .iter()
+                .map(|c| identifier(c))
+                .collect::<Vec<_>>()
+                .join(", "),
+            filtered: filtered.to_owned(),
+            key_dtype: None,
+            rows: None,
+        })
+    }
+
+    #[test]
+    fn a_sample_orders_by_a_hash_of_the_key_and_the_seed() {
+        assert_eq!(
+            draw(&["user_id"], 10_000, 42, "\nWHERE \"user_id\" IS NOT NULL"),
+            vec![
+                "SELECT \"user_id\"\nFROM \"d\".\"s\".\"users\"\nWHERE \"user_id\" IS NOT NULL\nORDER BY HASH(\"user_id\", 42)\nLIMIT 10000"
+                    .to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_sample_hashes_every_key_column_and_keeps_the_reference_cap() {
+        assert_eq!(
+            draw(&["a", "b"], 2_000_000, 7, ""),
+            vec![
+                "SELECT \"a\", \"b\"\nFROM \"d\".\"s\".\"users\"\nORDER BY HASH(\"a\", \"b\", 7)\nLIMIT 1000000"
+                    .to_owned()
+            ]
         );
     }
 }

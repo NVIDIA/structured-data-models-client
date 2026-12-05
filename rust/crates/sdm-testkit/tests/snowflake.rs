@@ -230,6 +230,7 @@ fn one_statement(_case: &str, provider: &SqlChoice, request: Value) -> (String, 
         ),
         "sample_entities" => {
             let n = request["n"].as_u64().unwrap().min(1_000_000);
+            let seed = request["seed"]["v"].as_str().unwrap();
             let filter = if request["filters"].as_array().unwrap().is_empty() {
                 ""
             } else {
@@ -238,7 +239,7 @@ fn one_statement(_case: &str, provider: &SqlChoice, request: Value) -> (String, 
             assert_eq!(
                 flat,
                 format!(
-                    "SELECT \"user_id\" FROM {} SAMPLE ROW ({n} ROWS){filter}",
+                    "SELECT \"user_id\" FROM {}{filter} ORDER BY HASH(\"user_id\", {seed}) LIMIT {n}",
                     source("users")
                 )
             );
@@ -357,7 +358,7 @@ fn previews_key_counts_and_time_ranges_preserve_sql_semantics() {
 }
 
 #[test]
-fn entity_sampling_preserves_row_cap_and_ignores_seed() {
+fn entity_sampling_preserves_row_cap_and_honors_seed() {
     let p = &named();
     let sample = |n: u64, seed: Value, filters: Value| {
         json!({"request": "sample_entities", "table": table("users"), "key": ["user_id"],
@@ -365,15 +366,19 @@ fn entity_sampling_preserves_row_cap_and_ignores_seed() {
     };
     let not_null = json!([{"filter": "not_null", "column": "user_id"}]);
     let seed = |v: &str| json!({"t": "u64", "v": v});
-    let (text, _) = one_statement(
+    one_statement(
         "base.binary",
         p,
         sample(10_000, seed("42"), not_null.clone()),
     );
-    // `SAMPLE ROW` takes no seed: every seed draws with the same text.
+    // The seed is written into the draw: another seed orders by its own
+    // hash, so the two draws' texts differ only in the seed they name.
+    let other = planned(p, sample(10_000, seed("7"), not_null.clone())).unwrap();
     assert_eq!(
-        planned(p, sample(10_000, seed("7"), not_null.clone())).unwrap(),
-        vec![(text, vec![])]
+        other[0].0,
+        format!(
+            "SELECT \"user_id\"\nFROM \"{DB}\".\"{SCHEMA}\".\"users\"\nWHERE \"user_id\" IS NOT NULL\nORDER BY HASH(\"user_id\", 7)\nLIMIT 10000"
+        )
     );
     one_statement(
         "sample.max-pq-iterations-1",
@@ -386,12 +391,12 @@ fn entity_sampling_preserves_row_cap_and_ignores_seed() {
         p,
         sample(10_000, seed("42"), json!([])),
     );
-    // Snowflake's limit on `SAMPLE ROW`, as the old client caps it.
+    // The reference's cap on a sample, kept as the draw's `LIMIT`.
     let capped = planned(p, sample(2_000_000, seed("42"), not_null)).unwrap();
     assert_eq!(
         capped[0].0,
         format!(
-            "SELECT \"user_id\"\nFROM \"{DB}\".\"{SCHEMA}\".\"users\"\nSAMPLE ROW (1000000 ROWS)\nWHERE \"user_id\" IS NOT NULL"
+            "SELECT \"user_id\"\nFROM \"{DB}\".\"{SCHEMA}\".\"users\"\nWHERE \"user_id\" IS NOT NULL\nORDER BY HASH(\"user_id\", 42)\nLIMIT 1000000"
         )
     );
 }
@@ -1138,8 +1143,8 @@ fn the_session_fills_only_the_parts_the_source_leaves_out() {
 #[test]
 fn snowflake_declares_what_the_old_clients_sampler_does() {
     let capabilities = declared(&named());
-    // `SAMPLE ROW (n ROWS)` takes no seed (owner option C).
-    assert_eq!(capabilities.sampling, Determinism::Unseeded);
+    // The draw orders by `HASH(key, seed)`: repeatable for a named seed.
+    assert_eq!(capabilities.sampling, Determinism::SeededStable);
     assert_eq!(capabilities.null_order, Some(NullOrder::Last));
     assert!(capabilities.neighbor_lookback);
     assert!(!capabilities.sample_rows);
