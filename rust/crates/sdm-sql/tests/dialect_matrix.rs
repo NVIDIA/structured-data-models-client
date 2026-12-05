@@ -856,11 +856,7 @@ fn provider_capabilities_and_namespace_probes_have_explicit_contracts() {
         );
         assert_eq!(
             serde_json::to_value(capabilities.sampling).unwrap(),
-            if dialect == "snowflake" {
-                "unseeded"
-            } else {
-                "seeded_stable"
-            }
+            "seeded_stable"
         );
         assert_eq!(
             serde_json::to_value(capabilities.text_times).unwrap(),
@@ -1260,8 +1256,8 @@ fn sample_seed_admission_matches_dialect_capabilities() {
             (Scalar::UInt64(i32::MAX as u64), true),
             (Scalar::UInt64(1 << 31), dialect != "duckdb"),
             (Scalar::Int64(-1), !matches!(dialect, "duckdb" | "sqlite")),
-            (Scalar::Float64(1.5), dialect == "snowflake"),
-            (Scalar::Utf8("42".into()), dialect == "snowflake"),
+            (Scalar::Float64(1.5), false),
+            (Scalar::Utf8("42".into()), false),
         ] {
             let request = DataRequest::SampleEntities {
                 rows: Some(100),
