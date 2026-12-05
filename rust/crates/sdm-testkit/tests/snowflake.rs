@@ -239,7 +239,7 @@ fn one_statement(_case: &str, provider: &SqlChoice, request: Value) -> (String, 
             assert_eq!(
                 flat,
                 format!(
-                    "SELECT \"user_id\" FROM {}{filter} ORDER BY HASH(\"user_id\", {seed}) LIMIT {n}",
+                    "SELECT \"user_id\" FROM {}{filter} ORDER BY HASH(\"user_id\", {seed}), \"user_id\" LIMIT {n}",
                     source("users")
                 )
             );
@@ -377,7 +377,7 @@ fn entity_sampling_preserves_row_cap_and_honors_seed() {
     assert_eq!(
         other[0].0,
         format!(
-            "SELECT \"user_id\"\nFROM \"{DB}\".\"{SCHEMA}\".\"users\"\nWHERE \"user_id\" IS NOT NULL\nORDER BY HASH(\"user_id\", 7)\nLIMIT 10000"
+            "SELECT \"user_id\"\nFROM \"{DB}\".\"{SCHEMA}\".\"users\"\nWHERE \"user_id\" IS NOT NULL\nORDER BY HASH(\"user_id\", 7), \"user_id\"\nLIMIT 10000"
         )
     );
     one_statement(
@@ -396,7 +396,7 @@ fn entity_sampling_preserves_row_cap_and_honors_seed() {
     assert_eq!(
         capped[0].0,
         format!(
-            "SELECT \"user_id\"\nFROM \"{DB}\".\"{SCHEMA}\".\"users\"\nWHERE \"user_id\" IS NOT NULL\nORDER BY HASH(\"user_id\", 42)\nLIMIT 1000000"
+            "SELECT \"user_id\"\nFROM \"{DB}\".\"{SCHEMA}\".\"users\"\nWHERE \"user_id\" IS NOT NULL\nORDER BY HASH(\"user_id\", 42), \"user_id\"\nLIMIT 1000000"
         )
     );
 }

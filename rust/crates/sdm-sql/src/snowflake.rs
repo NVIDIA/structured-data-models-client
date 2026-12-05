@@ -26,9 +26,10 @@
 //!   by its position in the result, as the reference reads the rows;
 //! - an exact aggregate row count, also supporting views (approved P3D-2/3);
 //! - an entity sample drawn by a hash of the key and the seed
-//!   (`ORDER BY HASH(<key>, <seed>) LIMIT <n>`), at most 1,000,000 rows:
-//!   `SAMPLE ROW` takes no seed, so the draw orders by the hash instead,
-//!   and the same seed gives the same rows;
+//!   (`ORDER BY HASH(<key>, <seed>), <projected columns> LIMIT <n>`), at
+//!   most 1,000,000 rows: `SAMPLE ROW` takes no seed, so the draw orders
+//!   by the hash instead, the projected columns break key ties, and the
+//!   same seed gives the same rows;
 //! - a declared type read by the reference's type map ([`declared_dtype`]);
 //! - the connector's Arrow conformed as the reference reads its frames
 //!   ([`conform`]);
@@ -337,7 +338,13 @@ impl SqlDialect for Snowflake {
     /// `SEED` only with `SYSTEM` sampling, which draws blocks, not a
     /// fixed number of rows), so the draw orders by the hash instead:
     /// the same seed gives the same rows, as a seeded draw on the other
-    /// sources does. The filters stand in the `WHERE` clause, before
+    /// sources does. The projected columns follow the hash in the
+    /// ordering as a tie-breaker: rows sharing a key hash alike, and
+    /// without a further term the rows kept at the `LIMIT` among tied
+    /// keys would be Snowflake's choice, not the seed's; with every
+    /// projected column in the ordering, rows still tied agree on
+    /// everything the sample returns, so the kept rows are the seed's
+    /// alone. The filters stand in the `WHERE` clause, before
     /// the ordering, so a value filter thins the rows drawn from, as
     /// it did the reference's subquery sample.
     fn sample(&self, sample: &Sample<'_>) -> Vec<String> {
@@ -348,12 +355,13 @@ impl SqlDialect for Snowflake {
             .collect::<Vec<_>>()
             .join(", ");
         vec![format!(
-            "SELECT {}\nFROM {}{}\nORDER BY HASH({}, {})\nLIMIT {}",
+            "SELECT {}\nFROM {}{}\nORDER BY HASH({}, {}), {}\nLIMIT {}",
             sample.projected,
             sample.table,
             sample.filtered,
             key,
             sample.seed,
+            sample.projected,
             sample.n.min(MOST_SAMPLED),
         )]
     }
@@ -1493,7 +1501,7 @@ mod tests {
         assert_eq!(
             draw(&["user_id"], 10_000, 42, "\nWHERE \"user_id\" IS NOT NULL"),
             vec![
-                "SELECT \"user_id\"\nFROM \"d\".\"s\".\"users\"\nWHERE \"user_id\" IS NOT NULL\nORDER BY HASH(\"user_id\", 42)\nLIMIT 10000"
+                "SELECT \"user_id\"\nFROM \"d\".\"s\".\"users\"\nWHERE \"user_id\" IS NOT NULL\nORDER BY HASH(\"user_id\", 42), \"user_id\"\nLIMIT 10000"
                     .to_owned()
             ]
         );
@@ -1504,7 +1512,7 @@ mod tests {
         assert_eq!(
             draw(&["a", "b"], 2_000_000, 7, ""),
             vec![
-                "SELECT \"a\", \"b\"\nFROM \"d\".\"s\".\"users\"\nORDER BY HASH(\"a\", \"b\", 7)\nLIMIT 1000000"
+                "SELECT \"a\", \"b\"\nFROM \"d\".\"s\".\"users\"\nORDER BY HASH(\"a\", \"b\", 7), \"a\", \"b\"\nLIMIT 1000000"
                     .to_owned()
             ]
         );
