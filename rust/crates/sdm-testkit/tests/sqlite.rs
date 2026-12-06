@@ -15,6 +15,9 @@ use sdm_testkit::sql_source::SqlSource;
 use sdm_testkit::{bases, case};
 use serde_json::{Value, json};
 
+#[path = "support/shop_assertions.rs"]
+mod shop_assertions;
+
 const DATABASE: &str = "sqlite";
 
 fn relation(parts: &[&str]) -> Relation {
@@ -146,16 +149,20 @@ fn base_regression_s_journey_reads_a_fixed_budget_on_sqlite() {
     let loaded = case::load(&[contract.join("cases/s1/base.regression.json")]).unwrap();
     let bases = bases::load(&contract.join("bases.yaml")).unwrap();
     let observed = host::run_sqlite(&loaded[0].case, &bases, &root()).unwrap();
-    assert!(matches!(observed.answer, Answer::Predicted(_)));
+    let Answer::Predicted(predicted) = &observed.answer else {
+        panic!("expected a prediction, got {:?}", observed.answer);
+    };
+    shop_assertions::assert_shop_history(&predicted["body"]);
     // Each table's catalog, keys and preview are read again at materialize;
     // the sampler's index read of each table is the keys' own statement,
-    // which the kit answers once a run.
+    // which the kit answers once a run. Parsing the text clock in core adds
+    // one gather read without adding a catalog refresh.
     let refreshes = observed
         .fetches
         .iter()
         .filter(|f| f["purpose"] == sdm_testkit::plan_b::LOCATE)
         .count();
-    assert_eq!((observed.fetches.len(), refreshes), (21, 6));
+    assert_eq!((observed.fetches.len(), refreshes), (22, 6));
     let driver = observed.driver.as_ref().expect("a driver record");
     let statements = driver["capture"]["statements"].as_array().unwrap();
     let per_stage = |stage: &str| statements.iter().filter(|s| s["stage"] == stage).count();
@@ -165,26 +172,28 @@ fn base_regression_s_journey_reads_a_fixed_budget_on_sqlite() {
             per_stage("materialize"),
             per_stage("predict")
         ),
-        (10, 11, 0)
+        (10, 12, 0)
     );
-    assert_eq!(driver["query_log"]["statements"].as_u64(), Some(21));
+    assert_eq!(driver["query_log"]["statements"].as_u64(), Some(22));
 
-    assert_eq!(driver["capture"]["bindings"].as_array().unwrap().len(), 3);
-    let planned = |wanted: &dyn Fn(&Value) -> bool| {
+    let bindings = driver["capture"]["bindings"].as_array().unwrap();
+    assert_eq!(bindings.len(), 3);
+    let fetched = |wanted: &dyn Fn(&Value) -> bool| {
         let found: Vec<_> = observed
             .fetches
             .iter()
             .filter(|f| wanted(&f["request"]))
             .collect();
         assert_eq!(found.len(), 1, "one such read");
-        found[0]["plan"]["statements"].clone()
+        found[0]
     };
+    let lookup = fetched(&|r| r["request"] == "lookup");
     assert_eq!(
-        planned(&|r| r["request"] == "lookup"),
+        lookup["plan"]["statements"],
         json!([{
             "dialect": "sqlite",
             "text": r#"SELECT s."batch" AS "__kumo_batch__", (SELECT COUNT(*) FROM "users" WHERE "user_id" == s."key") AS "__kumo_matches__", t."user_id", t."age", t."country"
-FROM temp."__sdm_seeds_19f857a1097d1e84__" s
+FROM temp."__sdm_seeds_d737d380b5775bd2__" s
 JOIN "users" t
   ON t.rowid = (
     SELECT rowid
@@ -192,30 +201,58 @@ JOIN "users" t
     WHERE "user_id" == s."key"
     LIMIT 1
 )"#,
-            "params": [key_set(2, "__sdm_seeds_19f857a1097d1e84__", &[])],
+            "params": [key_set(4, "__sdm_seeds_d737d380b5775bd2__", &[])],
         }])
     );
+    let history = fetched(&|r| {
+        r["request"] == "neighbors"
+            && r["columns"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("order_id"))
+    });
+    let request = &history["request"];
+    assert_eq!(request["table"]["source"], json!(["orders"]));
+    assert_eq!(request["key"], json!(["user_id"]));
+    assert_eq!(request["columns"], json!(["order_id", "price", "ts"]));
+    // Raw text clocks stay out of SQL time predicates and ordering. The
+    // history oracle above checks the parsed window and newest-first rows.
+    for field in ["window", "per_seed", "order"] {
+        assert!(request[field].is_null(), "raw history {field}");
+    }
     assert_eq!(
-        planned(&|r| r["request"] == "neighbors" && !r["per_seed"].is_null()),
+        history["plan"]["statements"],
         json!([{
             "dialect": "sqlite",
-            "text": r#"SELECT s."batch" AS "__kumo_batch__", t."order_id", t."user_id", t."price", t."ts"
-FROM temp."__sdm_seeds_d119cf9641f4df2a__" s
+            "text": r#"SELECT s."batch" AS "__kumo_batch__", t."order_id", t."price", t."ts"
+FROM temp."__sdm_seeds_a11525b9f95ddfc0__" s
 JOIN "orders" t
-ON t.rowid IN (
-  SELECT rowid
-  FROM "orders"
-  WHERE "user_id" = s."key"
-  AND (strftime('%Y-%m-%d %H:%M:%S', substr("ts", 1, 19) || (CASE WHEN substr("ts", -5, 1) IN ('+', '-') THEN substr("ts", -5, 3) || ':' || substr("ts", -2) ELSE ltrim(substr("ts", 20), '.0123456789') END)) || '.' || CASE WHEN substr("ts", 20, 1) = '.' THEN substr(substr(substr("ts", 21), 1, length(substr("ts", 21)) - length(ltrim(substr("ts", 21), '0123456789'))) || '000000000', 1, 9) ELSE '000000000' END) <= (strftime('%Y-%m-%d %H:%M:%S', substr(s."time", 1, 19) || (CASE WHEN substr(s."time", -5, 1) IN ('+', '-') THEN substr(s."time", -5, 3) || ':' || substr(s."time", -2) ELSE ltrim(substr(s."time", 20), '.0123456789') END)) || '.' || CASE WHEN substr(s."time", 20, 1) = '.' THEN substr(substr(substr(s."time", 21), 1, length(substr(s."time", 21)) - length(ltrim(substr(s."time", 21), '0123456789'))) || '000000000', 1, 9) ELSE '000000000' END)
-  ORDER BY (strftime('%Y-%m-%d %H:%M:%S', substr("ts", 1, 19) || (CASE WHEN substr("ts", -5, 1) IN ('+', '-') THEN substr("ts", -5, 3) || ':' || substr("ts", -2) ELSE ltrim(substr("ts", 20), '.0123456789') END)) || '.' || CASE WHEN substr("ts", 20, 1) = '.' THEN substr(substr(substr("ts", 21), 1, length(substr("ts", 21)) - length(ltrim(substr("ts", 21), '0123456789'))) || '000000000', 1, 9) ELSE '000000000' END) DESC, "order_id"
-  LIMIT 32
-)
-ORDER BY "__kumo_batch__", (strftime('%Y-%m-%d %H:%M:%S', substr(t."ts", 1, 19) || (CASE WHEN substr(t."ts", -5, 1) IN ('+', '-') THEN substr(t."ts", -5, 3) || ':' || substr(t."ts", -2) ELSE ltrim(substr(t."ts", 20), '.0123456789') END)) || '.' || CASE WHEN substr(t."ts", 20, 1) = '.' THEN substr(substr(substr(t."ts", 21), 1, length(substr(t."ts", 21)) - length(ltrim(substr(t."ts", 21), '0123456789'))) || '000000000', 1, 9) ELSE '000000000' END) DESC, t."order_id""#,
-            "params": [key_set(3, "__sdm_seeds_d119cf9641f4df2a__", &[json!({
+  ON t."user_id" = s."key""#,
+            "params": [key_set(7, "__sdm_seeds_a11525b9f95ddfc0__", &[json!({
                 "name": "time",
                 "type": {"type": "timestamp", "unit": "ns", "zone": null},
                 "nullable": false,
             })])],
         }])
     );
+    let instances: usize = ["context", "predict"]
+        .iter()
+        .map(|side| {
+            predicted["body"][side]["instance_table"]["rows"]
+                .as_array()
+                .unwrap()
+                .len()
+        })
+        .sum();
+    for fetch in [lookup, history] {
+        let parameter = &fetch["plan"]["statements"][0]["params"][0];
+        assert_eq!(parameter["keys"], fetch["request"]["seeds"]);
+        let bound: Vec<_> = bindings
+            .iter()
+            .filter(|binding| binding["name"] == parameter["relation"])
+            .collect();
+        assert_eq!(bound.len(), 1, "one binding for each keyed read");
+        assert_eq!(bound[0]["stage"], "materialize");
+        assert_eq!(bound[0]["rows"], instances);
+    }
 }

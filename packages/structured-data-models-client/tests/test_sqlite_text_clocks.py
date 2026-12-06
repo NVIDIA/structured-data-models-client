@@ -4,10 +4,12 @@
 
 """Stored text clocks use the same complete-column reader as source scans."""
 
+from collections import Counter
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 
 import pandas as pd
+import pyarrow as pa
 import pytest
 from customer_journeys import (
     PREDICT_AT,
@@ -24,9 +26,10 @@ from sdm_client import (
     PredictiveQuery,
     Relationship,
     Schema,
+    Source,
     StructuredDataError,
 )
-from sdm_client.provider import Fallback, Scan, TextTimes
+from sdm_client.provider import Fallback, Neighbors, Scan, TextTimes
 
 
 class StoredTextSource(PartialPartnerSource):
@@ -45,10 +48,31 @@ def source_schema(source, tables, tmp_path):
     if source == 'sqlite':
         with described(source, tables, tmp_path) as schema:
             yield schema
+    elif source == 'custom-neighbors':
+        with opened('sqlite', tables, tmp_path) as sqlite:
+
+            class NativeNeighbors(Source):
+                """A caller's Source with native reads and no database policy."""
+
+                asked = []
+
+                def capabilities(self):
+                    return replace(
+                        sqlite.capabilities(),
+                        engine=None,
+                        fallback=Fallback(max_rows=10_000_000, max_bytes=2**31),
+                    )
+
+                def answer(self, request, expected):
+                    self.asked.append(request.name)
+                    return sqlite.answer(request, expected)
+
+            with source_schema(NativeNeighbors(), tables, tmp_path) as schema:
+                yield schema
     else:
         db = (
             source
-            if isinstance(source, StoredTextSource)
+            if isinstance(source, Source)
             else StoredTextSource(
                 {name: arrow(tables[name]) for name in ['Customers', 'Sales']}
             )
@@ -286,3 +310,111 @@ def test_stored_clock_scan_is_bounded_before_parsing(composite, limit):
     assert db.scans
     if limit == 'rows':
         assert all(scan.limit == 33 for scan in db.scans)
+
+
+@pytest.mark.parametrize('source', ['sqlite', 'partial', 'custom-neighbors'])
+@pytest.mark.parametrize('format', ['%Y-%m-%d', '%m/%d/%Y'])
+@pytest.mark.parametrize('limit', [-1, -2, -1.0, -100.0, 0, 3])
+def test_parsing_the_clock_keeps_the_sources_neighbor_limit(
+    source, format, limit, tmp_path
+):
+    tables = purchases()
+    tables['Sales']['PurchasedAt'] = tables['Sales'].PurchasedAt.dt.strftime(
+        format
+    )
+    with source_schema(source, tables, tmp_path) as schema:
+        query = PredictiveQuery(SUM + 'Customers.CustomerKey', schema)
+        options = {
+            'indices': [0, 1],
+            'anchor_time': PREDICT_AT,
+            'random_seed': 7,
+        }
+        request = query.materialize(num_neighbors=[limit], **options)
+        all_rows = query.materialize(num_neighbors=[10_000], **options)
+    for half in ('context', 'predict'):
+        related = request.payloads[0][half]['related_tables']
+        if limit == 0 or (limit < 0 and source != 'sqlite'):
+            assert 'Sales' not in related
+        elif limit < 0:
+            # SQLite accepts integral negative LIMIT values as unlimited;
+            # the scan-only Source retains its existing zero-row fallback.
+            assert (
+                related['Sales']
+                == all_rows.payloads[0][half]['related_tables']['Sales']
+            )
+        else:
+            table = related['Sales']
+            at = table['columns'].index('instance_id')
+            counts = Counter(row[at] for row in table['rows'])
+            assert counts and max(counts.values()) == limit
+
+
+@pytest.mark.parametrize('limit', [-0.5, -1e100])
+def test_a_parsed_clock_keeps_native_invalid_limit_failures(limit, tmp_path):
+    tables = purchases()
+    tables['Sales']['PurchasedAt'] = tables['Sales'].PurchasedAt.dt.strftime(
+        '%m/%d/%Y'
+    )
+    with source_schema('sqlite', tables, tmp_path) as schema:
+        with pytest.raises(StructuredDataError) as raised:
+            PredictiveQuery(SUM + 'Customers.CustomerKey', schema).materialize(
+                indices=[0, 1], anchor_time=PREDICT_AT, num_neighbors=[limit]
+            )
+    assert raised.value.code == 'PROVIDER_ERROR'
+
+
+@pytest.mark.parametrize('limit', ['rows', 'bytes'])
+def test_unbounded_native_neighbors_are_checked_before_clock_parsing(
+    limit, tmp_path
+):
+    tables = purchases()
+    tables['Sales']['PurchasedAt'] = tables['Sales'].PurchasedAt.dt.strftime(
+        '%m/%d/%Y'
+    )
+    with opened('sqlite', tables, tmp_path) as sqlite:
+
+        class OverReturning(Source):
+            neighbors = 0
+
+            def capabilities(self):
+                return replace(
+                    sqlite.capabilities(),
+                    fallback=Fallback(
+                        max_rows=1024 if limit == 'rows' else 10_000_000,
+                        max_bytes=2**25 if limit == 'rows' else 150_000,
+                    ),
+                )
+
+            def answer(self, request, expected):
+                answer = pa.table(sqlite.answer(request, expected))
+                if (
+                    isinstance(request, Neighbors)
+                    and request.table.table == 'Sales'
+                ):
+                    self.neighbors += 1
+                    answer = pa.concat_tables([answer] * 4)
+                    at = answer.column_names.index('PurchasedAt')
+                    answer = answer.set_column(
+                        at,
+                        answer.schema.field(at),
+                        pa.array(['not a date'] * len(answer)),
+                    )
+                return answer
+
+        db = OverReturning()
+        schema = Schema.from_source(
+            db,
+            primary_keys={'Customers': 'CustomerKey', 'Sales': 'SaleKey'},
+            time_columns={'Sales': 'PurchasedAt'},
+            relationships=[
+                Relationship('Sales', 'CustomerKey', 'Customers', 'CustomerKey')
+            ],
+        )
+        with pytest.raises(StructuredDataError) as raised:
+            PredictiveQuery(SUM + 'Customers.CustomerKey', schema).materialize(
+                indices=[0, 1], anchor_time=PREDICT_AT, num_neighbors=[-1]
+            )
+        assert db.neighbors > 0
+        assert raised.value.code == 'UNSUPPORTED_REQUEST'
+        assert raised.value.details['rule'] == 'fallback_limit'
+        assert raised.value.details['limit'] == 'max_' + limit

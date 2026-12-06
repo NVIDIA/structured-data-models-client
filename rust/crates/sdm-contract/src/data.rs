@@ -2076,6 +2076,14 @@ impl FetchPlan {
 /// too; everything else the core reads of a provider is what the provider
 /// declared. `sdm_host::default_root` plugs in the built-in databases'.
 pub trait DataLayer: Send + Sync {
+    /// Whether accepted negative neighbor bounds mean no row limit in
+    /// this database. The source still validates the bound itself. False
+    /// by default: a custom source keeps the fallback's row-position rule.
+    fn negative_neighbors_unbounded(&self, capabilities: &ProviderCapabilities) -> bool {
+        let _ = capabilities;
+        false
+    }
+
     /// The kind of semantic model the provider reads, known before its
     /// definition is fetched. None by default: no semantic model is read.
     fn view_kind(&self, capabilities: &ProviderCapabilities) -> Option<crate::view::ViewKind> {

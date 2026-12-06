@@ -83,6 +83,11 @@ impl CompositionRoot {
 }
 
 impl DataAccess {
+    /// The source's meaning of an accepted negative neighbor bound.
+    pub(crate) fn negative_neighbors_unbounded(&self) -> bool {
+        self.layer.negative_neighbors_unbounded(&self.capabilities)
+    }
+
     /// The run's data access reading text times by the run's `reader`
     /// (`describe::text_reader`), as its own reads of them do.
     pub fn reading_text_by(mut self, reader: Reader) -> DataAccess {

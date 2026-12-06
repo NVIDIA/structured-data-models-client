@@ -148,6 +148,10 @@ fn pragma(
 pub(crate) struct Sqlite;
 
 impl SqlDialect for Sqlite {
+    fn negative_neighbors_unbounded(&self) -> bool {
+        true
+    }
+
     fn validate_projection(&self, relation: &Relation) -> Result<(), CoreError> {
         if relation
             .columns

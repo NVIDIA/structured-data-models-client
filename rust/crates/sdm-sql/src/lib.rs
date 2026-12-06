@@ -176,6 +176,10 @@ impl Databases {
 }
 
 impl DataLayer for Databases {
+    fn negative_neighbors_unbounded(&self, capabilities: &ProviderCapabilities) -> bool {
+        view_dialect(capabilities).is_some_and(SqlDialect::negative_neighbors_unbounded)
+    }
+
     fn view_kind(
         &self,
         capabilities: &ProviderCapabilities,

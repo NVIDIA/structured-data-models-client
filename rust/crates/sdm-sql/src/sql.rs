@@ -432,6 +432,12 @@ pub(crate) trait SqlDialect: Sync {
     /// The seeded sample's statements, the sample last.
     fn sample(&self, sample: &Sample<'_>) -> Vec<String>;
 
+    /// Whether an accepted negative LIMIT leaves the row count unbounded.
+    /// Its validity is still checked by the database executing the read.
+    fn negative_neighbors_unbounded(&self) -> bool {
+        false
+    }
+
     /// A neighbor read keeping the first `limit` rows of each seed in the
     /// order of `terms`, the result in `(batch, order)`.
     fn neighbors_per_seed(

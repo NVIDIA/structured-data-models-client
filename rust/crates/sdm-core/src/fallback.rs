@@ -62,8 +62,8 @@ use arrow_select::take::take;
 use sdm_contract::catalog::CatalogAnswer;
 use sdm_contract::data::{
     BATCH_COLUMN, Bound, DataRequest, DescribePart, ExpectedSchema, FallbackLimits, Filter,
-    FilterKind, MATCHES_COLUMN, OptionalRequest, ProviderError, Relation, SEED_BATCH, SeedBound,
-    TieBreak, Window, refused, seed_integer, seed_key_columns,
+    FilterKind, MATCHES_COLUMN, NeighborLimit, OptionalRequest, ProviderError, Relation,
+    SEED_BATCH, SeedBound, TieBreak, Window, refused, seed_integer, seed_key_columns,
 };
 use sdm_contract::types::Unit;
 use sdm_contract::{CoreError, Detail, Scalar, Sentence};
@@ -553,8 +553,20 @@ async fn answered(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<Arrow
             order,
             ..
         } => {
+            let derived = held.asker.derived(table);
+            let capabilities = held.asker.capabilities()?;
+            let native_negative = matches!(per_seed, Some(NeighborLimit::Negative { .. }))
+                && derived.is_some()
+                && capabilities.optional.contains(&OptionalRequest::Neighbors)
+                && held
+                    .asker
+                    .data()
+                    .is_some_and(|data| data.negative_neighbors_unbounded());
             let limit = match per_seed {
                 Some(sdm_contract::data::NeighborLimit::Unsigned(limit)) => Some(*limit),
+                // Still sort by the parsed clock after the source validates
+                // its bound; the raw text's order need not be chronological.
+                Some(NeighborLimit::Negative { .. }) if native_negative => Some(u64::MAX),
                 // This non-SQL provider uses a row-position bound: no
                 // nonnegative position meets a negative bound. SQL
                 // providers keep their own native LIMIT semantics.
@@ -590,10 +602,12 @@ async fn answered(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<Arrow
             // else the rows a scan for the keys returns. A built-in SQL
             // source applies no key filter in a scan, so a scan would read
             // every entity's rows where the seeds are a few of them.
-            let capabilities = held.asker.capabilities()?;
-            let (scanned, mut pairs) = match held.asker.derived(table) {
+            let (scanned, mut pairs) = match derived {
                 Some(time) if capabilities.optional.contains(&OptionalRequest::Neighbors) => {
-                    neighbors_of(held, &time, table, key, unique(&asked), &seeds).await?
+                    let bound = native_negative
+                        .then(|| per_seed.as_ref().zip(order.as_ref()))
+                        .flatten();
+                    neighbors_of(held, &time, table, key, unique(&asked), &seeds, bound).await?
                 }
                 _ => {
                     let scanned = held.scan(table, unique(&asked), filters, None).await?;
@@ -837,8 +851,9 @@ fn time_range(
 }
 
 /// The rows of `table`, whose time the run derives (`time`), holding a key
-/// of `seeds`, asked of the source as a `neighbors` of no window, limit
-/// or order, `asked` read with the time's own column in place of the
+/// of `seeds`, asked of the source as a `neighbors` of no window, with
+/// an unbounded native negative limit where given, otherwise no limit
+/// or order; `asked` read with the time's own column in place of the
 /// time, and the time read on them; and each seed's rows, as [`joined`]
 /// pairs them, of its own batch. The windows and limits are the caller's
 /// to apply.
@@ -849,6 +864,7 @@ async fn neighbors_of(
     key: &[String],
     asked: Vec<String>,
     seeds: &RecordBatch,
+    native_bound: Option<(&NeighborLimit, &TieBreak)>,
 ) -> Result<(Scanned, Vec<(u32, u32)>), Failed> {
     let mut columns: Vec<String> = asked
         .into_iter()
@@ -856,17 +872,43 @@ async fn neighbors_of(
         .collect();
     columns.push(time.raw().to_owned());
     let columns = unique(&columns);
+    // Preserve native validation (including integral real spellings and
+    // rejection of nonintegral or overflowing limits). These bounds keep
+    // every row when accepted, so parsing and window filtering stay here.
+    let (per_seed, order) = match native_bound {
+        Some((limit, order)) => {
+            let mut order = order.clone();
+            for term in &mut order.0 {
+                if term.column == time.column() {
+                    term.column = time.raw().to_owned();
+                }
+            }
+            (Some(limit.clone()), Some(order))
+        }
+        None => (None, None),
+    };
+    let budget = Budget {
+        rows: held.limits.max_rows,
+        bytes: held.limits.max_bytes.saturating_sub(held.bytes),
+        copies: 2,
+        per_row: 64,
+        past_rows: over(held.request, "max_rows", held.limits.max_rows),
+        past_bytes: over(held.request, "max_bytes", held.limits.max_bytes),
+    };
     let answer = held
         .asker
-        .fetch(DataRequest::Neighbors {
-            table: table.clone(),
-            key: key.to_vec(),
-            columns,
-            seeds: crate::materialize::key_set(held.asker, seeds.clone())?,
-            window: None,
-            per_seed: None,
-            order: None,
-        })?
+        .fetch_within(
+            DataRequest::Neighbors {
+                table: table.clone(),
+                key: key.to_vec(),
+                columns,
+                seeds: crate::materialize::key_set(held.asker, seeds.clone())?,
+                window: None,
+                per_seed,
+                order,
+            },
+            budget,
+        )?
         .await;
     let data = match answer {
         Reply::Fetch(FetchResult::Data(data)) => data,

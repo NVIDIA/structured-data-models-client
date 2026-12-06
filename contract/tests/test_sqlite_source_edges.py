@@ -386,11 +386,12 @@ def test_partial_unique_index_refreshes_facts_once(
     locate: list[int] = []
     got = _on_the_core(monkeypatch, 'partial-unique', locate)
     assert locate == [7]
-    # Eleven description reads, then seven refresh and five gather reads: the
+    # Eleven description reads, then seven refresh and six gather reads: the
     # sampler's index read of a table is the statement its keys were read
     # by this run, which the source's SQL kit answers once a run
-    # (``sdm-testkit``'s SQLite budget).
-    assert got['statements'] == {'from_source': 11, 'materialize': 12}
+    # (``sdm-testkit``'s SQLite budget). Parsing the stored text clock before
+    # time filtering adds one gather read; it adds no catalog refresh.
+    assert got['statements'] == {'from_source': 11, 'materialize': 13}
     _relational_request(got)
 
 
@@ -401,9 +402,10 @@ def test_each_materialize_refreshes_facts_and_keeps_results_stable(
     got = _on_the_core(monkeypatch, 'materialize-twice', locate)
     assert locate == [6, 6]
     # Each table's index read is its keys' statement this run, read once.
-    assert got['statements'] == {'from_source': 10, 'materialize': 11}
+    # The additional text-clock read belongs to gathering, not refresh.
+    assert got['statements'] == {'from_source': 10, 'materialize': 12}
     _relational_request(got)
     assert len(got['repeated']) == 1
     # Both calls refresh source facts; the index checks stay cached.
-    assert got['repeated'][0]['statements'] == 11
+    assert got['repeated'][0]['statements'] == 12
     assert got['repeated'][0]['payloads'] == got['payloads']
