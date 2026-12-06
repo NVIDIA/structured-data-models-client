@@ -478,7 +478,7 @@ async fn run(
             },
         )?;
         calls.push((
-            super::identity::retain(built.bytes, entity, frames.as_ref())?,
+            super::identity::retain(built.bytes, entity, frames.as_ref(), &[])?,
             count as u64,
         ));
     }

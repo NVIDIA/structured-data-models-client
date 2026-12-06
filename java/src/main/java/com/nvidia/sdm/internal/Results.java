@@ -55,7 +55,7 @@ public final class Results {
 
   /** What the core resolved of a query (the contract's {@code QueryFacts}). */
   public record QueryFacts(
-      String entityTable, String problemType, boolean windowed, long numForecasts, String text) implements RequestFacts {}
+      String entityTable, String problemType, boolean windowed, long numForecasts, String text, boolean compositeEntity) implements RequestFacts {}
 
   /** One diagnostic of a query: its code, message and severity. */
   public record Diagnostic(String code, String message, String severity) {}
@@ -105,7 +105,7 @@ public final class Results {
       for (Object raw : list(segment.get("fields"))) {
         Map<String, Object> field = map(raw);
         String name = text(field, "name"), encoding = text(field, "encoding");
-        if (!names.add(name) || !java.util.Set.of("native", "value", "mapping", "mappings", "candidate_list", "candidate_rankings").contains(encoding))
+        if (!names.add(name) || !java.util.Set.of("native", "entity", "value", "mapping", "mappings", "candidate_list", "candidate_rankings").contains(encoding))
           throw new IllegalArgumentException("invalid projected item field");
         fields.add(new ItemField(name, encoding));
       }
@@ -188,7 +188,7 @@ public final class Results {
         (String) read.get("problem_type"),
         Boolean.TRUE.equals(read.get("windowed")),
         ((Number) read.get("num_forecasts")).longValue(),
-        (String) read.get("text"));
+        (String) read.get("text"), Boolean.TRUE.equals(read.get("composite_entity")));
   }
 
   private static State state(Map<String, Object> read) {

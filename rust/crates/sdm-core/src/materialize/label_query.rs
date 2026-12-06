@@ -263,6 +263,17 @@ pub(crate) async fn extract(
             "entity anchors require a time column",
         ));
     }
+    let composite = if validation.composite_parts.is_empty() {
+        None
+    } else {
+        super::composite::validate(asker, entity, frames.as_ref(), &validation.composite_parts)
+            .await?;
+        Some(super::identity::composite_type(
+            entity,
+            frames.as_ref(),
+            &validation.composite_parts,
+        )?)
+    };
     if size == 0 {
         let key_type = match value_tables
             .iter()
@@ -279,7 +290,7 @@ pub(crate) async fn extract(
         };
         let output_type = target_type(&asked, &plan, &graph, frames.as_ref())?;
         return result(
-            arrow_array::new_empty_array(&key_type),
+            arrow_array::new_empty_array(&composite.as_ref().map_or(key_type, |t| t.to_arrow())),
             vec![],
             arrow_array::new_empty_array(&output_type),
         );
@@ -487,14 +498,17 @@ pub(crate) async fn extract(
     let entity_key = take(named(&sampled, key)?, &kept)?;
     // A key folded from one column (`date-keys.md`) is given back as that
     // column's own values.
-    let shown_key =
+    let shown_key = if let Some(dtype) = &composite {
+        sdm_request::temporal_ids::tuple_column(&entity_key, dtype)?
+    } else {
         match crate::folding::folded_from(key, entity.columns.iter().map(|c| c.name.as_str())) {
             Some(column) => {
                 let held = column_type(&graph, frames.as_ref(), &entity.name, &column)?;
                 crate::folding::unfolded_column(&entity_key, &held)?
             }
             None => entity_key.clone(),
-        };
+        }
+    };
     let entity_time = entity
         .time_column
         .as_ref()

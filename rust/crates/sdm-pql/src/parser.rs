@@ -50,6 +50,12 @@ pub struct Spec {
 
 #[derive(Debug)]
 pub enum Entity {
+    Tuple {
+        table: usize,
+        parts: Vec<usize>,
+        condition: Option<Cond>,
+        span: Span,
+    },
     Column(usize),
     Filtered(Filtered),
     List {
@@ -302,7 +308,47 @@ impl Parser<'_> {
                 ));
             }
         };
-        let entity = self.entity()?;
+        let entity = if self.at(Kind::TupleStart) && self.tokens[for_each].kind == Kind::ForEach {
+            let table = self.pos;
+            self.pos += 1;
+            let mut parts = Vec::new();
+            loop {
+                let token = self
+                    .tokens
+                    .get(self.pos)
+                    .ok_or_else(|| self.error("a key column"))?;
+                if !(token.kind == Kind::QuotedId || crate::names::is_bare(&token.text)) {
+                    return Err(self.error("a key column"));
+                }
+                parts.push(self.pos);
+                self.pos += 1;
+                if !self.at(Kind::Comma) {
+                    break;
+                }
+                self.pos += 1;
+            }
+            if parts.len() < 2 {
+                return Err(self.error("at least two key columns"));
+            }
+            self.expect(Kind::Close, "the end of the key")?;
+            let condition = if self.at(Kind::Where) {
+                self.pos += 1;
+                Some(self.condition(0)?)
+            } else {
+                None
+            };
+            Entity::Tuple {
+                table,
+                parts,
+                condition,
+                span: Span {
+                    start: table,
+                    stop: self.pos - 1,
+                },
+            }
+        } else {
+            self.entity()?
+        };
         let whatif = if self.at(Kind::Assuming) {
             self.pos += 1;
             Some(self.condition(0)?)

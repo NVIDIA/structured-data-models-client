@@ -1632,6 +1632,9 @@ pub enum ContextStop {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QueryFacts {
+    /// True when the entity is an explicitly named complete composite primary key.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub composite_entity: bool,
     /// Resolved identifiers for an ordinary column-to-column question.
     /// Hosts must not recover these by splitting the canonical query text.
     #[serde(default, skip_serializing_if = "Option::is_none")]

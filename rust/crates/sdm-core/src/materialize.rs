@@ -57,6 +57,7 @@
 //! anything is fetched.
 
 mod clock;
+mod composite;
 mod date_keys;
 pub(crate) mod derived;
 pub(crate) mod examples;
@@ -4066,6 +4067,20 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         Err(err) => return Err(err),
     };
     let mut asked = asked(&validated, &plan)?;
+    let indices = if validation.composite_parts.is_empty() {
+        indices
+    } else {
+        let table = graph
+            .table(&asked.entity_table)
+            .ok_or_else(|| internal("tuple entity absent"))?;
+        composite::validate(asker, table, frames.as_ref(), &validation.composite_parts).await?;
+        composite::indices(
+            &indices,
+            table,
+            frames.as_ref(),
+            &validation.composite_parts,
+        )?
+    };
     // A column of the entity's row in a windowed target is read as it is
     // now at every anchor (D4, owner, 3 Dec), which can leak; said.
     if asked.range.is_some() {
@@ -5458,7 +5473,12 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         };
         answering += built.answering;
         gathered.push((
-            identity::retain(built.bytes, entity, frames.as_ref())?,
+            identity::retain(
+                built.bytes,
+                entity,
+                frames.as_ref(),
+                &validation.composite_parts,
+            )?,
             u64::try_from(num_test).map_err(|_| internal("a call's rows past u64"))?,
         ));
     }

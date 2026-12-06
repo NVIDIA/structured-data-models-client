@@ -106,7 +106,8 @@ pub struct TemporalKey {
     pub dtype: sdm_contract::ColumnType,
 }
 
-fn temporal_dtype_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+fn temporal_dtype_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let scalar = generator.subschema_for::<sdm_contract::ColumnType>();
     schemars::json_schema!({
         "anyOf": [
             {
@@ -124,6 +125,29 @@ fn temporal_dtype_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema 
                 },
                 "required": ["type", "unit"],
                 "additionalProperties": false
+            },
+            {
+                "type": "object",
+                "required": ["type", "fields"],
+                "additionalProperties": false,
+                "properties": {
+                    "type": {"const": "struct"},
+                    "fields": {"type": "array", "minItems": 2, "items": {
+                        "type": "object",
+                        "required": ["name", "type", "nullable"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "name": {"type": "string"},
+                            "nullable": {"const": false},
+                            "metadata": {"type": "object", "additionalProperties": {"type":"string"}},
+                            "type": {"allOf": [scalar, {"properties": {"type": {"enum": [
+                                "bool", "int8", "int16", "int32", "int64", "uint8", "uint16",
+                                "uint32", "uint64", "float32", "float64", "decimal128", "decimal256",
+                                "utf8", "large_utf8", "date32", "timestamp"
+                            ]}}}]}
+                        }
+                    }}
+                }
             }
         ]
     })

@@ -31,6 +31,16 @@ public final class ItemValues {
     }
   }
 
+  public static Object entity(String text) {
+    try {
+      if (Json.read(text.getBytes(StandardCharsets.UTF_8)) instanceof Map<?,?> tag && tag.size() == 1
+          && (tag.containsKey("tuple") || tag.containsKey("id"))) return primitive(tag.values().iterator().next());
+    } catch (Json.JsonException e) {
+      throw invalid("projected entity is not JSON");
+    }
+    throw invalid("invalid projected entity");
+  }
+
   private static Object primitive(Object encoded) {
     if (!(encoded instanceof Map<?, ?> map) || map.size() != 1)
       throw invalid("invalid projected primitive");

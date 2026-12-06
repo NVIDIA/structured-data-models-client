@@ -98,7 +98,18 @@ def read(
                 value = row[name]
                 if value is None:
                     continue
-                if encoding in ('value', 'mapping', 'mappings'):
+                if encoding == 'entity':
+                    tagged = json.loads(value)
+                    if (
+                        not isinstance(tagged, dict)
+                        or len(tagged) != 1
+                        or not tagged.keys() <= {'id', 'tuple'}
+                    ):
+                        raise codec.CodecError('invalid projected entity')
+                    tag, raw = next(iter(tagged.items()))
+                    decoded = primitive(raw)
+                    value = tuple(decoded) if tag == 'tuple' else decoded
+                elif encoding in ('value', 'mapping', 'mappings'):
                     value = primitive(json.loads(value))
                     if encoding == 'mapping' and value is not None:
                         value = dict(value)

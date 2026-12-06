@@ -52,6 +52,7 @@ pub fn entity_json(id: &Entity) -> Value {
         Entity::Float(v) => Value::Number(v.to_string()),
         Entity::Text(v) => Value::Text(v.clone()),
         Entity::Written(v) => v.clone(),
+        Entity::Tuple(key, _) => Value::Text(key.clone()),
         Entity::Temporal(v) => {
             sdm_wire::json::read_options(&serde_json::to_vec(v).expect("scalar is serializable"))
                 .expect("serialized scalar is JSON")

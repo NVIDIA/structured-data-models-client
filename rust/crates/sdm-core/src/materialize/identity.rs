@@ -12,31 +12,25 @@ pub(super) fn retain(
     bytes: Vec<u8>,
     entity: &Table,
     frames: Option<&FrameGraph>,
+    parts: &[String],
 ) -> Result<Vec<u8>, CoreError> {
     let Some(key) = &entity.primary_key else {
         return Ok(bytes);
     };
-    let Some(column) =
-        crate::folding::folded_from(key, entity.columns.iter().map(|c| c.name.as_str()))
-    else {
-        return Ok(bytes);
+    let dtype = if parts.is_empty() {
+        let Some(column) =
+            crate::folding::folded_from(key, entity.columns.iter().map(|c| c.name.as_str()))
+        else {
+            return Ok(bytes);
+        };
+        original_type(entity, frames, &column)?
+    } else {
+        composite_type(entity, frames, parts)?
     };
-    let dtype = match frames.and_then(|frames| frames.identity_type(&entity.name, &column)) {
-        Some(DataType::Date64) => ColumnType::Date32,
-        Some(DataType::Timestamp(TimeUnit::Second | TimeUnit::Millisecond, zone)) => {
-            ColumnType::Timestamp {
-                unit: sdm_contract::types::Unit::Us,
-                zone: zone.as_deref().map(str::to_owned),
-            }
-        }
-        Some(dtype) => ColumnType::from_arrow(&column, dtype)?,
-        None => entity
-            .column(&column)
-            .ok_or_else(|| internal("folded identity column absent"))?
-            .received
-            .clone(),
-    };
-    if !matches!(dtype, ColumnType::Date32 | ColumnType::Timestamp { .. }) {
+    if !matches!(
+        dtype,
+        ColumnType::Date32 | ColumnType::Timestamp { .. } | ColumnType::Struct { .. }
+    ) {
         return Ok(bytes);
     }
     let key = TemporalKey {
@@ -52,4 +46,46 @@ pub(super) fn retain(
         json::read_options(&encoded).map_err(|_| internal("identity cannot be read"))?,
     );
     Ok(payload.to_bytes())
+}
+
+fn original_type(
+    entity: &Table,
+    frames: Option<&FrameGraph>,
+    column: &str,
+) -> Result<ColumnType, CoreError> {
+    Ok(
+        match frames.and_then(|frames| frames.identity_type(&entity.name, column)) {
+            Some(DataType::Date64) => ColumnType::Date32,
+            Some(DataType::Timestamp(TimeUnit::Second | TimeUnit::Millisecond, zone)) => {
+                ColumnType::Timestamp {
+                    unit: sdm_contract::types::Unit::Us,
+                    zone: zone.as_deref().map(str::to_owned),
+                }
+            }
+            Some(dtype) => ColumnType::from_arrow(column, dtype)?,
+            None => entity
+                .column(column)
+                .ok_or_else(|| internal("folded identity column absent"))?
+                .received
+                .clone(),
+        },
+    )
+}
+
+pub(super) fn composite_type(
+    entity: &Table,
+    frames: Option<&FrameGraph>,
+    parts: &[String],
+) -> Result<ColumnType, CoreError> {
+    let fields = parts
+        .iter()
+        .map(|p| {
+            Ok(sdm_contract::data::field(
+                p,
+                original_type(entity, frames, p)?,
+                false,
+            ))
+        })
+        .collect::<Result<_, CoreError>>()?;
+    Ok(ColumnType::Struct { fields })
 }

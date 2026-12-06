@@ -59,6 +59,7 @@ pub const DATE_LITERAL_DAY_FIRST: &str = WarningCode::DateLiteralDayFirst.as_str
 /// A query's validation, with the validated query when it was accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Validation {
+    pub composite_parts: Vec<String>,
     /// Errors first, then warnings, each in the order PQL gave them.
     pub diagnostics: Vec<PqlDiagnostic>,
     /// The query, when it has no errors.
@@ -91,6 +92,7 @@ impl Validation {
     fn refused(diagnostics: Vec<PqlDiagnostic>, warnings: Vec<CoreWarning>) -> Self {
         Validation {
             diagnostics: diagnostics.into_iter().map(with_instead).collect(),
+            composite_parts: Vec::new(),
             query: None,
             text: None,
             warnings,
@@ -120,6 +122,7 @@ impl Validation {
         let query = self.query.as_ref()?;
         let features = features(query, self.plan.as_ref(), schema);
         Some(QueryFacts {
+            composite_entity: !self.composite_parts.is_empty(),
             columns: match (&query.entity.kind, &query.target.kind) {
                 (NodeKind::Column { column: entity }, NodeKind::Column { column: target }) => {
                     schema
@@ -305,7 +308,35 @@ fn resolve_here(
     let definition = schema_definition(schema).map_err(halted)?;
     // What the entity names, and the tables of a column's values joined
     // into the schema, worked out once before the query is resolved.
-    entity_on_folded_key(schema, &parsed.query.entity_column_obj());
+    let composite_parts = parsed.query.composite_parts.clone();
+    if composite_parts.is_empty() {
+        entity_on_folded_key(schema, &parsed.query.entity_column_obj());
+    } else {
+        let entity = parsed.query.entity_column();
+        let folded = names::folded_key(&composite_parts);
+        if !schema.table(&entity.table_name).is_some_and(|t| {
+            t.single_key() == Some(&folded)
+                && composite_parts.iter().all(|part| t.column(part).is_some())
+        }) {
+            return Ok(Validation::refused(
+                vec![PqlDiagnostic {
+                    code: "ENTITY_NOT_PRIMARY_KEY".into(),
+                    message: format!(
+                        "The tuple for {} must contain its complete primary key in declared order.",
+                        entity.table_name
+                    ),
+                    severity: Severity::Error,
+                    span: None,
+                    remedy: None,
+                }],
+                warnings,
+            ));
+        }
+        let node = parsed.query.entity_column_obj();
+        if let Kind::Column { name, .. } = &mut node.borrow_mut().kind {
+            name.col_name = folded;
+        }
+    }
     let entity = parsed.query.entity_column();
     let planner = sdm_plan::Planner::new(schema, &column_ref(&entity), via).map_err(halted)?;
     let joined = joined_definition(&planner).map_err(halted)?;
@@ -465,6 +496,7 @@ fn resolve_here(
         warnings.extend(counted_warnings);
         return Ok(Validation {
             diagnostics: found,
+            composite_parts,
             query: Some(query),
             text: Some(written.query.to_string_with(false, false)),
             warnings,

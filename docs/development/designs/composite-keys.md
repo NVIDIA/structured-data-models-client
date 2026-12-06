@@ -61,7 +61,7 @@ No public API change in Python or Java: no new names, types, options or listed r
    - When the source table holds every key column by the same name, it is read as the link of the whole key, with a warning naming the target table, its full key and the columns used.
    - Otherwise it resolves as `per-value-entities.md` resolves a link to a non-key column (issue 5): a link to the value table `V(offers.offer_id)`, with its warning.
 8. **`FOR EACH offers.offer_id`** follows `per-value-entities.md`'s order: primary key, then single-column foreign key, then value table; here it is a value entity, one prediction per distinct `offer_id`.
-   - PQL cannot name several columns without new grammar, so a prediction for each whole `(offer_id, product_id)` is not expressible; the parser's existing refusal is the only one left.
+   - `FOR EACH offers.(offer_id, product_id)` selects each complete primary key in declared order. Duplicate complete keys cause an error. Rows with missing parts are excluded with a warning.
 9. **The time column as a key part** (`(id, snapshot_date)`): it keeps its role as the row's time for windows and for hiding rows after the anchor; it is also folded into the row's identity.
    - A foreign key holding it points at one snapshot; that parent row is hidden before its time like any other row.
 10. **Route warnings and tie rules** (`aggregation-along-a-chain.md`, `ambiguous-links.md`) render and sort a composite link by its real columns, `lines.(offer_id, product_id)`, never by hex.
@@ -81,7 +81,6 @@ No public API change in Python or Java: no new names, types, options or listed r
 
 ## Not doing
 
-- A prediction for each whole key of several columns (needs new PQL grammar).
 - Listing composite links in `schema.relationships`, or any public hidden name.
 - Sending tuple edges to the model instead of the folded column.
 - Folding in each dialect's SQL, or inferring links from differently named columns.

@@ -198,6 +198,17 @@ fn entity(value: Value) -> Entity {
 }
 
 fn entity_cell(batch: &RecordBatch, row: usize) -> Result<Entity, CoreError> {
+    if let Value::Text(text) = cell(batch, "id_as_tuple", row)? {
+        let (key, dtype) =
+            serde_json::from_str(&text).map_err(|_| internal("invalid tuple result ID"))?;
+        return Ok(Entity::Tuple(key, dtype));
+    }
+    if let Some(array) = batch
+        .column_by_name("id")
+        .and_then(|a| a.as_any().downcast_ref::<arrow_array::StructArray>())
+    {
+        return sdm_request::temporal_ids::read_tuple(array, row);
+    }
     if let Value::Text(text) = cell(batch, "id_as_temporal", row)? {
         let value =
             serde_json::from_str(&text).map_err(|_| internal("invalid temporal result ID"))?;

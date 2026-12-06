@@ -406,9 +406,10 @@ pub(crate) fn prepare(
             .find(|t| t.name == name)
             .ok_or_else(|| internal("frame table is absent from schema"))?;
         super::date_keys::validate_frame(original, &data)?;
-        if let [key] = original.primary_key.as_slice()
-            && let Ok(field) = identity_schema.field_with_name(key)
-        {
+        for key in &original.primary_key {
+            let Ok(field) = identity_schema.field_with_name(key) else {
+                continue;
+            };
             let mut dtype = field.data_type();
             while let DataType::Dictionary(_, value) = dtype {
                 dtype = value.as_ref();

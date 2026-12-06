@@ -19,6 +19,7 @@ use crate::types::{BoolOp, Dtype, Op, ProblemType, QueryType, Stype};
 #[derive(Clone, Debug)]
 pub struct ParsedQuery {
     pub entity_ast: NodeRef,
+    pub composite_parts: Vec<String>,
     pub target_ast: NodeRef,
     pub whatif_ast: Option<NodeRef>,
     pub top_k: Option<PyInt>,
@@ -100,6 +101,26 @@ impl ParsedQuery {
     pub fn render_entity(&self, rich: bool) -> String {
         let bold = |t: &str| ast::maybe_bold(t, rich);
         let mut text = bold(&self.for_each);
+        if !self.composite_parts.is_empty() {
+            let parts = self
+                .composite_parts
+                .iter()
+                .map(|p| crate::names::quote_name(p))
+                .collect::<Vec<_>>()
+                .join(", ");
+            text.push_str(&format!(
+                " {}.({parts})",
+                crate::names::quote_name(&self.entity_table())
+            ));
+            if let Kind::Filter { condition, .. } = &self.entity_ast.borrow().kind {
+                text.push_str(&format!(
+                    " {} {}",
+                    bold("WHERE"),
+                    ast::render(condition, rich)
+                ));
+            }
+            return text;
+        }
         match &self.rfm_entity_ids {
             None => text.push_str(&format!(" {}", ast::render(&self.entity_ast, rich))),
             Some(ids) => {

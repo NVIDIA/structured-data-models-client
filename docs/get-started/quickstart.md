@@ -340,3 +340,17 @@ Both use several calls. A ranking over fifty candidates uses fifty calls.
 `request.context_rows` and `request.predict_rows` count the rows actually
 sent. Neither can be pinned with `fit()` because each part needs the context
 that supplies its own labels, while a session pins one context.
+
+
+### Predict for a composite primary key
+
+For a budget table keyed by store and month, name both columns in their declared order.
+The query defaults to Kumo Relational. Supply one tuple per prediction in Python or
+one ordered list per prediction in Java, such as `List.of(List.of("S1", 3))`.
+Each prediction returns the store and month in the same order and types.
+
+```python
+request = PredictiveQuery(
+    'PREDICT Budget.Target FOR EACH Budget.(StoreKey, Month)', schema
+).materialize(indices=[('S1', 3), ('S1', 4)])
+```

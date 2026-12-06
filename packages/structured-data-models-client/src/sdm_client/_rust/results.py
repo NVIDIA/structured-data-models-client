@@ -236,6 +236,7 @@ class QueryFacts:
     num_forecasts: int
     text: str | None
     columns: QueryColumns | None = None
+    composite_entity: bool = False
 
     @classmethod
     def from_contract(cls, value: Any) -> QueryFacts:
@@ -243,9 +244,12 @@ class QueryFacts:
             value,
             "a query's facts",
             ('entity_table', 'windowed', 'num_forecasts'),
-            ('problem_type', 'text', 'columns'),
+            ('problem_type', 'text', 'columns', 'composite_entity'),
         )
         return cls(
+            composite_entity=False
+            if read['composite_entity'] is None
+            else _flag(read['composite_entity'], 'composite_entity'),
             entity_table=_text(read['entity_table'], 'entity_table'),
             problem_type=_maybe(read['problem_type'], _text, 'problem_type'),
             windowed=_flag(read['windowed'], 'windowed'),
@@ -592,6 +596,7 @@ def _result_item_segment(read: dict[str, Any]) -> ResultItemSegment:
                 'native',
                 'value',
                 'mapping',
+                'entity',
                 'mappings',
                 'candidate_list',
                 'candidate_rankings',

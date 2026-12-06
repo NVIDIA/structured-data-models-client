@@ -19,7 +19,7 @@ use crate::schema::ColumnKey;
 const QUOTE: char = '`';
 
 /// Whether `name` is a bare identifier, `[_a-zA-Z][_a-zA-Z0-9]*`.
-fn is_bare(name: &str) -> bool {
+pub(crate) fn is_bare(name: &str) -> bool {
     let mut chars = name.chars();
     chars
         .next()
@@ -29,7 +29,7 @@ fn is_bare(name: &str) -> bool {
 
 /// The name a bare or quoted spelling stands for, and the rest of `text`
 /// after it: a quoted name's doubled backticks read as one.
-fn read_name(text: &str) -> (String, &str) {
+pub(crate) fn read_name(text: &str) -> (String, &str) {
     let Some(quoted) = text.strip_prefix(QUOTE) else {
         let end = text.find('.').unwrap_or(text.len());
         return (text[..end].to_string(), &text[end..]);

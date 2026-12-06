@@ -629,7 +629,7 @@ pub fn table(rows: &[Row], text_ids: bool) -> Result<RecordBatch, CoreError> {
         order.iter().map(|&i| rows[i].row_index),
     ))];
     let ids: Vec<&Entity> = order.iter().map(|&i| &rows[i].id).collect();
-    let (id_fields, id_columns) = id_columns(&ids, text_ids);
+    let (id_fields, id_columns) = id_columns(&ids, text_ids)?;
     fields.extend(id_fields);
     columns.extend(id_columns);
     let mut rankings = ListBuilder::new(StringBuilder::new());

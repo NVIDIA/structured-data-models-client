@@ -867,6 +867,7 @@ pub enum Entity {
     Written(Value),
     /// A date or timestamp restored from its folded model key.
     Temporal(Scalar),
+    Tuple(String, sdm_contract::ColumnType),
 }
 
 /// An answer's prediction as the result gives it: a regression's as an
@@ -1689,7 +1690,7 @@ pub fn table(part: &Part) -> Result<RecordBatch, CoreError> {
         rows.iter().map(|r| r.row_index),
     ));
     let ids: Vec<&Entity> = rows.iter().map(|r| &r.id).collect();
-    let (id_fields, id_columns) = id_columns(&ids, part.text_ids);
+    let (id_fields, id_columns) = id_columns(&ids, part.text_ids)?;
     let mut fields = vec![Field::new("row_index", DataType::Int64, false)];
     fields.extend(id_fields);
     let mut columns = vec![row_index];
@@ -1945,12 +1946,17 @@ pub fn table(part: &Part) -> Result<RecordBatch, CoreError> {
 /// is either; a missing one null; where they are mixed, or one is of
 /// another type, utf8 with `id_as_written`, each id as the JSON text of the
 /// reference's item value, or null.
-pub(crate) fn id_columns(ids: &[&Entity], text_ids: bool) -> (Vec<Field>, Vec<ArrayRef>) {
-    if let Some(column) = crate::temporal_ids::column(ids) {
-        return (
+pub(crate) fn id_columns(
+    ids: &[&Entity],
+    text_ids: bool,
+) -> Result<(Vec<Field>, Vec<ArrayRef>), CoreError> {
+    if let Some(column) =
+        crate::temporal_ids::tuples(ids)?.or_else(|| crate::temporal_ids::column(ids))
+    {
+        return Ok((
             vec![Field::new("id", column.data_type().clone(), true)],
             vec![column],
-        );
+        ));
     }
     let integers = ids
         .iter()
@@ -1996,7 +2002,16 @@ pub(crate) fn id_columns(ids: &[&Entity], text_ids: bool) -> (Vec<Field>, Vec<Ar
             ))));
         }
     }
-    (fields, columns)
+    if ids.iter().any(|v| matches!(v, Entity::Tuple(..))) {
+        fields.push(Field::new("id_as_tuple", DataType::Utf8, true));
+        columns.push(Arc::new(StringArray::from_iter(ids.iter().map(
+            |v| match v {
+                Entity::Tuple(key, dtype) => serde_json::to_string(&(key, dtype)).ok(),
+                _ => None,
+            },
+        ))));
+    }
+    Ok((fields, columns))
 }
 
 /// The prediction column where an answer was given back as written, not
@@ -2140,7 +2155,7 @@ fn id_as_written(id: &Entity) -> Option<String> {
             Some(String::from_utf8_lossy(&Value::text(text).to_bytes()).into_owned())
         }
         Entity::Written(value) => Some(String::from_utf8_lossy(&value.to_bytes()).into_owned()),
-        Entity::Temporal(_) => None,
+        Entity::Temporal(_) | Entity::Tuple(..) => None,
     }
 }
 

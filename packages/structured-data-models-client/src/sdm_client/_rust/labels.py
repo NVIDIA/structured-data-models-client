@@ -88,4 +88,17 @@ def extract(
     with pa.RecordBatchReader._import_from_c_capsule(
         finished.take(finished.result['data']).__arrow_c_stream__()
     ) as reader:
-        return reader.read_all().to_pandas()
+        table = reader.read_all()
+    frame = table.to_pandas()
+    if pa.types.is_struct(table.schema.field('ENTITY').type):
+        keys = table.column('ENTITY').combine_chunks()
+        frame['ENTITY'] = list(
+            zip(
+                *(
+                    keys.field(i).to_pylist()
+                    for i in range(keys.type.num_fields)
+                ),
+                strict=True,
+            )
+        )
+    return frame

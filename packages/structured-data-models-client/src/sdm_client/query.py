@@ -250,6 +250,30 @@ class PredictiveQuery:
             or len(self.schema) > 1
             or bool(self.schema.relationships)
         )
+        if not relational and '.(' in self.text:
+            # The core decides whether this token occurs in the entity clause
+            # rather than inside a quoted identifier, comment or literal.
+            from sdm_client._rust import s0
+            from sdm_client._rust.spec import held_schema
+
+            _, _, _, facts, _ = s0.validate(
+                self.text,
+                held_schema(self.schema),
+                RELATIONAL,
+                self.via,
+                **(
+                    {}
+                    if self.window_on is None
+                    else {'window_on': self.window_on}
+                ),
+            )
+            if facts is not None and facts.composite_entity:
+                if spec is not None:
+                    raise StructuredDataError(
+                        'A composite entity query requires KumoRelational.',
+                        code='UNSUPPORTED_REQUEST',
+                    )
+                relational = True
         if in_place and predict is not None and relational:
             raise StructuredDataError(
                 'predict= carries rows, and a schema over tables in their '

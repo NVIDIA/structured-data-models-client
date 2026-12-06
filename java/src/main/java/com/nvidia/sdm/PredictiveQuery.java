@@ -221,6 +221,13 @@ public final class PredictiveQuery {
     }
     boolean relational = SdmClient.KUMO_RELATIONAL.equals(options.model())
         || (options.model() == null && (schema.tables().size() > 1 || !schema.relationships().isEmpty()));
+    if (!relational && !schema.data().isEmpty() && text.contains(".(")
+        && com.nvidia.sdm.internal.QueryValidation.validate(text, schema.toHeld(),
+            com.nvidia.sdm.internal.Profile.RELATIONAL).compositeEntity()) {
+      if (options.model() != null) throw new StructuredDataException(
+          "A composite entity query requires KumoRelational.", "UNSUPPORTED_REQUEST", Map.of(), null);
+      relational = true;
+    }
     if (!schema.data().isEmpty() && relational) {
       try (RelationalMaterializer materializer = new RelationalMaterializer(schema)) {
         return materialize(materializer, options);

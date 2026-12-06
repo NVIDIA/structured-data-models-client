@@ -17,12 +17,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::{
-    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
-    TimestampSecondType,
-};
 use arrow_array::{Array, ArrayRef, RecordBatch};
-use arrow_schema::{DataType, Field as ArrowField, Schema, TimeUnit};
+use arrow_schema::{DataType, Field as ArrowField, Schema};
 use sdm_contract::data::{DataRequest, Filter, KeySet, Relation, SEED_KEY, TieBreak, TieTerm};
 use sdm_contract::graph::FoldedKey as Fold;
 use sdm_contract::ops::SourceDescription;
@@ -182,9 +178,8 @@ fn unfolded_keys(asker: &Asker, given: &KeySet, folded: &Folded) -> Result<KeySe
             .column(0)
             .as_string_opt::<i32>()
             .ok_or_else(|| internal("a folded key set is not text"))?;
-        let parts = sdm_engine::fold::decode(values, folded.parts.len())?;
-        for (at, (part, data_type)) in parts.into_iter().zip(&folded.types).enumerate() {
-            let part = as_held(part, data_type)?;
+        let parts = sdm_engine::fold::decode_typed(values, &folded.types)?;
+        for (at, part) in parts.into_iter().enumerate() {
             parts_of[at].push(part);
         }
     }
@@ -231,55 +226,10 @@ pub(crate) fn unfolded_column(
     let values = folded
         .as_string_opt::<i32>()
         .ok_or_else(|| internal("a folded key is not text"))?;
-    let part = sdm_engine::fold::decode(values, 1)?
+    sdm_engine::fold::decode_typed(values, std::slice::from_ref(data_type))?
         .into_iter()
         .next()
-        .ok_or_else(|| internal("a folded key of one column reads back as no part"))?;
-    as_held(part, data_type)
-}
-
-/// A decoded key part as the table holds it: a time is decoded as UTC
-/// nanoseconds with no zone, so it is given back its unit and its zone
-/// without moving the instant; any other part is cast to the held type.
-fn as_held(part: ArrayRef, data_type: &DataType) -> Result<ArrayRef, CoreError> {
-    if data_type == &DataType::Null || part.data_type() == data_type {
-        return Ok(part);
-    }
-    let failed = || internal("a folded key part does not read back as its column's type");
-    if let DataType::Timestamp(unit, zone) = data_type
-        && matches!(part.data_type(), DataType::Timestamp(_, None))
-    {
-        let naive =
-            arrow_cast::cast(&part, &DataType::Timestamp(*unit, None)).map_err(|_| failed())?;
-        let zone = zone.clone();
-        return Ok(match unit {
-            TimeUnit::Second => Arc::new(
-                naive
-                    .as_primitive::<TimestampSecondType>()
-                    .clone()
-                    .with_timezone_opt(zone),
-            ),
-            TimeUnit::Millisecond => Arc::new(
-                naive
-                    .as_primitive::<TimestampMillisecondType>()
-                    .clone()
-                    .with_timezone_opt(zone),
-            ),
-            TimeUnit::Microsecond => Arc::new(
-                naive
-                    .as_primitive::<TimestampMicrosecondType>()
-                    .clone()
-                    .with_timezone_opt(zone),
-            ),
-            TimeUnit::Nanosecond => Arc::new(
-                naive
-                    .as_primitive::<TimestampNanosecondType>()
-                    .clone()
-                    .with_timezone_opt(zone),
-            ),
-        });
-    }
-    arrow_cast::cast(&part, data_type).map_err(|_| failed())
+        .ok_or_else(|| internal("a folded key of one column reads back as no part"))
 }
 
 /// Nested filters, inside a value filter, as the provider is asked them.
@@ -391,39 +341,56 @@ impl Unfold {
     }
 
     fn data(&self, data: ArrowData) -> Result<ArrowData, CoreError> {
-        let width = data.schema.fields().len();
-        let prefix = width
-            .checked_sub(self.asked.len())
-            .ok_or_else(|| internal("an answer holds fewer columns than were asked"))?;
-        let mut fields: Vec<Arc<ArrowField>> = data.schema.fields()[..prefix].to_vec();
+        // Providers may put bookkeeping columns before or after the requested
+        // values. PostgreSQL, for example, appends row_number and matches.
+        let positions = self
+            .asked
+            .iter()
+            .map(|name| {
+                data.schema
+                    .index_of(name)
+                    .map_err(|_| internal("a folded reply lacks a requested column"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let first = positions
+            .iter()
+            .min()
+            .copied()
+            .unwrap_or(data.schema.fields().len());
+        let after = (first..data.schema.fields().len())
+            .filter(|i| !positions.contains(i))
+            .collect::<Vec<_>>();
+        let mut fields: Vec<Arc<ArrowField>> = data.schema.fields()[..first].to_vec();
         for (name, folded) in &self.outputs {
             match folded {
                 Some(_) => fields.push(Arc::new(ArrowField::new(name, DataType::Utf8, true))),
                 None => {
                     let at = self.at(name)?;
-                    fields.push(Arc::clone(&data.schema.fields()[prefix + at]));
+                    fields.push(Arc::clone(&data.schema.fields()[positions[at]]));
                 }
             }
         }
+        fields.extend(after.iter().map(|i| data.schema.fields()[*i].clone()));
         let schema = Arc::new(Schema::new(fields));
         let mut batches = Vec::with_capacity(data.batches.len());
         for batch in &data.batches {
-            let mut columns: Vec<ArrayRef> = batch.columns()[..prefix].to_vec();
+            let mut columns: Vec<ArrayRef> = batch.columns()[..first].to_vec();
             for (name, folded) in &self.outputs {
                 match folded {
                     Some(folded) => {
                         let parts = folded
                             .parts
                             .iter()
-                            .map(|p| Ok(Arc::clone(batch.column(prefix + self.at(p)?))))
+                            .map(|p| Ok(Arc::clone(batch.column(positions[self.at(p)?]))))
                             .collect::<Result<Vec<_>, CoreError>>()?;
                         let values =
                             sdm_engine::fold::encode_arrays(&parts, &folded.parts, &folded.exact)?;
                         columns.push(Arc::new(values));
                     }
-                    None => columns.push(Arc::clone(batch.column(prefix + self.at(name)?))),
+                    None => columns.push(Arc::clone(batch.column(positions[self.at(name)?]))),
                 }
             }
+            columns.extend(after.iter().map(|i| batch.column(*i).clone()));
             batches.push(
                 RecordBatch::try_new(Arc::clone(&schema), columns)
                     .map_err(|_| internal("a folded answer does not build"))?,
@@ -462,9 +429,8 @@ fn seeds(asker: &Asker, given: &KeySet, folded: &Folded) -> Result<KeySet, CoreE
                 .column(index)
                 .as_string_opt::<i32>()
                 .ok_or_else(|| internal("a folded key set is not text"))?;
-            let parts = sdm_engine::fold::decode(values, folded.parts.len())?;
-            for ((part, name), data_type) in parts.into_iter().zip(&names).zip(&folded.types) {
-                let part = as_held(part, data_type)?;
+            let parts = sdm_engine::fold::decode_typed(values, &folded.types)?;
+            for (part, name) in parts.into_iter().zip(&names) {
                 these.push(Arc::new(ArrowField::new(
                     name,
                     part.data_type().clone(),

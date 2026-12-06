@@ -58,6 +58,27 @@ fn entity(v: &Entity) -> Result<PrimitiveOption, CoreError> {
         Entity::Text(v) => PrimitiveOption::Value(Scalar::Utf8(v.clone())),
         Entity::Written(v) => value(v)?,
         Entity::Temporal(v) => PrimitiveOption::Value(v.clone()),
+        Entity::Tuple(token, dtype) => {
+            let keys: ArrayRef = Arc::new(StringArray::from(vec![token.as_str()]));
+            let tuple = crate::temporal_ids::tuple_column(&keys, dtype)?;
+            let tuple = tuple
+                .as_any()
+                .downcast_ref::<arrow_array::StructArray>()
+                .ok_or_else(|| invalid("invalid tuple ID"))?;
+            PrimitiveOption::Array(
+                tuple
+                    .columns()
+                    .iter()
+                    .map(|a| {
+                        let scalar = match crate::temporal_ids::read(a.as_ref(), 0) {
+                            Some(v) => v,
+                            None => crate::tabular::raw(a, 0)?,
+                        };
+                        Ok(PrimitiveOption::Value(scalar))
+                    })
+                    .collect::<Result<_, CoreError>>()?,
+            )
+        }
     })
 }
 fn encoded(
@@ -124,6 +145,30 @@ pub fn project(
             continue;
         };
         if name == "id"
+            && part
+                .rows
+                .iter()
+                .any(|row| matches!(row.id, Entity::Tuple(..)))
+        {
+            let encoded = part
+                .rows
+                .iter()
+                .map(|row| {
+                    let value = entity(&row.id)?;
+                    let tag = if matches!(row.id, Entity::Tuple(..)) {
+                        "tuple"
+                    } else {
+                        "id"
+                    };
+                    Ok(serde_json::json!({(tag): value}).to_string())
+                })
+                .collect::<Result<Vec<_>, CoreError>>()?;
+            add(
+                name,
+                ItemEncoding::Entity,
+                Arc::new(StringArray::from(encoded)),
+            );
+        } else if name == "id"
             && (base.column_by_name("id_as_written").is_some()
                 || part
                     .rows

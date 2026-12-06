@@ -99,7 +99,7 @@ pub fn resolve_dtype(
     Ok(DtypeResolution { dtype })
 }
 
-fn raw(array: &ArrayRef, row: usize) -> Result<Scalar, CoreError> {
+pub(crate) fn raw(array: &ArrayRef, row: usize) -> Result<Scalar, CoreError> {
     if array.is_null(row) {
         return Ok(Scalar::Null);
     }
@@ -910,6 +910,7 @@ fn entity_text(value: &Entity, float_text: fn(f64) -> String) -> String {
         }
         Entity::Written(Value::Text(s)) => s.clone(),
         Entity::Written(v) => String::from_utf8_lossy(&v.to_bytes()).into_owned(),
+        Entity::Tuple(key, _) => key.clone(),
         Entity::Temporal(v) => serde_json::to_string(v).expect("scalar is serializable"),
     }
 }
@@ -921,6 +922,7 @@ fn entity_scalar(value: &Entity) -> Scalar {
         Entity::Text(s) => Scalar::Utf8(s.clone()),
         Entity::Written(Value::Bool(v)) => Scalar::Bool(*v),
         Entity::Written(v) => Scalar::Utf8(String::from_utf8_lossy(&v.to_bytes()).into_owned()),
+        Entity::Tuple(key, _) => Scalar::Utf8(key.clone()),
         Entity::Temporal(v) => v.clone(),
     }
 }

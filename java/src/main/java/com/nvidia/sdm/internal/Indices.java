@@ -40,6 +40,27 @@ public final class Indices {
 
   /** {@code values} as the one-column table the core reads. */
   public static ArrowReader column(List<Object> values, BufferAllocator allocator) {
+    if (values.stream().anyMatch(List.class::isInstance)) {
+      if (!(values.get(0) instanceof List<?> first) || first.size() < 2
+          || values.stream().anyMatch(v -> !(v instanceof List<?> row) || row.size() != first.size())) {
+        throw new com.nvidia.sdm.StructuredDataException("tuple indices must have a fixed width of at least two", "INVALID_REQUEST", java.util.Map.of(), null);
+      }
+      List<Field> fields = new ArrayList<>();
+      List<java.util.Map<String,Object>> rows = new ArrayList<>();
+      for (int r = 0; r < values.size(); r++) rows.add(new java.util.LinkedHashMap<>());
+      for (int i = 0; i < first.size(); i++) {
+        int at = i;
+        String name = Integer.toString(i);
+        List<Object> part = values.stream().map(v -> (Object) ((List<?>) v).get(at)).toList();
+        ArrowType type = type(part);
+        fields.add(ArrowColumns.field(name, type, null));
+        for (int r = 0; r < part.size(); r++)
+          rows.get(r).put(name, part.get(r) == null ? null : cell(part.get(r), type));
+      }
+      Field field = new Field("indices", org.apache.arrow.vector.types.pojo.FieldType.nullable(ArrowType.Struct.INSTANCE), fields);
+      Schema schema = new Schema(List.of(field));
+      return ArrowData.reader(schema, List.of(ArrowColumns.batch(schema, List.of(new ArrayList<>(rows)), allocator)), allocator);
+    }
     ArrowType type = type(values);
     List<Object> written = new ArrayList<>();
     for (Object value : values) {

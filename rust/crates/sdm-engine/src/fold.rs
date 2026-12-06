@@ -289,6 +289,19 @@ fn part(text: &str) -> Result<Part, CoreError> {
 /// largest scale held, a float as a double, a time as nanoseconds, text
 /// and booleans as themselves. A null value is null in every part.
 pub fn decode(values: &StringArray, width: usize) -> Result<Vec<ArrayRef>, CoreError> {
+    decode_columns(values, width, &[])
+}
+
+/// Decode components at their declared physical types, including the original timezone.
+pub fn decode_typed(values: &StringArray, types: &[DataType]) -> Result<Vec<ArrayRef>, CoreError> {
+    decode_columns(values, types.len(), types)
+}
+
+fn decode_columns(
+    values: &StringArray,
+    width: usize,
+    types: &[DataType],
+) -> Result<Vec<ArrayRef>, CoreError> {
     let mut rows: Vec<Option<Vec<Part>>> = Vec::with_capacity(values.len());
     for row in 0..values.len() {
         if values.is_null(row) {
@@ -319,6 +332,39 @@ pub fn decode(values: &StringArray, width: usize) -> Result<Vec<ArrayRef>, CoreE
             }
             Arc::new(b.finish())
         } else if any(|p| matches!(p, Part::Time(_))) {
+            if let Some(dtype @ (DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _))) =
+                types.get(at)
+            {
+                use arrow_schema::TimeUnit;
+                let divisor = match dtype {
+                    DataType::Date32 => NANOS_PER_DAY,
+                    DataType::Date64 | DataType::Timestamp(TimeUnit::Millisecond, _) => 1_000_000,
+                    DataType::Timestamp(TimeUnit::Second, _) => 1_000_000_000,
+                    DataType::Timestamp(TimeUnit::Microsecond, _) => 1_000,
+                    _ => 1,
+                };
+                let counts = column
+                    .map(|value| match value {
+                        Some(Part::Time(t)) if t % divisor == 0 => {
+                            Ok(Some(i64::try_from(t / divisor).map_err(|_| broken())?))
+                        }
+                        None => Ok(None),
+                        _ => Err(broken()),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let physical: ArrayRef = if dtype == &DataType::Date32 {
+                    let days = counts
+                        .into_iter()
+                        .map(|n| n.map(i32::try_from).transpose().map_err(|_| broken()))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Arc::new(arrow_array::Date32Array::from(days))
+                } else {
+                    let integers = arrow_array::Int64Array::from(counts);
+                    arrow_cast::cast(&integers, dtype).map_err(|_| broken())?
+                };
+                out.push(physical);
+                continue;
+            }
             let mut b = TimestampNanosecondBuilder::new();
             for value in column {
                 match value {
@@ -397,7 +443,12 @@ pub fn decode(values: &StringArray, width: usize) -> Result<Vec<ArrayRef>, CoreE
                 )
             }
         };
-        out.push(array);
+        out.push(match types.get(at) {
+            Some(dtype) if dtype != &DataType::Null && array.data_type() != dtype => {
+                arrow_cast::cast(&array, dtype).map_err(|_| broken())?
+            }
+            _ => array,
+        });
     }
     Ok(out)
 }

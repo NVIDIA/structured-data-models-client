@@ -142,6 +142,8 @@ pub struct ReadResultItems {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemEncoding {
+    /// A scalar or ordered tuple identity, with typed components.
+    Entity,
     Native,
     Value,
     Mapping,

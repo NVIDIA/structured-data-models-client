@@ -59,7 +59,7 @@ public final class QueryValidation {
           validated.accepted(),
           diagnostics,
           given,
-          validated.accepted() && query != null ? query.text() : null);
+          validated.accepted() && query != null ? query.text() : null, query != null && query.compositeEntity());
     }
   }
 }

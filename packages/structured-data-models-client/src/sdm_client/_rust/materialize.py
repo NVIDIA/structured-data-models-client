@@ -139,10 +139,42 @@ def _indices(indices: Sequence[Any]) -> Any:
     core reads as missing, as it reads this null. The core casts the
     column to the key's type under its own rule table, and refuses an
     entity that does not cast; this host decides nothing of it."""
-    import pandas as pd
     import pyarrow as pa
 
     values = list(indices)
+    if any(isinstance(row, (tuple, list)) for row in values):
+        if not all(isinstance(row, (tuple, list)) for row in values):
+            raise StructuredDataError(
+                'indices mix scalar and tuple identities',
+                code='INVALID_REQUEST',
+            )
+        width = len(values[0])
+        if width < 2 or any(len(row) != width for row in values):
+            raise StructuredDataError(
+                'tuple indices must have a fixed width of at least two',
+                code='INVALID_REQUEST',
+            )
+        if any(
+            isinstance(part, (tuple, list)) for row in values for part in row
+        ):
+            raise StructuredDataError(
+                'tuple components must be scalar', code='INVALID_REQUEST'
+            )
+        columns = [_index_column(part) for part in zip(*values, strict=True)]
+        return pa.table(
+            {
+                'indices': pa.StructArray.from_arrays(
+                    columns, names=[str(i) for i in range(width)]
+                )
+            }
+        )
+    return pa.table({'indices': _index_column(values)})
+
+
+def _index_column(values: Sequence[Any]) -> Any:
+    import pandas as pd
+    import pyarrow as pa
+
     try:
         column = pa.array(values)
         # Arrow infers Python datetime resolution for pandas Timestamp
@@ -160,7 +192,7 @@ def _indices(indices: Sequence[Any]) -> Any:
                 [None if _missing(value) else _text(value) for value in values],
                 pa.string(),
             )
-    return pa.table({'indices': column})
+    return column
 
 
 def _candidates(candidates: Sequence[Any]) -> list[Any]:

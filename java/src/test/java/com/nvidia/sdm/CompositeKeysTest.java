@@ -505,6 +505,18 @@ class CompositeKeysTest {
 
   // --- DuckDB ----------------------------------------------------------------------------------
 
+  @Test void predictionsForCompleteOfferKeysReturnBothComponents() throws Exception {
+    Schema schema = frames(null);
+    List<Object> selected = List.of(List.of(4L, 2L), List.of(2L, 3L));
+    Request request = PredictiveQuery.parse("PREDICT offers.price FOR EACH offers.(offer_id, product_id)")
+        .materialize(schema, MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL)
+            .indices(selected).numContextSamples(8).anchorTime(ANCHOR.plusDays(90)).build());
+    try (var endpoint = new AutomaticBatchSessionTest.Endpoint("ok"); var client = endpoint.client()) {
+      var result = client.predict(request, SdmClient.KUMO_RELATIONAL);
+      assertEquals(selected, result.items().stream().map(PredictionItem::id).toList());
+    }
+  }
+
   @Test void duckDbKeepsTheKeyAndTheForeignKeyOfTwoColumnsAndSaysSoOnce() throws Exception {
     try (Connection connection = duckdb(DDL, true)) {
       List<Schema> got = new ArrayList<>();
