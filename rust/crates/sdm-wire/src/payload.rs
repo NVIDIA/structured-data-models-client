@@ -106,45 +106,65 @@ pub struct TemporalKey {
     pub dtype: sdm_contract::ColumnType,
 }
 
-fn temporal_dtype_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-    let scalar = generator.subschema_for::<sdm_contract::ColumnType>();
-    schemars::json_schema!({
+fn temporal_dtype_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let timestamp = schemars::json_schema!({
+        "type": "object",
+        "properties": {
+            "type": {"enum": ["timestamp"]},
+            "unit": {"enum": ["us", "ns"]},
+            "zone": {"type": ["string", "null"]}
+        },
+        "required": ["type", "unit"],
+        "additionalProperties": false
+    });
+    let component = schemars::json_schema!({
         "anyOf": [
             {
                 "type": "object",
-                "properties": {"type": {"type": "string", "enum": ["date32"]}},
+                "properties": {"type": {"enum": [
+                    "bool", "int8", "int16", "int32", "int64", "uint8", "uint16",
+                    "uint32", "uint64", "float32", "float64", "utf8", "large_utf8", "date32"
+                ]}},
                 "required": ["type"],
                 "additionalProperties": false
             },
             {
                 "type": "object",
                 "properties": {
-                    "type": {"type": "string", "enum": ["timestamp"]},
-                    "unit": {"type": "string", "enum": ["us", "ns"]},
-                    "zone": {"type": ["string", "null"]}
+                    "type": {"enum": ["decimal128", "decimal256"]},
+                    "precision": {"type": "integer", "minimum": 1},
+                    "scale": {"type": "integer"}
                 },
-                "required": ["type", "unit"],
+                "required": ["type", "precision", "scale"],
                 "additionalProperties": false
             },
+            timestamp
+        ]
+    });
+    schemars::json_schema!({
+        "anyOf": [
+            {
+                "type": "object",
+                "properties": {"type": {"enum": ["date32"]}},
+                "required": ["type"],
+                "additionalProperties": false
+            },
+            timestamp,
             {
                 "type": "object",
                 "required": ["type", "fields"],
                 "additionalProperties": false,
                 "properties": {
-                    "type": {"const": "struct"},
-                    "fields": {"type": "array", "minItems": 2, "items": {
+                    "type": {"enum": ["struct"]},
+                    "fields": {"type": "array", "items": {
                         "type": "object",
                         "required": ["name", "type", "nullable"],
                         "additionalProperties": false,
                         "properties": {
                             "name": {"type": "string"},
-                            "nullable": {"const": false},
-                            "metadata": {"type": "object", "additionalProperties": {"type":"string"}},
-                            "type": {"allOf": [scalar, {"properties": {"type": {"enum": [
-                                "bool", "int8", "int16", "int32", "int64", "uint8", "uint16",
-                                "uint32", "uint64", "float32", "float64", "decimal128", "decimal256",
-                                "utf8", "large_utf8", "date32", "timestamp"
-                            ]}}}]}
+                            "nullable": {"enum": [false]},
+                            "metadata": {"type": "object", "additionalProperties": {"type": "string"}},
+                            "type": component
                         }
                     }}
                 }
