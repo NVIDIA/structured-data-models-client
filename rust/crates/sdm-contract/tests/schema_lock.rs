@@ -1003,7 +1003,10 @@ const OTHER: &[(&str, &str)] = &[
     ("ModelOutcome/response.body", "the endpoint's bytes"),
     ("ModelAnswer.detail", "the endpoint's or its SDK's text"),
     ("Operation/materialize.indices", "Arrow, with its schema"),
-    ("Operation/materialize.context_indices", "Arrow, with its schema"),
+    (
+        "Operation/materialize.context_indices",
+        "Arrow, with its schema",
+    ),
     ("FetchOutcome/data.data", "Arrow, with its schema"),
     ("KeySet.attachment", "Arrow, with its schema"),
     (
