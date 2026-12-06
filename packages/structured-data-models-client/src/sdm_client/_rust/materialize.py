@@ -128,8 +128,9 @@ def _context_anchor(options: dict[str, Any]) -> dict[str, Any]:
 
 def _indices(indices: Sequence[Any]) -> Any:
     r"""The entities to predict for as one Arrow column, of the type
-    pyarrow infers from the values themselves (``pa.array``); where it
-    infers none, as when numbers and text are mixed or an integer is past
+    pyarrow infers from the values themselves (``pa.array``), retaining
+    pandas timestamp nanoseconds; where it infers none, as when numbers
+    and text are mixed or an integer is past
     int64, each value as its text (``_text``: ``str``, a boolean as
     ``true`` or ``false``, as Arrow writes one, and a float as the core
     writes a float entity), a missing one (``None``, ``pd.NA``,
@@ -138,11 +139,19 @@ def _indices(indices: Sequence[Any]) -> Any:
     core reads as missing, as it reads this null. The core casts the
     column to the key's type under its own rule table, and refuses an
     entity that does not cast; this host decides nothing of it."""
+    import pandas as pd
     import pyarrow as pa
 
     values = list(indices)
     try:
         column = pa.array(values)
+        # Arrow infers Python datetime resolution for pandas Timestamp
+        # lists. Read the original values again when that would lose nanos.
+        if pa.types.is_timestamp(column.type) and any(
+            isinstance(value, pd.Timestamp) and value.nanosecond
+            for value in values
+        ):
+            column = pa.array(values, type=pa.timestamp('ns', column.type.tz))
     except (pa.ArrowException, OverflowError, TypeError, ValueError):
         if all(_missing(value) for value in values):
             column = pa.nulls(len(values))

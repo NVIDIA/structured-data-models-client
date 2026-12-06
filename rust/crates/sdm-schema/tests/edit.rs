@@ -738,3 +738,50 @@ fn link_removal_reconsiders_only_engine_chosen_time() {
         .description;
     assert_eq!(table(&removed, "users").time_column, None);
 }
+
+#[test]
+fn unique_relationship_constraints_follow_only_the_declared_link() {
+    let original = shop();
+    let link = original.links[0].clone();
+    let strict = made(
+        original.clone(),
+        &SchemaEdit::AddUniqueLink {
+            link: link.clone(),
+            allow_unlinked: Given::Value(false),
+        },
+    )
+    .unwrap()
+    .description;
+    assert_eq!(strict.links, original.links);
+    let replaced = made(
+        strict.clone(),
+        &SchemaEdit::AddUniqueLink {
+            link: link.clone(),
+            allow_unlinked: Given::Value(true),
+        },
+    )
+    .unwrap()
+    .description;
+    assert_eq!(replaced.inference.as_ref().unwrap().unique_links.len(), 1);
+    assert!(replaced.inference.as_ref().unwrap().unique_links[0].allow_unlinked);
+    for edit in [
+        SchemaEdit::RemoveLink { link: link.clone() },
+        SchemaEdit::RemoveTable {
+            table: "users".into(),
+        },
+        SchemaEdit::Relationships { links: Vec::new() },
+    ] {
+        let removed = made(replaced.clone(), &edit).unwrap().description;
+        assert!(removed.inference.unwrap().unique_links.is_empty());
+    }
+    assert!(
+        made(
+            strict,
+            &SchemaEdit::AddUniqueLink {
+                link,
+                allow_unlinked: Given::Unreadable,
+            }
+        )
+        .is_err()
+    );
+}

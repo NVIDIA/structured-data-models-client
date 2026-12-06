@@ -52,6 +52,7 @@ import os
 import uuid
 from collections.abc import Iterator
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -160,9 +161,10 @@ def _fetch(request: dict[str, Any], choice: Any) -> dict[str, Any]:
     return {'request': request, 'provider': choice, 'echo': True}
 
 
-def test_public_window_sums_keep_postgres_chronological_order(
+def test_public_window_sums_are_exact_under_a_postgres_hash_join(
     server: Server | None,
 ) -> None:
+    import numpy as np
     import pandas as pd
 
     from sdm_client import PostgresSource, PredictiveQuery, Relationship, Schema
@@ -209,16 +211,29 @@ def test_public_window_sums_keep_postgres_chronological_order(
         context = request._payloads[0]['context']['instance_table']
         key = context['columns'].index('__kumo_entity_ref_0')
         target = context['columns'].index('TARGET')
-        values = {row[key]: row[target] for row in context['rows']}
-        assert len(context['rows']) == len(values) == 200
-        # Exact targets recorded from the frozen Python reference's
-        # chronological float32 Kahan sums, without a numeric tolerance.
-        assert {name: values[name] for name in ('e13', 'e18', 'e1', 'e15')} == {
-            'e13': 7.899999618530273,
-            'e18': 6.799999713897705,
-            'e1': 6.799999713897705,
-            'e15': 6.099999904632568,
+        assert len(context['rows']) == 200
+        assert {row[key] for row in context['rows']} == {
+            f'e{i}' for i in range(200)
         }
+        anchor = context['columns'].index('__kumo_anchor_time')
+        # Rebuild each entity's input rows from the fixture. Their stored
+        # float32 values sum exactly as rationals before one float32 rounding.
+        events: dict[str, list[tuple[pd.Timestamp, Fraction]]] = {}
+        for i in range(400):
+            when = pd.Timestamp('2023-11-20') + pd.Timedelta(
+                seconds=(i // 2) * 25_200
+            )
+            amount = Fraction(float(np.float32((i % 17) / 10)))
+            events.setdefault(f'e{i % 40}', []).append((when, amount))
+        for row in context['rows']:
+            start = pd.Timestamp(row[anchor]).tz_localize(None)
+            end = start + pd.DateOffset(months=2)
+            exact = sum(
+                amount
+                for when, amount in events.get(row[key], [])
+                if start < when <= end
+            )
+            assert row[target] == float(np.float32(float(exact)))
     finally:
         connection.close()
 

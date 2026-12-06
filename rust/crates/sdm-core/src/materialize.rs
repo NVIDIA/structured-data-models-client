@@ -61,10 +61,12 @@ mod date_keys;
 pub(crate) mod derived;
 pub(crate) mod examples;
 pub(crate) mod frames;
+mod identity;
 pub(crate) mod label_query;
 mod path;
 mod pushdown;
 mod reach;
+mod relationships;
 mod routes;
 mod values;
 
@@ -3895,6 +3897,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     }
     kept_checks(&description)?;
     date_keys::validate(asker, &description, frames.as_ref()).await?;
+    relationships::validate(asker, &description, frames.as_ref()).await?;
     // Each target window's clock, the time of the table it counts
     // (`window-clock.md`).
     if let Some(timed) = clock::timed(&description, &query, &facts, &*zones)? {
@@ -4573,23 +4576,52 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
                         .map(|c| c.received.to_arrow())
                         .ok_or_else(|| internal("a folded key's column is not in the graph"))?,
                 };
-                let typed = match held {
+                let uncast = || {
+                    invalid(
+                        Sentence::EntityUncast,
+                        "an entity to predict for does not cast to the type of the entity table's key",
+                        "indices",
+                    )
+                };
+                let mut exact = None;
+                let typed = match &held {
                     DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) => {
-                        arrow_cast::cast(&indices, &held).map_err(|_| {
-                            invalid(
-                                Sentence::EntityUncast,
-                                "an entity to predict for does not cast to the type of the entity table's key",
-                                "indices",
-                            )
-                        })?
+                        exact = match indices.data_type() {
+                            DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) => {
+                                Some(Arc::clone(&indices))
+                            }
+                            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+                                let zone = match &held {
+                                    DataType::Timestamp(_, zone) => zone.clone(),
+                                    _ => None,
+                                };
+                                Some(
+                                    arrow_cast::cast(
+                                        &indices,
+                                        &DataType::Timestamp(ArrowUnit::Nanosecond, zone),
+                                    )
+                                    .map_err(|_| uncast())?,
+                                )
+                            }
+                            _ => None,
+                        };
+                        arrow_cast::cast(&indices, &held).map_err(|_| uncast())?
                     }
                     _ => keys::cast(&indices, &held)?,
                 };
-                Arc::new(sdm_engine::fold::encode_arrays(
+                let encoded = sdm_engine::fold::encode_arrays(
                     &[typed],
-                    &[column],
+                    std::slice::from_ref(&column),
                     &[false],
-                )?) as ArrayRef
+                )?;
+                // Narrowing a timestamp must never turn a missing key into
+                // a different, existing instant, including lookup seeds.
+                if let Some(exact) = exact
+                    && sdm_engine::fold::encode_arrays(&[exact], &[column], &[false])? != encoded
+                {
+                    return Err(uncast());
+                }
+                Arc::new(encoded) as ArrayRef
             }
             None => keys::cast(&indices, entity_key.data_type())?,
         };
@@ -5374,7 +5406,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         };
         answering += built.answering;
         gathered.push((
-            built.bytes,
+            identity::retain(built.bytes, entity, frames.as_ref())?,
             u64::try_from(num_test).map_err(|_| internal("a call's rows past u64"))?,
         ));
     }

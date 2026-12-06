@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
+from datetime import date, timedelta
 from typing import Any
 
 from sdm_client._rust import codec, results
@@ -20,7 +21,17 @@ def primitive(value: Any) -> Any:
         raise codec.CodecError('invalid projected primitive')
     tag, body = next(iter(value.items()))
     if tag == 'value':
-        return codec.decode_scalar(body)
+        decoded = codec.decode_scalar(body)
+        if isinstance(decoded, codec.Temporal):
+            if decoded.tag == 'date32':
+                return date(1970, 1, 1) + timedelta(days=decoded.value)
+            if decoded.tag == 'ts':
+                import pandas as pd
+
+                return pd.Timestamp(
+                    decoded.value, unit=decoded.unit, tz=decoded.zone
+                )
+        return decoded
     if tag == 'integer' and isinstance(body, str):
         return int(body)
     if tag == 'array' and isinstance(body, list):

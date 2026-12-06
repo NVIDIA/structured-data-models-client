@@ -48,7 +48,7 @@ The customer may not be allowed to create tables or views, and their Source may 
 
 Python, beside `Relationship`:
 
-```python
+```text
 from sdm_client import RangeLink
 
 schema = schema.with_range_link(RangeLink(

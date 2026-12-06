@@ -520,6 +520,22 @@ public final class Schema {
     return edited(Map.of("edit", "add_link", "link", links(List.of(relationship)).get(0)));
   }
 
+  /** Add a link with unique target values and no missing or unmatched source keys. */
+  public Schema withUniqueRelationship(Relationship relationship) {
+    return withUniqueRelationship(relationship, false);
+  }
+
+  /** Add a link whose non-missing target values must be unique.
+   * Labels and materialization validate current data before sampling.
+   * Allowed unlinked rows are reported and contribute to no linked total.
+   */
+  public Schema withUniqueRelationship(Relationship relationship, boolean allowUnlinked) {
+    if (relationship == null) throw new StructuredDataException(
+        "relationship is required", "INVALID_REQUEST", Map.of(), null);
+    return edited(Map.of("edit", "add_unique_link", "link", links(List.of(relationship)).get(0),
+        "allow_unlinked", FromSourceOptions.given(allowUnlinked)));
+  }
+
   /**
    * This schema as it stands, which a later edit cannot reach: the schema itself, since a schema
    * never changes; as Python's {@code snapshot()}.

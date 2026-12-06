@@ -208,6 +208,8 @@ async fn run(
         }
     };
     super::date_keys::validate(&asker, &description, frames.as_ref()).await?;
+    super::relationships::validate(&asker, &description, frames.as_ref()).await?;
+
     // Each table whose time the run derives given its hidden time column,
     // held once times are read (below); a frame graph's has it already.
     let (description, derived_times) = if frames.is_none() {
@@ -475,7 +477,10 @@ async fn run(
                 forecast,
             },
         )?;
-        calls.push((built.bytes, count as u64));
+        calls.push((
+            super::identity::retain(built.bytes, entity, frames.as_ref())?,
+            count as u64,
+        ));
     }
     warn_of_unread_columns(&asker, &sent, &unread);
     let mut calls = calls.into_iter();

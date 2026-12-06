@@ -108,6 +108,25 @@ Leave `tables` out to take every table the source holds.
 Each is described from the catalog, which on a warehouse costs seconds per table, so on a large schema name the ones you need.
 Each key is then checked against every row, in one statement that scans each table once, because Databricks and Snowflake do not enforce a declared key.
 A key that repeats a value in more than 1% of rows is refused, as `Schema.from_data` refuses one; `check_keys=False` skips the scan and the check.
+
+When sales match products by a unique alternate code, keep the product's primary
+key and declare that the code must identify exactly one product:
+
+```python
+from sdm_client import Relationship
+
+schema = schema.with_unique_relationship(
+    Relationship('Sales', 'ProductCode', 'Products', 'ProductCode')
+)
+```
+
+Labels and materialization check the current keys before sampling. Repeated
+non-missing target codes fail. Missing or unmatched sales codes also fail unless
+you pass `allow_unlinked=True`. Those sales are then reported and contribute to
+no product's total. Validation reads the key columns in full and respects a
+custom Source's fallback limits. Existing relationships, including many-to-many
+links, keep their behavior. Java provides `withUniqueRelationship(link)` and
+`withUniqueRelationship(link, true)`.
 A schema's tables all come from one source.
 A semantic model, such as a Databricks metric view or a Snowflake semantic view, is a source of its own, and brings its tables, keys and relationships: `Schema.from_source(source.semantic_model('sales_metrics'))`.
 Its expressions run as SQL under your credentials, so a column calling anything but a standard built-in SQL function is left out with a message; `semantic_model(name, trust_expressions=True)` keeps it when you trust whoever wrote the model.

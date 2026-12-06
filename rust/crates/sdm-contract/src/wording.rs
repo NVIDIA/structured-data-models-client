@@ -1108,6 +1108,15 @@ pub fn template(sentence: Sentence) -> Template {
             r#"{reserved!c} use names reserved by the SQL backends: a column may not start with {prefix!r}, because the generated joins already select columns of that name and the reference would be ambiguous. Rename the column, or project it under another name."#,
         ),
         S::SchemaRefinement => said("{reason}"),
+        S::RelationshipTargetRepeated => said(
+            "{target} assigns the same non-missing key to more than one row ({duplicates:,} extra rows). A unique relationship requires one target row per key.",
+        ),
+        S::RelationshipUnlinked => said(
+            "{source} has {missing:,} missing and {unmatched:,} unmatched keys for {target}. Fix these rows or explicitly allow them to remain unlinked. Unlinked rows contribute to no linked total.",
+        ),
+        S::RelationshipUnlinkedAllowed => said(
+            "{source} has {missing:,} missing and {unmatched:,} unmatched keys for {target}. These rows remain unlinked and contribute to no linked total.",
+        ),
         S::SchemaLinkUnread => said(
             r#"a relationship of the schema cannot be sampled: it does not join a foreign key to its table's primary key"#,
         ),

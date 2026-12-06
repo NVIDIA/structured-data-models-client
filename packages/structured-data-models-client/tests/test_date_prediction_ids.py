@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import pickle
 from collections import Counter
 from contextlib import nullcontext
 from copy import deepcopy
@@ -74,13 +75,17 @@ def test_date_ids_survive_payload_reconstruction_and_result_merge(
             anchor_time=pd.Timestamp('2024-06-04'),
         )
     rebuilt = Request.materialized(
-        payloads=deepcopy(request.payloads),
+        payloads=deepcopy(request._envelopes),
         schema=request.schema,
         query=request.query,
         indices=[],
     )
+    restored_request = (
+        pickle.loads(pickle.dumps(rebuilt)) if source == 'frames' else rebuilt
+    )
 
     def response(posted, context):
+        assert 'client_entity_key' not in posted.json()
         rows = frame(posted.json()['predict']['instance_table'])
         # Service IDs identify transport rows, not the user's timestamp.
         # Different answers and shuffled positions also catch positional
@@ -103,9 +108,19 @@ def test_date_ids_survive_payload_reconstruction_and_result_merge(
     requests_mock.post('http://localhost/v1/predictions', json=response)
     with SDMClient('http://localhost', max_retries=0) as client:
         direct = client.predict(request, model=KumoRelational())
-        restored = client.predict(rebuilt, model=KumoRelational())
+        restored = client.predict(restored_request, model=KumoRelational())
+        results = [(direct, 1), (restored, 1)]
+        if source == 'frames' and kind == 'zoned':
+            sessions = 'http://localhost/v1/sessions'
+            requests_mock.post(sessions, json={'session_id': 'date-session'})
+            requests_mock.post(
+                sessions + '/date-session/predictions', json=response
+            )
+            requests_mock.delete(sessions + '/date-session', status_code=204)
+            with client.fit(request, model=KumoRelational()) as fitted:
+                results.append((fitted.predict(request), 1))
     merged = PredictionResult.merge([direct, restored])
-    for result, repeats in ((direct, 1), (restored, 1), (merged, 2)):
+    for result, repeats in [*results, (merged, 2)]:
         want = Counter(
             list(zip(picked, [10.0, 11.0, 12.0], strict=True)) * repeats
         )
@@ -120,3 +135,10 @@ def test_date_ids_survive_payload_reconstruction_and_result_merge(
             )
             == want
         )
+        if kind == 'zoned' and source in ('frames', 'partial'):
+            assert {str(item.id.tzinfo) for item in result.items} == {
+                'America/New_York'
+            }
+            assert str(pd.DatetimeIndex(result.to_pandas().id).tz) == (
+                'America/New_York'
+            )

@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/90",
+  "$id": "sdm-contract/91",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -1760,6 +1760,13 @@
           "items": {
             "$ref": "#/$defs/LeftOutColumn"
           }
+        },
+        "unique_links": {
+          "description": "Explicit data constraints, checked before sampling rather than inferred.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UniqueLink"
+          }
         }
       },
       "additionalProperties": false,
@@ -1852,6 +1859,25 @@
         "table",
         "column",
         "dtype"
+      ]
+    },
+    "UniqueLink": {
+      "type": "object",
+      "properties": {
+        "link": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ColumnRef"
+          }
+        },
+        "allow_unlinked": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "link",
+        "allow_unlinked"
       ]
     },
     "HeldTable": {
@@ -11724,6 +11750,30 @@
                 "$ref": "#/$defs/ColumnRef"
               }
             },
+            "allow_unlinked": {
+              "$ref": "#/$defs/Given4"
+            },
+            "edit": {
+              "type": "string",
+              "const": "add_unique_link"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "edit",
+            "link",
+            "allow_unlinked"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "link": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ColumnRef"
+              }
+            },
             "edit": {
               "type": "string",
               "const": "remove_link"
@@ -11869,7 +11919,7 @@
             "links": {
               "type": "array",
               "items": {
-                "$ref": "#/$defs/Given4"
+                "$ref": "#/$defs/Given5"
               }
             },
             "edit": {
@@ -11886,6 +11936,41 @@
       ]
     },
     "Given4": {
+      "description": "A value a caller gave an edit or `describe_source`: the value, as the\ncontract writes it, or a value of the host's own no contract type holds\n(a key named by a number, a set of names, a relationship that is not\none), which the core refuses as the reference refuses it.\n\nThe conformance rule every host holds to: the host's\nnull or none is `{\"value\": null}`; text is the value; a finite, ordered\ncollection read once without error, every member non-null text, is a\nlist of those texts; a collection with a null, non-text or nested\nmember, a collection with no order, a mapping, binary data, a number, a\nboolean, a temporal value or anything else is `unreadable`. Text the\nhost cannot encode as UTF-8 is the host's encoding refusal, and an\nerror raised while reading a collection is the caller's, never\n`unreadable`. Whether a value is valid (an empty key, a column the\ntable lacks) is the core's call, never the host's.\n\nA value no contract type holds may instead be given `{\"spelled\":\n\"<text>\"}`, the text the host's language shows it as (in Python, its\n`repr`): the core takes it as `unreadable` and names it in its refusal\n(`given`), as the reference names it, a value of the caller's own call\n.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "unreadable"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "value": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "spelled": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "spelled"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Given5": {
       "description": "A value a caller gave an edit or `describe_source`: the value, as the\ncontract writes it, or a value of the host's own no contract type holds\n(a key named by a number, a set of names, a relationship that is not\none), which the core refuses as the reference refuses it.\n\nThe conformance rule every host holds to: the host's\nnull or none is `{\"value\": null}`; text is the value; a finite, ordered\ncollection read once without error, every member non-null text, is a\nlist of those texts; a collection with a null, non-text or nested\nmember, a collection with no order, a mapping, binary data, a number, a\nboolean, a temporal value or anything else is `unreadable`. Text the\nhost cannot encode as UTF-8 is the host's encoding refusal, and an\nerror raised while reading a collection is the caller's, never\n`unreadable`. Whether a value is valid (an empty key, a column the\ntable lacks) is the core's call, never the host's.\n\nA value no contract type holds may instead be given `{\"spelled\":\n\"<text>\"}`, the text the host's language shows it as (in Python, its\n`repr`): the core takes it as `unreadable` and names it in its refusal\n(`given`), as the reference names it, a value of the caller's own call\n.",
       "oneOf": [
         {
@@ -12213,6 +12298,75 @@
           "additionalProperties": {
             "type": "string"
           }
+        },
+        "client_entity_key": {
+          "description": "Original temporal identity, retained locally when its model key is folded.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "properties": {
+            "table": {
+              "type": "string"
+            },
+            "column": {
+              "type": "string"
+            },
+            "dtype": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "type": "string",
+                      "enum": [
+                        "date32"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "type"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "type": "string",
+                      "enum": [
+                        "timestamp"
+                      ]
+                    },
+                    "unit": {
+                      "type": "string",
+                      "enum": [
+                        "us",
+                        "ns"
+                      ]
+                    },
+                    "zone": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "unit"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "table",
+            "column",
+            "dtype"
+          ]
         },
         "model": {
           "description": "The model the request was laid out for.",
@@ -16847,6 +17001,9 @@
         "reserved_name",
         "reserved_names",
         "schema_refinement",
+        "relationship_target_repeated",
+        "relationship_unlinked",
+        "relationship_unlinked_allowed",
         "schema_link_unread",
         "wire_reserved_one",
         "wire_reserved_several",

@@ -57,6 +57,7 @@ fn entity(v: &Entity) -> Result<PrimitiveOption, CoreError> {
         Entity::Float(v) => PrimitiveOption::Value(Scalar::Float64(*v)),
         Entity::Text(v) => PrimitiveOption::Value(Scalar::Utf8(v.clone())),
         Entity::Written(v) => value(v)?,
+        Entity::Temporal(v) => PrimitiveOption::Value(v.clone()),
     })
 }
 fn encoded(
@@ -122,7 +123,13 @@ pub fn project(
         let Some(column) = base.column_by_name(name) else {
             continue;
         };
-        if name == "id" && base.column_by_name("id_as_written").is_some() {
+        if name == "id"
+            && (base.column_by_name("id_as_written").is_some()
+                || part
+                    .rows
+                    .iter()
+                    .any(|row| matches!(row.id, Entity::Temporal(_))))
+        {
             add(
                 name,
                 ItemEncoding::Value,

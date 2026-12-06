@@ -145,6 +145,7 @@ pub(crate) async fn extract(
     }
     kept_checks(&inputs.description)?;
     super::date_keys::validate(asker, &inputs.description, frames.as_ref()).await?;
+    super::relationships::validate(asker, &inputs.description, frames.as_ref()).await?;
     // Each target window's clock, the time of the table it counts
     // (`window-clock.md`).
     if let Some(timed) = super::clock::timed(
@@ -181,7 +182,7 @@ pub(crate) async fn extract(
     } else {
         Vec::new()
     };
-    let graph = match &frames {
+    let mut graph = match &frames {
         Some(frame) => frame.graph(),
         None => Graph::new(&inputs.description)?,
     };
@@ -221,6 +222,9 @@ pub(crate) async fn extract(
         .plan
         .clone()
         .ok_or_else(|| internal("an accepted query has no plan"))?;
+    let value_tables = values::tables(&plan.tables, validated.value_entity.as_ref());
+    let pushdown = frames.is_none() && asker.capabilities()?.grouped_relations;
+    let grouped = values::add(&mut graph, &value_tables, pushdown)?;
     let mut asked = asked(&target_query, &plan)?;
     for warning in std::mem::take(&mut plan.link_warnings) {
         asker.warn(warning);
@@ -234,8 +238,6 @@ pub(crate) async fn extract(
         .as_deref()
         .filter(|key| *key == asked.entity_column)
         .ok_or_else(|| not_yet("entity_key"))?;
-    let key_type = column_type(&graph, frames.as_ref(), &entity.name, key)?;
-    let output_type = target_type(&asked, &plan, &graph, frames.as_ref())?;
     let seed = match inputs.seed {
         Some(seed) => seed,
         None if inputs.unseeded => {
@@ -262,24 +264,25 @@ pub(crate) async fn extract(
         ));
     }
     if size == 0 {
+        let key_type = match value_tables
+            .iter()
+            .find(|table| table.name == entity.name)
+            .and_then(|table| table.columns.last())
+        {
+            Some(column) => {
+                match column_type(&graph, frames.as_ref(), &column.table, &column.column)? {
+                    DataType::List(field) | DataType::LargeList(field) => field.data_type().clone(),
+                    dtype => dtype,
+                }
+            }
+            None => column_type(&graph, frames.as_ref(), &entity.name, key)?,
+        };
+        let output_type = target_type(&asked, &plan, &graph, frames.as_ref())?;
         return result(
             arrow_array::new_empty_array(&key_type),
             vec![],
             arrow_array::new_empty_array(&output_type),
         );
-    }
-    if frames.is_none() {
-        sampling_capabilities(asker)?;
-        if asker.capabilities()?.sample_rows {
-            table_rows(
-                &mut memo,
-                &Graph {
-                    tables: vec![entity.clone()],
-                    edges: vec![],
-                },
-            )
-            .await?;
-        }
     }
     let mut times = Times::new(
         crate::describe::text_reader(&inputs.facts)?,
@@ -301,6 +304,39 @@ pub(crate) async fn extract(
     {
         frames = Some(masked);
         times.frames = frames.clone();
+    }
+    if !value_tables.is_empty() {
+        let built = values::build(
+            asker,
+            frames.as_ref(),
+            &graph,
+            &times,
+            &value_tables,
+            &grouped,
+        )
+        .await?;
+        if built.frames.is_some() {
+            frames.clone_from(&built.frames);
+            times.frames = frames.clone();
+        }
+        for table in &built.built {
+            table.warn(asker, &graph);
+        }
+    }
+    let key_type = column_type(&graph, frames.as_ref(), &entity.name, key)?;
+    let output_type = target_type(&asked, &plan, &graph, frames.as_ref())?;
+    if frames.is_none() {
+        sampling_capabilities(asker)?;
+        if asker.capabilities()?.sample_rows {
+            table_rows(
+                &mut memo,
+                &Graph {
+                    tables: vec![entity.clone()],
+                    edges: vec![],
+                },
+            )
+            .await?;
+        }
     }
     let mut windows = Vec::new();
     asked.target.windowed(&mut windows);

@@ -268,6 +268,13 @@ def test_sales_alone_preserves_repeated_purchases_per_customer(
             request = materialized(
                 CUSTOMER_SUM + 'Sales.CustomerKey', schema, asked
             )
+            query = PredictiveQuery(CUSTOMER_SUM + 'Sales.CustomerKey', schema)
+            observed = query.labels(1000, anchor_time=ANCHOR)
+            assert dict(zip(observed.ENTITY, observed.TARGET, strict=True)) == {
+                customer: 13.0 * (customer + 1) for customer in range(24)
+            }
+            empty = query.labels(0, anchor_time=ANCHOR)
+            assert empty.empty and empty.dtypes.equals(observed.dtypes)
     assert any(
         'Sales.CustomerKey' in str(w.message) and 'null' in str(w.message)
         for w in caught

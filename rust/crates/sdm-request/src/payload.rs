@@ -1439,6 +1439,7 @@ fn build_mode(
     let model = "kumo-relational".to_owned();
     let bytes = if link.is_some() {
         StatePayload {
+            client_entity_key: None,
             client_analysis_delta: None,
             client_generated_keys,
             model,
@@ -1462,6 +1463,7 @@ fn build_mode(
         .to_bytes()
     } else if kind.is_classification() {
         StatePayload {
+            client_entity_key: None,
             client_analysis_delta: None,
             client_generated_keys,
             model,
@@ -1481,6 +1483,7 @@ fn build_mode(
         .to_bytes()
     } else {
         StatePayload {
+            client_entity_key: None,
             client_analysis_delta: None,
             client_generated_keys,
             model,

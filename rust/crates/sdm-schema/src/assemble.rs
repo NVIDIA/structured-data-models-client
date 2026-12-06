@@ -500,6 +500,7 @@ fn assemble_described(
             .collect(),
         composite_links: composite,
         left_out: Vec::new(),
+        unique_links: Vec::new(),
     };
     // A lone edit stamp, settled by the links, unless the caller named the
     // table's time column.

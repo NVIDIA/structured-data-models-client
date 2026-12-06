@@ -988,6 +988,16 @@ pub struct SchemaInference {
     /// on older saved schemas and where none was left out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<LeftOutColumn>,
+    /// Explicit data constraints, checked before sampling rather than inferred.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unique_links: Vec<UniqueLink>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UniqueLink {
+    pub link: Vec<ColumnRef>,
+    pub allow_unlinked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1138,6 +1148,10 @@ pub enum SchemaEdit {
     },
     AddLink {
         link: Vec<ColumnRef>,
+    },
+    AddUniqueLink {
+        link: Vec<ColumnRef>,
+        allow_unlinked: Given<bool>,
     },
     RemoveLink {
         link: Vec<ColumnRef>,

@@ -205,7 +205,7 @@ def test_fixture_accepted_socket_disables_nagle():
                     connection.getsockopt(
                         socket.IPPROTO_TCP, socket.TCP_NODELAY
                     )
-                    == 1
+                    != 0
                 )
     finally:
         server.server_close()

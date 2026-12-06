@@ -116,11 +116,11 @@ fn ran(seen: &Observed, stage: &str) -> Vec<String> {
         .collect()
 }
 
-/// Each answered case reads its time column through a cast to `TIMESTAMP`
+/// Each answered case reads its time column as a UTC `TIMESTAMP`
 /// wherever it bounds or orders by it: the range of times, both bounds of
 /// the label window, and the neighbors' upper bound and newest-first order.
 #[test]
-fn each_time_column_is_cast_in_every_bound_and_order() {
+fn each_time_column_is_normalized_to_utc_in_every_bound_and_order() {
     let mut checked = 0;
     for (case, seen) in observed() {
         if seen.answer.outcome().0 != "success" {
@@ -131,11 +131,19 @@ fn each_time_column_is_cast_in_every_bound_and_order() {
         } else {
             "ts"
         };
-        let cast = format!(r#"CAST(t."{time}" AS TIMESTAMP)"#);
+        let utc = |column: &str| {
+            format!(
+                "CASE WHEN typeof({column}) = 'TIMESTAMP WITH TIME ZONE' THEN CAST({column} AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST({column} AS TIMESTAMP) END"
+            )
+        };
+        let cast = utc(&format!(r#"t."{time}""#));
         let materialized = ran(&seen, "materialize");
         let reads = |text: &str| materialized.iter().any(|sql| sql.contains(text));
         assert!(
-            reads(&format!(r#"MIN(CAST("{time}" AS TIMESTAMP)) as min_date"#)),
+            reads(&format!(
+                r#"MIN({}) as min_date"#,
+                utc(&format!(r#""{time}""#))
+            )),
             "{}: the range of times",
             case.id
         );

@@ -155,7 +155,7 @@ fn base_regression_s_journey_reads_a_fixed_budget_on_sqlite() {
         .iter()
         .filter(|f| f["purpose"] == sdm_testkit::plan_b::LOCATE)
         .count();
-    assert_eq!((observed.fetches.len(), refreshes), (22, 6));
+    assert_eq!((observed.fetches.len(), refreshes), (21, 6));
     let driver = observed.driver.as_ref().expect("a driver record");
     let statements = driver["capture"]["statements"].as_array().unwrap();
     let per_stage = |stage: &str| statements.iter().filter(|s| s["stage"] == stage).count();
@@ -165,9 +165,9 @@ fn base_regression_s_journey_reads_a_fixed_budget_on_sqlite() {
             per_stage("materialize"),
             per_stage("predict")
         ),
-        (10, 12, 0)
+        (10, 11, 0)
     );
-    assert_eq!(driver["query_log"]["statements"].as_u64(), Some(22));
+    assert_eq!(driver["query_log"]["statements"].as_u64(), Some(21));
 
     assert_eq!(driver["capture"]["bindings"].as_array().unwrap().len(), 3);
     let planned = |wanted: &dyn Fn(&Value) -> bool| {
@@ -200,22 +200,21 @@ JOIN "users" t
         json!([{
             "dialect": "sqlite",
             "text": r#"SELECT s."batch" AS "__kumo_batch__", t."order_id", t."user_id", t."price", t."ts"
-FROM temp."__sdm_seeds_0086307c4757992b__" s
+FROM temp."__sdm_seeds_d119cf9641f4df2a__" s
 JOIN "orders" t
 ON t.rowid IN (
   SELECT rowid
   FROM "orders"
   WHERE "user_id" = s."key"
-  AND "ts" <= substr(s."time", 1, 10) || ' ' || substr(s."time", 12, 8)
-  ORDER BY "ts" DESC, "order_id"
+  AND (strftime('%Y-%m-%d %H:%M:%S', substr("ts", 1, 19) || (CASE WHEN substr("ts", -5, 1) IN ('+', '-') THEN substr("ts", -5, 3) || ':' || substr("ts", -2) ELSE ltrim(substr("ts", 20), '.0123456789') END)) || '.' || CASE WHEN substr("ts", 20, 1) = '.' THEN substr(substr(substr("ts", 21), 1, length(substr("ts", 21)) - length(ltrim(substr("ts", 21), '0123456789'))) || '000000000', 1, 9) ELSE '000000000' END) <= (strftime('%Y-%m-%d %H:%M:%S', substr(s."time", 1, 19) || (CASE WHEN substr(s."time", -5, 1) IN ('+', '-') THEN substr(s."time", -5, 3) || ':' || substr(s."time", -2) ELSE ltrim(substr(s."time", 20), '.0123456789') END)) || '.' || CASE WHEN substr(s."time", 20, 1) = '.' THEN substr(substr(substr(s."time", 21), 1, length(substr(s."time", 21)) - length(ltrim(substr(s."time", 21), '0123456789'))) || '000000000', 1, 9) ELSE '000000000' END)
+  ORDER BY (strftime('%Y-%m-%d %H:%M:%S', substr("ts", 1, 19) || (CASE WHEN substr("ts", -5, 1) IN ('+', '-') THEN substr("ts", -5, 3) || ':' || substr("ts", -2) ELSE ltrim(substr("ts", 20), '.0123456789') END)) || '.' || CASE WHEN substr("ts", 20, 1) = '.' THEN substr(substr(substr("ts", 21), 1, length(substr("ts", 21)) - length(ltrim(substr("ts", 21), '0123456789'))) || '000000000', 1, 9) ELSE '000000000' END) DESC, "order_id"
   LIMIT 32
 )
-ORDER BY "__kumo_batch__", t."ts" DESC, t."order_id""#,
-            "params": [key_set(3, "__sdm_seeds_0086307c4757992b__", &[json!({
+ORDER BY "__kumo_batch__", (strftime('%Y-%m-%d %H:%M:%S', substr(t."ts", 1, 19) || (CASE WHEN substr(t."ts", -5, 1) IN ('+', '-') THEN substr(t."ts", -5, 3) || ':' || substr(t."ts", -2) ELSE ltrim(substr(t."ts", 20), '.0123456789') END)) || '.' || CASE WHEN substr(t."ts", 20, 1) = '.' THEN substr(substr(substr(t."ts", 21), 1, length(substr(t."ts", 21)) - length(ltrim(substr(t."ts", 21), '0123456789'))) || '000000000', 1, 9) ELSE '000000000' END) DESC, t."order_id""#,
+            "params": [key_set(3, "__sdm_seeds_d119cf9641f4df2a__", &[json!({
                 "name": "time",
                 "type": {"type": "timestamp", "unit": "ns", "zone": null},
                 "nullable": false,
-                "metadata": {"sdm:stored_time": "2023-01-01 00:00:00"},
             })])],
         }])
     );

@@ -835,6 +835,32 @@ class Schema:
 
         return link_edit(self, relationship, False)
 
+    def with_unique_relationship(
+        self, relationship: Relationship, *, allow_unlinked: bool = False
+    ) -> Schema:
+        """Add a link whose non-missing target values must be unique.
+
+        Labels and materialization check the current data before sampling.
+        Missing or unmatched source keys fail unless ``allow_unlinked=True``,
+        which reports those rows and excludes them from linked totals.
+        Other relationships keep their existing behavior.
+        """
+        from sdm_client._rust import codec
+        from sdm_client._rust.refine import changed
+
+        return changed(
+            self,
+            {
+                'edit': 'add_unique_link',
+                'link': codec.given_link(relationship),
+                'allow_unlinked': (
+                    {'value': allow_unlinked}
+                    if isinstance(allow_unlinked, bool)
+                    else 'unreadable'
+                ),
+            },
+        )
+
     def without_relationship(self, relationship: Relationship) -> Schema:
         """Remove an existing relationship atomically."""
         from sdm_client._rust.refine import link_edit

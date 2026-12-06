@@ -745,6 +745,7 @@ pub fn body(
     let kind = called(payload)?;
     let mut envelope = payload.clone();
     envelope.remove("client_generated_keys");
+    envelope.remove("client_entity_key");
     envelope.remove("client_analysis_delta");
     envelope.set("model", Value::text(model));
 
@@ -890,6 +891,8 @@ pub enum Entity {
     /// Any other value, as written: a boolean, an integer past int64, a
     /// float where no float is declared, an array or an object.
     Written(Value),
+    /// A date or timestamp restored from its folded model key.
+    Temporal(Scalar),
 }
 
 /// An answer's prediction as the result gives it: a regression's as an
@@ -1222,7 +1225,7 @@ pub(crate) fn layout_with_answers(
 ) -> Result<Part, CoreError> {
     let (names, rows) = instance_table(payload, "predict").ok_or_else(|| bad_payload("predict"))?;
     let horizon = forecast_horizon(payload)?;
-    let (placed, text_ids) = match names.iter().position(|n| is_entity_reference(n)) {
+    let (mut placed, text_ids) = match names.iter().position(|n| is_entity_reference(n)) {
         Some(reference) => {
             let dtype = key_dtype(payload, names[reference]);
             let text_ids = dtype.as_deref() == Some("string");
@@ -1242,6 +1245,21 @@ pub(crate) fn layout_with_answers(
         None if horizon.is_some() => return Err(bad_payload("predict.entity_reference")),
         None => (as_written(response)?, true),
     };
+    if let Some(key) = payload.get("client_entity_key") {
+        let key = crate::temporal_ids::key(key)?;
+        let reference = names
+            .iter()
+            .find(|n| is_entity_reference(n))
+            .ok_or_else(|| bad_payload("client_entity_key"))?;
+        let (table, column) =
+            key_column(payload, reference).ok_or_else(|| bad_payload("client_entity_key"))?;
+        if key.table != table || key.column != column {
+            return Err(bad_payload("client_entity_key"));
+        }
+        for (_, id, _) in &mut placed {
+            *id = crate::temporal_ids::restore(id, &key.dtype)?;
+        }
+    }
 
     let mut decoder = crate::gradients::Decoder::new(payload).with_answers(answers, float_text);
     let mut laid = Vec::with_capacity(placed.len());
@@ -1954,6 +1972,12 @@ pub fn table(part: &Part) -> Result<RecordBatch, CoreError> {
 /// another type, utf8 with `id_as_written`, each id as the JSON text of the
 /// reference's item value, or null.
 pub(crate) fn id_columns(ids: &[&Entity], text_ids: bool) -> (Vec<Field>, Vec<ArrayRef>) {
+    if let Some(column) = crate::temporal_ids::column(ids) {
+        return (
+            vec![Field::new("id", column.data_type().clone(), true)],
+            vec![column],
+        );
+    }
     let integers = ids
         .iter()
         .all(|r| matches!(**r, Entity::Integer(_) | Entity::None));
@@ -1988,6 +2012,15 @@ pub(crate) fn id_columns(ids: &[&Entity], text_ids: bool) -> (Vec<Field>, Vec<Ar
         columns.push(Arc::new(StringArray::from_iter(
             ids.iter().map(|r| id_as_written(r)),
         )));
+        if ids.iter().any(|r| matches!(r, Entity::Temporal(_))) {
+            fields.push(Field::new("id_as_temporal", DataType::Utf8, true));
+            columns.push(Arc::new(StringArray::from_iter(ids.iter().map(
+                |r| match r {
+                    Entity::Temporal(value) => serde_json::to_string(value).ok(),
+                    _ => None,
+                },
+            ))));
+        }
     }
     (fields, columns)
 }
@@ -2133,6 +2166,7 @@ fn id_as_written(id: &Entity) -> Option<String> {
             Some(String::from_utf8_lossy(&Value::text(text).to_bytes()).into_owned())
         }
         Entity::Written(value) => Some(String::from_utf8_lossy(&value.to_bytes()).into_owned()),
+        Entity::Temporal(_) => None,
     }
 }
 
@@ -2150,6 +2184,19 @@ fn internal_layout() -> CoreError {
 /// of the table the reference's relationship points at, when it points at
 /// one column.
 fn key_dtype(payload: &Value, reference: &str) -> Option<String> {
+    let (target, column) = key_column(payload, reference)?;
+    payload
+        .get("schema")?
+        .get("related_tables")?
+        .get(target)?
+        .get("columns")?
+        .get(column)?
+        .get("dtype")?
+        .as_text()
+        .map(str::to_owned)
+}
+
+fn key_column<'a>(payload: &'a Value, reference: &str) -> Option<(&'a str, &'a str)> {
     let schema = payload.get("schema")?;
     let Some(Value::Array(links)) = schema.get("relationships") else {
         return None;
@@ -2165,14 +2212,7 @@ fn key_dtype(payload: &Value, reference: &str) -> Option<String> {
     let [column] = columns.as_slice() else {
         return None;
     };
-    schema
-        .get("related_tables")?
-        .get(target)?
-        .get("columns")?
-        .get(column.as_text()?)?
-        .get("dtype")?
-        .as_text()
-        .map(str::to_owned)
+    Some((target, column.as_text()?))
 }
 
 /// The dtype of the payload's entity key, as [`key_dtype`] finds it.

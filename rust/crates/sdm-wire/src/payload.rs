@@ -81,6 +81,9 @@ pub struct StatePayload<K = Task, C = InferenceConfig> {
     /// Client-only generated keys, stripped before sending to a model.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub client_generated_keys: std::collections::BTreeMap<String, String>,
+    /// Original temporal identity, retained locally when its model key is folded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_entity_key: Option<TemporalKey>,
     /// The model the request was laid out for.
     pub model: String,
     pub task: K,
@@ -92,6 +95,38 @@ pub struct StatePayload<K = Task, C = InferenceConfig> {
     pub output: Output,
     pub inference: Inference<C>,
     pub metadata: Metadata,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TemporalKey {
+    pub table: String,
+    pub column: String,
+    #[schemars(schema_with = "temporal_dtype_schema")]
+    pub dtype: sdm_contract::ColumnType,
+}
+
+fn temporal_dtype_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "anyOf": [
+            {
+                "type": "object",
+                "properties": {"type": {"type": "string", "enum": ["date32"]}},
+                "required": ["type"],
+                "additionalProperties": false
+            },
+            {
+                "type": "object",
+                "properties": {
+                    "type": {"type": "string", "enum": ["timestamp"]},
+                    "unit": {"type": "string", "enum": ["us", "ns"]},
+                    "zone": {"type": ["string", "null"]}
+                },
+                "required": ["type", "unit"],
+                "additionalProperties": false
+            }
+        ]
+    })
 }
 
 /// Versioned reconstruction of only rows omitted by leakage trimming.

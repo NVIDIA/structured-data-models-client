@@ -23,6 +23,7 @@ So the key needs its own column, and the real column stays the time.
 - Predicting for each row of a date-keyed table (`FOR EACH balances.snapshot`) is answered (B44).
   The query check reads the entity as the folded key, so it is an ordinary key everywhere after.
   Indices are given as the dates the column holds and folded like its rows; labels give the entity back as the column's own values.
+  Prediction results also return dates in their original type, zone and precision. Saved requests retain this information as client-only metadata, which is removed before sending to the model.
 - No API change.
 
 ## Tests

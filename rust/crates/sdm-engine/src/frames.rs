@@ -260,6 +260,16 @@ impl Snapshot {
             .clone())
     }
 
+    /// Shared column storage before invalid rows are removed from sampling.
+    pub fn column(&self, table: &str, column: &str) -> Result<ArrayRef, CoreError> {
+        let rows = &self
+            .tables
+            .get(table)
+            .ok_or_else(|| invalid("unknown table"))?
+            .rows;
+        named(rows, column).cloned()
+    }
+
     pub fn new(graph: &Graph, input: BTreeMap<String, RecordBatch>) -> Result<Self, CoreError> {
         Self::prepare(graph, input, None, BTreeMap::new())
     }

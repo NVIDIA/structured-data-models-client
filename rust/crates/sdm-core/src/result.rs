@@ -196,6 +196,20 @@ fn entity(value: Value) -> Entity {
         _ => Entity::Written(value),
     }
 }
+
+fn entity_cell(batch: &RecordBatch, row: usize) -> Result<Entity, CoreError> {
+    if let Value::Text(text) = cell(batch, "id_as_temporal", row)? {
+        let value =
+            serde_json::from_str(&text).map_err(|_| internal("invalid temporal result ID"))?;
+        return Ok(Entity::Temporal(value));
+    }
+    if let Some(array) = batch.column_by_name("id")
+        && let Some(value) = sdm_request::temporal_ids::read(array.as_ref(), row)
+    {
+        return Ok(Entity::Temporal(value));
+    }
+    Ok(entity(restored(batch, "id", "id_as_written", row)?))
+}
 type CandidatePositions = Vec<Option<Vec<i64>>>;
 
 fn decode(
@@ -282,7 +296,7 @@ fn decode(
                     answer_index: number(cell(batch, "answer_index", i)?)?
                         .ok_or_else(|| internal("missing answer index"))?,
                     forecast_step: number(cell(batch, "forecast_step", i)?)?,
-                    id: entity(restored(batch, "id", "id_as_written", i)?),
+                    id: entity_cell(batch, i)?,
                     prediction: prediction(
                         restored(batch, "prediction", "prediction_as_answered", i)?,
                         answers,
@@ -579,6 +593,34 @@ mod tests {
         assert_eq!(
             decoded.rows[1].prediction,
             Answer::Written(Value::Number("3.5".into()))
+        );
+    }
+
+    #[test]
+    fn temporal_ids_survive_typed_and_mixed_result_roundtrips() {
+        let ids = [
+            Entity::Temporal(sdm_contract::Scalar::Date32(-1)),
+            Entity::Temporal(sdm_contract::Scalar::Timestamp {
+                unit: sdm_contract::types::Unit::Ns,
+                zone: Some("America/New_York".into()),
+                value: 1717027200000157123,
+            }),
+            Entity::Text("t1717027200000157123".into()),
+        ];
+        let parts = ids
+            .iter()
+            .map(|id| {
+                let mut original = part(Answer::Text("answer".into()));
+                original.rows[0].id = id.clone();
+                let read = roundtrip(&original);
+                assert_eq!(&read.rows[0].id, id);
+                read
+            })
+            .collect();
+        let merged = roundtrip(&predict::merge(parts).unwrap());
+        assert_eq!(
+            merged.rows.iter().map(|row| &row.id).collect::<Vec<_>>(),
+            ids.iter().collect::<Vec<_>>()
         );
     }
 }

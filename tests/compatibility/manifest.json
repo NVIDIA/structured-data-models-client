@@ -5532,7 +5532,8 @@
           "Schema.without_table",
           "Schema.with_relationship",
           "Schema.without_relationship",
-          "Schema.link_origins"
+          "Schema.link_origins",
+          "Schema.with_unique_relationship"
         ],
         "java": [
           "Schema.inferMetadata",
@@ -5540,25 +5541,35 @@
           "Schema.withoutTable",
           "Schema.withRelationship",
           "Schema.withoutRelationship",
-          "Schema.linkOrigins"
+          "Schema.linkOrigins",
+          "Schema.withUniqueRelationship"
         ]
       },
       "tests": {
         "python": [
-          "packages/structured-data-models-client/tests/test_schema_refinement.py"
+          "packages/structured-data-models-client/tests/test_schema_refinement.py",
+          "packages/structured-data-models-client/tests/test_unique_relationships.py"
         ],
         "java": [
-          "java/src/test/java/com/nvidia/sdm/SchemaRefinementTest.java"
+          "java/src/test/java/com/nvidia/sdm/SchemaRefinementTest.java",
+          "java/src/test/java/com/nvidia/sdm/UniqueRelationshipTest.java"
         ]
       },
       "gate": "local",
       "note": "Shared fixtures verify detached edits, recorded link origin, explicit choices and persistence; provider materialization checks the unchanged sampler boundary.",
       "ownership": {
         "paths": [
-          "rust/crates/sdm-core/src/edit.rs"
+          "rust/crates/sdm-core/src/edit.rs",
+          "rust/crates/sdm-schema/src/edit.rs",
+          "rust/crates/sdm-core/src/materialize/relationships.rs"
         ],
         "operations": [
-          "edit_schema"
+          "edit_schema",
+          "materialize",
+          "materialize_frames",
+          "labels_source",
+          "labels_frames",
+          "materialize_examples"
         ]
       },
       "scope": {
@@ -6184,7 +6195,7 @@
       }
     }
   ],
-  "public_api_snapshot_sha256": "688e576cf7e42753bede486e4e0fa92d6f1b900fce0ab306ad79558440a28a7e",
+  "public_api_snapshot_sha256": "6399ad851b173b3bd5237bc0e19a8bce3b8d2275be5bdc280a37cf159c43c2ec",
   "api_inventory": {
     "python": {
       "sdm_api.Endpoint": {
@@ -9304,6 +9315,27 @@
       },
       "sdm_connectors.resolve_sql": {
         "capability": "sql-helpers"
+      },
+      "sdm_client.Schema.with_unique_relationship": {
+        "capability": "schema-refinement",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_unique_relationships.py::test_unique_alternate_key_preserves_product_ids_totals_and_filters",
+            "behavior": "Unique alternate-key links preserve primary IDs, exact totals and filters across frames, SQL and custom Sources."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_unique_relationships.py::test_unique_relationship_rejects_ambiguous_or_unlinked_sales",
+            "behavior": "Duplicate target values and unlinked source rows fail before sampling without changing ordinary relationships."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_unique_relationships.py::test_explicitly_unlinked_sales_are_reported_and_contribute_to_no_product",
+            "behavior": "Explicitly allowed missing and unmatched source keys are counted and excluded from product totals."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_unique_relationships.py::test_unique_relationship_survives_schema_edits_and_serialization",
+            "behavior": "Constraints survive snapshots, saved schemas and unrelated edits, and are removed with their relationship."
+          }
+        ]
       }
     },
     "java": {
@@ -11511,6 +11543,24 @@
       },
       "com.nvidia.sdm.TimeSeriesOptions$Builder#public com.nvidia.sdm.TimeSeriesOptions$Builder timestampsColumn(java.lang.String);": {
         "capability": "timeseries-preparation"
+      },
+      "com.nvidia.sdm.Schema#public com.nvidia.sdm.Schema withUniqueRelationship(com.nvidia.sdm.Relationship);": {
+        "capability": "schema-refinement",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/UniqueRelationshipTest.java#validatesCurrentRowsAndPreservesExplicitPolicy",
+            "behavior": "Validates current alternate-key uniqueness and unlinked rows, supports explicit opt-out for unmatched rows and retains primary IDs."
+          }
+        ]
+      },
+      "com.nvidia.sdm.Schema#public com.nvidia.sdm.Schema withUniqueRelationship(com.nvidia.sdm.Relationship, boolean);": {
+        "capability": "schema-refinement",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/UniqueRelationshipTest.java#validatesCurrentRowsAndPreservesExplicitPolicy",
+            "behavior": "Validates current alternate-key uniqueness and unlinked rows, supports explicit opt-out for unmatched rows and retains primary IDs."
+          }
+        ]
       }
     }
   },
@@ -12063,6 +12113,26 @@
       "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
       "record": "api_contracts/path-choice",
       "reason": "Added: via (Python PredictiveQuery(via=), Java PredictiveQuery.via) names the link columns a query's paths must use (path-choice.md)."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_contracts/schema-refinement",
+      "reason": "Add explicit unique relationship constraints without changing existing links, with current-row validation and Python/Java behavior coverage."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/python/sdm_client.Schema.with_unique_relationship",
+      "reason": "Add explicit unique relationship constraints without changing existing links, with current-row validation and Python/Java behavior coverage."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.Schema#public com.nvidia.sdm.Schema withUniqueRelationship(com.nvidia.sdm.Relationship);",
+      "reason": "Add explicit unique relationship constraints without changing existing links, with current-row validation and Python/Java behavior coverage."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.Schema#public com.nvidia.sdm.Schema withUniqueRelationship(com.nvidia.sdm.Relationship, boolean);",
+      "reason": "Add explicit unique relationship constraints without changing existing links, with current-row validation and Python/Java behavior coverage."
     }
   ],
   "capabilities": [

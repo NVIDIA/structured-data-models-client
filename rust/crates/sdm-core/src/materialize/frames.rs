@@ -16,6 +16,7 @@ struct Owner {
     snapshot: Snapshot,
     graph: Graph,
     types: sdm_schema::assemble::HostTypes,
+    identity_types: BTreeMap<(String, String), DataType>,
     /// The continuing neighbor stream, shared with the graphs a request
     /// adds tables of values to ([`FrameGraph::with_tables`]).
     neighbors: Arc<Mutex<Mt19937>>,
@@ -66,6 +67,10 @@ impl FrameGraph {
         self.0.snapshot.admitted(table)
     }
 
+    pub(super) fn column(&self, table: &str, column: &str) -> Result<ArrayRef, CoreError> {
+        self.0.snapshot.column(table, column)
+    }
+
     /// This graph as `graph` holds it, for one request: the tables
     /// `replaced` names read from their rows there, every other from its
     /// rows here, sharing this graph's neighbor stream. How a request adds
@@ -108,12 +113,18 @@ impl FrameGraph {
             snapshot,
             graph: graph.clone(),
             types: self.0.types.clone(),
+            identity_types: self.0.identity_types.clone(),
             neighbors: Arc::clone(&self.0.neighbors),
             busy: AtomicBool::new(false),
         })))
     }
     pub(super) fn column_type(&self, table: &str, column: &str) -> Result<DataType, CoreError> {
         self.0.snapshot.column_type(table, column)
+    }
+    pub(super) fn identity_type(&self, table: &str, column: &str) -> Option<&DataType> {
+        self.0
+            .identity_types
+            .get(&(table.to_owned(), column.to_owned()))
     }
     pub(super) fn description(&self) -> SourceDescription {
         self.0.description.clone()
@@ -370,10 +381,12 @@ pub(crate) fn prepare(
     let graph = native.topology.clone();
     let times = Times::for_frames(crate::describe::text_reader(facts)?);
     let mut tables = BTreeMap::new();
+    let mut identity_types = BTreeMap::new();
     for (name, id) in names.into_iter().zip(input.tables) {
         let Some(Attachment::Arrow(data)) = attachments.remove(&id) else {
             return Err(internal("frame table is not Arrow"));
         };
+        let identity_schema = Arc::clone(&data.schema);
         let data = crate::arrow_logical::logical(data)?;
         let original = read
             .description
@@ -382,6 +395,15 @@ pub(crate) fn prepare(
             .find(|t| t.name == name)
             .ok_or_else(|| internal("frame table is absent from schema"))?;
         super::date_keys::validate_frame(original, &data)?;
+        if let [key] = original.primary_key.as_slice()
+            && let Ok(field) = identity_schema.field_with_name(key)
+        {
+            let mut dtype = field.data_type();
+            while let DataType::Dictionary(_, value) = dtype {
+                dtype = value.as_ref();
+            }
+            identity_types.insert((name.clone(), key.clone()), dtype.clone());
+        }
         let data = with_folds(data, &name, &folded.folds)?;
         let table = graph
             .table(&name)
@@ -433,6 +455,7 @@ pub(crate) fn prepare(
         snapshot,
         graph,
         types: read.types,
+        identity_types,
         neighbors: Arc::new(Mutex::new(Mt19937::seeded(123))),
         busy: AtomicBool::new(false),
     }));

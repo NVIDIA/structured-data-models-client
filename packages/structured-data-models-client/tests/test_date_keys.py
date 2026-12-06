@@ -445,3 +445,51 @@ def test_date_key_validation_reads_current_rows(
         ):
             with pytest.raises(StructuredDataError, match='snapshot'):
                 ask()
+
+
+@pytest.mark.parametrize(
+    ('source', 'zone'),
+    [(s, None) for s in ['frames', 'duckdb', 'custom', 'partner']]
+    + [(s, ZONE) for s in ['frames', 'custom', 'partner']],
+)
+@pytest.mark.parametrize('nanoseconds', [0, 123])
+def test_snapshot_indices_preserve_exact_nanoseconds(
+    source: str, zone: str | None, nanoseconds: int, tmp_path: Path
+) -> None:
+    data = world('micro')['balances']
+    data['snapshot'] = data.snapshot.astype('datetime64[ns]') + pd.Timedelta(
+        nanoseconds=nanoseconds
+    )
+    if nanoseconds == 0:
+        data['snapshot'] = data.snapshot.astype('datetime64[us]')
+    if zone is not None:
+        data['snapshot'] = data.snapshot.dt.tz_localize(zone)
+    picked = list(data.snapshot[150:153])
+    with opened(source, {'balances': data}, tmp_path) as db:
+        given = {
+            'primary_keys': {'balances': 'snapshot'},
+            'time_columns': {'balances': 'snapshot'},
+        }
+        schema = (
+            Schema.from_data({'balances': data}, **given)
+            if db is None
+            else Schema.from_source(db, **given)
+        )
+        query = PredictiveQuery(
+            'PREDICT balances.balance FOR EACH balances.snapshot', schema
+        )
+        options = {
+            'model': KumoRelational(),
+            'num_context_samples': 8,
+            'anchor_time': pd.Timestamp('2024-06-04'),
+        }
+        request = query.materialize(indices=picked, **options)
+        payload = request.payloads[0]
+        key = payload['schema']['related_tables']['balances']['primary_key'][-1]
+        table = payload['predict']['related_tables']['balances']
+        identities = pd.DataFrame(table['rows'], columns=table['columns'])[key]
+        assert set(identities) == {f't{value.value}' for value in picked}
+        missing = picked[0] + pd.Timedelta(nanoseconds=1)
+        for value in (missing, str(missing)):
+            with pytest.raises(StructuredDataError):
+                query.materialize(indices=[value], **options)

@@ -1085,6 +1085,9 @@ sentences! {
     ReservedName = "reserved_name", E::InvalidRequest;
     ReservedNames = "reserved_names", E::InvalidRequest;
     SchemaRefinement = "schema_refinement", E::InvalidRequest;
+    RelationshipTargetRepeated = "relationship_target_repeated", E::InvalidRequest;
+    RelationshipUnlinked = "relationship_unlinked", E::InvalidRequest;
+    RelationshipUnlinkedAllowed = "relationship_unlinked_allowed", W::FrameSchema;
     SchemaLinkUnread = "schema_link_unread", E::InvalidRequest;
     WireReservedOne = "wire_reserved_one", E::InvalidSchema;
     WireReservedSeveral = "wire_reserved_several", E::InvalidSchema;

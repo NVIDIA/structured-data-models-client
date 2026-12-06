@@ -29,6 +29,9 @@ pub fn state(schema: &SourceDescription) -> SchemaInference {
 
 pub fn retain(schema: &SourceDescription, state: &mut SchemaInference) {
     state
+        .unique_links
+        .retain(|constraint| schema.links.contains(&constraint.link));
+    state
         .links
         .retain(|origin| schema.links.contains(&origin.link));
     for link in &schema.links {

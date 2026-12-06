@@ -95,8 +95,23 @@ pub fn edit(
             state.unknown_tables.remove(table);
             state.times.remove(table);
         }
-        SchemaEdit::AddLink { link } => {
+        SchemaEdit::AddLink { link } | SchemaEdit::AddUniqueLink { link, .. } => {
+            let unique = if let SchemaEdit::AddUniqueLink { allow_unlinked, .. } = edit {
+                let Given::Value(allow_unlinked) = allow_unlinked else {
+                    let reason = "allow_unlinked must be a boolean";
+                    return Err(CoreError::new(Sentence::SchemaRefinement, reason)
+                        .with_field("reason", Detail::text(reason)));
+                };
+                Some(*allow_unlinked)
+            } else {
+                None
+            };
             if let Some((whole, said)) = crate::fold::whole_key(&description.tables, link) {
+                if unique.is_some() {
+                    let reason = "with_unique_relationship requires a single-column relationship";
+                    return Err(CoreError::new(Sentence::SchemaRefinement, reason)
+                        .with_field("reason", Detail::text(reason)));
+                }
                 match crate::fold::settled(&description.tables, &whole) {
                     Ok(kept) => {
                         if !state.composite_links.contains(&kept) {
@@ -129,6 +144,15 @@ pub fn edit(
                 state.links.push(sdm_contract::ops::LinkOrigin {
                     link: link.clone(),
                     origin: sdm_contract::ops::InferenceOrigin::Declared,
+                });
+            }
+            if let Some(allow_unlinked) = unique {
+                state
+                    .unique_links
+                    .retain(|constraint| &constraint.link != link);
+                state.unique_links.push(sdm_contract::ops::UniqueLink {
+                    link: link.clone(),
+                    allow_unlinked,
                 });
             }
         }
