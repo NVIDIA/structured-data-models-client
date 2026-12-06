@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import com.nvidia.sdm.internal.Json;
 import com.nvidia.sdm.provider.Capabilities;
 import com.nvidia.sdm.provider.DataRequest;
+import com.nvidia.sdm.provider.OptionalRequest;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
@@ -216,13 +217,24 @@ class GeneratedCasesTest {
    * alone: it answers {@code describe} and {@code scan}, and declares a fallback, so the client
    * answers every other request in memory from scans. It reads times held as text by the client's
    * rules, as a source of text times must, and declares no order of text, since it answers no
-   * request that compares text.
+   * request that compares text. The partial variant answers previews itself, advertises IN and
+   * COMPARE but deliberately returns extra rows for those value filters, and reverses rows in
+   * split Arrow batches. NotNull remains exact, as the Source contract requires. Time bounds,
+   * sampling, neighbors and lookup still exercise bounded scan fallback. This is a representative
+   * custom Source, not an implementation of any external adapter.
    */
   static final class TablesSource implements Source, AutoCloseable {
     private final Map<String, VectorSchemaRoot> tables = new LinkedHashMap<>();
+    private final boolean partial;
+    final List<DataRequest> requests = new ArrayList<>();
 
     /** Takes {@code tables}' rows, which it then holds until it is closed. */
     TablesSource(Map<String, Table> tables) {
+      this(tables, false);
+    }
+
+    TablesSource(Map<String, Table> tables, boolean partial) {
+      this.partial = partial;
       tables.forEach((name, table) -> this.tables.put(name, table.toVectorSchemaRoot()));
     }
 
@@ -233,19 +245,25 @@ class GeneratedCasesTest {
 
     @Override
     public Capabilities capabilities() {
-      return Capabilities.builder()
+      var capabilities = Capabilities.builder()
           .fallback(10_000_000, 1L << 31)
-          .textTimes(Capabilities.TextTimes.CLIENT_RULES)
-          .build();
+          .textTimes(Capabilities.TextTimes.CLIENT_RULES);
+      if (partial) capabilities.answers(OptionalRequest.PREVIEW)
+          .filters(DataRequest.FilterKind.IN, DataRequest.FilterKind.COMPARE);
+      return capabilities.build();
     }
 
     @Override
     public ArrowReader answer(
         DataRequest request, Optional<org.apache.arrow.vector.types.pojo.Schema> expected,
         BufferAllocator allocator) throws Exception {
+      requests.add(request);
       if (request instanceof DataRequest.Describe describe)
         return describe(describe, expected.orElseThrow(), allocator);
       if (request instanceof DataRequest.Scan scan) return scan(scan, allocator);
+      if (partial && request instanceof DataRequest.Preview preview)
+        return scan(new DataRequest.Scan(preview.table(), preview.columns(), List.of(),
+            OptionalLong.of(preview.limit())), allocator);
       throw new UnsupportedOperationException(request.name());
     }
 
@@ -288,28 +306,45 @@ class GeneratedCasesTest {
         from.add(vector);
         fields.add(vector.getField());
       }
+      ByteArrayOutputStream bytes = new ByteArrayOutputStream();
       try (VectorSchemaRoot root =
           VectorSchemaRoot.create(new org.apache.arrow.vector.types.pojo.Schema(fields), allocator)) {
         root.allocateNew();
         long limit = request.limit().orElse(Long.MAX_VALUE);
-        int rows = 0;
-        for (int at = 0; at < table.getRowCount() && rows < limit; at++) {
-          if (!holds(table, at, request.filters())) continue;
-          for (int c = 0; c < from.size(); c++) root.getVector(c).copyFromSafe(at, rows, from.get(c));
-          rows++;
+        int rows = 0, total = 0;
+        try (ArrowStreamWriter writer = new ArrowStreamWriter(root, null, bytes)) {
+          writer.start();
+          for (int index = 0; index < table.getRowCount() && total < limit; index++) {
+            int at = partial ? table.getRowCount() - index - 1 : index;
+            if (!holds(table, at, request.filters())) continue;
+            for (int c = 0; c < from.size(); c++) root.getVector(c).copyFromSafe(at, rows, from.get(c));
+            rows++;
+            total++;
+            if (partial && rows == 7) {
+              root.setRowCount(rows);
+              writer.writeBatch();
+              rows = 0;
+            }
+          }
+          if (rows > 0 || total == 0) {
+            root.setRowCount(rows);
+            writer.writeBatch();
+          }
+          writer.end();
         }
-        root.setRowCount(rows);
-        return stream(root, allocator);
       }
+      return new ArrowStreamReader(new ByteArrayInputStream(bytes.toByteArray()), allocator);
     }
 
-    /** The conditions every source applies; this one declares no value filter, so gets none. */
-    private static boolean holds(
+    /** The partial source widens only value filters; NotNull may never over-return. */
+    private boolean holds(
         VectorSchemaRoot table, int row, List<DataRequest.Filter> filters) {
       for (DataRequest.Filter filter : filters) {
         if (filter instanceof DataRequest.NotNull notNull) {
           if (table.getVector(notNull.column()).isNull(row)) return false;
-        } else {
+        } else if (!partial || !(filter instanceof DataRequest.KeyIn
+            || filter instanceof DataRequest.In || filter instanceof DataRequest.Compare
+            || filter instanceof DataRequest.TimeRange)) {
           throw new UnsupportedOperationException(filter.getClass().getSimpleName());
         }
       }

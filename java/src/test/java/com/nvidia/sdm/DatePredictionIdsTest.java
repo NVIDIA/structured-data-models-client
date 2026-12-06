@@ -21,7 +21,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 class DatePredictionIdsTest {
   static Stream<Arguments> routes() {
-    return Stream.of("frames", "custom", "duckdb").flatMap(source ->
+    return Stream.of("frames", "custom", "partial", "duckdb").flatMap(source ->
         (source.equals("duckdb") ? Stream.of("date", "nanos")
             : Stream.of("date", "nanos", "offset", "zoned"))
             .map(kind -> Arguments.of(source, kind)));
@@ -69,8 +69,8 @@ class DatePredictionIdsTest {
     var keys = keys(kind);
     List<Object> picked = List.of(keys.get(2), keys.get(12), keys.get(22));
     try (var allocator = new RootAllocator(); var table = table(kind, keys, allocator);
-        var custom = source.equals("custom")
-            ? new GeneratedCasesTest.TablesSource(Map.of("snapshots", table)) : null;
+        var custom = (source.equals("custom") || source.equals("partial"))
+            ? new GeneratedCasesTest.TablesSource(Map.of("snapshots", table), source.equals("partial")) : null;
         var sql = source.equals("duckdb") ? DriverManager.getConnection("jdbc:duckdb:") : null;
         var endpoint = new RelationalTest.Endpoint(); var client = endpoint.client()) {
       Schema schema;

@@ -51,7 +51,7 @@ class LinkedDatesTest {
   }
 
   static Stream<Arguments> sources() {
-    return Stream.of("frames", "custom", "duckdb").flatMap(source -> Stream.of(1, 2).map(hops -> Arguments.of(source, hops)));
+    return Stream.of("frames", "custom", "partial", "duckdb").flatMap(source -> Stream.of(1, 2).map(hops -> Arguments.of(source, hops)));
   }
 
   static Schema sourceSchema(Source source) {
@@ -68,9 +68,9 @@ class LinkedDatesTest {
       try {
         if (!source.equals("duckdb")) for (String name : List.of("Customers", "Sales", "Dates", "DateReferences"))
           tables.put(name, Readers.readTable(db, name, allocator));
-        try (var custom = source.equals("custom") ? new GeneratedCasesTest.TablesSource(tables) : null) {
+        try (var custom = (source.equals("custom") || source.equals("partial")) ? new GeneratedCasesTest.TablesSource(tables, source.equals("partial")) : null) {
           Schema schema = configure(source.equals("duckdb") ? sourceSchema(DuckDbSource.of(db))
-              : source.equals("custom") ? sourceSchema(custom) : Schema.fromData(tables), hops);
+              : custom != null ? sourceSchema(custom) : Schema.fromData(tables), hops);
           try (Table labels = PredictiveQuery.parse(QUERY).labels(schema, LabelsOptions.builder(24).anchorTime(ANCHOR).build());
               FieldVector ids = labels.getVectorCopy(0); FieldVector targets = labels.getVectorCopy(2)) {
             assertEquals(24, labels.getRowCount());

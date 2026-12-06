@@ -44,10 +44,10 @@ class ContextIndicesTest {
     return found;
   }
 
-  @ParameterizedTest @ValueSource(strings = {"frames", "custom", "duckdb"})
+  @ParameterizedTest @ValueSource(strings = {"frames", "custom", "partial", "duckdb"})
   void selectedContextExcludesScoredAndUnlabelledCustomers(String source) throws Exception {
     try (var allocator = new RootAllocator(); var table = customers(allocator);
-        var custom = source.equals("custom") ? new GeneratedCasesTest.TablesSource(Map.of("Customers", table)) : null;
+        var custom = (source.equals("custom") || source.equals("partial")) ? new GeneratedCasesTest.TablesSource(Map.of("Customers", table), source.equals("partial")) : null;
         var sql = source.equals("duckdb") ? DriverManager.getConnection("jdbc:duckdb:") : null;
         var endpoint = new RelationalTest.Endpoint(); var client = endpoint.client()) {
       Schema schema;

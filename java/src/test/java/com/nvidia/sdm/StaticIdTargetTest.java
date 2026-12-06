@@ -22,7 +22,7 @@ class StaticIdTargetTest {
     }
   }
 
-  @ParameterizedTest @ValueSource(strings = {"frames", "custom", "duckdb"})
+  @ParameterizedTest @ValueSource(strings = {"frames", "custom", "partial", "duckdb"})
   void categoryAnswersAndLinksAreHiddenAcrossBatches(String route) throws Exception {
     List<Object> ids = new ArrayList<>(), categories = new ArrayList<>(), prices = new ArrayList<>();
     for (int i = 0; i < 12; i++) {
@@ -38,8 +38,8 @@ class StaticIdTargetTest {
             List.of(ids, categories, prices));
         var groups = table(allocator, List.of("CategoryKey", "Feature"),
             List.of(List.of(1L, 2L, 3L, 4L), List.of(11L, 12L, 13L, 14L)));
-        var source = route.equals("custom") ? new GeneratedCasesTest.TablesSource(
-            Map.of("Products", products, "Categories", groups)) : null;
+        var source = (route.equals("custom") || route.equals("partial")) ? new GeneratedCasesTest.TablesSource(
+            Map.of("Products", products, "Categories", groups), route.equals("partial")) : null;
         var sql = route.equals("duckdb") ? java.sql.DriverManager.getConnection("jdbc:duckdb:") : null) {
       Schema schema;
       if (sql != null) {
