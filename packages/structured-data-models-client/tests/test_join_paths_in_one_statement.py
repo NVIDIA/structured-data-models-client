@@ -12,7 +12,8 @@ route a read at a time. The two payloads must be identical, every float
 label to its last bit. The cases are the generated suite's on DuckDB and
 SQLite (and Postgres where its test service runs) and the cost-at-scale
 shapes; a count or an integer's sum or least value must also have been
-summed by the database.
+summed by a database with native clocks. SQLite text clocks use bounded
+scans so the common date reader sees every value before filtering.
 """
 
 from __future__ import annotations
@@ -127,13 +128,13 @@ def test_a_scale_shape_is_labelled_alike_in_one_statement(
             opened(source, tables, tmp_path) as db,
         ):
             got[in_one] = scale.labelled(shape, tables, db, query)
-        # The open window's filter is a count, which the database sums.
-        summed = (
-            window_open
-            or target == COUNTED
-            or (target in INTEGERS and source != 'sqlite')
+        # SQLite's text clock requires parsing before aggregation.
+        summed = source != 'sqlite' and (
+            window_open or target == COUNTED or target in INTEGERS
         )
         assert bool(PATH_READS & set(asked)) == (in_one and summed), asked
+    if target in scale_shapes.TARGETS:
+        scale.check(scale_database, shape, target, got[True])
     assert got[True].equals(got[False])
     # Every label to its last bit, a float's sign of zero included.
     assert (
