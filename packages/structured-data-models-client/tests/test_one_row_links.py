@@ -20,6 +20,18 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from customer_journeys import (
+    SOURCES as CUSTOMER_SOURCES,
+)
+from customer_journeys import (
+    SUM as CUSTOMER_SUM,
+)
+from customer_journeys import (
+    described,
+    frame,
+    materialized,
+    purchases,
+)
 from generated_sources import opened
 from test_path_choice import ANCHOR, SOURCES, WINDOW, days, labelled
 
@@ -83,6 +95,44 @@ KEYS = {
     'sales': 'sale_id',
 }
 TIMES = {'sales': 'order_date'}
+
+
+@pytest.mark.parametrize('source', CUSTOMER_SOURCES)
+def test_the_extension_key_copy_is_only_a_link_without_extra_rows(
+    source, tmp_path
+):
+    with described(source, purchases(), tmp_path) as schema:
+        request = materialized(
+            CUSTOMER_SUM + 'Customers.CustomerKey', schema, [22, 23]
+        )
+        assert schema['CustomerDetails'].primary_key == 'CustomerKey'
+    for payload in request.payloads:
+        wire = payload['schema']['related_tables']['CustomerDetails']
+        link = next(
+            r
+            for r in payload['schema']['relationships']
+            if r.get('source_table') == 'CustomerDetails'
+        )
+        (copied,) = link['source_columns']
+        assert copied not in wire['primary_key']
+        assert wire['columns'][copied]['stype'] == 'ID'
+        assert set(wire['columns']) == {*wire['primary_key'], 'Tier', copied}
+        for part in ('context', 'predict'):
+            details = frame(payload[part]['related_tables']['CustomerDetails'])
+            instances = frame(payload[part]['instance_table'])
+            assert not details.duplicated(wire['primary_key']).any()
+            if 'CustomerKey' in wire['primary_key']:
+                assert details[copied].tolist() == details.CustomerKey.tolist()
+            want = {
+                (row.instance_id, row['__kumo_entity_ref_0'])
+                for _, row in instances.iterrows()
+                if row['__kumo_entity_ref_0'] < 23
+            }
+            assert (
+                set(zip(details.instance_id, details[copied], strict=True))
+                == want
+            )
+            assert set(details.Tier) <= {'gold', 'silver'}
 
 
 def expected(tables: dict[str, pd.DataFrame], kept: pd.Series) -> dict:

@@ -31,6 +31,19 @@ from typing import Any
 import pandas as pd
 import pyarrow as pa
 import pytest
+from customer_journeys import (
+    SOURCES as CUSTOMER_SOURCES,
+)
+from customer_journeys import (
+    SUM as CUSTOMER_SUM,
+)
+from customer_journeys import (
+    assert_past_only,
+    described,
+    frame,
+    materialized,
+    purchases,
+)
 
 from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
 from sdm_client.errors import StructuredDataError
@@ -241,6 +254,37 @@ SUM_PER_CITY = 'PREDICT SUM(transactions.amount, 0, 30, days) FOR EACH '
 COUNT_PER_CITY = 'PREDICT COUNT(customers.*, 0, 30, days) FOR EACH '
 CITY = 'customers.city'
 ALL_CITIES = sorted({c for c in CITIES if c is not None})
+
+
+@pytest.mark.parametrize('source', CUSTOMER_SOURCES)
+def test_sales_alone_preserves_repeated_purchases_per_customer(
+    source, tmp_path
+):
+    tables = {'Sales': purchases()['Sales']}
+    asked = list(reversed(range(24)))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        with described(source, tables, tmp_path) as schema:
+            request = materialized(
+                CUSTOMER_SUM + 'Sales.CustomerKey', schema, asked
+            )
+    assert any(
+        'Sales.CustomerKey' in str(w.message) and 'null' in str(w.message)
+        for w in caught
+    )
+    payload = request.payloads[0]
+    predicted = frame(payload['predict']['instance_table'])
+    assert predicted['__kumo_entity_ref_0'].tolist() == asked
+    context = frame(payload['context']['instance_table'])
+    assert not context.duplicated(
+        ['__kumo_entity_ref_0', '__kumo_anchor_time']
+    ).any()
+    assert context['__kumo_entity_ref_0'].notna().all()
+    # 2 + 3 + 3 + 5: the two day-10 purchases both contribute.
+    assert context.TARGET.tolist() == [
+        13.0 * (int(c) + 1) for c in context['__kumo_entity_ref_0']
+    ]
+    assert_past_only(request)
 
 
 # --- one prediction per distinct value ---------------------------------------

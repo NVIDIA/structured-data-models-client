@@ -1,0 +1,102 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Opt-in endpoint checks of synthetic customer queries and held-out accuracy.
+
+Set SDM_RELATIONAL_URL and select ``-m live_nim``. The categorical score is
+a measurement on six future customer windows held out from the context,
+not an accuracy promise or a substitute for the local label assertions.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+
+import pandas as pd
+import pytest
+from customer_journeys import (
+    LAST,
+    PREDICT_AT,
+    SUM,
+    assert_past_only,
+    described,
+    frame,
+    materialized,
+    purchases,
+)
+
+from sdm_client import KumoRelational, SDMClient
+
+URL = os.environ.get('SDM_RELATIONAL_URL')
+pytestmark = [
+    pytest.mark.live_nim,
+    pytest.mark.skipif(not URL, reason='set SDM_RELATIONAL_URL'),
+]
+
+
+@pytest.fixture(scope='module')
+def client():
+    with SDMClient(url=URL, timeout=600.0) as client:
+        assert client.health_ready()
+        assert 'kumo-relational' in client.models()
+        yield client
+
+
+@pytest.mark.parametrize('source', ['frames', 'duckdb', 'partner', 'partial'])
+@pytest.mark.parametrize(
+    'scenario', ['sales-only', 'extension', 'last-product']
+)
+def test_customer_query_returns_each_id_and_measures_holdout(
+    source, scenario, tmp_path, client, record_property
+):
+    tables = purchases()
+    query = (
+        LAST if scenario == 'last-product' else SUM + 'Customers.CustomerKey'
+    )
+    if scenario == 'sales-only':
+        tables = {'Sales': tables['Sales']}
+        query = SUM + 'Sales.CustomerKey'
+    asked = [23, 20, 22, 19, 21, 18]
+    with described(source, tables, tmp_path) as schema:
+        request = materialized(query, schema, asked)
+    assert_past_only(request)
+    for payload in request.payloads:
+        context = frame(payload['context']['instance_table'])
+        # The same customer's earlier labels are valid history; the scored
+        # future window must never appear among those examples.
+        ends = pd.to_datetime(
+            context['__kumo_anchor_time'], utc=True
+        ) + pd.Timedelta(days=30)
+        assert (ends <= PREDICT_AT.tz_localize('UTC')).all()
+    result = client.predict(request, model=KumoRelational()).to_pandas()
+    assert result.id.astype(int).tolist() == asked
+    assert len(result) == len(asked)
+    assert result.prediction.notna().all()
+    receipt = {
+        'scenario': scenario,
+        'source': source,
+        'predictions': len(result),
+    }
+    if scenario == 'last-product':
+        assert request.task.kind == 'multiclass_classification'
+        expected = pd.Series(
+            {23: 303, 20: 303, 22: 202, 19: 202, 21: 101, 18: 101}
+        )
+        predicted = result.set_index(result.id.astype(int)).prediction.astype(
+            int
+        )
+        assert set(predicted) <= {101, 202, 303}
+        correct = int((predicted == expected.reindex(predicted.index)).sum())
+        receipt.update(
+            correct=correct, accuracy=correct / 6, majority_baseline=1 / 3
+        )
+        probabilities = result.filter(regex='^probability_')
+        assert probabilities.shape[1] == 3
+        assert (
+            probabilities.ge(0).all().all() and probabilities.le(1).all().all()
+        )
+        assert (probabilities.sum(axis=1) - 1).abs().lt(1e-5).all()
+    record_property('customer_journey', json.dumps(receipt, sort_keys=True))
+    print(json.dumps(receipt, sort_keys=True))

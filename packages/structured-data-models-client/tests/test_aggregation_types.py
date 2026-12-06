@@ -17,9 +17,85 @@ import pandas as pd
 import pyarrow as pa
 import pytest
 from composite_backends import Link, World
+from customer_journeys import (
+    ANCHOR as CUSTOMER_ANCHOR,
+)
+from customer_journeys import (
+    SOURCES as CUSTOMER_SOURCES,
+)
+from customer_journeys import (
+    assert_past_only,
+    described,
+    frame,
+    materialized,
+    purchases,
+)
 from test_composite_keys_adversarial import ANCHOR, GIVEN, ask, on, opened
 
+from sdm_client import PredictiveQuery
+
 DAY = pd.Timedelta(days=1)
+
+
+@pytest.mark.parametrize('source', CUSTOMER_SOURCES)
+@pytest.mark.parametrize(
+    'aggregation, expected',
+    [('FIRST', {0: 101, 3: 202}), ('LAST', {0: 303, 3: 202})],
+)
+def test_product_ids_pick_time_then_id_and_skip_missing_labels(
+    aggregation, expected, source, tmp_path
+):
+    tables = purchases()
+    tables.pop('CustomerDetails')
+    tables['Customers'] = tables['Customers'].head(4)
+    sales = tables['Sales']
+    past = sales[
+        (sales.CustomerKey < 4) & (sales.PurchasedAt < CUSTOMER_ANCHOR)
+    ]
+    # The middle product is larger than either edge. Tied edges choose the
+    # smaller ID for FIRST and larger for LAST, independent of source order.
+    future = pd.DataFrame(
+        [
+            (0, 303, 1),
+            (0, 101, 1),
+            (0, 909, 10),
+            (0, 101, 30),
+            (0, 303, 30),
+            (1, None, 1),
+            (1, None, 30),
+            (2, 101, 60),
+            (3, None, 1),
+            (3, 202, 10),
+            (3, None, 30),
+        ],
+        columns=['CustomerKey', 'ProductKey', 'day'],
+    )
+    future['PurchasedAt'] = CUSTOMER_ANCHOR + pd.to_timedelta(
+        future.pop('day'), unit='D'
+    )
+    future['Amount'] = 1.0
+    future['SaleKey'] = range(10000, 10000 + len(future))
+    tables['Sales'] = pd.concat([past, future], ignore_index=True).astype(
+        {'CustomerKey': 'Int64', 'ProductKey': 'Int64'}
+    )
+    tables['Products'] = pd.DataFrame({'ProductKey': [101, 202, 303, 909]})
+    query = f'PREDICT {aggregation}(Sales.ProductKey, 0, 30, days) FOR EACH Customers.CustomerKey'
+    with described(source, tables, tmp_path) as schema:
+        labels = PredictiveQuery(query, schema).labels(
+            100, anchor_time=CUSTOMER_ANCHOR
+        )
+        assert dict(zip(labels.ENTITY, labels.TARGET, strict=True)) == expected
+        request = materialized(query, schema, [1, 2])
+    assert request.task.kind == 'multiclass_classification'
+    for payload in request.payloads:
+        assert (
+            payload['schema']['instance_table']['columns']['TARGET']['stype']
+            == 'categorical'
+        )
+        assert frame(payload['predict']['instance_table'])[
+            '__kumo_entity_ref_0'
+        ].tolist() == [1, 2]
+    assert_past_only(request)
 
 
 def world() -> World:
