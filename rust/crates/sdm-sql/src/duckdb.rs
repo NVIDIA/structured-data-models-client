@@ -408,9 +408,11 @@ impl SqlDialect for Duckdb {
         format!("({dividend}) // {divisor}")
     }
 
-    /// The source's own wall clock, `CAST(column AS TIMESTAMP)`.
+    /// Zoned values compare at UTC; casting them directly uses the session zone.
     fn as_time(&self, value: &str) -> String {
-        format!("CAST({value} AS TIMESTAMP)")
+        format!(
+            "CASE WHEN typeof({value}) = 'TIMESTAMP WITH TIME ZONE' THEN CAST({value} AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST({value} AS TIMESTAMP) END"
+        )
     }
 
     /// A seed past the range the dialect declares never reaches here: the

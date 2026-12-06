@@ -13,7 +13,7 @@ So the key needs its own column, and the real column stays the time.
 
 ## Rule
 
-- A key of one date or timestamp column is allowed.
+- A key of one date or timestamp column is allowed when every value is present and unique.
 - A key of one time-of-day column is refused: the same time repeats every day. It can still be one part of a key of several.
 - The key goes to the model as a hidden text column built by the shared codec, as a key of several columns does. The real column stays the time column.
 - A link to it is built the same way at both ends, so it matches by the exact value; a date and a midnight timestamp match.
@@ -34,4 +34,4 @@ Labels checked against pandas on frames, DuckDB, Postgres, SQLite and two custom
 - a text column linking to a date key is refused;
 - `FOR EACH balances.snapshot` is answered, and scoring takes the dates as indices.
 
-Known, tracked apart: SQLite windows a time held as text as if its fraction of a second or its zone offset were not there (B43, any time column); a custom Source reads no zoned time (B34).
+SQLite retains ISO text keys and compares their times at UTC with fractional seconds preserved. Frame sampling applies the exact timestamp cutoff, including fractions of a second.

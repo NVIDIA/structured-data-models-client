@@ -90,8 +90,8 @@ FROM "users""#,
         r#"{"columns": [{"column": "ts", "table": {"source": ["orders"]}}], "request": "time_bounds"}"#,
         r#"SELECT
   0 as table_index,
-  MIN(CAST("ts" AS TIMESTAMP)) as min_date,
-  MAX(CAST("ts" AS TIMESTAMP)) as max_date
+  MIN(CASE WHEN typeof("ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST("ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST("ts" AS TIMESTAMP) END) as min_date,
+  MAX(CASE WHEN typeof("ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST("ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST("ts" AS TIMESTAMP) END) as max_date
 FROM "orders""#,
     ),
     (
@@ -107,8 +107,8 @@ USING SAMPLE reservoir(10000 ROWS) REPEATABLE (42)"#,
 FROM "__sdm_seeds__" s
 JOIN "orders" t
   ON t."user_id" = s."key"
- AND CAST(t."ts" AS TIMESTAMP) <= s."end"
- AND CAST(t."ts" AS TIMESTAMP) > s."start""#,
+ AND CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(t."ts" AS TIMESTAMP) END <= s."end"
+ AND CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(t."ts" AS TIMESTAMP) END > s."start""#,
     ),
     (
         r#"{"columns": ["user_id", "age", "country"], "key": ["user_id"], "request": "lookup", "seeds": {"attachment": 2, "columns": [{"name": "key", "nullable": true, "type": {"precision": 18, "scale": 0, "type": "decimal128"}}, {"name": "batch", "nullable": false, "type": {"type": "int64"}}]}, "table": {"source": ["users"]}}"#,
@@ -126,12 +126,12 @@ QUALIFY ROW_NUMBER() OVER (
 FROM "__sdm_seeds__" s
 JOIN "orders" t
   ON t."user_id" = s."key"
- AND CAST(t."ts" AS TIMESTAMP) <= s."time"
+ AND CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(t."ts" AS TIMESTAMP) END <= s."time"
 QUALIFY ROW_NUMBER() OVER (
   PARTITION BY s."batch"
-  ORDER BY CAST(t."ts" AS TIMESTAMP) DESC NULLS LAST, t."order_id" ASC NULLS LAST
+  ORDER BY CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(t."ts" AS TIMESTAMP) END DESC NULLS LAST, t."order_id" ASC NULLS LAST
 ) <= 32
-ORDER BY s."batch", CAST(t."ts" AS TIMESTAMP) DESC NULLS LAST, t."order_id" ASC NULLS LAST"#,
+ORDER BY s."batch", CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(t."ts" AS TIMESTAMP) END DESC NULLS LAST, t."order_id" ASC NULLS LAST"#,
     ),
     (
         r#"{"columns": ["oid", "buyer", "price", "ts"], "limit": 1000, "request": "preview", "table": {"source": ["orders"]}}"#,
@@ -153,8 +153,8 @@ USING SAMPLE reservoir(10000 ROWS) REPEATABLE (42)"#,
 FROM "__sdm_seeds__" s
 JOIN "orders" t
   ON t."buyer" = s."key"
- AND CAST(t."ts" AS TIMESTAMP) <= s."end"
- AND CAST(t."ts" AS TIMESTAMP) > s."start""#,
+ AND CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(t."ts" AS TIMESTAMP) END <= s."end"
+ AND CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(t."ts" AS TIMESTAMP) END > s."start""#,
     ),
     (
         r#"{"columns": ["uid", "age", "country"], "key": ["uid"], "request": "lookup", "seeds": {"attachment": 2, "columns": [{"name": "key", "nullable": true, "type": {"type": "int32"}}, {"name": "batch", "nullable": false, "type": {"type": "int64"}}]}, "table": {"source": ["users"]}}"#,
@@ -172,12 +172,12 @@ QUALIFY ROW_NUMBER() OVER (
 FROM "__sdm_seeds__" s
 JOIN "orders" t
   ON t."buyer" = s."key"
- AND CAST(t."ts" AS TIMESTAMP) <= s."time"
+ AND CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(t."ts" AS TIMESTAMP) END <= s."time"
 QUALIFY ROW_NUMBER() OVER (
   PARTITION BY s."batch"
-  ORDER BY CAST(t."ts" AS TIMESTAMP) DESC NULLS LAST, t."oid" ASC NULLS LAST
+  ORDER BY CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(t."ts" AS TIMESTAMP) END DESC NULLS LAST, t."oid" ASC NULLS LAST
 ) <= 32
-ORDER BY s."batch", CAST(t."ts" AS TIMESTAMP) DESC NULLS LAST, t."oid" ASC NULLS LAST"#,
+ORDER BY s."batch", CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(t."ts" AS TIMESTAMP) END DESC NULLS LAST, t."oid" ASC NULLS LAST"#,
     ),
     (
         r#"{"columns": ["price", "ts"], "key": ["user_id"], "order": null, "per_seed": null, "request": "neighbors", "seeds": {"attachment": 1, "columns": [{"metadata": {"sdm:key_declared_type": "HUGEINT"}, "name": "key", "nullable": true, "type": {"precision": 38, "scale": 0, "type": "decimal128"}}, {"name": "batch", "nullable": false, "type": {"type": "int64"}}, {"name": "end", "nullable": false, "type": {"type": "timestamp", "unit": "ns", "zone": null}}, {"name": "start", "nullable": false, "type": {"type": "timestamp", "unit": "ns", "zone": null}}]}, "table": {"source": ["orders"]}, "window": {"column": "ts", "lower": {"inclusive": false, "seed_column": "start"}, "upper": {"inclusive": true, "seed_column": "end"}}}"#,
@@ -185,8 +185,8 @@ ORDER BY s."batch", CAST(t."ts" AS TIMESTAMP) DESC NULLS LAST, t."oid" ASC NULLS
 FROM "__sdm_seeds__" s
 JOIN "orders" t
   ON t."user_id" = TRY_CAST(s."key" AS HUGEINT)
- AND CAST(t."ts" AS TIMESTAMP) <= s."end"
- AND CAST(t."ts" AS TIMESTAMP) > s."start""#,
+ AND CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(t."ts" AS TIMESTAMP) END <= s."end"
+ AND CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(t."ts" AS TIMESTAMP) END > s."start""#,
     ),
     (
         r#"{"columns": ["user_id", "age", "country"], "key": ["user_id"], "request": "lookup", "seeds": {"attachment": 2, "columns": [{"metadata": {"sdm:key_declared_type": "HUGEINT"}, "name": "key", "nullable": true, "type": {"precision": 38, "scale": 0, "type": "decimal128"}}, {"name": "batch", "nullable": false, "type": {"type": "int64"}}]}, "table": {"source": ["users"]}}"#,
@@ -204,12 +204,12 @@ QUALIFY ROW_NUMBER() OVER (
 FROM "__sdm_seeds__" s
 JOIN "orders" t
   ON t."user_id" = TRY_CAST(s."key" AS HUGEINT)
- AND CAST(t."ts" AS TIMESTAMP) <= s."time"
+ AND CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(t."ts" AS TIMESTAMP) END <= s."time"
 QUALIFY ROW_NUMBER() OVER (
   PARTITION BY s."batch"
-  ORDER BY CAST(t."ts" AS TIMESTAMP) DESC NULLS LAST, t."order_id" ASC NULLS LAST
+  ORDER BY CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(t."ts" AS TIMESTAMP) END DESC NULLS LAST, t."order_id" ASC NULLS LAST
 ) <= 32
-ORDER BY s."batch", CAST(t."ts" AS TIMESTAMP) DESC NULLS LAST, t."order_id" ASC NULLS LAST"#,
+ORDER BY s."batch", CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(t."ts" AS TIMESTAMP) END DESC NULLS LAST, t."order_id" ASC NULLS LAST"#,
     ),
 ];
 

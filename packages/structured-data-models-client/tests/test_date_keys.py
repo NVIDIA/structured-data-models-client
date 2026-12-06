@@ -109,31 +109,11 @@ def labels(
         return PredictiveQuery(query, schema).labels(60)
 
 
-def known(request: pytest.FixtureRequest, source: str, kind: str) -> None:
-    if source == 'sqlite' and kind == 'zoned':
-        request.applymarker(
-            pytest.mark.xfail(
-                strict=True,
-                reason='B43: SQLite windows a time held as text with a zone offset '
-                'as if the offset were not there, for any time column',
-            )
-        )
-    if source == 'sqlite' and kind == 'micro':
-        request.applymarker(
-            pytest.mark.xfail(
-                strict=True,
-                reason='B43: SQLite windows a timestamp held as text as if its '
-                'fraction of a second were not there, for any time column',
-            )
-        )
-
-
 def utc(times: pd.Series) -> pd.Series:
     """`times` as zone-less UTC instants, a date at its midnight."""
-    times = pd.to_datetime(pd.Series(times))
-    if times.dt.tz is not None:
-        times = times.dt.tz_convert('UTC').dt.tz_localize(None)
-    return times
+    return pd.to_datetime(
+        pd.Series(times), utc=True, format='mixed'
+    ).dt.tz_localize(None)
 
 
 def in_window(times: pd.Series, anchor: pd.Timestamp) -> pd.Series:
@@ -143,9 +123,8 @@ def in_window(times: pd.Series, anchor: pd.Timestamp) -> pd.Series:
 @pytest.mark.parametrize('kind', KINDS)
 @pytest.mark.parametrize('source', SOURCES)
 def test_a_key_that_is_also_the_time_is_answered(
-    source: str, kind: str, tmp_path: Path, request: pytest.FixtureRequest
+    source: str, kind: str, tmp_path: Path
 ) -> None:
-    known(request, source, kind)
     data = world(kind)
     b = data['balances']
     t = utc(b.snapshot)
@@ -167,9 +146,8 @@ def test_a_key_that_is_also_the_time_is_answered(
 @pytest.mark.parametrize('kind', KINDS)
 @pytest.mark.parametrize('source', SOURCES)
 def test_a_link_to_a_date_key_joins_by_the_exact_value(
-    source: str, kind: str, tmp_path: Path, request: pytest.FixtureRequest
+    source: str, kind: str, tmp_path: Path
 ) -> None:
-    known(request, source, kind)
     data = world(kind)
     b = data['balances'].assign(t=utc(data['balances'].snapshot))
     rows = data['events'].merge(b, on='snapshot')
@@ -191,12 +169,11 @@ def test_a_link_to_a_date_key_joins_by_the_exact_value(
 @pytest.mark.parametrize('kind', KINDS)
 @pytest.mark.parametrize('source', SOURCES)
 def test_predicting_for_each_date_key_is_answered(
-    source: str, kind: str, tmp_path: Path, request: pytest.FixtureRequest
+    source: str, kind: str, tmp_path: Path
 ) -> None:
     """One prediction per snapshot (B44): the entity is the date key, its
     own time is its key, and each label counts its events in the window,
     the entity given back as the date it holds."""
-    known(request, source, kind)
     data = world(kind)
     held = data['balances'].snapshot
     instant = dict(zip(utc(held), held, strict=True))
@@ -224,10 +201,9 @@ def test_predicting_for_each_date_key_is_answered(
 @pytest.mark.parametrize('kind', KINDS)
 @pytest.mark.parametrize('source', SOURCES)
 def test_scoring_snapshots_takes_their_dates_as_indices(
-    source: str, kind: str, tmp_path: Path, request: pytest.FixtureRequest
+    source: str, kind: str, tmp_path: Path
 ) -> None:
     """The entities scored are given as the dates the key holds (B44)."""
-    known(request, source, kind)
     data = world(kind)
     picked = list(data['balances'].snapshot[150:153])
     if source == 'sqlite':
@@ -261,9 +237,38 @@ def test_scoring_snapshots_takes_their_dates_as_indices(
         request_ = PredictiveQuery(
             'PREDICT COUNT(events.*, 0, 30, days) FOR EACH balances.snapshot',
             schema,
-        ).materialize(indices=picked, model=KumoRelational())
-    table = request_.payloads[0]['predict']['instance_table']
+        ).materialize(
+            indices=picked,
+            model=KumoRelational(),
+            num_context_samples=8,
+            anchor_time=pd.Timestamp('2024-06-04'),
+        )
+    payload = request_.payloads[0]
+    table = payload['predict']['instance_table']
     assert len(table['rows']) == len(picked)
+    definition = payload['schema']['related_tables']['balances']
+    identity = definition['primary_key'][-1]
+    assert definition['columns'][identity].get('stype') != 'timestamp'
+    original = set(utc(data['balances'].snapshot))
+    for section in ('context', 'predict'):
+        instances = payload[section]['instance_table']
+        instances = pd.DataFrame(
+            instances['rows'], columns=instances['columns']
+        )
+        anchors = dict(
+            zip(
+                instances.instance_id,
+                utc(instances['__kumo_anchor_time']),
+                strict=True,
+            )
+        )
+        snapshots = payload[section]['related_tables']['balances']
+        rows = pd.DataFrame(snapshots['rows'], columns=snapshots['columns'])
+        times = utc(rows.snapshot)
+        assert set(times) <= original
+        assert not rows.duplicated(['instance_id', identity]).any()
+        assert rows[identity].notna().all()
+        assert (times <= rows.instance_id.map(anchors)).all()
 
 
 @pytest.mark.parametrize('source', SOURCES)
@@ -279,6 +284,71 @@ def test_a_link_from_text_to_a_date_key_is_refused(
     with pytest.raises(StructuredDataError):
         labels(
             'PREDICT COUNT(events.*, 0, 30, days) FOR EACH accounts.account_id',
+            source,
+            tmp_path,
+            data,
+        )
+
+
+@pytest.mark.parametrize('source', SOURCES)
+def test_date_key_windows_keep_exact_boundaries(
+    source: str, tmp_path: Path
+) -> None:
+    snapshots = pd.to_datetime(
+        [
+            '2024-03-10 06:59:59.123455+00:00',
+            '2024-03-10 06:59:59.123456+00:00',
+            '2024-03-10 06:59:59.123457+00:00',
+            '2024-03-11 06:59:59.123456+00:00',
+            '2024-03-11 06:59:59.123457+00:00',
+        ],
+        utc=True,
+    ).tz_convert(ZONE)
+    data = {
+        'accounts': pd.DataFrame({'account_id': [1]}),
+        'balances': pd.DataFrame(
+            {
+                'snapshot': snapshots,
+                'account_id': [1] * 5,
+                'balance': [2, 4, 8, 16, 32],
+            }
+        ),
+    }
+    with opened(source, data, tmp_path) as db:
+        given = {
+            'primary_keys': {'accounts': 'account_id', 'balances': 'snapshot'},
+            'time_columns': {'balances': 'snapshot'},
+            'relationships': [
+                Relationship('balances', 'account_id', 'accounts', 'account_id')
+            ],
+        }
+        schema = (
+            Schema.from_data(data, **given)
+            if db is None
+            else Schema.from_source(db, **given)
+        )
+        got = PredictiveQuery(
+            'PREDICT SUM(balances.balance, 0, 1, days) FOR EACH accounts.account_id',
+            schema,
+        ).labels(1, anchor_time=pd.Timestamp('2024-03-10 06:59:59.123456'))
+    assert got['ENTITY'].tolist() == [1]
+    assert got['TARGET'].tolist() == [24.0]
+
+
+@pytest.mark.parametrize('invalid', ['duplicate', 'missing'])
+@pytest.mark.parametrize('source', SOURCES)
+def test_date_keys_must_be_unique_and_present(
+    source: str, invalid: str, tmp_path: Path
+) -> None:
+    data = world('micro')
+    data['balances'].loc[1, 'snapshot'] = (
+        data['balances'].loc[0, 'snapshot']
+        if invalid == 'duplicate'
+        else pd.NaT
+    )
+    with pytest.raises(StructuredDataError, match='snapshot'):
+        labels(
+            'PREDICT SUM(balances.balance, 0, 30, days) FOR EACH accounts.account_id',
             source,
             tmp_path,
             data,

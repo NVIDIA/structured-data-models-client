@@ -32,12 +32,9 @@
 //! into the source's own database and leaves them there; a temporary table
 //! is the connection's own and leaves the database as it was.
 //!
-//! SQLite stores a time as the text it was written as, and the reference
-//! compares a window's bounds with that text, spelled as one stored value
-//! is (`_time_spelling`): the layer says so ([`compares_stored_times`]),
-//! the core reads the value and names it on each bound's seed column
-//! ([`SEED_STORED_TIME`]), and the rendering spells the bound from its
-//! ingested text the same way.
+//! SQLite stores dates and timestamps as text. Time comparisons normalize
+//! explicit offsets to UTC and preserve fractional seconds; key joins keep
+//! the original stored text.
 //!
 //! The statements are built once, by the shared builder ([`crate::sql`]),
 //! through [`Sqlite`]'s hooks: only what is SQLite's own is here.
@@ -52,8 +49,8 @@ use sdm_contract::catalog::{
 use sdm_contract::data::{
     BATCH_COLUMN, DataRequest, DescribePart, Determinism, ExpectedSchema, IndexAdvice, KeySet,
     MARKED, MATCHES_COLUMN, NullOrder, ProviderCapabilities, Relation, SEED_BATCH,
-    SEED_COUNT_UNREAD, SEED_KEY_UNIQUE, SEED_STORED_TIME, TextTimes, TieTerm, field, seed_integer,
-    seed_key_columns, views_unread,
+    SEED_COUNT_UNREAD, SEED_KEY_UNIQUE, TextTimes, TieTerm, field, seed_integer, seed_key_columns,
+    views_unread,
 };
 use sdm_contract::ops::Dtype;
 use sdm_contract::{ColumnType, CoreError, Detail, Scalar, Sentence};
@@ -216,28 +213,18 @@ impl SqlDialect for Sqlite {
         None
     }
 
-    /// The cutoff spelled as the column's stored text is, as a window's
-    /// bound is ([`Spelling`]).
-    fn cutoff_literal(&self, nanos: i64, stored: Option<&str>) -> Option<String> {
+    fn cutoff_literal(&self, nanos: i64, _stored: Option<&str>) -> Option<String> {
         let literal = crate::sql::timestamp_literal(&Scalar::Timestamp {
             unit: sdm_contract::Unit::Ns,
             zone: None,
             value: nanos,
         })?;
-        // `TIMESTAMP 'YYYY-MM-DD HH:MM:SS.ffffff'`, as ADBC ingests a
-        // nanosecond bound: `YYYY-MM-DDTHH:MM:SS.fffffffff`.
         let inner = literal.strip_prefix("TIMESTAMP '")?.strip_suffix('\'')?;
-        let ingested = format!(
-            "{}T{}{:03}",
-            &inner[..10],
-            &inner[11..],
-            nanos.rem_euclid(1_000)
-        );
-        Some(
-            stored
-                .map_or_else(Spelling::default, Spelling::of)
-                .spell(&text(&ingested)),
-        )
+        Some(text(&format!("{inner}{:03}", nanos.rem_euclid(1_000))))
+    }
+
+    fn as_time(&self, value: &str) -> String {
+        utc_time(value)
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
@@ -279,8 +266,7 @@ impl SqlDialect for Sqlite {
             // Every optional request is rendered: none falls back.
             fallback_text_order: None,
             fallback: None,
-            // A time is stored as text, compared as stored (`_time_spelling`).
-            compares_stored_times: true,
+            compares_stored_times: false,
             // The seeded draw hashes an integer key ([`draw_order`]).
             samples_by_key_dtype: true,
             database: None,
@@ -309,9 +295,8 @@ impl SqlDialect for Sqlite {
         format!("temp.{}", identifier(name))
     }
 
-    /// The bound spelled as the source's stored value ([`bound`]).
-    fn window_bound(&self, seeds: &KeySet, seed_column: &str) -> String {
-        bound(seeds, seed_column)
+    fn window_bound(&self, _seeds: &KeySet, seed_column: &str) -> String {
+        utc_time(&format!("s.{}", identifier(seed_column)))
     }
 
     /// The first rows in `rowid` order, as the reference reads them.
@@ -582,134 +567,31 @@ fn draw_order(table: &Relation, key: &[String], key_dtype: Option<Dtype>) -> Dra
     ))
 }
 
-/// How the source spells its stored times, as the reference reads it from
-/// one stored value (`_TimeSpelling`, `_probe_time_spelling`): the date
-/// and time's separator, the number of fractional digits, and a suffix,
-/// kept only when it names UTC, the bounds' zone.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Spelling {
-    separator: char,
-    digits: usize,
-    suffix: String,
+/// Normalize the clock without letting SQLite round fractional seconds to milliseconds.
+fn utc_time(value: &str) -> String {
+    let tail = format!("substr({value}, 21)");
+    let suffix = format!("ltrim({tail}, '0123456789')");
+    let fraction = format!("substr({tail}, 1, length({tail}) - length({suffix}))");
+    let whole = format!(
+        "CASE WHEN substr({value}, 20, 1) = '.' THEN substr({value}, 1, 19) || {suffix} ELSE {value} END"
+    );
+    let digits = format!(
+        "CASE WHEN substr({value}, 20, 1) = '.' THEN substr({fraction} || '000000000', 1, 9) ELSE '000000000' END"
+    );
+    format!("(strftime('%Y-%m-%d %H:%M:%S', {whole}) || '.' || {digits})")
 }
 
-impl Default for Spelling {
-    /// `YYYY-MM-DD HH:MM:SS`, which `datetime` writes, and what the
-    /// reference takes when nothing is read.
-    fn default() -> Self {
-        Spelling {
-            separator: ' ',
-            digits: 0,
-            suffix: String::new(),
-        }
-    }
-}
-
-impl Spelling {
-    /// The spelling `stored`, one stored value, shows: the reference's
-    /// `^\d{4}-\d{2}-\d{2}([T ])\d{2}:\d{2}:\d{2}(?:\.(\d+))?(.*)$`, its
-    /// suffix kept when it is one of `''`, `Z`, `+00:00` and `+0000`; the
-    /// default for anything else.
-    pub(crate) fn of(stored: &str) -> Spelling {
-        Spelling::read(stored).unwrap_or_default()
-    }
-
-    fn read(stored: &str) -> Option<Spelling> {
-        let bytes = stored.as_bytes();
-        let digits = |range: std::ops::Range<usize>| {
-            bytes
-                .get(range)
-                .is_some_and(|b| b.iter().all(u8::is_ascii_digit))
-        };
-        let at = |i: usize, c: u8| bytes.get(i) == Some(&c);
-        if !(digits(0..4)
-            && at(4, b'-')
-            && digits(5..7)
-            && at(7, b'-')
-            && digits(8..10)
-            && (at(10, b'T') || at(10, b' '))
-            && digits(11..13)
-            && at(13, b':')
-            && digits(14..16)
-            && at(16, b':')
-            && digits(17..19))
-        {
-            return None;
-        }
-        let separator = char::from(bytes[10]);
-        let mut rest = &stored[19..];
-        let mut fraction = 0;
-        if let Some(after) = rest.strip_prefix('.') {
-            let count = after.bytes().take_while(u8::is_ascii_digit).count();
-            if count > 0 {
-                fraction = count;
-                rest = &after[count..];
-            }
-        }
-        // `(.*)$`: a dot matches no line break, and `$` matches before a
-        // last one.
-        let rest = rest.strip_suffix('\n').unwrap_or(rest);
-        if rest.contains('\n') {
-            return None;
-        }
-        let suffix = match rest {
-            "" | "Z" | "+00:00" | "+0000" => rest.to_owned(),
-            _ => String::new(),
-        };
-        Some(Spelling {
-            separator,
-            digits: fraction,
-            suffix,
-        })
-    }
-
-    /// The SQL text of `bound`, a seed column bound as ADBC ingests a
-    /// nanosecond timestamp (`YYYY-MM-DDTHH:MM:SS.fffffffff`), spelled
-    /// this way: its date, the separator, its time, its fraction cut or
-    /// padded with zeros to the digits, and the suffix (`_TimeSpelling.spell`).
-    fn spell(&self, bound: &str) -> String {
-        let mut parts = vec![
-            format!("substr({bound}, 1, 10)"),
-            text(&self.separator.to_string()),
-            format!("substr({bound}, 12, 8)"),
-        ];
-        if self.digits > 0 {
-            parts.push("'.'".to_owned());
-            parts.push(format!("substr({bound}, 21, {})", self.digits.min(9)));
-            if self.digits > 9 {
-                parts.push(text(&"0".repeat(self.digits - 9)));
-            }
-        }
-        if !self.suffix.is_empty() {
-            parts.push(text(&self.suffix));
-        }
-        parts.join(" || ")
-    }
-}
-
-/// The SQL text of the seed column `name` as a bound of the window: the
-/// bound spelled as the source's stored value the core read and named on
-/// it ([`SEED_STORED_TIME`]), or as the reference spells one when it read
-/// none.
-fn bound(seeds: &KeySet, name: &str) -> String {
-    let column = format!("s.{}", identifier(name));
-    let stored = seeds
-        .columns
-        .iter()
-        .find(|f| f.name == name)
-        .and_then(|f| f.metadata.get(SEED_STORED_TIME));
-    stored
-        .map_or_else(Spelling::default, |s| Spelling::of(s))
-        .spell(&column)
-}
-
-/// One term of a neighbor order, as SQLite orders it: a time's stored text
-/// orders as its time, so a term asked as a timestamp is the column. SQLite
+/// One term of a neighbor order, with times normalized to UTC. SQLite
 /// orders a null as the smallest value; a term whose nulls go elsewhere
 /// says so, but for the window's own column, which holds no null under the
 /// window.
 fn order_term(term: &TieTerm, alias: &str, windowed: Option<&str>) -> String {
     let column = format!("{alias}{}", identifier(&term.column));
+    let column = if term.as_timestamp {
+        utc_time(&column)
+    } else {
+        column
+    };
     let direction = if term.descending { " DESC" } else { "" };
     let natural = term.nulls_last == term.descending;
     let nulls = if natural || windowed == Some(term.column.as_str()) {
@@ -976,49 +858,6 @@ mod tests {
         ] {
             assert_eq!(declared_dtype(declared), dtype, "{declared}");
         }
-    }
-
-    #[test]
-    fn a_stored_time_s_spelling_is_read_as_the_reference_reads_it() {
-        let spelled = |s: &str| {
-            let s = Spelling::of(s);
-            (s.separator, s.digits, s.suffix)
-        };
-        assert_eq!(spelled("2024-01-01 00:00:00"), (' ', 0, String::new()));
-        assert_eq!(
-            spelled("2024-01-01T00:00:00.000000"),
-            ('T', 6, String::new())
-        );
-        assert_eq!(spelled("2024-01-01 00:00:00.5Z"), (' ', 1, "Z".to_owned()));
-        assert_eq!(
-            spelled("2024-01-01 00:00:00+00:00"),
-            (' ', 0, "+00:00".to_owned())
-        );
-        assert_eq!(
-            spelled("2024-01-01 00:00:00+02:00"),
-            (' ', 0, String::new())
-        );
-        assert_eq!(spelled("2024-01-01 00:00:00.Z"), (' ', 0, String::new()));
-        assert_eq!(spelled("2024-01-01"), (' ', 0, String::new()));
-        assert_eq!(spelled("2024-01-01 00:00:00Z\n"), (' ', 0, "Z".to_owned()));
-        assert_eq!(spelled("2024-01-01 00:00:00Z\nx"), (' ', 0, String::new()));
-    }
-
-    #[test]
-    fn a_bound_is_spelled_from_its_ingested_text() {
-        let spelling = Spelling {
-            separator: 'T',
-            digits: 11,
-            suffix: "Z".to_owned(),
-        };
-        assert_eq!(
-            spelling.spell("s.\"end\""),
-            "substr(s.\"end\", 1, 10) || 'T' || substr(s.\"end\", 12, 8) || '.' || substr(s.\"end\", 21, 9) || '00' || 'Z'"
-        );
-        assert_eq!(
-            Spelling::default().spell("b"),
-            "substr(b, 1, 10) || ' ' || substr(b, 12, 8)"
-        );
     }
 
     #[test]

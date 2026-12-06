@@ -35,7 +35,7 @@ pub enum Unread {
     /// Day or month first values the values read together do not put in an
     /// order, read differently by the two (`text_time_order`).
     Order,
-    /// Values read with different offsets, or with and without one, where
+    /// Values read with and without an offset, where
     /// the reading is not to UTC (`text_time_zones`).
     MixedZones,
 }
@@ -398,11 +398,10 @@ impl Reader {
     }
 }
 
-/// Whether the values read hold different offsets, or some one and some
-/// none.
+/// Whether some values name an offset and others leave it unspecified.
 fn mixed(read: &[Read]) -> bool {
     let mut offsets = read.iter().filter_map(|r| match r {
-        Read::Time(_, offset) => Some(*offset),
+        Read::Time(_, offset) => Some(offset.is_some()),
         _ => None,
     });
     let first = offsets.next();
@@ -588,6 +587,23 @@ mod tests {
                 at("0124-01-15T00:00:00"),
             ])
         );
+    }
+
+    #[test]
+    fn explicit_offsets_across_daylight_saving_name_exact_instants() {
+        let values = [
+            "2024-03-10 01:59:59.999999-05:00",
+            "2024-03-10 03:00:00-04:00",
+        ];
+        assert_eq!(
+            column(&values, false),
+            Ok(vec![
+                Some("2024-03-10T06:59:59.999999000".into()),
+                at("2024-03-10T07:00:00")
+            ])
+        );
+        let values = values.map(Some);
+        assert_eq!(Reader::new(2026).share(&values).unwrap().fewest, 2);
     }
 
     #[test]

@@ -64,9 +64,7 @@ def stored(source: str, frame: pd.DataFrame) -> pd.DataFrame:
             ).astype('Float64')
         elif pd.api.types.is_datetime64_any_dtype(series):
             out[column] = series.map(
-                lambda v: (
-                    None if pd.isna(v) else v.strftime('%Y-%m-%d %H:%M:%S')
-                )
+                lambda v: None if pd.isna(v) else v.isoformat(sep=' ')
             ).astype('string')
         elif len(sample) and isinstance(sample.iloc[0], dt.date):
             out[column] = series.map(
@@ -188,7 +186,7 @@ def _postgres_type(series: pd.Series) -> str:
     if pd.api.types.is_float_dtype(series):
         return 'DOUBLE PRECISION'
     if pd.api.types.is_datetime64_any_dtype(series):
-        return 'TIMESTAMP'
+        return 'TIMESTAMPTZ' if series.dt.tz is not None else 'TIMESTAMP'
     if len(sample) and isinstance(sample.iloc[0], Decimal):
         return 'NUMERIC(12, 2)'
     if len(sample) and not isinstance(sample.iloc[0], str):

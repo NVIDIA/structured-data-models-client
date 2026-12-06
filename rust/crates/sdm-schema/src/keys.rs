@@ -131,6 +131,10 @@ pub fn hold(
         }
         let key = table.primary_key.clone();
         let repeats = count.repeats();
+        let date_key = matches!(key.as_slice(), [one] if
+            table.time_column.as_deref() == Some(one.as_str())
+                || table.column(one).is_some_and(|c| crate::fold::folds_alone(c.dtype))
+        );
         let is_stated = stated.contains(&table.name);
         // Declared: a key of one column the catalog declares, or any key of
         // several not named, since inference never makes one: the catalog
@@ -149,6 +153,15 @@ pub fn hold(
                 .with_field(field, columns)
                 .with_field("rows", number(count.rows))
         };
+        if date_key && (count.missing > 0 || repeats > 0) {
+            return Err(refused(
+                Sentence::KeyNotUniqueColumn,
+                "a date primary key must identify exactly one row with a present value",
+            )
+            .with_field("repeats", number(repeats))
+            .with_field("missing", number(count.missing))
+            .with_field("example", shown(&count.example)));
+        }
         if !is_stated && !declared {
             // Inferred: declined as inference over a frame declines it.
             if (count.distinct as f64) < count.rows as f64 * KEY_UNIQUENESS {

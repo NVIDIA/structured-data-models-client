@@ -54,16 +54,8 @@ def world(zone: str) -> dict[str, pd.DataFrame]:
 @pytest.mark.parametrize('zone', ['UTC', 'America/New_York'])
 @pytest.mark.parametrize('source', SOURCES)
 def test_a_zoned_time_is_its_utc_instant(
-    source: str, zone: str, tmp_path: Path, request: pytest.FixtureRequest
+    source: str, zone: str, tmp_path: Path
 ) -> None:
-    if source == 'sqlite' and zone != 'UTC':
-        request.applymarker(
-            pytest.mark.xfail(
-                strict=True,
-                reason='B43: SQLite holds a zoned time as text with an offset, '
-                'read as if the offset were not there',
-            )
-        )
     data = world(zone)
     given: dict[str, Any] = {
         'primary_keys': {'customers': 'customer_id', 'orders': 'order_id'},

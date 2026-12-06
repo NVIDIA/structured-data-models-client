@@ -157,12 +157,14 @@ impl FrameGraph {
         starts: Option<&[i64]>,
         ends: &[i64],
     ) -> Result<Read, CoreError> {
+        // This coarse scan must include the lower bound's second; labels
+        // apply the exact exclusive nanosecond bound afterward.
         let seconds = |at: i64| i128::from(at.div_euclid(1_000_000_000));
         let windows = ends
             .iter()
             .enumerate()
             .map(|(seed, &hi)| TemporalWindow {
-                lower: starts.map(|starts| seconds(starts[seed])),
+                lower: starts.map(|starts| seconds(starts[seed]) - 1),
                 upper: seconds(hi),
             })
             .collect::<Vec<_>>();

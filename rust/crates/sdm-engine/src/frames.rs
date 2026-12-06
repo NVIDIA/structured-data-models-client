@@ -1319,18 +1319,23 @@ impl Snapshot {
                         }
                         FrameNeighbor::Count(count) => {
                             if let Some(times) = &self.tables[to].time {
-                                let anchor = anchors[batch].div_euclid(NANOS_PER_SECOND);
+                                let anchor = anchors[batch];
                                 let end = group.partition_point(|&row| {
                                     times[row].is_some_and(|time| {
-                                        time.div_euclid(NANOS_PER_SECOND) <= anchor
+                                        time.div_euclid(NANOS_PER_SECOND)
+                                            <= anchor.div_euclid(NANOS_PER_SECOND)
                                     })
                                 });
-                                let begin = if count < 0 {
-                                    0
-                                } else {
-                                    end.saturating_sub(count as usize)
-                                };
-                                (begin..end).collect()
+                                let mut selected: Vec<usize> = (0..end)
+                                    .filter(|&position| {
+                                        times[group[position]].is_some_and(|time| time <= anchor)
+                                    })
+                                    .collect();
+                                if count >= 0 {
+                                    let begin = selected.len().saturating_sub(count as usize);
+                                    selected.drain(..begin);
+                                }
+                                selected
                             } else if count < 0 {
                                 (0..group.len()).collect()
                             } else {

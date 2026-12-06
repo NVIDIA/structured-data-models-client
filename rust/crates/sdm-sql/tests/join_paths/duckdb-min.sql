@@ -38,12 +38,12 @@ __sdm_k AS (
 SELECT w."g", w."v", x."hi", x."lo" FROM __sdm_w1 w JOIN __sdm_b x ON x."g" = w."g"
 ),
 __sdm_t AS (
-SELECT k."g", CAST(t."ts" AS TIMESTAMP) AS "ts", t."qty" AS "x"
+SELECT k."g", CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(t."ts" AS TIMESTAMP) END AS "ts", t."qty" AS "x"
 FROM __sdm_k k
 JOIN "facts" t
   ON t."account_id" = k."v"
- AND CAST(t."ts" AS TIMESTAMP) <= k."hi"
- AND CAST(t."ts" AS TIMESTAMP) > k."lo"
+ AND CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(t."ts" AS TIMESTAMP) END <= k."hi"
+ AND CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(t."ts" AS TIMESTAMP) END > k."lo"
 )
 SELECT s."b" AS "__kumo_batch__", s."g" AS "__sdm_group", CAST(COUNT(t."x") AS BIGINT) AS "__sdm_count", CAST(NULL AS BIGINT) AS "__sdm_high", CAST(NULL AS BIGINT) AS "__sdm_low", CAST(MIN(t."x") AS BIGINT) AS "__sdm_value"
 FROM __sdm_s s

@@ -27,7 +27,7 @@ JOIN "accounts" t ON t."branch_id" = p."v"
 WHERE t."account_id" IS NOT NULL
 ),
 __sdm_s AS (
-SELECT s."batch" AS "b", x."g", substr(s."end", 1, 10) || ' ' || substr(s."end", 12, 8) AS "hi", substr(s."start", 1, 10) || ' ' || substr(s."start", 12, 8) AS "lo"
+SELECT s."batch" AS "b", x."g", (strftime('%Y-%m-%d %H:%M:%S', CASE WHEN substr(s."end", 20, 1) = '.' THEN substr(s."end", 1, 19) || ltrim(substr(s."end", 21), '0123456789') ELSE s."end" END) || '.' || CASE WHEN substr(s."end", 20, 1) = '.' THEN substr(substr(substr(s."end", 21), 1, length(substr(s."end", 21)) - length(ltrim(substr(s."end", 21), '0123456789'))) || '000000000', 1, 9) ELSE '000000000' END) AS "hi", (strftime('%Y-%m-%d %H:%M:%S', CASE WHEN substr(s."start", 20, 1) = '.' THEN substr(s."start", 1, 19) || ltrim(substr(s."start", 21), '0123456789') ELSE s."start" END) || '.' || CASE WHEN substr(s."start", 20, 1) = '.' THEN substr(substr(substr(s."start", 21), 1, length(substr(s."start", 21)) - length(ltrim(substr(s."start", 21), '0123456789'))) || '000000000', 1, 9) ELSE '000000000' END) AS "lo"
 FROM temp."__sdm_seeds_a4cccd19eefe2a10__" s
 LEFT JOIN (SELECT DISTINCT "e", "g" FROM __sdm_g) x ON x."e" = s."key"
 ),
@@ -38,12 +38,12 @@ __sdm_k AS (
 SELECT w."g", w."v", x."hi", x."lo" FROM __sdm_w1 w JOIN __sdm_b x ON x."g" = w."g"
 ),
 __sdm_t AS (
-SELECT k."g", t."ts" AS "ts", t."qty" AS "x"
+SELECT k."g", (strftime('%Y-%m-%d %H:%M:%S', CASE WHEN substr(t."ts", 20, 1) = '.' THEN substr(t."ts", 1, 19) || ltrim(substr(t."ts", 21), '0123456789') ELSE t."ts" END) || '.' || CASE WHEN substr(t."ts", 20, 1) = '.' THEN substr(substr(substr(t."ts", 21), 1, length(substr(t."ts", 21)) - length(ltrim(substr(t."ts", 21), '0123456789'))) || '000000000', 1, 9) ELSE '000000000' END) AS "ts", t."qty" AS "x"
 FROM __sdm_k k
 JOIN "facts" t
   ON t."account_id" = k."v"
- AND t."ts" <= k."hi"
- AND t."ts" > k."lo"
+ AND (strftime('%Y-%m-%d %H:%M:%S', CASE WHEN substr(t."ts", 20, 1) = '.' THEN substr(t."ts", 1, 19) || ltrim(substr(t."ts", 21), '0123456789') ELSE t."ts" END) || '.' || CASE WHEN substr(t."ts", 20, 1) = '.' THEN substr(substr(substr(t."ts", 21), 1, length(substr(t."ts", 21)) - length(ltrim(substr(t."ts", 21), '0123456789'))) || '000000000', 1, 9) ELSE '000000000' END) <= k."hi"
+ AND (strftime('%Y-%m-%d %H:%M:%S', CASE WHEN substr(t."ts", 20, 1) = '.' THEN substr(t."ts", 1, 19) || ltrim(substr(t."ts", 21), '0123456789') ELSE t."ts" END) || '.' || CASE WHEN substr(t."ts", 20, 1) = '.' THEN substr(substr(substr(t."ts", 21), 1, length(substr(t."ts", 21)) - length(ltrim(substr(t."ts", 21), '0123456789'))) || '000000000', 1, 9) ELSE '000000000' END) > k."lo"
 )
 SELECT s."b" AS "__kumo_batch__", s."g" AS "__sdm_group", CAST(COUNT(t."x") AS BIGINT) AS "__sdm_count", CAST(NULL AS BIGINT) AS "__sdm_high", CAST(NULL AS BIGINT) AS "__sdm_low", CAST(MIN(t."x") AS BIGINT) AS "__sdm_value"
 FROM __sdm_s s

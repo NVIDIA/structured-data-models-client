@@ -27,7 +27,7 @@ JOIN "accounts" t ON t."branch_id" = p."v"
 WHERE t."account_id" IS NOT NULL
 ),
 __sdm_s AS (
-SELECT s."batch" AS "b", x."g", substr(s."end", 1, 10) || ' ' || substr(s."end", 12, 8) AS "hi"
+SELECT s."batch" AS "b", x."g", (strftime('%Y-%m-%d %H:%M:%S', CASE WHEN substr(s."end", 20, 1) = '.' THEN substr(s."end", 1, 19) || ltrim(substr(s."end", 21), '0123456789') ELSE s."end" END) || '.' || CASE WHEN substr(s."end", 20, 1) = '.' THEN substr(substr(substr(s."end", 21), 1, length(substr(s."end", 21)) - length(ltrim(substr(s."end", 21), '0123456789'))) || '000000000', 1, 9) ELSE '000000000' END) AS "hi"
 FROM temp."__sdm_seeds_c05507be3cd7da5d__" s
 LEFT JOIN (SELECT DISTINCT "e", "g" FROM __sdm_g) x ON x."e" = s."key"
 ),
@@ -38,11 +38,11 @@ __sdm_k AS (
 SELECT w."g", w."v", x."hi" FROM __sdm_w1 w JOIN __sdm_b x ON x."g" = w."g"
 ),
 __sdm_t AS (
-SELECT k."g", t."ts" AS "ts", t."qty" AS "x"
+SELECT k."g", (strftime('%Y-%m-%d %H:%M:%S', CASE WHEN substr(t."ts", 20, 1) = '.' THEN substr(t."ts", 1, 19) || ltrim(substr(t."ts", 21), '0123456789') ELSE t."ts" END) || '.' || CASE WHEN substr(t."ts", 20, 1) = '.' THEN substr(substr(substr(t."ts", 21), 1, length(substr(t."ts", 21)) - length(ltrim(substr(t."ts", 21), '0123456789'))) || '000000000', 1, 9) ELSE '000000000' END) AS "ts", t."qty" AS "x"
 FROM __sdm_k k
 JOIN "facts" t
   ON t."account_id" = k."v"
- AND t."ts" <= k."hi"
+ AND (strftime('%Y-%m-%d %H:%M:%S', CASE WHEN substr(t."ts", 20, 1) = '.' THEN substr(t."ts", 1, 19) || ltrim(substr(t."ts", 21), '0123456789') ELSE t."ts" END) || '.' || CASE WHEN substr(t."ts", 20, 1) = '.' THEN substr(substr(substr(t."ts", 21), 1, length(substr(t."ts", 21)) - length(ltrim(substr(t."ts", 21), '0123456789'))) || '000000000', 1, 9) ELSE '000000000' END) <= k."hi"
 ),
 __sdm_ev AS (
 SELECT "g", "ts", 0 AS "kind", CAST(NULL AS BIGINT) AS "b", "x" FROM __sdm_t
