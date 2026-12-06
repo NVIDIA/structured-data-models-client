@@ -320,3 +320,42 @@ def test_wide_and_decimal_tuple_keys_survive_scoring(
         zip(selected, [0.0, 1.0], strict=True)
     )
     assert set(result.to_pandas().id.tolist()) == set(selected)
+
+
+def test_merge_preserves_composite_and_scalar_id_types(requests_mock):
+    data = budgets()
+    data['RowKey'] = range(len(data))
+    data['Wide'] = pd.Series([2**63 + i for i in data.RowKey], dtype='uint64')
+    data['Rate'] = [Decimal('0.001') * i for i in data.RowKey]
+    pair = (2**63 + 13, Decimal('0.013'))
+
+    def request(keys, entity, selected):
+        schema = Schema.from_data(
+            {'Budget': data}, primary_keys={'Budget': keys}
+        )
+        return PredictiveQuery(
+            f'PREDICT Budget.Target FOR EACH Budget.{entity}', schema
+        ).materialize(
+            indices=selected, model=KumoRelational(), num_context_samples=12
+        )
+
+    requests_mock.post('http://localhost/v1/predictions', json=answer)
+    with SDMClient('http://localhost') as client:
+        result = PredictionResult.merge(
+            [
+                client.predict(
+                    request(['Wide', 'Rate'], '(Wide, Rate)', [pair]),
+                    model=KumoRelational(),
+                ),
+                client.predict(
+                    request('RowKey', 'RowKey', [27]), model=KumoRelational()
+                ),
+            ]
+        )
+    for ids in (
+        [item.id for item in result.items],
+        result.to_pandas().id.tolist(),
+    ):
+        assert ids == [pair, 27]
+        assert type(ids[0]) is tuple and type(ids[0][0]) is int
+        assert type(ids[0][1]) is Decimal and type(ids[1]) is int

@@ -608,8 +608,26 @@ mod tests {
     }
 
     #[test]
-    fn temporal_ids_survive_typed_and_mixed_result_roundtrips() {
+    fn typed_ids_survive_homogeneous_and_mixed_result_roundtrips() {
+        use sdm_contract::{ColumnType, data::field};
         let ids = [
+            Entity::Tuple(
+                "i9223372036854775821\u{1f}d13e3".into(),
+                ColumnType::Struct {
+                    fields: vec![
+                        field("Wide", ColumnType::Uint64, false),
+                        field(
+                            "Rate",
+                            ColumnType::Decimal128 {
+                                precision: 6,
+                                scale: 3,
+                            },
+                            false,
+                        ),
+                    ],
+                },
+            ),
+            Entity::Integer(27),
             Entity::Temporal(sdm_contract::Scalar::Date32(-1)),
             Entity::Temporal(sdm_contract::Scalar::Timestamp {
                 unit: sdm_contract::types::Unit::Ns,
