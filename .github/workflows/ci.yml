@@ -1279,7 +1279,12 @@ jobs:
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.pql_runtime_only) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    needs: build
+    needs: [configuration, build]
+    services:
+      postgres: *postgres-service
+    env:
+      SDM_POSTGRES_TEST_DSN: postgresql://postgres:postgres@localhost:5432/sdm_test
+      SDM_REQUIRE_POSTGRES: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -1298,7 +1303,7 @@ jobs:
           VERSION=$(cat dist/VERSION)
           pip install --no-deps "$GITHUB_WORKSPACE"/dist/*.whl
           pip install --find-links "$GITHUB_WORKSPACE/dist" \
-            "structured-data-models-client[test,relational,sqlite,duckdb,snowflake,databricks-serving]==$VERSION"
+            "structured-data-models-client[test,relational,sqlite,duckdb,postgres,snowflake,databricks-serving]==$VERSION"
       - name: The installed distribution is what gets imported, and it is typed
         working-directory: /tmp
         run: |

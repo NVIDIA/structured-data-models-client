@@ -207,14 +207,20 @@ def test_a_decimal_sum_s_labels_are_the_reference_s(
 def test_labels_follow_authored_source_arithmetic(
     name: str, monkeypatch: Any
 ) -> None:
-    actual = _core_examples(_case(name), monkeypatch)
+    case = _case(name)
+    actual = _core_examples(case, monkeypatch)
     assert [row[1] for row in actual] == sorted(
         (row[1] for row in actual), reverse=True
     )
-    for start in range(0, len(actual), 8):
-        window = actual[start : start + 8]
+    eligible = set(range(8))
+    if name == 'base.multiclass':
+        scored = set(case['input']['materialize']['indices'])
+        eligible -= scored
+        assert not {row[0] for row in actual} & scored
+    for start in range(0, len(actual), len(eligible)):
+        window = actual[start : start + len(eligible)]
         assert len({row[1] for row in window}) == 1
-        assert {row[0] for row in window} == set(range(8))
+        assert {row[0] for row in window} == eligible
     if name == 'base.multiclass':
         expected = [
             (
@@ -222,7 +228,7 @@ def test_labels_follow_authored_source_arithmetic(
                 '2024-07-07T00:00:00.000000Z',
                 ['US', 'DE', 'IN'][entity % 3],
             )
-            for entity in range(8)
+            for entity in sorted(eligible)
         ]
     else:
         expected = []
