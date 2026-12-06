@@ -438,7 +438,13 @@ pub fn observe(input: SchemaObservation) -> Result<(ObservedSchema, Vec<CoreWarn
                 Some(Scalar::UInt64(duplicates)),
             )?;
             let schema = crate::held::held(&built.description, &BTreeSet::new(), &BTreeMap::new());
-            return Ok((ObservedSchema::Schema { schema, flags }, built.warnings));
+            return Ok((
+                ObservedSchema::Schema {
+                    schema: Box::new(schema),
+                    flags,
+                },
+                built.warnings,
+            ));
         }
     };
     Ok((result, vec![]))
