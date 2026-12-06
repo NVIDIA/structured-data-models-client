@@ -169,5 +169,6 @@ fn static_labels_preserve_source_entity_and_country() {
         // The authored orders end at day 79 * 7 from 2023-01-01.
         assert_eq!(example.anchor, "2024-07-07T00:00:00.000000Z");
     }
-    assert_eq!(entities, (0..8).collect());
+    // The fixture scores 0 and 1, whose column labels cannot be context.
+    assert_eq!(entities, (2..8).collect());
 }
