@@ -27,7 +27,7 @@ use arrow_array::{Array, ArrayRef, RecordBatch, UInt32Array};
 use arrow_schema::{Field, Schema, TimeUnit};
 use sdm_contract::data::{
     Bound, CompareOp, DataRequest, DerivedTimeColumn, DerivedTimeStep, Filter, FilterKind,
-    TimeReading,
+    TableKey, TimeReading,
 };
 use sdm_contract::ops::SourceDescription;
 use sdm_contract::types::{ColumnType, Unit};
@@ -38,6 +38,149 @@ use sdm_schema::derive::Derived;
 
 use super::{Times, named, one_batch, rows_of_table};
 use crate::run::{ArrowData, Asker, FetchResult, Reply, internal};
+
+fn unique_parent(path: &Derived, parent: &str, key: &str, repeats: u64) -> Result<(), CoreError> {
+    if repeats == 0 {
+        return Ok(());
+    }
+    let spelling = path
+        .steps
+        .iter()
+        .map(|s| s.link.as_str())
+        .chain(std::iter::once(path.read.as_str()))
+        .collect::<Vec<_>>()
+        .join(".");
+    let reason = format!(
+        "Linked time '{}.{spelling}' requires unique parent key '{parent}.{key}': {repeats} repeated values",
+        path.table
+    );
+    Err(CoreError::new(Sentence::SchemaRefinement, &reason)
+        .with_field("reason", Detail::text(&reason)))
+}
+
+/// A clock inferred after graph preparation still checks the original
+/// parent columns, before duplicate-key sanitization masked any rows.
+pub(super) fn validate_frame_paths(
+    asker: &Asker,
+    description: &SourceDescription,
+    frames: &super::frames::FrameGraph,
+) -> Result<(), CoreError> {
+    let mut seen = BTreeSet::new();
+    for path in description
+        .tables
+        .iter()
+        .filter_map(|table| sdm_schema::derive::derived(description, table))
+    {
+        for step in &path.steps {
+            if !seen.insert((step.parent.clone(), step.parent_column.clone())) {
+                continue;
+            }
+            let keys = frames.column(&step.parent, &step.parent_column)?;
+            // Match the raw-frame relationship validator's bound for the
+            // encoded keys and distinct-key tree before either is allocated.
+            let max_bytes = asker.memory().map_or(u64::MAX, |memory| memory.available);
+            let bytes = (keys.get_array_memory_size() as u64)
+                .saturating_mul(4)
+                .saturating_add((keys.len() as u64).saturating_mul(64));
+            if bytes > max_bytes {
+                return Err(CoreError::new(
+                    Sentence::NotYetMaterialize,
+                    "linked time validation exceeds its read limit",
+                )
+                .with_field("operation", Detail::text("materialize"))
+                .with_field("rule", Detail::text("linked_time_validation_limit"))
+                .with_field("limit", Detail::text("max_bytes"))
+                .with_field("most", Detail::Scalar(Scalar::UInt64(max_bytes))));
+            }
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                &step.parent_column,
+                keys.data_type().clone(),
+                true,
+            )]));
+            let rows = RecordBatch::try_new(schema.clone(), vec![keys])
+                .map_err(|_| internal("a linked time parent's raw key does not align"))?;
+            let counts = sdm_schema::keys::count_frame(
+                &schema,
+                &[rows],
+                std::slice::from_ref(&step.parent_column),
+            )?;
+            unique_parent(
+                &path,
+                &step.parent,
+                &step.parent_column,
+                counts.rows - counts.missing - counts.distinct,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Fresh counts are required even when ordinary schema key checks were disabled.
+pub(super) async fn validate_paths(
+    asker: &Asker,
+    description: &SourceDescription,
+) -> Result<(), CoreError> {
+    let paths: Vec<_> = description
+        .tables
+        .iter()
+        .filter_map(|table| sdm_schema::derive::derived(description, table))
+        .collect();
+    let mut parents = BTreeMap::new();
+    for path in &paths {
+        for step in &path.steps {
+            parents
+                .entry((step.parent.as_str(), step.parent_column.as_str()))
+                .or_insert(path);
+        }
+    }
+    if parents.is_empty() {
+        return Ok(());
+    }
+    let keys = parents
+        .keys()
+        .map(|(name, key)| {
+            let table = description
+                .tables
+                .iter()
+                .find(|t| t.name == *name)
+                .ok_or_else(|| internal("a linked time parent is absent"))?;
+            Ok(TableKey {
+                table: table.source.clone(),
+                columns: vec![(*key).to_owned()],
+                label: None,
+                unique: false,
+            })
+        })
+        .collect::<Result<Vec<_>, CoreError>>()?;
+    let reply = crate::describe::ask(asker, DataRequest::KeyCounts { keys }).await?;
+    let mut counts = sdm_schema::catalog::key_counts(&reply.batches)?;
+    counts.sort_by_key(|c| c.position);
+    if counts.len() != parents.len() {
+        return Err(internal(
+            "linked time key counts do not match the requested parents",
+        ));
+    }
+    for (position, (((parent, key), path), count)) in parents.into_iter().zip(counts).enumerate() {
+        if usize::try_from(count.position).ok() != Some(position)
+            || count.rows < 0
+            || count.distinct < 0
+            || count.missing < 0
+            || count.missing > count.rows
+            || count.distinct > count.rows - count.missing
+        {
+            return Err(internal(
+                "linked time key counts exceed their population or name another parent",
+            ));
+        }
+        unique_parent(
+            path,
+            parent,
+            key,
+            (count.rows - count.missing - count.distinct) as u64,
+        )?;
+    }
+    Ok(())
+}
 
 /// `rows`, the rows of `derived`'s table, with its hidden time column
 /// appended as the column it is read from holds it: the table's own, or
@@ -73,13 +216,17 @@ pub(crate) fn with_raw_time(
             .convert_columns(std::slice::from_ref(&asked))
             .map_err(|_| internal("keys could not be compared"))?;
         let mut row_of: BTreeMap<arrow_row::Row<'_>, u32> = BTreeMap::new();
+        let mut repeats = 0;
         for row in 0..keys.len() {
-            if keys.is_valid(row) {
-                row_of
-                    .entry(parent_rows.row(row))
-                    .or_insert(u32::try_from(row).unwrap_or(u32::MAX));
+            if keys.is_valid(row)
+                && row_of
+                    .insert(parent_rows.row(row), u32::try_from(row).unwrap_or(u32::MAX))
+                    .is_some()
+            {
+                repeats += 1;
             }
         }
+        unique_parent(derived, &step.parent, &step.parent_column, repeats)?;
         let indices = UInt32Array::from(
             (0..asked.len())
                 .map(|row| {
@@ -375,7 +522,55 @@ fn whole(received: &ColumnType) -> bool {
 /// numbers a source reads as a time of `graph`'s ([`operational`]) name no
 /// date, and are no time: how many such rows the table holding them has,
 /// of how many, and up to three of the numbers.
-pub(crate) async fn warn_unread(asker: &Asker, graph: &Graph) -> Result<(), CoreError> {
+pub(crate) async fn warn_unread(
+    asker: &Asker,
+    graph: &Graph,
+    source: bool,
+) -> Result<(), CoreError> {
+    if source {
+        for table in &graph.tables {
+            let Some(column) = table.time_column.as_ref() else {
+                continue;
+            };
+            let Some(path) =
+                sdm_contract::names::derived_time_written(column).filter(|p| p.contains('.'))
+            else {
+                continue;
+            };
+            // Count the fact relation, never its date dimension: many facts
+            // may refer to one missing date, including through several hops.
+            let unread = super::row_count(
+                &crate::describe::ask(
+                    asker,
+                    DataRequest::CountRows {
+                        table: table.source.clone(),
+                        filters: vec![Filter::IsNull {
+                            column: column.clone(),
+                        }],
+                    },
+                )
+                .await?,
+            )?;
+            if unread > 0 {
+                let rows = super::row_count(
+                    &crate::describe::ask(
+                        asker,
+                        DataRequest::CountRows {
+                            table: table.source.clone(),
+                            filters: vec![Filter::NotNull {
+                                column: column.clone(),
+                            }],
+                        },
+                    )
+                    .await?,
+                )?;
+                let rows = rows
+                    .checked_add(unread)
+                    .ok_or_else(|| internal("linked time row counts exceed their population"))?;
+                warn_missing(asker, &table.name, &path, unread, rows);
+            }
+        }
+    }
     for table in &graph.tables {
         let Some(time) = table.source.derived_time.as_deref() else {
             continue;
@@ -469,6 +664,22 @@ pub(crate) async fn warn_unread(asker: &Asker, graph: &Graph) -> Result<(), Core
     Ok(())
 }
 
+pub(super) fn warn_missing(asker: &Asker, table: &str, path: &str, unread: u64, rows: u64) {
+    if unread == 0 {
+        return;
+    }
+    asker.warn(
+        CoreWarning::new(
+            Sentence::LinkedTimeValuesMissing,
+            "linked times missing from source facts",
+        )
+        .with_field("table", Detail::text(table))
+        .with_field("column", Detail::text(path))
+        .with_field("unread", Detail::Scalar(Scalar::UInt64(unread)))
+        .with_field("rows", Detail::Scalar(Scalar::UInt64(rows))),
+    );
+}
+
 /// Each table of `derived` read as the run reads it from here on
 /// ([`DerivedTime`]): nothing is read until a request names its time, and
 /// then only the rows and columns that request asks, and the columns of
@@ -513,7 +724,14 @@ pub(crate) fn register(
             Arc::new(DerivedTime {
                 derived: one.clone(),
                 table: table.clone(),
-                times: times.reading(),
+                times: times.reading((!one.steps.is_empty()).then(|| {
+                    format!(
+                        "{}.{}",
+                        one.table,
+                        sdm_contract::names::derived_time_written(&one.column)
+                            .unwrap_or_else(|| one.column.clone())
+                    )
+                })),
                 up,
                 parents: Mutex::new(None),
                 raw,

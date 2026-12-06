@@ -936,6 +936,7 @@ sentences! {
     TimeColumnsRefusedBirthDate = "time_columns_refused_birth_date", W::TimeColumnsGuessed;
     ColumnsLeftOut = "columns_left_out", W::ColumnsLeftOut;
     TimeValuesUnread = "time_values_unread", W::TimeValuesUnread;
+    LinkedTimeValuesMissing = "linked_time_values_missing", W::TimeValuesUnread;
     DatesReadDayFirst = "dates_read_day_first", W::DatesReadDayFirst;
     BinaryTargetAsQuantity = "binary_target_as_quantity", W::BinaryTargetAsQuantity;
     KeyCandidatesTied = "key_candidates_tied", W::KeyCandidatesTied;

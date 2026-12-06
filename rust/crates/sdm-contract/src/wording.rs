@@ -719,6 +719,9 @@ pub fn template(sentence: Sentence) -> Template {
         S::TimeValuesUnread => said(
             r#"Could not parse {unread:,} of {rows:,} value(s) of time column '{column}' (for example {examples!T}); they were dropped as {advice:missing_time()}"#,
         ),
+        S::LinkedTimeValuesMissing => said(
+            r#"Linked time '{table}.{column}' is missing or invalid for {unread:,} of {rows:,} source row(s); those rows were dropped as {advice:missing_time()}"#,
+        ),
         S::DatesReadDayFirst => owned(
             r#"text in {table}.{column} was read as dates in {format} format, which puts the day first"#,
             Owner::HostDates,

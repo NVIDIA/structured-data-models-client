@@ -113,7 +113,7 @@ fn ran(seen: &Observed, stage: &str) -> Vec<String> {
 /// still read by the lookup.
 #[test]
 fn null_and_empty_reads_keep_their_window_order_and_projection() {
-    let cast = r#"CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(t."ts" AS TIMESTAMP) END"#;
+    let cast = r#"CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(t."ts" AS TIMESTAMP_NS) END"#;
     let mut checked = 0;
     for (case, seen) in observed() {
         if seen.answer.outcome().0 != "success" {

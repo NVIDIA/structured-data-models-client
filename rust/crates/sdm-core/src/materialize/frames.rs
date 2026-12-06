@@ -445,6 +445,17 @@ pub(crate) fn prepare(
                 .ok_or_else(|| internal("a time path's frame is absent"))
         })?;
         let read = times.read(asker, table, raw)?;
+        if !one.steps.is_empty() {
+            let path = sdm_contract::names::derived_time_written(&one.column)
+                .ok_or_else(|| internal("a linked time has no original path"))?;
+            super::derived::warn_missing(
+                asker,
+                &one.table,
+                &path,
+                super::named(&read, &one.column)?.null_count() as u64,
+                read.num_rows() as u64,
+            );
+        }
         tables.insert(one.table.clone(), read);
     }
     let identities = BTreeMap::new();

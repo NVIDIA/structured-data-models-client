@@ -374,7 +374,7 @@ fn has_rows_keeps_the_rows_referred_to_within_the_window_on_duckdb() {
 fn timestamp_filters_normalize_utc_and_sqlite_leaves_the_window_out() {
     let text = sql("duckdb", &scan(vec![has_rows(1, vec![])]));
     assert!(
-        text.contains("CASE WHEN typeof(\"placed\") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(\"placed\" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(\"placed\" AS TIMESTAMP) END >= TIMESTAMP '2025-01-01 00:00:00.000000'"),
+        text.contains("CASE WHEN typeof(\"placed\") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(\"placed\" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(\"placed\" AS TIMESTAMP_NS) END >= TIMESTAMP '2025-01-01 00:00:00.000000'"),
         "{text}"
     );
     // SQLite writes no time literal: the window is left out, and the

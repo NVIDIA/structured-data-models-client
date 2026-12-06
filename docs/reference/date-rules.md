@@ -21,6 +21,30 @@ Older pandas investigations remain in Git history at `0b3afe8fa:docs/design/date
 A string column is not automatically a timestamp merely because its values resemble dates.
 Timestamp inference and declared timestamp roles decide whether these conversions apply.
 
+## Time columns read through relationships
+
+`time_columns={'Sales': 'OrderDateKey.Date'}` reads each sale's time from
+the `Date` column of the parent reached by `OrderDateKey`. A longer path,
+such as `OrderDateKey.DateKey.Date`, follows each declared relationship in order.
+The Sales table does not need an inline timestamp.
+
+Every parent key on the path must be unique in the current source data,
+including when `check_keys=False` was used at schema creation. Repeated
+parent keys are refused with the path and parent key named; no parent row
+is chosen by ordering or by the earliest date.
+
+Missing links, unmatched keys, missing parent dates and invalid numeric
+`YYYYMMDD` dates leave a fact without a time. `TIME_VALUES_UNREAD` reports
+the affected source fact rows and total source rows for each path.
+Malformed linked date text is refused as `INVALID_REQUEST`, naming the
+fact's dotted time path and asking for explicitly parsed timestamps.
+
+Target windows exclude their lower endpoint and include their upper endpoint.
+Linked clocks use the same precision and UTC instants as inline clocks;
+history supplied to the model includes only rows at or before its anchor.
+SQL transports that store microsecond timestamps cannot recover nanoseconds
+discarded before the client reads them.
+
 ## The core's text formats
 
 ### Accepted shapes

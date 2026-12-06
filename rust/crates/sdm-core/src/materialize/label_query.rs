@@ -168,6 +168,7 @@ pub(crate) async fn extract(
     // every read of a source folds alike (`composite-keys.md`). A frame
     // graph's description was folded as the graph was prepared.
     if frames.is_none() {
+        super::derived::validate_paths(asker, &inputs.description).await?;
         let folded = sdm_schema::fold::operational(&inputs.description);
         asker.fold(crate::folding::Folds::new(
             &folded.folds,
@@ -307,7 +308,7 @@ pub(crate) async fn extract(
     times.frames = frames.clone();
     times.text_utc |= frames.is_some();
     super::derived::register(asker, &graph, &times, &derived_times)?;
-    super::derived::warn_unread(asker, &graph).await?;
+    super::derived::warn_unread(asker, &graph, frames.is_none()).await?;
     // The link the entity names, read through its member filter.
     if let Some(named) = &validated.link
         && let Some(masked) =

@@ -323,6 +323,46 @@ impl Held<'_> {
             .collect()
     }
 
+    /// Window comparisons retain sub-microsecond instants. Wide integers
+    /// avoid overflow when a coarser timestamp is scaled to nanoseconds.
+    fn times_ns(&self, field: &str, array: &ArrayRef) -> Result<Vec<Option<i128>>, CoreError> {
+        if matches!(
+            array.data_type(),
+            DataType::Timestamp(TimeUnit::Nanosecond, _)
+        ) {
+            return Ok(array
+                .as_primitive::<TimestampNanosecondType>()
+                .iter()
+                .map(|value| value.map(i128::from))
+                .collect());
+        }
+        let text = match array.data_type() {
+            DataType::Utf8 => Some(array.as_string::<i32>().iter().collect::<Vec<_>>()),
+            DataType::LargeUtf8 => Some(array.as_string::<i64>().iter().collect()),
+            _ => None,
+        };
+        if let (Some(text), Some(reading), Some(reader)) = (
+            text,
+            self.asker.capabilities()?.text_times,
+            self.asker.data().and_then(|data| data.text_reader()),
+        ) {
+            return reader
+                .column(&text, reading == sdm_contract::data::TextTimes::ClientRules)
+                .map_err(crate::materialize::text_unread)
+                .map(|values| {
+                    values
+                        .into_iter()
+                        .map(|value| value.map(|value| value.nanos()))
+                        .collect()
+                });
+        }
+        Ok(self
+            .times_us(field, array)?
+            .into_iter()
+            .map(|value| value.map(|value| i128::from(value) * 1_000))
+            .collect())
+    }
+
     /// Holds `batch`'s Arrow data against the byte limit.
     fn hold(&mut self, batch: &RecordBatch) -> Result<(), CoreError> {
         self.bytes = self
@@ -1019,7 +1059,7 @@ fn within(
     window: &Window,
     pairs: Vec<(u32, u32)>,
 ) -> Result<Vec<(u32, u32)>, CoreError> {
-    let times = held.times_us(
+    let times = held.times_ns(
         "window",
         scanned.batch.column(scanned.index(&window.column)?),
     )?;
@@ -1044,7 +1084,6 @@ fn within(
             let Some(time) = times[row as usize] else {
                 return false;
             };
-            let time = i128::from(time) * 1_000;
             bounds.iter().all(|(values, lower, inclusive)| {
                 let Some(bound) = values[seed as usize].map(i128::from) else {
                     return false;

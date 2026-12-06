@@ -411,7 +411,7 @@ impl SqlDialect for Duckdb {
     /// Zoned values compare at UTC; casting them directly uses the session zone.
     fn as_time(&self, value: &str) -> String {
         format!(
-            "CASE WHEN typeof({value}) = 'TIMESTAMP WITH TIME ZONE' THEN CAST({value} AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST({value} AS TIMESTAMP) END"
+            "CASE WHEN typeof({value}) = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST({value} AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST({value} AS TIMESTAMP_NS) END"
         )
     }
 

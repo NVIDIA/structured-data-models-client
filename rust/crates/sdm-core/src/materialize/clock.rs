@@ -73,6 +73,7 @@ impl FrameGraph {
         times: &Times,
         described: &SourceDescription,
     ) -> Result<(FrameGraph, SourceDescription), CoreError> {
+        super::derived::validate_frame_paths(asker, described, self)?;
         let (description, derived) = sdm_schema::derive::operational(described);
         let native = sdm_engine::graph::NativeGraph::new(&description)?;
         let graph = native.topology.clone();
@@ -83,7 +84,19 @@ impl FrameGraph {
                 .ok_or_else(|| internal("a timed table is not in the frame graph"))?;
             let rows = self.admitted(&one.table)?;
             let raw = super::derived::with_raw_time(one, &rows, &|name| self.admitted(name))?;
-            replaced.insert(one.table.clone(), times.read(asker, table, raw)?);
+            let read = times.read(asker, table, raw)?;
+            if !one.steps.is_empty() {
+                let path = sdm_contract::names::derived_time_written(&one.column)
+                    .ok_or_else(|| internal("a linked clock has no original path"))?;
+                super::derived::warn_missing(
+                    asker,
+                    &one.table,
+                    &path,
+                    super::named(&read, &one.column)?.null_count() as u64,
+                    read.num_rows() as u64,
+                );
+            }
+            replaced.insert(one.table.clone(), read);
         }
         let graph_of = self.with_tables_described(&graph, replaced, description.clone())?;
         Ok((graph_of, description))

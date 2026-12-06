@@ -1602,6 +1602,8 @@ pub(crate) struct Times {
     text: Option<TextTimes>,
     /// Native frame dates normalize offsets to UTC before sampling.
     text_utc: bool,
+    /// An explicit linked clock names malformed source text by its public path.
+    linked_path: Option<String>,
     /// Each windowed table's stored value, by the schema's name of the
     /// table: the text read, or none where its column held no text.
     stored: Mutex<BTreeMap<String, Option<String>>>,
@@ -1609,9 +1611,10 @@ pub(crate) struct Times {
 
 impl Times {
     fn text_error(&self, why: Unread, values: &[Option<&str>], column: &str) -> CoreError {
-        if !self.text_utc {
+        if !self.text_utc && self.linked_path.is_none() {
             return text_unread(why);
         }
+        let column = self.linked_path.as_deref().unwrap_or(column);
         let sentence = match why {
             Unread::Order => Sentence::FrameTimeOrder,
             Unread::Outside
@@ -1634,12 +1637,13 @@ impl Times {
 
     /// The same reading of times, of no frames and no stored values: what a
     /// derived time is read by ([`derived::DerivedTime`]).
-    pub(crate) fn reading(&self) -> Times {
+    pub(crate) fn reading(&self, linked_path: Option<String>) -> Times {
         Times {
             frames: None,
             reader: self.reader,
             text: self.text,
             text_utc: self.text_utc,
+            linked_path,
             stored: Mutex::new(BTreeMap::new()),
         }
     }
@@ -1652,6 +1656,7 @@ impl Times {
             reader,
             text,
             text_utc: text == Some(TextTimes::ClientRules),
+            linked_path: None,
             stored: Mutex::new(
                 memo.stored_times
                     .iter()
@@ -4009,6 +4014,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     let folds = if let Some(frames) = &frames {
         frames.folds().to_vec()
     } else {
+        derived::validate_paths(asker, &description).await?;
         let folded = sdm_schema::fold::operational(&description);
         asker.fold(crate::folding::Folds::new(
             &folded.folds,
@@ -4286,7 +4292,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     read_times.frames = frames.clone();
     read_times.text_utc |= frames.is_some();
     derived::register(asker, &graph, &read_times, &derived_times)?;
-    derived::warn_unread(asker, &graph).await?;
+    derived::warn_unread(asker, &graph, frames.is_none()).await?;
     // The link the entity names, read through its member filter: before
     // the tables of values, which read the same rows.
     if let Some(named) = &validated.link

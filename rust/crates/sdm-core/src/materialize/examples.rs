@@ -213,6 +213,7 @@ async fn run(
     // Each table whose time the run derives given its hidden time column,
     // held once times are read (below); a frame graph's has it already.
     let (description, derived_times) = if frames.is_none() {
+        super::derived::validate_paths(&asker, &description).await?;
         super::derived::operational(&asker, &description)?
     } else {
         (description, Vec::new())
@@ -265,7 +266,7 @@ async fn run(
     times.frames = frames.clone();
     times.text_utc |= frames.is_some();
     super::derived::register(&asker, &graph, &times, &derived_times)?;
-    super::derived::warn_unread(&asker, &graph).await?;
+    super::derived::warn_unread(&asker, &graph, frames.is_none()).await?;
     let bounded = graph
         .tables
         .iter()
