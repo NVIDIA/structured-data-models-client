@@ -139,11 +139,11 @@ fn each_time_column_is_normalized_to_utc_in_every_bound_and_order() {
         let cast = utc(&format!(r#"t."{time}""#));
         let materialized = ran(&seen, "materialize");
         let reads = |text: &str| materialized.iter().any(|sql| sql.contains(text));
+        let bounds = format!(
+            "CASE WHEN typeof(\"{time}\") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(\"{time}\" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(\"{time}\" AS TIMESTAMP) END"
+        );
         assert!(
-            reads(&format!(
-                r#"MIN({}) as min_date"#,
-                utc(&format!(r#""{time}""#))
-            )),
+            reads(&format!("MIN({bounds}) as min_date")),
             "{}: the range of times",
             case.id
         );
