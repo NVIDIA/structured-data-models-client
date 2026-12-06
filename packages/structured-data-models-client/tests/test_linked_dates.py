@@ -19,7 +19,7 @@ from customer_journeys import (
 )
 from generated_sources import InMemorySource, arrow, opened
 
-from sdm_client import PredictiveQuery, Relationship, Schema
+from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
 from sdm_client.errors import StructuredDataError
 
 QUERY = 'PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Customers.CustomerKey'
@@ -395,3 +395,83 @@ def test_a_fact_just_after_the_anchor_never_reaches_the_model(
         # Keys are remapped and wire timestamps are microseconds; retain a source feature.
         assert 180.0 in set(rows.SourceDateMarker)
         assert 181.0 not in set(rows.SourceDateMarker)
+
+
+@pytest.mark.parametrize(
+    'source,clock',
+    [
+        ('frames', 'current'),
+        ('duckdb', 'current'),
+        ('custom', 'current'),
+        ('partner', 'current'),
+        ('partial', 'current'),
+        ('partial', 'before_epoch'),
+        ('partial', 'zoned'),
+    ],
+)
+def test_neighbor_caps_keep_the_latest_nanosecond_for_inline_and_linked_clocks(
+    source, clock, tmp_path
+):
+    data, options = linked_data(2)
+    context_at = (
+        pd.Timestamp('1969-03-01') if clock == 'before_epoch' else ANCHOR
+    )
+    predict_at = context_at + pd.Timedelta(days=60)
+    data['Sales']['SourceDateMarker'] = data['Sales'].OrderDateKey.astype(float)
+    dates = data['Dates']
+    dates['Date'] = dates.Date.astype('datetime64[ns]') + (context_at - ANCHOR)
+    dates.loc[180, 'Date'] = predict_at - pd.Timedelta(nanoseconds=200)
+    dates.loc[181, 'Date'] = predict_at - pd.Timedelta(nanoseconds=100)
+    if clock == 'zoned':
+        dates['Date'] = dates.Date.dt.tz_localize('UTC').dt.tz_convert(
+            'America/Los_Angeles'
+        )
+    schedule = {
+        int(key): pd.Timestamp(dates.loc[key, 'Date']).value
+        for key in data['Sales'].OrderDateKey.unique()
+    }
+    requests = []
+    for linked in (False, True):
+        tables = {name: table.copy() for name, table in data.items()}
+        times = options['time_columns']
+        if not linked:
+            tables['Sales']['PurchasedAt'] = tables['Sales'].OrderDateKey.map(
+                dates.set_index('DateKey').Date
+            )
+            times = {'Sales': 'PurchasedAt'}
+        with described(
+            source, tables, {**options, 'time_columns': times}, tmp_path
+        ) as schema:
+            request = PredictiveQuery(QUERY, schema).materialize(
+                model=KumoRelational(),
+                indices=[0, 1],
+                anchor_time=predict_at,
+                context_anchor_time=context_at,
+                num_context_samples=48,
+                num_neighbors=[1],
+            )
+        requests.append(request)
+        for payload in request.payloads:
+            for part in ('context', 'predict'):
+                instances = frame(payload[part]['instance_table']).set_index(
+                    'instance_id'
+                )
+                rows = frame(payload[part]['related_tables']['Sales'])
+                assert len(rows) == len(instances)
+                assert rows.instance_id.is_unique
+                for row in rows.itertuples():
+                    anchor = pd.Timestamp(
+                        instances.loc[row.instance_id, '__kumo_anchor_time']
+                    ).value
+                    latest = max(
+                        (at, key)
+                        for key, at in schedule.items()
+                        if at <= anchor
+                    )[1]
+                    assert row.SourceDateMarker == latest
+            assert set(
+                frame(
+                    payload['predict']['related_tables']['Sales']
+                ).SourceDateMarker
+            ) == {181.0}
+    assert canonical(requests[0]) == canonical(requests[1])

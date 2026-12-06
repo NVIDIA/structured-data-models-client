@@ -1123,8 +1123,9 @@ fn first_per_seed(
     for term in terms {
         let column = scanned.batch.column(scanned.index(&term.column)?);
         let values = if term.as_timestamp {
-            let times = held.times_us("order", column)?;
-            let times: ArrayRef = Arc::new(TimestampMicrosecondArray::from(times));
+            // A wide internal sort key preserves nanoseconds and UTC instants;
+            // the projected source column keeps its original type and zone.
+            let times: ArrayRef = Arc::new(Decimal128Array::from(held.times_ns("order", column)?));
             taken(&times, &row_at)?
         } else {
             taken(&compared(column), &row_at)?
