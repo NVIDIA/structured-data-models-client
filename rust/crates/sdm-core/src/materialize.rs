@@ -3451,6 +3451,105 @@ pub(crate) enum Gathered {
     Done(OperationResult),
 }
 
+/// Validate one-row entity lookup identities before labels or overlap filtering.
+/// `start` leaves the already checked training prefix outside scoring diagnostics.
+fn checked_lookup(
+    entity: &Table,
+    key: &str,
+    looked_up: &RecordBatch,
+    requested: &ArrayRef,
+    start: usize,
+    field: &str,
+) -> Result<Vec<usize>, CoreError> {
+    let examples_total = start + requested.len();
+    let positions = batches(looked_up, examples_total)?;
+    // A key the source enforces unique is held by one row each: a
+    // dialect may leave its count out (`SEED_KEY_UNIQUE`), and any
+    // other count is read.
+    let unique = entity.column(key).is_some_and(|c| c.unique);
+    let matches = match looked_up.column_by_name(MATCHES_COLUMN) {
+        None if unique => None,
+        _ => Some(
+            named(looked_up, MATCHES_COLUMN)?
+                .as_primitive_opt::<Int64Type>()
+                .ok_or_else(|| {
+                    crate::run::schema_mismatch("expected", Some(MATCHES_COLUMN), "not int64")
+                })?,
+        ),
+    };
+    // Each requested entity that more than one row holds, in the order
+    // the caller gave them, each value once, as the reference names
+    // them (`_refuse_an_id_scored_twice`): the table, its key and the
+    // values, values of the caller's own call.
+    let mut repeated: Vec<usize> = positions
+        .iter()
+        .enumerate()
+        .filter(|&(row, &at)| at >= start && matches.is_some_and(|m| m.value(row) > 1))
+        .map(|(_, &at)| at)
+        .collect();
+    if !repeated.is_empty() {
+        repeated.sort_unstable();
+        repeated.dedup();
+        let mut keys: Vec<Scalar> = Vec::with_capacity(repeated.len());
+        for at in repeated {
+            let value = sdm_engine::keys::named(requested.as_ref(), at - start);
+            if !keys.contains(&value) {
+                keys.push(value);
+            }
+        }
+        // Said of the first five, and how many more, as the reference
+        // says them (`_refuse_an_id_scored_twice`).
+        let (sentence, more) = match keys.len() {
+            1 => (Sentence::HeldBySeveralRowsOne, 0),
+            2..=5 => (Sentence::HeldBySeveralRows, 0),
+            n => (Sentence::HeldBySeveralRowsMany, n - 5),
+        };
+        let mut refused = invalid(
+            sentence,
+            "an entity to predict for is held by more than one row, so which is meant \
+                 would be a guess",
+            field,
+        );
+        if more > 0 {
+            refused = refused
+                .with_field("shown", Detail::List(keys[..5].to_vec()))
+                .with_field("more", count(more));
+        }
+        return Err(refused
+            .with_field("reason", Detail::text("held_by_several_rows"))
+            .with_field("table", Detail::text(&entity.name))
+            .with_field("key", Detail::text(key))
+            .with_field("keys", Detail::List(keys)));
+    }
+    let found: BTreeSet<usize> = positions
+        .iter()
+        .enumerate()
+        .filter_map(|(row, &at)| {
+            matches
+                .is_none_or(|counts| counts.value(row) > 0)
+                .then_some(at)
+        })
+        .collect();
+    if found.len() != examples_total {
+        // The table and the keys not found, in the order the caller gave
+        // them: values of the caller's own call, which a refusal may name
+        // (narrowing ), as the reference names them.
+        let keys = (start..examples_total)
+            .filter(|at| !found.contains(at))
+            .map(|at| sdm_engine::keys::named(requested.as_ref(), at - start))
+            .collect();
+        return Err(invalid(
+            Sentence::NotInTable,
+            "an entity to predict for is not in the entity table",
+            field,
+        )
+        .with_field("reason", Detail::text("not_in_table"))
+        .with_field("table", Detail::text(&entity.name))
+        .with_field("keys", Detail::List(keys)));
+    }
+    Ok(positions)
+}
+
 /// Admit both scored keys and explicitly selected context keys by the same type rules.
 fn typed_indices(
     indices: &ArrayRef,
@@ -4551,6 +4650,21 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
                         .with_field("context_rows", count(0)),
                 );
             }
+            let nan = nan_rows(&indices);
+            let missing: Vec<_> = (0..indices.len())
+                .filter(|&row| indices.is_null(row) || nan.contains(&row))
+                .map(|row| sdm_engine::keys::named(indices.as_ref(), row))
+                .collect();
+            if !missing.is_empty() {
+                return Err(invalid(
+                    Sentence::NotInTable,
+                    "a context entity has no key",
+                    "context_indices",
+                )
+                .with_field("reason", Detail::text("not_in_table"))
+                .with_field("table", Detail::text(&entity.name))
+                .with_field("keys", Detail::List(missing)));
+            }
             if !validation.composite_parts.is_empty() {
                 return composite::indices(
                     &indices,
@@ -4598,49 +4712,64 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // The time is the host's, told with its replies.
     let drawing_since = asker.elapsed();
     let mut answering: usize;
+    let mut selected_context: Option<RecordBatch> = None;
     let (kept, entity_key, indices, examples, labelled, labelled_rows, report) = loop {
         // Seeds are optional. An unseeded provider warns only of a seed the
         // caller named, above, not of the default one.
         let (sampled, row_anchors) = if let Some(context) = &context_indices {
-            // Look up the caller's allowed population before the existing example
-            // sampler runs. Filtering a full-table sample can underfill a small set.
-            let rows = if let Some(frames) = &frames {
-                frames.lookup(entity, context, &columns)?
-            } else if let Some(built) = value_entity {
-                built.draw(
-                    &columns,
-                    &filters,
-                    usize::MAX,
-                    seed.to_u128()
-                        .ok_or_else(|| internal("a values seed exceeds u128"))?,
-                )?
+            // Read and validate the allowed population once. Temporal retries
+            // revisit its anchors without re-reading the same entity rows.
+            let selected = if let Some(rows) = &selected_context {
+                rows.clone()
             } else {
-                read_times.read(
-                    asker,
-                    entity,
-                    one_batch(
-                        &ask(
-                            asker,
-                            sample::by_pkey(
-                                entity,
-                                columns.clone(),
-                                key_set(asker, sample::seeds(context.clone(), vec![])?)?,
-                                true,
-                            )?,
-                        )
-                        .await?,
-                    )?,
-                )?
+                let rows = if let Some(frames) = &frames {
+                    frames.lookup(entity, context, &columns).map_err(|error| {
+                        error.with_field("field", Detail::text("context_indices"))
+                    })?
+                } else if let Some(built) = value_entity {
+                    built.absent(context).map_err(|error| {
+                        error.with_field("field", Detail::text("context_indices"))
+                    })?;
+                    built.draw(
+                        &columns,
+                        &filters,
+                        usize::MAX,
+                        seed.to_u128()
+                            .ok_or_else(|| internal("a values seed exceeds u128"))?,
+                    )?
+                } else {
+                    let rows = read_times.read(
+                        asker,
+                        entity,
+                        one_batch(
+                            &ask(
+                                asker,
+                                sample::by_pkey(
+                                    entity,
+                                    columns.clone(),
+                                    key_set(asker, sample::seeds(context.clone(), vec![])?)?,
+                                    true,
+                                )?,
+                            )
+                            .await?,
+                        )?,
+                    )?;
+                    checked_lookup(entity, &key, &rows, context, 0, "context_indices")?;
+                    rows
+                };
+                // Enforce membership even when a provider over-returns rows.
+                let allowed = allowed_context.as_ref().expect("context keys are admitted");
+                let keys = crate::subgraph::key_values(entity, &key, named(&rows, &key)?)?;
+                let selected: Vec<_> = keys
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(row, key)| allowed.contains(key).then_some(row))
+                    .collect();
+                let selected = take_batch(&rows, &selected)?;
+                selected_context = Some(selected.clone());
+                selected
             };
-            // Required even for a provider that over-returns its lookup rows.
-            let allowed = allowed_context.as_ref().expect("context keys are admitted");
-            let keys = crate::subgraph::key_values(entity, &key, named(&rows, &key)?)?;
-            let selected: Vec<_> = keys
-                .iter()
-                .enumerate()
-                .filter_map(|(row, key)| allowed.contains(key).then_some(row))
-                .collect();
-            (take_batch(&rows, &selected)?, None)
+            (selected, None)
         } else if let Some(built) = value_entity {
             let seed = seed
                 .to_u128()
@@ -4884,7 +5013,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
 
         let mut labelled = label_examples(&asked, &labelling, fetched, &examples, &nan_key)?;
         answering = 0;
-        if span.is_none() {
+        {
             let scored: BTreeSet<_> = crate::subgraph::key_values(entity, &key, &indices)?
                 .into_iter()
                 .collect();
@@ -4892,7 +5021,9 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             let mut keep = Vec::new();
             for (row, has_label) in labelled.mask.iter_mut().enumerate() {
                 if *has_label {
-                    let eligible = !scored.contains(&keys[examples.index[row]]);
+                    let answers_scored = scored.contains(&keys[examples.index[row]])
+                        && (span.is_none() || examples.anchors[row] == anchor);
+                    let eligible = !answers_scored;
                     keep.push(eligible);
                     *has_label = eligible;
                     answering += usize::from(!eligible);
@@ -4908,7 +5039,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         draws += 1;
         last_drawn = sampled.num_rows();
         drawn_rows = drawn_rows.saturating_add(sampled.num_rows() as u64);
-        let next = if context_indices.is_some() {
+        let next = if context_indices.is_some() && span.is_none() {
             Err(if labelled_rows.len() >= wanted_examples {
                 ContextStop::Full
             } else {
@@ -4917,7 +5048,11 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         } else {
             next_draw(
                 draw_size,
-                sampled.num_rows(),
+                if context_indices.is_some() {
+                    examples.index.len()
+                } else {
+                    sampled.num_rows()
+                },
                 labelled_rows.len(),
                 wanted_examples,
                 drawn_rows,
@@ -5343,7 +5478,6 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     for start in (0..num_test).step_by(per_call) {
         let scored = indices.slice(start, per_call.min(num_test - start));
         let num_test = scored.len();
-        let examples_total = num_train + num_test;
         let all_keys = arrow_select::concat::concat(&[train_keys.as_ref(), scored.as_ref()])
             .map_err(|_| internal("the examples' keys do not concatenate"))?;
         anchors.truncate(train_anchors);
@@ -5370,83 +5504,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
                 )?,
             )?
         };
-        let positions = batches(&looked_up, examples_total)?;
-        // A key the source enforces unique is held by one row each: a
-        // dialect may leave its count out (`SEED_KEY_UNIQUE`), and any
-        // other count is read.
-        let unique = entity.column(&key).is_some_and(|c| c.unique);
-        let matches = match looked_up.column_by_name(MATCHES_COLUMN) {
-            None if unique => None,
-            _ => Some(
-                named(&looked_up, MATCHES_COLUMN)?
-                    .as_primitive_opt::<Int64Type>()
-                    .ok_or_else(|| {
-                        crate::run::schema_mismatch("expected", Some(MATCHES_COLUMN), "not int64")
-                    })?,
-            ),
-        };
-        // Each entity to score that more than one row holds, in the order
-        // the caller gave them, each value once, as the reference names
-        // them (`_refuse_an_id_scored_twice`): the table, its key and the
-        // values, values of the caller's own call.
-        let mut repeated: Vec<usize> = positions
-            .iter()
-            .enumerate()
-            .filter(|&(row, &at)| at >= num_train && matches.is_some_and(|m| m.value(row) > 1))
-            .map(|(_, &at)| at)
-            .collect();
-        if !repeated.is_empty() {
-            repeated.sort_unstable();
-            repeated.dedup();
-            let mut keys: Vec<Scalar> = Vec::with_capacity(repeated.len());
-            for at in repeated {
-                let value = sdm_engine::keys::named(scored.as_ref(), at - num_train);
-                if !keys.contains(&value) {
-                    keys.push(value);
-                }
-            }
-            // Said of the first five, and how many more, as the reference
-            // says them (`_refuse_an_id_scored_twice`).
-            let (sentence, more) = match keys.len() {
-                1 => (Sentence::HeldBySeveralRowsOne, 0),
-                2..=5 => (Sentence::HeldBySeveralRows, 0),
-                n => (Sentence::HeldBySeveralRowsMany, n - 5),
-            };
-            let mut refused = invalid(
-                sentence,
-                "an entity to predict for is held by more than one row, so which is meant \
-                 would be a guess",
-                "indices",
-            );
-            if more > 0 {
-                refused = refused
-                    .with_field("shown", Detail::List(keys[..5].to_vec()))
-                    .with_field("more", count(more));
-            }
-            return Err(refused
-                .with_field("reason", Detail::text("held_by_several_rows"))
-                .with_field("table", Detail::text(&entity.name))
-                .with_field("key", Detail::text(&key))
-                .with_field("keys", Detail::List(keys)));
-        }
-        if positions.len() != examples_total {
-            // The table and the keys not found, in the order the caller gave
-            // them: values of the caller's own call, which a refusal may name
-            // (narrowing ), as the reference names them.
-            let found: BTreeSet<usize> = positions.iter().copied().collect();
-            let keys = (num_train..examples_total)
-                .filter(|at| !found.contains(at))
-                .map(|at| sdm_engine::keys::named(scored.as_ref(), at - num_train))
-                .collect();
-            return Err(invalid(
-                Sentence::NotInTable,
-                "an entity to predict for is not in the entity table",
-                "indices",
-            )
-            .with_field("reason", Detail::text("not_in_table"))
-            .with_field("table", Detail::text(&entity.name))
-            .with_field("keys", Detail::List(keys)));
-        }
+        let positions = checked_lookup(entity, &key, &looked_up, &scored, num_train, "indices")?;
         let mut order: Vec<usize> = (0..positions.len()).collect();
         order.sort_by_key(|&row| positions[row]);
         let entity_rows = take_batch(&looked_up, &order)?;

@@ -16,6 +16,7 @@ from sdm_client import (
     KumoRelational,
     KumoTabular,
     PredictiveQuery,
+    Relationship,
     Schema,
     SDMClient,
 )
@@ -327,8 +328,10 @@ def test_selected_customer_context_predicts_each_requested_id(source, tmp_path):
 
 
 @pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
+@pytest.mark.parametrize('same_anchor', [False, True])
+@pytest.mark.parametrize('rows_per_call', [1, 2])
 def test_selected_temporal_context_keeps_scored_entities_past_windows(
-    source, tmp_path
+    source, same_anchor, rows_per_call, tmp_path
 ):
     from customer_journeys import ANCHOR, PREDICT_AT, SUM, purchases
     from customer_journeys import described as described_purchases
@@ -340,13 +343,128 @@ def test_selected_temporal_context_keeps_scored_entities_past_windows(
             indices=[19, 20],
             context_indices=[19, 20, 21],
             model=KumoRelational(),
-            anchor_time=PREDICT_AT,
+            anchor_time=ANCHOR if same_anchor else PREDICT_AT,
             context_anchor_time=ANCHOR,
             num_context_samples=48,
+            rows_per_call=rows_per_call,
         )
-    context = frame(request.payloads[0]['context']['instance_table'])
-    assert set(context.__kumo_entity_ref_0) == {19, 20, 21}
-    assert (
-        pd.to_datetime(context.__kumo_anchor_time, utc=True)
-        <= ANCHOR.tz_localize('UTC')
-    ).all()
+    for payload in request.payloads:
+        context = frame(payload['context']['instance_table'])
+        at = pd.to_datetime(context.__kumo_anchor_time, utc=True)
+        assert set(context.__kumo_entity_ref_0) == {19, 20, 21}
+        assert (at <= ANCHOR.tz_localize('UTC')).all()
+        if same_anchor:
+            same = context[at == ANCHOR.tz_localize('UTC')]
+            assert set(same.__kumo_entity_ref_0) == {21}
+            past = context[at < ANCHOR.tz_localize('UTC')]
+            assert {19, 20} <= set(past.__kumo_entity_ref_0)
+
+
+@pytest.mark.parametrize('source', SOURCES)
+@pytest.mark.parametrize(
+    'case', ['missing', 'null', 'duplicate_source', 'repeated_selection']
+)
+def test_explicit_context_ids_are_resolved_before_example_filtering(
+    source, case, tmp_path
+):
+    data = customers()
+    if case == 'duplicate_source':
+        data = pd.concat(
+            [data, data.iloc[[76]].assign(Segment='Diamond')], ignore_index=True
+        )
+    selected = {
+        'missing': [80, 82, 99999, 76, 77],
+        'null': [80, 82, 76, None, 77],
+        'duplicate_source': [76, 77],
+        'repeated_selection': [76, 76, 77],
+    }[case]
+    with described(source, tmp_path, data) as schema:
+        query = PredictiveQuery(QUERY, schema)
+        if case == 'repeated_selection' or (
+            case == 'duplicate_source' and source == 'frames'
+        ):
+            request = query.materialize(
+                indices=SCORED, context_indices=selected, model=KumoRelational()
+            )
+            context = frame(request.payloads[0]['context']['instance_table'])
+            assert dict(
+                zip(context.__kumo_entity_ref_0, context.TARGET, strict=True)
+            ) == {
+                76: 'Gold',
+                77: 'Silver',
+            }
+        else:
+            with pytest.raises(StructuredDataError) as caught:
+                query.materialize(
+                    indices=SCORED,
+                    context_indices=selected,
+                    model=KumoRelational(),
+                )
+            assert caught.value.code == 'INVALID_REQUEST'
+            assert caught.value.details.get('field') == 'context_indices'
+            assert caught.value.details.get('reason') == (
+                'held_by_several_rows'
+                if case == 'duplicate_source'
+                else 'not_in_table'
+            )
+
+
+@pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
+def test_explicit_temporal_context_retries_untried_earlier_anchors(
+    source, tmp_path
+):
+    n = 1200
+    tables = {
+        'Users': pd.DataFrame({'UserKey': range(n), 'Value': range(n)}),
+        'Events': pd.DataFrame(
+            {
+                'EventKey': range(n + 1),
+                'UserKey': list(range(n)) + [0],
+                'Amount': [13.0] * (n + 1),
+                'At': pd.to_datetime(['2024-03-20'] * n + ['2024-02-01']),
+            }
+        ),
+    }
+    connection = (
+        nullcontext(
+            PartialPartnerSource(
+                {name: arrow(data) for name, data in tables.items()}
+            )
+        )
+        if source == 'partial'
+        else opened(source, tables, tmp_path)
+    )
+    with connection as db:
+        options = dict(
+            primary_keys={'Users': 'UserKey', 'Events': 'EventKey'},
+            time_columns={'Events': 'At'},
+            relationships=[
+                Relationship('Events', 'UserKey', 'Users', 'UserKey')
+            ],
+        )
+        schema = (
+            Schema.from_data(tables, **options)
+            if db is None
+            else Schema.from_source(db, **options)
+        )
+        query = PredictiveQuery(
+            'PREDICT AVG(Events.Amount, 0, 30, days) FOR EACH Users.UserKey',
+            schema,
+        )
+        kwargs = dict(
+            indices=[14],
+            context_anchor_time=pd.Timestamp('2024-04-05'),
+            anchor_time=pd.Timestamp('2024-06-01'),
+            num_context_samples=4,
+            max_pq_iterations=1,
+            model=KumoRelational(),
+        )
+        for allowed in [None, list(range(n))]:
+            request = query.materialize(context_indices=allowed, **kwargs)
+            context = frame(request.payloads[0]['context']['instance_table'])
+            assert len(context) == 4
+            assert context.TARGET.tolist() == [13.0] * 4
+            assert (
+                pd.to_datetime(context.__kumo_anchor_time, utc=True)
+                < pd.Timestamp('2024-04-05', tz='UTC')
+            ).all()
