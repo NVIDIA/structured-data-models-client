@@ -3922,14 +3922,17 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // the labels read as any other key; a source's rows are read with the
     // key's columns and folded alike (`composite-keys.md`).
     // A frame graph's description was folded as the graph was prepared.
-    if frames.is_none() {
+    let folds = if let Some(frames) = &frames {
+        frames.folds().to_vec()
+    } else {
         let folded = sdm_schema::fold::operational(&description);
         asker.fold(crate::folding::Folds::new(
             &folded.folds,
             &folded.description,
         ));
         description = folded.description;
-    }
+        folded.folds
+    };
     // Each table whose time the run derives given its hidden time column,
     // computed and held once the run reads times (below); a frame graph's
     // tables were given it as the graph was prepared.
@@ -3966,13 +3969,9 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         model: None,
         capabilities: Default::default(),
     });
-    let validation = crate::pql::resolve(
-        &query,
-        &sdm_schema::graph::from_description(&description)?,
-        &profile,
-        &facts,
-        &*zones,
-    )?;
+    let mut query_schema = sdm_schema::graph::from_description(&description)?;
+    query_schema.folds = folds.clone();
+    let validation = crate::pql::resolve(&query, &query_schema, &profile, &facts, &*zones)?;
     // Literal warnings belong to validate_query: a public call validates its query
     // before it materializes it (`PredictiveQuery._resolve`), so this run,
     // which reads the same literals, does not give it again.
@@ -5107,6 +5106,15 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         let held = held_by(&plan, &entity.name, &column)?;
         if !excluded.contains(&held) {
             excluded.push(held);
+        }
+    }
+    for fold in &folds {
+        if excluded
+            .iter()
+            .any(|(table, column)| *table == fold.table && fold.parts.contains(column))
+            && !excluded.contains(&(fold.table.clone(), fold.column.clone()))
+        {
+            excluded.push((fold.table.clone(), fold.column.clone()));
         }
     }
     // Remove the answer's links before either direction of the graph is sampled.

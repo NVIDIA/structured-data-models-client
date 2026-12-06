@@ -305,6 +305,29 @@ fn resolve_here(
         return Ok(Validation::refused(refused, warnings));
     }
     let permits = permits(&profile.capabilities);
+    if matches!(profile.mode, Mode::Inference)
+        && !permits.key_references
+        && let Some(column) = ast::column_name(&parsed.query.target_ast)
+        && schema.folds.iter().any(|fold| {
+            fold.table == column.table_name
+                && fold.parts.contains(&column.col_name)
+                && schema.table(&fold.table).and_then(|t| t.single_key()) == Some(&fold.column)
+        })
+    {
+        return Ok(Validation::refused(
+            vec![PqlDiagnostic {
+                code: parser::codes::MODEL_NO_KEY_COLUMN_REFERENCE.into(),
+                message: format!(
+                    "Cannot predict {}.{} because it is part of that table's primary key and the ID would reveal the answer.",
+                    column.table_name, column.col_name
+                ),
+                severity: Severity::Error,
+                span: None,
+                remedy: None,
+            }],
+            warnings,
+        ));
+    }
     let definition = schema_definition(schema).map_err(halted)?;
     // What the entity names, and the tables of a column's values joined
     // into the schema, worked out once before the query is resolved.
@@ -320,7 +343,7 @@ fn resolve_here(
         }) {
             return Ok(Validation::refused(
                 vec![PqlDiagnostic {
-                    code: "ENTITY_NOT_PRIMARY_KEY".into(),
+                    code: parser::codes::SCHEMA_ENTITY_NOT_PRIMARY_KEY.into(),
                     message: format!(
                         "The tuple for {} must contain its complete primary key in declared order.",
                         entity.table_name

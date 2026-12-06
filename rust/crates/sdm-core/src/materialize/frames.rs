@@ -17,6 +17,7 @@ struct Owner {
     graph: Graph,
     types: sdm_schema::assemble::HostTypes,
     identity_types: BTreeMap<(String, String), DataType>,
+    folds: Vec<sdm_contract::graph::FoldedKey>,
     /// The continuing neighbor stream, shared with the graphs a request
     /// adds tables of values to ([`FrameGraph::with_tables`]).
     neighbors: Arc<Mutex<Mt19937>>,
@@ -114,6 +115,7 @@ impl FrameGraph {
             graph: graph.clone(),
             types: self.0.types.clone(),
             identity_types: self.0.identity_types.clone(),
+            folds: self.0.folds.clone(),
             neighbors: Arc::clone(&self.0.neighbors),
             busy: AtomicBool::new(false),
         })))
@@ -128,6 +130,9 @@ impl FrameGraph {
     }
     pub(super) fn description(&self) -> SourceDescription {
         self.0.description.clone()
+    }
+    pub(super) fn folds(&self) -> &[sdm_contract::graph::FoldedKey] {
+        &self.0.folds
     }
     pub(super) fn graph(&self) -> Graph {
         self.0.graph.clone()
@@ -468,6 +473,7 @@ pub(crate) fn prepare(
         graph,
         types: read.types,
         identity_types,
+        folds: folded.folds,
         neighbors: Arc::new(Mutex::new(Mt19937::seeded(123))),
         busy: AtomicBool::new(false),
     }));

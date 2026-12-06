@@ -139,3 +139,88 @@ def test_category_target_without_known_context_is_refused(source, tmp_path):
         'label' in str(caught.value).lower()
         or 'context' in str(caught.value).lower()
     )
+
+
+@pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
+@pytest.mark.parametrize('category', ['CategoryKey', 'CategoryKey' * 20])
+def test_category_target_removes_combined_links(source, category, tmp_path):
+    tables = {
+        'Products': pd.DataFrame(
+            {
+                'ProductKey': range(60),
+                category: [i % 3 for i in range(60)],
+                'Region': [i % 2 for i in range(60)],
+                'Price': range(100, 160),
+            }
+        ),
+        'Categories': pd.DataFrame(
+            {
+                category: [i % 3 for i in range(6)],
+                'Region': [i % 2 for i in range(6)],
+                'Name': [str(i) for i in range(6)],
+            }
+        ),
+    }
+    connection = (
+        nullcontext(
+            PartialPartnerSource({n: arrow(t) for n, t in tables.items()})
+        )
+        if source == 'partial'
+        else opened(source, tables, tmp_path)
+    )
+    with connection as db:
+        options = dict(
+            primary_keys={
+                'Products': 'ProductKey',
+                'Categories': [category, 'Region'],
+            },
+            relationships=[
+                Relationship('Products', category, 'Categories', category)
+            ],
+        )
+        schema = (
+            Schema.from_data(tables, **options)
+            if db is None
+            else Schema.from_source(db, **options)
+        )
+        request = PredictiveQuery(
+            f'PREDICT Products.{category} FOR EACH Products.ProductKey', schema
+        ).materialize(
+            indices=[3, 11], model=KumoRelational(), num_context_samples=8
+        )
+        payload = request.payloads[0]
+        for half in ('context', 'predict'):
+            related = payload[half]['related_tables']
+            assert set(related['Products']['columns']) == {
+                'ProductKey',
+                'Region',
+                'Price',
+                'instance_id',
+            }
+            assert 'Categories' not in related
+        assert not any(
+            link.get('source_table') == 'Products'
+            and link.get('target_table') == 'Categories'
+            for link in payload['schema']['relationships']
+        )
+
+
+def test_a_primary_key_component_cannot_be_its_own_answer():
+    products = pd.DataFrame(
+        {
+            'ProductKey': range(30),
+            'CategoryKey': [i % 3 for i in range(30)],
+            'Price': range(30),
+        }
+    )
+    schema = Schema.from_data(
+        {'Products': products},
+        primary_keys={'Products': ['ProductKey', 'CategoryKey']},
+    )
+    with pytest.raises(StructuredDataError, match='primary key|primary-key'):
+        PredictiveQuery(
+            'PREDICT Products.CategoryKey FOR EACH Products.(ProductKey, CategoryKey)',
+            schema,
+        ).materialize(
+            indices=[(3, 0)], model=KumoRelational(), num_context_samples=8
+        )
