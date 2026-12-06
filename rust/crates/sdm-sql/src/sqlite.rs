@@ -266,7 +266,9 @@ impl SqlDialect for Sqlite {
             // Every optional request is rendered: none falls back.
             fallback_text_order: None,
             fallback: None,
-            compares_stored_times: false,
+            // SQLite's text clock is parsed by the common reader before
+            // source windows can silently discard unreadable values.
+            compares_stored_times: true,
             // The seeded draw hashes an integer key ([`draw_order`]).
             samples_by_key_dtype: true,
             database: None,

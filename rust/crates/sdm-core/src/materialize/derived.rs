@@ -37,7 +37,7 @@ use sdm_engine::time::Instant;
 use sdm_schema::derive::Derived;
 
 use super::{Times, named, one_batch, rows_of_table};
-use crate::run::{ArrowData, Asker, FetchResult, Reply, internal};
+use crate::run::{ArrowData, Asker, Budget, FetchResult, Reply, internal};
 
 fn unique_parent(path: &Derived, parent: &str, key: &str, repeats: u64) -> Result<(), CoreError> {
     if repeats == 0 {
@@ -416,7 +416,41 @@ pub(crate) fn operational(
     asker: &Asker,
     description: &SourceDescription,
 ) -> Result<(SourceDescription, Vec<Derived>), CoreError> {
-    let (mut run, derived) = sdm_schema::derive::operational(description);
+    let (mut run, mut derived) = sdm_schema::derive::operational(description);
+    // Stored text does not order as the instants it names. Keep its original
+    // column (especially when it is a key), and derive a separate clock with
+    // the common reader before any bounds, window or ordering can discard it.
+    if asker.compares_stored_times() {
+        for table in &mut run.tables {
+            let Some(time) = table.time_column.clone() else {
+                continue;
+            };
+            let Some(column) = table.columns.iter().find(|column| column.name == time) else {
+                continue;
+            };
+            if !matches!(column.received, ColumnType::Utf8 | ColumnType::LargeUtf8) {
+                continue;
+            }
+            let mut clock = column.clone();
+            clock.name = sdm_contract::names::derived_time(&time);
+            clock.received = ColumnType::Timestamp {
+                unit: Unit::Ns,
+                zone: None,
+            };
+            clock.dtype = sdm_contract::ops::Dtype::Time;
+            clock.declared_type = None;
+            clock.catalog = None;
+            clock.unique = false;
+            table.time_column = Some(clock.name.clone());
+            derived.push(Derived {
+                table: table.name.clone(),
+                column: clock.name.clone(),
+                steps: Vec::new(),
+                read: time,
+            });
+            table.columns.push(clock);
+        }
+    }
     if !asker.capabilities()?.derived_times {
         return Ok((run, derived));
     }
@@ -744,8 +778,13 @@ pub(crate) fn register(
 
 /// The answer to `request`, a `scan` of `time`'s table naming its time
 /// ([`DerivedTime`]).
-pub(crate) async fn scan(asker: Asker, time: Arc<DerivedTime>, request: DataRequest) -> Reply {
-    refused(scanned(&asker, &time, request).await)
+pub(crate) async fn scan(
+    asker: Asker,
+    time: Arc<DerivedTime>,
+    request: DataRequest,
+    budget: Option<Budget>,
+) -> Reply {
+    refused(scanned(&asker, &time, request, budget).await)
 }
 
 /// The answer to `request`, a `lookup` of `time`'s table naming its time
@@ -762,7 +801,33 @@ async fn scanned(
     asker: &Asker,
     time: &DerivedTime,
     request: DataRequest,
+    remaining: Option<Budget>,
 ) -> Result<Reply, CoreError> {
+    let limits = asker.fallback_limits()?;
+    let mut budget = Budget {
+        rows: limits.max_rows,
+        bytes: limits.max_bytes,
+        // The raw batches and their concatenation, plus the text reader's
+        // per-row references, parsed instants and the resulting clock.
+        copies: 2,
+        per_row: 64,
+        past_rows: crate::fallback::over(&request, "max_rows", limits.max_rows),
+        past_bytes: crate::fallback::over(&request, "max_bytes", limits.max_bytes),
+    };
+    if let Some(remaining) = remaining {
+        // A surrounding fallback may already hold seeds or another table.
+        // Charge parsing against its remaining allowance, before reading pages.
+        if remaining.rows <= budget.rows {
+            budget.rows = remaining.rows;
+            budget.past_rows = remaining.past_rows;
+        }
+        if remaining.bytes <= budget.bytes {
+            budget.bytes = remaining.bytes;
+            budget.past_bytes = remaining.past_bytes;
+        }
+        budget.copies = budget.copies.max(remaining.copies);
+        budget.per_row = budget.per_row.max(remaining.per_row);
+    }
     let DataRequest::Scan {
         table,
         columns,
@@ -788,14 +853,24 @@ async fn scanned(
                 .map(str::to_owned),
         );
     }
+    let requested_limit = if kept.is_empty() { limit } else { None };
+    let bounded_limit = budget.rows.checked_add(1);
+    let source_limit = match (requested_limit, bounded_limit) {
+        (Some(asked), Some(bounded)) => Some(asked.min(bounded)),
+        (asked, bounded) => asked.or(bounded),
+    };
     let reply = asker
-        .fetch(DataRequest::Scan {
-            table,
-            columns: unique(asked),
-            filters: sent,
-            // Rows the time's filters drop count toward no limit.
-            limit: if kept.is_empty() { limit } else { None },
-        })?
+        .fetch_within(
+            DataRequest::Scan {
+                table,
+                columns: unique(asked),
+                filters: sent,
+                // Rows the time's filters drop count toward no limit.
+                // The fallback's safety limit still bounds the raw source read.
+                limit: source_limit,
+            },
+            budget,
+        )?
         .await;
     let Reply::Fetch(FetchResult::Data(data)) = reply else {
         return Ok(reply);

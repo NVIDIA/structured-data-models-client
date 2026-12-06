@@ -284,6 +284,19 @@ Each default is a plain source of tables, so a source declares only what differs
 
 A built-in source's `capabilities()` returns what its engine declares, in the same type.
 
+For `compares_stored_times` sources, including SQLite, the client parses text
+clocks before time bounds, windows or ordering can discard rows. The parsed
+clock is used for these operations; an original inline timestamp feature
+remains the model feature (unless excluded), without a duplicate hidden
+timestamp feature. Original key identity stays intact.
+This permits supported slash-date formats and reports invalid text instead
+of silently omitting it. It can transfer more rows than a source-side time
+window. Raw scans are bounded by the source's fallback row and byte limits,
+or by available host memory when no explicit limits are declared. The byte
+allowance includes concatenation and parsing, and accounts for data already
+held by the surrounding fallback request. A refused scan reports the limit
+it exceeded.
+
 ## Filters
 
 A `scan` or `sample_entities` carries the conditions its rows must meet; all of them hold.

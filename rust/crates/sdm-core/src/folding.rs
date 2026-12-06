@@ -685,6 +685,89 @@ mod tests {
     use arrow_array::Int64Array;
 
     #[test]
+    fn a_folded_scan_stops_on_the_page_past_its_budget() {
+        use crate::run::Budget;
+        use crate::{CompositionRoot, Run};
+        use sdm_contract::{Detail, Sentence, Step};
+
+        let capabilities = serde_json::from_value(serde_json::json!({
+            "optional": [],
+            "sampling": "seeded_stable",
+            "max_seed": u64::MAX,
+        }))
+        .unwrap();
+        let provider = sdm_contract::data::ProviderChoice::new(capabilities);
+        let root = CompositionRoot::default();
+        let mut run = Run::with_data(root.data_access(&provider).unwrap(), |asker| async move {
+            asker.fold(Folds {
+                by_source: BTreeMap::from([(
+                    vec!["events".into()],
+                    BTreeMap::from([(
+                        "key".into(),
+                        Folded {
+                            parts: vec!["a".into(), "b".into()],
+                            exact: vec![false, false],
+                            types: vec![DataType::Int64, DataType::Int64],
+                        },
+                    )]),
+                )]),
+            });
+            let request = DataRequest::Scan {
+                table: "events".into(),
+                columns: vec!["key".into()],
+                filters: vec![],
+                limit: Some(2),
+            };
+            let budget = Budget {
+                rows: 1,
+                bytes: u64::MAX,
+                copies: 2,
+                per_row: 64,
+                past_rows: crate::fallback::over(&request, "max_rows", 1),
+                past_bytes: crate::fallback::over(&request, "max_bytes", u64::MAX),
+            };
+            match asker.fetch_within(request, budget)?.await {
+                Reply::Fetch(FetchResult::Refused(error)) => Err(error),
+                _ => panic!("the first over-budget page must be refused"),
+            }
+        });
+        let Step::Fetch { requests } = run.next().unwrap() else {
+            panic!("expected raw scan")
+        };
+        let [request] = requests.as_slice() else {
+            panic!("expected one scan")
+        };
+        assert!(
+            matches!(&request.request, DataRequest::Scan { columns, .. } if columns == &["a", "b"])
+        );
+        let schema = Arc::new(Schema::new(vec![
+            ArrowField::new("a", DataType::Int64, true),
+            ArrowField::new("b", DataType::Int64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(Int64Array::from(vec![3, 4])),
+            ],
+        )
+        .unwrap();
+        run.submit_fetch(
+            request.id,
+            FetchResult::Page {
+                data: ArrowData::new(schema, vec![batch]),
+                continuation: "must-not-be-requested".into(),
+            },
+        )
+        .unwrap();
+        // A lost budget would ask for the continuation here, retaining and
+        // folding arbitrarily many raw pages before discovering the limit.
+        let error = run.next().unwrap_err();
+        assert_eq!(error.sentence, Sentence::FallbackLimit);
+        assert_eq!(error.fields["limit"], Detail::text("max_rows"));
+    }
+
+    #[test]
     fn an_answer_is_folded_back_in_the_order_asked() {
         let folded = Folded {
             parts: vec!["a".into(), "b".into()],

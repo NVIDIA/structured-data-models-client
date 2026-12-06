@@ -5445,6 +5445,25 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         });
     }
     excluded_by_caller(&graph, &exclude_cols, &mut excluded)?;
+    // An inline text clock's parsed copy is operational only. Its original
+    // timestamp feature is still normalized by Times::read, unless the caller
+    // excluded it; never send a second copy that bypasses that exclusion.
+    if asker.compares_stored_times() {
+        for clock in &derived_times {
+            if clock.steps.is_empty()
+                && graph.table(&clock.table).is_some_and(|table| {
+                    table.column(&clock.read).is_some_and(|column| {
+                        matches!(column.received, ColumnType::Utf8 | ColumnType::LargeUtf8)
+                    }) && graph
+                        .features(table)
+                        .iter()
+                        .any(|(name, _)| *name == clock.read)
+                })
+            {
+                excluded.push((clock.table.clone(), clock.column.clone()));
+            }
+        }
+    }
     // Then the columns the model does not read, which the endpoint refuses
     // (`_with_unread_columns`), after the query's and the caller's.
     let unread = unread_columns(&graph, &excluded);

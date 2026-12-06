@@ -371,8 +371,11 @@ class Capabilities:
         key_enforcement: Whether the catalog answers which tables enforce
             their keys (:attr:`DescribePart.KEY_ENFORCEMENT`).
         compares_stored_times: Whether the source compares a window's
-            bounds with the stored text of the window's column, which the
-            core reads once and names on each bound's seed column.
+            bounds with the stored text of the window's column. The core
+            parses text clocks before filtering or ordering their rows,
+            using bounded scans when the stored text cannot safely serve
+            as a timestamp. This can read more rows than a source-side
+            time window; the original feature and key values are retained.
         nan_is_missing: Whether a NaN the source answers is read as
             missing, and ``-0.0`` as ``0.0``.
         opaque_vendor: The vendor whose opaque Arrow extension types

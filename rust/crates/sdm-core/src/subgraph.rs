@@ -281,7 +281,7 @@ pub(crate) fn features(
 }
 
 /// The columns the walk reads of `table`: its features (but those
-/// `excluded`), foreign keys and key, in the table's order
+/// `excluded`), foreign keys, key and operational clock, in the table's order
 /// (`sample_columns_dict`).
 pub(crate) fn sample_columns(
     graph: &Graph,
@@ -297,6 +297,11 @@ pub(crate) fn sample_columns(
     }
     if let Some(key) = &table.primary_key {
         names.insert(key.clone());
+    }
+    // A parent lookup still needs its clock to cut future rows, even when
+    // the caller excludes that feature or it is a hidden parsed copy.
+    if let Some(time) = &table.time_column {
+        names.insert(time.clone());
     }
     table.ordered(&names)
 }

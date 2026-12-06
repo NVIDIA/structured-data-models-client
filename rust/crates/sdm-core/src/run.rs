@@ -338,8 +338,16 @@ impl Asker {
     ///; a request the plan refuses, or an operation that names no
     /// provider, is the error.
     pub fn fetch(&self, request: DataRequest) -> Result<Ask, CoreError> {
-        if let Some(ask) = self.derived_time(&request)? {
-            return Ok(ask);
+        self.fetch_budgeted(request, None)
+    }
+
+    fn fetch_budgeted(
+        &self,
+        request: DataRequest,
+        budget: Option<Box<Budget>>,
+    ) -> Result<Ask, CoreError> {
+        if let Some(ask) = self.derived_time(&request, budget.as_deref())? {
+            return Ok(Ask { budget, ..ask });
         }
         // A request naming a hidden column of a key of several columns is
         // asked with the key's columns, and its answer folded back
@@ -350,18 +358,25 @@ impl Asker {
             && !self.holds_any(&request)
             && let Some((asked, unfold)) = crate::folding::rewrite(self, &folds, &request)?
         {
-            let inner = self.fetch_unfolded(asked)?;
+            // Hold raw pages to the limit before collecting or folding them.
+            let inner = Ask {
+                budget: budget.clone(),
+                ..self.fetch_unfolded(asked)?
+            };
             return Ok(match unfold {
                 None => inner,
                 Some(unfold) => Ask {
                     shared: Arc::clone(&self.shared),
                     state: AskState::Fallback(Box::pin(async move { unfold.apply(inner.await) })),
-                    budget: None,
+                    budget,
                     raw: false,
                 },
             });
         }
-        self.fetch_unfolded(request)
+        Ok(Ask {
+            budget,
+            ..self.fetch_unfolded(request)?
+        })
     }
 
     /// Reads the table `relation` names with the hidden time column `time`
@@ -395,7 +410,16 @@ impl Asker {
     /// the rows returned; a `neighbors` naming the time, and any other
     /// request, by the in-memory fallback, which reads the table by such
     /// scans. None where the source answers it as asked.
-    fn derived_time(&self, request: &DataRequest) -> Result<Option<Ask>, CoreError> {
+    fn derived_time(
+        &self,
+        request: &DataRequest,
+        budget: Option<&Budget>,
+    ) -> Result<Option<Ask>, CoreError> {
+        // A later forecast step or ranking candidate may inspect this table
+        // again. Derived clocks change its rows, never its source catalog.
+        if matches!(request, DataRequest::Describe { .. }) {
+            return Ok(None);
+        }
         let shared = lock(&self.shared);
         if shared.derived.is_empty()
             || !request
@@ -433,6 +457,7 @@ impl Asker {
                         self.clone(),
                         time,
                         request.clone(),
+                        budget.cloned(),
                     )))
                 }))
             }
@@ -619,17 +644,7 @@ impl Asker {
             }
             _ => None,
         };
-        // The provider's own limits on the fallback where it declares
-        // them; else the memory the process may still take, where the host
-        // read it.
-        let memory = lock(&self.shared).memory;
-        let limits = match self.capabilities()?.fallback {
-            Some(limits) => limits,
-            None => sdm_contract::data::FallbackLimits {
-                max_rows: u64::MAX,
-                max_bytes: memory.map_or(u64::MAX, |memory| memory.available),
-            },
-        };
+        let limits = self.fallback_limits()?;
         Ok(Ask {
             shared: Arc::clone(&self.shared),
             state: AskState::Fallback(Box::pin(crate::fallback::answer(
@@ -643,15 +658,25 @@ impl Asker {
         })
     }
 
+    /// Limits also apply to source reads used to derive an in-memory clock.
+    pub(crate) fn fallback_limits(&self) -> Result<sdm_contract::data::FallbackLimits, CoreError> {
+        let memory = lock(&self.shared).memory;
+        Ok(self
+            .capabilities()?
+            .fallback
+            .unwrap_or(sdm_contract::data::FallbackLimits {
+                max_rows: u64::MAX,
+                max_bytes: memory.map_or(u64::MAX, |memory| memory.available),
+            }))
+    }
+
     /// [`Asker::fetch`], the answer held to `budget` as each page arrives.
     pub(crate) fn fetch_within(
         &self,
         request: DataRequest,
         budget: Budget,
     ) -> Result<Ask, CoreError> {
-        let mut ask = self.fetch(request)?;
-        ask.budget = Some(Box::new(budget));
-        Ok(ask)
+        self.fetch_budgeted(request, Some(Box::new(budget)))
     }
 
     /// `plan` bound as the run's provider binds it (`DataAccess::bind`):
@@ -982,6 +1007,7 @@ pub struct Ask {
 /// scan it asks: checked as each page arrives, so past either the
 /// run ends with that limit's error, at once, and no later page is asked
 /// for or its failure awaited.
+#[derive(Clone)]
 pub(crate) struct Budget {
     pub(crate) rows: u64,
     pub(crate) bytes: u64,
@@ -1168,7 +1194,14 @@ impl Future for Ask {
         // The fallback's own asks, and a chunked request's fetches, lock the
         // run's state as they are polled.
         if let AskState::Fallback(answer) = &mut this.state {
-            return answer.as_mut().poll(context);
+            return answer.as_mut().poll(context).map(|reply| {
+                if let Reply::Fetch(FetchResult::Data(data)) = &reply
+                    && let Some(error) = past(&this.budget, data)
+                {
+                    return Reply::Fetch(FetchResult::Refused(error));
+                }
+                reply
+            });
         }
         if let AskState::Chunks(chunked) = &mut this.state {
             let Chunked { parts, expect } = chunked.as_mut();

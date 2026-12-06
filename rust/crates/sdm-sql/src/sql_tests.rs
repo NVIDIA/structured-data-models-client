@@ -163,7 +163,7 @@ fn each_dialect_declares_its_quirks() {
         quirks("duckdb"),
         (Some("DuckDB".to_owned()), false, false, false)
     );
-    assert_eq!(quirks("sqlite"), (None, false, true, false));
+    assert_eq!(quirks("sqlite"), (None, true, true, false));
     assert_eq!(quirks("postgres"), (None, false, false, true));
     assert_eq!(quirks("databricks"), (None, false, false, false));
     assert_eq!(quirks("snowflake"), (None, false, false, false));

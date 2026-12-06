@@ -1357,7 +1357,7 @@ impl Scanned {
 }
 
 /// The refusal of a request past the fallback's declared `limit`.
-fn over(request: &DataRequest, limit: &str, most: u64) -> CoreError {
+pub(crate) fn over(request: &DataRequest, limit: &str, most: u64) -> CoreError {
     CoreError::new(
         Sentence::FallbackLimit,
         "the request is past a limit of the in-memory fallback the provider declares",
