@@ -87,14 +87,15 @@ count, one a day later does, one exactly thirty days later does, one thirty-one
 days later does not. If you compute the same aggregate to check a baseline,
 reversing either edge changes every number.
 
-## Tables that stay in the warehouse
-
 A column prediction can return a linked ID as a category, for example
 `PREDICT Products.CategoryKey FOR EACH Products.ProductKey`. The request
 hides that answer column and its links in both directions before sampling,
 for context products as well as scored products. Products with missing
 categories can be scored. Answers come only from categories represented in
-the usable context, and no usable context produces a client error.
+the usable context, and no usable context produces a client error. A target
+cannot be part of its table's primary key, which would reveal the answer.
+
+## Tables that stay in the warehouse
 
 Tables too large to read into memory stay where they are.
 Describe them with `Schema.from_source`, and `materialize()` samples them there with SQL: only the rows a prediction needs leave the warehouse.

@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/91",
+  "$id": "sdm-contract/92",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -4146,6 +4146,15 @@
             "$ref": "#/$defs/SessionKeyPart"
           }
         },
+        "context_indices": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/SessionKeyPart"
+          }
+        },
         "num_context_samples": {
           "type": [
             "integer",
@@ -5821,6 +5830,17 @@
         },
         "excluded": {
           "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          }
+        },
+        "allowed": {
+          "type": [
+            "array",
+            "null"
+          ],
           "items": {
             "type": "integer",
             "format": "uint",
@@ -12318,7 +12338,6 @@
                   "type": "object",
                   "properties": {
                     "type": {
-                      "type": "string",
                       "enum": [
                         "date32"
                       ]
@@ -12333,13 +12352,11 @@
                   "type": "object",
                   "properties": {
                     "type": {
-                      "type": "string",
                       "enum": [
                         "timestamp"
                       ]
                     },
                     "unit": {
-                      "type": "string",
                       "enum": [
                         "us",
                         "ns"
@@ -12355,6 +12372,131 @@
                   "required": [
                     "type",
                     "unit"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "enum": [
+                        "struct"
+                      ]
+                    },
+                    "fields": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "nullable": {
+                            "enum": [
+                              false
+                            ]
+                          },
+                          "metadata": {
+                            "type": "object",
+                            "additionalProperties": {
+                              "type": "string"
+                            }
+                          },
+                          "type": {
+                            "anyOf": [
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "type": {
+                                    "enum": [
+                                      "bool",
+                                      "int8",
+                                      "int16",
+                                      "int32",
+                                      "int64",
+                                      "uint8",
+                                      "uint16",
+                                      "uint32",
+                                      "uint64",
+                                      "float32",
+                                      "float64",
+                                      "utf8",
+                                      "large_utf8",
+                                      "date32"
+                                    ]
+                                  }
+                                },
+                                "required": [
+                                  "type"
+                                ],
+                                "additionalProperties": false
+                              },
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "type": {
+                                    "enum": [
+                                      "decimal128",
+                                      "decimal256"
+                                    ]
+                                  },
+                                  "precision": {
+                                    "type": "integer",
+                                    "minimum": 1
+                                  },
+                                  "scale": {
+                                    "type": "integer"
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "precision",
+                                  "scale"
+                                ],
+                                "additionalProperties": false
+                              },
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "type": {
+                                    "enum": [
+                                      "timestamp"
+                                    ]
+                                  },
+                                  "unit": {
+                                    "enum": [
+                                      "us",
+                                      "ns"
+                                    ]
+                                  },
+                                  "zone": {
+                                    "type": [
+                                      "string",
+                                      "null"
+                                    ]
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "unit"
+                                ],
+                                "additionalProperties": false
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "name",
+                          "type",
+                          "nullable"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "fields"
                   ],
                   "additionalProperties": false
                 }
@@ -13746,6 +13888,17 @@
             },
             "indices": {
               "$ref": "#/$defs/AttachmentId"
+            },
+            "context_indices": {
+              "description": "Optional typed keys eligible to supply labelled context.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AttachmentId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "values": {
               "description": "Existing model-option JSON, decoded by the common bounded reader.",
@@ -15144,6 +15297,17 @@
             },
             "indices": {
               "description": "The entities to predict for: an Arrow attachment of one column.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AttachmentId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "context_indices": {
+              "description": "Optional typed keys eligible to supply labelled context.",
               "anyOf": [
                 {
                   "$ref": "#/$defs/AttachmentId"
@@ -16852,6 +17016,7 @@
         "time_columns_refused_birth_date",
         "columns_left_out",
         "time_values_unread",
+        "linked_time_values_missing",
         "dates_read_day_first",
         "binary_target_as_quantity",
         "key_candidates_tied",
@@ -18604,14 +18769,23 @@
       ]
     },
     "ItemEncoding": {
-      "type": "string",
-      "enum": [
-        "native",
-        "value",
-        "mapping",
-        "mappings",
-        "candidate_list",
-        "candidate_rankings"
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "native",
+            "value",
+            "mapping",
+            "mappings",
+            "candidate_list",
+            "candidate_rankings"
+          ]
+        },
+        {
+          "description": "A scalar or ordered tuple identity, with typed components.",
+          "type": "string",
+          "const": "entity"
+        }
       ]
     },
     "RelatedTable": {
@@ -18784,6 +18958,10 @@
       "description": "The facts of a resolved query a host reads: plain values, no tree. Its\ntext, as the core writes it back, is the state's `query`.",
       "type": "object",
       "properties": {
+        "composite_entity": {
+          "description": "True when the entity is an explicitly named complete composite primary key.",
+          "type": "boolean"
+        },
         "columns": {
           "description": "Resolved identifiers for an ordinary column-to-column question.\nHosts must not recover these by splitting the canonical query text.",
           "anyOf": [
