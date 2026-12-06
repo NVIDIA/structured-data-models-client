@@ -3990,7 +3990,8 @@
           "Request",
           "MaterializeOptions",
           "SdmClient.predict",
-          "SdmClient.fit"
+          "SdmClient.fit",
+          "MaterializeOptions.Builder.contextIndices"
         ]
       },
       "tests": {
@@ -4026,7 +4027,18 @@
           "packages/structured-data-models-client/tests/test_tabular_input_families.py::test_native_float_refusal_keeps_specific_diagnostic",
           "packages/structured-data-models-client/tests/test_tabular_input_families.py::test_native_integer_range_after_earlier_column_mutation",
           "packages/structured-data-models-client/tests/test_tabular_input_families.py::test_native_conversion_order_and_nested_options",
-          "packages/structured-data-models-client/tests/test_hosted_predictions_url.py::test_the_client_hands_its_options_to_its_transport"
+          "packages/structured-data-models-client/tests/test_hosted_predictions_url.py::test_the_client_hands_its_options_to_its_transport",
+          "packages/structured-data-models-client/tests/test_context_indices.py::test_no_usable_selected_context_is_explained",
+          "packages/structured-data-models-client/tests/test_context_indices.py::test_omitting_context_selection_keeps_the_existing_default",
+          "packages/structured-data-models-client/tests/test_context_indices.py::test_context_selection_keeps_single_table_tabular_dispatch",
+          "packages/structured-data-models-client/tests/test_context_indices.py::test_small_allowlist_is_not_lost_in_a_large_table_sample",
+          "packages/structured-data-models-client/tests/test_context_indices.py::test_default_draw_retries_after_excluding_scored_rows",
+          "packages/structured-data-models-client/tests/test_context_indices.py::test_explicit_context_still_obeys_sample_cap",
+          "packages/structured-data-models-client/tests/test_context_indices.py::test_tabular_supplied_rows_use_the_explicit_context_selection",
+          "packages/structured-data-models-client/tests/test_context_indices.py::test_tabular_empty_selection_is_refused",
+          "packages/structured-data-models-client/tests/test_context_indices.py::test_complete_tuple_context_keys_keep_both_identity_parts",
+          "packages/structured-data-models-client/tests/test_context_indices.py::test_timestamp_context_ids_use_the_same_precision_as_scoring",
+          "packages/structured-data-models-client/tests/test_context_indices.py::test_selected_temporal_context_keeps_scored_entities_past_windows"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/DirectOptionsTest.java#directSchemaAndOptionsAreOwnedAndInferenceTravelsOnPredictAndScore",
@@ -4047,18 +4059,28 @@
           "java/src/test/java/com/nvidia/sdm/TabularTest.java#emptyScoringDoesNotContactModelAndInvalidTasksFailAtConstruction",
           "java/src/test/java/com/nvidia/sdm/TabularTest.java#dictionaryInputPreservesValuesAndCallerOwnership",
           "java/src/test/java/com/nvidia/sdm/TabularTest.java#inferenceAdmissionIsSharedAcrossPredictionAndSessions",
-          "java/src/test/java/com/nvidia/sdm/internal/HostedPredictionsTest.java#anExactUrlIsPostedToAsItIsWithABearerToken"
+          "java/src/test/java/com/nvidia/sdm/internal/HostedPredictionsTest.java#anExactUrlIsPostedToAsItIsWithABearerToken",
+          "java/src/test/java/com/nvidia/sdm/ContextIndicesTest.java#selectedContextExcludesScoredAndUnlabelledCustomers",
+          "java/src/test/java/com/nvidia/sdm/ContextIndicesTest.java#singleTableSelectionKeepsTabularDispatch"
         ]
       },
       "gate": "local",
       "ownership": {
         "paths": [
-          "rust/crates/sdm-core/src/direct.rs"
+          "rust/crates/sdm-core/src/direct.rs",
+          "rust/crates/sdm-core/src/materialize.rs",
+          "rust/crates/sdm-core/src/materialize/composite.rs",
+          "rust/crates/sdm-core/src/tabular_selection.rs",
+          "rust/crates/sdm-core/src/tabular_arrow.rs"
         ],
         "operations": [
           "prepare_direct",
           "check_direct_shape",
-          "check_direct_option"
+          "check_direct_option",
+          "materialize",
+          "materialize_frames",
+          "filter_tabular_rows",
+          "tabular_arrow"
         ]
       },
       "scope": {
@@ -6195,7 +6217,7 @@
       }
     }
   ],
-  "public_api_snapshot_sha256": "6399ad851b173b3bd5237bc0e19a8bce3b8d2275be5bdc280a37cf159c43c2ec",
+  "public_api_snapshot_sha256": "dd45bf8232e4080721e62957d71244f353d7c01f2e4fd9c34ef57745adba5030",
   "api_inventory": {
     "python": {
       "sdm_api.Endpoint": {
@@ -7031,7 +7053,53 @@
         ]
       },
       "sdm_client.PredictiveQuery.materialize": {
-        "capability": "direct-dtypes-options"
+        "capability": "direct-dtypes-options",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_context_indices.py::test_no_usable_selected_context_is_explained",
+            "behavior": "Empty, all-scored and all-unlabelled context selections produce a structured context_rows=0 or no_label error."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_context_indices.py::test_omitting_context_selection_keeps_the_existing_default",
+            "behavior": "Passing context_indices=None produces the same payloads as omitting it."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_context_indices.py::test_context_selection_keeps_single_table_tabular_dispatch",
+            "behavior": "An unrelated single table stays on the default or explicit Tabular path while selecting the exact eligible context and preserving scoring IDs."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_context_indices.py::test_small_allowlist_is_not_lost_in_a_large_table_sample",
+            "behavior": "Three eligible context IDs in a 12,000-row table are selected before sampling and all survive on frames, DuckDB and a partial custom source."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_context_indices.py::test_default_draw_retries_after_excluding_scored_rows",
+            "behavior": "Static column, condition, NOT and OR targets retry a draw after excluding all scored IDs, fill the available context and exclude those IDs from every batch."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_context_indices.py::test_explicit_context_still_obeys_sample_cap",
+            "behavior": "num_context_samples narrows the allowed, labelled, unscored context to the requested count."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_context_indices.py::test_tabular_supplied_rows_use_the_explicit_context_selection",
+            "behavior": "Supplied Tabular scoring rows retain independent context selection while scoring-key overlap and missing labels are removed."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_context_indices.py::test_tabular_empty_selection_is_refused",
+            "behavior": "Tabular rejects empty, all-scored and all-unlabelled selections with context_rows=0."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_context_indices.py::test_complete_tuple_context_keys_keep_both_identity_parts",
+            "behavior": "Composite context IDs use the complete declared tuple, deduplicate repeated tuples and exclude the scored tuple without excluding another row sharing one component."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_context_indices.py::test_timestamp_context_ids_use_the_same_precision_as_scoring",
+            "behavior": "Microsecond timestamp context and scoring values are accepted on frames, DuckDB and a partial custom source, producing three usable examples with the expected labels after exclusions."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_context_indices.py::test_selected_temporal_context_keeps_scored_entities_past_windows",
+            "behavior": "An explicit temporal context can retain the scored entities' earlier windows, bounded by the context anchor."
+          }
+        ]
       },
       "sdm_client.RelationalTask": {
         "capability": "custom-examples",
@@ -10407,6 +10475,24 @@
       "com.nvidia.sdm.MaterializeOptions$Builder#public com.nvidia.sdm.MaterializeOptions$Builder contextAnchorTime(java.time.LocalDateTime);": {
         "capability": "direct-dtypes-options"
       },
+      "com.nvidia.sdm.MaterializeOptions$Builder#public com.nvidia.sdm.MaterializeOptions$Builder contextIndices(java.lang.Object...);": {
+        "capability": "direct-dtypes-options",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/ContextIndicesTest.java#singleTableSelectionKeepsTabularDispatch",
+            "behavior": "Varargs context selection retains the exact two eligible labels under default and explicit Tabular dispatch and refuses a selection containing only scored or unlabelled rows."
+          }
+        ]
+      },
+      "com.nvidia.sdm.MaterializeOptions$Builder#public com.nvidia.sdm.MaterializeOptions$Builder contextIndices(java.util.List<?>);": {
+        "capability": "direct-dtypes-options",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/ContextIndicesTest.java#selectedContextExcludesScoredAndUnlabelledCustomers",
+            "behavior": "List-based context selection retains customers 2 and 3 with their exact labels across two prediction batches on frames, custom sources and DuckDB; shuffled service replies map each row_index to the original scoring ID."
+          }
+        ]
+      },
       "com.nvidia.sdm.MaterializeOptions$Builder#public com.nvidia.sdm.MaterializeOptions$Builder contextTimeLimit(java.time.Duration);": {
         "capability": "context-reports",
         "assertions": [
@@ -11912,12 +11998,12 @@
     {
       "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
       "record": "public_api_snapshot_sha256",
-      "reason": "The snapshot records the package version, which moves from 2.0.0 to 2.0.1rc1, and KeySet's reader and schema, now public attributes, so a source reads a key set as often as it needs; no signature changes."
+      "reason": "The snapshot records the move from 2.0.0 to 2.0.1rc1, KeySet's public reader and schema attributes, and PredictiveQuery.materialize(context_indices=) for selecting eligible context independently of scored IDs."
     },
     {
       "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
       "record": "api_inventory",
-      "reason": "KeySet's reader and schema are now public attributes of the Python type, as they are of the Java record, so a source reads a key set as often as it needs; each is mapped to the shared request vectors that read it."
+      "reason": "KeySet's reader and schema are now public attributes of the Python type, as they are of the Java record, so a source reads a key set as often as it needs; each is mapped to the shared request vectors that read it. Maps the changed Python materialize signature and both new Java contextIndices builder overloads to their exact context-selection behavior assertions."
     },
     {
       "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
@@ -12133,6 +12219,26 @@
       "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
       "record": "api_inventory/java/com.nvidia.sdm.Schema#public com.nvidia.sdm.Schema withUniqueRelationship(com.nvidia.sdm.Relationship, boolean);",
       "reason": "Add explicit unique relationship constraints without changing existing links, with current-row validation and Python/Java behavior coverage."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_contracts/direct-dtypes-options",
+      "reason": "Add existing focused Python and Java context-selection tests and their shared native owners. Coverage includes independent allowlists, global static scored-ID exclusion before retries, empty usable-context errors, unchanged default dispatch, supplied Tabular scoring, exact typed context keys and retained temporal history. Existing hosted scenarios and their evidence requirements are unchanged."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/python/sdm_client.PredictiveQuery.materialize",
+      "reason": "Adds optional context_indices with direct assertions for independent typed context selection, default behavior, sampling limits, static overlap exclusion and temporal history."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.MaterializeOptions$Builder#public com.nvidia.sdm.MaterializeOptions$Builder contextIndices(java.util.List<?>);",
+      "reason": "Adds the contextIndices builder overload, tied to java/src/test/java/com/nvidia/sdm/ContextIndicesTest.java#selectedContextExcludesScoredAndUnlabelledCustomers for exact eligible context and scoring identity behavior."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.MaterializeOptions$Builder#public com.nvidia.sdm.MaterializeOptions$Builder contextIndices(java.lang.Object...);",
+      "reason": "Adds the contextIndices builder overload, tied to java/src/test/java/com/nvidia/sdm/ContextIndicesTest.java#singleTableSelectionKeepsTabularDispatch for exact eligible context and scoring identity behavior."
     }
   ],
   "capabilities": [
