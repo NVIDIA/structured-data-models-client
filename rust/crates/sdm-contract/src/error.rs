@@ -743,6 +743,10 @@ warning_codes! {
     TablesUnreached = "TABLES_UNREACHED",
     ColumnsUnread = "COLUMNS_UNREAD",
     FilterChoseExamples = "FILTER_CHOSE_EXAMPLES",
+    UndatedFilterValues = "UNDATED_FILTER_VALUES",
+    DataCoverageUnknown = "DATA_COVERAGE_UNKNOWN",
+    ContextCoverageAdjusted = "CONTEXT_COVERAGE_ADJUSTED",
+    ContextCoverageShortage = "CONTEXT_COVERAGE_SHORTAGE",
     ContextAnswers = "CONTEXT_ANSWERS",
     NullKeysLeftOut = "NULL_KEYS_LEFT_OUT",
     DateLiteralDayFirst = "DATE_LITERAL_DAY_FIRST",
@@ -1187,6 +1191,12 @@ sentences! {
     TablesUnreachedSeveral = "tables_unreached_several", W::TablesUnreached;
     ColumnsUnreadSeveral = "columns_unread_several", W::ColumnsUnread;
     FilterChoseExamples = "filter_chose_examples", W::FilterChoseExamples;
+    UndatedFilterValues = "undated_filter_values", W::UndatedFilterValues;
+    DataCoverageInvalid = "data_coverage_invalid", E::InvalidRequest;
+    DataCoverageUnknown = "data_coverage_unknown", W::DataCoverageUnknown;
+    ContextCoverageAdjusted = "context_coverage_adjusted", W::ContextCoverageAdjusted;
+    ContextCoverageShortage = "context_coverage_shortage", W::ContextCoverageShortage;
+    ContextCoverageIncomplete = "context_coverage_incomplete", E::InvalidRequest;
     FilterReadAsCount = "filter_read_as_count", W::FilterChoseExamples;
     ContextAnswersWindowed = "context_answers_windowed", W::ContextAnswers;
     ContextAnswersStatic = "context_answers_static", W::ContextAnswers;

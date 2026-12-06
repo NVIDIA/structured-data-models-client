@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from typing import Any, NoReturn
 
 from sdm_client._rust import codec
-from sdm_client.core.warnings import SDMWarning, caller_stacklevel
+from sdm_client.core.warnings import SDMWarning, _NoticeState, caller_stacklevel
 from sdm_client.errors import (
     MissingExtraError,
     NimRequestError,
@@ -720,6 +720,7 @@ def warn_from_core(
     quiet: frozenset[str] = frozenset(),
     given: set[str] | None = None,
     held: list[dict[str, Any]] | None = None,
+    notice_state: _NoticeState | None = None,
 ) -> None:
     r"""Shows each warning of a ``warnings`` control message, in order, but
     those whose code ``quiet`` names: one the caller has shown already, or
@@ -734,6 +735,14 @@ def warn_from_core(
     shown: list[tuple[Any, list[dict[str, Any]]]] = []
     for warning in message['warnings']:
         code = warning['code']
+        if code == 'UNDATED_FILTER_VALUES' and notice_state is not None:
+            configuration = _fields(warning.get('fields', {})).get(
+                'configuration'
+            )
+            if isinstance(configuration, str):
+                # Ignoring a notice still consumes it for this configuration.
+                if not notice_state.first(configuration):
+                    continue
         if given is not None:
             given.add(code)
         if code in quiet:

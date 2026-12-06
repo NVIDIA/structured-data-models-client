@@ -45,6 +45,57 @@ history supplied to the model includes only rows at or before its anchor.
 SQL transports that store microsecond timestamps cannot recover nanoseconds
 discarded before the client reads them.
 
+## Complete historical examples
+
+For a time-window prediction, past examples need recorded data for the whole
+answer window. The last sale does not establish when recording stopped. A day
+with no sales can be complete, and an unrecorded day cannot be counted as zero.
+
+Pass confirmed recording periods through `data_coverage`:
+
+```python
+request = query.materialize(
+    indices=[1, 2],
+    anchor_time=pd.Timestamp('2024-07-11'),
+    data_coverage={'Sales': [['2024-01-01', '2024-07-01']]},
+)
+```
+
+In Java, use the same values with the existing option builder:
+
+```java
+.option("data_coverage", Map.of(
+    "Sales", List.of(List.of("2024-01-01", "2024-07-01"))))
+```
+
+Each interval includes its start and excludes its end. A date means midnight
+UTC. Timestamp strings include `Z` or a UTC offset. The example confirms
+recording through all of June 30. Supply separate intervals for known gaps.
+Adjacent intervals are combined, and an empty list confirms no available
+period. Declare coverage for every table whose rows supply a windowed answer
+or condition. This is a statement from the caller, not a check that the client
+can infer from individual sales.
+
+Finite recording periods cannot establish a complete unbounded (`-INF`)
+history. With confirmed coverage, use a bounded historical condition instead.
+
+For a 30-day answer, the client moves default past examples back to June 1–30
+and moves their input cutoffs back with them. The requested forecast still
+starts on July 11. Since query windows exclude their start and include their
+end, the historical cutoff is one nanosecond before June 1. Future rows are
+excluded from that example's model inputs.
+
+An explicit `context_anchor_time` is preserved if its window is complete and
+refused otherwise. If no complete period exists, materialization stops. If
+coverage for a needed table is unknown, the client warns and keeps the existing
+selection. It does not infer missing records from days without sales. For
+confirmed coverage, calendar month steps use the actual month lengths,
+including leap years. Unknown coverage keeps the previous sampling schedule.
+Neither mode changes the windows specified by the query.
+
+See [undated filters](undated-filters.md) for the separate notice about
+filtering historical examples with today's related-table values.
+
 ## The core's text formats
 
 ### Accepted shapes

@@ -10,8 +10,13 @@ use sdm_sql::plan::{SqlChoice, SqlPlan};
 use serde_json::json;
 
 fn sql(dialect: &str, source_type: &str) -> String {
+    let parts = if dialect == "postgres" {
+        vec!["S", "orders"]
+    } else {
+        vec!["D", "S", "orders"]
+    };
     let request: DataRequest = serde_json::from_value(json!({
-        "request": "neighbors", "table": {"source": ["D", "S", "orders"]},
+        "request": "neighbors", "table": {"source": parts},
         "key": ["user_id"], "columns": ["ts"],
         "seeds": {"attachment": 1, "columns": [
             {"name": "key", "type": {"type": "int64"}, "nullable": false},
@@ -28,6 +33,29 @@ fn sql(dialect: &str, source_type: &str) -> String {
         .map(|s| s.text)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[test]
+fn postgres_zoned_bounds_use_utc_with_declared_fractional_precision() {
+    for kind in [
+        "timestamptz",
+        "timestamptz(3)",
+        "timestamp with time zone",
+        "timestamp(0) with time zone",
+        "timestamp(3) with time zone",
+    ] {
+        let text = sql("postgres", kind);
+        assert!(text.contains("|| '+00:00'"), "{kind}: {text}");
+    }
+    for kind in [
+        "timestamp without time zone",
+        "timestamp(3) without time zone",
+        "date",
+        "text",
+    ] {
+        let text = sql("postgres", kind);
+        assert!(!text.contains("|| '+00:00'"), "{kind}: {text}");
+    }
 }
 
 #[test]

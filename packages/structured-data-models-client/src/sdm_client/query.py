@@ -229,7 +229,11 @@ class PredictiveQuery:
                 regression's prediction reports of its predicted distribution,
                 ``'median'`` (the default) or ``'mean'``; and
                 ``rows_per_call``: how many entities one call scores, 10,000
-                by default, taken as asked.
+                by default, taken as asked. ``data_coverage`` maps table names
+                to confirmed recording intervals, each a pair of ISO date or
+                timestamp strings with an inclusive start and exclusive end.
+                Temporal context uses complete intervals without changing
+                forecast dates. An incomplete explicit context date is refused.
 
         Returns:
             A:class:`~sdm_client.Request` carrying the data.

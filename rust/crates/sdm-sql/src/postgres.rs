@@ -874,7 +874,8 @@ fn float_text(value: f64) -> String {
 fn zoned(window: &sdm_contract::data::Window) -> bool {
     window.source_type.as_deref().is_some_and(|t| {
         let kind = t.trim().to_lowercase();
-        kind.starts_with("timestamptz") || kind.starts_with("timestamp with time zone")
+        kind.starts_with("timestamptz")
+            || (kind.starts_with("timestamp") && kind.ends_with("with time zone"))
     })
 }
 

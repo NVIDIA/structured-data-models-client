@@ -58,6 +58,7 @@
 
 mod clock;
 mod composite;
+mod coverage;
 mod date_keys;
 pub(crate) mod derived;
 pub(crate) mod examples;
@@ -3620,7 +3621,10 @@ fn typed_indices(
 }
 
 pub(crate) async fn run(asker: Asker, inputs: Inputs) -> Result<OperationResult, CoreError> {
-    let (steps, ranked, facts, links) = resolved(&inputs);
+    let (steps, ranked, facts, links, notice) = resolved(&inputs);
+    if let Some(notice) = notice {
+        asker.warn(notice);
+    }
     // A ranking, asked as one binary question per candidate.
     if let Some(plan) = ranked {
         if crate::pql::explained_query(&inputs.query.text).is_some() {
@@ -3825,7 +3829,7 @@ pub(crate) fn attach_request(
 /// its target is a link target ([`Shape::Links`]).
 #[allow(
     clippy::type_complexity,
-    reason = "four plain parts, named where they are taken"
+    reason = "plain parts, named where they are taken"
 )]
 fn resolved(
     inputs: &Inputs,
@@ -3834,25 +3838,33 @@ fn resolved(
     Option<crate::pql::RankingPlan>,
     Option<QueryFacts>,
     bool,
+    Option<CoreWarning>,
 ) {
     let mut description = inputs.description.clone();
     if consistent(&mut description, &inputs.types).is_err() {
-        return (None, None, None, false);
+        return (None, None, None, false, None);
+    }
+    // Use the same effective clocks as materialization and labels. A counted
+    // table can acquire a clock through a linked table for this query alone.
+    match clock::timed(&description, &inputs.query, &inputs.facts, &*inputs.zones) {
+        Ok(Some(timed)) => description = timed,
+        Ok(None) => {}
+        Err(_) => return (None, None, None, false, None),
     }
     // Resolved as the run resolves it, each key of several columns folded
     // (`composite-keys.md`); a frame graph's description was folded as the
     // graph was prepared.
     if inputs.frames.is_none() {
         description = sdm_schema::fold::operational(&description).description;
-        description = sdm_schema::derive::operational(&description).0;
     }
+    description = sdm_schema::derive::operational(&description).0;
     let profile = Profile::resolve(&ProfileSpec {
         name: ProfileName::Relational,
         model: None,
         capabilities: Default::default(),
     });
     let Ok(schema) = sdm_schema::graph::from_description(&description) else {
-        return (None, None, None, false);
+        return (None, None, None, false, None);
     };
     match crate::pql::resolve(
         &inputs.query,
@@ -3863,6 +3875,14 @@ fn resolved(
     ) {
         Ok(validation) => {
             let facts = validation.facts(&schema);
+            let notice = validation.query.as_ref().and_then(|query| {
+                crate::undated_filter::notice(
+                    query,
+                    &schema,
+                    &inputs.query,
+                    validation.text.as_deref().unwrap_or(&inputs.query.text),
+                )
+            });
             let links = match (&validation.query, &validation.plan, &facts) {
                 (Some(query), Some(plan), Some(facts)) => matches!(
                     target_shape(&query.target, &facts.entity_table, plan),
@@ -3870,9 +3890,9 @@ fn resolved(
                 ),
                 _ => false,
             };
-            (validation.steps, validation.ranking, facts, links)
+            (validation.steps, validation.ranking, facts, links, notice)
         }
-        Err(_) => (None, None, None, false),
+        Err(_) => (None, None, None, false, None),
     }
 }
 
@@ -4186,6 +4206,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         None => false,
     };
     let graph = graph;
+    let data_coverage = coverage::Coverage::read(deferred.data_coverage.as_ref(), &graph)?;
     // An entity filter chooses the labelled examples, never the entities
     // scored, which the client says before it gathers
     // (`_warn_the_filter_chose_only_the_examples`), as a code and the
@@ -4454,6 +4475,8 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // end steps the context's anchor back and whose length steps the
     // examples back.
     let span = target_span(asked.range.as_ref())?;
+    let confirmed_coverage = data_coverage.known(&asked);
+    let explicit_context_anchor = matches!(context_anchor, AskedAnchor::At(_));
 
     // An anchor at each entity's own time (`anchor_time='entity'`) is a
     // static query's only, of an entity table with a time column, with the
@@ -4491,9 +4514,25 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             span.map(|(_, end)| end),
             anchor_time,
             &context_anchor,
+            confirmed_coverage,
         )
         .await?
     };
+    let schedule = span
+        .map(|span| {
+            coverage::Schedule::new(
+                asker,
+                &data_coverage,
+                &asked,
+                span,
+                anchor,
+                context_anchor,
+                explicit_context_anchor,
+                earliest.unwrap_or(TIME_MAX),
+            )
+        })
+        .transpose()?;
+    let context_anchor = schedule.as_ref().map_or(context_anchor, |s| s.anchor);
 
     // The examples: a reservoir sample of the entity table, kept one row
     // per entity, with the entity table's columns the query reads; for a
@@ -4713,7 +4752,9 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     let drawing_since = asker.elapsed();
     let mut answering: usize;
     let mut selected_context: Option<RecordBatch> = None;
+    let mut skipped_coverage_windows = 0;
     let (kept, entity_key, indices, examples, labelled, labelled_rows, report) = loop {
+        let mut context_timed_out = false;
         // Seeds are optional. An unseeded provider warns only of a seed the
         // caller named, above, not of the default one.
         let (sampled, row_anchors) = if let Some(context) = &context_indices {
@@ -4778,13 +4819,11 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             (built.draw(&columns, &filters, draw_size, seed)?, None)
         } else if let Some(frames) = &frames {
             (frames.entities(entity, &columns, draw_size, &seed)?, None)
-        } else if let (true, Some((start, end))) = (per_anchor, &span) {
-            let step = timeframe(*start, *end, "anchor_time")?;
-            let floor = earliest.unwrap_or(TIME_MAX);
+        } else if let (true, Some(schedule)) = (per_anchor, &schedule) {
             let mut batches = Vec::new();
             let mut anchors: Vec<i64> = Vec::new();
-            let mut at = context_anchor;
-            loop {
+            let mut walk = schedule.walk();
+            while let Some(at) = walk.next()? {
                 let mut at_anchor = filters.clone();
                 at_anchor.extend(windowed_at(at));
                 let batch = drawn(
@@ -4805,11 +4844,12 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
                 if anchors.len() >= draw_size {
                     break;
                 }
-                at = sample::shift(at, -step, "anchor_time")?;
-                if at < floor {
+                if asker.elapsed().saturating_sub(drawing_since) >= time_limit {
+                    context_timed_out = true;
                     break;
                 }
             }
+            skipped_coverage_windows = skipped_coverage_windows.max(walk.skipped);
             let schema = batches[0].schema();
             let sampled = arrow_select::concat::concat_batches(&schema, &batches)
                 .map_err(|_| internal("the draws at each anchor do not make one batch"))?;
@@ -4946,15 +4986,17 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             sample::Examples { index, anchors }
         } else {
             match &span {
-                Some((start, end)) => sample::temporal_examples_with_validity(
-                    &mut rng,
-                    kept.len(),
-                    validity,
-                    context_anchor,
-                    timeframe(*start, *end, "anchor_time")?,
-                    earliest.unwrap_or(TIME_MAX),
-                    draw_size,
-                )?,
+                Some(_) => {
+                    let (examples, skipped, timed_out) = schedule
+                        .as_ref()
+                        .expect("temporal schedule")
+                        .examples(&mut rng, kept.len(), validity, draw_size, || {
+                            asker.elapsed().saturating_sub(drawing_since) >= time_limit
+                        })?;
+                    context_timed_out |= timed_out;
+                    skipped_coverage_windows = skipped_coverage_windows.max(skipped);
+                    examples
+                }
                 None if anchor_entity => sample::entity_examples(
                     &mut rng,
                     kept.len(),
@@ -5039,7 +5081,9 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         draws += 1;
         last_drawn = sampled.num_rows();
         drawn_rows = drawn_rows.saturating_add(sampled.num_rows() as u64);
-        let next = if context_indices.is_some() && span.is_none() {
+        let next = if context_timed_out && labelled_rows.len() < wanted_examples {
+            Err(ContextStop::TimeLimit)
+        } else if context_indices.is_some() && span.is_none() {
             Err(if labelled_rows.len() >= wanted_examples {
                 ContextStop::Full
             } else {
@@ -5089,6 +5133,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             }
         }
     };
+    coverage::shortage(asker, skipped_coverage_windows);
     // Each route through a shared parent said, with how many of the
     // entities labelled reach no parent.
     for pending in shared_warnings {
@@ -5748,7 +5793,12 @@ fn shared_anchor() -> CoreError {
 /// anchor given (`context_anchor_time`), or the window's end
 /// (`end`, a temporal query's) before the anchor, by the calendar for
 /// months, a static query's being the anchor itself. Also the earliest
-/// time of those tables, where it was read.
+/// time of those tables, where it was read. Confirmed recording coverage
+/// replaces observed event bounds when checking context completeness.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the two anchors and their observed or confirmed bounds"
+)]
 async fn anchors_checked(
     asker: &Asker,
     memo: &mut Memo<'_>,
@@ -5757,6 +5807,7 @@ async fn anchors_checked(
     end: Option<Offset>,
     anchor_time: Option<Scalar>,
     context_given: &AskedAnchor,
+    confirmed_coverage: bool,
 ) -> Result<(i64, i64, Option<i64>), CoreError> {
     let mut bounds: Option<Bounds> = None;
     let anchor = match anchor_time {
@@ -5794,10 +5845,13 @@ async fn anchors_checked(
     };
     let bounds = match bounds {
         Some(bounds) => Some(bounds),
+        None if confirmed_coverage => None,
         None if bounded.is_empty() => None,
         None => Some(time_bounds(memo, read_times, bounded).await?),
     };
-    if let Some(bounds) = &bounds {
+    if let Some(bounds) = &bounds
+        && !confirmed_coverage
+    {
         // Each names the times, as the reference's words show them.
         let at = |value: i64| {
             Detail::Scalar(Scalar::Timestamp {

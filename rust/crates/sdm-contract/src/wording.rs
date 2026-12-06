@@ -1406,6 +1406,20 @@ pub fn template(sentence: Sentence) -> Template {
         S::ColumnsUnreadSeveral => said(
             r#"{columns!c} are typed text, which this model does not read, so they are left out of the request and they contribute nothing to the prediction. Type a column categorical if its values are labels rather than prose, or leave it out to say so."#,
         ),
+        S::UndatedFilterValues => said(
+            "This filter uses supplied values for all dates. Historical values are not reconstructed.",
+        ),
+        S::DataCoverageInvalid => said("Invalid data_coverage: {reason}."),
+        S::DataCoverageUnknown => said(
+            "Confirmed data coverage is unknown for {tables}; context sampling keeps its existing behavior and may include incomplete answer periods.",
+        ),
+        S::ContextCoverageAdjusted => said(
+            "Moved the context anchor from {previous_anchor!t} to {context_anchor!t} so past examples have complete answer periods. Prediction dates are unchanged.",
+        ),
+        S::ContextCoverageShortage => {
+            said("Skipped {skipped} incomplete context windows outside confirmed data coverage.")
+        }
+        S::ContextCoverageIncomplete => said("Cannot collect complete context windows: {reason}."),
         S::FilterChoseExamples => said(
             r#"the entity filter {condition!r} selects the labelled examples the model learns from, and does not narrow the {entities} rows named for scoring. Those are scored as given, whether or not they satisfy it. Pass only indices that satisfy the condition if that is what you meant."#,
         ),

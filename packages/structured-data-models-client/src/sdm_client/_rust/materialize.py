@@ -44,6 +44,7 @@ TAKEN = frozenset(
         'top_k',
         'rows_per_call',
         'context_time_limit',
+        'data_coverage',
         'lag_timesteps',
         'context_anchor_time',
         'exclude_cols_dict',
@@ -69,6 +70,7 @@ VALUED = frozenset(
         'top_k',
         'rows_per_call',
         'context_time_limit',
+        'data_coverage',
         'lag_timesteps',
         'exclude_cols_dict',
         'max_pq_iterations',
@@ -439,6 +441,7 @@ def gather(
             attachments,
             provider=provider,
             state=materializer._core_sampler_state,
+            notice_state=materializer._core_notice_state,
         )
     return unpack(finished)
 

@@ -5083,7 +5083,9 @@
           "packages/structured-data-models-client/tests/test_frame_materialize_core.py::test_materializer_snapshot_does_not_alias_input_buffers",
           "packages/structured-data-models-client/tests/test_frame_materialize_core.py::test_temporal_frame_materialization",
           "packages/structured-data-models-client/tests/test_frame_materialize_core.py::test_link_prediction_frame_materialization",
-          "packages/structured-data-models-client/tests/test_frame_materialize_core.py::test_composite_neighbor_identity_is_materialized"
+          "packages/structured-data-models-client/tests/test_frame_materialize_core.py::test_composite_neighbor_identity_is_materialized",
+          "packages/structured-data-models-client/tests/test_complete_context_windows.py",
+          "packages/structured-data-models-client/tests/test_undated_filter_notice.py"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/RelationalTest.java#candidateNumbersKeepTheirExactValuesAcrossTheBoundary",
@@ -5098,7 +5100,9 @@
           "java/src/test/java/com/nvidia/sdm/RelationalTest.java#equivalentQuoteStylesKeepTheSameSessionQuestion",
           "java/src/test/java/com/nvidia/sdm/RelationalTest.java#ordinaryNumericCandidateTypesKeepExactIntegralValues",
           "java/src/test/java/com/nvidia/sdm/RelationalTest.java#laterSessionFailureRetainsAlreadyAnsweredRows",
-          "java/src/test/java/com/nvidia/sdm/RelationalTest.java#failedDeleteCanRetryAndClientCloseAttemptsEverySession"
+          "java/src/test/java/com/nvidia/sdm/RelationalTest.java#failedDeleteCanRetryAndClientCloseAttemptsEverySession",
+          "java/src/test/java/com/nvidia/sdm/CompleteContextWindowsTest.java",
+          "java/src/test/java/com/nvidia/sdm/UndatedFilterNoticeTest.java"
         ]
       },
       "ownership": {
@@ -12239,6 +12243,11 @@
       "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
       "record": "api_inventory/java/com.nvidia.sdm.MaterializeOptions$Builder#public com.nvidia.sdm.MaterializeOptions$Builder contextIndices(java.lang.Object...);",
       "reason": "Adds the contextIndices builder overload, tied to java/src/test/java/com/nvidia/sdm/ContextIndicesTest.java#singleTableSelectionKeepsTabularDispatch for exact eligible context and scoring identity behavior."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_contracts/relational-materialization",
+      "reason": "Adds confirmed recording intervals through existing generic materialize options and one suppressible undated-filter notice per query configuration. Tests cover exact historical labels and input cutoffs, calendar steps, explicit-date validation, notice lifetime and representative non-SQL Sources in Python and Java."
     }
   ],
   "capabilities": [

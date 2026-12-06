@@ -165,6 +165,8 @@ pub struct Asked {
     /// built ([`request_flags`]).
     pub max_pq_iterations: Option<Value>,
     pub context_anchor_time: Option<Value>,
+    /// Confirmed recording intervals; the materializer validates table names and dates.
+    pub data_coverage: Option<Value>,
     pub exclude_cols_dict: Option<Value>,
     pub use_prediction_time: Option<Value>,
     pub return_embeddings: Option<Value>,
@@ -286,6 +288,7 @@ pub fn values(given: Option<&Value>) -> Result<Asked, CoreError> {
         neighbors: None,
         max_pq_iterations: None,
         context_anchor_time: None,
+        data_coverage: None,
         exclude_cols_dict: None,
         use_prediction_time: None,
         return_embeddings: None,
@@ -360,6 +363,7 @@ pub fn values(given: Option<&Value>) -> Result<Asked, CoreError> {
             }
             ("max_pq_iterations", v) => asked.max_pq_iterations = Some(v.clone()),
             ("context_anchor_time", v) => asked.context_anchor_time = Some(v.clone()),
+            ("data_coverage", v) => asked.data_coverage = Some(v.clone()),
             ("exclude_cols_dict", v) => asked.exclude_cols_dict = Some(v.clone()),
             ("use_prediction_time", v) => asked.use_prediction_time = Some(v.clone()),
             ("return_embeddings", v) => asked.return_embeddings = Some(v.clone()),

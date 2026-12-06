@@ -32,7 +32,7 @@ import java.util.Objects;
  * {@code Map} of them), as Python's keyword arguments are: {@code random_seed}, {@code num_hops},
  * {@code num_neighbors}, {@code max_pq_iterations}, {@code use_prediction_time}, {@code
  * return_embeddings}, {@code exclude_cols_dict}, {@code prediction_statistic}, {@code
- * inference_config}, {@code rows_per_call}, {@code lag_timesteps}, {@code top_k}; one the core does
+ * inference_config}, {@code rows_per_call}, {@code lag_timesteps}, {@code top_k}, {@code data_coverage}; one the core does
  * not read is refused by it, {@code INVALID_REQUEST}.
  */
 public final class MaterializeOptions {

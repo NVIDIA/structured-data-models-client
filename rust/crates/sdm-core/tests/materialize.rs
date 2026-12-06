@@ -1104,7 +1104,7 @@ fn a_table_named_otherwise_is_read_by_its_source_name() {
         .collect();
     assert_eq!(tables, ["app_orders", "app_users"]);
     // Orders' foreign key, which no index covers.
-    assert_eq!(warnings, ["MISSING_INDICES"]);
+    assert_eq!(warnings, ["MISSING_INDICES", "DATA_COVERAGE_UNKNOWN"]);
     // Every request kind of the run to its result, each answered, names
     // the source's table ( fix 1, review P3-1): the time bounds, the
     // sample, the labels' and the first hop's neighbors, and the lookup.
@@ -1126,10 +1126,10 @@ fn a_table_named_otherwise_is_read_by_its_source_name() {
     // same index under the schema's name of the table covers nothing.
     let mut run = materialize(host(), &renamed(), QUERY, None).unwrap();
     let (_, warnings) = requests_to_the_sample(&mut run, &|| indexes(&[("app_orders", "user_id")]));
-    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(warnings, ["DATA_COVERAGE_UNKNOWN"]);
     let mut run = materialize(host(), &renamed(), QUERY, None).unwrap();
     let (_, warnings) = requests_to_the_sample(&mut run, &|| indexes(&[("orders", "user_id")]));
-    assert_eq!(warnings, ["MISSING_INDICES"]);
+    assert_eq!(warnings, ["MISSING_INDICES", "DATA_COVERAGE_UNKNOWN"]);
 }
 
 #[test]
@@ -1221,6 +1221,7 @@ fn the_options_the_host_passes_through_are_refused_by_name() {
         r#"{"num_hops": 6}"#,
         r#"{"num_neighbors": [8, 8, 4, 4, 2, 2]}"#,
         r#"{"num_neighbors": [4, 0]}"#,
+        r#"{"data_coverage": {"orders": [["2024-01-01", "2024-07-01"]]}}"#,
         r#"{"random_seed": null}"#,
         r#"{"max_pq_iterations": 2, "use_prediction_time": true}"#,
         r#"{"return_embeddings": "yes", "exclude_cols_dict": {"orders": ["price"]}}"#,
@@ -1268,6 +1269,62 @@ fn valued_run(values: &str) -> Run {
         Attachment::Bytes(values.as_bytes().to_vec()),
     );
     materialize_on(Arc::new(Plain), operation, attachments).unwrap()
+}
+
+#[test]
+fn confirmed_coverage_rejects_malformed_intervals_and_unknown_tables_before_reads() {
+    for value in [
+        r#"[]"#,
+        r#"{"missing": []}"#,
+        r#"{"orders": "2024-01-01"}"#,
+        r#"{"orders": [["2024-01-01"]]}"#,
+        r#"{"orders": [["2024-02-30", "2024-07-01"]]}"#,
+        r#"{"orders": [["2024-01-01T00:00:00", "2024-07-01"]]}"#,
+        r#"{"orders": [["2024-07-01", "2024-01-01"]]}"#,
+        r#"{"orders": [["2024-01-01", "2024-01-01"]]}"#,
+        r#"{"orders": [[0, 1]]}"#,
+    ] {
+        let error = valued_run(&format!(r#"{{"data_coverage":{value}}}"#))
+            .next()
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest, "{value}");
+        assert_eq!(
+            error.fields["field"],
+            Detail::text("data_coverage"),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn finite_confirmed_coverage_cannot_prove_an_unbounded_condition() {
+    let query = format!("{QUERY} WHERE COUNT(orders.*, -INF, 0, days) >= 0");
+    let (mut operation, mut attachments) = materialize_start(host(), &shop(), &query, None);
+    let Operation::Materialize(request) = &mut operation else {
+        unreachable!()
+    };
+    request.values = Some(AttachmentId(9));
+    attachments.insert(
+        AttachmentId(9),
+        Attachment::Bytes(
+            br#"{"data_coverage":{"orders":[["2023-01-01","2024-07-01"]]}}"#.to_vec(),
+        ),
+    );
+    let mut run = materialize_on(Arc::new(Plain), operation, attachments).unwrap();
+    let error = loop {
+        match run.next() {
+            Err(error) => break error,
+            Ok(Step::Fetch { requests }) => {
+                for asked in requests {
+                    let answer = catalog(&asked.request)
+                        .expect("incomplete coverage must stop before sampling");
+                    run.submit_fetch(asked.id, answer).unwrap();
+                }
+            }
+            other => panic!("incomplete coverage was accepted: {other:?}"),
+        }
+    };
+    assert_eq!(error.sentence, Sentence::ContextCoverageIncomplete);
 }
 
 #[test]
@@ -1878,7 +1935,7 @@ fn a_provider_without_index_advice_is_neither_asked_for_indexes_nor_warned() {
             ..
         }
     ));
-    assert_eq!(warnings, ["MISSING_INDICES"]);
+    assert_eq!(warnings, ["MISSING_INDICES", "DATA_COVERAGE_UNKNOWN"]);
     let mut run = materialize(
         host_with(Some(NullOrder::Last), None),
         &renamed(),
@@ -1895,7 +1952,7 @@ fn a_provider_without_index_advice_is_neither_asked_for_indexes_nor_warned() {
             .any(|(r, _)| matches!(r, DataRequest::Describe { .. })),
         "{silent:?}"
     );
-    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(warnings, ["DATA_COVERAGE_UNKNOWN"]);
     assert_eq!(
         silent.iter().map(|(r, _)| r).collect::<Vec<_>>(),
         advised[1..].iter().map(|(r, _)| r).collect::<Vec<_>>()
@@ -1914,7 +1971,7 @@ fn a_provider_without_index_advice_is_neither_asked_for_indexes_nor_warned() {
             .collect()
     };
     let (shipped, warnings) = duckdb_run(duckdb());
-    assert_eq!(warnings, ["MISSING_INDICES"]);
+    assert_eq!(warnings, ["MISSING_INDICES", "DATA_COVERAGE_UNKNOWN"]);
     let shipped = statements(&shipped);
     // The index read comes once the tables are read as they stand (the
     // owner's plan B), before anything is sampled.
@@ -1929,7 +1986,7 @@ fn a_provider_without_index_advice_is_neither_asked_for_indexes_nor_warned() {
     );
     let (forgotten, warnings) = duckdb_run(duckdb_with(|c| c.index_advice = None));
     let forgotten = statements(&forgotten);
-    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(warnings, ["DATA_COVERAGE_UNKNOWN"]);
     let mut unread = shipped.clone();
     unread.remove(at);
     assert_eq!(forgotten, unread);
@@ -1947,15 +2004,19 @@ fn an_index_the_reader_cannot_resolve_covers_nothing() {
         let answer = duckdb_indexes(expressions);
         steps_to_the_result(&mut run, &|| answer.clone()).1
     };
-    assert!(warned(&["[user_id]"]).is_empty());
-    assert!(warned(&["['\"user_id\"']"]).is_empty());
+    assert_eq!(warned(&["[user_id]"]), ["DATA_COVERAGE_UNKNOWN"]);
+    assert_eq!(warned(&["['\"user_id\"']"]), ["DATA_COVERAGE_UNKNOWN"]);
     for unresolved in [
         "[user_id, ts]",
         "[ts, user_id]",
         "['(COALESCE(user_id, 0))', '(lower(\\',\\'))']",
         "['(COALESCE(user_id, 0))']",
     ] {
-        assert_eq!(warned(&[unresolved]), ["MISSING_INDICES"], "{unresolved}");
+        assert_eq!(
+            warned(&[unresolved]),
+            ["MISSING_INDICES", "DATA_COVERAGE_UNKNOWN"],
+            "{unresolved}"
+        );
     }
     // A host provider's list naming a null column is unresolved too.
     let mut builder =
@@ -1977,7 +2038,7 @@ fn an_index_the_reader_cannot_resolve_covers_nothing() {
     ]);
     let mut run = materialize(host(), &shop(), QUERY, None).unwrap();
     let (_, warnings) = steps_to_the_result(&mut run, &|| with_null.clone());
-    assert_eq!(warnings, ["MISSING_INDICES"]);
+    assert_eq!(warnings, ["MISSING_INDICES", "DATA_COVERAGE_UNKNOWN"]);
 }
 
 // --- the sampler state ---------------------------------
@@ -2070,7 +2131,7 @@ fn a_second_call_skips_the_reads_the_first_made() {
             "neighbors"
         ]
     );
-    assert_eq!(steps.1, ["MISSING_INDICES"]);
+    assert_eq!(steps.1, ["MISSING_INDICES", "DATA_COVERAGE_UNKNOWN"]);
     let first_left = left(&mut first).unwrap();
     assert_eq!(first_left.0, SAMPLER_STATE_VERSION);
     let kept = memo(&first_left);
@@ -2089,7 +2150,7 @@ fn a_second_call_skips_the_reads_the_first_made() {
         kinds(&again),
         ["sample_entities", "neighbors", "lookup", "neighbors"]
     );
-    assert!(again.1.is_empty(), "{:?}", again.1);
+    assert_eq!(again.1, ["DATA_COVERAGE_UNKNOWN"]);
     assert_eq!(memo(&left(&mut second).unwrap()), kept);
     // The same requests from the sample on, the time bounds the memo kept
     // standing for those read.
@@ -2106,14 +2167,14 @@ fn each_materializer_checks_once() {
         let mut run = handing_back(&shop(), None, &[], vec![Some(0), Some(1)]).unwrap();
         let steps = steps_to_the_result(&mut run, &|| indexes(&[]));
         assert_eq!(steps.0[0].0.name(), "describe");
-        assert_eq!(steps.1, ["MISSING_INDICES"]);
+        assert_eq!(steps.1, ["MISSING_INDICES", "DATA_COVERAGE_UNKNOWN"]);
         states.push(left(&mut run).unwrap());
     }
     for held in &states {
         let mut run = handing_back(&shop(), Some(held), &[], vec![Some(0), Some(1)]).unwrap();
         let steps = steps_to_the_result(&mut run, &|| indexes(&[]));
         assert_eq!(steps.0[0].0.name(), "sample_entities");
-        assert!(steps.1.is_empty());
+        assert_eq!(steps.1, ["DATA_COVERAGE_UNKNOWN"]);
     }
 }
 
@@ -2132,7 +2193,7 @@ fn a_failure_before_the_check_leaves_it_to_the_next_run() {
     let mut next = handing_back(&shop(), Some(&held), &[], vec![Some(0), Some(1)]).unwrap();
     let steps = steps_to_the_result(&mut next, &|| indexes(&[]));
     assert_eq!(steps.0[0].0.name(), "describe");
-    assert_eq!(steps.1, ["MISSING_INDICES"]);
+    assert_eq!(steps.1, ["MISSING_INDICES", "DATA_COVERAGE_UNKNOWN"]);
 }
 
 #[test]
@@ -2150,7 +2211,7 @@ fn a_failure_after_the_check_keeps_it() {
     let mut next = handing_back(&shop(), Some(&held), &[], vec![Some(0), Some(1)]).unwrap();
     let steps = steps_to_the_result(&mut next, &|| indexes(&[]));
     assert_eq!(steps.0[0].0.name(), "time_bounds");
-    assert!(steps.1.is_empty());
+    assert_eq!(steps.1, ["DATA_COVERAGE_UNKNOWN"]);
     // And a run refused after the time bounds (an anchor before the data)
     // keeps them too.
     let (mut operation, attachments) = materialize_start(host(), &shop(), QUERY, None);
@@ -2272,7 +2333,7 @@ fn a_state_made_under_another_source_is_not_read() {
     let steps = steps_to_the_result(&mut run, &|| indexes(&[]));
     assert_eq!(steps.0[0].0.name(), "describe");
     assert_eq!(steps.0[1].0.name(), "time_bounds");
-    assert_eq!(steps.1, ["MISSING_INDICES"]);
+    assert_eq!(steps.1, ["MISSING_INDICES", "DATA_COVERAGE_UNKNOWN"]);
     let own = left(&mut run).unwrap();
     assert_ne!(memo(&own).source, memo(&foreign).source);
     // A column's meaning edited since is not another source: the memo is
@@ -2332,7 +2393,12 @@ fn the_coverage_warning_is_given_on_every_run_that_meets_it() {
         // Followed by where the examples drawn were lost, on every run.
         assert_eq!(
             warnings,
-            ["MISSING_INDICES", "CONTEXT_COVERAGE", "CONTEXT_SHORT"]
+            [
+                "MISSING_INDICES",
+                "DATA_COVERAGE_UNKNOWN",
+                "CONTEXT_COVERAGE",
+                "CONTEXT_SHORT"
+            ]
         );
     }
 }

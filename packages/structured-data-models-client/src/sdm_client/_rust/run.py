@@ -208,6 +208,7 @@ def run(
     given: set[str] | None = None,
     kept: list[dict[str, Any]] | None = None,
     state: dict[str, Any] | None = None,
+    notice_state: errors._NoticeState | None = None,
 ) -> Finished:
     r"""Runs ``operation`` to its result, with the attachments its fields name.
 
@@ -255,7 +256,15 @@ def run(
         errors.raise_from_core(refused.control, refused.attachments)
     try:
         return _steps(
-            core, handle, provider, model, quiet, given, kept, model_endpoints
+            core,
+            handle,
+            provider,
+            model,
+            quiet,
+            given,
+            kept,
+            model_endpoints,
+            notice_state,
         )
     finally:
         if state is not None:
@@ -302,6 +311,7 @@ def _steps(
     given: set[str] | None,
     kept: list[dict[str, Any]] | None = None,
     model_endpoints: ModelEndpoints | None = None,
+    notice_state: errors._NoticeState | None = None,
 ) -> Finished:
     r"""The run's steps, each answered, to its result."""
     driver_class: str | None = None
@@ -313,7 +323,7 @@ def _steps(
         try:
             control, sent = handle.next()
         except core.CoreError as failed:
-            _warn(handle, quiet, given, kept)
+            _warn(handle, quiet, given, kept, notice_state)
             error = errors.error_from_core(
                 failed.control, failed.attachments, driver_class=driver_class
             )
@@ -341,7 +351,7 @@ def _steps(
                 error.message = f'{error.message}: {transport.message}'
                 error.details = {**transport.details, **error.details}
             raise error from None
-        _warn(handle, quiet, given, kept)
+        _warn(handle, quiet, given, kept, notice_state)
         step = codec.read(control, sent)
         if step['message'] != 'step':
             raise StructuredDataError(
@@ -599,10 +609,16 @@ def _warn(
     quiet: frozenset[str],
     given: set[str] | None,
     kept: list[dict[str, Any]] | None = None,
+    notice_state: errors._NoticeState | None = None,
 ) -> None:
     taken = handle.take_warnings()
     if taken is not None:
         control, sent = taken
         errors.warn_from_core(
-            control, sent, quiet=quiet, given=given, held=kept
+            control,
+            sent,
+            quiet=quiet,
+            given=given,
+            held=kept,
+            notice_state=notice_state,
         )

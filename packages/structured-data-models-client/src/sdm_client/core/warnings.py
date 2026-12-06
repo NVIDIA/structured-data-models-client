@@ -7,6 +7,22 @@ r"""Where a warning should say it came from, and what kind it is."""
 from __future__ import annotations
 
 import sys
+import threading
+
+
+class _NoticeState:
+    """Present each configuration once, including concurrent source calls."""
+
+    def __init__(self) -> None:
+        self._seen: set[str] = set()
+        self._lock = threading.Lock()
+
+    def first(self, configuration: str) -> bool:
+        with self._lock:
+            if configuration in self._seen:
+                return False
+            self._seen.add(configuration)
+            return True
 
 
 class SDMWarning(UserWarning):

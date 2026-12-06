@@ -16,6 +16,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * An in-memory Relational graph and its continuing sampler state.
@@ -25,12 +27,18 @@ import java.util.Objects;
  */
 public final class RelationalMaterializer implements AutoCloseable {
   private final Schema schema;
+  private final Set<String> noticeState;
   private NativeFrameGraph graph;
   private SanitizationReport sanitizationReport = SanitizationReport.unavailable();
   private boolean closed;
 
   public RelationalMaterializer(Schema schema) {
+    this(schema, ConcurrentHashMap.newKeySet());
+  }
+
+  RelationalMaterializer(Schema schema, Set<String> noticeState) {
     this.schema = Objects.requireNonNull(schema, "schema");
+    this.noticeState = noticeState;
     if (schema.data().isEmpty()) throw new StructuredDataException(
         "an in-memory materializer needs Schema.fromData()", "INVALID_REQUEST", Map.of(), null);
   }
@@ -79,7 +87,7 @@ public final class RelationalMaterializer implements AutoCloseable {
       op.put("context_indices", 5);
       attached.put(5, Indices.column(options.contextIndices(), ArrowData.allocator()));
     }
-    try (Host.Finished finished = Host.run(op, attached)) {
+    try (Host.Finished finished = Host.run(op, attached, new Host.Call(null, null, Map.of(), noticeState))) {
       Results.Gathered gathered = (Results.Gathered) Results.expect(finished.result(), "materialize");
       @SuppressWarnings("unchecked") Map<String, Object> state = (Map<String, Object>) finished.result().get("state");
       MaterializedRequest retained = new MaterializedRequest(state, finished);
@@ -93,7 +101,8 @@ public final class RelationalMaterializer implements AutoCloseable {
     if (closed) throw new StructuredDataException("this materializer was closed", "INVALID_CONFIGURATION", Map.of(), null);
     try (Host.Finished finished = Host.run(
         Map.of("op", "labels_frames", "graph", 1, "input", 2),
-        Map.of(1, graph(), 2, Host.attachment(options.input(query.question()))))) {
+        Map.of(1, graph(), 2, Host.attachment(options.input(query.question()))),
+        new Host.Call(null, null, Map.of(), noticeState))) {
       return PredictiveQuery.labelTable(finished);
     }
   }

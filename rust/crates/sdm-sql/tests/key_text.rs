@@ -566,6 +566,89 @@ fn a_postgres_seed_time_is_written_as_the_old_client_writes_it() {
 }
 
 #[test]
+fn postgres_window_bounds_round_outward_by_comparison_and_keep_timestamp_keys_exact() {
+    let value = 1_717_199_999_999_999_999_i64;
+    for (declared, reverse, nanos, expected) in [
+        (
+            Some("timestamp without time zone"),
+            false,
+            value,
+            "2024-05-31T23:59:59.999999",
+        ),
+        (
+            Some("timestamp with time zone"),
+            true,
+            value,
+            "2024-06-01T00:00:00",
+        ),
+        (
+            Some("timestamp(3) without time zone"),
+            false,
+            value,
+            "2024-05-31T23:59:59.999000",
+        ),
+        (
+            Some("timestamp(0) with time zone"),
+            true,
+            value,
+            "2024-06-01T00:00:00",
+        ),
+        (Some("date"), false, value, "2024-05-31T00:00:00"),
+        (Some("date"), true, value, "2024-06-01T00:00:00"),
+        (Some("timestamp"), false, -1, "1969-12-31T23:59:59.999999"),
+        (Some("timestamp"), true, -1, "1970-01-01T00:00:00"),
+        (Some("text"), false, value, "2024-05-31T23:59:59.999999999"),
+        (None, false, value, "2024-05-31T23:59:59.999999999"),
+    ] {
+        let mut request = neighbors(r#""orders""#);
+        let DataRequest::Neighbors { seeds, window, .. } = &mut request else {
+            unreachable!()
+        };
+        seeds.columns[0].column_type = sdm_contract::ColumnType::Timestamp {
+            unit: sdm_contract::Unit::Ns,
+            zone: None,
+        };
+        let window = window.as_mut().unwrap();
+        window.source_type = declared.map(str::to_owned);
+        window.lower.as_mut().unwrap().inclusive = reverse;
+        window.upper.as_mut().unwrap().inclusive = !reverse;
+        let time = DataType::Timestamp(TimeUnit::Nanosecond, None);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", time.clone(), true),
+            Field::new("batch", DataType::Int64, false),
+            Field::new("end", time.clone(), false),
+            Field::new("start", time, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(TimestampNanosecondArray::from(vec![value])),
+                Arc::new(Int64Array::from(vec![0])),
+                Arc::new(TimestampNanosecondArray::from(vec![nanos])),
+                Arc::new(TimestampNanosecondArray::from(vec![nanos])),
+            ],
+        )
+        .unwrap();
+        let (_, bound) = bind_on(
+            "postgres",
+            &request,
+            KeyData {
+                schema,
+                batches: vec![batch],
+            },
+        );
+        let text = texts(&bound);
+        assert_eq!(
+            text,
+            [format!(
+                r#"[{{"id":"2024-05-31 23:59:59.999999999","e":"{expected}","s":"{expected}"}}]"#
+            )],
+            "{declared:?} reversed={reverse}"
+        );
+    }
+}
+
+#[test]
 fn a_postgres_key_set_past_the_budget_is_split_as_the_old_client_splits_it() {
     let request = lookup(r#"{"type":"int64"}"#, r#""users""#);
     let keys = many_keys(300_000);

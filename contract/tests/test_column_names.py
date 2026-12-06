@@ -115,9 +115,10 @@ def _core_answer(vector_id: str) -> dict[str, Any]:
         }
         assert answer['schema']['tables']
         assert answer['payloads']
+        # Static targets warn about scored answers, temporal targets about coverage.
         assert answer['sdm_warnings'] == {
             'from_source': 0,
-            'materialize': int(vector['role'] == 'target'),
+            'materialize': 1,
         }
     return answer
 
