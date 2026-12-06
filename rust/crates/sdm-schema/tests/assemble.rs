@@ -1132,9 +1132,8 @@ fn every_warning_given_is_listed_and_every_listed_one_is_given() {
         WarningCode::DatesReadDayFirst,
         WarningCode::KeyCandidatesTied,
     ];
-    // Said only where a time is read through a link, which the
-    // assemble tests of `derive` cover.
-    let unsaid = [Sentence::TimeThroughLink];
+    // Linked clocks are covered by derive and materialization tests.
+    let unsaid = [Sentence::TimeThroughLink, Sentence::LinkedTimeValuesMissing];
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     for warning in &given {
         assert!(warning.holds_to_table(), "{warning:?}");

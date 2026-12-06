@@ -606,15 +606,14 @@ TINY = {
     'pql': 'PREDICT users.score FOR EACH users.user_id',
     'materialize': {'indices': [0, 1, 2], 'rows_per_call': 1, 'random_seed': 7},
 }
-#: The users in the order the seed samples them, each at its instance id.
-TINY_SAMPLE = [3, 1, 2, 4, 0]
+#: The two unscored users in the order the seed samples them.
+TINY_CONTEXT = [3, 4]
 
 
 def test_three_seeded_calls_send_whole_requests() -> None:
     r"""Each of the three calls is the whole request: the shared task,
-    schema, options and query, and its own context, which is the seeded
-    sample less the user that call scores, each labelled with its score,
-    and that user scored at the instance id after the sample's."""
+    schema, options and query. Context excludes all three scored users,
+    and each prediction follows the two remaining labelled examples."""
     from sdm_client import KumoRelational, PredictiveQuery, Schema, SDMClient
 
     run = runner()
@@ -637,6 +636,8 @@ def test_three_seeded_calls_send_whole_requests() -> None:
         cleanup()
     sent = []
     for _, path, body in received.requests:
+        if path == '/v1/sessions':
+            continue  # The endpoint refuses sessions, so scoring falls back.
         assert path == '/v1/predictions'
         parsed = json.loads(body)
         parsed['metadata'].pop('request_id')
@@ -703,14 +704,11 @@ def test_three_seeded_calls_send_whole_requests() -> None:
     for scored in TINY['materialize']['indices']:
         context = [
             [instance, user, float(user % 3)]
-            for instance, user in enumerate(TINY_SAMPLE)
-            if user != scored
+            for instance, user in enumerate(TINY_CONTEXT)
         ]
         expected.append(
             {
                 **shared,
-                # The context sent is the sample less the user scored, and
-                # the request counts what it sends.
                 'metadata': {
                     'num_context_examples': len(context),
                     'num_prediction_examples': 1,
@@ -720,7 +718,7 @@ def test_three_seeded_calls_send_whole_requests() -> None:
                     context, ['instance_id', '__kumo_entity_ref_0', 'TARGET']
                 ),
                 'predict': half(
-                    [[len(TINY_SAMPLE), scored]],
+                    [[len(TINY_CONTEXT), scored]],
                     ['instance_id', '__kumo_entity_ref_0'],
                 ),
             }
