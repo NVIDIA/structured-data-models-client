@@ -177,6 +177,7 @@ pub(crate) struct Inputs {
     pub description: SourceDescription,
     pub query: Question,
     pub indices: Option<ArrowData>,
+    pub context_indices: Option<ArrowData>,
     /// The rows a ranking is over (`Materialize.candidates`), as the host
     /// gave them.
     pub candidates: Option<Vec<sdm_contract::ops::GivenCandidate>>,
@@ -3445,6 +3446,75 @@ pub(crate) enum Gathered {
     Done(OperationResult),
 }
 
+/// Admit both scored keys and explicitly selected context keys by the same type rules.
+fn typed_indices(
+    indices: &ArrayRef,
+    entity: &Table,
+    key: &str,
+    frames: Option<&frames::FrameGraph>,
+    held: &DataType,
+    field: &str,
+) -> Result<ArrayRef, CoreError> {
+    let folded_from =
+        crate::folding::folded_from(key, entity.columns.iter().map(|c| c.name.as_str()));
+    let typed = match folded_from {
+        Some(column) => {
+            let held = match &frames {
+                Some(frames) => frames.column_type(&entity.name, &column)?,
+                None => entity
+                    .column(&column)
+                    .map(|c| c.received.to_arrow())
+                    .ok_or_else(|| internal("a folded key's column is not in the graph"))?,
+            };
+            let uncast = || {
+                invalid(
+                    Sentence::EntityUncast,
+                    "an entity to predict for does not cast to the type of the entity table's key",
+                    field,
+                )
+            };
+            let mut exact = None;
+            let typed = match &held {
+                DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) => {
+                    exact = match indices.data_type() {
+                        DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) => {
+                            Some(Arc::clone(indices))
+                        }
+                        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+                            let zone = match &held {
+                                DataType::Timestamp(_, zone) => zone.clone(),
+                                _ => None,
+                            };
+                            Some(
+                                arrow_cast::cast(
+                                    indices,
+                                    &DataType::Timestamp(ArrowUnit::Nanosecond, zone),
+                                )
+                                .map_err(|_| uncast())?,
+                            )
+                        }
+                        _ => None,
+                    };
+                    arrow_cast::cast(indices, &held).map_err(|_| uncast())?
+                }
+                _ => keys::cast(indices, &held)?,
+            };
+            let encoded =
+                sdm_engine::fold::encode_arrays(&[typed], std::slice::from_ref(&column), &[false])?;
+            // Narrowing a timestamp must never turn a missing key into
+            // a different, existing instant, including lookup seeds.
+            if let Some(exact) = exact
+                && sdm_engine::fold::encode_arrays(&[exact], &[column], &[false])? != encoded
+            {
+                return Err(uncast());
+            }
+            Arc::new(encoded) as ArrayRef
+        }
+        None => keys::cast(indices, held)?,
+    };
+    Ok(typed)
+}
+
 pub(crate) async fn run(asker: Asker, inputs: Inputs) -> Result<OperationResult, CoreError> {
     let (steps, ranked, facts, links) = resolved(&inputs);
     // A ranking, asked as one binary question per candidate.
@@ -3779,6 +3849,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         pending,
         query,
         indices,
+        context_indices,
         anchor_time,
         facts,
         zones,
@@ -3854,6 +3925,19 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         ));
     }
     let indices = Arc::clone(indices.column(0));
+    let context_indices = context_indices
+        .map(|data| {
+            let batch = one_batch(&data)?;
+            if batch.num_columns() != 1 {
+                return Err(invalid(
+                    Sentence::IndicesNotOneColumn,
+                    "the context entities are one column",
+                    "context_indices",
+                ));
+            }
+            Ok(Arc::clone(batch.column(0)))
+        })
+        .transpose()?;
     if indices.is_empty() {
         return Err(invalid(
             Sentence::IndicesEmpty,
@@ -4453,6 +4537,46 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         None
     };
     let columns = entity.ordered(&entity_columns);
+    let context_indices = context_indices
+        .map(|indices| {
+            if indices.is_empty() {
+                return Err(
+                    CoreError::new(Sentence::NoContextRows, "no context rows are left")
+                        .with_field("context_rows", count(0)),
+                );
+            }
+            if !validation.composite_parts.is_empty() {
+                return composite::indices(
+                    &indices,
+                    entity,
+                    frames.as_ref(),
+                    &validation.composite_parts,
+                );
+            }
+            let held = match &frames {
+                Some(frames) => frames.column_type(&entity.name, &key)?,
+                None => entity
+                    .column(&key)
+                    .map(|column| column.received.to_arrow())
+                    .ok_or_else(|| internal("the entity key is absent"))?,
+            };
+            typed_indices(
+                &indices,
+                entity,
+                &key,
+                frames.as_ref(),
+                &held,
+                "context_indices",
+            )
+        })
+        .transpose()?;
+    let allowed_context = context_indices
+        .as_ref()
+        .map(|indices| {
+            crate::subgraph::key_values(entity, &key, indices)
+                .map(|keys| keys.into_iter().collect::<BTreeSet<_>>())
+        })
+        .transpose()?;
     // The draw, its examples and their labels; drawn again, larger, while
     // the labels keep fewer than the context asks for and the source has
     // more rows than were drawn, within the rows a request may draw
@@ -4467,10 +4591,51 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // request allows (`context_time_limit`); one already reading runs on.
     // The time is the host's, told with its replies.
     let drawing_since = asker.elapsed();
-    let (kept, entity_key, indices, examples, mut labelled, mut labelled_rows, report) = loop {
+    let mut answering: usize;
+    let (kept, entity_key, indices, examples, labelled, labelled_rows, report) = loop {
         // Seeds are optional. An unseeded provider warns only of a seed the
         // caller named, above, not of the default one.
-        let (sampled, row_anchors) = if let Some(built) = value_entity {
+        let (sampled, row_anchors) = if let Some(context) = &context_indices {
+            // Look up the caller's allowed population before the existing example
+            // sampler runs. Filtering a full-table sample can underfill a small set.
+            let rows = if let Some(frames) = &frames {
+                frames.lookup(entity, context, &columns)?
+            } else if let Some(built) = value_entity {
+                built.draw(
+                    &columns,
+                    &filters,
+                    usize::MAX,
+                    seed.to_u128()
+                        .ok_or_else(|| internal("a values seed exceeds u128"))?,
+                )?
+            } else {
+                read_times.read(
+                    asker,
+                    entity,
+                    one_batch(
+                        &ask(
+                            asker,
+                            sample::by_pkey(
+                                entity,
+                                columns.clone(),
+                                key_set(asker, sample::seeds(context.clone(), vec![])?)?,
+                                true,
+                            )?,
+                        )
+                        .await?,
+                    )?,
+                )?
+            };
+            // Required even for a provider that over-returns its lookup rows.
+            let allowed = allowed_context.as_ref().expect("context keys are admitted");
+            let keys = crate::subgraph::key_values(entity, &key, named(&rows, &key)?)?;
+            let selected: Vec<_> = keys
+                .iter()
+                .enumerate()
+                .filter_map(|(row, key)| allowed.contains(key).then_some(row))
+                .collect();
+            (take_batch(&rows, &selected)?, None)
+        } else if let Some(built) = value_entity {
             let seed = seed
                 .to_u128()
                 .ok_or_else(|| internal("a seed of a draw of values past u128"))?;
@@ -4590,66 +4755,14 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         // not cast is the caller's error, never the core's.
         // A key folded from one column (`date-keys.md`): the entities are
         // given as that column's values, folded as its rows are.
-        let folded_from =
-            crate::folding::folded_from(&key, entity.columns.iter().map(|c| c.name.as_str()));
-        let indices = match folded_from {
-            Some(column) => {
-                let held = match &frames {
-                    Some(frames) => frames.column_type(&asked.entity_table, &column)?,
-                    None => entity
-                        .column(&column)
-                        .map(|c| c.received.to_arrow())
-                        .ok_or_else(|| internal("a folded key's column is not in the graph"))?,
-                };
-                let uncast = || {
-                    invalid(
-                        Sentence::EntityUncast,
-                        "an entity to predict for does not cast to the type of the entity table's key",
-                        "indices",
-                    )
-                };
-                let mut exact = None;
-                let typed = match &held {
-                    DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) => {
-                        exact = match indices.data_type() {
-                            DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) => {
-                                Some(Arc::clone(&indices))
-                            }
-                            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
-                                let zone = match &held {
-                                    DataType::Timestamp(_, zone) => zone.clone(),
-                                    _ => None,
-                                };
-                                Some(
-                                    arrow_cast::cast(
-                                        &indices,
-                                        &DataType::Timestamp(ArrowUnit::Nanosecond, zone),
-                                    )
-                                    .map_err(|_| uncast())?,
-                                )
-                            }
-                            _ => None,
-                        };
-                        arrow_cast::cast(&indices, &held).map_err(|_| uncast())?
-                    }
-                    _ => keys::cast(&indices, &held)?,
-                };
-                let encoded = sdm_engine::fold::encode_arrays(
-                    &[typed],
-                    std::slice::from_ref(&column),
-                    &[false],
-                )?;
-                // Narrowing a timestamp must never turn a missing key into
-                // a different, existing instant, including lookup seeds.
-                if let Some(exact) = exact
-                    && sdm_engine::fold::encode_arrays(&[exact], &[column], &[false])? != encoded
-                {
-                    return Err(uncast());
-                }
-                Arc::new(encoded) as ArrayRef
-            }
-            None => keys::cast(&indices, entity_key.data_type())?,
-        };
+        let indices = typed_indices(
+            &indices,
+            entity,
+            &key,
+            frames.as_ref(),
+            entity_key.data_type(),
+            "indices",
+        )?;
         let entity_end = entity
             .end_time_column
             .as_ref()
@@ -4763,7 +4876,25 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             }
         }
 
-        let labelled = label_examples(&asked, &labelling, fetched, &examples, &nan_key)?;
+        let mut labelled = label_examples(&asked, &labelling, fetched, &examples, &nan_key)?;
+        answering = 0;
+        if span.is_none() {
+            let scored: BTreeSet<_> = crate::subgraph::key_values(entity, &key, &indices)?
+                .into_iter()
+                .collect();
+            let keys = crate::subgraph::key_values(entity, &key, &entity_key)?;
+            let mut keep = Vec::new();
+            for (row, has_label) in labelled.mask.iter_mut().enumerate() {
+                if *has_label {
+                    let eligible = !scored.contains(&keys[examples.index[row]]);
+                    keep.push(eligible);
+                    *has_label = eligible;
+                    answering += usize::from(!eligible);
+                }
+            }
+            // Count usable labels before deciding whether a larger draw is needed.
+            labelled.labels = labelled.labels.kept(&keep);
+        }
         // The examples with a label, in order, the first a context holds.
         let labelled_rows: Vec<usize> = (0..labelled.mask.len())
             .filter(|&row| labelled.mask[row])
@@ -4771,13 +4902,21 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         draws += 1;
         last_drawn = sampled.num_rows();
         drawn_rows = drawn_rows.saturating_add(sampled.num_rows() as u64);
-        let next = next_draw(
-            draw_size,
-            sampled.num_rows(),
-            labelled_rows.len(),
-            wanted_examples,
-            drawn_rows,
-        )
+        let next = if context_indices.is_some() {
+            Err(if labelled_rows.len() >= wanted_examples {
+                ContextStop::Full
+            } else {
+                ContextStop::SourceExhausted
+            })
+        } else {
+            next_draw(
+                draw_size,
+                sampled.num_rows(),
+                labelled_rows.len(),
+                wanted_examples,
+                drawn_rows,
+            )
+        }
         .and_then(|larger| {
             if asker.elapsed().saturating_sub(drawing_since) >= time_limit {
                 Err(ContextStop::TimeLimit)
@@ -4795,7 +4934,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
                     kept: labelled_rows.len() as u64,
                     asked: wanted_examples as u64,
                     stopped,
-                    filtered_at_source: filtered || per_anchor,
+                    filtered_at_source: context_indices.is_none() && (filtered || per_anchor),
                 };
                 break (
                     kept,
@@ -4815,34 +4954,14 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         let unreached = unreached_entities.get(&pending.route).copied().unwrap_or(0);
         asker.warn(pending.said(unreached));
     }
-    let mut answering = 0;
-    if matches!(asked.target, Shape::Column(_)) {
-        let scored: BTreeSet<_> = crate::subgraph::key_values(entity, &key, &indices)?
-            .into_iter()
-            .collect();
-        let keys = crate::subgraph::key_values(entity, &key, &entity_key)?;
-        let keep: Vec<_> = labelled_rows
-            .iter()
-            .map(|&row| !scored.contains(&keys[examples.index[row]]))
-            .collect();
-        answering = keep.iter().filter(|&&kept| !kept).count();
-        if answering > 0 {
-            labelled.labels = labelled.labels.kept(&keep);
-            labelled_rows = labelled_rows
-                .into_iter()
-                .zip(keep)
-                .filter_map(|(row, kept)| kept.then_some(row))
-                .collect();
-            if labelled_rows.is_empty() {
-                return Err(
-                    CoreError::new(Sentence::NoContextRows, "no context rows are left")
-                        .with_field("model", Detail::text("kumo-relational"))
-                        .with_field("context_rows", count(0)),
-                );
-            }
-        }
-    }
     let gathered = labelled_rows.len().min(context_examples);
+    if gathered == 0 && (answering > 0 || context_indices.is_some()) {
+        return Err(
+            CoreError::new(Sentence::NoContextRows, "no context rows are left")
+                .with_field("model", Detail::text("kumo-relational"))
+                .with_field("context_rows", count(0)),
+        );
+    }
     // Examples were drawn, and kept by the filter, and none had a label
     // (or the source was asked only for entities with one, and gave none):
     // the refusal says the labels are what is missing.

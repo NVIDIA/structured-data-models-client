@@ -242,6 +242,8 @@ public final class PredictiveQuery {
       Map<String, Object> input = new LinkedHashMap<>();
       input.put("schema", schema.toHeld()); input.put("query", text);
       input.put("indices", options.indices().stream().map(com.nvidia.sdm.internal.ArrowTabular::key).toList());
+      if (options.contextIndices() != null)
+        input.put("context_indices", options.contextIndices().stream().map(com.nvidia.sdm.internal.ArrowTabular::key).toList());
       input.put("num_context_samples", options.numContextSamples());
       input.put("task", options.task());
       if (options.candidates() != null || !options.options().isEmpty() || options.anchorTime() != null || options.contextAnchorGiven())
@@ -277,6 +279,10 @@ public final class PredictiveQuery {
     attachments.put(2, Host.attachment(question()));
     attachments.put(3, Indices.column(options.indices(), ArrowData.allocator()));
     attachments.put(5, Host.optionAttachment(values(options)));
+    if (options.contextIndices() != null) {
+      operation.put("context_indices", 6);
+      attachments.put(6, Indices.column(options.contextIndices(), ArrowData.allocator()));
+    }
     if (options.candidates() != null) {
       operation.put("candidates", 4);
       attachments.put(4, Host.attachment(candidates(options.candidates())));

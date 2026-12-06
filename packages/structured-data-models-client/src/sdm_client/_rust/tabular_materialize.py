@@ -177,8 +177,9 @@ def _filtered(
     excluded: list[int],
     *,
     assign: bool = False,
+    allowed: list[int] | None = None,
 ) -> pd.DataFrame:
-    if (
+    if allowed is not None or (
         _passive_frame(frame)
         and type(known) is pd.Series
         and not known.attrs
@@ -189,6 +190,7 @@ def _filtered(
             {
                 'known': known.tolist(),
                 'excluded': excluded,
+                'allowed': allowed,
             },
         )['positions']
         # An ordinary Boolean Series has no user hooks; retain its native owner
@@ -476,6 +478,7 @@ def materialize(
     query: Any,
     *,
     indices: Any = None,
+    context_indices: Any = None,
     predict: pd.DataFrame | None = None,
     num_context_samples: int | None = None,
     task: str | None = None,
@@ -490,8 +493,17 @@ def materialize(
     entity_label = f'{table}.{entity}'
     frame = _rows(schema[table])
     requested = list(indices) if predict is None else None
-    selected = _ordinary_selection(
-        frame, entity, target, requested, predict, num_context_samples
+    allowed = (
+        None
+        if context_indices is None
+        else _expand(frame[entity], list(context_indices), entity_label)
+    )
+    selected = (
+        _ordinary_selection(
+            frame, entity, target, requested, predict, num_context_samples
+        )
+        if allowed is None
+        else None
     )
     decision = None
     if selected is not None:
@@ -509,7 +521,11 @@ def materialize(
         predict = frame.iloc[scored].drop(columns=[target])
         if selected is None:
             candidates = _filtered(
-                frame, frame[target].notna(), scored, assign=True
+                frame,
+                frame[target].notna(),
+                scored,
+                assign=True,
+                allowed=allowed,
             )
         else:
             mask = np.zeros(len(frame), dtype=bool)
@@ -518,7 +534,12 @@ def materialize(
         remedy = 'Pass num_context_samples to choose how many, or select the rows yourself.'
     else:
         candidates = frame
-        if selected is not None:
+        if allowed is not None:
+            known = frame[target].notna()
+            if entity in predict.columns:
+                known &= ~frame[entity].isin(set(predict[entity]))
+            candidates = _filtered(frame, known, [], allowed=allowed)
+        elif selected is not None:
             mask = np.zeros(len(frame), dtype=bool)
             mask[selected['candidates']] = True
             candidates = frame[mask]
@@ -526,7 +547,7 @@ def materialize(
             keys = set(predict[entity])
             if keys:
                 candidates = _filtered(frame, ~frame[entity].isin(keys), [])
-        if selected is None and target in candidates:
+        if selected is None and allowed is None and target in candidates:
             candidates = _filtered(candidates, candidates[target].notna(), [])
         remedy = (
             'This route takes no num_context_samples, so choose the '

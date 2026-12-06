@@ -69,12 +69,16 @@ public final class RelationalMaterializer implements AutoCloseable {
     input.put("seed", PredictiveQuery.seed(options.options().get("random_seed")));
     input.put("unseeded", options.options().containsKey("random_seed") && options.options().get("random_seed") == null);
     input.put("options", List.of());
-    Map<String, Object> op = Map.of("op", "materialize_frames", "graph", 1, "input", 2, "indices", 3, "values", 4);
+    Map<String, Object> op = new LinkedHashMap<>(Map.of("op", "materialize_frames", "graph", 1, "input", 2, "indices", 3, "values", 4));
     Map<Integer, Object> attached = new LinkedHashMap<>();
     attached.put(1, graph());
     attached.put(2, Host.attachment(input));
     attached.put(3, Indices.column(options.indices(), ArrowData.allocator()));
     attached.put(4, Host.optionAttachment(PredictiveQuery.values(options)));
+    if (options.contextIndices() != null) {
+      op.put("context_indices", 5);
+      attached.put(5, Indices.column(options.contextIndices(), ArrowData.allocator()));
+    }
     try (Host.Finished finished = Host.run(op, attached)) {
       Results.Gathered gathered = (Results.Gathered) Results.expect(finished.result(), "materialize");
       @SuppressWarnings("unchecked") Map<String, Object> state = (Map<String, Object>) finished.result().get("state");

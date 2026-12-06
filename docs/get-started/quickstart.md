@@ -58,6 +58,23 @@ with SDMClient(url='http://localhost:8001') as client:
 labelled examples in history, samples each entity's neighbourhood and encodes
 the result. This expensive work uses a separate call.
 
+Pass `context_indices` to choose eligible examples independently of the rows
+being scored. The client selects these entities before sampling, then applies
+the query's filters and removes rows without labels. For a static target it
+also removes every scored ID from context, including across prediction batches.
+An empty usable selection raises an error; omitting `context_indices` keeps
+the default selection. The option works for both Tabular and Relational:
+
+```python
+request = PredictiveQuery(
+    'PREDICT Customers.Segment FOR EACH Customers.CustomerKey', schema
+).materialize(indices=[95, 80, 12], context_indices=[76, 77, 80, 82, 83])
+```
+
+Here customer 80 is scored and cannot be context. Any selected customer with
+no `Segment` is also excluded. `num_context_samples` can further limit the
+remaining examples.
+
 **Pick a window your data can support.** An example's features come from
 before its anchor and its label from the window after it, so a query over
 `0, 30, days` needs a dataset spanning comfortably more than 30 days. A

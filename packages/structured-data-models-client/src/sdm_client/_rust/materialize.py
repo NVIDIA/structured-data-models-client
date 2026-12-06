@@ -337,6 +337,7 @@ def gather(
     num_context_samples: int | None,
     options: dict[str, Any],
     candidates: Sequence[Any] | None = None,
+    context_indices: Sequence[Any] | None = None,
 ) -> tuple[tuple[dict[str, Any], ...], QueryFacts, CoreRequest, ContextReport]:
     r"""The payloads of the request, gathered on the core; what the core
     resolved of the query; and what the request keeps for predict on the
@@ -419,6 +420,9 @@ def gather(
     if candidates is not None:
         operation['candidates'] = 6
         attachments[6] = codec.attachment(_candidates(candidates))
+    if context_indices is not None:
+        operation['context_indices'] = 7
+        attachments[7] = _indices(context_indices)
     # The sampler state the core's last run on this materializer left,
     # handed back, so a run skips what the reference's sampler reads once
     # ; the run leaves its own in its place, done or failed.

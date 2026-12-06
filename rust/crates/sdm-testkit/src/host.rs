@@ -1742,6 +1742,7 @@ fn start_materialize(
         contract: CONTRACT_VERSION,
         facts: facts()?,
         operation: as_op(Materialize {
+            context_indices: None,
             provider,
             schema: AttachmentId(1),
             query: AttachmentId(2),

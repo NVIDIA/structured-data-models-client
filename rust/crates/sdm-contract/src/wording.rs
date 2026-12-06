@@ -901,7 +901,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"{model} does not produce {unsupported_outputs!r}; it produces {supported_outputs!r}"#,
         ),
         S::NoContextRows => said(
-            r#"no context rows are left: every row that could be context is also being scored, and a row carrying the answer being asked for is not sent as context. Score fewer rows, so that the rest are there to learn from"#,
+            r#"no usable context rows are left. Select context entities with known target values that are not being scored, or score fewer rows"#,
         ),
         S::TooManyClasses => said(
             r#"{model} classifies at most {limit} classes, and the gathered context carries {classes} distinct values of the target; predict a coarser target, or narrow the context to the classes you care about"#,

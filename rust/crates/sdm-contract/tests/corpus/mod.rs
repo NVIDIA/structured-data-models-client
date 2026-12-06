@@ -131,6 +131,7 @@ pub fn messages() -> Vec<ControlMessage> {
             edit: AttachmentId(3),
         })),
         start(Operation::Materialize(Materialize {
+            context_indices: None,
             provider: host(),
             schema: AttachmentId(1),
             query: AttachmentId(2),

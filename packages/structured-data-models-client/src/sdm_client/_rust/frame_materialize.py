@@ -89,6 +89,7 @@ def gather(
     num_context_samples: int | None,
     options: dict[str, Any],
     candidates: Sequence[Any] | None = None,
+    context_indices: Sequence[Any] | None = None,
 ) -> tuple[
     tuple[dict[str, Any], ...],
     results.QueryFacts,
@@ -105,6 +106,7 @@ def gather(
             num_context_samples,
             options,
             candidates,
+            context_indices,
         )
 
 
@@ -115,6 +117,7 @@ def _gather_locked(
     num_context_samples: int | None,
     options: dict[str, Any],
     candidates: Sequence[Any] | None,
+    context_indices: Sequence[Any] | None,
 ) -> tuple[
     tuple[dict[str, Any], ...],
     results.QueryFacts,
@@ -151,19 +154,23 @@ def _gather_locked(
             },
         ),
     }
+    operation = {
+        'op': 'materialize_frames',
+        'graph': 1,
+        'input': 2,
+        'indices': 3,
+        'values': 4,
+    }
+    if context_indices is not None:
+        operation['context_indices'] = 5
+        attachments[5] = _indices(context_indices)
     with errors.holding(
         inference_option=lambda fields: options['inference_config'][
             fields['key']
         ]
     ):
         finished = run(
-            {
-                'op': 'materialize_frames',
-                'graph': 1,
-                'input': 2,
-                'indices': 3,
-                'values': 4,
-            },
+            operation,
             attachments,
         )
     return unpack(finished)

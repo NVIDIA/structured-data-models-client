@@ -304,6 +304,7 @@ impl Operation {
                     (v.indices, Arrow),
                 ];
                 ids.extend(v.values.map(|id| (id, Bytes)));
+                ids.extend(v.context_indices.map(|id| (id, Arrow)));
                 ids
             }
             Operation::EncodeDirectColumn(v)
@@ -382,6 +383,7 @@ impl Operation {
             Operation::Materialize(m) => {
                 let mut named = vec![(m.schema, Bytes), (m.query, Bytes)];
                 named.extend(m.indices.map(|id| (id, Arrow)));
+                named.extend(m.context_indices.map(|id| (id, Arrow)));
                 named.extend(m.candidates.map(|id| (id, Bytes)));
                 named.extend(m.sampler_state.as_ref().map(|s| (s.memo, Bytes)));
                 named.extend(m.values.map(|id| (id, Bytes)));
@@ -1319,6 +1321,9 @@ pub struct Materialize {
     pub query: AttachmentId,
     /// The entities to predict for: an Arrow attachment of one column.
     pub indices: Option<AttachmentId>,
+    /// Optional typed keys eligible to supply labelled context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_indices: Option<AttachmentId>,
     /// The rows a ranking (`RANK TOP k`) is over, as the caller named them
     /// (contract v27, optional): a bytes attachment of a JSON list of
     /// [`GivenCandidate`]s, each candidate as the host's value is written,

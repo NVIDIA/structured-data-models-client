@@ -172,6 +172,7 @@ class PredictiveQuery:
         self,
         *,
         indices: Sequence[Any] | None = None,
+        context_indices: Sequence[Any] | None = None,
         predict: pd.DataFrame | None = None,
         num_context_samples: int | None = None,
         model: str | Model | None = None,
@@ -205,6 +206,10 @@ class PredictiveQuery:
                 call per part and is refused rather than batched.
             predict: Rows supplied directly for scoring. Supported for
                 single-table schemas and mutually exclusive with ``indices``.
+            context_indices: Optional keys eligible to provide labelled
+                context. Selected rows still need a label and must pass the
+                query's filters. Scored rows are excluded for static targets.
+                Omitted, the existing context selection is unchanged.
             num_context_samples: For ``indices`` requests, the maximum number
                 of labelled context rows to use. Capped at what the endpoint
                 accepts. When omitted, a single-table request uses every
@@ -310,6 +315,7 @@ class PredictiveQuery:
             return self._on_the_core(
                 asked,
                 indices=indices,
+                context_indices=context_indices,
                 num_context_samples=num_context_samples,
                 candidates=candidates,
                 options=options,
@@ -328,6 +334,7 @@ class PredictiveQuery:
                 self.schema,
                 asked,
                 indices=indices,
+                context_indices=context_indices,
                 predict=predict,
                 num_context_samples=num_context_samples,
                 task=task,
@@ -479,6 +486,7 @@ class PredictiveQuery:
         asked: CoreQuery,
         *,
         indices: Sequence[Any],
+        context_indices: Sequence[Any] | None,
         num_context_samples: int | None,
         candidates: Sequence[Any] | None,
         options: dict[str, Any],
@@ -518,6 +526,7 @@ class PredictiveQuery:
                 whole = self._relational_materializer.materialize(
                     query=asked,
                     indices=indices,
+                    context_indices=context_indices,
                     num_context_samples=num_context_samples,
                     options=options,
                     candidates=given,

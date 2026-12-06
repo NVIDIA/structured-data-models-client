@@ -111,6 +111,8 @@ pub struct ArrowMaterialize {
     pub schema: HeldSchema,
     pub query: String,
     pub indices: Vec<crate::session::SessionKeyPart>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_indices: Option<Vec<crate::session::SessionKeyPart>>,
     pub num_context_samples: Option<usize>,
     #[serde(default)]
     pub task: Option<String>,

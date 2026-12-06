@@ -43,6 +43,7 @@ public final class MaterializeOptions {
   private final String task;
   private final List<Object> candidates;
   private final List<Object> indices;
+  private final List<Object> contextIndices;
   private final Object anchorTime;
   private final Integer numContextSamples;
   private final Object contextAnchorTime;
@@ -54,6 +55,8 @@ public final class MaterializeOptions {
     this.task = builder.task;
     this.candidates = builder.candidates == null ? null : Collections.unmodifiableList(new ArrayList<>(builder.candidates));
     this.indices = builder.indices == null ? null : Collections.unmodifiableList(builder.indices);
+    this.contextIndices = builder.contextIndices == null ? null
+        : Collections.unmodifiableList(new ArrayList<>(builder.contextIndices));
     this.anchorTime = builder.anchorTime;
     this.numContextSamples = builder.numContextSamples;
     this.contextAnchorTime = builder.contextAnchorTime;
@@ -72,6 +75,8 @@ public final class MaterializeOptions {
   List<Object> indices() {
     return indices;
   }
+
+  List<Object> contextIndices() { return contextIndices; }
 
   Object anchorTime() {
     return anchorTime;
@@ -99,6 +104,7 @@ public final class MaterializeOptions {
     private String task;
     private List<Object> candidates;
     private List<Object> indices;
+    private List<Object> contextIndices;
     private Object anchorTime;
     private Integer numContextSamples;
     private Object contextAnchorTime;
@@ -136,6 +142,17 @@ public final class MaterializeOptions {
     /** The entities to predict for. */
     public Builder indices(Object... indices) {
       return indices(Arrays.asList(indices));
+    }
+
+    /** Eligible context entities, independent of scoring IDs; scored and unlabelled rows are excluded. */
+    public Builder contextIndices(List<?> contextIndices) {
+      this.contextIndices = new ArrayList<>(Objects.requireNonNull(contextIndices, "contextIndices"));
+      return this;
+    }
+
+    /** Eligible context entities, independent of scoring IDs. */
+    public Builder contextIndices(Object... contextIndices) {
+      return contextIndices(Arrays.asList(contextIndices));
     }
 
     /** The anchor time, a wall-clock time with no zone, as a {@code pandas.Timestamp} holds one. */

@@ -615,6 +615,7 @@ fn an_attachment_that_is_not_its_json_is_refused_without_its_text() {
 
 fn materialize(seed: Option<Seed>) -> Operation {
     Operation::Materialize(Materialize {
+        context_indices: None,
         provider: ProviderChoice {
             capabilities: ProviderCapabilities {
                 opaque_vendor: None,

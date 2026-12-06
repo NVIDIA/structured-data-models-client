@@ -113,6 +113,13 @@ For single-table PQL, use `Schema.fromData(Map.of("data", table))`, then the exi
 Warehouse-backed schemas continue to use the Relational path.
 Rust owns selection, validation and encoding in both paths; Java owns snapshots, HTTP and presentation.
 
+Choose context independently with `MaterializeOptions.builder().indices(95L, 80L, 12L)`
+`.contextIndices(76L, 77L, 80L, 82L, 83L).build()`; `contextIndices(List<?>)` is also available.
+The allowed entities are selected before normal sampling. They still need usable labels and
+must pass the query's filters. Static targets exclude every scored entity across all batches;
+windowed queries can retain an entity's earlier labelled history. An empty usable selection
+raises an error. Omitting the option keeps the default context selection in both models.
+
 ## In-memory Relational
 
 Use `Schema.fromData(Map.of("users", users, "orders", orders))` with Arrow Tables.

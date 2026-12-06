@@ -65,6 +65,9 @@ pub struct MaterializeFrames {
     /// FrameCall encoded as JSON bytes.
     pub input: AttachmentId,
     pub indices: AttachmentId,
+    /// Optional typed keys eligible to supply labelled context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_indices: Option<AttachmentId>,
     /// Existing model-option JSON, decoded by the common bounded reader.
     pub values: Option<AttachmentId>,
 }

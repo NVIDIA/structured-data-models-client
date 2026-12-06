@@ -847,8 +847,27 @@ fn materialize(
         .iter()
         .flat_map(|b| (0..b.num_rows()).map(move |r| b.column(target_at).is_valid(r)))
         .collect::<Vec<_>>();
-    let candidates = sdm_engine::tabular::candidates(&known, &expanded.rows)
-        .ok_or_else(|| internal("invalid row positions"))?;
+    let allowed = input
+        .context_indices
+        .as_ref()
+        .map(|indices| {
+            let requested = indices
+                .iter()
+                .map(|key| tabular::session::canonical_key(&vec![key.clone()]))
+                .collect::<Result<Vec<_>, _>>()?;
+            let selected = sdm_engine::tabular::expand_keys(&source, &requested);
+            if !selected.missing.is_empty() || requested.iter().any(Option::is_none) {
+                return Err(invalid("context entity keys are not present"));
+            }
+            Ok(selected.rows)
+        })
+        .transpose()?;
+    let candidates = crate::tabular_selection::filter(sdm_contract::tabular::FilterTabularRows {
+        known,
+        excluded: expanded.rows.clone(),
+        allowed,
+    })?
+    .positions;
     let decision = sdm_engine::tabular::context_decision(
         candidates.len(),
         input.num_context_samples,

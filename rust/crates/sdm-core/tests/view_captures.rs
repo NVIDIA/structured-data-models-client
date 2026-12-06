@@ -1117,6 +1117,7 @@ fn materialize_query(
             contract: CONTRACT_VERSION,
             facts: facts(),
             operation: Operation::Materialize(Materialize {
+                context_indices: None,
                 provider,
                 schema: AttachmentId(1),
                 query: AttachmentId(2),

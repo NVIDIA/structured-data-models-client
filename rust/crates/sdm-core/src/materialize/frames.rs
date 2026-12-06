@@ -502,6 +502,13 @@ pub(crate) async fn materialize(
     let Some(Attachment::Arrow(indices)) = attachments.remove(&request.indices) else {
         return Err(internal("frame indices are absent"));
     };
+    let context_indices = match request.context_indices {
+        Some(id) => match attachments.remove(&id) {
+            Some(Attachment::Arrow(data)) => Some(data),
+            _ => return Err(internal("frame context indices are absent")),
+        },
+        None => None,
+    };
     let values = match request.values {
         Some(id) => {
             let Some(Attachment::Bytes(bytes)) = attachments.remove(&id) else {
@@ -518,6 +525,7 @@ pub(crate) async fn materialize(
         description: owner.0.description.clone(),
         query: call.query,
         indices: Some(indices),
+        context_indices,
         candidates: call.candidates,
         anchor_time: call.anchor_time,
         seed: call.seed,

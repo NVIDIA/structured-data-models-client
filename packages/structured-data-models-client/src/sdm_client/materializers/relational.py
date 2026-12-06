@@ -58,6 +58,7 @@ class RelationalMaterializer:
         num_context_samples: int | None,
         options: dict[str, Any],
         candidates: Sequence[Any] | None = None,
+        context_indices: Sequence[Any] | None = None,
     ) -> Request:
         from sdm_client.inference import InferenceConfig
 
@@ -78,7 +79,13 @@ class RelationalMaterializer:
         else:
             from sdm_client._rust.materialize import gather
         payloads, facts, retained, context_report = gather(
-            self, query, indices, num_context_samples, options, candidates
+            self,
+            query,
+            indices,
+            num_context_samples,
+            options,
+            candidates,
+            context_indices,
         )
         request = Request.materialized(
             payloads=payloads,

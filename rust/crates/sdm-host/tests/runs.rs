@@ -672,6 +672,7 @@ fn request_state_leaves_one_run_as_bytes_and_returns_under_the_host_s_id() {
     // An index set a materialize names is checked the same way.
     let materialize = start_message(
         Operation::Materialize(Materialize {
+            context_indices: None,
             provider: fetching_provider(),
             schema: AttachmentId(1),
             query: AttachmentId(2),

@@ -715,6 +715,13 @@ pub(crate) fn materialize(
             };
             let candidates: Option<Vec<GivenCandidate>> =
                 take_json_if(&mut attachments, request.candidates)?;
+            let context_indices = match request.context_indices {
+                Some(id) => match attachments.remove(&id) {
+                    Some(Attachment::Arrow(data)) => Some(data),
+                    _ => return Err(internal("context indices are not the Arrow data named")),
+                },
+                None => None,
+            };
             // The decoder takes a seed of any size and sign; which seeds a
             // run takes is the core's rule: not a negative
             // one, and none past the largest the provider declares (RS-7),
@@ -796,6 +803,7 @@ pub(crate) fn materialize(
                     types,
                     query,
                     indices,
+                    context_indices,
                     candidates,
                     anchor_time: request.anchor_time,
                     seed: request.seed,
