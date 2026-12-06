@@ -285,11 +285,6 @@ fn type_dtype(data_type: &DataType) -> Result<Dtype, CoreError> {
 /// by name (`wire_dtype`, B-3).
 pub fn wire_dtype(array: &ArrayRef) -> Result<Dtype, CoreError> {
     match array.data_type() {
-        DataType::UInt64 => {
-            let values = array.as_primitive::<UInt64Type>();
-            let fits = values.iter().flatten().all(|v| i64::try_from(v).is_ok());
-            Ok(if fits { Dtype::Int64 } else { Dtype::String })
-        }
         DataType::Decimal128(_, scale) if *scale > 0 => Ok(Dtype::Float64),
         DataType::Decimal128(precision, 0) if *precision <= 18 => Ok(Dtype::Int64),
         DataType::Decimal128(_, 0) => {
@@ -460,9 +455,6 @@ fn cell(array: &ArrayRef, row: usize, column: &str, dtype: Dtype) -> Result<Valu
         DataType::UInt8 => int!(UInt8Type),
         DataType::UInt16 => int!(UInt16Type),
         DataType::UInt32 => int!(UInt32Type),
-        DataType::UInt64 if dtype == Dtype::String => Ok(Value::Text(
-            array.as_primitive::<UInt64Type>().value(row).to_string(),
-        )),
         DataType::UInt64 => int!(UInt64Type),
         DataType::Float32 => float_cell(
             f64::from(array.as_primitive::<Float32Type>().value(row)),

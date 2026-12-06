@@ -5508,6 +5508,9 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         )
         .await?;
         let mut walked = walked;
+        if !validation.composite_parts.is_empty() {
+            composite::wire_parts(&mut walked.tables, &folds)?;
+        }
         if let (Some(values), Some(&earliest)) = (&values, anchors.iter().min()) {
             values
                 .sized(asker, &graph, &read_times, &mut walked.tables, earliest)

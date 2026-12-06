@@ -34,8 +34,22 @@ def _graph(materializer: Any) -> Any:
     import pyarrow as pa
     from pandas.api.types import is_unsigned_integer_dtype
 
+    from sdm_client.schema import composite_links_of
+
     schema = materializer.schema
     names = list(schema.tables)
+    composite_columns = {
+        (table.name, column)
+        for table in schema.tables.values()
+        if isinstance(table.primary_key, (tuple, list))
+        and len(table.primary_key) > 1
+        for column in table.primary_key
+    }
+    composite_columns.update(
+        (end['table'], end['column'])
+        for link in composite_links_of(schema)
+        for end in link
+    )
     attachments: dict[int, Any] = {
         1: codec.attachment(held_schema(schema)),
         2: codec.attachment(names),
@@ -49,7 +63,8 @@ def _graph(materializer: Any) -> Any:
             # Wide unsigned keys retain their physical type until the native
             # frame graph folds them. Its model-facing feature still uses text.
             wide_unsigned = (
-                is_unsigned_integer_dtype(values.dtype)
+                (name, column) in composite_columns
+                and is_unsigned_integer_dtype(values.dtype)
                 and values.dtype.itemsize == 8
             )
             if description.dtype == 'string' and not wide_unsigned:

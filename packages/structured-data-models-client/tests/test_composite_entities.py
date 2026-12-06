@@ -359,3 +359,20 @@ def test_merge_preserves_composite_and_scalar_id_types(requests_mock):
         assert ids == [pair, 27]
         assert type(ids[0]) is tuple and type(ids[0][0]) is int
         assert type(ids[0][1]) is Decimal and type(ids[1]) is int
+
+
+def test_tuple_entity_keeps_the_wire_limit_for_an_unrelated_unsigned_feature():
+    data = budgets()
+    data['Unrelated'] = pd.Series(
+        [2**63 + i for i in range(len(data))], dtype='uint64'
+    )
+    source = PartialPartnerSource({'Budget': arrow(data)})
+    schema = Schema.from_source(
+        source, primary_keys={'Budget': ['StoreKey', 'Month']}
+    )
+    with pytest.raises(
+        StructuredDataError, match='Unrelated.*outside the range int64'
+    ):
+        PredictiveQuery(QUERY, schema).materialize(
+            indices=[('S1', 1)], num_context_samples=8
+        )

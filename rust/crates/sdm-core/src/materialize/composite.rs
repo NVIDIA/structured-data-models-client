@@ -56,6 +56,39 @@ pub(super) fn indices(
     )?))
 }
 
+/// A tuple's folded ID is already exact. Represent an additional model feature
+/// containing its unsigned component as digits if the wire cannot hold it.
+pub(super) fn wire_parts(
+    tables: &mut [payload::SampledTable],
+    folds: &[sdm_contract::graph::FoldedKey],
+) -> Result<(), CoreError> {
+    for table in tables {
+        for (name, column) in &mut table.columns {
+            let payload::SampledColumn::Arrow(values) = column else {
+                continue;
+            };
+            if values.data_type() != &DataType::UInt64
+                || !folds.iter().any(|fold| {
+                    fold.table == table.name && fold.parts.len() > 1 && fold.parts.contains(name)
+                })
+            {
+                continue;
+            }
+            if values
+                .as_primitive::<arrow_array::types::UInt64Type>()
+                .iter()
+                .flatten()
+                .any(|v| i64::try_from(v).is_err())
+            {
+                *values = arrow_cast::cast(values, &DataType::Utf8).map_err(|_| {
+                    internal("an unsigned tuple component cannot be written as digits")
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn validate(
     asker: &Asker,
     entity: &Table,
