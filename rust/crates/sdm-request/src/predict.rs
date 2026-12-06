@@ -93,9 +93,6 @@ pub const INFERENCE_OPTIONS: [&str; 6] = [
     "class_shuffle",
 ];
 
-/// The most classes `kumo-relational` classifies (`classes_max`).
-pub const CLASSES_MAX: usize = 10;
-
 /// The context rows a single-table request is sampled to where the caller
 /// names no `num_context_samples` (`context_rows_max`): a default, not a cap.
 pub const CONTEXT_ROWS_DEFAULT: usize = 10_000;
@@ -590,29 +587,6 @@ pub fn preflight_halves(
                     "no context rows are left",
                 )
                 .with_field("context_rows", count(0)));
-            }
-        }
-        for payload in payloads {
-            let kind = kind_of(payload)?;
-            if !classifies(kind) {
-                continue;
-            }
-            let column = payload
-                .get("task")
-                .and_then(|t| t.get("target"))
-                .and_then(|t| t.get("column_name"))
-                .and_then(Value::as_text);
-            if let Some(values) = target_values(payload, column) {
-                let labels: BTreeSet<String> = values.iter().map(|v| member(v)).collect();
-                if labels.len() > CLASSES_MAX {
-                    return Err(unsupported(
-                        Sentence::TooManyClasses,
-                        model,
-                        "the target has more classes than the model takes",
-                    )
-                    .with_field("classes", count(labels.len()))
-                    .with_field("limit", count(CLASSES_MAX)));
-                }
             }
         }
         for payload in payloads {

@@ -12,6 +12,8 @@ import warnings
 import numpy as np
 import pandas as pd
 import pytest
+from customer_journeys import frame
+from product_journeys import PICKED, SIZES, product_request
 
 from sdm_client import (
     KumoRelational,
@@ -20,6 +22,7 @@ from sdm_client import (
     PredictiveQuery,
     Request,
     Schema,
+    SDMClient,
     UnsupportedRequestError,
 )
 from sdm_client.adapters.relational import RelationalAdapter
@@ -275,25 +278,84 @@ def predict_relational(request):
     return endpoint.calls[0]
 
 
-def test_more_classes_than_the_model_takes_is_refused_locally(monkeypatch):
-    from sdm_client import SDMClient
+@pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
+def test_many_classes_keep_labels_probabilities_and_ids(
+    source, tmp_path, requests_mock
+):
+    request = product_request(source, 'Size', tmp_path)
+    answers = ['XL', '38', 'M']
 
-    sent = []
+    def respond(posted, context):
+        payload = posted.json()
+        assert set(payload['task']['target']['classes']) == set(SIZES)
+        assert set(frame(payload['context']['instance_table']).TARGET) == set(
+            SIZES
+        )
+        rows = frame(payload['predict']['instance_table'])
+        return {
+            'id': 'sizes',
+            'model': 'kumo-relational',
+            'metadata': {},
+            'predictions': [
+                {
+                    'id': str(rows.iloc[i].instance_id),
+                    'row_index': i,
+                    'prediction': answers[i],
+                    'probabilities': {
+                        label: 0.5 if label == answers[i] else 0.5 / 17
+                        for label in SIZES
+                    },
+                }
+                for i in [2, 0, 1]
+            ],
+        }
 
-    def unexpected_send(*args):
-        sent.append(args)
-        raise AssertionError('class limit must be checked before transport')
+    requests_mock.post('http://localhost/v1/predictions', json=respond)
+    with SDMClient('http://localhost', max_retries=0) as client:
+        result = client.predict(request, model=KumoRelational())
+    expected = dict(zip(PICKED, answers, strict=True))
+    assert len(result.items) == len(PICKED)
+    assert {item.id: item.prediction for item in result.items} == expected
+    for item in result.items:
+        assert set(item.probabilities) == set(SIZES)
+        assert item.probabilities[item.prediction] == 0.5
+        assert sum(item.probabilities.values()) == pytest.approx(1.0)
+    data = result.to_pandas()
+    assert dict(zip(data.id, data.prediction, strict=True)) == expected
+    assert set(data.filter(regex='^probability_').columns) == {
+        f'probability_{label}' for label in SIZES
+    }
+    by_id = data.set_index('id')
+    for key, answer in expected.items():
+        assert by_id.loc[key, f'probability_{answer}'] == 0.5
 
-    monkeypatch.setattr(SDMClient, '_send_body', unexpected_send)
-    with pytest.raises(UnsupportedRequestError) as error:
-        predict_relational(relational_request(21))
-    message = str(error.value)
-    assert 'at most 10 classes' in message
-    assert '21' in message
-    assert sent == []
+
+def test_a_deployment_class_limit_is_reported_as_answered(
+    tmp_path, requests_mock
+):
+    from sdm_client.errors import NimRequestError
+
+    request = product_request('frames', 'Size', tmp_path)
+    refused = requests_mock.post(
+        'http://localhost/v1/predictions',
+        status_code=422,
+        json={
+            'code': 'UNSUPPORTED_REQUEST',
+            'message': 'This deployment supports at most 12 classes.',
+        },
+    )
+    with (
+        SDMClient('http://localhost', max_retries=0) as client,
+        pytest.raises(NimRequestError) as error,
+    ):
+        client.predict(request, model=KumoRelational())
+    assert refused.call_count == 1
+    assert error.value.status_code == 422
+    assert error.value.code == 'UNSUPPORTED_REQUEST'
+    assert 'This deployment supports at most 12 classes.' in str(error.value)
 
 
-def test_a_target_within_the_ceiling_is_allowed():
+def test_a_target_with_few_classes_is_allowed():
     payload = predict_relational(relational_request(4))
     assert payload['task']['kind'] == 'multiclass_classification'
 
@@ -303,8 +365,8 @@ def test_a_regression_target_is_not_counted():
     assert payload['task']['kind'] == 'regression'
 
 
-def test_the_ceiling_is_declared_where_the_other_limits_are():
-    assert KUMO_RELATIONAL.runtime.limits['classes_max'] == 10
+def test_the_sdk_does_not_declare_a_deployment_class_ceiling():
+    assert 'classes_max' not in KUMO_RELATIONAL.runtime.limits
 
 
 def test_an_unsupported_dtype_refusal_names_the_columns():

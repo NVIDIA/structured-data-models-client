@@ -42,7 +42,7 @@ from sdm_client.decompose import (
 )
 from sdm_client.errors import MissingExtraError, StructuredDataError
 from sdm_client.materializers import RelationalMaterializer
-from sdm_client.models import RELATIONAL_LIMITS, Model, spec_for
+from sdm_client.models import Model, spec_for
 from sdm_client.request import Request
 from sdm_client.schema import _MAX_CATEGORICAL_CARDINALITY as _MAX_CATEGORICAL
 from sdm_client.schema import Schema
@@ -728,17 +728,6 @@ class PredictiveQuery:
             f'rather than categorical. That is fair for a feature and a poor '
             f'one for a label'
         )
-        ceiling = (
-            RELATIONAL_LIMITS['classes_max'] if profile == RELATIONAL else None
-        )
-        if ceiling is not None and distinct is not None and distinct > ceiling:
-            return (
-                f'{said}. Typing it categorical would not help here, though: '
-                f'{PROFILE_MODELS[profile]} classifies at most {ceiling} '
-                f'classes and this column holds {distinct:,}, so the send '
-                f'would be refused. Predict a column with fewer classes, or '
-                f'group these into that many first'
-            )
         return (
             f'{said}. If it is a label, say so with '
             f"schema[{table!r}][{name!r}].stype = 'categorical'"

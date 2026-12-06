@@ -5,7 +5,7 @@
 //! In-memory graph ownership and reads. The shared materialization policy
 //! composes these local operations without a provider or host callbacks.
 use super::*;
-use sdm_engine::frames::{Snapshot, TemporalWindow};
+use sdm_engine::frames::{FrameHop, FrameNeighbor, Snapshot, TemporalWindow};
 use sdm_engine::random::Mt19937;
 use sdm_request::payload::{SampledColumn, SampledLink, SampledTable};
 use std::fmt;
@@ -264,12 +264,23 @@ impl FrameGraph {
                 u32::try_from(seed).map_err(|_| internal("frame neighbor seed exceeds u32"))?,
             );
         }
-        let walked = self.0.snapshot.walk_resolved(
-            graph,
+        let rules: Vec<_> = graph
+            .edges
+            .iter()
+            .flat_map(|edge| {
+                [false, true].map(|reversed| FrameHop {
+                    edge: edge.clone(),
+                    reversed,
+                    steps: counts.iter().copied().map(FrameNeighbor::Count).collect(),
+                })
+            })
+            .collect();
+        let walked = self.0.snapshot.walk_configured(
+            &self.0.graph,
             &entity.name,
             &rows,
             anchors,
-            &counts,
+            &rules,
             &mut rng,
         )?;
         drop(rng);

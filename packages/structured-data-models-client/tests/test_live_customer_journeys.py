@@ -26,8 +26,9 @@ from customer_journeys import (
     materialized,
     purchases,
 )
+from product_journeys import CLASSES, PICKED, product_request
 
-from sdm_client import KumoRelational, SDMClient
+from sdm_client import KumoRelational, PredictiveQuery, SDMClient
 
 URL = os.environ.get('SDM_RELATIONAL_URL')
 pytestmark = [
@@ -42,6 +43,38 @@ def client():
         assert client.health_ready()
         assert 'kumo-relational' in client.models()
         yield client
+
+
+@pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
+@pytest.mark.parametrize('target', ['Color', 'Size', 'Style'])
+def test_product_attributes_preserve_all_context_classes(
+    source, target, tmp_path, client
+):
+    request = product_request(source, target, tmp_path)
+    result = client.predict(request, model=KumoRelational())
+    assert [item.id for item in result.items] == PICKED
+    for item in result.items:
+        assert item.prediction in CLASSES[target]
+        assert set(item.probabilities) == set(CLASSES[target])
+        assert all(0 <= value <= 1 for value in item.probabilities.values())
+        assert sum(item.probabilities.values()) == pytest.approx(1.0, abs=1e-5)
+    data = result.to_pandas()
+    assert data.id.tolist() == PICKED
+    assert set(data.prediction) <= set(CLASSES[target])
+    assert set(data.filter(regex='^probability_').columns) == {
+        f'probability_{label}' for label in CLASSES[target]
+    }
+    print(
+        json.dumps(
+            {
+                'scenario': 'product-attribute',
+                'source': source,
+                'target': target,
+                'classes': len(CLASSES[target]),
+                'predictions': len(result),
+            }
+        )
+    )
 
 
 @pytest.mark.parametrize('source', ['frames', 'duckdb', 'partner', 'partial'])
@@ -100,3 +133,25 @@ def test_customer_query_returns_each_id_and_measures_holdout(
         assert (probabilities.sum(axis=1) - 1).abs().lt(1e-5).all()
     record_property('customer_journey', json.dumps(receipt, sort_keys=True))
     print(json.dumps(receipt, sort_keys=True))
+
+
+@pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
+def test_category_id_predictions_use_only_hidden_context_answers(
+    source, tmp_path, client
+):
+    from test_static_id_targets import QUERY, catalog, described
+
+    with described(source, catalog(), tmp_path) as schema:
+        request = PredictiveQuery(QUERY, schema).materialize(
+            indices=[23, 24, 25],
+            model=KumoRelational(),
+            num_context_samples=100,
+            num_neighbors=[100, 100, 100],
+        )
+    result = client.predict(request, model=KumoRelational())
+    assert [item.id for item in result.items] == [23, 24, 25]
+    for item in result.items:
+        assert int(item.prediction) in {1, 2, 3}
+        assert {str(key) for key in item.probabilities} == {'1', '2', '3'}
+        assert all(0 <= value <= 1 for value in item.probabilities.values())
+        assert sum(item.probabilities.values()) == pytest.approx(1.0, abs=1e-5)

@@ -153,7 +153,10 @@ impl ModelValidator<'_> {
             response = response.merge(self.find_disabled_aggrs(whatif, false, false));
         }
         response = response.merge(self.find_key_cols(&query.entity_ast, false, false, true));
-        response = response.merge(self.find_key_cols(&query.target_ast, true, false, false));
+        let category_target = ast::column_name(&query.target_ast)
+            .is_some_and(|column| column.table_name == query.entity_table());
+        response =
+            response.merge(self.find_key_cols(&query.target_ast, true, category_target, false));
         if let Some(whatif) = &query.whatif_ast {
             response = response.merge(self.find_key_cols(whatif, false, false, false));
         }

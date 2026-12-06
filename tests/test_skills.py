@@ -2335,7 +2335,6 @@ def test_the_capability_table_is_the_clients_own(name, model_name):
 #: and a row naming no limit is a number nobody is holding to anything.
 LIMIT_ROWS = {
     'context rows, by default': 'context_rows_fast',
-    'classes': 'classes_max',
 }
 
 

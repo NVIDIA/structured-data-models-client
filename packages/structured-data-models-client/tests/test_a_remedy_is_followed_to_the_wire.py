@@ -7,7 +7,7 @@
 Four refusals named a remedy that did not work. One offered a call this
 package does not have; one offered two that disagreed about which link to
 keep, so following them in order kept the wrong one; one offered a semantic
-type the model's own class limit then refused; one suggested a timestamp that
+type a stale client class limit then refused; one suggested a timestamp that
 does not parse. A remedy has to be followed all the way to the wire before it
 is printed.
 
@@ -115,7 +115,7 @@ def test_a_refusal_written_any_other_way_keeps_its_words() -> None:
     assert _without_a_remedy_this_caller_cannot_run(said) == said
 
 
-def test_a_text_target_past_the_class_limit_is_not_sent_to_categorical() -> (
+def test_a_text_label_can_be_declared_categorical_without_an_invented_limit() -> (
     None
 ):
     rng = np.random.default_rng(1)
@@ -140,8 +140,8 @@ def test_a_text_target_past_the_class_limit_is_not_sent_to_categorical() -> (
         )
 
     said = str(raised.value)
-    assert 'classifies at most 10 classes' in said
-    assert "stype = 'categorical'" not in said
+    assert "stype = 'categorical'" in said
+    assert 'classifies at most' not in said
 
 
 def test_a_text_target_within_the_class_limit_still_gets_the_remedy() -> None:

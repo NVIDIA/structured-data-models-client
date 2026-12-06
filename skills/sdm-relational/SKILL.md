@@ -165,7 +165,9 @@ past what the endpoint takes is the endpoint's refusal, shown as it said it.
 | Limit | Value |
 |---|---|
 | context rows, by default | `1,000` |
-| classes | `10` |
+
+The endpoint decides how many target classes its deployed model supports.
+The client preserves the context's classes and reports any endpoint refusal.
 
 **Rows are scored in batches.** They are gathered in batches of 10,000, and
 `predict()` sends one call per batch and returns one result, whose rows are

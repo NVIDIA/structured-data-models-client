@@ -3314,6 +3314,21 @@ fn names<'a>(names: impl IntoIterator<Item = &'a str>) -> Detail {
     )
 }
 
+fn linked_tables<'a>(graph: &'a Graph, entity: &'a str) -> BTreeSet<&'a str> {
+    let mut linked = BTreeSet::from([entity]);
+    let mut queue = vec![entity];
+    while let Some(at) = queue.pop() {
+        for edge in &graph.edges {
+            for (from, to) in [(&edge.child, &edge.parent), (&edge.parent, &edge.child)] {
+                if from == at && linked.insert(to.as_str()) {
+                    queue.push(to.as_str());
+                }
+            }
+        }
+    }
+    linked
+}
+
 /// The notices of what the request leaves out, given as the client gives
 /// them after it gathers, each a code and fields the host words: the
 /// schema's tables the request does not carry, those no edge of the graph
@@ -3347,17 +3362,7 @@ fn notices(
     missing.sort_unstable();
     // The tables a path of edges connects to the entity table, read in
     // both directions (`_tables_linked_to`).
-    let mut linked = BTreeSet::from([asked.entity_table.as_str()]);
-    let mut queue = vec![asked.entity_table.as_str()];
-    while let Some(at) = queue.pop() {
-        for edge in &graph.edges {
-            for (from, to) in [(&edge.child, &edge.parent), (&edge.parent, &edge.child)] {
-                if from == at && linked.insert(to.as_str()) {
-                    queue.push(to.as_str());
-                }
-            }
-        }
-    }
+    let linked = linked_tables(graph, &asked.entity_table);
     let (unreached, unlinked): (Vec<&str>, Vec<&str>) =
         missing.into_iter().partition(|n| linked.contains(n));
     let several = |n: usize| if n > 1 { "several" } else { "one" };
@@ -4448,7 +4453,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // request allows (`context_time_limit`); one already reading runs on.
     // The time is the host's, told with its replies.
     let drawing_since = asker.elapsed();
-    let (kept, entity_key, indices, examples, labelled, labelled_rows, report) = loop {
+    let (kept, entity_key, indices, examples, mut labelled, mut labelled_rows, report) = loop {
         // Seeds are optional. An unseeded provider warns only of a seed the
         // caller named, above, not of the default one.
         let (sampled, row_anchors) = if let Some(built) = value_entity {
@@ -4517,6 +4522,12 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         // With value filters, no row drawn is no entity passing them: the
         // labels below find no example and say so.
         if sampled.num_rows() == 0 && !filtered && !per_anchor {
+            if matches!(asked.target, Shape::Column(_)) {
+                return Err(
+                    invalid(Sentence::NoLabel, "no example drawn had a label", "query")
+                        .with_field("reason", Detail::text("no_label")),
+                );
+            }
             return Err(invalid(
                 Sentence::EntityTableEmpty,
                 "the entity table holds no row to sample",
@@ -4790,6 +4801,33 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         let unreached = unreached_entities.get(&pending.route).copied().unwrap_or(0);
         asker.warn(pending.said(unreached));
     }
+    let mut answering = 0;
+    if matches!(asked.target, Shape::Column(_)) {
+        let scored: BTreeSet<_> = crate::subgraph::key_values(entity, &key, &indices)?
+            .into_iter()
+            .collect();
+        let keys = crate::subgraph::key_values(entity, &key, &entity_key)?;
+        let keep: Vec<_> = labelled_rows
+            .iter()
+            .map(|&row| !scored.contains(&keys[examples.index[row]]))
+            .collect();
+        answering = keep.iter().filter(|&&kept| !kept).count();
+        if answering > 0 {
+            labelled.labels = labelled.labels.kept(&keep);
+            labelled_rows = labelled_rows
+                .into_iter()
+                .zip(keep)
+                .filter_map(|(row, kept)| kept.then_some(row))
+                .collect();
+            if labelled_rows.is_empty() {
+                return Err(
+                    CoreError::new(Sentence::NoContextRows, "no context rows are left")
+                        .with_field("model", Detail::text("kumo-relational"))
+                        .with_field("context_rows", count(0)),
+                );
+            }
+        }
+    }
     let gathered = labelled_rows.len().min(context_examples);
     // Examples were drawn, and kept by the filter, and none had a label
     // (or the source was asked only for entities with one, and gave none):
@@ -5056,6 +5094,21 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             excluded.push(held);
         }
     }
+    // Remove the answer's links before either direction of the graph is sampled.
+    let original_linked = linked_tables(&graph, &asked.entity_table);
+    let mut graph = graph.clone();
+    graph.edges.retain(|edge| {
+        !excluded.iter().any(|(table, column)| {
+            (edge.child == *table && edge.child_columns.contains(column))
+                || (edge.parent == *table && edge.parent_columns.contains(column))
+        })
+    });
+    let mut notice_values = value_names.clone();
+    notice_values.extend(
+        original_linked
+            .difference(&linked_tables(&graph, &asked.entity_table))
+            .map(|table| (*table).to_owned()),
+    );
     for (table, column) in &excluded {
         let features = graph.table(table).map(|t| graph.features(t));
         if !features.is_some_and(|f| f.iter().any(|(n, _)| n == column)) {
@@ -5134,7 +5187,6 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     }
     let mut gathered = Vec::with_capacity(num_test.div_ceil(per_call));
     let mut sent = BTreeSet::new();
-    let mut answering = 0;
     // Each call's payload, in order: the context's examples and labels, the
     // same for every call, with the call's own entities, and the subgraph
     // walked from both, as the reference's engine builds each batch
@@ -5417,7 +5469,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     notices(
         asker,
         &graph,
-        &value_names,
+        &notice_values,
         &asked,
         &sent,
         &unread,
