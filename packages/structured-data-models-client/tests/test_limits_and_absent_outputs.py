@@ -501,7 +501,8 @@ def test_scoring_every_entity_is_refused_rather_than_sent_with_no_context():
     request is built, at materialize (`context-all-scored.md`)."""
     with pytest.raises(StructuredDataError) as raised:
         gathered_scoring(60)
-    assert 'no context rows are left' in str(raised.value)
+    assert 'no usable context rows are left' in str(raised.value)
+    assert raised.value.details['context_rows'] == 0
 
 
 def test_a_context_of_two_rows_is_still_sent():

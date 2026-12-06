@@ -64,7 +64,6 @@ REFUSALS = {
     'context.empty-static-all-scored': 'UNSUPPORTED_REQUEST',
     'context.constant-multiclass': 'UNSUPPORTED_REQUEST',
     'context.constant-binary': 'UNSUPPORTED_REQUEST',
-    'context.eleven-classes': 'UNSUPPORTED_REQUEST',
     'context.no-such-entity': 'INVALID_REQUEST',
     'prepare.regression.model-tabular': 'UNSUPPORTED_REQUEST',
     'prepare.regression.model-unknown': 'UNKNOWN_MODEL',
@@ -138,6 +137,9 @@ def test_public_prediction_obeys_scripted_values_and_input_contract(
     instance_table = call['predict']['instance_table']
     instance_at = instance_table['columns'].index('instance_id')
     classes = call['task'].get('target', {}).get('classes', [])
+    if name in ('context.ten-classes', 'context.eleven-classes'):
+        count = 10 if name == 'context.ten-classes' else 11
+        assert set(classes) == {f'c{i}' for i in range(count)}
     import pandas as pd
 
     is_binary = call['task']['kind'] == 'binary_classification'

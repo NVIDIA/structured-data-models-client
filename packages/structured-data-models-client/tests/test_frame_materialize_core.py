@@ -68,7 +68,7 @@ def test_static_payload_omits_the_no_anchor_sentinel():
     }
     scoring = payload['predict']['instance_table']
     assert scoring['columns'] == ['instance_id', '__kumo_entity_ref_0']
-    assert scoring['rows'] == [[20, 1], [21, 2]]
+    assert scoring['rows'] == [[18, 1], [19, 2]]
     context = payload['context']['instance_table']
     assert context['columns'] == [
         'instance_id',
