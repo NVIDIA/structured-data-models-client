@@ -230,12 +230,16 @@ class RelationalTest {
     assertThrows(StructuredDataException.class, () -> query.materialize(schema,
         MaterializeOptions.builder().model(SdmClient.KUMO_TABULAR).indices(1L, 2L).build()));
     Request request = query.materialize(schema, options(1L, 2L).build());
-    assertEquals(2, request.predictRows()); assertEquals(16, request.contextRows());
+    assertEquals(2, request.predictRows()); assertEquals(18, request.contextRows());
+    List<Long> contextEntities = CustomExamplesTest.column(instance(payload(request, 0), "context"),
+        "__kumo_entity_ref_0").stream().map(value -> ((Number) value).longValue()).toList();
+    assertFalse(contextEntities.contains(1L));
+    assertFalse(contextEntities.contains(2L));
     // One draw, which kept every context example asked for that the fixture holds.
     assertEquals("available", request.contextReport().status());
     ContextDraw draw = request.contextReport().parts().get(0);
     assertEquals(1, request.contextReport().parts().size());
-    assertTrue(draw.draws() >= 1 && draw.kept() >= 16 && draw.rowsDrawn() >= draw.candidates());
+    assertTrue(draw.draws() >= 1 && draw.kept() == 18 && draw.rowsDrawn() >= draw.candidates());
     assertTrue(List.of("full", "source_exhausted").contains(draw.stopped()));
     assertTrue(request.isRelational());
     assertEquals("regression", map(payload(request, 0).get("task")).get("kind"));
