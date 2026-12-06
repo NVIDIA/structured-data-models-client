@@ -33,8 +33,11 @@ public final class ItemValues {
 
   public static Object entity(String text) {
     try {
-      if (Json.read(text.getBytes(StandardCharsets.UTF_8)) instanceof Map<?,?> tag && tag.size() == 1
-          && (tag.containsKey("tuple") || tag.containsKey("id"))) return primitive(tag.values().iterator().next());
+      Object encoded = Json.read(text.getBytes(StandardCharsets.UTF_8));
+      if (encoded instanceof Map<?, ?> tag && tag.size() == 1
+          && (tag.containsKey("tuple") || tag.containsKey("id"))) {
+        return primitive(tag.values().iterator().next());
+      }
     } catch (Json.JsonException e) {
       throw invalid("projected entity is not JSON");
     }

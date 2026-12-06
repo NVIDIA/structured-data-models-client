@@ -160,7 +160,10 @@ def _indices(indices: Sequence[Any]) -> Any:
             raise StructuredDataError(
                 'tuple components must be scalar', code='INVALID_REQUEST'
             )
-        columns = [_index_column(part) for part in zip(*values, strict=True)]
+        columns = [
+            _index_column(part, tuple_part=True)
+            for part in zip(*values, strict=True)
+        ]
         return pa.table(
             {
                 'indices': pa.StructArray.from_arrays(
@@ -171,7 +174,9 @@ def _indices(indices: Sequence[Any]) -> Any:
     return pa.table({'indices': _index_column(values)})
 
 
-def _index_column(values: Sequence[Any]) -> Any:
+def _index_column(values: Sequence[Any], *, tuple_part: bool = False) -> Any:
+    from numbers import Integral
+
     import pandas as pd
     import pyarrow as pa
 
@@ -185,7 +190,14 @@ def _index_column(values: Sequence[Any]) -> Any:
         ):
             column = pa.array(values, type=pa.timestamp('ns', column.type.tz))
     except (pa.ArrowException, OverflowError, TypeError, ValueError):
-        if all(_missing(value) for value in values):
+        if tuple_part and all(
+            isinstance(value, Integral)
+            and not isinstance(value, bool)
+            and 0 <= int(value) < 2**64
+            for value in values
+        ):
+            column = pa.array(values, type=pa.uint64())
+        elif all(_missing(value) for value in values):
             column = pa.nulls(len(values))
         else:
             column = pa.array(

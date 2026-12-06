@@ -279,13 +279,21 @@ def test_missing_tuple_parts_are_excluded_and_timed_ids_keep_nanos(
             )
 
 
-def test_wide_and_decimal_tuple_keys_survive_scoring(requests_mock):
+@pytest.mark.parametrize('source', ['frames', 'partial'])
+def test_wide_and_decimal_tuple_keys_survive_scoring(requests_mock, source):
     data = budgets()
     data['StoreKey'] = [f'S\\x\x1f{i}' for i in range(len(data))]
-    data['Wide'] = [2**53 + i for i in range(len(data))]
+    data['Wide'] = [2**63 + i for i in range(len(data))]
     data['Month'] = [Decimal('0.001') * i for i in range(len(data))]
     cols = ['StoreKey', 'Wide', 'Month']
-    schema = Schema.from_data({'Budget': data}, primary_keys={'Budget': cols})
+    keys = {'Budget': cols}
+    schema = (
+        Schema.from_data({'Budget': data}, primary_keys=keys)
+        if source == 'frames'
+        else Schema.from_source(
+            PartialPartnerSource({'Budget': arrow(data)}), primary_keys=keys
+        )
+    )
     q = PredictiveQuery(
         'PREDICT Budget.Target FOR EACH Budget.(StoreKey, Wide, Month)', schema
     )

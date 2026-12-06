@@ -66,64 +66,6 @@ pub(crate) fn key(value: &Value) -> Result<TemporalKey, CoreError> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn temporal_identity_roundtrips_exactly_and_refuses_loss() {
-        let cases = [
-            ("t-86400000000000", ColumnType::Date32, Scalar::Date32(-1)),
-            (
-                "t-1000",
-                ColumnType::Timestamp {
-                    unit: Unit::Us,
-                    zone: None,
-                },
-                Scalar::Timestamp {
-                    unit: Unit::Us,
-                    zone: None,
-                    value: -1,
-                },
-            ),
-            (
-                "t1717027200000157123",
-                ColumnType::Timestamp {
-                    unit: Unit::Ns,
-                    zone: Some("America/New_York".into()),
-                },
-                Scalar::Timestamp {
-                    unit: Unit::Ns,
-                    zone: Some("America/New_York".into()),
-                    value: 1717027200000157123,
-                },
-            ),
-        ];
-        for (token, dtype, want) in cases {
-            let id = restore(&Entity::Text(token.into()), &dtype).unwrap();
-            assert_eq!(id, Entity::Temporal(want.clone()));
-            let array = column(&[&Entity::None, &id]).unwrap();
-            assert!(array.is_null(0));
-            assert_eq!(read(array.as_ref(), 1), Some(want));
-        }
-        for token in [
-            "t1",
-            "s1000",
-            "t999999999999999999999999999999999999999",
-            "t0\u{1f}t0",
-        ] {
-            assert!(restore(&Entity::Text(token.into()), &ColumnType::Date32).is_err());
-        }
-        assert!(
-            column(&[
-                &Entity::Temporal(Scalar::Date32(1)),
-                &Entity::Text("t1".into())
-            ])
-            .is_none()
-        );
-    }
-}
-
 pub(crate) fn restore(id: &Entity, dtype: &ColumnType) -> Result<Entity, CoreError> {
     if matches!(id, Entity::None) {
         return Ok(Entity::None);
@@ -290,4 +232,62 @@ pub fn read_tuple(array: &arrow_array::StructArray, row: usize) -> Result<Entity
     }
     let dtype = ColumnType::from_arrow("id", array.data_type())?;
     Ok(Entity::Tuple(key.value(0).into(), dtype))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temporal_identity_roundtrips_exactly_and_refuses_loss() {
+        let cases = [
+            ("t-86400000000000", ColumnType::Date32, Scalar::Date32(-1)),
+            (
+                "t-1000",
+                ColumnType::Timestamp {
+                    unit: Unit::Us,
+                    zone: None,
+                },
+                Scalar::Timestamp {
+                    unit: Unit::Us,
+                    zone: None,
+                    value: -1,
+                },
+            ),
+            (
+                "t1717027200000157123",
+                ColumnType::Timestamp {
+                    unit: Unit::Ns,
+                    zone: Some("America/New_York".into()),
+                },
+                Scalar::Timestamp {
+                    unit: Unit::Ns,
+                    zone: Some("America/New_York".into()),
+                    value: 1717027200000157123,
+                },
+            ),
+        ];
+        for (token, dtype, want) in cases {
+            let id = restore(&Entity::Text(token.into()), &dtype).unwrap();
+            assert_eq!(id, Entity::Temporal(want.clone()));
+            let array = column(&[&Entity::None, &id]).unwrap();
+            assert!(array.is_null(0));
+            assert_eq!(read(array.as_ref(), 1), Some(want));
+        }
+        for token in [
+            "t1",
+            "s1000",
+            "t999999999999999999999999999999999999999",
+            "t0\u{1f}t0",
+        ] {
+            assert!(restore(&Entity::Text(token.into()), &ColumnType::Date32).is_err());
+        }
+        assert!(
+            column(&[
+                &Entity::Temporal(Scalar::Date32(1)),
+                &Entity::Text("t1".into())
+            ])
+            .is_none()
+        );
+    }
 }

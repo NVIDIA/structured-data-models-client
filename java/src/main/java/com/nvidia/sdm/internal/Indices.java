@@ -4,6 +4,7 @@
 
 package com.nvidia.sdm.internal;
 
+import com.nvidia.sdm.StructuredDataException;
 import com.nvidia.sdm.internal.jdbc.ArrowColumns;
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -15,13 +16,16 @@ import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.types.TimeUnit;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
 
 /**
@@ -42,24 +46,33 @@ public final class Indices {
   public static ArrowReader column(List<Object> values, BufferAllocator allocator) {
     if (values.stream().anyMatch(List.class::isInstance)) {
       if (!(values.get(0) instanceof List<?> first) || first.size() < 2
-          || values.stream().anyMatch(v -> !(v instanceof List<?> row) || row.size() != first.size())) {
-        throw new com.nvidia.sdm.StructuredDataException("tuple indices must have a fixed width of at least two", "INVALID_REQUEST", java.util.Map.of(), null);
+          || values.stream().anyMatch(value ->
+              !(value instanceof List<?> row) || row.size() != first.size())) {
+        throw new StructuredDataException(
+            "tuple indices must have a fixed width of at least two",
+            "INVALID_REQUEST", Map.of(), null);
       }
       List<Field> fields = new ArrayList<>();
-      List<java.util.Map<String,Object>> rows = new ArrayList<>();
-      for (int r = 0; r < values.size(); r++) rows.add(new java.util.LinkedHashMap<>());
-      for (int i = 0; i < first.size(); i++) {
-        int at = i;
-        String name = Integer.toString(i);
-        List<Object> part = values.stream().map(v -> (Object) ((List<?>) v).get(at)).toList();
-        ArrowType type = type(part);
-        fields.add(ArrowColumns.field(name, type, null));
-        for (int r = 0; r < part.size(); r++)
-          rows.get(r).put(name, part.get(r) == null ? null : cell(part.get(r), type));
+      List<Map<String, Object>> rows = new ArrayList<>();
+      for (int row = 0; row < values.size(); row++) {
+        rows.add(new LinkedHashMap<>());
       }
-      Field field = new Field("indices", org.apache.arrow.vector.types.pojo.FieldType.nullable(ArrowType.Struct.INSTANCE), fields);
+      for (int column = 0; column < first.size(); column++) {
+        int at = column;
+        String name = Integer.toString(column);
+        List<Object> parts = values.stream()
+            .map(value -> (Object) ((List<?>) value).get(at)).toList();
+        ArrowType type = type(parts);
+        fields.add(ArrowColumns.field(name, type, null));
+        for (int row = 0; row < parts.size(); row++) {
+          Object part = parts.get(row);
+          rows.get(row).put(name, part == null ? null : cell(part, type));
+        }
+      }
+      Field field = new Field("indices", FieldType.nullable(ArrowType.Struct.INSTANCE), fields);
       Schema schema = new Schema(List.of(field));
-      return ArrowData.reader(schema, List.of(ArrowColumns.batch(schema, List.of(new ArrayList<>(rows)), allocator)), allocator);
+      VectorSchemaRoot batch = ArrowColumns.batch(schema, List.of(new ArrayList<>(rows)), allocator);
+      return ArrowData.reader(schema, List.of(batch), allocator);
     }
     ArrowType type = type(values);
     List<Object> written = new ArrayList<>();

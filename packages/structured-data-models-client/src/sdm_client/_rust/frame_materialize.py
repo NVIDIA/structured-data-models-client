@@ -45,7 +45,12 @@ def _graph(materializer: Any) -> Any:
         arrays = []
         for column, description in table.columns.items():
             values = table.data[column]
-            if description.dtype == 'string':
+            # Wide unsigned keys retain their physical type until the native
+            # frame graph folds them. Its model-facing feature still uses text.
+            if (
+                description.dtype == 'string'
+                and str(values.dtype).lower() != 'uint64'
+            ):
                 # The schema already chose text semantics. Native object
                 # columns may mix numbers and strings; Arrow inference must
                 # not reinterpret them as a numeric column. Nullable string
