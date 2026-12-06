@@ -57,6 +57,7 @@
 //! anything is fetched.
 
 mod clock;
+mod date_keys;
 pub(crate) mod derived;
 pub(crate) mod examples;
 pub(crate) mod frames;
@@ -3893,6 +3894,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         sdm_schema::assemble::mark_keys(&mut description);
     }
     kept_checks(&description)?;
+    date_keys::validate(asker, &description, frames.as_ref()).await?;
     // Each target window's clock, the time of the table it counts
     // (`window-clock.md`).
     if let Some(timed) = clock::timed(&description, &query, &facts, &*zones)? {

@@ -1326,16 +1326,9 @@ impl Snapshot {
                                             <= anchor.div_euclid(NANOS_PER_SECOND)
                                     })
                                 });
-                                let mut selected: Vec<usize> = (0..end)
-                                    .filter(|&position| {
-                                        times[group[position]].is_some_and(|time| time <= anchor)
-                                    })
-                                    .collect();
-                                if count >= 0 {
-                                    let begin = selected.len().saturating_sub(count as usize);
-                                    selected.drain(..begin);
-                                }
-                                selected
+                                latest_eligible(end, count, |position| {
+                                    times[group[position]].is_some_and(|time| time <= anchor)
+                                })
                             } else if count < 0 {
                                 (0..group.len()).collect()
                             } else {
@@ -1397,5 +1390,36 @@ impl Snapshot {
             tables: output,
             links,
         })
+    }
+}
+
+fn latest_eligible(end: usize, count: i64, mut eligible: impl FnMut(usize) -> bool) -> Vec<usize> {
+    let limit = if count < 0 {
+        usize::MAX
+    } else {
+        count as usize
+    };
+    let mut selected: Vec<usize> = (0..end)
+        .rev()
+        .filter(|&position| eligible(position))
+        .take(limit)
+        .collect();
+    selected.reverse();
+    selected
+}
+
+#[cfg(test)]
+mod performance_tests {
+    use super::latest_eligible;
+
+    #[test]
+    fn bounded_neighbors_stop_after_the_requested_eligible_rows() {
+        let mut inspected = 0;
+        let selected = latest_eligible(1_000_000, 2, |position| {
+            inspected += 1;
+            position % 2 == 0
+        });
+        assert_eq!(selected, [999_996, 999_998]);
+        assert_eq!(inspected, 4);
     }
 }

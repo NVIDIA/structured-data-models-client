@@ -9,9 +9,10 @@ use std::collections::BTreeSet;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    Date32Type, Decimal128Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
-    Int64Type, Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType,
-    TimestampNanosecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    Date32Type, Date64Type, Decimal128Type, Float32Type, Float64Type, Int8Type, Int16Type,
+    Int32Type, Int64Type, Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType,
+    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
+    UInt32Type, UInt64Type,
 };
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, TimeUnit};
@@ -139,6 +140,9 @@ pub(crate) fn column(
             DataType::UInt32 => ints!(UInt32Type),
             DataType::UInt64 => ints!(UInt64Type),
             DataType::Date32 => ints!(Date32Type),
+            DataType::Date64 => ints!(Date64Type),
+            DataType::Timestamp(TimeUnit::Second, _) => ints!(TimestampSecondType),
+            DataType::Timestamp(TimeUnit::Millisecond, _) => ints!(TimestampMillisecondType),
             DataType::Timestamp(TimeUnit::Microsecond, _) => ints!(TimestampMicrosecondType),
             DataType::Timestamp(TimeUnit::Nanosecond, _) => ints!(TimestampNanosecondType),
             DataType::Time64(TimeUnit::Microsecond) => ints!(Time64MicrosecondType),

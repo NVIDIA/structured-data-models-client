@@ -572,9 +572,12 @@ fn utc_time(value: &str) -> String {
     let tail = format!("substr({value}, 21)");
     let suffix = format!("ltrim({tail}, '0123456789')");
     let fraction = format!("substr({tail}, 1, length({tail}) - length({suffix}))");
-    let whole = format!(
-        "CASE WHEN substr({value}, 20, 1) = '.' THEN substr({value}, 1, 19) || {suffix} ELSE {value} END"
+    // The reader accepts both +0100 and +01:00, while SQLite only parses
+    // the latter. Keep the original key spelling and normalize time reads.
+    let offset = format!(
+        "CASE WHEN substr({value}, -5, 1) IN ('+', '-') THEN substr({value}, -5, 3) || ':' || substr({value}, -2) ELSE ltrim(substr({value}, 20), '.0123456789') END"
     );
+    let whole = format!("substr({value}, 1, 19) || ({offset})");
     let digits = format!(
         "CASE WHEN substr({value}, 20, 1) = '.' THEN substr({fraction} || '000000000', 1, 9) ELSE '000000000' END"
     );

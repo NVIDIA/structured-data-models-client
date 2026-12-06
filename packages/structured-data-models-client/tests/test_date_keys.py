@@ -22,7 +22,13 @@ import pytest
 from generated_sources import opened
 from test_window_on import SOURCES, _partner, check
 
-from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
+from sdm_client import (
+    KumoRelational,
+    PredictiveQuery,
+    RelationalTask,
+    Relationship,
+    Schema,
+)
 from sdm_client.errors import StructuredDataError
 
 DAY = pd.Timedelta(days=1)
@@ -353,3 +359,89 @@ def test_date_keys_must_be_unique_and_present(
             tmp_path,
             data,
         )
+
+
+@pytest.mark.parametrize('invalid', ['duplicate', 'missing'])
+@pytest.mark.parametrize('source', [s for s in SOURCES if s != 'frames'])
+def test_date_key_validation_cannot_be_skipped_at_request_time(
+    source: str, invalid: str, tmp_path: Path
+) -> None:
+    data = world('micro')
+    data['balances'].loc[1, 'snapshot'] = (
+        data['balances'].loc[0, 'snapshot']
+        if invalid == 'duplicate'
+        else pd.NaT
+    )
+    with opened(source, {'balances': data['balances']}, tmp_path) as db:
+        schema = Schema.from_source(
+            db,
+            primary_keys={'balances': 'snapshot'},
+            time_columns={'balances': 'snapshot'},
+            check_keys=False,
+        )
+        query = PredictiveQuery(
+            'PREDICT balances.balance FOR EACH balances.snapshot', schema
+        )
+        for ask in (
+            lambda: query.labels(2),
+            lambda: query.materialize(
+                indices=[data['balances'].snapshot[2]],
+                model=KumoRelational(),
+                num_context_samples=2,
+            ),
+            lambda: schema.materialize_examples(
+                RelationalTask('regression', 'balances'),
+                pd.DataFrame(
+                    {'ENTITY': [data['balances'].snapshot[2]], 'TARGET': [1.0]}
+                ),
+                pd.DataFrame({'ENTITY': [data['balances'].snapshot[3]]}),
+            ),
+        ):
+            with pytest.raises(StructuredDataError, match='snapshot'):
+                ask()
+
+
+@pytest.mark.parametrize('invalid', ['duplicate', 'missing'])
+@pytest.mark.parametrize('source', ['frames', 'custom', 'partner'])
+@pytest.mark.parametrize('kind', ['date', 'micro'])
+def test_date_key_validation_reads_current_rows(
+    source: str, invalid: str, kind: str, tmp_path: Path
+) -> None:
+    from generated_sources import arrow
+
+    data = world(kind)['balances']
+    with opened(source, {'balances': data}, tmp_path) as db:
+        given = {
+            'primary_keys': {'balances': 'snapshot'},
+            'time_columns': {'balances': 'snapshot'},
+        }
+        schema = (
+            Schema.from_data({'balances': data}, **given)
+            if db is None
+            else Schema.from_source(db, **given)
+        )
+        if db is None:
+            data = schema['balances'].data
+        query = PredictiveQuery(
+            'PREDICT balances.balance FOR EACH balances.snapshot', schema
+        )
+        data.loc[1, 'snapshot'] = (
+            data.loc[0, 'snapshot'] if invalid == 'duplicate' else pd.NaT
+        )
+        if db is not None:
+            db.tables['balances'] = arrow(data)
+        for ask in (
+            lambda: query.labels(2),
+            lambda: query.materialize(
+                indices=[data.snapshot[2]],
+                model=KumoRelational(),
+                num_context_samples=2,
+            ),
+            lambda: schema.materialize_examples(
+                RelationalTask('regression', 'balances'),
+                pd.DataFrame({'ENTITY': [data.snapshot[2]], 'TARGET': [1.0]}),
+                pd.DataFrame({'ENTITY': [data.snapshot[3]]}),
+            ),
+        ):
+            with pytest.raises(StructuredDataError, match='snapshot'):
+                ask()

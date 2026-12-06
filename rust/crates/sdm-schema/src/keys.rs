@@ -153,14 +153,8 @@ pub fn hold(
                 .with_field(field, columns)
                 .with_field("rows", number(count.rows))
         };
-        if date_key && (count.missing > 0 || repeats > 0) {
-            return Err(refused(
-                Sentence::KeyNotUniqueColumn,
-                "a date primary key must identify exactly one row with a present value",
-            )
-            .with_field("repeats", number(repeats))
-            .with_field("missing", number(count.missing))
-            .with_field("example", shown(&count.example)));
+        if date_key {
+            hold_date_key(&name, &key[0], count.rows, count.distinct, count.missing)?;
         }
         if !is_stated && !declared {
             // Inferred: declined as inference over a frame declines it.
@@ -284,6 +278,29 @@ pub fn hold(
         warnings,
         duplicates,
     })
+}
+
+/// Date keys identify one row exactly; schema check settings cannot relax this rule.
+pub fn hold_date_key(
+    table: &str,
+    column: &str,
+    rows: u64,
+    distinct: u64,
+    missing: u64,
+) -> Result<(), CoreError> {
+    let repeats = rows.saturating_sub(missing).saturating_sub(distinct);
+    if repeats == 0 && missing == 0 {
+        return Ok(());
+    }
+    let reason = format!(
+        "Date primary key '{table}.{column}' must be unique and nonmissing: {repeats} repeated and {missing} missing values"
+    );
+    Err(CoreError::new(Sentence::SchemaRefinement, &reason)
+        .with_field("reason", Detail::text(&reason))
+        .with_field("table", Detail::text(table))
+        .with_field("column", Detail::text(column))
+        .with_field("repeats", number(repeats))
+        .with_field("missing", number(missing)))
 }
 
 /// Validate fresh frame key observations with the same explicit-key rules as schema assembly.

@@ -375,6 +375,13 @@ pub(crate) fn prepare(
             return Err(internal("frame table is not Arrow"));
         };
         let data = crate::arrow_logical::logical(data)?;
+        let original = read
+            .description
+            .tables
+            .iter()
+            .find(|t| t.name == name)
+            .ok_or_else(|| internal("frame table is absent from schema"))?;
+        super::date_keys::validate_frame(original, &data)?;
         let data = with_folds(data, &name, &folded.folds)?;
         let table = graph
             .table(&name)

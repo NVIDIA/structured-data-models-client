@@ -144,6 +144,7 @@ pub(crate) async fn extract(
         sdm_schema::assemble::mark_keys(&mut inputs.description);
     }
     kept_checks(&inputs.description)?;
+    super::date_keys::validate(asker, &inputs.description, frames.as_ref()).await?;
     // Each target window's clock, the time of the table it counts
     // (`window-clock.md`).
     if let Some(timed) = super::clock::timed(

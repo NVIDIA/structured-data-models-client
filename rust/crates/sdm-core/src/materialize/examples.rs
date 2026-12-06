@@ -207,6 +207,7 @@ async fn run(
                 .ok_or_else(|| internal("example source not initialized"))?
         }
     };
+    super::date_keys::validate(&asker, &description, frames.as_ref()).await?;
     // Each table whose time the run derives given its hidden time column,
     // held once times are read (below); a frame graph's has it already.
     let (description, derived_times) = if frames.is_none() {

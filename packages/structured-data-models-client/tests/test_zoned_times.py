@@ -22,9 +22,71 @@ import pytest
 from generated_sources import opened
 from test_window_on import SOURCES, _partner, check
 
-from sdm_client import PredictiveQuery, Relationship, Schema
+from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
 
 DAY = pd.Timedelta(days=1)
+
+
+@pytest.mark.parametrize('zone', ['UTC', 'Europe/Paris', 'America/New_York'])
+@pytest.mark.parametrize('fraction', [0, 123456])
+def test_sqlite_compact_offsets_keep_labels_and_neighbors(
+    zone: str, fraction: int, tmp_path: Path
+) -> None:
+    times = pd.date_range('2024-01-01', periods=120, tz=zone)
+    times += pd.Timedelta(microseconds=fraction)
+    anchor = pd.Timestamp('2024-03-01')
+    payloads = []
+    for compact in (False, True):
+        spellings = [
+            t.strftime('%Y-%m-%d %H:%M:%S' + ('.%f' if fraction else '') + '%z')
+            if compact
+            else t.isoformat(sep=' ')
+            for t in times
+        ]
+        data = {
+            'users': pd.DataFrame({'user_id': [1, 2]}),
+            'orders': pd.DataFrame(
+                {
+                    'order_id': range(120),
+                    'user_id': [1, 2] * 60,
+                    'price': range(120),
+                    'ts': spellings,
+                }
+            ),
+        }
+        with opened('sqlite', data, tmp_path) as db:
+            schema = Schema.from_source(
+                db,
+                primary_keys={'users': 'user_id', 'orders': 'order_id'},
+                time_columns={'orders': 'ts'},
+                relationships=[
+                    Relationship('orders', 'user_id', 'users', 'user_id')
+                ],
+            )
+            query = PredictiveQuery(
+                'PREDICT SUM(orders.price, 0, 30, days) FOR EACH users.user_id',
+                schema,
+            )
+            payloads.append(
+                query.materialize(
+                    indices=[1, 2],
+                    model=KumoRelational(),
+                    num_context_samples=2,
+                    anchor_time=anchor,
+                    random_seed=1,
+                ).payloads
+            )
+            labels = query.labels(2, anchor_time=anchor)
+        utc = times.tz_convert('UTC').tz_localize(None)
+        for entity, target in zip(labels.ENTITY, labels.TARGET, strict=True):
+            wanted = (
+                (data['orders'].user_id == entity)
+                & (utc > anchor)
+                & (utc <= anchor + 30 * DAY)
+            )
+            assert target == data['orders'].price[wanted].sum()
+    assert payloads[0][0]['predict']['related_tables']['orders']['rows']
+    assert payloads[1] == payloads[0]
 
 
 def world(zone: str) -> dict[str, pd.DataFrame]:
