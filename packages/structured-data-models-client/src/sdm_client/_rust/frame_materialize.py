@@ -32,6 +32,7 @@ def _graph(materializer: Any) -> Any:
     if materializer._core_frame_graph is not None:
         return materializer._core_frame_graph
     import pyarrow as pa
+    from pandas.api.types import is_unsigned_integer_dtype
 
     schema = materializer.schema
     names = list(schema.tables)
@@ -47,10 +48,11 @@ def _graph(materializer: Any) -> Any:
             values = table.data[column]
             # Wide unsigned keys retain their physical type until the native
             # frame graph folds them. Its model-facing feature still uses text.
-            if (
-                description.dtype == 'string'
-                and str(values.dtype).lower() != 'uint64'
-            ):
+            wide_unsigned = (
+                is_unsigned_integer_dtype(values.dtype)
+                and values.dtype.itemsize == 8
+            )
+            if description.dtype == 'string' and not wide_unsigned:
                 # The schema already chose text semantics. Native object
                 # columns may mix numbers and strings; Arrow inference must
                 # not reinterpret them as a numeric column. Nullable string

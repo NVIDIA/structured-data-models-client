@@ -279,11 +279,21 @@ def test_missing_tuple_parts_are_excluded_and_timed_ids_keep_nanos(
             )
 
 
-@pytest.mark.parametrize('source', ['frames', 'partial'])
-def test_wide_and_decimal_tuple_keys_survive_scoring(requests_mock, source):
+@pytest.mark.parametrize(
+    ('source', 'dtype'),
+    [
+        ('frames', 'uint64'),
+        ('frames', 'UInt64'),
+        ('frames', 'uint64[pyarrow]'),
+        ('partial', 'uint64'),
+    ],
+)
+def test_wide_and_decimal_tuple_keys_survive_scoring(
+    requests_mock, source, dtype
+):
     data = budgets()
     data['StoreKey'] = [f'S\\x\x1f{i}' for i in range(len(data))]
-    data['Wide'] = [2**63 + i for i in range(len(data))]
+    data['Wide'] = pd.Series([2**63 + i for i in range(len(data))], dtype=dtype)
     data['Month'] = [Decimal('0.001') * i for i in range(len(data))]
     cols = ['StoreKey', 'Wide', 'Month']
     keys = {'Budget': cols}
