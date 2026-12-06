@@ -415,6 +415,13 @@ impl SqlDialect for Duckdb {
         )
     }
 
+    /// Bounds keep the declared microsecond schema, including its range checks.
+    fn time_bounds_value(&self, value: &str) -> String {
+        format!(
+            "CASE WHEN typeof({value}) = 'TIMESTAMP WITH TIME ZONE' THEN CAST({value} AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST({value} AS TIMESTAMP) END"
+        )
+    }
+
     /// A seed past the range the dialect declares never reaches here: the
     /// core refuses it first (register entry RS-7), so one that does is the
     /// core's error, not the caller's.

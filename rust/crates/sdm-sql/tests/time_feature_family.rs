@@ -17,8 +17,8 @@ const PINS: &[(&str, &str)] = &[
         r#"{"columns": [{"column": "happened", "table": {"source": ["orders"]}}], "request": "time_bounds"}"#,
         r#"SELECT
   0 as table_index,
-  MIN(CASE WHEN typeof("happened") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST("happened" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST("happened" AS TIMESTAMP_NS) END) as min_date,
-  MAX(CASE WHEN typeof("happened") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST("happened" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST("happened" AS TIMESTAMP_NS) END) as max_date
+  MIN(CASE WHEN typeof("happened") = 'TIMESTAMP WITH TIME ZONE' THEN CAST("happened" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST("happened" AS TIMESTAMP) END) as min_date,
+  MAX(CASE WHEN typeof("happened") = 'TIMESTAMP WITH TIME ZONE' THEN CAST("happened" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST("happened" AS TIMESTAMP) END) as max_date
 FROM "orders""#,
     ),
     (

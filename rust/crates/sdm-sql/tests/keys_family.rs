@@ -90,8 +90,8 @@ FROM "users""#,
         r#"{"columns": [{"column": "ts", "table": {"source": ["orders"]}}], "request": "time_bounds"}"#,
         r#"SELECT
   0 as table_index,
-  MIN(CASE WHEN typeof("ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST("ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST("ts" AS TIMESTAMP_NS) END) as min_date,
-  MAX(CASE WHEN typeof("ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST("ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST("ts" AS TIMESTAMP_NS) END) as max_date
+  MIN(CASE WHEN typeof("ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST("ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST("ts" AS TIMESTAMP) END) as min_date,
+  MAX(CASE WHEN typeof("ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST("ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST("ts" AS TIMESTAMP) END) as max_date
 FROM "orders""#,
     ),
     (

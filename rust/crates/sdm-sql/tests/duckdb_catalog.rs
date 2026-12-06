@@ -30,7 +30,7 @@ const REFERENCE: [&str; 12] = [
     "SELECT constraint_index, referenced_table,\n       constraint_column_names, referenced_column_names\nFROM duckdb_constraints()\nWHERE table_name = 'users'\n  AND database_name = current_database() AND schema_name = current_schema()\n  AND constraint_type = 'FOREIGN KEY'",
     "SELECT 0 AS k, COUNT(*) AS n, COUNT(DISTINCT \"order_id\") AS d, COUNT(CASE WHEN \"order_id\" IS NULL THEN 1 END) AS z\nFROM \"orders\"\nUNION ALL\nSELECT 1 AS k, COUNT(*) AS n, COUNT(DISTINCT \"user_id\") AS d, COUNT(CASE WHEN \"user_id\" IS NULL THEN 1 END) AS z\nFROM \"users\"",
     "SELECT table_name, expressions FROM duckdb_indexes()",
-    "SELECT\n  0 as table_index,\n  MIN(CASE WHEN typeof(\"ts\") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(\"ts\" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(\"ts\" AS TIMESTAMP_NS) END) as min_date,\n  MAX(CASE WHEN typeof(\"ts\") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(\"ts\" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(\"ts\" AS TIMESTAMP_NS) END) as max_date\nFROM \"orders\"",
+    "SELECT\n  0 as table_index,\n  MIN(CASE WHEN typeof(\"ts\") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(\"ts\" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(\"ts\" AS TIMESTAMP) END) as min_date,\n  MAX(CASE WHEN typeof(\"ts\") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(\"ts\" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(\"ts\" AS TIMESTAMP) END) as max_date\nFROM \"orders\"",
 ];
 
 fn duckdb() -> SqlChoice {
@@ -206,7 +206,7 @@ fn several_time_columns_are_one_union() {
         ],
     });
     assert_eq!(text.matches("\nUNION ALL\n").count(), 1);
-    assert!(text.contains("  1 as table_index,\n  MIN(CASE WHEN typeof(\"t2\") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(\"t2\" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(\"t2\" AS TIMESTAMP_NS) END)"));
+    assert!(text.contains("  1 as table_index,\n  MIN(CASE WHEN typeof(\"t2\") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(\"t2\" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(\"t2\" AS TIMESTAMP) END)"));
 }
 
 #[test]

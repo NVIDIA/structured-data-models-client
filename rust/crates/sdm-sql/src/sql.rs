@@ -332,6 +332,12 @@ pub(crate) trait SqlDialect: Sync {
         value.to_owned()
     }
 
+    /// A time-bounds value, in the representation declared by the dialect's
+    /// expected schema. It can differ from exact window and ordering comparisons.
+    fn time_bounds_value(&self, value: &str) -> String {
+        self.as_time(value)
+    }
+
     // --- derived times (`Relation::derived_time`) -------------------------------
 
     /// `a` divided by `b`, both whole numbers of no sign, as a whole number.
@@ -1772,7 +1778,7 @@ fn key_counts(
 }
 
 /// One `SELECT` per time column, in order, labelled by its position: the
-/// smallest and largest values, cast as the dialect compares a time.
+/// smallest and largest values, cast to the dialect's time-bounds representation.
 fn time_bounds(
     d: &dyn SqlDialect,
     request: &DataRequest,
@@ -1781,7 +1787,7 @@ fn time_bounds(
     let mut selects = Vec::with_capacity(columns.len());
     for (position, at) in columns.iter().enumerate() {
         let table = from(d, request, "columns", &at.table)?;
-        let time = d.as_time(&d.identifier(&at.column));
+        let time = d.time_bounds_value(&d.identifier(&at.column));
         selects.push(d.time_bounds_select(position, &time, &table));
     }
     Ok(selects.join("\nUNION ALL\n"))
