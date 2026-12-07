@@ -105,10 +105,25 @@ def expand_item_lists(
         ItemsKnown=known,
         ItemCount=pd.array(counts, dtype='Int64'),
     )
-    product_ids = pd.array(products)
+    product_kind = pd.api.types.infer_dtype(products, skipna=True)
+    if product_kind == 'integer':
+        integers = [int(value) for value in products if not pd.isna(value)]
+        low, high = min(integers), max(integers)
+        dtype = (
+            'Int64'
+            if -(2**63) <= low and high < 2**63
+            else 'UInt64'
+            if 0 <= low and high < 2**64
+            else object
+        )
+        # pandas 2 infers signed integers even above their range. An object
+        # buffer also prevents NaN from first rounding integer IDs to floats.
+        product_ids = pd.array(np.array(products, dtype=object), dtype=dtype)
+    else:
+        product_ids = pd.array(products)
     untyped_numbers = pd.api.types.is_object_dtype(
         product_ids.dtype
-    ) and pd.api.types.infer_dtype(products, skipna=True) in {
+    ) and product_kind in {
         'integer',
         'mixed-integer-float',
     }

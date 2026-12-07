@@ -1335,7 +1335,8 @@ jobs:
       - working-directory: /tmp
         run: |
           python -m pytest "$GITHUB_WORKSPACE/packages/structured-data-models-client/tests" -q \
-            -m 'not live_nim and not live_warehouse' -p no:cacheprovider
+            -m 'not live_nim and not live_warehouse' -p no:cacheprovider \
+            -n 2 --dist loadfile --max-worker-restart=0
 
       - name: Required Python API cases and collected result identities
         run: |
@@ -1436,14 +1437,15 @@ jobs:
           # What the client's tests read their tables through, as
           # installed-wheel has it, NumPy kept.
           keep_numpy="numpy==$(python -c 'import numpy; print(numpy.__version__)')"
-          pip install --quiet --only-binary=:all: pytest requests-mock jsonschema \
+          pip install --quiet --only-binary=:all: pytest pytest-xdist requests-mock jsonschema \
             "structured-data-models-client[sqlite,duckdb,snowflake]" $keep_numpy
           python scripts/check_wheel_provenance.py --installed "$GITHUB_WORKSPACE"/dist/*.whl
           python -m pytest rust/bindings/sdm-py/tests/test_binding.py -q \
             -p no:cacheprovider --native-build production
           cd /tmp
           python -m pytest "$GITHUB_WORKSPACE/packages/structured-data-models-client/tests" -q \
-            -m 'not live_nim and not live_warehouse' -p no:cacheprovider
+            -m 'not live_nim and not live_warehouse' -p no:cacheprovider \
+            -n 2 --dist loadfile --max-worker-restart=0
 
   # The dependency inventory a consumer needs before accepting this into their
   # own supply chain, covering every connector extra that resolves without a

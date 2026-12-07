@@ -326,18 +326,49 @@ def test_empty_and_missing_lists_preserve_unknown_counts(prepare):
     assert items.AvailableAt.dtype == orders.ObservedAt.dtype
 
 
-@pytest.mark.parametrize('base', [2**53, 2**63])
-def test_list_expansion_does_not_round_large_product_ids(prepare, base):
-    orders = list_orders().iloc[:1].copy()
-    orders.at[0, 'ProductKeys'] = [base + 1, None, base + 2]
+@pytest.mark.parametrize('source', ['duckdb', 'partial'])
+@pytest.mark.parametrize('missing', [None, pd.NA, float('nan')])
+@pytest.mark.parametrize(
+    'ids,dtype',
+    [
+        ([2**53 + 1, 2**53 + 2], 'Int64'),
+        ([-(2**63), 2**63 - 1], 'Int64'),
+        ([2**63 + 1, 2**63 + 2], 'UInt64'),
+        ([0, 2**64 - 1], 'UInt64'),
+    ],
+)
+def test_list_expansion_does_not_round_large_product_ids(
+    prepare, source, missing, ids, dtype, tmp_path
+):
+    orders = list_orders().iloc[:2].copy()
+    orders['ProductKeys'] = [[ids[0], missing, ids[1]], ids]
+    orders.loc[1, 'ObservedAt'] = pd.Timestamp('2024-02-01')
     _, items = prepare['expand_item_lists'](
         orders, availability_column='ObservedAt'
     )
-    assert items.ProductKey.iloc[[0, 2]].tolist() == [base + 1, base + 2]
+    assert items.ProductKey.iloc[[0, 2]].tolist() == ids
     assert pd.isna(items.ProductKey.iloc[1])
+    assert str(items.ProductKey.dtype) == dtype
+    options = dict(
+        primary_keys={'Items': ['OrderKey', 'Position']},
+        time_columns={'Items': 'AvailableAt'},
+        relationships=[],
+    )
+    with described(source, {'Items': items}, options, tmp_path) as schema:
+        labels = PredictiveQuery(
+            'PREDICT COUNT(Items.*, 0, 2, days) FOR EACH Items.ProductKey',
+            schema,
+        ).labels(100, anchor_time=pd.Timestamp('2024-03-01'))
+    assert labels.set_index('ENTITY').TARGET.to_dict() == {
+        ids[0]: 1,
+        ids[1]: 1,
+    }
 
 
-@pytest.mark.parametrize('left,right', [(2**53 + 1, 5.0), (2**63 + 1, -1)])
+@pytest.mark.parametrize(
+    'left,right',
+    [(2**53 + 1, 5.0), (2**63 + 1, -1), (2**64, 0), (-(2**63) - 1, 0)],
+)
 def test_list_expansion_refuses_rounding_mixed_numeric_ids(
     prepare, left, right
 ):
