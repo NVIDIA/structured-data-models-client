@@ -13,8 +13,9 @@ which child worked: same tables, same rows, same query.
 A table two hops away was refused with the same "there is no foreign key"
 sentence, which sent the caller to add a key that already exists one hop away.
 It is now aggregated along a route of child-to-parent links, chosen by fewest
-links, then coverage, then plain link names, then link names in order, and a
-warning names every route found whenever there is more than one.
+links, then coverage, then plain link names, then link names in order. Parallel
+links between the same tables require a query choice; unrelated routes retain
+their automatic choice and warning.
 """
 
 from __future__ import annotations
@@ -126,11 +127,7 @@ def test_three_children_all_work(child):
     assert request.predict_rows == 2
 
 
-def test_two_keys_from_one_table_follow_the_first_and_warn():
-    """A table holding two foreign keys into the same parent has two routes of
-    one link. Both hold a key on every row and neither is named as the key, so
-    the first by its column is followed, and a warning names both, so the
-    choice is never silent."""
+def test_two_keys_from_one_table_require_a_choice():
     users = pd.DataFrame(
         {'user_id': range(120), 'seg': [i % 3 for i in range(120)]}
     )
@@ -154,13 +151,13 @@ def test_two_keys_from_one_table_follow_the_first_and_warn():
             primary_keys={'users': 'user_id', 'messages': 'm_id'},
             time_columns={'messages': 'when'},
         )
-    assert_the_first_key_is_followed_with_a_warning(schema)
+    assert_each_key_can_be_selected(schema)
 
 
 def test_two_keys_in_separate_groups_are_both_seen():
     """They arrive as two column groups, one per relationship, so the keys
     have to be accumulated across groups: taking the last group's answer sees
-    one key and gives no warning of the other."""
+    one key and silently hides the other choice."""
     users = pd.DataFrame(
         {'user_id': range(120), 'seg': [i % 3 for i in range(120)]}
     )
@@ -185,31 +182,36 @@ def test_two_keys_in_separate_groups_are_both_seen():
             time_columns={'messages': 'when'},
         )
     assert len(schema.relationships) == 2
-    assert_the_first_key_is_followed_with_a_warning(schema)
+    assert_each_key_can_be_selected(schema)
 
 
-def assert_the_first_key_is_followed_with_a_warning(schema: Schema) -> None:
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
-        request = PredictiveQuery(
-            'PREDICT SUM(messages.amt, 0, 30, days) FOR EACH users.user_id',
-            schema,
-        ).materialize(indices=[1, 2], model=KumoRelational())
-    assert request.predict_rows == 2
-    said = [
-        str(w.message)
-        for w in caught
-        if str(w.message).startswith('[ROUTE_CHOSEN]')
-    ]
-    assert len(said) == 1, said
-    assert (
-        'the labels follow messages -> users (messages.recipient_id), since '
-        'its link columns come first in alphabetical order' in said[0]
-    ), said
-    assert (
-        'Routes found: messages -> users (messages.recipient_id); '
-        'messages -> users (messages.sender_id).' in said[0]
-    ), said
+def assert_each_key_can_be_selected(schema: Schema) -> None:
+    text = 'PREDICT SUM(messages.amt, 0, 30, days) FOR EACH users.user_id'
+    with pytest.raises(StructuredDataError) as caught:
+        PredictiveQuery(text, schema).materialize(
+            indices=[1, 2], model=KumoRelational()
+        )
+    for column in ('sender_id', 'recipient_id'):
+        assert f"via=['messages.{column}']" in str(caught.value)
+        query = PredictiveQuery(text, schema, via=[f'messages.{column}'])
+        labels = (
+            query.labels(120, anchor_time=DAYS[0]).set_index('ENTITY').TARGET
+        )
+        # At the first day, messages 1 through 30 are in the answer window.
+        expected = dict.fromkeys(range(120), 0.0)
+        expected.update(
+            {
+                i if column == 'sender_id' else i * 7 % 120: float(i)
+                for i in range(1, 31)
+            }
+        )
+        assert labels.to_dict() == expected
+        assert (
+            query.materialize(
+                indices=[1, 2], model=KumoRelational()
+            ).predict_rows
+            == 2
+        )
 
 
 def test_one_key_from_one_table_is_not_ambiguous():

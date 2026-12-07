@@ -151,9 +151,9 @@ def run(case: Case, scratch: Path, source: str | None = None) -> Outcome:
                 }
                 if grown.candidates is not None:
                     options['candidates'] = grown.candidates
-                request = PredictiveQuery(case.query, schema).materialize(
-                    **options
-                )
+                request = PredictiveQuery(
+                    case.query, schema, via=case.via
+                ).materialize(**options)
         except StructuredDataError as error:
             return Outcome(None, error, [str(w.message) for w in caught])
     return Outcome(request, None, [str(w.message) for w in caught])
@@ -360,6 +360,8 @@ def saved(case: Case, scratch: Path) -> dict[str, Any]:
         'anchor_time': str(PREDICT_AT.date()),
         'context_anchor_time': str(CONTEXT_AT.date()),
     }
+    if case.via:
+        out['via'] = case.via
     framed = replace(case, source='frames')
     why = known(framed)
 

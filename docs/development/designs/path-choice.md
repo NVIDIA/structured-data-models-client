@@ -14,6 +14,9 @@ So the target and a filter can follow different paths, and there is no way to sa
 ## Rule
 
 1. The earlier kind wins, then the fewest links. Reach never overrides these.
+   If the remaining paths follow the same tables through different relationships,
+   the query must choose a link with `via`, such as order date or ship date.
+   Naming a link in `FOR EACH` also chooses it. Other route shapes keep the rules below.
 2. Among paths still tied, take the one along which the most rows of the counted table reach an entity.
    We call this its reach. Equal reach: by name.
 3. One path per pair of tables, used by the target and every filter.
@@ -22,8 +25,12 @@ So the target and a filter can follow different paths, and there is no way to sa
    Python: `PredictiveQuery(text, schema, *, via=['orders.store_id'])`.
    Java: `PredictiveQuery.parse(text).via(List.of("orders.store_id"))`.
    The PQL text does not change.
+   For a multi-column relationship, use the tuple shown in the error, such as
+   `via=['orders.(tenant_id, ship_to_id)']`. A link named by `FOR EACH` also
+   controls filters that follow that relationship from the entity back to related rows.
    `via` stays on the query object; a request materialized with it already holds labels made with it, so a saved request needs nothing more.
-6. A `via` that cannot be used is refused before any data is read, with one code, `PQL_VIA_NOT_USABLE`.
+6. An ambiguous parallel relationship or a `via` that cannot be used is refused before query data is read,
+   with one code, `PQL_VIA_NOT_USABLE`.
    This covers a column that is not a link, a link no path of the query uses, and two links no single path uses together.
    The message lists the link columns that would work.
 
@@ -50,7 +57,8 @@ Reach replaces the old coverage step and its 10-point margin; the step that pref
 Each label is checked against pandas, on frames, DuckDB, Postgres, SQLite, `InMemorySource` and `PartnerLikeSource`.
 - Promotions linked to products and to customers: the path most rows follow wins; `via` picks either.
 - Many filled-in keys that point nowhere do not win.
-- Order date vs ship date: the warning shows the `via` for the other one.
+- Order date vs ship date: a missing choice is refused and the error lists the `via` options.
+  Each explicit choice controls labels and filters while both links stay in model inputs.
 - A target and a filter on the same tables follow the same path.
 - A path of an earlier kind, or with fewer links, wins whatever the reach.
 - Exact reach tie: by name.

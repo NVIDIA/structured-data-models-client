@@ -65,6 +65,7 @@ pub(crate) mod examples;
 pub(crate) mod frames;
 mod identity;
 pub(crate) mod label_query;
+mod lookups;
 mod path;
 mod pushdown;
 mod reach;
@@ -4112,6 +4113,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     kept_checks(&description)?;
     date_keys::validate(asker, &description, frames.as_ref()).await?;
     relationships::validate(asker, &description, frames.as_ref()).await?;
+    let lookup_frames = frames.clone();
     // Each target window's clock, the time of the table it counts
     // (`window-clock.md`).
     if let Some(timed) = clock::timed(&description, &query, &facts, &*zones)? {
@@ -4346,6 +4348,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // by more than one.
     let shared_warnings =
         routes::choose(asker, frames.as_ref(), &graph, &mut asked, &mut plan).await?;
+    lookups::validate(asker, lookup_frames.as_ref(), &graph, &plan).await?;
     // For each route through a shared parent, how many of the entities the
     // last draw labelled reach no parent.
     let mut unreached_entities: BTreeMap<PathKey, usize> = BTreeMap::new();
@@ -7294,8 +7297,7 @@ fn too_large(asker: &Asker, fetch: &Fetch<'_>) -> CoreError {
 
 /// `rows` with each column `reads` names, read along its reference's
 /// path of links up from the rows' own column, in order: one request for
-/// each step of each, by the keys the rows hold there, the last row found
-/// for a key the one read; null where a link on the way is null or names
+/// each step of each, by the keys the rows hold there; null where a link on the way is null or names
 /// no row.
 async fn extended(
     asker: &Asker,
@@ -7330,6 +7332,9 @@ async fn extended(
             let mut row_of_key: Vec<Option<u32>> = vec![None; keys.len()];
             for (row, key) in of.iter().enumerate() {
                 if let Some(key) = key {
+                    if row_of_key[*key].is_some() {
+                        return Err(lookups::repeated(table, &graph_key(table)?, 1));
+                    }
                     row_of_key[*key] = u32::try_from(row).ok();
                 }
             }

@@ -208,5 +208,8 @@
  ],
  "times": {
   "facts": "date_id.date"
- }
+ },
+ "via": [
+  "facts.p1_id"
+ ]
 }

@@ -30,7 +30,7 @@ import org.junit.jupiter.api.Test;
  * entity table is addresses, and the labels count only the orders that reach an address through
  * ship-to. Both links stay in the graph. A self-link reads the same way: {@code FOR EACH
  * employees.manager_id} is the managers. {@code FOR EACH addresses.address_id}, which leaves the
- * link open, follows one link by the fixed tie rules and warns. The same fixture as the Python test
+ * link open, requires an explicit choice with via or a named link entity. The same fixture as the Python test
  * {@code test_ambiguous_links.py}.
  */
 @SuppressWarnings("unchecked")
@@ -314,49 +314,30 @@ class AmbiguousLinksTest {
     }
   }
 
-  // --- leaving the link open: a fixed pick and a warning ------------------------------------------
+  // --- leaving the link open requires a choice --------------------------------------------------
 
-  static final String ALPHABETICAL = "since its link columns come first in alphabetical order";
-  static final String REACH = "since more of the counted table's rows reach a row of the other";
-
-  static String route(String column) {
-    return "orders -> addresses (orders." + column + ")";
-  }
-
-  static void assertOneRouteWarning(List<String> said, String chosen, String rule, List<String> found) {
-    assertEquals(1, said.size(), said::toString);
-    String text = said.get(0);
-    assertTrue(text.contains("the labels follow " + chosen + ", " + rule), text);
-    assertTrue(text.contains("Routes found: " + String.join("; ", found) + ". To follow another"), text);
-    assertTrue(text.contains("give the query via: via=["), text);
-    assertTrue(text.contains("such as FOR EACH orders."), text);
-  }
-
-  /** Neither link is named as its key, and ship-to misses one order in 32: bill-to comes first by name. */
-  @Test void leavingTheLinkOpenFollowsOneByTheTieRulesAndWarns() throws Exception {
+  @Test void leavingTheLinkOpenRequiresAChoiceDespiteDifferentReach() {
     List<Relationship> reversed = new ArrayList<>(TWO_LINKS);
     Collections.reverse(reversed);
     for (List<Relationship> order : List.of(TWO_LINKS, reversed)) {
-      var got = said(countForEach("addresses.address_id"), order);
-      assertEveryAddressAtTheAnchor(got.labels());
-      assertEquals(expected(got.labels(), BILL_TO), values(got.labels()));
-      // Ship-to misses the last order, so bill-to reaches more (`path-choice.md`).
-      assertOneRouteWarning(got.warnings(), route(BILL_TO), REACH, List.of(route(BILL_TO), route(SHIP_TO)));
+      var error = assertThrows(StructuredDataException.class,
+          () -> said(countForEach("addresses.address_id"), order));
+      assertTrue(error.getMessage().contains("via"));
+      assertTrue(error.getMessage().contains(BILL_TO) && error.getMessage().contains(SHIP_TO));
     }
   }
 
   // --- four links to one table ----------------------------------------------------------------
 
-  @Test void fourLinksFollowOneByTheTieRulesAndListAllFour() throws Exception {
+  @Test void fourLinksRequireAChoiceAndListAllFour() {
     List<Relationship> written = links(FOUR.toArray(String[]::new));
     List<Relationship> reversed = new ArrayList<>(written);
     Collections.reverse(reversed);
     for (List<Relationship> order : List.of(written, reversed)) {
-      var got = said(countForEach("addresses.address_id"), order);
-      assertEveryAddressAtTheAnchor(got.labels());
-      assertEquals(expected(got.labels(), BILL_TO), values(got.labels()));
-      assertOneRouteWarning(got.warnings(), route(BILL_TO), ALPHABETICAL,
-          FOUR.stream().map(AmbiguousLinksTest::route).toList());
+      var error = assertThrows(StructuredDataException.class,
+          () -> said(countForEach("addresses.address_id"), order));
+      assertTrue(error.getMessage().contains("via"));
+      assertTrue(FOUR.stream().allMatch(error.getMessage()::contains));
     }
   }
 
@@ -371,7 +352,7 @@ class AmbiguousLinksTest {
 
   /** Or the test above could not tell one link from another. */
   @Test void theFourLinksGiveFourDifferentAnswers() throws Exception {
-    var labels = said(countForEach("addresses.address_id"), links(FOUR.toArray(String[]::new))).labels();
+    var labels = said(countForEach("orders." + BILL_TO), links(FOUR.toArray(String[]::new))).labels();
     assertEquals(FOUR.size(), FOUR.stream().map(c -> expected(labels, c)).distinct().count());
   }
 
@@ -393,8 +374,8 @@ class AmbiguousLinksTest {
     assertEquals(Map.of(100L, 1.0, 101L, 1.0), agreeingLabels("orders." + SHIP_TO));
   }
 
-  @Test void anOrderWhoseLinksAgreeCountsOnceWithTheLinkLeftOpen() throws Exception {
-    assertEquals(Map.of(100L, 2.0, 101L, 0.0), agreeingLabels("addresses.address_id"));
+  @Test void agreeingValuesStillRequireAChoiceWhenTheLinkIsLeftOpen() {
+    assertThrows(StructuredDataException.class, () -> agreeingLabels("addresses.address_id"));
   }
 
   // --- a link from a table to itself ------------------------------------------------------------

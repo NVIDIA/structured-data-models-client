@@ -396,5 +396,8 @@
  ],
  "times": {
   "facts": "at"
- }
+ },
+ "via": [
+  "facts.p1_id"
+ ]
 }

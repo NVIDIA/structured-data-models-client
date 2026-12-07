@@ -208,21 +208,6 @@ fn followed(validation: &Validation) -> Vec<String> {
         .collect()
 }
 
-fn offered(validation: &Validation) -> Vec<Vec<String>> {
-    let [choice] = plan(validation).choices.as_slice() else {
-        panic!("{:?}", plan(validation).choices);
-    };
-    choice
-        .paths
-        .iter()
-        .map(|p| {
-            p.links()
-                .map(|l| format!("{}.{}", l.child, l.child_columns.join(", ")))
-                .collect()
-        })
-        .collect()
-}
-
 fn plan(validation: &Validation) -> &Plan {
     validation.plan.as_ref().expect("planned")
 }
@@ -268,7 +253,10 @@ fn a_key_that_is_also_a_link_keeps_its_meaning() {
         link(("profiles", "address_id"), ("addresses", "address_id")),
     );
     let validation = resolve(
-        "PREDICT COUNT(orders.*, 0, 30, days) FOR EACH addresses.address_id",
+        Question {
+            via: vec!["orders.ship_to".into()],
+            ..Question::text("PREDICT COUNT(orders.*, 0, 30, days) FOR EACH addresses.address_id")
+        },
         &schema,
         &profile("RELATIONAL"),
         &facts(),
@@ -290,20 +278,79 @@ fn a_key_that_is_also_a_link_keeps_its_meaning() {
 }
 
 #[test]
+fn a_named_entity_link_controls_reverse_filter_reads() {
+    let mut schema = schema();
+    schema
+        .links
+        .retain(|link| link.child_columns != ["b_order_id"]);
+    let query = "PREDICT SUM(details.amount, 0, 30, days) \
+                 FOR EACH orders.ship_to WHERE details.amount > 10";
+    let validation = resolve(
+        own_clock(query, &schema),
+        &schema,
+        &profile("RELATIONAL"),
+        &facts(),
+        &NoZones,
+    )
+    .unwrap();
+    assert!(validation.query.is_some(), "{:?}", validation.diagnostics);
+    let (_, reference) = plan(&validation).reference("addresses", "details").unwrap();
+    assert_eq!(
+        reference
+            .path
+            .links()
+            .map(|link| link.child_columns[0].as_str())
+            .collect::<Vec<_>>(),
+        ["ship_to", "a_order_id"]
+    );
+}
+
+#[test]
+fn a_named_self_link_is_read_down_in_an_entity_filter() {
+    let validation = accepted(
+        "PREDICT COUNT(events.*, 0, 30, days) FOR EACH employees.manager_id \
+         WHERE events.employee_id > 1",
+    );
+    let (_, reference) = plan(&validation).reference("employees", "events").unwrap();
+    assert_eq!(reference.path.up(), [false, false]);
+    assert_eq!(
+        reference
+            .path
+            .links()
+            .map(|link| link.child_columns[0].as_str())
+            .collect::<Vec<_>>(),
+        ["manager_id", "employee_id"]
+    );
+}
+
+#[test]
 fn routes_up_to_the_link_s_table_are_chosen_among_then_the_link_taken() {
-    let validation = accepted("PREDICT SUM(details.amount, 0, 30, days) FOR EACH orders.ship_to");
-    assert_eq!(entity(&validation), at("addresses", "address_id"));
-    assert_eq!(
-        followed(&validation),
-        ["details.a_order_id", "orders.ship_to"]
+    let query = "PREDICT SUM(details.amount, 0, 30, days) FOR EACH orders.ship_to";
+    let refused = read(query);
+    assert!(refused.query.is_none());
+    assert!(
+        refused
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "PQL_VIA_NOT_USABLE")
     );
-    assert_eq!(
-        offered(&validation),
-        [
-            ["details.a_order_id", "orders.ship_to"],
-            ["details.b_order_id", "orders.ship_to"],
-        ]
-    );
+    let schema = schema();
+    for link in ["details.a_order_id", "details.b_order_id"] {
+        let mut question = own_clock(query, &schema);
+        question.via = vec![link.into()];
+        let validation = resolve(
+            question,
+            &schema,
+            &profile("RELATIONAL"),
+            &facts(),
+            &NoZones,
+        )
+        .unwrap();
+        assert!(validation.query.is_some(), "{:?}", validation.diagnostics);
+        assert_eq!(entity(&validation), at("addresses", "address_id"));
+        assert_eq!(followed(&validation), [link, "orders.ship_to"]);
+        assert!(plan(&validation).choices.is_empty());
+    }
 }
 
 #[test]

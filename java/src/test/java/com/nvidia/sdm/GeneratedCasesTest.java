@@ -204,7 +204,8 @@ class GeneratedCasesTest {
             .anchorTime(LocalDate.parse((String) held.get("anchor_time")))
             .contextAnchorTime(LocalDate.parse((String) held.get("context_anchor_time")));
         if (held.get("candidates") != null) options.candidates(values((List<Object>) held.get("candidates")));
-        return PredictiveQuery.parse((String) held.get("query")).materialize(schema, options.build());
+        return PredictiveQuery.parse((String) held.get("query"))
+            .via((List<String>) held.getOrDefault("via", List.of())).materialize(schema, options.build());
       } finally {
         if (source != null) source.close();
         tables.values().forEach(Table::close);

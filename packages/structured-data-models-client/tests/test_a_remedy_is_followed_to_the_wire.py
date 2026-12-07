@@ -75,37 +75,35 @@ def two_ways_to_one_table() -> Schema:
     return schema
 
 
-def test_an_ambiguous_link_is_followed_and_said_with_the_via_for_the_other(
+def test_an_ambiguous_link_is_refused_with_via_remedies_that_work(
     two_ways_to_one_table: Schema,
 ) -> None:
-    """No longer refused, so there is no remedy to follow: one of the two
-    links is followed, and the warning names the via for the other."""
-    query = PredictiveQuery(
-        'PREDICT SUM(orders.price, 0, 30, days) FOR EACH users.user_id',
-        two_ways_to_one_table,
-    )
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
-        request = query.materialize(indices=[1], model=KumoRelational())
-
-    assert request.predict_rows == 1
-    said = [
-        str(w.message)
-        for w in caught
-        if str(w.message).startswith('[ROUTE_CHOSEN]')
+    text = 'PREDICT SUM(orders.price, 0, 30, days) FOR EACH users.user_id'
+    schema = two_ways_to_one_table
+    with pytest.raises(StructuredDataError) as caught:
+        PredictiveQuery(text, schema).materialize(
+            indices=[1], model=KumoRelational()
+        )
+    said = str(caught.value)
+    assert 'unlink(' not in said
+    anchor = pd.Timestamp('2024-03-01')
+    orders = schema['orders'].data
+    window = orders[
+        (orders.ts > anchor) & (orders.ts <= anchor + pd.Timedelta(days=30))
     ]
-    assert len(said) == 1, said
-    assert 'unlink(' not in said[0]
-    followed = (
-        'ship_user_id'
-        if 'follow orders -> users (orders.ship_user_id)' in said[0]
-        else 'user_id'
-    )
-    other = 'user_id' if followed == 'ship_user_id' else 'ship_user_id'
-    assert (
-        f'the labels follow orders -> users (orders.{followed})' in said[0]
-    ), said
-    assert f"via=['orders.{other}']" in said[0], said
+    for column in ('user_id', 'ship_user_id'):
+        assert f"via=['orders.{column}']" in said
+        query = PredictiveQuery(text, schema, via=[f'orders.{column}'])
+        labels = query.labels(60, anchor_time=anchor).set_index('ENTITY').TARGET
+        expected = (
+            window.groupby(column).price.sum().reindex(range(60), fill_value=0)
+        )
+        assert labels.to_dict() == pytest.approx(expected.to_dict())
+        assert (
+            query.materialize(indices=[1], model=KumoRelational()).predict_rows
+            == 1
+        )
+    assert len(schema.relationships) == 2
 
 
 def test_a_refusal_written_any_other_way_keeps_its_words() -> None:

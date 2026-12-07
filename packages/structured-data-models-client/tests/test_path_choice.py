@@ -284,6 +284,7 @@ def test_keys_that_name_nothing_do_not_count(source, tmp_path):
         source,
         tmp_path,
         'PREDICT COUNT(orders.*, 0, 30, days) FOR EACH dates.date_id',
+        via=['orders.ship_date_id'],
     )
     orders = in_window(dated_orders()['orders'], 'ts')
     expected = {
@@ -293,12 +294,13 @@ def test_keys_that_name_nothing_do_not_count(source, tmp_path):
 
 
 @pytest.mark.parametrize('source', SOURCES)
-def test_a_filter_follows_the_path_most_rows_follow(source, tmp_path):
+def test_a_filter_follows_the_explicit_path(source, tmp_path):
     labels, _ = date_labels(
         source,
         tmp_path,
         'PREDICT COUNT(orders.* WHERE dates.weekend = 1, 0, 30, days) '
         'FOR EACH customers.customer_id',
+        via=['orders.ship_date_id'],
     )
     tables = dated_orders()
     orders = in_window(tables['orders'], 'ts')
@@ -316,6 +318,7 @@ def test_the_target_and_its_filter_follow_one_path(tmp_path):
         tmp_path,
         'PREDICT COUNT(orders.* WHERE dates.weekend = 1, 0, 30, days) '
         'FOR EACH dates.date_id',
+        via=['orders.ship_date_id'],
     )
     tables = dated_orders()
     orders = in_window(tables['orders'], 'ts')

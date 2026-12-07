@@ -14,8 +14,7 @@ import org.junit.jupiter.api.Test;
  * {@code via} picks the path a query follows where two tables are joined by more than one, as
  * Python's {@code via} does ({@code docs/development/designs/path-choice.md}). On the fixture of
  * {@link AmbiguousLinksTest}, orders reach addresses by the address billed and the one shipped to;
- * the last order names no ship-to address, so the bill-to path reaches more orders and is followed
- * unless {@code via} names the other.
+ * the query must choose which relationship to follow.
  */
 @SuppressWarnings("unchecked")
 class PathChoiceTest {
@@ -33,8 +32,16 @@ class PathChoiceTest {
   }
 
   @Test
-  void the_path_most_rows_follow_is_taken() throws Exception {
-    var got = labels(PredictiveQuery.parse(QUERY));
+  void parallel_links_require_a_choice() {
+    var refused = assertThrows(StructuredDataException.class, () -> labels(PredictiveQuery.parse(QUERY)));
+    assertTrue(refused.getMessage().contains("via"), refused.getMessage());
+    assertTrue(refused.getMessage().contains("orders." + AmbiguousLinksTest.BILL_TO));
+    assertTrue(refused.getMessage().contains("orders." + AmbiguousLinksTest.SHIP_TO));
+  }
+
+  @Test
+  void via_picks_the_bill_to_path() throws Exception {
+    var got = labels(PredictiveQuery.parse(QUERY).via(List.of("orders." + AmbiguousLinksTest.BILL_TO)));
     assertFalse(got.isEmpty());
     assertEquals(AmbiguousLinksTest.expected(got, AmbiguousLinksTest.BILL_TO),
         got.stream().map(AmbiguousLinksTest.Label::label).toList());

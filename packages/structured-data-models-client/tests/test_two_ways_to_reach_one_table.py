@@ -8,8 +8,8 @@ A sales line names the customer it was sold to and the one it ships to, and
 those are different facts. An aggregation across a pair of tables follows one
 column, so the pair is said when the graph is built, with an instruction a
 caller holding a `Schema` can run, rather than `graph.unlink`, which they do
-not have. A query crossing the pair follows one of the columns by fixed rules
-and warns which, naming every route it could have taken.
+not have. A query crossing the pair requires an explicit choice and names the
+available links.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import pandas as pd
 import pytest
 
 from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
+from sdm_client.errors import StructuredDataError
 
 RNG = np.random.default_rng(0)
 QUERY = (
@@ -93,39 +94,34 @@ def test_nothing_is_dropped_on_the_caller_s_behalf():
     assert len(schema.relationships) == 2
 
 
-def route_warnings(build) -> list[str]:
-    with warnings.catch_warnings(record=True) as record:
-        warnings.simplefilter('always')
-        build()
-    return [
-        str(w.message)
-        for w in record
-        if str(w.message).startswith('[ROUTE_CHOSEN]')
-    ]
-
-
-def test_a_query_crossing_the_pair_follows_one_link_and_says_which():
-    """Both columns hold a key on every row and neither is named as the key,
-    so the first by name is followed: SHIPTOPARTY before SOLDTOPARTY."""
+def test_a_query_crossing_the_pair_requires_and_uses_the_chosen_link():
     schema = schema_reaching_by(['SOLDTOPARTY', 'SHIPTOPARTY'])
-    requests = []
-
-    said = route_warnings(
-        lambda: requests.append(
-            PredictiveQuery(QUERY, schema).materialize(
-                indices=[1, 2], model=KumoRelational()
-            )
+    with pytest.raises(StructuredDataError) as caught:
+        PredictiveQuery(QUERY, schema).materialize(
+            indices=[1, 2], model=KumoRelational()
         )
-    )
-
-    assert requests[0].predict_rows == 2
-    assert len(said) == 1, said
-    route = 'salesdocumentitem -> customer (salesdocumentitem.{})'
-    assert f'the labels follow {route.format("SHIPTOPARTY")}, since' in said[0]
-    assert (
-        f'Routes found: {route.format("SHIPTOPARTY")}; '
-        f'{route.format("SOLDTOPARTY")}.' in said[0]
-    )
+    anchor = pd.Timestamp('2023-03-01')
+    rows = schema['salesdocumentitem'].data
+    window = rows[
+        (rows.ts > anchor) & (rows.ts <= anchor + pd.Timedelta(days=30))
+    ]
+    for column in ('SOLDTOPARTY', 'SHIPTOPARTY'):
+        assert f"via=['salesdocumentitem.{column}']" in str(caught.value)
+        query = PredictiveQuery(
+            QUERY, schema, via=[f'salesdocumentitem.{column}']
+        )
+        labels = query.labels(60, anchor_time=anchor).set_index('ENTITY').TARGET
+        expected = (
+            window.groupby(column).size().reindex(range(60), fill_value=0)
+        )
+        assert labels.to_dict() == expected.to_dict()
+        assert (
+            query.materialize(
+                indices=[1, 2], model=KumoRelational()
+            ).predict_rows
+            == 2
+        )
+    assert len(schema.relationships) == 2
 
 
 def test_following_the_advice_makes_the_query_resolve():
@@ -204,20 +200,18 @@ def two_ambiguous_pairs() -> Schema:
         )
 
 
-def test_the_warning_names_the_pair_the_query_crossed():
+def test_the_refusal_names_the_pair_the_query_crossed():
     """Two pairs are ambiguous. Naming the routes of the other one would send
     a caller to a relationship their query never touched."""
-    said = route_warnings(
-        lambda: PredictiveQuery(
+    with pytest.raises(StructuredDataError) as caught:
+        PredictiveQuery(
             'PREDICT COUNT(message.*, 0, 30, days) FOR EACH users.uid',
             two_ambiguous_pairs(),
         ).materialize(indices=[1, 2], model=KumoRelational())
-    )
-
-    assert len(said) == 1, said
-    assert 'message -> users (message.recipient_id)' in said[0]
-    assert 'message -> users (message.sender_id)' in said[0]
-    assert 'line' not in said[0]
+    said = str(caught.value)
+    assert "via=['message.recipient_id']" in said
+    assert "via=['message.sender_id']" in said
+    assert 'line' not in said
 
 
 def test_following_the_advice_leaves_another_table_s_column_alone():

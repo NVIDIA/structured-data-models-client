@@ -2,9 +2,8 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The routes an aggregation's table reaches the entity's by, in the order
-//! the rules that need no data put them: fewest links, then fewest role
-//! links, then by link columns; never the schema's order.
+//! Parallel relationships require a choice, offered by link column name
+//! regardless of schema order; each explicit choice follows that route.
 #[allow(
     dead_code,
     reason = "shared helpers include schemas used by other test binaries"
@@ -14,6 +13,7 @@ use pql_support::{NoZones, facts, profile, schema as named_schema};
 use sdm_contract::graph::{GraphColumn, GraphLink, GraphTable, SchemaGraph};
 use sdm_contract::ops::{Dtype, Stype};
 use sdm_contract::pql::NodeKind;
+use sdm_contract::question::Question;
 use sdm_core::pql::{Validation, resolve};
 
 fn column(name: &str, dtype: Dtype, stype: Stype) -> GraphColumn {
@@ -57,7 +57,7 @@ fn schema(keys: usize, plain: bool) -> SchemaGraph {
         ],
         links: names
             .iter()
-            // Declared last first: the order chosen is not the schema's.
+            // Declared last first: the order offered is not the schema's.
             .rev()
             .map(|n| GraphLink {
                 child: "events".into(),
@@ -105,17 +105,45 @@ fn followed(validation: &Validation) -> Vec<String> {
     path.links().map(|l| l.child_columns.join(", ")).collect()
 }
 
-/// The columns of each route offered, in order.
-fn offered(validation: &Validation) -> Vec<Vec<String>> {
-    let choices = &validation.plan.as_ref().expect("planned").choices;
-    let [choice] = choices.as_slice() else {
-        panic!("{choices:?}");
+fn require_choice(
+    query: &str,
+    schema: &SchemaGraph,
+    profile_name: &str,
+    links: &[impl AsRef<str>],
+) {
+    let read = |via| {
+        resolve(
+            Question {
+                via,
+                ..Question::text(query)
+            },
+            schema,
+            &profile(profile_name),
+            &facts(),
+            &NoZones,
+        )
+        .unwrap()
     };
-    choice
-        .paths
+    let refused = read(vec![]);
+    assert!(refused.query.is_none());
+    let diagnostic = refused
+        .diagnostics
         .iter()
-        .map(|p| p.links().map(|l| l.child_columns.join(", ")).collect())
-        .collect()
+        .find(|d| d.code == "PQL_VIA_NOT_USABLE")
+        .expect("parallel relationships require an explicit choice");
+    let offered: Vec<_> = diagnostic
+        .message
+        .split("via=['")
+        .skip(1)
+        .map(|option| option.split_once("']").unwrap().0)
+        .collect();
+    assert_eq!(offered, links.iter().map(AsRef::as_ref).collect::<Vec<_>>());
+    for link in links {
+        let link = link.as_ref();
+        let validation = read(vec![link.into()]);
+        assert_eq!(followed(&validation), [link.split_once('.').unwrap().1]);
+        assert!(validation.plan.unwrap().choices.is_empty());
+    }
 }
 
 #[test]
@@ -126,39 +154,43 @@ fn one_route_offers_no_choice() {
 }
 
 #[test]
-fn role_links_tie_in_order_of_their_columns_whatever_the_schema_s_order() {
-    let validation = read(3, false);
-    assert_eq!(followed(&validation), ["k00"]);
-    assert_eq!(offered(&validation), [["k00"], ["k01"], ["k02"]]);
+fn role_links_require_a_choice_offered_by_column_regardless_of_schema_order() {
+    require_choice(
+        "PREDICT SUM(events.amount, 0, 30, days) FOR EACH users.user_id",
+        &schema(3, false),
+        "RELATIONAL",
+        &["events.k00", "events.k01", "events.k02"],
+    );
 }
 
 #[test]
-fn a_plain_link_and_role_links_are_ordered_by_name_alone() {
-    // Owner decision D1 (`path-choice.md`): a link named like its key has
-    // no say; before the data is read, the first by name.
-    let validation = read(2, true);
-    assert_eq!(followed(&validation), ["k00"]);
-    assert_eq!(offered(&validation), [["k00"], ["k01"], ["user_id"]]);
+fn a_plain_link_requires_a_choice_alongside_role_links() {
+    require_choice(
+        "PREDICT SUM(events.amount, 0, 30, days) FOR EACH users.user_id",
+        &schema(2, true),
+        "RELATIONAL",
+        &["events.k00", "events.k01", "events.user_id"],
+    );
 }
 
 #[test]
 fn every_route_is_offered_however_many() {
-    let validation = read(13, false);
-    assert_eq!(offered(&validation).len(), 13);
+    require_choice(
+        "PREDICT SUM(events.amount, 0, 30, days) FOR EACH users.user_id",
+        &schema(13, false),
+        "RELATIONAL",
+        &(0..13)
+            .map(|k| format!("events.k{k:02}"))
+            .collect::<Vec<_>>(),
+    );
 }
 
 #[test]
-fn two_keys_into_one_table_are_offered_not_refused() {
-    // Two role links, trips.driver_id and trips.rider_id, into people:
-    // refused through 2.0, now chosen among when the labels are read.
-    let validation = resolve(
+fn two_keys_into_one_table_require_a_choice() {
+    require_choice(
         "PREDICT COUNT(trips.*, 0, 7, days) FOR EACH people.person_id",
         &named_schema("schema-4"),
-        &profile("FINE_TUNING"),
-        &facts(),
-        &NoZones,
-    )
-    .unwrap();
-    assert_eq!(followed(&validation), ["driver_id"]);
-    assert_eq!(offered(&validation), [["driver_id"], ["rider_id"]]);
+        "FINE_TUNING",
+        &["trips.driver_id", "trips.rider_id"],
+    );
 }

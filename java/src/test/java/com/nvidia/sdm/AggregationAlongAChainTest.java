@@ -23,7 +23,8 @@ import org.junit.jupiter.api.Test;
  *
  * <p>When exactly one shortest route of child-to-parent links joins the aggregated table to the
  * entity table, each label is the aggregate over the rows reached along that route, with the
- * window read off the aggregated table's own time column. Where more than one route joins them,
+ * window read off the aggregated table's own time column. Parallel relationships require via.
+ * Where other routes join them,
  * the one with the fewest links is followed; among those, the one whose links hold a key on clearly
  * more rows; then the one whose link columns are named as their keys; then the first by its link
  * columns. A warning names the route, the rule that chose it and every route found. The same
@@ -144,9 +145,9 @@ class AggregationAlongAChainTest {
   /** One context label: an entity, its anchor as days from ANCHOR, and the label. */
   record Label(long entity, int anchor, double label) {}
 
-  static List<Label> contextLabels(String query, List<Relationship> links) throws Exception {
+  static List<Label> contextLabels(String query, List<Relationship> links, String... via) throws Exception {
     Schema built = schema(links);
-    Request request = OwnClock.of(query, built).materialize(built,
+    Request request = OwnClock.of(query, built).via(List.of(via)).materialize(built,
         MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL).indices(List.of(0L))
             .anchorTime(ANCHOR.plusDays(90)).contextAnchorTime(ANCHOR).build());
     var payload = (Map<String, Object>) Json.read(request.payloads().get(0).getBytes(StandardCharsets.UTF_8));
@@ -283,7 +284,6 @@ class AggregationAlongAChainTest {
   static final String SHIPMENTS_ROUTE = "details -> shipments -> territories (details.shid, shipments.tid)";
   static final String FEWEST_LINKS = "since it has the fewest links";
   static final String REACH = "since more of the counted table's rows reach a row of the other";
-  static final String ALPHABETICAL = "since its link columns come first in alphabetical order";
 
   /**
    * How many details reach a territory through their order by {@code column} ({@code
@@ -341,35 +341,35 @@ class AggregationAlongAChainTest {
     }
   }
 
-  /**
-   * details.b_oid points at the next order: the route reaching more details is followed, the first
-   * by name where they reach as many, whatever the names say of keys.
-   */
-  @Test void routesAsShortFollowTheOneReachingMoreThenTheFirstByName() throws Exception {
+  @Test void eachParallelLinkSelectsItsOwnChain() throws Exception {
     var byRole = new Relationship("details", "b_oid", "orders", "oid");
     List<Relationship> links = new ArrayList<>();
     links.add(byRole);
     links.addAll(TWO_HOPS);
-    var got = said("PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid", links);
-    boolean plain = reach("oid") > reach("b_oid");
-    var followed = plain ? TWO_HOPS : List.of(byRole, ORDERS_TO_TERRITORIES);
-    assertEquals(expected(got.labels(), followed, true, "details"), values(got.labels()));
-    String role = "details -> orders -> territories (details.b_oid, orders.tid)";
-    assertOneRouteWarning(got.warnings(), plain ? ORDERS_ROUTE : role,
-        reach("oid") == reach("b_oid") ? ALPHABETICAL : REACH, List.of(role, ORDERS_ROUTE));
+    String query = "PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid";
+    var error = assertThrows(StructuredDataException.class, () -> contextLabels(query, links));
+    assertTrue(error.getMessage().contains("via"));
+    for (var selected : List.of(DETAILS_TO_ORDERS, byRole)) {
+      var labels = contextLabels(query, links, "details." + selected.sourceColumn());
+      var followed = List.of(selected, ORDERS_TO_TERRITORIES);
+      assertEquals(expected(labels, followed, true, "details"), values(labels));
+      var other = selected.equals(byRole) ? TWO_HOPS : List.of(byRole, ORDERS_TO_TERRITORIES);
+      assertNotEquals(expected(labels, other, true, "details"), values(labels));
+    }
   }
 
-  /** Two links into orders reaching as many details as each other follow the first by name. */
-  @Test void linksAlikeInReachFollowTheFirstByName() throws Exception {
-    var got = said("PREDICT COUNT(details.*, 0, 30, days) FOR EACH territories.tid", List.of(
+  @Test void identicalParallelLinksStillRequireVia() throws Exception {
+    String query = "PREDICT COUNT(details.*, 0, 30, days) FOR EACH territories.tid";
+    var links = List.of(
         new Relationship("details", "oid", "orders", "oid"),
-        new Relationship("details", "a_oid", "orders", "oid"), ORDERS_TO_TERRITORIES));
-    // a_oid holds what oid holds, so the labels are oid's.
+        new Relationship("details", "a_oid", "orders", "oid"), ORDERS_TO_TERRITORIES);
     assertEquals(reach("oid"), reach("a_oid"));
-    assertEquals(expected(got.labels(), TWO_HOPS, false, "details"), values(got.labels()));
-    String route = "details -> orders -> territories (details.%s, orders.tid)";
-    assertOneRouteWarning(got.warnings(), route.formatted("a_oid"), ALPHABETICAL,
-        List.of(route.formatted("a_oid"), route.formatted("oid")));
+    var error = assertThrows(StructuredDataException.class, () -> contextLabels(query, links));
+    assertTrue(error.getMessage().contains("via"));
+    for (String column : List.of("a_oid", "oid")) {
+      var labels = contextLabels(query, links, "details." + column);
+      assertEquals(expected(labels, TWO_HOPS, false, "details"), values(labels));
+    }
   }
 
   @Test void oneRouteGivesNoRouteWarning() throws Exception {

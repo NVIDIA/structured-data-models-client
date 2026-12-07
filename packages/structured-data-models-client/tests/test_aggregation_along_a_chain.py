@@ -10,7 +10,8 @@ links up from details to territories and add up the details each territory
 reaches. The window is the aggregated table's own: a detail counts when the
 detail falls in it, whenever its order was placed.
 
-Where more than one route of child-to-parent links joins the two tables, the
+Parallel relationships between the same tables require an explicit via.
+Where other routes of child-to-parent links join the two tables, the
 client follows the one with the fewest links; among those, the one whose
 links hold a key on clearly more rows; then the one whose link columns are
 named as the keys they point to; then the first by its link columns. A
@@ -29,7 +30,13 @@ import pandas as pd
 import pytest
 from generated_sources import own_clock
 
-from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
+from sdm_client import (
+    KumoRelational,
+    PredictiveQuery,
+    Relationship,
+    Schema,
+    StructuredDataError,
+)
 
 ANCHOR = pd.Timestamp('2024-03-01')
 WINDOW = pd.Timedelta(days=30)
@@ -156,14 +163,14 @@ def route_warnings(caught: list[str]) -> list[str]:
 
 
 def labels_and_warnings(
-    query: str, links: list[Relationship], **tables: pd.DataFrame
+    query: str, links: list[Relationship], *, via=None, **tables: pd.DataFrame
 ) -> tuple[pd.DataFrame, list[str]]:
     """The context's labels, and the route warnings materializing gave."""
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
         built = schema(links, **tables)
         request = PredictiveQuery(
-            query, built, **own_clock(query, built)
+            query, built, via=via, **own_clock(query, built)
         ).materialize(
             indices=[0],
             model=KumoRelational(),
@@ -339,14 +346,6 @@ SHIPMENTS_ROUTE = (
 )
 FEWEST_LINKS = 'since it has the fewest links'
 REACH = "since more of the counted table's rows reach a row of the other"
-ALPHABETICAL = 'since its link columns come first in alphabetical order'
-
-
-def reach(frame: pd.DataFrame, column: str) -> int:
-    """How many details reach a territory through their order by
-    `column` (`path-choice.md`): the order exists and names a territory."""
-    placed = orders().set_index('oid')['tid'].dropna()
-    return int(frame[column].isin(placed.index).sum())
 
 
 def assert_one_route_warning(
@@ -404,47 +403,57 @@ def test_reach_chooses_among_routes_as_short(order):
     )
 
 
-def test_a_link_named_as_its_key_has_no_say():
-    """details.a_oid holds what details.oid holds, so both reach as many
-    rows; a_oid comes first by name, whatever the names say of keys."""
-    labels, caught = labels_and_warnings(
-        'PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid',
-        [Relationship('details', 'a_oid', 'orders', 'oid')] + TWO_HOPS,
-        details=with_links_named('a_oid'),
-    )
-    assert labels.label.tolist() == expected(labels, TWO_HOPS, 'SUM')
-    by_role = 'details -> orders -> territories (details.a_oid, orders.tid)'
-    assert_one_route_warning(
-        caught, by_role, ALPHABETICAL, [by_role, ORDERS_ROUTE]
-    )
+def test_parallel_links_require_via_even_when_their_values_are_identical():
+    query = 'PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid'
+    links = [Relationship('details', 'a_oid', 'orders', 'oid')] + TWO_HOPS
+    with pytest.raises(StructuredDataError, match='via'):
+        labels_and_warnings(query, links, details=with_links_named('a_oid'))
+    for column in ('a_oid', 'oid'):
+        labels, _ = labels_and_warnings(
+            query,
+            links,
+            via=[f'details.{column}'],
+            details=with_links_named('a_oid'),
+        )
+        assert labels.label.tolist() == expected(labels, TWO_HOPS, 'SUM')
 
 
-def test_routes_as_short_follow_the_one_reaching_more_then_the_first_by_name():
-    """Two foreign keys from details into orders, holding a key in the same
-    rows, b_oid pointing at the next order: the one reaching more details
-    is followed, details.a_oid where they reach as many."""
-    labels, caught = labels_and_warnings(
-        'PREDICT COUNT(details.*, 0, 30, days) FOR EACH territories.tid',
-        [
-            Relationship('details', 'b_oid', 'orders', 'oid'),
-            Relationship('details', 'a_oid', 'orders', 'oid'),
-            ORDERS_TO_TERRITORIES,
-        ],
-        details=with_links_named('a_oid', shifted='b_oid'),
-    )
+def test_each_parallel_link_selects_its_own_chain():
+    query = 'PREDICT COUNT(details.*, 0, 30, days) FOR EACH territories.tid'
+    links = [
+        Relationship('details', column, 'orders', 'oid')
+        for column in ('a_oid', 'b_oid')
+    ] + [ORDERS_TO_TERRITORIES]
     frame = with_links_named('a_oid', shifted='b_oid')
-    a, b = reach(frame, 'a_oid'), reach(frame, 'b_oid')
-    route = 'details -> orders -> territories (details.{}_oid, orders.tid)'
-    if a >= b:
-        # a_oid holds what oid holds, so the labels are oid's.
-        assert labels.label.tolist() == expected(labels, TWO_HOPS, 'COUNT')
-    chosen = route.format('a' if a >= b else 'b')
-    assert_one_route_warning(
-        caught,
-        chosen,
-        ALPHABETICAL if a == b else REACH,
-        [route.format('a'), route.format('b')],
-    )
+    with pytest.raises(StructuredDataError, match='via'):
+        labels_and_warnings(query, links, details=frame)
+    answers = []
+    for column in ('a_oid', 'b_oid'):
+        labels, _ = labels_and_warnings(
+            query, links, via=[f'details.{column}'], details=frame
+        )
+        territory = frame[column].map(orders().set_index('oid').tid)
+        want = [
+            float(
+                (
+                    (territory == entity)
+                    & (frame['at'] > anchor)
+                    & (frame['at'] <= anchor + WINDOW)
+                ).sum()
+            )
+            for entity, anchor, _ in labels.itertuples(index=False)
+        ]
+        assert labels.label.tolist() == want
+        answers.append(
+            dict(
+                zip(
+                    zip(labels.entity, labels.anchor, strict=True),
+                    want,
+                    strict=True,
+                )
+            )
+        )
+    assert answers[0] != answers[1]
 
 
 def test_one_route_gives_no_route_warning():

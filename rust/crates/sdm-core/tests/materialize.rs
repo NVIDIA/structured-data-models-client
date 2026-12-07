@@ -546,6 +546,38 @@ fn at_the_sample(
     panic!("the run never reached the sample");
 }
 
+#[test]
+fn scalar_references_require_current_unique_keys_even_when_catalog_claims_unique() {
+    let mut provider = host();
+    provider
+        .capabilities
+        .optional
+        .insert(OptionalRequest::KeyCounts);
+    for target in [
+        "PREDICT users.country FOR EACH orders.order_id",
+        "PREDICT SUM(orders.price WHERE users.country = 'US', 0, 30, days) FOR EACH users.user_id",
+    ] {
+        let run = materialize(provider.clone(), &shop(), target, None).unwrap();
+        let result = at_the_sample(run, |request| match request {
+            DataRequest::KeyCounts { keys } => {
+                assert_eq!(keys.len(), 1);
+                assert_eq!(keys[0].columns, ["user_id"]);
+                assert!(!keys[0].unique);
+                Some(data(vec![
+                    ("k", Arc::new(arrow_array::Int32Array::from(vec![0]))),
+                    ("n", Arc::new(Int64Array::from(vec![241]))),
+                    ("d", Arc::new(Int64Array::from(vec![240]))),
+                    ("z", Arc::new(Int64Array::from(vec![0]))),
+                ]))
+            }
+            _ => catalog(request),
+        });
+        let error = result.expect_err("a scalar reference cannot choose a repeated key's row");
+        assert_eq!(error.sentence, Sentence::RelationshipTargetRepeated);
+        assert_eq!(error.fields["target"], Detail::text("users.user_id"));
+    }
+}
+
 /// A DuckDB source, as its SQL kit declares it.
 fn duckdb() -> ProviderChoice {
     duckdb_with(|_| {})

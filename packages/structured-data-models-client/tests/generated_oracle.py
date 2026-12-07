@@ -122,7 +122,7 @@ class Link:
         return f'{self.child}.{", ".join(self.child_columns)}'
 
 
-def links_of(grown: Any) -> list[Link]:
+def links_of(grown: Any, via: list[str] | None = None) -> list[Link]:
     """The declared links; one naming a column of a key of several, from a
     table holding every column of it, is read as the whole key."""
     out = []
@@ -149,7 +149,16 @@ def links_of(grown: Any) -> list[Link]:
                 value,
             )
         )
-    return out
+    selected = {
+        (link.child, link.parent): link
+        for link in out
+        if link.named in (via or [])
+    }
+    return [
+        link
+        for link in out
+        if selected.get((link.child, link.parent), link) == link
+    ]
 
 
 @dataclass(frozen=True)
@@ -291,7 +300,7 @@ def reached(
     of `table` it reaches; None where no route reaches it. Where the
     aggregation's route, `aggregated`, joins the same two tables, it is
     the one."""
-    links = links_of(case.grown)
+    links = links_of(case.grown, case.via)
     found = every_route(links, home, table)
     if not found:
         return None
@@ -477,7 +486,7 @@ def answer(case: Any) -> Answer:
             read = pd.to_datetime(held, errors='coerce', format='ISO8601')
             if held.size and read.isna().all():
                 raise NoAnswer('not-dates', f'{table}.{column} holds no dates')
-    links = links_of(grown)
+    links = links_of(grown, case.via)
     table, column = grown.entity.split('.')
     named = next(
         (

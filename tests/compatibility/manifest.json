@@ -5085,7 +5085,9 @@
           "packages/structured-data-models-client/tests/test_frame_materialize_core.py::test_link_prediction_frame_materialization",
           "packages/structured-data-models-client/tests/test_frame_materialize_core.py::test_composite_neighbor_identity_is_materialized",
           "packages/structured-data-models-client/tests/test_complete_context_windows.py",
-          "packages/structured-data-models-client/tests/test_undated_filter_notice.py"
+          "packages/structured-data-models-client/tests/test_undated_filter_notice.py",
+          "packages/structured-data-models-client/tests/test_related_value_lookups.py",
+          "packages/structured-data-models-client/tests/test_nullable_integer_ids.py"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/RelationalTest.java#candidateNumbersKeepTheirExactValuesAcrossTheBoundary",
@@ -5102,12 +5104,14 @@
           "java/src/test/java/com/nvidia/sdm/RelationalTest.java#laterSessionFailureRetainsAlreadyAnsweredRows",
           "java/src/test/java/com/nvidia/sdm/RelationalTest.java#failedDeleteCanRetryAndClientCloseAttemptsEverySession",
           "java/src/test/java/com/nvidia/sdm/CompleteContextWindowsTest.java",
-          "java/src/test/java/com/nvidia/sdm/UndatedFilterNoticeTest.java"
+          "java/src/test/java/com/nvidia/sdm/UndatedFilterNoticeTest.java",
+          "java/src/test/java/com/nvidia/sdm/RelatedValueLookupsTest.java"
         ]
       },
       "ownership": {
         "paths": [
-          "rust/crates/sdm-core/src/materialize.rs"
+          "rust/crates/sdm-core/src/materialize.rs",
+          "rust/crates/sdm-core/src/materialize/lookups.rs"
         ],
         "operations": [
           "materialize",
@@ -5628,17 +5632,21 @@
       },
       "tests": {
         "python": [
-          "packages/structured-data-models-client/tests/test_labels.py"
+          "packages/structured-data-models-client/tests/test_labels.py",
+          "packages/structured-data-models-client/tests/test_related_value_lookups.py",
+          "packages/structured-data-models-client/tests/test_nullable_integer_ids.py"
         ],
         "java": [
-          "java/src/test/java/com/nvidia/sdm/LabelsTest.java"
+          "java/src/test/java/com/nvidia/sdm/LabelsTest.java",
+          "java/src/test/java/com/nvidia/sdm/RelatedValueLookupsTest.java"
         ]
       },
       "gate": "local",
       "note": "Shared independent scalar/temporal/link/forecast labels across memory and SQLite/DuckDB; no model call; live warehouse read-only proof is separate.",
       "ownership": {
         "paths": [
-          "rust/crates/sdm-core/src/materialize.rs"
+          "rust/crates/sdm-core/src/materialize.rs",
+          "rust/crates/sdm-core/src/materialize/lookups.rs"
         ],
         "operations": [
           "labels_frames",
@@ -6186,16 +6194,23 @@
       },
       "tests": {
         "python": [
-          "packages/structured-data-models-client/tests/test_ambiguous_links.py::test_naming_a_link_predicts_for_the_table_it_points_at"
+          "packages/structured-data-models-client/tests/test_ambiguous_links.py::test_naming_a_link_predicts_for_the_table_it_points_at",
+          "packages/structured-data-models-client/tests/test_parallel_link_choice.py",
+          "packages/structured-data-models-client/tests/test_path_choice.py"
         ],
         "java": [
-          "java/src/test/java/com/nvidia/sdm/PathChoiceTest.java#via_picks_the_other_path"
+          "java/src/test/java/com/nvidia/sdm/PathChoiceTest.java#via_picks_the_other_path",
+          "java/src/test/java/com/nvidia/sdm/PathChoiceTest.java#parallel_links_require_a_choice",
+          "java/src/test/java/com/nvidia/sdm/PathChoiceTest.java#via_picks_the_bill_to_path"
         ]
       },
       "gate": "local",
       "ownership": {
         "paths": [
-          "rust/crates/sdm-plan/src/choose.rs"
+          "rust/crates/sdm-plan/src/choose.rs",
+          "rust/crates/sdm-plan/src/ambiguity.rs",
+          "rust/crates/sdm-plan/src/lib.rs",
+          "rust/crates/sdm-plan/src/search.rs"
         ],
         "operations": [
           "validate_query",
@@ -12202,7 +12217,7 @@
     {
       "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
       "record": "api_contracts/path-choice",
-      "reason": "Added: via (Python PredictiveQuery(via=), Java PredictiveQuery.via) names the link columns a query's paths must use (path-choice.md)."
+      "reason": "Added: via (Python PredictiveQuery(via=), Java PredictiveQuery.via) names the link columns a query's paths must use (path-choice.md). Require an explicit choice between parallel relationships. Verify both choices govern labels and filters, invalid or incomplete choices fail, both links remain in model inputs, and unrelated route shapes keep automatic selection."
     },
     {
       "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
@@ -12247,7 +12262,12 @@
     {
       "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
       "record": "api_contracts/relational-materialization",
-      "reason": "Adds confirmed recording intervals through existing generic materialize options and one suppressible undated-filter notice per query configuration. Tests cover exact historical labels and input cutoffs, calendar steps, explicit-date validation, notice lifetime and representative non-SQL Sources in Python and Java."
+      "reason": "Adds confirmed recording intervals through existing generic materialize options and one suppressible undated-filter notice per query configuration. Tests cover exact historical labels and input cutoffs, calendar steps, explicit-date validation, notice lifetime and representative non-SQL Sources in Python and Java. Validate unique current keys for scalar related-value lookups, preserve missing matches and hidden answers, and protect nullable integer identity without extra conversion reads across SQL and representative custom Sources."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_contracts/labels-only",
+      "reason": "Check scalar related-value key uniqueness, composite and missing matches, unchanged plural filters and exact nullable integer IDs through public label queries across SQL and representative custom Sources."
     }
   ],
   "capabilities": [

@@ -189,23 +189,6 @@ impl View {
         links
     }
 
-    /// Every route by which the rows of `start` reach those of `goal`, of
-    /// the first kind that has one ([`crate::order::RouteKind`]), in the
-    /// order the rules that need no data choose among them
-    /// ([`crate::order::order_key`]). Never in the order the schema gives
-    /// the links. What a run reads of the data may choose among the
-    /// shortest first.
-    pub fn routes(&self, start: &str, goal: &str) -> Vec<JoinPath> {
-        let most = MOST_LINKS + usize::from(self.values.contains(goal));
-        let links = self.links(start, goal);
-        first_kind(
-            walks(&links, start, goal, most, &self.values)
-                .into_iter()
-                .map(|route| self.path(start, goal, &route))
-                .collect(),
-        )
-    }
-
     /// Every route of any kind by which the rows of `start` reach those of
     /// `goal`, in no order: what a `via` chooses among.
     pub fn all_routes(&self, start: &str, goal: &str) -> Vec<JoinPath> {
@@ -226,6 +209,21 @@ impl View {
         })
     }
 
+    /// The same relationship path read from its other end.
+    pub fn reverse(&self, path: &JoinPath) -> JoinPath {
+        JoinPath::new(
+            &path.goal,
+            &path.start,
+            path.steps.iter().rev().map(|s| s.link.clone()).collect(),
+            path.steps.iter().rev().map(|s| !s.up).collect(),
+            &|table| self.values.contains(table),
+        )
+        .with_keyed(&|link| {
+            link.child_columns.len() == 1
+                && self.pkey(&link.child) == Some(link.child_columns[0].as_str())
+        })
+    }
+
     /// The routes by which the rows of `start` reach those of `goal`, and
     /// how `named`, the link the entity names, was used.
     ///
@@ -241,14 +239,26 @@ impl View {
         start: &str,
         goal: &str,
     ) -> (Vec<JoinPath>, Followed) {
+        let (routes, followed) = self.all_entity_routes(named, start, goal);
+        (first_kind(routes), followed)
+    }
+
+    /// Every kind of route that respects the entity's named link, before
+    /// `via` narrows the available paths.
+    pub fn all_entity_routes(
+        &self,
+        named: Option<&Link>,
+        start: &str,
+        goal: &str,
+    ) -> (Vec<JoinPath>, Followed) {
         let Some(link) = named.filter(|l| l.to.table == goal) else {
-            return (self.routes(start, goal), Followed::Unnamed);
+            return (self.all_routes(start, goal), Followed::Unnamed);
         };
         let linking = link.from.table.as_str();
         let prefixes: Vec<Vec<Link>> = if start == linking {
             vec![Vec::new()]
         } else if start == goal {
-            return (self.routes(start, goal), Followed::NotUsed);
+            return (self.all_routes(start, goal), Followed::NotUsed);
         } else {
             let links = self.links(start, linking);
             // A route to `T` must not pass the entity's table on its way,
@@ -270,9 +280,9 @@ impl View {
             .filter(|path| kind(path).is_some())
             .collect();
         if routes.is_empty() {
-            return (self.routes(start, goal), Followed::NotFollowed);
+            return (self.all_routes(start, goal), Followed::NotFollowed);
         }
-        (first_kind(routes), Followed::Named)
+        (routes, Followed::Named)
     }
 }
 

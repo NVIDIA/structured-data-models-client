@@ -13,6 +13,7 @@
 
 #![forbid(unsafe_code)]
 
+mod ambiguity;
 mod choose;
 mod clock;
 mod entity;
@@ -130,7 +131,9 @@ impl Planner {
                         .links
                         .iter()
                         .find(|l| {
-                            l.child == table && l.single().is_some_and(|(child, _)| child == column)
+                            (l.child == table
+                                && l.single().is_some_and(|(child, _)| child == column))
+                                || names::shown(&order::column_text(l)) == *written
                         })
                         .cloned()
                 });
@@ -199,7 +202,9 @@ impl Planner {
         if self.via.is_empty() {
             return None;
         }
-        let all = self.view.all_routes(start, goal);
+        let (all, followed) = self
+            .view
+            .all_entity_routes(self.named.as_ref(), start, goal);
         let uses = |path: &JoinPath, link: &GraphLink| path.steps.iter().any(|s| s.link == *link);
         let mut seen = self.via_seen.borrow_mut();
         for path in &all {
@@ -237,13 +242,13 @@ impl Planner {
             return None;
         }
         seen.used.extend(applicable);
-        Some((order::first_kind(kept), Followed::Unnamed))
+        Some((order::first_kind(kept), followed))
     }
 
     /// Why the query's `via` cannot be used, once its routes are found: a
     /// column that is no link, a link no route of the query uses, or links
     /// no single route uses together; and the link columns its routes use.
-    /// None where every link of `via` was used.
+    /// Also refuses parallel relationships left ambiguous after `via`.
     pub fn via_refusal(&self) -> Option<String> {
         let seen = self.via_seen.borrow();
         let quoted = |at: &usize| format!("'{}'", self.via[*at].0);
@@ -265,7 +270,11 @@ impl Planner {
             ));
         }
         if why.is_empty() {
-            return None;
+            return self
+                .routes
+                .borrow()
+                .values()
+                .find_map(|(paths, _)| ambiguity::refusal(paths));
         }
         let usable: Vec<String> = seen.usable.iter().map(|l| format!("'{l}'")).collect();
         let listed = if usable.is_empty() {
@@ -298,6 +307,16 @@ impl Planner {
     /// read the schema alone (OWNER DECISION D1, [`order::decide`]); none
     /// where no path reaches it.
     pub fn reference(&self, home: &str, table: &str) -> Option<Reference> {
+        if home != table && self.named.as_ref().is_some_and(|l| l.to.table == home) {
+            let (paths, followed) = self.routes(table, home);
+            if followed == Followed::Named {
+                let paths = paths.iter().map(|p| self.view.reverse(p)).collect();
+                self.routes.borrow_mut().insert(
+                    (home.to_owned(), table.to_owned()),
+                    (order::first_kind(paths), followed),
+                );
+            }
+        }
         let (paths, _) = self.routes(home, table);
         if paths.is_empty() {
             return None;

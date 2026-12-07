@@ -910,6 +910,23 @@ class Case:
         )
 
     @property
+    def via(self) -> list[str]:
+        """Role fixtures ask about the original parent link unless the entity names its role."""
+        topology = self.grown.topology
+        if topology.first != 'role' or self.grown.entity == 'facts.ship_p1_id':
+            return []
+        crosses = self.question.windowed and topology.reach in (
+            'up',
+            'shared',
+            'two-turn',
+        )
+        return (
+            ['facts.p1_id']
+            if crosses or self.question.filter == 'linked-role'
+            else []
+        )
+
+    @property
     def promo(self) -> str:
         """The first promotion's key, as the query writes it."""
         promos = self.grown.tables.get('promos')

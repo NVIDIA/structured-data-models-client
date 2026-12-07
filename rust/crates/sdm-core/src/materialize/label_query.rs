@@ -239,6 +239,7 @@ pub(crate) async fn extract(
         asker.warn(warning);
     }
     super::routes::choose(asker, frames.as_ref(), &graph, &mut asked, &mut plan).await?;
+    super::lookups::validate(asker, inputs.frames.as_ref(), &graph, &plan).await?;
     let entity = graph
         .table(&asked.entity_table)
         .ok_or_else(|| internal("labels entity absent"))?;

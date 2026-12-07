@@ -554,7 +554,10 @@ def ask(got: Opened, query: str, **options: Any) -> Answer:
         warnings.simplefilter('always')
         try:
             predictive = PredictiveQuery(
-                query, got.schema, **own_clock(query, got.schema)
+                query,
+                got.schema,
+                via=options.pop('via', None),
+                **own_clock(query, got.schema),
             )
             answer.request = predictive.materialize(**options)
         except StructuredDataError as error:
@@ -1007,8 +1010,8 @@ def test_two_links_of_two_columns_to_one_table(
     route: tuple[str, str], tmp_path: Path
 ) -> None:
     """`children (from_a, from_b)` and `(to_a, to_b)` both point at
-    `parents (a, b)`: one route is chosen by fixed rules, with a warning
-    naming both by their real columns, and the labels are its join."""
+    `parents (a, b)`: the error names usable choices by their real columns,
+    and each choice gives the labels of its independent join."""
     places = [(1, 1), (1, 2), (2, 1), (2, 2)]
     world = keyed_world(places, places, [INT, INT])
     moves = [(*f, *t) for f in places for t in places if f != t]
@@ -1025,17 +1028,13 @@ def test_two_links_of_two_columns_to_one_table(
     ]
     with opened(world, route, tmp_path) as got:
         answer = ask(got, COUNTS)
-        said = ' '.join(answer.said)
+        assert answer.error is not None
+        said = str(answer.error)
         assert '(from_a, from_b)' in said and '(to_a, to_b)' in said, said
-        chosen = []
         for side in ('from', 'to'):
+            answer = ask(got, COUNTS, via=[f'children.({side}_a, {side}_b)'])
             join = f'children c JOIN parents p ON c.{side}_a = p.a AND c.{side}_b = p.b'
-            try:
-                assert_labels(answer, got.oracle(COUNTED.format(join=join)))
-                chosen.append(side)
-            except AssertionError:
-                pass
-        assert chosen, 'the labels follow neither route'
+            assert_labels(answer, got.oracle(COUNTED.format(join=join)))
 
 
 @on(ROUTES)

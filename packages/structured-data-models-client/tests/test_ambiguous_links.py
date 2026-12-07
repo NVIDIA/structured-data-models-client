@@ -11,9 +11,8 @@ count only the orders that reach an address through ship-to. Both links stay
 in the graph the model sees. A self-link reads the same way:
 `FOR EACH employees.manager_id` is the managers, reached through that link.
 
-`FOR EACH addresses.address_id`, which leaves the link open, follows one link
-by the fixed tie rules and warns, naming every link and the
-`FOR EACH orders.<link column>` form that chooses another.
+`FOR EACH addresses.address_id`, which leaves the link open, requires an
+explicit choice with `via` or `FOR EACH orders.<link column>`.
 
 Each label is checked against a direct computation in pandas, at every anchor
 the context holds. The same fixture as `AmbiguousLinksTest.java`.
@@ -28,6 +27,7 @@ import pytest
 from generated_sources import own_clock
 
 from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
+from sdm_client.errors import StructuredDataError
 
 ANCHOR = pd.Timestamp('2024-03-01')
 WINDOW = pd.Timedelta(days=30)
@@ -235,59 +235,32 @@ def test_naming_a_link_predicts_for_the_table_it_points_at(column):
     assert ('orders', (SHIP_TO,)) in kept, kept
 
 
-# --- leaving the link open: a fixed pick and a warning ---------------------
-
-ALPHABETICAL = 'since its link columns come first in alphabetical order'
-REACH = "since more of the counted table's rows reach a row of the other"
-
-
-def route(column: str) -> str:
-    return f'orders -> addresses (orders.{column})'
-
-
-def assert_one_route_warning(
-    caught: list[str], chosen: str, rule: str, found: list[str]
-) -> None:
-    assert len(caught) == 1, caught
-    text = caught[0]
-    assert f'the labels follow {chosen}, {rule}' in text, text
-    listed = text.split('Routes found: ')[1].split('. To follow another')[0]
-    assert listed == '; '.join(found), text
-    assert 'give the query via: via=[' in text, text
-    assert 'such as FOR EACH orders.' in text, text
+# --- leaving the link open requires a choice -------------------------------
 
 
 @pytest.mark.parametrize('order', ['as written', 'reversed'])
-def test_leaving_the_link_open_follows_one_by_the_tie_rules_and_warns(order):
-    """Ship-to misses one order in 32, so bill-to reaches more orders and is
-    followed (`path-choice.md`)."""
+def test_leaving_the_link_open_requires_a_choice_despite_different_reach(order):
     relationships = TWO_LINKS if order == 'as written' else TWO_LINKS[::-1]
-    labels, caught = labels_and_warnings(
-        count_for_each('addresses.address_id'), relationships
-    )
-    assert_every_address_at_the_anchor(labels)
-    assert labels.label.tolist() == expected(labels, BILL_TO)
-    assert_one_route_warning(
-        caught, route(BILL_TO), REACH, [route(BILL_TO), route(SHIP_TO)]
-    )
+    with pytest.raises(StructuredDataError, match='via') as caught:
+        labels_and_warnings(
+            count_for_each('addresses.address_id'), relationships
+        )
+    assert BILL_TO in str(caught.value) and SHIP_TO in str(caught.value)
 
 
 # --- four links to one table -------------------------------------------------
 
 
 @pytest.mark.parametrize('order', ['as written', 'reversed'])
-def test_four_links_follow_one_by_the_tie_rules_and_list_all_four(order):
+def test_four_links_require_a_choice_and_list_all_four(order):
     relationships = links(*FOUR)
     if order == 'reversed':
         relationships = relationships[::-1]
-    labels, caught = labels_and_warnings(
-        count_for_each('addresses.address_id'), relationships
-    )
-    assert_every_address_at_the_anchor(labels)
-    assert labels.label.tolist() == expected(labels, BILL_TO)
-    assert_one_route_warning(
-        caught, route(BILL_TO), ALPHABETICAL, [route(c) for c in FOUR]
-    )
+    with pytest.raises(StructuredDataError, match='via') as caught:
+        labels_and_warnings(
+            count_for_each('addresses.address_id'), relationships
+        )
+    assert all(column in str(caught.value) for column in FOUR)
 
 
 @pytest.mark.parametrize('column', FOUR)
@@ -303,7 +276,7 @@ def test_each_of_four_links_can_be_named(column):
 def test_the_four_links_give_four_different_answers():
     """Or the test above could not tell one link from another."""
     labels, _ = labels_and_warnings(
-        count_for_each('addresses.address_id'), links(*FOUR)
+        count_for_each(f'orders.{BILL_TO}'), links(*FOUR)
     )
     answers = [tuple(expected(labels, column)) for column in FOUR]
     assert len(set(answers)) == len(FOUR)
@@ -331,9 +304,8 @@ def agreeing_orders() -> pd.DataFrame:
     [
         (f'orders.{BILL_TO}', {100: 2.0, 101: 0.0}),
         (f'orders.{SHIP_TO}', {100: 1.0, 101: 1.0}),
-        ('addresses.address_id', {100: 2.0, 101: 0.0}),
     ],
-    ids=['bill-to', 'ship-to', 'left open'],
+    ids=['bill-to', 'ship-to'],
 )
 def test_an_order_whose_links_agree_counts_once(entity, want):
     frame = addresses().iloc[:2]
@@ -593,11 +565,7 @@ def test_a_condition_mixing_the_linking_table_and_the_entity_is_lifted():
     assert labels.label.tolist() == expected(labels, SHIP_TO)
 
 
-def test_a_static_target_reached_by_two_links_reads_one_and_says_which():
-    r"""A static target reached through two foreign keys is read along the
-    one the rules choose, by the schema alone: both are role links, so the
-    first by name, `buyer`. The warning names it, the other and how to
-    choose another."""
+def test_a_static_target_reached_by_two_links_requires_and_uses_the_choice():
     users = pd.DataFrame({'user_id': [1, 2, 3], 'age': [5.0, 6.0, 7.0]})
     orders = pd.DataFrame(
         {'oid': [1, 2, 3], 'buyer': [1, 2, 3], 'seller': [2, 3, 1]}
@@ -612,19 +580,22 @@ def test_a_static_target_reached_by_two_links_reads_one_and_says_which():
                 Relationship('orders', 'buyer', 'users', 'user_id'),
             ],
         )
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
+    query = 'PREDICT users.age FOR EACH orders.oid'
+    with pytest.raises(StructuredDataError, match='via') as caught:
+        PredictiveQuery(query, schema).materialize(
+            indices=[1], model=KumoRelational()
+        )
+    assert 'buyer' in str(caught.value) and 'seller' in str(caught.value)
+    for column, expected_ages in [
+        ('buyer', {2: 6.0, 3: 7.0}),
+        ('seller', {2: 7.0, 3: 5.0}),
+    ]:
         request = PredictiveQuery(
-            'PREDICT users.age FOR EACH orders.oid', schema
+            query, schema, via=[f'orders.{column}']
         ).materialize(indices=[1], model=KumoRelational())
-    said = [str(w.message) for w in caught]
-    chosen = [t for t in said if 'orders -> users (orders.buyer)' in t]
-    assert chosen, said
-    assert 'orders -> users (orders.seller)' in chosen[0]
-    table = request.payloads[0]['context']['instance_table']
-    rows = pd.DataFrame(table['rows'], columns=table['columns'])
-    assert len(rows)
-    for entity, label in zip(
-        rows['__kumo_entity_ref_0'], rows['TARGET'], strict=True
-    ):
-        assert float(label) == float(users.age[int(entity) - 1]), rows
+        table = request.payloads[0]['context']['instance_table']
+        rows = pd.DataFrame(table['rows'], columns=table['columns'])
+        assert (
+            rows.set_index('__kumo_entity_ref_0').TARGET.to_dict()
+            == expected_ages
+        )
