@@ -168,6 +168,35 @@ class OptimizedSourceTest {
     }
   }
 
+  @Test void aForecastOnlyBatchesWhenTheRetainedEntitiesExceedOneCall() throws Exception {
+    Memory source = new Memory(false, false);
+    Schema schema = source.schema();
+    PredictiveQuery query = PredictiveQuery.parse(
+        "PREDICT COUNT(events.*, 0, 1, days) FORECAST 2 TIMEFRAMES FOR users.uid IN (1, 2)");
+    MaterializeOptions.Builder options = RelationalTest.options(2L, 3L)
+        .anchorTime(ANCHOR).numContextSamples(4).rowsPerCall(1);
+    List<Request> retained = new ArrayList<>();
+    var warnings = AmbiguousLinksTest.warningsOf("FORECAST_CALLS",
+        () -> retained.add(query.materialize(schema, options.build())));
+    assertEquals(1, warnings.size());
+    assertTrue(warnings.get(0).contains("2 model calls"));
+
+    var parts = retained.get(0).parts().orElseThrow();
+    assertTrue(parts.get(0).query().contains(" 0, 1, days"));
+    assertTrue(parts.get(1).query().contains(" 1, 2, days"));
+    try (var endpoint = new RelationalTest.Endpoint(); var client = endpoint.client()) {
+      var items = client.predict(retained.get(0), SdmClient.KUMO_RELATIONAL).items();
+      assertEquals(List.of(1L, 2L), items.stream().map(PredictionItem::forecastStep).toList());
+      assertEquals(List.of(2L, 2L),
+          items.stream().map(item -> ((Number) item.id()).longValue()).toList());
+    }
+
+    StructuredDataException refused = assertThrows(StructuredDataException.class,
+        () -> query.materialize(schema, options.indices(1L, 2L, 3L).build()));
+    assertEquals("UNSUPPORTED_REQUEST", refused.code());
+    assertEquals(2, ((Number) refused.details().get("entities")).intValue());
+  }
+
   @Test void declaredBooleansKeepNonzeroAndNullWhileIntegerFlagsStayInteger() throws Exception {
     for (boolean declared : List.of(false, true)) {
       Memory source = new Memory(false, declared);

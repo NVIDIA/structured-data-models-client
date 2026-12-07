@@ -12,11 +12,11 @@ from typing import TYPE_CHECKING, Any
 
 from sdm_client.errors import StructuredDataError
 from sdm_client.request import Request
+from sdm_client.sanitization import SanitizationReport
 from sdm_client.schema import Schema
 
 if TYPE_CHECKING:
     from sdm_client._rust.results import CoreQuery
-    from sdm_client.sanitization import SanitizationReport
 
 
 class RelationalMaterializer:
@@ -107,6 +107,11 @@ class RelationalMaterializer:
         )
         request._core = retained
         request._context_report = context_report
-        if self.schema.source is None:
-            request._sanitization_report = self._sanitization_report
+        request._sanitization_report = (
+            self._sanitization_report
+            if self.schema.source is None
+            else SanitizationReport(
+                'unavailable', unavailable_tables=tuple(self.schema.tables)
+            )
+        )
         return request

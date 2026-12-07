@@ -50,8 +50,8 @@ PREDICT users.segment CLASSIFY FOR EACH users.user_id
   window.
 ```
 
-Drop the clause. If what you wanted was several answers, rank a
-`LIST_DISTINCT` over a foreign key.
+Drop the clause. For several ranked answers, use `LIST_DISTINCT` with
+`RANK TOP k` and supply the candidates.
 
 So the two clauses worth knowing are `RANK TOP k` and `FORECAST n TIMEFRAMES`,
 and each is narrower than it looks:
@@ -61,22 +61,15 @@ and each is narrower than it looks:
 | `RANK TOP k` | `1` | the candidates |
 | `FORECAST n TIMEFRAMES` | `1` | `10000` |
 
-`k` is how many candidates come back ranked, not how many are considered: you
-may rank the top 2 of two hundred, or the top 30 of fifty; a `k` past the
-candidates ranks them all. **What costs is the fan-out.** A ranking is
-one call per *candidate* and a forecast one call per *step*. A ranking is
-asked over every candidate named, however many; a forecast is refused
-past 200 of them rather than spend the afternoon:
+`k` selects how many scored candidates come back. For example, you can rank
+the top 24 of 201 supplied channels. The client prepares 201 parts when
+those channels are distinct and returns 24 when at least 24 can be scored. The model's own `top_k` limit of 20 applies to model-managed top-k.
 
-```
-201 forecast steps means 201 calls, one for each, because the model has no
-task that answers them together. That is past the 200 this will do without
-being told to; ask about fewer, or raise sdm_client.decompose.MOST_PARTS if
-the wait is what you want.
-```
-
-So in practice a forecast runs to 200 steps unless you say otherwise, and a
-ranking over its candidates whatever `k` is.
+A forecast takes one call per step, up to the 10,000-step maximum. In Python,
+set `sdm_client.decompose.MOST_PARTS = 30` to limit a forecast to 30 calls.
+For either clause, the entities scored in each part must fit in one call.
+When the query uses `FOR ... IN (...)`, `rows_per_call` counts the rows of
+`indices` retained by that list, including repeated IDs.
 
 Past the top of the forecast's range the refusal names the bound:
 
@@ -93,8 +86,11 @@ FORECAST is only supported for numerical targets.
 FORECAST can only be used with targets that have a forward-looking time range
 ```
 
-A ranking asks which candidates an entity reaches, so its target is a
-`LIST_DISTINCT` over a foreign key and nothing else:
+A ranking asks which supplied candidates an entity reaches in the window.
+Use `LIST_DISTINCT` over a foreign key, an event value such as a sales channel,
+or a category reached from the event. For example, `LIST_DISTINCT(items.kind,
+0, 30, days)` can rank product categories for users linked to items through orders. A numerical
+sum asks a different question and cannot be ranked:
 
 ```
 Target 'SUM(orders.price, 0, 30, days)' is not multicategorical. Either drop
@@ -176,11 +172,11 @@ PREDICT SUM(orders.channel, 0, 30, days) FOR EACH users.user_id
 
 That is a rule of its own: **`SUM`, `AVG`, `MIN` and `MAX` aggregate a number,
 not a category.** A category is asked about with `FIRST`, `LAST`,
-`COUNT_DISTINCT`, or `LIST_DISTINCT` over a foreign key.
+`COUNT_DISTINCT`, or a windowed `LIST_DISTINCT` with supplied candidates.
 
-**Give that one `RANK TOP k`.** Without the clause it is a temporal link
-prediction, which no released model serves, so the client refuses it before
-reading anything:
+**Give `LIST_DISTINCT` the clause `RANK TOP k`.** On a foreign key, leaving
+out the ranking clause asks for candidate-free temporal link prediction,
+which no released model serves:
 
 ```
 PREDICT LIST_DISTINCT(orders.item, 0, 30, days) FOR EACH users.user_id

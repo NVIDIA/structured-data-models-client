@@ -32,8 +32,7 @@ use sdm_request::ranking::{self, Candidate};
 use sdm_wire::json::Value;
 
 use crate::materialize::{
-    Call, Gathered, Inputs, MOST_PARTS, REQUEST_STATE_VERSION, asked_rows_per_call, attach_request,
-    one,
+    Call, Gathered, Inputs, PartKind, REQUEST_STATE_VERSION, attach_request, one,
 };
 use crate::pql::RankingPlan;
 use crate::run::Asker;
@@ -121,11 +120,6 @@ pub(crate) async fn materialize(
             "candidates",
         ));
     }
-    // A call per candidate is the ranking's cost, and how many candidates
-    // to rank is the caller's to choose: no number of them is refused
-    // (`most_parts` bounds a forecast's steps, and is named only by a
-    // `top_k` refusal here).
-    let most = inputs.most_parts.unwrap_or(MOST_PARTS);
     // How the column ranked travels (`_how_the_column_travels`), which
     // decides how each candidate is written.
     let dtype = inputs
@@ -150,7 +144,7 @@ pub(crate) async fn materialize(
     }
     // `_candidates_to_rank`: the call's `top_k`, else the query's.
     let top_k = match given(&inputs, "top_k") {
-        Some(value) => Some(sdm_request::options::ranked_top_k(value, most)?),
+        Some(value) => Some(sdm_request::options::ranked_top_k(value)?),
         None => plan
             .top_k
             .as_deref()
@@ -162,25 +156,8 @@ pub(crate) async fn materialize(
     // candidate is reported unscored for the whole ranking, so one cold
     // batch would drop it from every row
     // (`refuse_a_part_that_would_take_several_calls`).
-    let per_call =
-        sdm_request::options::rows_one_call_scores(asked_rows_per_call(inputs.values.as_ref())?);
-    let entities = inputs.indices.as_ref().map_or(0, |data| {
-        data.batches.iter().map(|b| b.num_rows()).sum::<usize>()
-    });
-    let entities = u64::try_from(entities).unwrap_or(u64::MAX);
     let parts = u64::try_from(kept.len()).unwrap_or(u64::MAX);
-    if entities > per_call {
-        return Err(CoreError::new(
-            Sentence::BatchedPartRanking,
-            "a ranking over more entities than one call scores would batch each candidate's \
-             question",
-        )
-        .with_field("field", Detail::text("indices"))
-        .with_field("part_kind", Detail::text("ranking"))
-        .with_field("entities", Detail::Scalar(Scalar::UInt64(entities)))
-        .with_field("parts", Detail::Scalar(Scalar::UInt64(parts)))
-        .with_field("rows_per_call", Detail::Scalar(Scalar::UInt64(per_call))));
-    }
+    let after_intersection = PartKind::Ranking.row_limit(&inputs, parts, plan.has_entity_list)?;
     // Each question gathered with the call's values but `top_k`, which is
     // the whole ranking's, each by a materializer of its own, so with no
     // memo of another's reads; the materializer's own memo is left as it
@@ -193,7 +170,6 @@ pub(crate) async fn materialize(
         source: inputs.source.clone(),
         ..SamplerMemo::default()
     });
-    let parts = u64::try_from(questions.len()).unwrap_or(u64::MAX);
     let mut gathered = Vec::with_capacity(questions.len());
     for (position, named, question) in questions {
         let mut asked = inputs.clone();
@@ -214,7 +190,7 @@ pub(crate) async fn materialize(
             .with_field("ranking_parts", Detail::Scalar(Scalar::UInt64(parts)))
             .in_part(Sentence::PartRankingCandidate)
         };
-        let done = one(&asker, asked).await;
+        let done = one(&asker, asked, after_intersection).await;
         asker.keep(handed.clone());
         match done.map_err(tagged)? {
             Gathered::Done(result) => return Ok(result),

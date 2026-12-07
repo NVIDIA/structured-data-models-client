@@ -142,6 +142,8 @@ enum State {
 /// What the body and the run share.
 #[derive(Default)]
 struct Shared {
+    /// Per-run zone lookup supplied by the host at dispatch.
+    zones: Option<Arc<dyn crate::Zones>>,
     /// The last ids given; ids start at 1 in each run.
     next_reply: u32,
     next_attachment: u32,
@@ -215,6 +217,13 @@ pub struct Asker {
     /// Clone-local so a recursive read cannot spend its parent's allowance
     /// again, and dropping it restores the parent's unchanged allowance.
     retained_memory: u64,
+}
+
+impl crate::Zones for Asker {
+    fn zone(&self, name: &str) -> Result<jiff::tz::TimeZone, crate::UnknownZone> {
+        let zones = lock(&self.shared).zones.clone().ok_or(crate::UnknownZone)?;
+        zones.zone(name)
+    }
 }
 
 impl Asker {
@@ -1917,6 +1926,12 @@ impl Run {
                 Ok(step)
             }
         }
+    }
+
+    /// Use the host resolver for named timestamp formats in this run.
+    pub(crate) fn with_zones(self, zones: Arc<dyn crate::Zones>) -> Run {
+        lock(&self.shared).zones = Some(zones);
+        self
     }
 
     /// The host's answer to fetch `id`. Data must match the schema the

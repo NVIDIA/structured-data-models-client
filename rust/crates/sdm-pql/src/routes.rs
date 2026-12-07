@@ -46,6 +46,12 @@ pub trait Routes {
     /// And how the link the entity names was used.
     fn first(&self, start: &str, goal: &str) -> (Option<Link>, Followed);
 
+    /// The event rows a target window filters when its original path
+    /// counts another table's rows. Otherwise filter the aggregated table.
+    fn window_rows(&self, _table: &str, _entity: &str) -> Option<String> {
+        None
+    }
+
     /// The shortest route of links followed child to parent from `start`
     /// to `goal`, however long, as the tables it passes; empty where there
     /// is none. A refusal names it.

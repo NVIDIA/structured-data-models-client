@@ -194,3 +194,50 @@ fn two_keys_into_one_table_require_a_choice() {
         &["trips.driver_id", "trips.rider_id"],
     );
 }
+
+#[test]
+fn candidate_questions_inherit_the_selected_event_and_its_clock() {
+    let graph = named_schema("schema-1");
+    let query =
+        "PREDICT LIST_DISTINCT(products.category, 0, 30, days) RANK TOP 2 FOR EACH users.user_id";
+    let read = |text: &str, via: Vec<String>| {
+        resolve(
+            Question {
+                via,
+                ..Question::text(text)
+            },
+            &graph,
+            &profile("RELATIONAL"),
+            &facts(),
+            &NoZones,
+        )
+        .unwrap()
+    };
+    let refused = read(query, vec![]);
+    assert!(
+        refused
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "PQL_VIA_NOT_USABLE")
+    );
+    for (event, value) in [("orders", "quantity"), ("reviews", "rating")] {
+        let query = query.replace("category,", &format!("category WHERE {event}.{value} > 1,"));
+        let via = vec![format!("{event}.product_id"), format!("{event}.user_id")];
+        let ranking = read(&query, via.clone()).ranking.unwrap().ranked.unwrap();
+        let question = ranking.question("\"books\"", str::to_owned).unwrap();
+        let plan = read(&question, via).plan.unwrap();
+        let [clock] = plan.clocks.as_slice() else {
+            panic!("expected one clock")
+        };
+        assert_eq!(clock.table, "products");
+        assert_eq!(clock.counted, event);
+        assert_eq!(clock.timed, event);
+        assert_eq!(
+            plan.path(event, "users").unwrap().tables(),
+            [event, "users"]
+        );
+        let (_, category) = plan.reference(event, "products").unwrap();
+        assert_eq!(category.path.tables(), [event, "products"]);
+        assert_eq!(category.uses, sdm_contract::plan::Use::Read);
+    }
+}

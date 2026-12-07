@@ -917,30 +917,113 @@ pub fn cast(entities: &ArrayRef, key: &DataType) -> Result<ArrayRef, CoreError> 
     })
 }
 
-/// One entity the caller gave, as a scalar a refusal names it by: an
-/// integer, a float or text as itself, any other unnamed (null).
+/// One caller identity, before casting or folding. The wire's scalar details
+/// have no tuple type, so render the original components in declared order.
 pub fn named(array: &dyn Array, row: usize) -> Scalar {
-    use arrow_array::types::{
-        Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type,
-        UInt64Type,
-    };
-    if array.is_null(row) {
+    if array.data_type() == &DataType::Null || array.is_null(row) {
         return Scalar::Null;
     }
-    match array.data_type() {
-        DataType::Int8 => Scalar::Int8(array.as_primitive::<Int8Type>().value(row)),
-        DataType::Int16 => Scalar::Int16(array.as_primitive::<Int16Type>().value(row)),
-        DataType::Int32 => Scalar::Int32(array.as_primitive::<Int32Type>().value(row)),
-        DataType::Int64 => Scalar::Int64(array.as_primitive::<Int64Type>().value(row)),
-        DataType::UInt8 => Scalar::UInt8(array.as_primitive::<UInt8Type>().value(row)),
-        DataType::UInt16 => Scalar::UInt16(array.as_primitive::<UInt16Type>().value(row)),
-        DataType::UInt32 => Scalar::UInt32(array.as_primitive::<UInt32Type>().value(row)),
-        DataType::UInt64 => Scalar::UInt64(array.as_primitive::<UInt64Type>().value(row)),
-        DataType::Utf8 => Scalar::Utf8(array.as_string::<i32>().value(row).to_owned()),
-        DataType::LargeUtf8 => Scalar::Utf8(array.as_string::<i64>().value(row).to_owned()),
-        DataType::Utf8View => Scalar::Utf8(array.as_string_view().value(row).to_owned()),
-        DataType::Float64 => Scalar::Float64(array.as_primitive::<Float64Type>().value(row)),
-        _ => Scalar::Null,
+    if let Some(tuple) = array.as_struct_opt() {
+        let parts = tuple
+            .columns()
+            .iter()
+            .map(|part| {
+                let text =
+                    arrow_cast::display::array_value_to_string(part, row).unwrap_or_default();
+                if matches!(
+                    part.data_type(),
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                ) {
+                    format!("{text:?}")
+                } else {
+                    text
+                }
+            })
+            .collect::<Vec<_>>();
+        return Scalar::Utf8(format!("({})", parts.join(", ")));
+    }
+    // ISO dates and timestamps stay recognizable in both hosts' messages.
+    if !matches!(
+        array.data_type(),
+        DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)
+    ) && let Some(value) = sdm_schema::diagnostic_scalar(array, row)
+    {
+        return value;
+    }
+    Scalar::Utf8(arrow_cast::display::array_value_to_string(array, row).unwrap_or_default())
+}
+
+/// Bounded message examples. Structured key details keep the complete list.
+pub fn shown_keys(keys: &[Scalar]) -> Detail {
+    Detail::List(keys.iter().take(5).cloned().collect())
+}
+
+pub fn more_keys(keys: &[Scalar]) -> Detail {
+    Detail::text(if keys.len() > 5 {
+        format!(" (and {} more)", keys.len() - 5)
+    } else {
+        String::new()
+    })
+}
+
+/// All unresolved entities in caller order, accumulated across transport batches.
+#[derive(Default)]
+pub struct MissingEntities {
+    keys: Vec<Scalar>,
+    missing_time: Vec<Scalar>,
+}
+
+impl MissingEntities {
+    pub fn record(&mut self, column: &ArrayRef, row: usize, missing_time: bool) {
+        let key = named(column.as_ref(), row);
+        if missing_time {
+            self.missing_time.push(key.clone());
+        }
+        self.keys.push(key);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    pub fn error(
+        self,
+        table: &str,
+        field: &str,
+        dropped: impl FnOnce() -> Option<String>,
+    ) -> Option<CoreError> {
+        if self.is_empty() {
+            return None;
+        }
+        let error = if self.missing_time.is_empty() {
+            CoreError::new(Sentence::NotInTable, "a requested entity does not exist")
+                .with_field("reason", Detail::text("not_in_table"))
+        } else {
+            CoreError::new(
+                Sentence::FrameTaskReferences,
+                "requested entities are unresolved after graph sanitization",
+            )
+            .with_field("reason", Detail::text("after_sanitization"))
+            .with_field(
+                "rows",
+                Detail::Scalar(Scalar::UInt64(self.keys.len() as u64)),
+            )
+            .with_field("time_shown", shown_keys(&self.missing_time))
+            .with_field("time_more", more_keys(&self.missing_time))
+            .with_field("missing_time_keys", Detail::List(self.missing_time))
+            .with_field(
+                "detail",
+                Detail::text(dropped().map(|s| format!(" {s}")).unwrap_or_default()),
+            )
+        };
+        Some(
+            error
+                .with_field("table", Detail::text(table))
+                .with_field("field", Detail::text(field))
+                .with_field("shown", shown_keys(&self.keys))
+                .with_field("more", more_keys(&self.keys))
+                .with_field("keys", Detail::List(self.keys)),
+        )
     }
 }
 

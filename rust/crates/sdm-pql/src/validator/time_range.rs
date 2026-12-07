@@ -107,14 +107,17 @@ impl TimeRangeValidator<'_> {
                 false,
             ));
         }
-        let is_join = ast::is_join(node);
+        // A window compared with a constant still defines the target's clock.
+        // Conditions inside aggregation filters entered above with is_label=false.
+        let carries_label = ast::is_join(node)
+            || (ast::is_condition(node) && ast::date_offset_range(node).is_some());
         for child in ast::children(node) {
             response = response.merge(self.validate_tree(
                 &child,
                 query_name,
                 problem_type,
                 allow,
-                is_label && is_join,
+                is_label && carries_label,
             ));
         }
         if ast::is_aggregation(node) {

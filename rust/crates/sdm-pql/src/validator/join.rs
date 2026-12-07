@@ -51,6 +51,7 @@ pub struct JoinValidator<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Context {
     Target,
+    Assuming,
     EntityFilter,
     Aggregation,
 }
@@ -122,7 +123,7 @@ impl<'a> JoinValidator<'a> {
         let mut response = entity_response.merge(target_response);
         if let Some(whatif) = query.whatif_ast.clone() {
             let (whatif_ast, whatif_response) =
-                self.infer_joins(&whatif, &entity_table, Context::Target)?;
+                self.infer_joins(&whatif, &entity_table, Context::Assuming)?;
             query.whatif_ast = Some(whatif_ast);
             response = response.merge(whatif_response);
         }
@@ -305,7 +306,7 @@ impl<'a> JoinValidator<'a> {
         match (self.routes.reference(home, table), context) {
             (Reached::Read, _) => ValidationResponse::default(),
             (Reached::Exists, Context::EntityFilter) => self.event_column(node, table, home),
-            (Reached::Exists, Context::Target)
+            (Reached::Exists, Context::Target | Context::Assuming)
                 if crate::names::is_value_table(home)
                     && let Some(turn) = self.routes.turn(home, table) =>
             {
@@ -315,7 +316,7 @@ impl<'a> JoinValidator<'a> {
             // row meets it (SQL `EXISTS`, owner decision B2;
             // `one-row-links.md`).
             (Reached::Exists, Context::Aggregation) => ValidationResponse::default(),
-            (Reached::Exists, Context::Target) => {
+            (Reached::Exists, Context::Target | Context::Assuming) => {
                 let column = ast::column_name(node)
                     .map(|c| c.col_name)
                     .unwrap_or_default();
@@ -503,8 +504,19 @@ impl<'a> JoinValidator<'a> {
                     .unwrap_or_default();
                 // An aggregation's own column is of its table; its filter's
                 // columns are read on the rows it aggregates.
-                let (new_target, target_response) =
-                    self.infer_joins(&target, &target_table, Context::Aggregation)?;
+                let counted = if context == Context::Target
+                    && ast::is_filter(&target)
+                    && ast::aggr_time_range(node).is_some()
+                {
+                    self.routes.window_rows(&target_table, source_table)
+                } else {
+                    None
+                };
+                let (new_target, target_response) = self.infer_joins(
+                    &target,
+                    counted.as_deref().unwrap_or(&target_table),
+                    Context::Aggregation,
+                )?;
                 if let Kind::Aggregation { target, .. } = &mut node.borrow_mut().kind {
                     *target = new_target;
                 }
@@ -579,12 +591,17 @@ impl<'a> JoinValidator<'a> {
                 // Comparisons of one table many of whose rows an aggregated
                 // row reaches are met by one row only side by side in one
                 // AND or one OR with no NOT on them.
+                let filter_home = if context == Context::Aggregation {
+                    source_table
+                } else {
+                    &target_table
+                };
                 let key = |leaf: &NodeRef| match &leaf.borrow().kind {
                     Kind::Condition { target, .. } => ast::column_name(target)
                         .map(|c| c.table_name)
                         .filter(|table| {
-                            *table != target_table
-                                && self.routes.reference(&target_table, table) == Reached::Exists
+                            table != filter_home
+                                && self.routes.reference(filter_home, table) == Reached::Exists
                         }),
                     _ => None,
                 };
@@ -594,11 +611,11 @@ impl<'a> JoinValidator<'a> {
                 {
                     return Ok((
                         node.clone(),
-                        repeated_in_filter(&condition, &table, &target_table),
+                        repeated_in_filter(&condition, &table, filter_home),
                     ));
                 }
                 let (new_condition, condition_response) =
-                    self.infer_joins(&condition, &target_table, context)?;
+                    self.infer_joins(&condition, filter_home, context)?;
                 if let Kind::Filter { condition, .. } = &mut node.borrow_mut().kind {
                     *condition = new_condition;
                 }

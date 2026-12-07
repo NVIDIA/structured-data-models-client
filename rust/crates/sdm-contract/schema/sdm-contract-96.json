@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/95",
+  "$id": "sdm-contract/96",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -15404,7 +15404,7 @@
               }
             },
             "most_parts": {
-              "description": "The most steps a forecast is asked as, one call each, which the host\nlets its caller set (the client's `decompose.MOST_PARTS`); 200 where\nit names none. A forecast of more is refused, `INVALID_REQUEST`, rule\n`too_many_parts`.",
+              "description": "The most steps a forecast is asked as, one call each, which the host\nlets its caller lower (the client's `decompose.MOST_PARTS`). The\nPQL maximum applies when absent. A forecast above the caller's limit\nis refused, `INVALID_REQUEST`, rule `too_many_parts`.",
               "type": [
                 "integer",
                 "null"
@@ -17148,6 +17148,7 @@
         "random_seed_not_whole",
         "top_k_not_whole",
         "top_k_out_of_range",
+        "ranked_top_k_out_of_range",
         "rows_per_call",
         "context_time_limit",
         "max_pq_iterations_not_a_whole_number",
@@ -17218,6 +17219,7 @@
         "frame_task_references",
         "frame_key_missing_parts",
         "frame_no_valid_rows",
+        "sampled_context_changed",
         "not_in_table",
         "unresolved",
         "anchor_not_a_time",
@@ -17267,6 +17269,7 @@
         "indices_none_listed",
         "indices_outside_list",
         "anchor_too_late_several",
+        "forecast_calls",
         "forecast_top_k",
         "not_yet_materialize",
         "missing_index_table",

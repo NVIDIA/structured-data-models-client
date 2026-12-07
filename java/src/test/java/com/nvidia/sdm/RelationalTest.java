@@ -35,6 +35,8 @@ import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.table.Table;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Public multi-table journeys through Java, JNI, the shared sampler and an HTTP endpoint. */
 class RelationalTest {
@@ -85,7 +87,14 @@ class RelationalTest {
         Schema schema = Schema.fromData(Map.of("users", table))
             .withPrimaryKey("users", "user_id").withTimeColumn("users", "time")
             .withStype("users", "value", "numerical");
-        Request request = PredictiveQuery.parse(SCALAR).materialize(schema, options(1L, 2L).build());
+        var query = PredictiveQuery.parse(SCALAR);
+        var missing = assertThrows(StructuredDataException.class, () ->
+            query.materialize(schema, options(98L, 1L, 404L).rowsPerCall(1).build()));
+        assertEquals("INVALID_REQUEST", missing.code());
+        assertEquals(List.of(98L, 404L), missing.details().get("keys"));
+        assertEquals(List.of(98L), missing.details().get("missing_time_keys"));
+        assertTrue(missing.getMessage().contains("remove"), missing.getMessage());
+        Request request = query.materialize(schema, options(1L, 2L).build());
         assertEquals(List.of(new TableSanitizationReport("users", 100, 98, 0, 1, 1)),
             request.sanitizationReport().tables());
         var bytes = new java.io.ByteArrayOutputStream();
@@ -279,6 +288,72 @@ class RelationalTest {
     Map<String, Object> context = instance(payload(request, 0), "context");
     assertTrue(rows(context).stream().flatMap(List::stream)
         .noneMatch(value -> value instanceof Number n && n.doubleValue() == 9999.0));
+  }
+
+  private static PredictiveQuery hourlyForecast(int steps) {
+    return PredictiveQuery.parse("PREDICT SUM(orders.price, 0, 1, hours) FORECAST "
+        + steps + " TIMEFRAMES FOR EACH users.user_id");
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {200, 201})
+  void defaultForecastAdmitsStepsBeyondTheOldLimit(int steps) throws Exception {
+    Schema schema = fixture(true, false);
+    MaterializeOptions options = options(1L, 2L).numContextSamples(3).build();
+    var warnings = AmbiguousLinksTest.warningsOf("FORECAST_CALLS", () -> {
+      Request request = hourlyForecast(steps).materialize(schema, options);
+      assertEquals(steps, request.parts().orElseThrow().size());
+      return null;
+    });
+    assertEquals(1, warnings.size());
+    assertTrue(warnings.get(0).contains(steps + " model calls"));
+  }
+
+  @Test void maximumForecastPassesStepLimitBeforeBatchGuard() {
+    Schema schema = fixture(true, false);
+    MaterializeOptions options = options(1L, 2L).rowsPerCall(1).build();
+    StructuredDataException batched = assertThrows(StructuredDataException.class,
+        () -> hourlyForecast(10_000).materialize(schema, options));
+    assertEquals("UNSUPPORTED_REQUEST", batched.code());
+    assertEquals(10_000, ((Number) batched.details().get("parts")).intValue());
+
+    StructuredDataException excessive = assertThrows(StructuredDataException.class,
+        () -> hourlyForecast(10_001).materialize(schema, options));
+    assertEquals("INVALID_REQUEST", excessive.code());
+    assertTrue(excessive.getMessage().contains("maximum of 10000"));
+  }
+
+  @Test void categoryRankingUsesPurchaseEvents() throws Exception {
+    try (RootAllocator allocator = new RootAllocator(); Table customers = users(allocator);
+        Table purchases = orders(allocator, true, true); Table products = users(allocator)) {
+      Schema schema = Schema.fromData(Map.of("customers", customers, "purchases", purchases, "products", products))
+          .withPrimaryKey("customers", "user_id").withPrimaryKey("products", "user_id")
+          .withPrimaryKey("purchases", "order_id").withTimeColumn("purchases", "time")
+          .withRelationships(List.of(new Relationship("purchases", "user_id", "customers", "user_id"),
+              new Relationship("purchases", "item_id", "products", "user_id")));
+      LocalDate first = LocalDate.of(2024, 1, 1);
+      Request ranked = PredictiveQuery.parse("PREDICT LIST_DISTINCT(products.group WHERE purchases.price > 13, "
+          + "0, 30, days) RANK TOP 2 FOR EACH customers.user_id").materialize(schema,
+              options(2L, 1L).candidates(List.of("b", "a", "b")).numContextSamples(20)
+                  .anchorTime(first.plusDays(200)).contextAnchorTime(first.plusDays(152)).build());
+      List<Request> parts = ranked.parts().orElseThrow();
+      assertEquals(2, parts.size());
+      for (int part = 0; part < parts.size(); part++) {
+        String category = List.of("b", "a").get(part);
+        Set<Long> reached = new HashSet<>();
+        for (int sale = 153; sale <= 182; sale++) {
+          String bought = (sale % 5) % 2 == 0 ? "a" : "b";
+          if (sale % 17 * 1.25 > 13 && bought.equals(category)) reached.add(sale % 20 + 1L);
+        }
+        Map<String, Object> context = instance(payload(parts.get(part), 0), "context");
+        List<?> columns = (List<?>) context.get("columns");
+        assertEquals(20, rows(context).size());
+        for (List<Object> row : rows(context)) {
+          long customer = ((Number) row.get(columns.indexOf("__kumo_entity_ref_0"))).longValue();
+          assertEquals(reached.contains(customer), row.get(columns.indexOf("TARGET")));
+        }
+      }
+    }
   }
 
   @Test void temporalLinkRankingAndForecastUseTheSharedCore() throws Exception {

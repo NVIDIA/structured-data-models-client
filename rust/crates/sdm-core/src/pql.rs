@@ -48,6 +48,7 @@ use sdm_pql::ast::{self, ConstValue, Kind, NodeRef};
 pub(crate) use sdm_pql::exists;
 use sdm_pql::literal::Literal;
 use sdm_pql::types as t;
+pub(crate) use sdm_pql::validator::problem_type::MAX_TIMEFRAMES;
 
 use crate::profiles::{
     Mode, Profile, QueryFeatures, check_capabilities, check_parsed_capabilities,
@@ -365,6 +366,7 @@ fn resolve_here(
     let joined = joined_definition(&planner).map_err(halted)?;
     let routes = PlannedRoutes {
         planner: &planner,
+        window_on,
         failed: std::cell::RefCell::new(None),
     };
     let resolving = parser::Resolving {
@@ -421,7 +423,7 @@ fn resolve_here(
     }
     // The plan, made before the capabilities are checked, which read the
     // tables its paths pass.
-    let mut references = references(&query);
+    let mut references = references(&query, &routes);
     let mut aggregated = aggregations(&query);
     // A column of a table many of whose rows one entity reaches, in the
     // entity filter, is read as a count of the rows meeting its condition
@@ -482,13 +484,16 @@ fn resolve_here(
     };
     if clocks.iter().any(|c| c.counted != c.table) {
         for clock in clocks.iter().filter(|c| c.counted != c.table) {
-            let home = plan
-                .paths
+            let Some(path) = plan.paths.iter().find(|p| p.start == clock.table) else {
+                continue;
+            };
+            if !sdm_plan::reach_needed(&plan)
                 .iter()
-                .find(|p| p.start == clock.table)
-                .map(|p| p.goal.clone())
-                .unwrap_or_default();
-            let pair = (clock.counted.clone(), home);
+                .any(|p| p.start == path.start && p.goal == path.goal)
+            {
+                planner.inherit_clock_path(path, &clock.counted);
+            }
+            let pair = (clock.counted.clone(), path.goal.clone());
             if !aggregated.contains(&pair) {
                 aggregated.push(pair);
             }
@@ -574,6 +579,7 @@ pub struct ForecastPlan {
     explain: bool,
     /// `FORECAST n TIMEFRAMES`'s n, saturated at `u64::MAX`.
     pub count: u64,
+    pub(crate) has_entity_list: bool,
     aggr: &'static str,
     target: String,
     start: i128,
@@ -637,6 +643,7 @@ fn per_step(validated: &parser::ValidatedQuery) -> Result<Option<ForecastPlan>, 
     Ok(Some(ForecastPlan {
         explain: query.explain,
         count,
+        has_entity_list: query.rfm_entity_ids.is_some(),
         aggr,
         target,
         start,
@@ -653,6 +660,7 @@ fn per_step(validated: &parser::ValidatedQuery) -> Result<Option<ForecastPlan>, 
 /// (`sdm_request::ranking`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RankingPlan {
+    pub(crate) has_entity_list: bool,
     /// The query's own `TOP k`, its digits as written.
     pub top_k: Option<String>,
     /// The final aggregation the ranking is over; none where the target
@@ -707,10 +715,14 @@ fn per_candidate(validated: &parser::ValidatedQuery) -> Option<RankingPlan> {
                 column,
                 condition,
                 window,
-                entity: format!("{} {}", query.for_each, ast::to_string(&query.entity_ast)),
+                entity: query.render_entity(false),
             })
         });
-    Some(RankingPlan { top_k, ranked })
+    Some(RankingPlan {
+        top_k,
+        ranked,
+        has_entity_list: query.rfm_entity_ids.is_some(),
+    })
 }
 
 /// The entity filter's condition as the reference writes it
@@ -1090,6 +1102,22 @@ fn target_clocks(
         };
         let clock = sdm_plan::clock(schema, path, window_on)
             .map_err(|refused| no_clock(&table, refused, wildcard))?;
+        if query.problem_type == Some(ProblemType::Rank)
+            && clock.counted != clock.table
+            && sdm_plan::reach_needed(plan)
+                .iter()
+                .any(|p| p.start == table && p.goal == home)
+        {
+            return Err(PqlDiagnostic {
+                code: parser::codes::VIA_NOT_USABLE.to_owned(),
+                message: format!(
+                    "Multiple relationship paths can supply the events for this ranking of '{table}' for '{home}'. Select the purchase or other event relationship with via."
+                ),
+                severity: Severity::Error,
+                span: None,
+                remedy: None,
+            });
+        }
         if adds && clock.counted != clock.table {
             return Err(PqlDiagnostic {
                 code: parser::codes::TIME_TABLE_HAS_NO_TIME_COLUMN.to_owned(),
@@ -1257,14 +1285,28 @@ fn aggregations(query: &CheckedQuery) -> Vec<(String, String)> {
 /// them, outer first: inside an aggregation's filter, read on the rows it
 /// aggregates; elsewhere, on the entity's row (`data-model-design.md`,
 /// 2.5).
-fn references(query: &CheckedQuery) -> Vec<(String, String, String)> {
-    fn read<'a>(node: &'a PqlNode, home: Option<&'a str>, out: &mut Vec<(String, String, String)>) {
+fn references(query: &CheckedQuery, routes: &dyn parser::Routes) -> Vec<(String, String, String)> {
+    fn read(
+        node: &PqlNode,
+        home: Option<&str>,
+        routes: Option<&dyn parser::Routes>,
+        out: &mut Vec<(String, String, String)>,
+    ) {
         match &node.kind {
-            NodeKind::Aggregation { target, .. } => {
+            NodeKind::Aggregation { target, window, .. } => {
                 if let NodeKind::Filter { target, condition } = &target.kind
                     && let Some(aggregated) = aggregated_table(target)
                 {
-                    read(condition, Some(aggregated), out);
+                    let counted = routes
+                        .zip(home)
+                        .filter(|_| window.is_some())
+                        .and_then(|(routes, home)| routes.window_rows(aggregated, home));
+                    read(
+                        condition,
+                        Some(counted.as_deref().unwrap_or(aggregated)),
+                        None,
+                        out,
+                    );
                 }
             }
             NodeKind::Column { column } => {
@@ -1277,7 +1319,7 @@ fn references(query: &CheckedQuery) -> Vec<(String, String, String)> {
             }
             _ => {
                 for child in children(node) {
-                    read(child, home, out);
+                    read(child, home, routes, out);
                 }
             }
         }
@@ -1291,15 +1333,10 @@ fn references(query: &CheckedQuery) -> Vec<(String, String, String)> {
         _ => None,
     };
     let mut out = Vec::new();
-    for part in [
-        Some(&query.entity),
-        Some(&query.target),
-        query.assuming.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        read(part, entity_table, &mut out);
+    read(&query.entity, entity_table, None, &mut out);
+    read(&query.target, entity_table, Some(routes), &mut out);
+    if let Some(assuming) = &query.assuming {
+        read(assuming, entity_table, None, &mut out);
     }
     out
 }
@@ -1412,6 +1449,7 @@ fn named_link(named: &parser::validator::links::NamedLink) -> Result<NamedLink, 
 /// error the run ends with.
 struct PlannedRoutes<'p> {
     planner: &'p sdm_plan::Planner,
+    window_on: Option<&'p str>,
     failed: std::cell::RefCell<Option<CoreError>>,
 }
 
@@ -1437,6 +1475,26 @@ impl parser::Routes for PlannedRoutes<'_> {
             Followed::NotFollowed => parser::Followed::NotFollowed,
         };
         (last, followed)
+    }
+
+    fn window_rows(&self, table: &str, entity: &str) -> Option<String> {
+        let (paths, _) = self.planner.routes(table, entity);
+        let path = paths.first()?;
+        path.turn()?;
+        // A tied path still needs reach data; the ranking check reports
+        // it, and no provisional path may pin a filter to the wrong event.
+        if paths
+            .get(1)
+            .is_some_and(|other| other.steps_len() == path.steps_len())
+        {
+            return None;
+        }
+        let clock = sdm_plan::clock(self.planner.graph(), path, self.window_on).ok()?;
+        if clock.counted == table {
+            return None;
+        }
+        self.planner.inherit_clock_path(path, &clock.counted);
+        Some(clock.counted)
     }
 
     fn up_path(&self, start: &str, goal: &str) -> Vec<String> {

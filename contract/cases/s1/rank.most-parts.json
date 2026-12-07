@@ -86,6 +86,6 @@
     "outcome": "success",
     "stage": "materialize"
   },
-  "why": "A ranking over more candidates than MOST_PARTS (200), each candidate asked: how many calls to make is the caller's choice",
+  "why": "A ranking asks each of 201 candidates, above the former 200-step forecast limit",
   "source": "Correctness case rank.most-parts using the shop fixture."
 }

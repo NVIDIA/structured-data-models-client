@@ -728,6 +728,7 @@ warning_codes! {
     ContextConstant = "CONTEXT_CONSTANT",
     OutputsAbsent = "OUTPUTS_ABSENT",
     StepsUnexplained = "STEPS_UNEXPLAINED",
+    ForecastCalls = "FORECAST_CALLS",
     MissingIndices = "MISSING_INDICES",
     ContextBeforeData = "CONTEXT_BEFORE_DATA",
     AnchorAfterData = "ANCHOR_AFTER_DATA",
@@ -1046,6 +1047,7 @@ sentences! {
     RandomSeedNotWhole = "random_seed_not_whole", E::InvalidRequest;
     TopKNotWhole = "top_k_not_whole", E::InvalidRequest;
     TopKOutOfRange = "top_k_out_of_range", E::InvalidRequest;
+    RankedTopKOutOfRange = "ranked_top_k_out_of_range", E::InvalidRequest;
     RowsPerCall = "rows_per_call", E::InvalidRequest;
     ContextTimeLimit = "context_time_limit", E::InvalidRequest;
     MaxPqIterationsNotAWholeNumber = "max_pq_iterations_not_a_whole_number", E::InvalidRequest;
@@ -1116,6 +1118,7 @@ sentences! {
     FrameTaskReferences = "frame_task_references", E::InvalidRequest;
     FrameKeyMissingParts = "frame_key_missing_parts", E::InvalidRequest;
     FrameNoValidRows = "frame_no_valid_rows", E::InvalidRequest;
+    SampledContextChanged = "sampled_context_changed", E::InvalidRequest;
     NotInTable = "not_in_table", E::InvalidRequest;
     Unresolved = "unresolved", E::InvalidRequest;
     AnchorNotATime = "anchor_not_a_time", E::InvalidRequest;
@@ -1165,6 +1168,7 @@ sentences! {
     IndicesNoneListed = "indices_none_listed", E::InvalidRequest;
     IndicesOutsideList = "indices_outside_list", W::FilterChoseExamples;
     AnchorTooLateSeveral = "anchor_too_late_several", E::InvalidRequest;
+    ForecastCalls = "forecast_calls", W::ForecastCalls;
     ForecastTopK = "forecast_top_k", E::InvalidRequest, rule "forecast_top_k";
     NotYetMaterialize = "not_yet_materialize", E::UnsupportedRequest;
     MissingIndexTable = "missing_index_table", W::MissingIndices;

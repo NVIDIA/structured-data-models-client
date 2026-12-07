@@ -88,14 +88,19 @@ class DatePredictionIdsTest {
       }
       schema = schema.withPrimaryKey("snapshots", "at").withTimeColumn("snapshots", "at")
           .withStype("snapshots", "amount", "numerical");
-      Request request = PredictiveQuery.parse("PREDICT snapshots.amount FOR EACH snapshots.at")
+      String entity = kind.equals("date")
+          ? "snapshots.at IN ('2024-03-13', '2024-03-14')"
+          : "EACH snapshots.at";
+      Request request = PredictiveQuery.parse("PREDICT snapshots.amount FOR " + entity)
           .materialize(schema, MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL)
               .indices(picked).anchorTime(LocalDate.of(2024, 5, 1)).numContextSamples(8).build());
-      assertEquals(3, request.predictRows());
+      List<Object> expectedKeys = kind.equals("date") ? List.of(keys.get(12)) : picked;
+      assertEquals(expectedKeys.size(), request.predictRows());
       var result = client.predict(request, SdmClient.KUMO_RELATIONAL);
       var items = result.items().stream().sorted(Comparator.comparingLong(PredictionItem::rowIndex)).toList();
-      for (int i = 0; i < picked.size(); i++) {
-        Object expected = picked.get(i) instanceof OffsetDateTime offset ? offset.toZonedDateTime() : picked.get(i);
+      for (int i = 0; i < expectedKeys.size(); i++) {
+        Object key = expectedKeys.get(i);
+        Object expected = key instanceof OffsetDateTime offset ? offset.toZonedDateTime() : key;
         assertEquals(expected, items.get(i).id());
         assertEquals(5.0 + i, items.get(i).prediction());
       }

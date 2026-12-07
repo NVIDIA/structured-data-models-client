@@ -1399,9 +1399,9 @@ pub struct Materialize {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
     /// The most steps a forecast is asked as, one call each, which the host
-    /// lets its caller set (the client's `decompose.MOST_PARTS`); 200 where
-    /// it names none. A forecast of more is refused, `INVALID_REQUEST`, rule
-    /// `too_many_parts`.
+    /// lets its caller lower (the client's `decompose.MOST_PARTS`). The
+    /// PQL maximum applies when absent. A forecast above the caller's limit
+    /// is refused, `INVALID_REQUEST`, rule `too_many_parts`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub most_parts: Option<u32>,
     /// The sampler state the materializer's last run left, which the host

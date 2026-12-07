@@ -588,10 +588,11 @@
         "bases": [],
         "kind": "class",
         "public_attributes": [
-          "tables"
+          "tables",
+          "unavailable_tables"
         ],
         "public_methods": {},
-        "signature": "(status: Literal['available', 'unavailable', 'not_applicable'], tables: tuple[sdm_client.sanitization.TableSanitizationReport, ...] = ()) -> None"
+        "signature": "(status: Literal['available', 'unavailable', 'not_applicable'], tables: tuple[sdm_client.sanitization.TableSanitizationReport, ...] = (), unavailable_tables: tuple[str, ...] = ()) -> None"
       },
       "Schema": {
         "bases": [],

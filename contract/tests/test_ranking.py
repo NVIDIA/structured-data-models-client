@@ -46,7 +46,7 @@ CASES = {
     'rank.candidates-empty': 'no candidate to rank, refused',
     'rank.candidates-not-a-ranking': 'candidates beside a query that '
     'ranks nothing, refused',
-    'rank.most-parts': 'more candidates than MOST_PARTS, each asked; the '
+    'rank.most-parts': 'more candidates than the former 200-step forecast limit, each asked; the '
     'reference refused them, a cost guard with no answer missing (DEPARTED)',
     'rank.batched': 'the batched-ranking refusal (more entities than '
     'one call scores)',
@@ -59,7 +59,7 @@ CASES = {
     'rank.entities-by-candidates.at': 'the same at exactly 100,000 '
     '(500 by 200), not refused by that ceiling',
     'forecast.top-k': "the forecast's top_k refusal in the core",
-    'forecast.most-parts': "the forecast's MOST_PARTS refusal in the core",
+    'forecast.most-parts': "the forecast's PQL horizon refusal",
 }
 CASE_IDS = tuple(CASES)
 #: The cases this client departs from the reference on, on purpose: it sets
@@ -170,7 +170,9 @@ def test_the_cases_are_the_design_rows() -> None:
     ]
     assert any(top != [0, 1] for top in by_rule), by_rule
     assert spec_of('forecast.top-k')['top_k'] == 2
-    assert 'FORECAST 201 ' in cases()['forecast.most-parts'][0]['input']['pql']
+    assert (
+        'FORECAST 10001 ' in cases()['forecast.most-parts'][0]['input']['pql']
+    )
     # The candidates 9 and 8 name no item, so no user buys them: a context
     # of one class; 0, 1 and 2 are bought.
     connection = _built(cases()['rank.top-k'][0])
@@ -234,7 +236,7 @@ REFUSED_FOR = {
     'rank.entities-by-candidates.over': 'The primary keys [8, 9,',
     'rank.entities-by-candidates.at': 'The primary keys [8, 9,',
     'forecast.top-k': 'a forecast ranks nothing',
-    'forecast.most-parts': '201 forecast steps means 201 calls',
+    'forecast.most-parts': 'FORECAST 10001 TIMEFRAMES exceeds the maximum of 10000',
 }
 
 
@@ -391,6 +393,10 @@ def test_current_client_decomposes_rankings_and_refuses_invalid_arguments(
             for each in line['core']['inputs']
             if each.get('op') == 'materialize'
         ]
+        if case['id'] == 'forecast.most-parts':
+            assert 'validate_query' in ran
+            assert not asked
+            return
         assert len(asked) == 1, (
             f'{case_key}: the core was asked {len(asked)} materialize '
             'operations, where it is asked the question once and splits it'

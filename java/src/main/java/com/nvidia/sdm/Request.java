@@ -120,6 +120,10 @@ public final class Request {
 
   Request(Schema schema, com.nvidia.sdm.internal.MaterializedRequest materialized, String query,
       Results.RequestFacts facts, List<String> inferenceAsked) {
+    if (schema.source() != null) {
+      sanitizationReport = new SanitizationReport("unavailable", List.of(),
+          schema.tables().stream().map(Table::name).toList());
+    }
     this.schema = schema; this.materialized = materialized; this.payloads = materialized.payloads();
     this.query = query; this.facts = facts; this.inferenceAsked = List.copyOf(inferenceAsked);
   }

@@ -1121,7 +1121,12 @@ impl Built {
     /// The refusal of entities to predict for that are no value of the
     /// table: `absent`, each as the caller gave it, and the present values
     /// that differ from one only by case or surrounding spaces.
-    pub(super) fn absent(&self, indices: &ArrayRef) -> Result<(), CoreError> {
+    pub(super) fn absent(
+        &self,
+        indices: &ArrayRef,
+        originals: &ArrayRef,
+        field: &str,
+    ) -> Result<(), CoreError> {
         let rows = self
             .converter
             .convert_columns(&[fallback::compared(indices)])
@@ -1132,56 +1137,81 @@ impl Built {
         if missing.is_empty() {
             return Ok(());
         }
+        let mut keys = Vec::new();
+        for &at in &missing {
+            let value = sdm_engine::keys::named(originals.as_ref(), at);
+            if !keys.contains(&value) {
+                keys.push(value);
+            }
+        }
+        let fold = |text: &str| text.trim().to_lowercase();
+        let key = named(&self.rows, &self.table.key)?;
+        let mut near = Vec::new();
+        if matches!(
+            key.data_type(),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        ) {
+            let wanted: BTreeSet<_> = missing
+                .iter()
+                .filter_map(|&at| match keys::named(indices.as_ref(), at) {
+                    Scalar::Utf8(text) => Some(fold(&text)),
+                    _ => None,
+                })
+                .collect();
+            for at in 0..key.len() {
+                if let Scalar::Utf8(value) = keys::named(key.as_ref(), at)
+                    && wanted.contains(&fold(&value))
+                {
+                    near.push(Scalar::Utf8(format!("'{value}'")));
+                }
+            }
+        }
+        Err(self.absent_error(field, keys, near))
+    }
+
+    pub(super) fn absent_error(
+        &self,
+        field: &str,
+        keys: Vec<Scalar>,
+        near: Vec<Scalar>,
+    ) -> CoreError {
         let column = self
             .table
             .entity
             .as_ref()
             .map(dotted)
             .unwrap_or_else(|| self.table.name.clone());
-        let mut keys = Vec::new();
-        for &at in &missing {
-            let value = sdm_engine::keys::named(indices.as_ref(), at);
-            if !keys.contains(&value) {
-                keys.push(value);
-            }
-        }
-        let fold = |text: &str| text.trim().to_lowercase();
-        let wanted: BTreeSet<String> = keys
-            .iter()
-            .filter_map(|k| match k {
-                Scalar::Utf8(text) => Some(fold(text)),
-                _ => None,
-            })
-            .collect();
-        let key = named(&self.rows, &self.table.key)?;
-        let mut near = Vec::new();
-        if let Some(present) = key.as_string_opt::<i32>() {
-            for value in present.iter().flatten() {
-                // Quoted here, so every host shows the value's text alike,
-                // spaces and all.
-                if wanted.contains(&fold(value)) {
-                    near.push(Scalar::Utf8(format!("'{value}'")));
-                }
-            }
-        }
         let refused = if near.is_empty() {
             invalid(
                 Sentence::ValuesAbsent,
                 "an entity to predict for is no value of the column",
-                "indices",
+                field,
             )
         } else {
             invalid(
                 Sentence::ValuesAbsentNear,
                 "an entity to predict for is no value of the column",
-                "indices",
+                field,
             )
+            .with_field("near_shown", keys::shown_keys(&near))
+            .with_field("near_more", keys::more_keys(&near))
             .with_field("near", Detail::List(near))
         };
-        Err(refused
+        refused
             .with_field("reason", Detail::text("not_in_table"))
+            .with_field(
+                "table",
+                Detail::text(
+                    self.table
+                        .entity
+                        .as_ref()
+                        .map_or(&self.table.name, |c| &c.table),
+                ),
+            )
             .with_field("column", Detail::text(column))
-            .with_field("keys", Detail::List(keys)))
+            .with_field("shown", keys::shown_keys(&keys))
+            .with_field("more", keys::more_keys(&keys))
+            .with_field("keys", Detail::List(keys))
     }
 
     /// The warnings of the table: a column read as it is now, the rows

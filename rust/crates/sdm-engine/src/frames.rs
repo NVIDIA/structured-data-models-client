@@ -104,6 +104,7 @@ struct Table {
     valid: Vec<usize>,
     index: BTreeMap<Key, usize>,
     repeated: BTreeSet<usize>,
+    missing_time: BTreeSet<Key>,
     /// Original instants in nanoseconds; cuts use their floor seconds.
     time: Option<Vec<Option<i64>>>,
     bounds: Option<(Option<i64>, Option<i64>)>,
@@ -408,6 +409,7 @@ impl Snapshot {
             let mut duplicate_keys = 0;
             let mut repeated = BTreeSet::new();
             let mut null_times = 0;
+            let mut missing_time = BTreeSet::new();
             let mut has_time = |row: usize| {
                 if time.as_ref().is_some_and(|values| values[row].is_none()) {
                     null_times += 1;
@@ -440,6 +442,7 @@ impl Snapshot {
                         }
                         None
                     } else if !has_time(row) {
+                        missing_time.insert(key);
                         None
                     } else {
                         index.insert(key, row);
@@ -454,6 +457,23 @@ impl Snapshot {
                     "a frame has no valid primary-key rows",
                 )
                 .with_field("table", Detail::text(&table.name))
+                .with_field(
+                    "input_rows",
+                    Detail::Scalar(Scalar::UInt64(rows.num_rows() as u64)),
+                )
+                .with_field("output_rows", Detail::Scalar(Scalar::UInt64(0)))
+                .with_field(
+                    "null_primary_key_rows",
+                    Detail::Scalar(Scalar::UInt64(null_keys as u64)),
+                )
+                .with_field(
+                    "duplicate_primary_key_rows",
+                    Detail::Scalar(Scalar::UInt64(duplicate_keys as u64)),
+                )
+                .with_field(
+                    "null_time_rows",
+                    Detail::Scalar(Scalar::UInt64(null_times as u64)),
+                )
                 .with_field(
                     "requirements",
                     Detail::text(if time.is_some() {
@@ -481,6 +501,7 @@ impl Snapshot {
                     valid,
                     index,
                     repeated,
+                    missing_time,
                     time,
                     bounds,
                     key_encoding,
@@ -856,13 +877,28 @@ impl Snapshot {
         table: &str,
         columns: &[(&ArrayRef, Option<StringEncoding>)],
     ) -> Result<Vec<usize>, CoreError> {
+        let mut missing = crate::keys::MissingEntities::default();
+        let rows = self.resolve_rows(table, columns, |column, at, time| {
+            missing.record(column, at, time);
+            Ok(())
+        })?;
+        match missing.error(table, "indices", || self.dropped_summary()) {
+            Some(error) => Err(error),
+            None => Ok(rows),
+        }
+    }
+
+    fn resolve_rows(
+        &self,
+        table: &str,
+        columns: &[(&ArrayRef, Option<StringEncoding>)],
+        mut absent: impl FnMut(&ArrayRef, usize, bool) -> Result<(), CoreError>,
+    ) -> Result<Vec<usize>, CoreError> {
         let named_table = self
             .tables
             .get(table)
             .ok_or_else(|| invalid("unknown entity table"))?;
         let mut found = Vec::new();
-        // The keys no row holds, in the order given, as the caller gave them.
-        let mut absent = Vec::new();
         for (column, encoding) in columns {
             let encoding = encoding.or_else(|| {
                 (named_table.key_encoding.is_some()
@@ -875,42 +911,44 @@ impl Snapshot {
                     .as_ref()
                     .and_then(|key| named_table.index.get(key))
                     .copied();
-                if row.is_none() {
-                    absent.push(crate::keys::named(column.as_ref(), at));
+                if let Some(row) = row {
+                    found.push(row);
+                } else {
+                    absent(
+                        column,
+                        at,
+                        key.as_ref()
+                            .is_some_and(|k| named_table.missing_time.contains(k)),
+                    )?;
                 }
-                found.push(row);
             }
         }
-        let missing = absent.len();
-        if missing > 0 && self.dropped_summary().is_none() {
-            // No row was dropped as unusable, so the keys are not in the
-            // table: said as a source's lookup says it.
-            return Err(CoreError::new(
-                Sentence::NotInTable,
-                "an entity to predict for is not in the entity table",
-            )
-            .with_field("field", Detail::text("indices"))
-            .with_field("reason", Detail::text("not_in_table"))
-            .with_field("table", Detail::text(table))
-            .with_field("keys", Detail::List(absent)));
+        Ok(found)
+    }
+
+    pub fn requested_rows(
+        &self,
+        table: &str,
+        keys: &ArrayRef,
+        mut absent: impl FnMut(usize, bool) -> Result<(), CoreError>,
+    ) -> Result<Vec<usize>, CoreError> {
+        self.resolve_rows(table, &[(keys, None)], |_, at, time| absent(at, time))
+    }
+
+    /// Resolve task IDs while the caller still holds their original, pre-cast
+    /// identities. A batch with missing rows cannot be used for scoring.
+    pub fn lookup_requested(
+        &self,
+        table: &str,
+        keys: &ArrayRef,
+        columns: &[String],
+        absent: impl FnMut(usize, bool) -> Result<(), CoreError>,
+    ) -> Result<Option<RecordBatch>, CoreError> {
+        let rows = self.requested_rows(table, keys, absent)?;
+        if rows.len() != keys.len() {
+            return Ok(None);
         }
-        if missing > 0 {
-            return Err(CoreError::new(
-                Sentence::FrameTaskReferences,
-                "task entity references are unresolved after graph sanitization",
-            )
-            .with_field("table", Detail::text(table))
-            .with_field("rows", Detail::Scalar(Scalar::UInt64(missing as u64)))
-            .with_field(
-                "detail",
-                Detail::text(
-                    self.dropped_summary()
-                        .map(|summary| format!(" {summary}"))
-                        .unwrap_or_default(),
-                ),
-            ));
-        }
-        Ok(found.into_iter().flatten().collect())
+        self.lookup_rows(table, &rows, columns).map(Some)
     }
 
     /// The existing materializer's example lookup shape, without a provider.
@@ -921,7 +959,16 @@ impl Snapshot {
         columns: &[String],
     ) -> Result<RecordBatch, CoreError> {
         let rows = self.entity_rows(table, keys)?;
-        let selected = take(&self.tables[table].rows, &rows, columns)?;
+        self.lookup_rows(table, &rows, columns)
+    }
+
+    fn lookup_rows(
+        &self,
+        table: &str,
+        rows: &[usize],
+        columns: &[String],
+    ) -> Result<RecordBatch, CoreError> {
+        let selected = take(&self.tables[table].rows, rows, columns)?;
         let mut fields = selected
             .schema()
             .fields()

@@ -98,7 +98,74 @@ class ARefusalNamesTheCallersValuesTest {
     return assertThrows(StructuredDataException.class, () -> PredictiveQuery
         .parse("PREDICT COUNT(o.*, 0, 30, days) FOR EACH c.cid")
         .materialize(schema, MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL)
-            .indices(List.of(10L, 99L, 98L)).anchorTime(ANCHOR).build())).getMessage();
+            .indices(List.of(10L, 99L, 98L)).rowsPerCall(1).anchorTime(ANCHOR).build())).getMessage();
+  }
+
+  @Test void allNullScoringAndContextIdsKeepBothEntries() {
+    Schema schema = frames();
+    var query = PredictiveQuery.parse("PREDICT COUNT(o.*, 0, 30, days) FOR EACH c.cid");
+    var absent = Arrays.asList(null, null);
+    var builder = MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL).anchorTime(ANCHOR);
+    var scores = assertThrows(StructuredDataException.class,
+        () -> query.materialize(schema, builder.indices(absent).build()));
+    assertEquals("INVALID_REQUEST", scores.code());
+    assertEquals("indices", scores.details().get("field"));
+    assertEquals("c", scores.details().get("table"));
+    assertEquals(List.of(0L, 1L), scores.details().get("positions"));
+
+    var context = assertThrows(StructuredDataException.class,
+        () -> query.materialize(schema, builder.indices(10L).contextIndices(absent).build()));
+    assertEquals("INVALID_REQUEST", context.code());
+    assertEquals("context_indices", context.details().get("field"));
+    assertEquals("c", context.details().get("table"));
+    assertEquals(absent, context.details().get("keys"));
+  }
+
+  @Test void sourcePreparationReportsNameTheUncheckedTables() throws Exception {
+    try (Connection connection = DriverManager.getConnection("jdbc:duckdb:");
+        RootAllocator allocator = new RootAllocator()) {
+      Schema sql = database(connection);
+      try (Table c = Readers.readTable(connection, "c", allocator);
+          Table o = Readers.readTable(connection, "o", allocator);
+          var partial = new GeneratedCasesTest.TablesSource(Map.of("c", c, "o", o), true)) {
+        var custom = Schema.fromSource(partial, FromSourceOptions.builder()
+            .primaryKey("c", "cid").primaryKey("o", "oid").timeColumn("o", "at")
+            .relationships(List.of(new Relationship("o", "cid", "c", "cid"))).build());
+        for (Schema schema : List.of(sql, custom)) {
+          var query = PredictiveQuery.parse("PREDICT COUNT(o.*, 0, 30, days) FOR EACH c.cid");
+          Request request = query.materialize(schema, MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL)
+              .indices(11L, 10L).rowsPerCall(1).anchorTime(ANCHOR).build());
+          var scoring = new ArrayList<Long>();
+          for (String payload : request.payloads()) {
+            var root = CompleteContextWindowsTest.cast(com.nvidia.sdm.internal.Json.read(
+                payload.getBytes(StandardCharsets.UTF_8)));
+            var split = CompleteContextWindowsTest.cast(root.get("predict"));
+            var rows = PerValueEntitiesTest.rows(CompleteContextWindowsTest.cast(split.get("instance_table")));
+            assertEquals(1, rows.size());
+            scoring.add(((Number) rows.get(0).get("__kumo_entity_ref_0")).longValue());
+          }
+          assertEquals(List.of(11L, 10L), scoring);
+          var report = request.sanitizationReport();
+          assertEquals("unavailable", report.status());
+          assertEquals(List.of(), report.tables());
+          assertEquals(Set.of("c", "o"), Set.copyOf(report.unavailableTables()));
+          assertEquals(report, SanitizationReport.restored(report.saved()));
+          assertTrue(refusal(schema).contains("[99, 98]"));
+        }
+      }
+    }
+  }
+
+  @Test void unavailableTableNamesAreImmutableAndLegacyReportsRestore() throws Exception {
+    var names = new ArrayList<>(List.of("c"));
+    var report = new SanitizationReport("unavailable", List.of(), names);
+    names.clear();
+    assertEquals(List.of("c"), report.unavailableTables());
+    assertThrows(UnsupportedOperationException.class, () -> report.unavailableTables().clear());
+    assertEquals(new SanitizationReport("unavailable", List.of()),
+        SanitizationReport.restored(Map.of("status", "unavailable", "tables", List.of())));
+    assertThrows(IllegalArgumentException.class,
+        () -> new SanitizationReport("not_applicable", List.of(), List.of("c")));
   }
 
   @Test void indicesNamingNoRowAreRefusedAlikeOnFramesAndADatabase() throws Exception {
@@ -108,6 +175,7 @@ class ARefusalNamesTheCallersValuesTest {
       assertEquals(onDatabase, onFrames);
       assertTrue(onFrames.contains("99") && onFrames.contains("98"), onFrames);
       assertFalse(onFrames.contains("sanitization"), onFrames);
+      assertTrue(onFrames.toLowerCase(Locale.ROOT).contains("remove"), onFrames);
     }
   }
 }

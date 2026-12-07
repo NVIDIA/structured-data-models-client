@@ -25,21 +25,32 @@
 use jiff::fmt::strtime;
 
 use super::text_shapes::{Lead, Shape, Zone, shape};
-use super::{Civil, Instant};
+use super::{Civil, Instant, Zones};
 
 /// Parse a caller-declared calendar pattern, preserving an explicit UTC offset.
-pub fn formatted(value: &str, format: &str) -> Option<i64> {
+pub fn formatted(value: &str, format: &str, zones: &dyn Zones) -> Option<i64> {
     let parsed = strtime::parse(format, value.trim()).ok()?;
     if let Some(zone) = parsed.iana_time_zone() {
-        let stamp = if parsed.offset().is_some() || parsed.timestamp().is_some() {
-            parsed.to_zoned().ok()?.timestamp()
+        let zone = zones.zone(zone).ok()?;
+        let stamp = if let Some(stamp) = parsed.timestamp() {
+            if parsed
+                .offset()
+                .is_some_and(|offset| offset != zone.to_offset(stamp))
+            {
+                return None;
+            }
+            stamp
         } else {
-            jiff::tz::db()
-                .get(zone)
-                .ok()?
-                .to_ambiguous_timestamp(parsed.to_datetime().ok()?)
-                .unambiguous()
-                .ok()?
+            let local = parsed.to_datetime().ok()?;
+            match parsed.offset() {
+                Some(offset) => jiff::tz::OffsetConflict::Reject
+                    .resolve(local, offset, zone)
+                    .ok()?
+                    .unambiguous()
+                    .ok()?
+                    .timestamp(),
+                None => zone.to_ambiguous_timestamp(local).unambiguous().ok()?,
+            }
         };
         return i64::try_from(stamp.as_nanosecond()).ok();
     }
@@ -635,6 +646,47 @@ fn unread(unread: Unread) -> sdm_schema::infer::TextUnread {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declared_pattern_resolves_named_zones_with_host_rules() {
+        use crate::time::{UnknownZone, Zones};
+        use jiff::tz::TimeZone;
+
+        struct TestZones;
+        impl Zones for TestZones {
+            fn zone(&self, name: &str) -> Result<TimeZone, UnknownZone> {
+                match name {
+                    "Host/Eastern" => {
+                        TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").map_err(|_| UnknownZone)
+                    }
+                    _ => Err(UnknownZone),
+                }
+            }
+        }
+        let parse = |value, format| formatted(value, format, &TestZones);
+        let clock = "%F %T%.f %Q";
+        let with_offset = "%F %T%.f %z %Q";
+        assert_eq!(
+            parse("1970-01-01 00:00:00.123456789 Host/Eastern", clock),
+            Some(18_000_123_456_789)
+        );
+        assert_eq!(parse("1970-01-01 00:00:00 America/New_York", clock), None);
+        assert_eq!(parse("2024-03-10 02:30:00 Host/Eastern", clock), None);
+        assert_eq!(parse("2024-11-03 01:30:00 Host/Eastern", clock), None);
+        assert_eq!(
+            parse(
+                "2024-11-03 01:30:00.000000001 -0500 Host/Eastern",
+                with_offset
+            ),
+            Some(1_730_615_400_000_000_001)
+        );
+        assert_eq!(
+            parse("2024-07-01 00:00:00 -0500 Host/Eastern", with_offset),
+            None
+        );
+        assert_eq!(parse("0 -0500 Host/Eastern", "%s %z %Q"), Some(0));
+        assert_eq!(parse("0 +0000 Host/Eastern", "%s %z %Q"), None);
+    }
 
     #[test]
     fn streamed_context_keeps_whole_column_date_and_zone_decisions() {

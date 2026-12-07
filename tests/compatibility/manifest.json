@@ -5390,19 +5390,27 @@
           "packages/structured-data-models-client/tests/test_frame_materialize_core.py::test_sanitization_report_is_durable_and_includes_clean_tables",
           "packages/structured-data-models-client/tests/test_frame_materialize_core.py::test_sanitization_exclusive_drop_precedence_and_no_key_table",
           "packages/structured-data-models-client/tests/test_frame_sessions_core.py::test_sanitization_report_survives_prediction_and_close",
-          "packages/structured-data-models-client/tests/test_frame_materialize_core.py::test_decomposed_requests_retain_sanitization_report"
+          "packages/structured-data-models-client/tests/test_frame_materialize_core.py::test_decomposed_requests_retain_sanitization_report",
+          "packages/structured-data-models-client/tests/test_missing_score_ids.py::test_unavailable_table_names_are_immutable_and_legacy_construction_still_works",
+          "packages/structured-data-models-client/tests/test_missing_score_ids.py::test_sampled_sources_name_tables_without_whole_table_counts"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/RelationalTest.java#sanitizationReportSurvivesRequestPersistence",
           "java/src/test/java/com/nvidia/sdm/RelationalTest.java#sanitizationCountsDuplicateBeforeNullTime",
           "java/src/test/java/com/nvidia/sdm/RelationalTest.java#failedDeleteCanRetryAndClientCloseAttemptsEverySession",
-          "java/src/test/java/com/nvidia/sdm/RelationalTest.java#decomposedRequestsRetainSanitizationReport"
+          "java/src/test/java/com/nvidia/sdm/RelationalTest.java#decomposedRequestsRetainSanitizationReport",
+          "java/src/test/java/com/nvidia/sdm/ARefusalNamesTheCallersValuesTest.java#unavailableTableNamesAreImmutableAndLegacyReportsRestore",
+          "java/src/test/java/com/nvidia/sdm/ARefusalNamesTheCallersValuesTest.java#sourcePreparationReportsNameTheUncheckedTables"
         ]
       },
       "gate": "local",
       "ownership": {
         "paths": [
-          "rust/crates/sdm-core/src/direct.rs"
+          "rust/crates/sdm-core/src/direct.rs",
+          "packages/structured-data-models-client/src/sdm_client/sanitization.py",
+          "packages/structured-data-models-client/src/sdm_client/materializers/relational.py",
+          "java/src/main/java/com/nvidia/sdm/SanitizationReport.java",
+          "java/src/main/java/com/nvidia/sdm/Request.java"
         ],
         "operations": [
           "prepare_direct"
@@ -6275,7 +6283,7 @@
       }
     }
   ],
-  "public_api_snapshot_sha256": "d0ba7180e5653724a7923078a80de301ba603de6f9ce8dd424f6b155a0fcb450",
+  "public_api_snapshot_sha256": "2c8b277860d07a7b3209eda71d36f4631a14459698c345d0d2d0ce9574da44fe",
   "api_inventory": {
     "python": {
       "sdm_api.Endpoint": {
@@ -7400,6 +7408,14 @@
           {
             "test": "packages/structured-data-models-client/tests/test_frame_materialize_core.py::test_sanitization_report_is_durable_and_includes_clean_tables",
             "behavior": "Public report access retains exact input/output and dropped-row counters, frozen values and persistence."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_missing_score_ids.py::test_unavailable_table_names_are_immutable_and_legacy_construction_still_works",
+            "behavior": "Default-empty unavailable table names preserve legacy construction and immutable values."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_missing_score_ids.py::test_sampled_sources_name_tables_without_whole_table_counts",
+            "behavior": "SQL and custom Source reports name original tables without fabricated counts or added scans, and survive saved requests."
           }
         ]
       },
@@ -9793,6 +9809,19 @@
             "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
           }
         ]
+      },
+      "sdm_client.SanitizationReport.unavailable_tables": {
+        "capability": "sanitization-reports",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_missing_score_ids.py::test_unavailable_table_names_are_immutable_and_legacy_construction_still_works",
+            "behavior": "Default-empty unavailable table names preserve legacy construction and immutable values."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_missing_score_ids.py::test_sampled_sources_name_tables_without_whole_table_counts",
+            "behavior": "SQL and custom Source reports name original tables without fabricated counts or added scans, and survive saved requests."
+          }
+        ]
       }
     },
     "java": {
@@ -11585,7 +11614,17 @@
         "capability": "sanitization-reports"
       },
       "com.nvidia.sdm.SanitizationReport#public com.nvidia.sdm.SanitizationReport(java.lang.String, java.util.List<com.nvidia.sdm.TableSanitizationReport>);": {
-        "capability": "sanitization-reports"
+        "capability": "sanitization-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/ARefusalNamesTheCallersValuesTest.java#unavailableTableNamesAreImmutableAndLegacyReportsRestore",
+            "behavior": "Unavailable table names are immutable and the legacy constructor and persisted reports retain empty defaults."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/ARefusalNamesTheCallersValuesTest.java#sourcePreparationReportsNameTheUncheckedTables",
+            "behavior": "SQL and custom Source requests retain original unavailable table names across persistence and decomposition."
+          }
+        ]
       },
       "com.nvidia.sdm.SanitizationReport#public final boolean equals(java.lang.Object);": {
         "capability": "sanitization-reports"
@@ -12067,6 +12106,32 @@
       },
       "com.nvidia.sdm.TimeSeriesOptions$Builder#public com.nvidia.sdm.TimeSeriesOptions$Builder timestampsColumn(java.lang.String);": {
         "capability": "timeseries-preparation"
+      },
+      "com.nvidia.sdm.SanitizationReport#public com.nvidia.sdm.SanitizationReport(java.lang.String, java.util.List<com.nvidia.sdm.TableSanitizationReport>, java.util.List<java.lang.String>);": {
+        "capability": "sanitization-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/ARefusalNamesTheCallersValuesTest.java#unavailableTableNamesAreImmutableAndLegacyReportsRestore",
+            "behavior": "Unavailable table names are immutable and the legacy constructor and persisted reports retain empty defaults."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/ARefusalNamesTheCallersValuesTest.java#sourcePreparationReportsNameTheUncheckedTables",
+            "behavior": "SQL and custom Source requests retain original unavailable table names across persistence and decomposition."
+          }
+        ]
+      },
+      "com.nvidia.sdm.SanitizationReport#public java.util.List<java.lang.String> unavailableTables();": {
+        "capability": "sanitization-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/ARefusalNamesTheCallersValuesTest.java#unavailableTableNamesAreImmutableAndLegacyReportsRestore",
+            "behavior": "Unavailable table names are immutable and the legacy constructor and persisted reports retain empty defaults."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/ARefusalNamesTheCallersValuesTest.java#sourcePreparationReportsNameTheUncheckedTables",
+            "behavior": "SQL and custom Source requests retain original unavailable table names across persistence and decomposition."
+          }
+        ]
       }
     }
   },
@@ -12894,6 +12959,36 @@
       "record": "api_inventory/python/sdm_client.provider.TimeReading.YYYYMMDD",
       "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
       "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_contracts/sanitization-reports",
+      "reason": "Source reports identify original tables whose whole-table counts are unavailable, without extra scans. Legacy construction and saved reports retain their defaults."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/python/sdm_client.SanitizationReport",
+      "reason": "Add default-empty unavailable_tables while preserving existing positional arguments, immutable report values and legacy saved-request defaults."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/python/sdm_client.SanitizationReport.unavailable_tables",
+      "reason": "Add default-empty unavailable_tables while preserving existing positional arguments, immutable report values and legacy saved-request defaults."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.SanitizationReport#public com.nvidia.sdm.SanitizationReport(java.lang.String, java.util.List<com.nvidia.sdm.TableSanitizationReport>, java.util.List<java.lang.String>);",
+      "reason": "Expose unavailable table names with a new record component and constructor while preserving the existing two-argument constructor and legacy saved reports."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.SanitizationReport#public java.util.List<java.lang.String> unavailableTables();",
+      "reason": "Expose unavailable table names with a new record component and constructor while preserving the existing two-argument constructor and legacy saved reports."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.SanitizationReport#public com.nvidia.sdm.SanitizationReport(java.lang.String, java.util.List<com.nvidia.sdm.TableSanitizationReport>);",
+      "reason": "Expose unavailable table names with a new record component and constructor while preserving the existing two-argument constructor and legacy saved reports."
     }
   ],
   "capabilities": [

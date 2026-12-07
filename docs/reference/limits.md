@@ -31,8 +31,9 @@ The client checks these:
 
 | Check | Value |
 |---|---|
-| calls a forecast makes (`sdm_client.decompose.MOST_PARTS`) | 200, one per step; a ranking makes one per candidate, however many |
-| `top_k` | at most 20 |
+| forecast horizon | 1–10,000 steps, one call per step. Python callers can lower `sdm_client.decompose.MOST_PARTS` to cap the number of calls. |
+| model-managed `top_k` | 1–20 |
+| client-ranked `RANK TOP k` | up to the number of scored candidates, with one part per distinct supplied candidate |
 | a response body | at most 64 MiB |
 | a call through Databricks model serving | 16 MB on the wrapped envelope, the gateway's own limit, checked before sending |
 
@@ -41,8 +42,8 @@ The answers already paid for are carried on the error as `details['answered']`, 
 A forecast keeps its answered steps the same way, under `details['answered']`, numbered by step, with how many under `details['parts_answered']`.
 A ranking keeps only the count, because an order over some of its candidates is a different answer.
 
-**A question asked in parts is not batched.** A ranking is asked as one call per candidate and a forecast as one per step; `MOST_PARTS` counts a forecast's calls.
-More entities than one call scores is refused for both, before anything is gathered.
+Each forecast step or ranking candidate must fit in one call. With a PQL entity list such as `FOR users.user_id IN (1, 2)`, only rows retained from `indices` by that list count toward `rows_per_call`. Each retained occurrence counts, including repeated IDs.
+A ranking accepts supplied candidates from a foreign key, an event channel or a related product category reached through the dated events.
 
 ## Aggregation windows open after the anchor and close on their last day
 

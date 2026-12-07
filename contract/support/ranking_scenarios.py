@@ -931,7 +931,7 @@ CONTROLS = {
     'rank.entities-by-candidates.at': {'set': {'indices': list(range(8))}},
     'forecast.top-k': {'set': {'top_k': None}},
     'forecast.most-parts': {
-        'query': ['FORECAST 201 TIMEFRAMES', 'FORECAST 2 TIMEFRAMES']
+        'query': ['FORECAST 10001 TIMEFRAMES', 'FORECAST 2 TIMEFRAMES']
     },
 }
 

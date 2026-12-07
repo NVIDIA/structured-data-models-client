@@ -174,6 +174,48 @@ impl FrameGraph {
     ) -> Result<RecordBatch, CoreError> {
         self.0.snapshot.lookup(&table.name, keys, columns)
     }
+    pub(super) fn lookup_requested(
+        &self,
+        table: &Table,
+        keys: &ArrayRef,
+        columns: &[String],
+        absent: impl FnMut(usize, bool) -> Result<(), CoreError>,
+    ) -> Result<Option<RecordBatch>, CoreError> {
+        self.0
+            .snapshot
+            .lookup_requested(&table.name, keys, columns, absent)
+    }
+    /// On a failed lag fetch the original scoring array still identifies
+    /// callers' keys. Recheck only those in this immutable table's index.
+    pub(super) fn lag_error(
+        &self,
+        error: CoreError,
+        table: &str,
+        typed: &ArrayRef,
+        original: &ArrayRef,
+    ) -> CoreError {
+        if !matches!(
+            error.sentence,
+            Sentence::NotInTable | Sentence::FrameTaskReferences
+        ) || error.fields.get("table") != Some(&Detail::text(table))
+        {
+            return error;
+        }
+        let mut missing = sdm_engine::keys::MissingEntities::default();
+        if let Err(error) = self.0.snapshot.requested_rows(table, typed, |at, time| {
+            missing.record(original, at, time);
+            Ok(())
+        }) {
+            return error;
+        }
+        missing
+            .error(table, "indices", || self.dropped_summary())
+            .unwrap_or(error)
+    }
+
+    pub(super) fn dropped_summary(&self) -> Option<String> {
+        self.0.snapshot.dropped_summary()
+    }
     pub(super) fn fetch(
         &self,
         fetch: &Fetch<'_>,

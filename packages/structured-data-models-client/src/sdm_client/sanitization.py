@@ -41,7 +41,23 @@ class SanitizationReport:
     status: Literal['available', 'unavailable', 'not_applicable']
     tables: tuple[TableSanitizationReport, ...] = ()
 
+    unavailable_tables: tuple[str, ...] = ()
+
     def __post_init__(self) -> None:
+        if isinstance(self.unavailable_tables, str):
+            raise ValueError('unavailable_tables must contain table names')
+        names = tuple(self.unavailable_tables)
+        if any(not isinstance(name, str) for name in names) or len(
+            set(names)
+        ) != len(names):
+            raise ValueError(
+                'unavailable_tables must contain unique table names'
+            )
+        if names and self.status != 'unavailable':
+            raise ValueError(
+                'only unavailable reports carry unavailable table names'
+            )
+        object.__setattr__(self, 'unavailable_tables', names)
         object.__setattr__(self, 'tables', tuple(self.tables))
         if any(
             not isinstance(table, TableSanitizationReport)

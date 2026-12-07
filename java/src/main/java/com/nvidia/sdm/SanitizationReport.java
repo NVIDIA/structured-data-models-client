@@ -8,9 +8,19 @@ import java.util.List;
 import java.util.Map;
 
 /** Immutable graph preparation facts; unavailable does not mean zero drops. */
-public record SanitizationReport(String status, List<TableSanitizationReport> tables) {
+public record SanitizationReport(String status, List<TableSanitizationReport> tables,
+    List<String> unavailableTables) {
+  public SanitizationReport(String status, List<TableSanitizationReport> tables) {
+    this(status, tables, List.of());
+  }
+
   public SanitizationReport {
     tables = List.copyOf(tables);
+    unavailableTables = List.copyOf(unavailableTables);
+    if (unavailableTables.stream().distinct().count() != unavailableTables.size()
+        || (!unavailableTables.isEmpty() && !"unavailable".equals(status))) {
+      throw new IllegalArgumentException("invalid unavailable table names");
+    }
     if (!List.of("available", "unavailable", "not_applicable").contains(status)
         || (!status.equals("available") && !tables.isEmpty())) {
       throw new IllegalArgumentException("invalid sanitization report status or tables");
@@ -38,7 +48,7 @@ public record SanitizationReport(String status, List<TableSanitizationReport> ta
   }
 
   Map<String, Object> saved() {
-    return Map.of("status", status, "tables", tables.stream().map(row -> Map.of(
+    return Map.of("status", status, "unavailable_tables", unavailableTables, "tables", tables.stream().map(row -> Map.of(
         "table", row.table(), "input_rows", row.inputRows(), "output_rows", row.outputRows(),
         "null_primary_key_rows", row.nullPrimaryKeyRows(),
         "duplicate_primary_key_rows", row.duplicatePrimaryKeyRows(), "null_time_rows", row.nullTimeRows())).toList());
@@ -62,7 +72,8 @@ public record SanitizationReport(String status, List<TableSanitizationReport> ta
   static SanitizationReport restored(Object value) throws java.io.IOException {
     Map<String, Object> saved = Snapshots.object(value);
     try {
-      return new SanitizationReport(Snapshots.text(saved.get("status")), prepared(saved.get("tables")).tables());
+      return new SanitizationReport(Snapshots.text(saved.get("status")), prepared(saved.get("tables")).tables(),
+          list(saved.getOrDefault("unavailable_tables", List.of())).stream().map(SanitizationReport::text).toList());
     } catch (IllegalArgumentException error) {
       throw Snapshots.invalid("invalid sanitization report", error);
     }

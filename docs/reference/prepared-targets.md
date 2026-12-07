@@ -8,6 +8,9 @@ Some targets need a data-preparation step before schema creation. The runnable
 [examples](../../examples/local/prepared_targets.py) leave the SDK's numeric and
 relationship rules unchanged.
 
+For stable row IDs, historical regions, shipment dates, list expansion and
+purchase prices, see [Prepare event history](prepared-event-history.md).
+
 ## Durations
 
 Choose a unit and put it in the column name. Two hours becomes

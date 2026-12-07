@@ -572,6 +572,33 @@ def test_indices_naming_absent_values_are_refused_with_the_near_match():
         assert word in message, message
 
 
+@pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
+@pytest.mark.parametrize('field', ['indices', 'context_indices'])
+def test_missing_city_ids_report_original_column_and_values(
+    source, field, tmp_path
+):
+    from test_linked_dates import described as describe_tables
+
+    data = {'customers': customers(), 'transactions': transactions()}
+    data['customers'].loc[0, 'city'] = ' 99 '
+    options = dict(relationships=[LINK], primary_keys=KEYS, time_columns=TIMES)
+    with describe_tables(source, data, options, tmp_path) as held:
+        missing = [99] if field == 'indices' else [None, None]
+        with pytest.raises(StructuredDataError) as raised:
+            materialize(
+                SUM_PER_CITY + CITY,
+                held,
+                **{'indices': ['Paris'], field: missing},
+            )
+        assert raised.value.code == 'INVALID_REQUEST'
+        details = raised.value.details
+        assert details['field'] == field and details['keys'] == missing
+        assert (details['table'], details['column']) == ('customers', CITY)
+        assert 'remove' in str(raised.value).lower()
+        if field == 'indices':
+            assert details['near'] == ["' 99 '"]
+
+
 # --- a link to a column that is not unique (issue 5) ---------------------------
 
 
@@ -851,3 +878,51 @@ def test_a_database_builds_the_values_itself_as_frames_do(query, monkeypatch):
         ]
         assert sizes[0] == sizes[1], part
     assert context_draw(duckdb_schema(), 11) == context_draw(schema(), 11)
+
+
+@pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
+@pytest.mark.parametrize('field', ['indices', 'context_indices'])
+def test_missing_values_name_original_numeric_strings_and_bound_the_message(
+    source,
+    field,
+    tmp_path,
+):
+    ids = ['0099.0', '0078.00', '064.0', '0123', '0909.0', '0811.0', '0701.00']
+    options = {'context_indices': ids} if field == 'context_indices' else {}
+    from test_linked_dates import described as describe_tables
+
+    data = {'customers': customers(), 'transactions': transactions()}
+    options_schema = dict(
+        relationships=[LINK], primary_keys=KEYS, time_columns=TIMES
+    )
+    with describe_tables(source, data, options_schema, tmp_path) as held:
+        with pytest.raises(StructuredDataError) as raised:
+            materialize(
+                SUM_PER_CITY + 'customers.score',
+                held,
+                ids if field == 'indices' else ['1.5'],
+                rows_per_call=1,
+                **options,
+            )
+    assert raised.value.code == 'INVALID_REQUEST'
+    assert raised.value.details['keys'] == ids
+    assert raised.value.details['field'] == field
+    assert raised.value.details['table'] == 'customers'
+    message = str(raised.value)
+    assert all(key in message for key in ids[:5])
+    assert all(key not in message for key in ids[5:])
+    assert 'and 2 more' in message
+
+
+def test_lag_lookup_preserves_original_missing_ids():
+    with pytest.raises(StructuredDataError) as raised:
+        materialize(
+            SUM_PER_CITY + 'customers.cid',
+            schema(),
+            ['0099', '0001', '0078'],
+            rows_per_call=1,
+            lag_timesteps=1,
+        )
+    assert raised.value.code == 'INVALID_REQUEST'
+    assert raised.value.details['keys'] == ['0099', '0078']
+    assert raised.value.details['table'] == 'customers'

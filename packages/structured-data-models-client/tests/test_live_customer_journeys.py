@@ -155,3 +155,32 @@ def test_category_id_predictions_use_only_hidden_context_answers(
         assert {str(key) for key in item.probabilities} == {'1', '2', '3'}
         assert all(0 <= value <= 1 for value in item.probabilities.values())
         assert sum(item.probabilities.values()) == pytest.approx(1.0, abs=1e-5)
+
+
+def test_purchase_category_ranking_returns_scored_candidates(tmp_path, client):
+    from customer_journeys import ANCHOR
+    from test_event_rankings import shop
+
+    with described('partial', shop(), tmp_path) as schema:
+        request = PredictiveQuery(
+            'PREDICT LIST_DISTINCT(Products.CategoryKey WHERE Sales.Channel="web", 0, 30, days) '
+            'RANK TOP 2 FOR EACH Customers.CustomerKey',
+            schema,
+        ).materialize(
+            indices=[2, 1],
+            candidates=[1, '01', 'missing'],
+            anchor_time=PREDICT_AT,
+            context_anchor_time=ANCHOR,
+            num_context_samples=24,
+        )
+    result = client.predict(request, model=KumoRelational())
+    assert [item.id for item in result.items] == [2, 1]
+    assert result.unscored_candidates == ('missing',)
+    for item in result.items:
+        assert set(item.prediction) == {1, '01'}
+        assert item.prediction == [
+            entry['candidate'] for entry in item.rankings
+        ]
+        scores = [entry['score'] for entry in item.rankings]
+        assert scores == sorted(scores, reverse=True)
+        assert all(0 <= score <= 1 for score in scores)

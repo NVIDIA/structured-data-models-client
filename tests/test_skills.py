@@ -1198,27 +1198,27 @@ def test_a_clause_is_refused_outside_the_range_the_skill_gives(clause, schema):
     )
 
 
-def test_a_fan_out_past_the_quoted_number_of_calls_is_refused(schema):
-    """The cap a reader meets before either clause's own bound.
-
-    A forecast of 10,000 steps is inside the language's range and is refused
-    for what it would cost; the number is read out of the prose rather than
-    written twice. A ranking is asked over every candidate named (step 8).
-    """
-    from sdm_client.decompose import MOST_PARTS
+def test_python_can_lower_the_forecast_limit_in_the_skill(schema, monkeypatch):
+    from sdm_client import decompose
     from sdm_client.errors import StructuredDataError
 
-    said = re.search(r'past (\d+) of them', PQL.read_text(encoding='utf-8'))
-    assert said and int(said[1]) == MOST_PARTS, (
-        f'pql.md names {said and said[1]} calls and the client allows '
-        f'{MOST_PARTS}'
+    assert decompose.MOST_PARTS == CLAUSES['FORECAST n TIMEFRAMES'][1]
+    setting = re.search(
+        r'`sdm_client\.decompose\.MOST_PARTS = (\d+)`',
+        PQL.read_text(encoding='utf-8'),
     )
-    with pytest.raises(StructuredDataError, match=str(MOST_PARTS)):
+    assert setting
+    limit = int(setting[1])
+    assert 0 < limit < decompose.MOST_PARTS
+    monkeypatch.setattr(decompose, 'MOST_PARTS', limit)
+    with pytest.raises(StructuredDataError) as raised:
         resolve(
             f'PREDICT COUNT(orders.*, 0, 30, days) FORECAST '
-            f'{MOST_PARTS + 1} TIMEFRAMES FOR EACH users.user_id',
+            f'{limit + 1} TIMEFRAMES FOR EACH users.user_id',
             schema,
         )
+    assert raised.value.details['limit'] == limit
+    assert raised.value.details['steps'] == limit + 1
 
 
 def transcripts() -> list[tuple[str, list[str]]]:

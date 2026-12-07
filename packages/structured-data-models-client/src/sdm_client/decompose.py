@@ -41,9 +41,8 @@ from sdm_client.wire.dtypes import _decimal_dtype
 if TYPE_CHECKING:
     pass
 
-#: More parts than this and the fan-out is the cost of the call, not a detail
-#: of it. A caller who means it can raise it; nobody discovers it by accident.
-MOST_PARTS = 200
+#: Forecasts need one model call per step. Callers may lower the PQL limit.
+MOST_PARTS = 10_000
 
 RANKING = 'ranking'
 FORECAST = 'forecast'

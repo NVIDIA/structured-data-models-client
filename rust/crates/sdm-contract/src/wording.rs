@@ -832,6 +832,9 @@ pub fn template(sentence: Sentence) -> Template {
             r#"a ranking is over a set of candidates, and this model has no ranking task to choose them with, so they have to be named: {advice:name_candidates(column)}. One call is made per candidate."#,
         ),
         S::CandidatesEmpty => said(r#"candidates is empty, so there is nothing to rank"#),
+        S::ForecastCalls => {
+            said(r#"This forecast needs {steps:,} model calls, one for each step."#)
+        }
         S::TooManySteps => said(
             r#"{steps} forecast steps means {steps} calls, one for each, because the model has no task that answers them together. That is past the {limit} this will do without being told to; ask about fewer, or {advice:raise_most_parts()} if the wait is what you want."#,
         ),
@@ -989,6 +992,9 @@ pub fn template(sentence: Sentence) -> Template {
         S::TopKOutOfRange => {
             said(r#"top_k is {given!S}, and this model ranks between 1 and {limit} candidates"#)
         }
+        S::RankedTopKOutOfRange => {
+            said(r#"top_k is {given!S}. Use a whole number from 1 to 4,294,967,295."#)
+        }
         S::RowsPerCall => said(
             r#"rows_per_call is not a whole number of at least one, and a call scores a whole number of rows, at least one"#,
         ),
@@ -1141,9 +1147,9 @@ pub fn template(sentence: Sentence) -> Template {
         S::IndicesEmpty => said(
             r#"indices names no entity, and gathering a relational request means sampling a neighbourhood around each one, so there is nothing here to gather. An empty batch is still answered: build it as {advice:empty_request()} and {advice:predict_call()} returns the empty result without sending"#,
         ),
-        S::IndexMissing => {
-            said(r#"indices holds a missing value, which names no entity to predict for"#)
-        }
+        S::IndexMissing => said(
+            r#"indices holds a missing value, which names no entity to predict for in table '{table}'. Replace or remove missing IDs in indices (zero-based positions include {shown!r})."#,
+        ),
         S::AnchorEntityNotStatic => {
             said(r#"Anchor time 'entity' is only valid for static predictive queries"#)
         }
@@ -1176,12 +1182,17 @@ pub fn template(sentence: Sentence) -> Template {
             "Cannot use column '{column}' of table '{table}' as row identity: {native_key_reason}{detail}",
         ),
         S::FrameTaskReferences => said(
-            "Task references {rows} unresolved row(s) in table '{table}' after graph sanitization{detail}",
+            "Task references {rows} unresolved row(s) {shown!r}{more} in table '{table}' after graph sanitization. Rows for {time_shown!r}{time_more} had no usable time. Correct their time values, or remove unresolved keys from {field}. Any remaining unresolved keys do not exist in the table.{detail}",
         ),
-        S::FrameNoValidRows => {
-            said("Found no valid rows in table '{table}'; supply valid non-missing {requirements}.")
-        }
-        S::NotInTable => said(r#""The primary keys {keys!r} do not exist in the '{table}' table""#),
+        S::FrameNoValidRows => said(
+            "Found no valid rows in table '{table}'; supply valid non-missing {requirements}. Of {input_rows} rows, {null_primary_key_rows} lacked a key, {duplicate_primary_key_rows} repeated a key and {null_time_rows} had no usable time.",
+        ),
+        S::SampledContextChanged => said(
+            "A sampled context row from table '{table}' disappeared before lookup. Materialize again from a consistent source snapshot.",
+        ),
+        S::NotInTable => said(
+            r#""The primary keys {shown!r}{more} do not exist in the '{table}' table. Replace or remove these keys from {field}.""#,
+        ),
         S::Unresolved => {
             said(r#"{query!r} is not a query a relational model can answer: {reasons!R}"#)
         }
@@ -1285,11 +1296,11 @@ pub fn template(sentence: Sentence) -> Template {
         S::ValuesNeighborDropped => said(
             r#"num_neighbors {given!j} is read as {read!j}: its first entry is repeated for the hop from each value of {column} to its rows, and its last dropped to keep {hops} hops."#,
         ),
-        S::ValuesAbsent => {
-            said(r#"The values {keys!l} are not values of {column}: no row holds them."#)
-        }
+        S::ValuesAbsent => said(
+            r#"The values {shown!l}{more} are not values of {column}: no row holds them. Replace or remove these values from {field}."#,
+        ),
         S::ValuesAbsentNear => said(
-            r#"The values {keys!l} are not values of {column}: no row holds them. Present values that differ from them only by case or surrounding spaces: {near!a}."#,
+            r#"The values {shown!l}{more} are not values of {column}: no row holds them. Replace or remove these values from {field}. Present values that differ from them only by case or surrounding spaces: {near_shown!a}{near_more}."#,
         ),
         S::ContextTooRestrictive => said(
             r#"Failed to collect any context examples. Is your predictive query too restrictive?"#,

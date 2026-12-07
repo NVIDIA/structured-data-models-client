@@ -362,3 +362,22 @@ fn no_primary_key_tables_count_only_time_drops_and_clean_tables_do_not_warn() {
         assert_eq!(snapshot.dropped_summary().is_none(), times[1].is_some());
     }
 }
+
+#[test]
+fn only_the_requested_keys_excluded_for_time_are_attributed_to_sanitization() {
+    use sdm_contract::{Detail, Scalar, Sentence};
+    let (_, snapshot) = snapshot();
+    let error = snapshot
+        .entity_rows("orders", &integers(vec![11, 404, 15]))
+        .unwrap_err();
+    let ids = |keys: &[i64]| Detail::List(keys.iter().copied().map(Scalar::Int64).collect());
+    assert_eq!(error.sentence, Sentence::FrameTaskReferences);
+    assert_eq!(error.fields["keys"], ids(&[404, 15]));
+    assert_eq!(error.fields["missing_time_keys"], ids(&[15]));
+    // The loss in orders is not evidence for the absence of a user.
+    let error = snapshot
+        .entity_rows("users", &integers(vec![404]))
+        .unwrap_err();
+    assert_eq!(error.sentence, Sentence::NotInTable);
+    assert_eq!(error.fields["keys"], ids(&[404]));
+}

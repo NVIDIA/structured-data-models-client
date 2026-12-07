@@ -62,6 +62,7 @@ pub fn start(
     let mut attachments = attachments;
     let facts = start.facts;
     let memory = facts.memory;
+    let run_zones = Arc::clone(&zones);
     let run = match start.operation {
         Operation::AnalyzeColumns(request) => {
             Run::new(move |asker| async move { crate::columns::run(&asker, request, attachments) })
@@ -539,7 +540,7 @@ pub fn start(
             crate::test_ops::run(root, operation, &mut attachments, facts, zones)?
         }
     };
-    Ok(run.held_to(memory))
+    Ok(run.held_to(memory).with_zones(run_zones))
 }
 
 /// What `state`, the request state `materialize` answered, asks of

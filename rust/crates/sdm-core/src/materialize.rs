@@ -574,13 +574,10 @@ fn column_of(node: &PqlNode) -> Option<&ColumnRef> {
 /// neither prefix, and the entities scored are the call's indices
 /// (`_get_task_table`, a forecast's named entity replaced by the first
 /// index). The query text the payload carries keeps them as written.
-fn asked(query: &CheckedQuery, plan: &Plan) -> Result<Asked, CoreError> {
-    if query.problem_type.is_some() || query.num_forecasts != 1 || query.top_k.is_some() {
-        return Err(not_yet("problem_type"));
-    }
+fn entity_selection(query: &CheckedQuery) -> Result<(&ColumnRef, Option<&PqlNode>), CoreError> {
     // The entity column, or the column a filter chooses the examples of
     // (`execute_filter` over the entity's row and its aggregations).
-    let (entity, filter) = match &query.entity.kind {
+    Ok(match &query.entity.kind {
         NodeKind::Filter { target, condition } => (
             column_of(target).ok_or_else(|| invariant(Invariant::EntityIsColumn))?,
             Some(condition.as_ref()),
@@ -589,7 +586,14 @@ fn asked(query: &CheckedQuery, plan: &Plan) -> Result<Asked, CoreError> {
             column_of(&query.entity).ok_or_else(|| invariant(Invariant::EntityIsColumn))?,
             None,
         ),
-    };
+    })
+}
+
+fn asked(query: &CheckedQuery, plan: &Plan) -> Result<Asked, CoreError> {
+    if query.problem_type.is_some() || query.num_forecasts != 1 || query.top_k.is_some() {
+        return Err(not_yet("problem_type"));
+    }
+    let (entity, filter) = entity_selection(query)?;
     let operand = |node: &PqlNode| shape(node, &entity.table, plan);
     let choosing = filter
         .map(|condition| entity_filter_shape(condition, &entity.table, plan))
@@ -651,7 +655,10 @@ fn listed_indices(
     asker: &Asker,
     named: &PqlNode,
     indices: ArrayRef,
+    originals: &mut ArrayRef,
     key: &DataType,
+    entity: &Table,
+    to_key: impl Fn(&ArrayRef) -> Result<ArrayRef, CoreError>,
 ) -> Result<ArrayRef, CoreError> {
     let NodeKind::Condition {
         target, op, value, ..
@@ -680,11 +687,16 @@ fn listed_indices(
         PqlLiteral::String { value } => format!("'{}'", value.replace('\'', "\\'")),
         PqlLiteral::Array { .. } => String::new(),
     };
+    let original_column = crate::folding::folded_from(
+        &column.column,
+        entity.columns.iter().map(|c| c.name.as_str()),
+    );
+    let column_name = original_column.as_deref().unwrap_or(&column.column);
     let clause = match (op, literal) {
         (ConditionOp::In, _) | (_, PqlLiteral::Array { .. }) => format!(
             "FOR {}.{} IN ({})",
             column.table,
-            column.column,
+            column_name,
             listed
                 .iter()
                 .map(|l| written(l))
@@ -694,7 +706,7 @@ fn listed_indices(
         _ => format!(
             "FOR {}.{} = {}",
             column.table,
-            column.column,
+            column_name,
             written(literal)
         ),
     };
@@ -709,6 +721,19 @@ fn listed_indices(
                 Ok(v) => Arc::new(arrow_array::Int64Array::from(vec![v])),
                 Err(_) => Arc::new(arrow_array::StringArray::from(vec![value.as_str()])),
             },
+            PqlLiteral::Float { text } if key.is_numeric() => {
+                let written: ArrayRef =
+                    Arc::new(arrow_array::StringArray::from(vec![text.as_str()]));
+                if key.is_integer() {
+                    // A scale-zero decimal checks integrality exactly and 20 digits hold any u64.
+                    let Ok(whole) = keys::cast(&written, &DataType::Decimal128(20, 0)) else {
+                        continue;
+                    };
+                    whole
+                } else {
+                    written
+                }
+            }
             PqlLiteral::Float { text } => match text.parse::<f64>() {
                 Ok(v) => Arc::new(arrow_array::Float64Array::from(vec![v])),
                 Err(_) => continue,
@@ -719,7 +744,7 @@ fn listed_indices(
             PqlLiteral::Bool { value } => Arc::new(arrow_array::BooleanArray::from(vec![*value])),
             _ => continue,
         };
-        let Ok(cast) = keys::cast(&one, key) else {
+        let Ok(cast) = to_key(&one) else {
             continue;
         };
         let rows = converter
@@ -727,7 +752,7 @@ fn listed_indices(
             .map_err(|_| internal("keys could not be compared"))?;
         wanted.insert(rows.row(0).owned());
     }
-    let cast = keys::cast(&indices, key)?;
+    let cast = to_key(&indices)?;
     let rows = converter
         .convert_columns(&[cast])
         .map_err(|_| internal("keys could not be compared"))?;
@@ -770,6 +795,7 @@ fn listed_indices(
             ("examples", Detail::List(examples)),
         ]),
     );
+    *originals = take(originals, &keep)?;
     take(&indices, &keep)
 }
 
@@ -885,32 +911,13 @@ fn shape(node: &PqlNode, entity_table: &str, plan: &Plan) -> Result<Shape, CoreE
             // A column of the aggregated table, or its rows a filter
             // chooses (`execute_filter`).
             let mut exists = Vec::new();
-            let (column, filter) = match &target.kind {
-                NodeKind::Filter { target, condition } => {
-                    let column =
-                        column_of(target).ok_or_else(|| invariant(Invariant::AggregatesAColumn))?;
-                    let filter = filter_shape(condition, &column.table, plan, &mut exists)?;
-                    (column, Some(Box::new(filter)))
-                }
-                _ => (
-                    column_of(target).ok_or_else(|| invariant(Invariant::AggregatesAColumn))?,
-                    None,
-                ),
-            };
+            let (column, filter) = aggregation_target(target, plan, &mut exists)?;
             let window = window.ok_or_else(|| invariant(Invariant::AggregationHasWindow))?;
             // A window counting the rows of a table the path reaches going
             // down, by its clock (`window-clock.md`): each of the
             // aggregated table's rows read up from them, counted once.
             if let Some(clock) = counted_clock(plan, &column.table) {
                 let read = |name: &str| read_up(plan, clock, name);
-                let filter = match &target.kind {
-                    NodeKind::Filter { condition, .. } => {
-                        Some(Box::new(condition_shape(condition, &|node| {
-                            operand(node, &clock.counted, plan)
-                        })?))
-                    }
-                    _ => None,
-                };
                 let (aggregation, column) = match (aggregation, column.column.as_str()) {
                     (Some(labels::Aggregation::Count), "*") => (
                         Some(labels::Aggregation::CountDistinct),
@@ -928,7 +935,7 @@ fn shape(node: &PqlNode, entity_table: &str, plan: &Plan) -> Result<Shape, CoreE
                     filter,
                     start: window.start.map(|start| Offset::of(start, window.unit)),
                     end: Offset::of(window.end, window.unit),
-                    exists: Vec::new(),
+                    exists,
                 }));
             }
             let path = planned(plan, &column.table, entity_table)?;
@@ -965,35 +972,9 @@ fn target_shape(node: &PqlNode, entity: &str, plan: &Plan) -> Result<Shape, Core
     } = &node.kind
     {
         let mut exists = Vec::new();
-        let (column, filter) = match &target.kind {
-            NodeKind::Filter { target, condition } => {
-                let column =
-                    column_of(target).ok_or_else(|| invariant(Invariant::AggregatesAColumn))?;
-                (
-                    column,
-                    Some(Box::new(filter_shape(
-                        condition,
-                        &column.table,
-                        plan,
-                        &mut exists,
-                    )?)),
-                )
-            }
-            _ => (
-                column_of(target).ok_or_else(|| invariant(Invariant::AggregatesAColumn))?,
-                None,
-            ),
-        };
+        let (column, filter) = aggregation_target(target, plan, &mut exists)?;
         let window = window.ok_or_else(|| assumed(Rule::StaticLinkPrediction))?;
         if let Some(clock) = counted_clock(plan, &column.table) {
-            let filter = match &target.kind {
-                NodeKind::Filter { condition, .. } => {
-                    Some(Box::new(condition_shape(condition, &|node| {
-                        operand(node, &clock.counted, plan)
-                    })?))
-                }
-                _ => None,
-            };
             return Ok(Shape::Links(Windowed {
                 aggregation: None,
                 pick: None,
@@ -1003,7 +984,7 @@ fn target_shape(node: &PqlNode, entity: &str, plan: &Plan) -> Result<Shape, Core
                 filter,
                 start: window.start.map(|start| Offset::of(start, window.unit)),
                 end: Offset::of(window.end, window.unit),
-                exists: Vec::new(),
+                exists,
             }));
         }
         let path = planned(plan, &column.table, entity)?;
@@ -1020,6 +1001,25 @@ fn target_shape(node: &PqlNode, entity: &str, plan: &Plan) -> Result<Shape, Core
         }));
     }
     shape(node, entity, plan)
+}
+
+/// The aggregated column and its predicate, evaluated once on the rows
+/// the clock actually counts (for example a purchase carrying a category).
+fn aggregation_target<'a>(
+    target: &'a PqlNode,
+    plan: &Plan,
+    exists: &mut Vec<Exists>,
+) -> Result<(&'a ColumnRef, Option<Box<Shape>>), CoreError> {
+    let (target, condition) = match &target.kind {
+        NodeKind::Filter { target, condition } => (target.as_ref(), Some(condition)),
+        _ => (target, None),
+    };
+    let column = column_of(target).ok_or_else(|| invariant(Invariant::AggregatesAColumn))?;
+    let home = counted_clock(plan, &column.table).map_or(&column.table, |clock| &clock.counted);
+    let filter = condition
+        .map(|condition| filter_shape(condition, home, plan, exists).map(Box::new))
+        .transpose()?;
+    Ok((column, filter))
 }
 
 /// The clock of a target window over `table` that counts the rows of
@@ -1936,7 +1936,7 @@ impl Times {
                 let parsed = if epoch && array.data_type().is_numeric() {
                     sdm_engine::time::text::epoch_nanos(&value, format)
                 } else if !epoch && text {
-                    sdm_engine::time::text::formatted(&value, format)
+                    sdm_engine::time::text::formatted(&value, format, asker)
                 } else {
                     None
                 };
@@ -3494,9 +3494,8 @@ fn notices(
 }
 
 /// The body of a `materialize` run.
-/// The most steps a forecast is asked as where the host names no limit:
-/// the client's `decompose.MOST_PARTS` as it ships.
-pub const MOST_PARTS: u32 = 200;
+/// Default forecast horizon when the host supplies no lower limit.
+pub const MOST_PARTS: u32 = crate::pql::MAX_TIMEFRAMES as u32;
 
 /// One call's payload as gathered: its bytes, and the rows it scores.
 pub(crate) type Call = (Vec<u8>, u64);
@@ -3510,17 +3509,50 @@ pub(crate) enum Gathered {
     Done(OperationResult),
 }
 
+/// Source lookup seeds contain any training prefix followed by the scored
+/// keys. Keep the original scoring values for diagnostics after casting.
+struct LookupKeys<'a> {
+    seeds: &'a ArrayRef,
+    original: &'a ArrayRef,
+    field: &'a str,
+}
+
+impl LookupKeys<'_> {
+    fn prefix(&self) -> usize {
+        self.seeds.len() - self.original.len()
+    }
+
+    fn record(
+        &self,
+        table: &str,
+        missing: &mut keys::MissingEntities,
+        at: usize,
+        time: bool,
+    ) -> Result<(), CoreError> {
+        let row = at.checked_sub(self.prefix()).ok_or_else(|| {
+            CoreError::new(
+                Sentence::SampledContextChanged,
+                "a sampled row disappeared before lookup",
+            )
+            .with_field("reason", Detail::text("sampled_context_changed"))
+            .with_field("table", Detail::text(table))
+        })?;
+        missing.record(self.original, row, time);
+        Ok(())
+    }
+}
+
 /// Validate one-row entity lookup identities before labels or overlap filtering.
 /// `start` leaves the already checked training prefix outside scoring diagnostics.
 fn checked_lookup(
     entity: &Table,
     key: &str,
     looked_up: &RecordBatch,
-    requested: &ArrayRef,
-    start: usize,
-    field: &str,
+    requested: &LookupKeys,
+    missing: &mut keys::MissingEntities,
 ) -> Result<Vec<usize>, CoreError> {
-    let examples_total = start + requested.len();
+    let start = requested.prefix();
+    let examples_total = requested.seeds.len();
     let positions = batches(looked_up, examples_total)?;
     // A key the source enforces unique is held by one row each: a
     // dialect may leave its count out (`SEED_KEY_UNIQUE`), and any
@@ -3551,7 +3583,7 @@ fn checked_lookup(
         repeated.dedup();
         let mut keys: Vec<Scalar> = Vec::with_capacity(repeated.len());
         for at in repeated {
-            let value = sdm_engine::keys::named(requested.as_ref(), at - start);
+            let value = sdm_engine::keys::named(requested.original.as_ref(), at - start);
             if !keys.contains(&value) {
                 keys.push(value);
             }
@@ -3567,7 +3599,7 @@ fn checked_lookup(
             sentence,
             "an entity to predict for is held by more than one row, so which is meant \
                  would be a guess",
-            field,
+            requested.field,
         );
         if more > 0 {
             refused = refused
@@ -3590,21 +3622,9 @@ fn checked_lookup(
         })
         .collect();
     if found.len() != examples_total {
-        // The table and the keys not found, in the order the caller gave
-        // them: values of the caller's own call, which a refusal may name
-        // (narrowing ), as the reference names them.
-        let keys = (start..examples_total)
-            .filter(|at| !found.contains(at))
-            .map(|at| sdm_engine::keys::named(requested.as_ref(), at - start))
-            .collect();
-        return Err(invalid(
-            Sentence::NotInTable,
-            "an entity to predict for is not in the entity table",
-            field,
-        )
-        .with_field("reason", Detail::text("not_in_table"))
-        .with_field("table", Detail::text(&entity.name))
-        .with_field("keys", Detail::List(keys)));
+        for at in (0..examples_total).filter(|at| !found.contains(at)) {
+            requested.record(&entity.name, missing, at, false)?;
+        }
     }
     Ok(positions)
 }
@@ -3711,7 +3731,7 @@ pub(crate) async fn run(asker: Asker, inputs: Inputs) -> Result<OperationResult,
         return Err(sdm_request::predict::temporal_link_unserved());
     }
     let Some(steps) = steps else {
-        return match one(&asker, inputs).await? {
+        return match one(&asker, inputs, None).await? {
             Gathered::Done(result) => Ok(result),
             Gathered::Request(calls, query, report) => {
                 // The first call's payload is the state's, and each later
@@ -3754,7 +3774,7 @@ pub(crate) async fn run(asker: Asker, inputs: Inputs) -> Result<OperationResult,
     // as the client's per-step materializers leave the caller's untouched.
     // The client's refusals of a forecast before it gathers anything
     // (`parts_of`): `top_k`, which ranks, then more steps than the host's
-    // limit, 200 by default (`_refuse_too_many`).
+    // limit (`_refuse_too_many`).
     if inputs
         .values
         .as_ref()
@@ -3783,25 +3803,8 @@ pub(crate) async fn run(asker: Asker, inputs: Inputs) -> Result<OperationResult,
     // being one call (a forecast over more entities than one call scores
     // would make the steps times the batches), and the population each step
     // gathers, counted across the steps.
-    let per_call = options::rows_one_call_scores(asked_rows_per_call(inputs.values.as_ref())?);
-    let entities = inputs.indices.as_ref().map_or(0, |data| {
-        data.batches
-            .iter()
-            .map(RecordBatch::num_rows)
-            .sum::<usize>()
-    });
-    let entities = u64::try_from(entities).unwrap_or(u64::MAX);
-    if entities > per_call {
-        return Err(CoreError::new(
-            Sentence::BatchedPartForecast,
-            "a forecast over more entities than one call scores would batch each step",
-        )
-        .with_field("field", Detail::text("indices"))
-        .with_field("part_kind", Detail::text("forecast"))
-        .with_field("entities", Detail::Scalar(Scalar::UInt64(entities)))
-        .with_field("parts", Detail::Scalar(Scalar::UInt64(steps.count)))
-        .with_field("rows_per_call", Detail::Scalar(Scalar::UInt64(per_call))));
-    }
+    let after_intersection =
+        PartKind::Forecast.row_limit(&inputs, steps.count, steps.has_entity_list)?;
     let handed = inputs.memo.clone().unwrap_or_else(|| SamplerMemo {
         source: inputs.source.clone(),
         ..SamplerMemo::default()
@@ -3815,7 +3818,7 @@ pub(crate) async fn run(asker: Asker, inputs: Inputs) -> Result<OperationResult,
         asked.query.text = steps.step(u64::from(step));
         asked.memo = None;
         let tagged = |e: CoreError| in_step(e, step, bound);
-        let done = one(&asker, asked).await;
+        let done = one(&asker, asked, after_intersection).await;
         asker.keep(handed.clone());
         match done.map_err(tagged)? {
             Gathered::Done(result) => return Ok(result),
@@ -3840,6 +3843,15 @@ pub(crate) async fn run(asker: Asker, inputs: Inputs) -> Result<OperationResult,
         });
     }
     let first = attached.remove(0);
+    if bound > 1 {
+        asker.warn(
+            CoreWarning::new(
+                Sentence::ForecastCalls,
+                "the forecast uses one model call per step",
+            )
+            .with_fields([("steps", count(bound as usize))]),
+        );
+    }
     Ok(OperationResult::Materialize(Materialized {
         examples: None,
         state: RequestState {
@@ -3853,6 +3865,79 @@ pub(crate) async fn run(asker: Asker, inputs: Inputs) -> Result<OperationResult,
         query: facts,
         context,
     }))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PartKind {
+    Forecast,
+    Ranking,
+}
+
+impl PartKind {
+    /// Defer the one-call limit only when the explicit PQL entity list
+    /// can shrink an otherwise oversized set of indices.
+    pub(crate) fn row_limit(
+        self,
+        inputs: &Inputs,
+        parts: u64,
+        has_entity_list: bool,
+    ) -> Result<Option<PartRowLimit>, CoreError> {
+        let per_call = options::rows_one_call_scores(asked_rows_per_call(inputs.values.as_ref())?);
+        let entities = inputs.indices.as_ref().map_or(0, |data| {
+            data.batches
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum::<usize>()
+        });
+        let entities = u64::try_from(entities).unwrap_or(u64::MAX);
+        let limit = PartRowLimit {
+            kind: self,
+            parts,
+            per_call,
+        };
+        if has_entity_list && entities > per_call {
+            Ok(Some(limit))
+        } else {
+            limit.check(entities)?;
+            Ok(None)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PartRowLimit {
+    kind: PartKind,
+    parts: u64,
+    per_call: u64,
+}
+
+impl PartRowLimit {
+    fn check(self, entities: u64) -> Result<(), CoreError> {
+        if entities <= self.per_call {
+            return Ok(());
+        }
+        let (kind, sentence, message) = match self.kind {
+            PartKind::Forecast => (
+                "forecast",
+                Sentence::BatchedPartForecast,
+                "a forecast over more entities than one call scores would batch each step",
+            ),
+            PartKind::Ranking => (
+                "ranking",
+                Sentence::BatchedPartRanking,
+                "a ranking over more entities than one call scores would batch each candidate's question",
+            ),
+        };
+        Err(CoreError::new(sentence, message)
+            .with_field("field", Detail::text("indices"))
+            .with_field("part_kind", Detail::text(kind))
+            .with_field("entities", Detail::Scalar(Scalar::UInt64(entities)))
+            .with_field("parts", Detail::Scalar(Scalar::UInt64(self.parts)))
+            .with_field(
+                "rows_per_call",
+                Detail::Scalar(Scalar::UInt64(self.per_call)),
+            ))
+    }
 }
 
 /// The batch size the call's values ask for (`rows_per_call`), read alone,
@@ -3954,8 +4039,18 @@ fn resolved(
     }
 }
 
+async fn sampler_metadata(memo: &mut Memo<'_>, graph: &Graph) -> Result<(), CoreError> {
+    let advice = memo.asker.capabilities()?.index_advice;
+    missing_indexes(memo, graph, advice).await?;
+    table_rows(memo, graph).await
+}
+
 /// One question gathered: the body of `materialize` before fix 21.
-pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreError> {
+pub(crate) async fn one(
+    asker: &Asker,
+    inputs: Inputs,
+    limit_after_intersection: Option<PartRowLimit>,
+) -> Result<Gathered, CoreError> {
     let mut frames = inputs.frames.clone();
     // The memo the run leaves the host: the one handed back, or a new one
     //, left as it is by a run refused before it reads.
@@ -4298,23 +4393,36 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // this core's own order, not the reference's: an input with several
     // errors may be refused for another of them than the reference's first
     // ((i)).
-    if frames.is_none() {
-        missing_indexes(&mut memo, &graph, asker.capabilities()?.index_advice).await?;
-    }
-    // Each table's rows, where the provider sizes its sampling by them,
-    // as the reference's warehouse sampler counts them as it is built.
-    if frames.is_none() {
-        table_rows(&mut memo, &graph).await?;
+    if frames.is_none() && limit_after_intersection.is_none() {
+        sampler_metadata(&mut memo, &graph).await?;
     }
     // The context's anchor and the candidates per example, read with the
     // task (`_get_task_table`).
     let (context_anchor, max_pq_iterations) = options::task_table(&deferred)?;
     if keys::missing(&indices) {
+        let entity = validated
+            .value_entity
+            .as_ref()
+            .map(|value| &value.entity)
+            .unwrap_or(entity_selection(&validated)?.0);
+        let nan = nan_rows(&indices);
+        let positions = (0..indices.len())
+            .filter(|&at| {
+                indices.data_type() == &DataType::Null || indices.is_null(at) || nan.contains(&at)
+            })
+            .map(|at| Scalar::UInt64(at as u64))
+            .collect::<Vec<_>>();
         return Err(invalid(
             Sentence::IndexMissing,
             "an entity to predict for is missing",
             "indices",
-        ));
+        )
+        .with_field("table", Detail::text(&entity.table))
+        .with_field(
+            "shown",
+            Detail::List(positions.iter().take(5).cloned().collect()),
+        )
+        .with_field("positions", Detail::List(positions)));
     }
     // A seed past what its scalar carries (10**38 or more) is past every
     // largest seed a provider can declare (a `u64`), which every provider
@@ -4335,6 +4443,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         Err(err) => return Err(err),
     };
     let mut asked = asked(&validated, &plan)?;
+    let mut original_indices = indices.clone();
     let indices = if validation.composite_parts.is_empty() {
         indices
     } else {
@@ -4374,6 +4483,9 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // name the entities to score.
     let indices = match &validated.entity_ids {
         Some(named) => {
+            let entity = graph
+                .table(&asked.entity_table)
+                .ok_or_else(|| internal("the query's entity table is not in the graph"))?;
             // The key's type as the rows hold it: a frame's own, else the
             // type the provider hands over.
             let key = match &frames {
@@ -4387,16 +4499,38 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
                     }
                     _ => frames.column_type(&asked.entity_table, &asked.entity_column)?,
                 },
-                None => graph
-                    .table(&asked.entity_table)
-                    .and_then(|t| t.column(&asked.entity_column))
+                None => entity
+                    .column(&asked.entity_column)
                     .map(|c| c.received.to_arrow())
                     .ok_or_else(|| internal("the query's entity column is not in the graph"))?,
             };
-            listed_indices(asker, named, indices, &key)?
+            listed_indices(
+                asker,
+                named,
+                indices,
+                &mut original_indices,
+                &key,
+                entity,
+                |input| {
+                    typed_indices(
+                        input,
+                        entity,
+                        &asked.entity_column,
+                        frames.as_ref(),
+                        &key,
+                        "indices",
+                    )
+                },
+            )?
         }
         None => indices,
     };
+    if let Some(limit) = limit_after_intersection {
+        limit.check(u64::try_from(indices.len()).unwrap_or(u64::MAX))?;
+        if frames.is_none() {
+            sampler_metadata(&mut memo, &graph).await?;
+        }
+    }
     // An aggregation that does not follow the link the entity names.
     for warning in std::mem::take(&mut plan.link_warnings) {
         asker.warn(warning);
@@ -4750,6 +4884,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         None
     };
     let columns = entity.ordered(&entity_columns);
+    let original_context = context_indices.clone();
     let context_indices = context_indices
         .map(|indices| {
             if indices.is_empty() {
@@ -4759,19 +4894,24 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
                 );
             }
             let nan = nan_rows(&indices);
-            let missing: Vec<_> = (0..indices.len())
-                .filter(|&row| indices.is_null(row) || nan.contains(&row))
-                .map(|row| sdm_engine::keys::named(indices.as_ref(), row))
-                .collect();
-            if !missing.is_empty() {
-                return Err(invalid(
-                    Sentence::NotInTable,
-                    "a context entity has no key",
-                    "context_indices",
-                )
-                .with_field("reason", Detail::text("not_in_table"))
-                .with_field("table", Detail::text(&entity.name))
-                .with_field("keys", Detail::List(missing)));
+            let missing_rows = (0..indices.len()).filter(|&at| {
+                indices.data_type() == &DataType::Null || indices.is_null(at) || nan.contains(&at)
+            });
+            if let Some(built) = values_entity {
+                let keys: Vec<_> = missing_rows
+                    .map(|at| keys::named(indices.as_ref(), at))
+                    .collect();
+                if !keys.is_empty() {
+                    return Err(built.absent_error("context_indices", keys, Vec::new()));
+                }
+            } else {
+                let mut missing = keys::MissingEntities::default();
+                for at in missing_rows {
+                    missing.record(&indices, at, false);
+                }
+                if let Some(error) = missing.error(&entity.name, "context_indices", || None) {
+                    return Err(error);
+                }
             }
             if !validation.composite_parts.is_empty() {
                 return composite::indices(
@@ -4833,14 +4973,26 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             let selected = if let Some(rows) = &selected_context {
                 rows.clone()
             } else {
+                let requested = LookupKeys {
+                    seeds: context,
+                    original: original_context.as_ref().expect("context supplied"),
+                    field: "context_indices",
+                };
+                if let Some(built) = values_entity {
+                    built.absent(context, requested.original, requested.field)?;
+                }
+                let mut missing = keys::MissingEntities::default();
                 let rows = if let Some(frames) = &frames {
-                    frames.lookup(entity, context, &columns).map_err(|error| {
-                        error.with_field("field", Detail::text("context_indices"))
-                    })?
+                    frames
+                        .lookup_requested(entity, context, &columns, |at, time| {
+                            requested.record(&entity.name, &mut missing, at, time)
+                        })?
+                        .ok_or_else(|| {
+                            missing
+                                .error(&entity.name, requested.field, || frames.dropped_summary())
+                                .expect("missing frame rows")
+                        })?
                 } else if let Some(built) = value_entity {
-                    built.absent(context).map_err(|error| {
-                        error.with_field("field", Detail::text("context_indices"))
-                    })?;
                     built.draw(
                         &columns,
                         &filters,
@@ -4865,7 +5017,10 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
                             .await?,
                         )?,
                     )?;
-                    checked_lookup(entity, &key, &rows, context, 0, "context_indices")?;
+                    checked_lookup(entity, &key, &rows, &requested, &mut missing)?;
+                    if let Some(error) = missing.error(&entity.name, requested.field, || None) {
+                        return Err(error);
+                    }
                     rows
                 };
                 // Enforce membership even when a provider over-returns rows.
@@ -5351,6 +5506,10 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     } else {
         steps
     };
+    // Validate value entities before a lag can look them up in the folded graph.
+    if let Some(built) = values_entity {
+        built.absent(&indices, &original_indices, "indices")?;
+    }
     let lag = match steps {
         0 => None,
         steps => {
@@ -5389,7 +5548,13 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
                     Some(starts),
                     ends,
                 )
-                .await?;
+                .await
+                .map_err(|error| match &frames {
+                    Some(frames) => {
+                        frames.lag_error(error, &entity.name, &indices, &original_indices)
+                    }
+                    None => error,
+                })?;
                 fetched.insert(fetch.key(), rows);
             }
             keep_stored_times(&mut memo, &read_times);
@@ -5552,10 +5717,6 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // (`_columns_to_leave_out`, then the hops `_resolve_options` resolves,
     // then the names `sample_subgraph` checks.)
     let exclude_cols = options::excluded(&deferred)?;
-    // The entities to predict for, each a value the table of values holds.
-    if let Some(built) = values_entity {
-        built.absent(&indices)?;
-    }
     let walk_hops = options::neighbors(
         &deferred,
         if matches!(asked.target, Shape::Links(_)) {
@@ -5651,6 +5812,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // walked from both, as the reference's engine builds each batch
     // (`_iter_task_requests`: `narrow_prediction`, then `_get_context`),
     // every one before any is sent.
+    let mut missing = keys::MissingEntities::default();
     for start in (0..num_test).step_by(per_call) {
         let scored = indices.slice(start, per_call.min(num_test - start));
         let num_test = scored.len();
@@ -5660,8 +5822,21 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         anchors.extend(std::iter::repeat_n(anchor, num_test));
 
         // The subgraph: each example's entity row.
+        let original = original_indices.slice(start, num_test);
+        let requested = LookupKeys {
+            seeds: &all_keys,
+            original: &original,
+            field: "indices",
+        };
         let looked_up = if let Some(frames) = &frames {
-            frames.lookup(entity, &all_keys, &entity_read)?
+            let Some(rows) =
+                frames.lookup_requested(entity, &all_keys, &entity_read, |at, time| {
+                    requested.record(&entity.name, &mut missing, at, time)
+                })?
+            else {
+                continue;
+            };
+            rows
         } else {
             read_times.read(
                 asker,
@@ -5680,7 +5855,11 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
                 )?,
             )?
         };
-        let positions = checked_lookup(entity, &key, &looked_up, &scored, num_train, "indices")?;
+        let positions = checked_lookup(entity, &key, &looked_up, &requested, &mut missing)?;
+        if !missing.is_empty() {
+            // Finish checking subsequent batches, but the request can no longer be sent.
+            continue;
+        }
         let mut order: Vec<usize> = (0..positions.len()).collect();
         order.sort_by_key(|&row| positions[row]);
         let entity_rows = take_batch(&looked_up, &order)?;
@@ -5857,6 +6036,13 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             )?,
             u64::try_from(num_test).map_err(|_| internal("a call's rows past u64"))?,
         ));
+    }
+    if let Some(error) = missing.error(&entity.name, "indices", || {
+        frames
+            .as_ref()
+            .and_then(frames::FrameGraph::dropped_summary)
+    }) {
+        return Err(error);
     }
     crate::subgraph::warn_unknown_availability(asker, unknown_availability);
     // What the request leaves out, said once as the client says it of all

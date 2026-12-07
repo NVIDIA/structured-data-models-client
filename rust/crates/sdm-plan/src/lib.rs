@@ -295,6 +295,41 @@ impl Planner {
         (paths.into_iter().next(), followed)
     }
 
+    /// A target window counted on an intermediate table follows the same
+    /// links as its original path, both to the entity and to values read
+    /// from the counted rows. Reapplying a query-wide via to either half
+    /// in isolation could route that half through a different event table.
+    pub fn inherit_clock_path(&self, path: &JoinPath, counted: &str) {
+        let tables = path.tables();
+        let Some(at) = tables.iter().position(|table| *table == counted) else {
+            return;
+        };
+        let (_, followed) = self.routes(&path.start, &path.goal);
+        let mut routes = self.routes.borrow_mut();
+        for (i, table) in tables.iter().enumerate().filter(|(i, _)| *i != at) {
+            let (start, end) = (i.min(at), i.max(at));
+            let segment = JoinPath {
+                start: tables[start].to_owned(),
+                goal: tables[end].to_owned(),
+                steps: path.steps[start..end].to_vec(),
+            };
+            let segment = if i < at {
+                self.view.reverse(&segment)
+            } else {
+                segment
+            };
+            let link = if *table == path.goal {
+                followed
+            } else {
+                Followed::Unnamed
+            };
+            routes.insert(
+                (counted.to_owned(), (*table).to_owned()),
+                (vec![segment], link),
+            );
+        }
+    }
+
     /// The shortest route of links followed child to parent from `start` to
     /// `goal`, however long, as the tables it passes; empty where there is
     /// none. A refusal names it.

@@ -17,6 +17,7 @@ from sdm_client._rust.run import run
 from sdm_client._rust.spec import held_schema
 from sdm_client.errors import StructuredDataError
 from sdm_client.relational_task import RelationalTask
+from sdm_client.sanitization import SanitizationReport
 
 if TYPE_CHECKING:
     from sdm_client.request import Request
@@ -115,6 +116,11 @@ def materialize(
         },
     )
     request._core = retained
-    if owner is not None:
-        request._sanitization_report = owner._sanitization_report
+    request._sanitization_report = (
+        owner._sanitization_report
+        if owner is not None
+        else SanitizationReport(
+            'unavailable', unavailable_tables=tuple(schema.tables)
+        )
+    )
     return request

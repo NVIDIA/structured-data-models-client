@@ -355,7 +355,7 @@ pub(crate) fn instants(batches: &[RecordBatch], index: usize) -> Vec<Option<i128
 /// hands over to show (a repeated key): a boolean, an integer, a float, a
 /// decimal, text, a date, a timestamp or a time of day; `None` when null or
 /// of another type.
-pub(crate) fn scalar(array: &dyn Array, row: usize) -> Option<Scalar> {
+pub fn scalar(array: &dyn Array, row: usize) -> Option<Scalar> {
     use arrow_array::types::{Date32Type as D, Decimal128Type as Dec};
     if row >= array.len() || array.is_null(row) {
         return None;
