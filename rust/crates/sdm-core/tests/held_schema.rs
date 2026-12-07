@@ -81,6 +81,7 @@ fn held_column(name: &str, dtype: Dtype, stype: Stype, facts: Option<SourceFacts
         name: name.into(),
         dtype: Some(dtype.wire_name().into()),
         stype,
+        timestamp_format: None,
         stype_before_key: None,
         source: facts,
     }

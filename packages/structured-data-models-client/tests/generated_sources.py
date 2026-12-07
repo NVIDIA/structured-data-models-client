@@ -227,6 +227,8 @@ def _declared(kind: pa.DataType) -> str:
         return 'REAL'
     if pa.types.is_string(kind) or pa.types.is_large_string(kind):
         return 'TEXT'
+    if pa.types.is_binary(kind) or pa.types.is_large_binary(kind):
+        return 'BLOB'
     raise TypeError(f'no SQLite declaration for {kind}')
 
 

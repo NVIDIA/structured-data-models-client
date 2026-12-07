@@ -1080,6 +1080,9 @@ pub fn template(sentence: Sentence) -> Template {
             r#"the query compares with a time past what a timestamp of nanoseconds holds, the years 1677 to 2262"#,
         ),
         S::FrameRowsDropped => said(r#"The graph was built without some of the rows: {summary}"#),
+        S::TimestampFormatUnread => {
+            said(r#"{column} cannot read {example!r} using timestamp format {format!r}."#)
+        }
         S::FrameTimeUnread => said(
             r#"{column} contains values that do not read as a date. Convert the column to timestamps using an explicit format; to discard invalid values, use the date parser's errors='coerce' option."#,
         ),
@@ -1202,28 +1205,28 @@ pub fn template(sentence: Sentence) -> Template {
             r#"no single foreign key leads from a table the query aggregates to the entity table, so the query cannot be gathered"#,
         ),
         S::RouteChosen => said(
-            r#"Table '{aggregated}' reaches table '{entity}' by more than one route of foreign keys, and the labels follow {chosen}, since {decided_by}. Routes found: {routes!R}. To follow another, give the query via: {picks!R}. Naming a link as the entity, such as FOR EACH {last_link}, also chooses its last link."#,
+            r#"Table '{aggregated}' reaches table '{entity}' by more than one route of foreign keys, and the expression follows {chosen}, since {decided_by}. Routes found: {routes!R}. To follow another, give the query via: {picks!R}. Naming a link as the entity, such as FOR EACH {last_link}, also chooses its last link."#,
         ),
         S::RouteChosenMany => said(
-            r#"Table '{aggregated}' reaches table '{entity}' by more than one route of foreign keys, and the labels follow {chosen}, since {decided_by}. Routes found: {routes!R}; and {more:,} more. To follow another, give the query via: {picks!R}. Naming a link as the entity, such as FOR EACH {last_link}, also chooses its last link."#,
+            r#"Table '{aggregated}' reaches table '{entity}' by more than one route of foreign keys, and the expression follows {chosen}, since {decided_by}. Routes found: {routes!R}; and {more:,} more. To follow another, give the query via: {picks!R}. Naming a link as the entity, such as FOR EACH {last_link}, also chooses its last link."#,
         ),
         S::RouteSharedParent => said(
-            r#"Table '{aggregated}' reaches table '{entity}' by no route of foreign keys going only upward, so the labels follow {chosen}, which meets it at the shared parent table '{parent}', since {decided_by}: each '{entity}' row counts the '{aggregated}' rows of its '{parent}' row, and rows of '{entity}' with the same '{parent}' row get the same label. {unlabelled:,} '{entity}' rows the labels read reach no '{parent}' row, and get no label. Routes found: {routes!R}."#,
+            r#"Table '{aggregated}' reaches table '{entity}' by no route of foreign keys going only upward, so the expression follows {chosen}, which meets it at the shared parent table '{parent}', since {decided_by}: each '{entity}' row uses the '{aggregated}' rows of its '{parent}' row within the expression's window. Rows with the same parent and window use the same related rows. The entity's own dates do not define that window. {unlabelled:,} '{entity}' rows reach no '{parent}' row. Routes found: {routes!R}."#,
         ),
         S::RouteSharedParentChosen => said(
-            r#"Table '{aggregated}' reaches table '{entity}' by no route of foreign keys going only upward, so the labels follow {chosen}, which meets it at the shared parent table '{parent}', since {decided_by}: each '{entity}' row counts the '{aggregated}' rows of its '{parent}' row, and rows of '{entity}' with the same '{parent}' row get the same label. {unlabelled:,} '{entity}' rows the labels read reach no '{parent}' row, and get no label. Routes found: {routes!R}. To follow another, give the query via: {picks!R}."#,
+            r#"Table '{aggregated}' reaches table '{entity}' by no route of foreign keys going only upward, so the expression follows {chosen}, which meets it at the shared parent table '{parent}', since {decided_by}: each '{entity}' row uses the '{aggregated}' rows of its '{parent}' row within the expression's window. Rows with the same parent and window use the same related rows. The entity's own dates do not define that window. {unlabelled:,} '{entity}' rows reach no '{parent}' row. Routes found: {routes!R}. To follow another, give the query via: {picks!R}."#,
         ),
         S::RouteBothWays => said(
-            r#"Table '{aggregated}' reaches table '{entity}' only by following links both ways, so the labels follow {chosen}, since {decided_by}: each '{entity}' row counts every '{aggregated}' row this route joins to it, once, so one '{aggregated}' row may count toward several '{entity}' rows. To keep this route however the schema grows, name its last link as the entity: FOR EACH {last_link}. Routes found: {routes!R}."#,
+            r#"Table '{aggregated}' reaches table '{entity}' only by following links both ways, so the expression follows {chosen}, since {decided_by}: each '{entity}' row counts every '{aggregated}' row this route joins to it, once, so one '{aggregated}' row may count toward several '{entity}' rows. To keep this route however the schema grows, name its last link as the entity: FOR EACH {last_link}. Routes found: {routes!R}."#,
         ),
         S::RouteSharedParentMany => said(
-            r#"Table '{aggregated}' reaches table '{entity}' by no route of foreign keys going only upward, so the labels follow {chosen}, which meets it at the shared parent table '{parent}', since {decided_by}: each '{entity}' row counts the '{aggregated}' rows of its '{parent}' row, and rows of '{entity}' with the same '{parent}' row get the same label. {unlabelled:,} '{entity}' rows the labels read reach no '{parent}' row, and get no label. Routes found: {routes!R}; and {more:,} more."#,
+            r#"Table '{aggregated}' reaches table '{entity}' by no route of foreign keys going only upward, so the expression follows {chosen}, which meets it at the shared parent table '{parent}', since {decided_by}: each '{entity}' row uses the '{aggregated}' rows of its '{parent}' row within the expression's window. Rows with the same parent and window use the same related rows. The entity's own dates do not define that window. {unlabelled:,} '{entity}' rows reach no '{parent}' row. Routes found: {routes!R}; and {more:,} more."#,
         ),
         S::RouteChosenSameLastLink => said(
-            r#"Table '{aggregated}' reaches table '{entity}' by more than one route of foreign keys, and the labels follow {chosen}, since {decided_by}. Routes found: {routes!R}. The routes differ only before their last link, {last_link}; to follow another, give the query via: {picks!R}."#,
+            r#"Table '{aggregated}' reaches table '{entity}' by more than one route of foreign keys, and the expression follows {chosen}, since {decided_by}. Routes found: {routes!R}. The routes differ only before their last link, {last_link}; to follow another, give the query via: {picks!R}."#,
         ),
         S::RouteChosenSameLastLinkMany => said(
-            r#"Table '{aggregated}' reaches table '{entity}' by more than one route of foreign keys, and the labels follow {chosen}, since {decided_by}. Routes found: {routes!R}; and {more:,} more. The routes differ only before their last link, {last_link}; to follow another, give the query via: {picks!R}."#,
+            r#"Table '{aggregated}' reaches table '{entity}' by more than one route of foreign keys, and the expression follows {chosen}, since {decided_by}. Routes found: {routes!R}; and {more:,} more. The routes differ only before their last link, {last_link}; to follow another, give the query via: {picks!R}."#,
         ),
         S::RouteLinkNotUsed => said(
             r#"The entity names the link {link}, which points to table '{entity}', and the query reads nothing through it, so the link does not apply: the query is answered as FOR EACH {entity}.{key}."#,
@@ -1433,7 +1436,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"the entity filter {condition!r} selects the labelled examples the model learns from, and does not narrow the {entities} rows named for scoring. Those are scored as given, whether or not they satisfy it. Pass only indices that satisfy the condition if that is what you meant."#,
         ),
         S::FilterReadAsCount => said(
-            r#"Table '{table}' can hold many rows for each '{home}', so the entity filter condition {condition} holds for an entity where some such row, up to the anchor time, meets it, as {counted} does."#,
+            r#"Table '{table}' can hold many rows for each '{home}'. Within the entity filter, {condition} is evaluated as {counted}, counting matching rows up to the anchor time."#,
         ),
         S::ContextAnswersWindowed => said(
             r#"{examples} of the rows sampled as context are the rows being scored, at the same moment, carrying the value being asked for. Rows that carry the answer to the question being asked are not sent as context, so these do not go into it."#,
@@ -1660,6 +1663,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"Failed to add relationship '{relationship}' since {reason}"#,
             Group::ViewReadInPart,
         ),
+        S::QueryCorrection => said("{correction}"),
         S::ViewMeasureNote => said(
             r#"'{measure}' is {function}({table}.{column}, 0, 30, days) over the next 30 days"#,
         ),

@@ -49,6 +49,7 @@ fn column(name: &str, dtype: Dtype, stype: Stype) -> DescribedColumn {
         },
         dtype,
         stype,
+        timestamp_format: None,
         stype_before_key: None,
         nullable: true,
         unique: false,
@@ -531,6 +532,7 @@ fn a_schema_held_with_its_facts_reads_as_the_description() {
 #[test]
 fn standalone_declarations_check_meaning_before_compatibility() {
     let mut input = sdm_contract::ops::CheckColumn {
+        timestamp_format: None,
         name: "amount".into(),
         dtype: Some("string".into()),
         stype: Given::Value("nonsense".into()),
@@ -631,6 +633,7 @@ fn compatibility_ledger_names_each_semantic_assignment_contract() {
     for stype in types {
         let (name, dtype, accepted) = expected(stype);
         let input = sdm_contract::ops::CheckColumn {
+            timestamp_format: None,
             name: "feature".into(),
             dtype: Some(dtype.into()),
             stype: Given::Value(name.into()),

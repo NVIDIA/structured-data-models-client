@@ -370,5 +370,109 @@ def test_postgres_timestamp_precision_keeps_cutoff_in_utc(precision):
             )
             request = materialize(schema, data_coverage=COVERAGE)
             check_examples(request, data['Sales'], LATEST, COVERAGE)
+            assert connection.execute('SHOW TIME ZONE').fetchone() == (
+                'America/New_York',
+            )
         finally:
             connection.execute(f'DROP SCHEMA {namespace} CASCADE')
+
+
+@pytest.mark.parametrize('source', SOURCES)
+def test_context_refills_earlier_complete_windows(source, tmp_path):
+    latest = pd.Timestamp('2024-03-01')
+    days = pd.Timedelta(days=1)
+    expected = {
+        (customer, latest - offset * days)
+        for customer in range(20)
+        for offset in range(2, 52)
+    }
+    sales = pd.DataFrame(
+        [(customer, at + days / 2, 1.0) for customer, at in sorted(expected)],
+        columns=['CustomerKey', 'PurchasedAt', 'Amount'],
+    )
+    sales.insert(0, 'SaleKey', range(len(sales)))
+    data = {
+        'Customers': pd.DataFrame({'CustomerKey': range(20)}),
+        'Sales': sales,
+    }
+    with described(source, data, schema_options(), tmp_path) as schema:
+        request = PredictiveQuery(
+            'PREDICT MAX(Sales.Amount, 0, 1, days) FOR EACH Customers.CustomerKey',
+            schema,
+        ).materialize(
+            indices=[0],
+            model=KumoRelational(),
+            anchor_time=latest + 2 * days,
+            context_anchor_time=latest,
+            num_context_samples=1000,
+            max_pq_iterations=1,
+            data_coverage={'Sales': [['2024-01-01', '2024-03-03']]},
+        )
+    [part] = request.context_report.parts
+    assert (part.kept, part.stopped) == (1000, 'full')
+    for payload in request.payloads:
+        context = frame(payload['context']['instance_table'])
+        dates = pd.to_datetime(context.__kumo_anchor_time).dt.tz_localize(None)
+        assert len(context) == 1000
+        assert (
+            set(zip(context.__kumo_entity_ref_0, dates, strict=True))
+            == expected
+        )
+        assert (context.TARGET == 1.0).all()
+
+
+@pytest.mark.parametrize('source', SOURCES)
+@pytest.mark.parametrize('has_label', [False, True])
+def test_refill_stops_at_the_end_of_confirmed_history(
+    source, has_label, tmp_path
+):
+    data = sales_data()
+    data['Sales'] = data['Sales'].iloc[:1].copy()
+    data['Sales']['PurchasedAt'] = pd.Timestamp(
+        '2024-02-29 12:00' if has_label else '2023-12-01'
+    )
+    with described(source, data, schema_options(), tmp_path) as schema:
+        query = PredictiveQuery(
+            'PREDICT MAX(Sales.Amount, 0, 1, days) FOR EACH Customers.CustomerKey',
+            schema,
+        )
+        options = dict(
+            indices=[0],
+            model=KumoRelational(),
+            anchor_time=pd.Timestamp('2024-03-03'),
+            context_anchor_time=pd.Timestamp('2024-03-01'),
+            num_context_samples=1000,
+            max_pq_iterations=1,
+            data_coverage={'Sales': [['2024-02-28', '2024-03-03']]},
+        )
+        if not has_label:
+            with pytest.raises(StructuredDataError) as error:
+                query.materialize(**options)
+            assert error.value.details.get('reason') == 'no_label'
+            return
+        result = query.materialize(**options)
+    [part] = result.context_report.parts
+    assert (part.kept, part.stopped) == (1, 'source_exhausted')
+    context = frame(result.payloads[0]['context']['instance_table'])
+    assert context.__kumo_entity_ref_0.tolist() == [0]
+    assert pd.Timestamp(context.__kumo_anchor_time[0]).tz_localize(
+        None
+    ) == pd.Timestamp('2024-02-29')
+
+
+@pytest.mark.parametrize('source', SOURCES)
+def test_context_refill_stops_at_its_time_limit(source, tmp_path):
+    data = sales_data()
+    with described(source, data, schema_options(), tmp_path) as schema:
+        result = PredictiveQuery(QUERY, schema).materialize(
+            model=KumoRelational(),
+            indices=[0],
+            anchor_time=FORECAST,
+            data_coverage=COVERAGE,
+            num_context_samples=1000,
+            max_pq_iterations=1,
+            context_time_limit=0,
+        )
+    [part] = result.context_report.parts
+    assert (part.draws, part.kept, part.stopped) == (1, 24, 'time_limit')
+    check_examples(result, data['Sales'], LATEST, COVERAGE)

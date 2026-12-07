@@ -927,10 +927,11 @@ def test_a_single_question_is_one_part(schema):
 
 (ANSWERED,) = split_table('Aggregation', 'Answered')
 
-ANY_VALUE, ORDERED, REFUSED_OPS = split_table(
+ANY_VALUE, ORDERED, STRINGS, REFUSED_OPS = split_table(
     'Comparison',
     'Answered on any value',
     'Answered on numbers and times only',
+    'Answered on strings only',
     'Parsed, then refused',
 )
 
@@ -1059,6 +1060,7 @@ def filtered(comparison: str, against: str) -> str:
 ROW_MEANS = {
     'Answered on any value': (True, True, True),
     'Answered on numbers and times only': (True, True, False),
+    'Answered on strings only': (False, False, True),
     'Parsed, then refused': (False, False, False),
 }
 
@@ -1086,6 +1088,7 @@ def refusal(comparison: str, against: str, schema) -> str | None:
         for row, names in (
             ('Answered on any value', ANY_VALUE),
             ('Answered on numbers and times only', ORDERED),
+            ('Answered on strings only', STRINGS),
             ('Parsed, then refused', REFUSED_OPS),
         )
         for comparison in names
@@ -1558,13 +1561,7 @@ def test_a_forecast_takes_only_a_numerical_forward_target(schema):
         )
 
 
-def test_a_text_column_cannot_be_compared_at_all(schema_with_text):
-    """The rule beneath the comparison table.
-
-    Past 64 distinct values a string is read as text rather than as a label,
-    and then no comparison reaches it, which no row of that table would tell
-    you.
-    """
+def test_text_columns_support_filters_but_not_ordering(schema_with_text):
     from sdm_client.errors import StructuredDataError
 
     for condition in (
@@ -1572,13 +1569,21 @@ def test_a_text_column_cannot_be_compared_at_all(schema_with_text):
         "orders.note != 'x'",
         "orders.note IN ('x', 'y')",
         'orders.note IS NULL',
+        "orders.note CONTAINS 'free note'",
+        "orders.note LIKE 'a free%'",
     ):
-        with pytest.raises(StructuredDataError, match='text column'):
-            resolve(
-                f'PREDICT COUNT(orders.* WHERE {condition}, 0, 30, days) '
-                f'FOR EACH users.user_id',
-                schema_with_text,
-            )
+        request = resolve(
+            f'PREDICT COUNT(orders.* WHERE {condition}, 0, 30, days) '
+            f'FOR EACH users.user_id',
+            schema_with_text,
+        )
+        assert request.task.kind == 'regression'
+    with pytest.raises(StructuredDataError, match='between strings'):
+        resolve(
+            "PREDICT COUNT(orders.* WHERE orders.note < 'x', 0, 30, days) "
+            'FOR EACH users.user_id',
+            schema_with_text,
+        )
 
 
 def test_a_rankings_top_k_is_any_number_of_candidates(schema):
@@ -2378,7 +2383,7 @@ def spelled_in_the_grammar(token: str) -> set[str]:
     'token, answered, refused',
     [
         ('AGGR', ANSWERED, []),
-        ('REL_OP', ANY_VALUE + ORDERED, REFUSED_OPS),
+        ('REL_OP', ANY_VALUE + ORDERED + STRINGS, REFUSED_OPS),
     ],
 )
 def test_the_table_accounts_for_the_whole_language(token, answered, refused):

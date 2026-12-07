@@ -48,6 +48,8 @@ def held_schema(schema: Schema) -> dict[str, Any]:
                     else str(column._stype_before_key)
                 ),
             }
+            if column.timestamp_format is not None:
+                written['timestamp_format'] = column.timestamp_format
             if column._source is not None:
                 written['source'] = column._source.to_contract()
             columns.append(written)

@@ -618,7 +618,9 @@ pub fn check_column(
             serde_json::from_value::<Stype>(serde_json::Value::String(text.clone())).ok()
         })
     };
-    if let (Some(dtype), Some(meaning)) = (&input.dtype, meaning) {
+    if let (Some(dtype), Some(meaning)) = (&input.dtype, meaning)
+        && !(meaning == Stype::Timestamp && input.timestamp_format.is_some())
+    {
         check_compatibility("", &input.name, dtype, meaning, supports, "stype")?;
     }
     Ok(())
@@ -663,7 +665,9 @@ fn assign(
 ) -> Result<(), CoreError> {
     let shape = &mut description.tables[at];
     let index = column_at(shape, column, field)?;
-    if !types.is_unknown(&shape.name, column) {
+    if !types.is_unknown(&shape.name, column)
+        && !(meaning == Stype::Timestamp && shape.columns[index].timestamp_format.is_some())
+    {
         check_compatibility(
             &shape.name,
             column,

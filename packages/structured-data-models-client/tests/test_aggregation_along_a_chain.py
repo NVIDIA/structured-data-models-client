@@ -353,7 +353,7 @@ def assert_one_route_warning(
 ) -> None:
     assert len(caught) == 1, caught
     text = caught[0]
-    assert f'the labels follow {chosen}, {rule}' in text, text
+    assert f'the expression follows {chosen}, {rule}' in text, text
     listed = text.split('Routes found: ')[1]
     # Every other route is offered as the `via` that picks it; routes that
     # differ at their last link may also be chosen by naming it as the

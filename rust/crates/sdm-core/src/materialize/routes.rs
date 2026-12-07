@@ -34,6 +34,44 @@ impl SharedWarning {
     }
 }
 
+pub(super) fn unreached(
+    fetched: &BTreeMap<PathKey, Folded>,
+    examples: &sample::Examples,
+    entity_key: &ArrayRef,
+) -> Result<BTreeMap<PathKey, usize>, CoreError> {
+    fetched
+        .iter()
+        .filter(|(key, _)| key.1.iter().any(|up| !up))
+        .map(|(key, rows)| {
+            let indices: Vec<_> = rows
+                .unreached
+                .iter()
+                .map(|&row| examples.index[row])
+                .collect();
+            let (distinct, _) = distinct_keys(&take(entity_key, &indices)?)?;
+            Ok((key.clone(), distinct.len()))
+        })
+        .collect()
+}
+
+pub(super) fn warn_shared(
+    asker: &Asker,
+    pending: Vec<SharedWarning>,
+    nested: &NestedUnreached,
+    counts: &BTreeMap<PathKey, usize>,
+) {
+    let missing = nested.lock().unwrap_or_else(PoisonError::into_inner);
+    for pending in pending {
+        let count = missing
+            .keys
+            .get(&pending.route)
+            .map(BTreeSet::len)
+            .or_else(|| counts.get(&pending.route).copied())
+            .unwrap_or(0);
+        asker.warn(pending.said(count));
+    }
+}
+
 /// Each windowed aggregation of `asked` whose path the plan chose among
 /// several made to follow the path the planner's rules choose, `plan` made
 /// to hold it, and a warning for each such choice: given here for a path

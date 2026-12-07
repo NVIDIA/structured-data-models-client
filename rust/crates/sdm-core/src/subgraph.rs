@@ -233,10 +233,8 @@ pub(crate) struct Walk<'a> {
     /// the reference's sampler neither reads nor sends
     /// (`get_exclude_cols_dict`, `exclude_cols_dict`).
     pub excluded: &'a [(String, String)],
-    /// The look-back rate of each table referring to another, where the
-    /// provider's neighbor reads look back as the reference's warehouse
-    /// samplers do (`ProviderCapabilities::neighbor_lookback`); empty for
-    /// any other provider.
+    /// The rates used for warehouse arithmetic on legacy negative and
+    /// expression limits (`ProviderCapabilities::neighbor_lookback`).
     pub lookback: &'a [Lookback],
 }
 
@@ -687,14 +685,13 @@ impl Walk<'_> {
         let mut neighbor_seeds = Vec::with_capacity(referring.len());
         for (src, fkey) in &referring {
             let src_table = table_named(self.graph, src)?;
-            // Where the provider looks back as the reference's warehouse
-            // samplers do, each seed's window starts that far before its
-            // anchor, exclusive (`_by_fkey`'s `start_time`); a missing
-            // anchor stays missing, and a start before the earliest time
-            // the reference holds is that time.
+            // A table-wide rate cannot bound one entity's latest N rows:
+            // sparse keys may have their entire history before that bound.
+            // Preserve provider arithmetic for legacy non-unsigned limits.
             let lookback = src_table
                 .time_column
                 .as_ref()
+                .filter(|_| !matches!(neighbors, sdm_contract::data::NeighborLimit::Unsigned(_)))
                 .and_then(|_| {
                     self.lookback
                         .iter()

@@ -156,6 +156,7 @@ async fn run(
         received: column.received.clone(),
         dtype: column.dtype,
         stype: column.stype,
+        timestamp_format: None,
         stype_before_key: None,
         nullable: column.nullable,
         unique: false,

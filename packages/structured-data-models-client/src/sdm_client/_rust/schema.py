@@ -33,6 +33,7 @@ def from_source(
     relationships: Sequence[Relationship] | None,
     check_keys: bool,
     columns: Mapping[str, Sequence[str]] | None = None,
+    timestamp_formats: Mapping[str, Mapping[str, str]] | None = None,
 ) -> Schema:
     r"""The schema of the tables named, or of every table, of the DuckDB,
     SQLite or Postgres ``source``, described on the core; of a table
@@ -68,6 +69,11 @@ def from_source(
     # Each table's source a relation of one part, its name never split on
     # a dot (contract v26, design choice 12).
     spec = {
+        **(
+            {'timestamp_formats': timestamp_formats}
+            if timestamp_formats
+            else {}
+        ),
         'tables': [
             {
                 'name': name,
@@ -112,6 +118,9 @@ def from_source(
     schema = build(
         cls, source, json.loads(finished.take(described.description))
     )
+    from sdm_client.schema import _set_timestamp_formats
+
+    _set_timestamp_formats(schema, timestamp_formats)
     schema._conversion_notes = conversion_notes(described.notes, schema)
     return schema
 
@@ -175,6 +184,7 @@ def build(cls: type[Schema], source: Any, described: dict[str, Any]) -> Schema:
             made = Column.__new__(Column)
             for field, value in (
                 ('name', column['name']),
+                ('timestamp_format', column.get('timestamp_format')),
                 ('dtype', dtype),
                 ('stype', column['stype']),
                 ('untyped', False),

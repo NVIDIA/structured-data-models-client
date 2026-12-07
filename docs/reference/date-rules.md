@@ -21,6 +21,34 @@ Older pandas investigations remain in Git history at `0b3afe8fa:docs/design/date
 A string column is not automatically a timestamp merely because its values resemble dates.
 Timestamp inference and declared timestamp roles decide whether these conversions apply.
 
+## Explicit column formats
+
+Supply `timestamp_formats` to `Schema.from_data` or `Schema.from_source` to
+specify the representation of a clock. For example,
+`timestamp_formats={'orders': {'placed': '%d/%m/%Y'}}` reads
+`03/04/2024` as April 3. The pattern `%m/%d/%Y` reads the same value as
+March 4. For a linked clock, configure the parent column that holds the value.
+To update a format, assign `schema['orders']['placed'].timestamp_format`.
+Assign `None` to restore the default reader.
+
+Calendar formats use strftime-style fields. Use `%f` for fractional seconds,
+`%z` for offsets such as `+0130`, and `%:z` for `+01:30`.
+An offset selects the UTC instant. For numeric values, specify a Unix epoch
+unit of `s`, `ms`, `us`, or `ns`. Negative counts precede the epoch.
+A fractional count must resolve to a whole number of nanoseconds.
+Missing cells retain their missing value. An invalid value reports its
+column, format and an example when the query reads it.
+
+PQL date predicates use the parsed timestamps, including predicates on a
+related parent column and on its minimum or maximum. For example,
+`Sales.PurchasedAt > 2024-03-01` compares instants even when the source stores
+Unix seconds. A primary key that also supplies a clock keeps its original
+identity for key lookups and comparisons.
+
+In Java, use `FromSourceOptions.builder().timestampFormat(table, column, format)`
+or `schema.withTimestampFormat(table, column, format)`. The latter returns an
+edited schema. Retrieve its setting with `Column.timestampFormat()`.
+
 ## Time columns read through relationships
 
 `time_columns={'Sales': 'OrderDateKey.Date'}` reads each sale's time from
@@ -168,7 +196,7 @@ Historical packed-date and natural-language behavior is intentionally unsupporte
 ## Timezone and range ownership
 
 The core resolves named zones through host-specified directories, then its bundled database; typed zoned timestamps already identify instants.
-Named-zone handling is separate from the text-format list, which admits only UTC/GMT and explicit offsets.
+Default text parsing admits only UTC/GMT and explicit offsets. An explicit format can use `%Q` for an IANA zone such as `America/New_York`. A local time that repeats or does not exist at a daylight-saving transition is rejected unless a matching explicit offset identifies the instant. Conflicting zone and offset values are rejected.
 Arrow conversion checks the range of the requested unit; the text reader's calendar range does not promise that every year fits signed nanoseconds.
 PQL additionally honors `HostFacts.date_literal_range` where a host representation is narrower.
 

@@ -238,7 +238,8 @@ pub(crate) async fn extract(
     for warning in std::mem::take(&mut plan.link_warnings) {
         asker.warn(warning);
     }
-    super::routes::choose(asker, frames.as_ref(), &graph, &mut asked, &mut plan).await?;
+    let shared_warnings =
+        super::routes::choose(asker, frames.as_ref(), &graph, &mut asked, &mut plan).await?;
     super::lookups::validate(asker, inputs.frames.as_ref(), &graph, &plan).await?;
     let entity = graph
         .table(&asked.entity_table)
@@ -583,10 +584,11 @@ pub(crate) async fn extract(
     examples.index.truncate(trials);
     examples.anchors.truncate(trials);
     let entity_rows: Vec<usize> = examples.index.iter().map(|i| kept[*i]).collect();
+    let nested_unreached = NestedUnreached::default();
     let labelling = Labelling {
         graph: &graph,
         plan: &plan,
-        nested_unreached: None,
+        nested_unreached: Some(&nested_unreached),
         nested_unreached_reserved: 0,
         asker,
         times: &times,
@@ -598,6 +600,8 @@ pub(crate) async fn extract(
     let fetched = labelling
         .read(&all_fetches, &asked.every_windowed())
         .await?;
+    let unreached = super::routes::unreached(&fetched, &examples, &entity_key)?;
+    super::routes::warn_shared(asker, shared_warnings, &nested_unreached, &unreached);
     let labelled = label_examples(
         &asked,
         &labelling,

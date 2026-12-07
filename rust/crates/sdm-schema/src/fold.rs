@@ -356,6 +356,7 @@ fn hidden(name: &str) -> DescribedColumn {
         received: ColumnType::Utf8,
         dtype: Dtype::String,
         stype: Stype::Id,
+        timestamp_format: None,
         stype_before_key: None,
         nullable: true,
         unique: false,
@@ -413,6 +414,13 @@ pub fn operational(description: &SourceDescription) -> Folded {
             && !table.columns.iter().any(|c| c.name == fold.column)
         {
             table.columns.push(hidden(&fold.column));
+            let state = out.inference.get_or_insert_with(Default::default);
+            state
+                .folded_key_parts
+                .extend(fold.parts.iter().map(|column| ColumnRef {
+                    table: fold.table.clone(),
+                    column: column.clone(),
+                }));
         }
     }
     for table in &mut out.tables {

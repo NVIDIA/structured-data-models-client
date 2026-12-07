@@ -25,7 +25,9 @@ def withhold_join_paths(monkeypatch: pytest.MonkeyPatch) -> None:
 
     def capabilities(self: KitRun) -> dict[str, bool]:
         held = declared(self)
-        held.pop('join_paths', None)
+        # The public capabilities also declare this flag now; override it
+        # explicitly when the core merges the kit's wire capabilities.
+        held['join_paths'] = False
         return held
 
     monkeypatch.setattr(KitRun, '_cores_capabilities', capabilities)

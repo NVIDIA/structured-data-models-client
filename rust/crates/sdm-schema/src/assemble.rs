@@ -471,6 +471,7 @@ fn assemble_described(
     warnings.extend(fold::read(&unsaid));
 
     let inference = ops::SchemaInference {
+        folded_key_parts: Vec::new(),
         unknown_tables: BTreeSet::new(),
         key_declared: BTreeSet::new(),
         time_declared: given.time_columns.cloned().unwrap_or_default(),
@@ -553,6 +554,7 @@ fn described_table(table: InferredTable, duplicates: Option<Scalar>) -> Describe
                 received: c.received,
                 dtype: c.dtype,
                 stype: c.stype,
+                timestamp_format: c.timestamp_format.clone(),
                 stype_before_key: c.stype_before_key,
                 nullable: c.nullable,
                 unique: c.unique,
@@ -857,7 +859,9 @@ fn apply_described_keys_and_times(
             table.time_column = Some(column.clone());
             continue;
         }
-        if !matches!(timed.dtype, Dtype::Date | Dtype::Time | Dtype::String) {
+        if timed.timestamp_format.is_none()
+            && !matches!(timed.dtype, Dtype::Date | Dtype::Time | Dtype::String)
+        {
             return Err(meaning_not_carried(
                 name,
                 column,
@@ -1952,6 +1956,7 @@ mod tests {
             received,
             dtype,
             stype: Stype::Categorical,
+            timestamp_format: None,
             stype_before_key: None,
             nullable: true,
             unique: false,

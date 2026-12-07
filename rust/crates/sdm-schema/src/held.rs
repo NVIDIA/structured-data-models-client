@@ -77,7 +77,11 @@ impl Read {
         for table in &mut description.tables {
             for column in &mut table.columns {
                 if let Some(dtype) = self.retyped.get(&(table.name.clone(), column.name.clone())) {
-                    column.dtype = *dtype;
+                    // An explicitly boolean integer flag keeps the shared
+                    // zero/nonzero conversion when data is read.
+                    if !(column.dtype == Dtype::Bool && column.received.to_arrow().is_integer()) {
+                        column.dtype = *dtype;
+                    }
                 }
             }
         }
@@ -181,6 +185,14 @@ pub fn named_dtype(name: &str) -> Option<Dtype> {
 pub fn type_matches(name: &str, source: Dtype) -> bool {
     match named_dtype(name) {
         None | Some(Dtype::Unsupported) => true,
+        Some(Dtype::Bool)
+            if matches!(
+                source,
+                Dtype::Int | Dtype::Byte | Dtype::Int16 | Dtype::Int32 | Dtype::Int64
+            ) =>
+        {
+            true
+        }
         Some(given) => kind(given) == kind(source),
     }
 }
@@ -355,6 +367,7 @@ fn read_with_frame_widths(
                 dtype,
                 received: facts.received,
                 stype: column.stype,
+                timestamp_format: column.timestamp_format.clone(),
                 stype_before_key: column.stype_before_key,
                 nullable: facts.nullable,
                 unique: facts.unique,
@@ -489,6 +502,7 @@ fn held_column(
         name: column.name.clone(),
         dtype: Some(column.dtype.wire_name().to_owned()),
         stype: column.stype,
+        timestamp_format: column.timestamp_format.clone(),
         stype_before_key: column.stype_before_key,
         source: (!lacking).then(|| {
             // The source's data type of a column the caller retyped, which

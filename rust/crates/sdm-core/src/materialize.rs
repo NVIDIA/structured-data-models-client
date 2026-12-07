@@ -405,6 +405,7 @@ enum Test {
     Compare(labels::RelOp, Option<labels::Constant>),
     /// `IN (constants)`.
     In(Vec<labels::Constant>),
+    Text(labels::TextOp, String),
 }
 
 /// What a query predicts, in the shapes this build labels.
@@ -1348,7 +1349,22 @@ fn test_of(op: ConditionOp, value: &PqlNode) -> Result<Test, CoreError> {
                 .collect::<Result<Vec<_>, _>>()?;
             return Ok(Test::In(values));
         }
-        _ => return Err(assumed(Rule::TextOrder)),
+        ConditionOp::IsIn => return Err(invariant(Invariant::WellFormedCondition)),
+        ConditionOp::Contains
+        | ConditionOp::NotContains
+        | ConditionOp::StartsWith
+        | ConditionOp::EndsWith => {
+            let PqlLiteral::String { value } = literal else {
+                return Err(invariant(Invariant::ComparedWithConstants));
+            };
+            let op = match op {
+                ConditionOp::Contains => labels::TextOp::Contains,
+                ConditionOp::NotContains => labels::TextOp::NotContains,
+                ConditionOp::StartsWith => labels::TextOp::StartsWith,
+                _ => labels::TextOp::EndsWith,
+            };
+            return Ok(Test::Text(op, value.clone()));
+        }
     };
     Ok(Test::Compare(rel, constant(literal)?))
 }
@@ -1895,6 +1911,48 @@ impl Times {
         array: &ArrayRef,
         order: Option<sdm_engine::time::text::Order>,
     ) -> Result<Option<ArrayRef>, CoreError> {
+        if let Some(format) = table
+            .column(name)
+            .and_then(|c| c.timestamp_format.as_deref())
+            && !matches!(
+                array.data_type(),
+                DataType::Timestamp(_, _) | DataType::Date32
+            )
+        {
+            let epoch = matches!(format, "s" | "ms" | "us" | "ns");
+            let text = matches!(array.data_type(), DataType::Utf8 | DataType::LargeUtf8);
+            let mut nanos = Vec::with_capacity(array.len());
+            let column = self.linked_path.clone().unwrap_or_else(|| {
+                let original = sdm_contract::names::derived_time_written(name);
+                format!("{}.{}", table.name, original.as_deref().unwrap_or(name))
+            });
+            for row in 0..array.len() {
+                if array.is_null(row) {
+                    nanos.push(None);
+                    continue;
+                }
+                let value = arrow_cast::display::array_value_to_string(array, row)
+                    .map_err(|_| internal("a timestamp value could not be shown"))?;
+                let parsed = if epoch && array.data_type().is_numeric() {
+                    sdm_engine::time::text::epoch_nanos(&value, format)
+                } else if !epoch && text {
+                    sdm_engine::time::text::formatted(&value, format)
+                } else {
+                    None
+                };
+                let at = parsed.ok_or_else(|| {
+                    CoreError::new(
+                        Sentence::TimestampFormatUnread,
+                        "value does not match the configured timestamp format",
+                    )
+                    .with_field("column", Detail::text(&column))
+                    .with_field("example", Detail::text(&value))
+                    .with_field("format", Detail::text(format))
+                })?;
+                nanos.push(Some(at));
+            }
+            return Ok(Some(Arc::new(TimestampNanosecondArray::from(nanos))));
+        }
         macro_rules! unzoned {
             ($t:ty) => {
                 Arc::new(
@@ -3084,7 +3142,10 @@ pub(crate) fn meanings_carried(
     for table in &marked.tables {
         for column in &table.columns {
             let unknown = types.is_some_and(|t| t.is_unknown(&table.name, &column.name));
-            if unknown || crate::edit::supports(column.stype, column.dtype) {
+            if unknown
+                || crate::edit::supports(column.stype, column.dtype)
+                || column.stype == Stype::Timestamp && column.timestamp_format.is_some()
+            {
                 continue;
             }
             let stype = name_of(serde_json::to_value(column.stype));
@@ -4751,6 +4812,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // sample is still a sample of the same rows.
     let mut draw_size = trials;
     let mut drawn_rows: u64 = 0;
+    let mut budget_used: u64 = 0;
     // The rows the last draw read.
     let mut last_drawn: usize;
     let mut draws: u32 = 0;
@@ -5076,14 +5138,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         let fetched = labelling
             .read(&labelled_fetches, &asked.every_windowed())
             .await?;
-        for (key, rows) in &fetched {
-            if key.1.iter().any(|up| !up) {
-                let unreached: Vec<usize> =
-                    rows.unreached.iter().map(|&e| examples.index[e]).collect();
-                let (distinct, _) = distinct_keys(&take(&entity_key, &unreached)?)?;
-                unreached_entities.insert(key.clone(), distinct.len());
-            }
-        }
+        unreached_entities.extend(routes::unreached(&fetched, &examples, &entity_key)?);
 
         let mut labelled = label_examples(&asked, &labelling, fetched, &examples, &nan_key)?;
         answering = 0;
@@ -5113,6 +5168,17 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         draws += 1;
         last_drawn = sampled.num_rows();
         drawn_rows = drawn_rows.saturating_add(sampled.num_rows() as u64);
+        // A short entity draw can still fill the candidate limit across
+        // historical anchors. Exhaustion is measured in customer/date pairs
+        // on that path. An explicit allowlist already includes every entity.
+        let sampled_pairs = if context_indices.is_some() {
+            examples.index.len()
+        } else if span.is_some() && row_anchors.is_none() {
+            examples.index.len().max(last_drawn)
+        } else {
+            last_drawn
+        };
+        budget_used = budget_used.saturating_add(sampled_pairs.max(last_drawn) as u64);
         let next = if context_timed_out && labelled_rows.len() < wanted_examples {
             Err(ContextStop::TimeLimit)
         } else if context_indices.is_some() && span.is_none() {
@@ -5124,14 +5190,10 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         } else {
             next_draw(
                 draw_size,
-                if context_indices.is_some() {
-                    examples.index.len()
-                } else {
-                    sampled.num_rows()
-                },
+                sampled_pairs,
                 labelled_rows.len(),
                 wanted_examples,
-                drawn_rows,
+                budget_used,
             )
         }
         .and_then(|larger| {
@@ -5169,17 +5231,12 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     coverage::shortage(asker, skipped_coverage_windows);
     // Each route through a shared parent said, with how many of the
     // entities labelled reach no parent.
-    for pending in shared_warnings {
-        let unreached = nested_unreached
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .keys
-            .get(&pending.route)
-            .map(BTreeSet::len)
-            .or_else(|| unreached_entities.get(&pending.route).copied())
-            .unwrap_or(0);
-        asker.warn(pending.said(unreached));
-    }
+    routes::warn_shared(
+        asker,
+        shared_warnings,
+        &nested_unreached,
+        &unreached_entities,
+    );
     drop(nested_unreached);
     let gathered = labelled_rows.len().min(context_examples);
     if gathered == 0 && (answering > 0 || context_indices.is_some()) {
@@ -5507,17 +5564,15 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             mode
         },
     )?;
-    // Each fact table's look-back rate, where the provider's neighbor
-    // reads look back no further than the reference's warehouse samplers.
-    let lookback = if frames.is_some() {
-        Vec::new()
-    } else {
-        lookbacks(&mut memo, &read_times, &graph).await?
-    };
     // A table of values is one hop further from its rows (Decision 6).
     let walk_hops = match values_entity {
         Some(built) => values::hops(asker, built, walk_hops, deferred.neighbors.is_some()),
         None => walk_hops,
+    };
+    let lookback = if frames.is_none() && walk_hops.needs_lookback_rate() {
+        lookbacks(&mut memo, &read_times, &graph).await?
+    } else {
+        Vec::new()
     };
     let hops_ignored = options::hops_ignored(&deferred);
     // The engine says it ignores `num_hops` where `num_neighbors` is given
@@ -5532,6 +5587,19 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         });
     }
     excluded_by_caller(&graph, &exclude_cols, &mut excluded)?;
+    // A formatted clock is a normalized operational copy of a public column.
+    // It remains available to eligibility and window reads even when the
+    // model-facing feature was excluded.
+    for table in &graph.tables {
+        if let Some(clock) = table.time_column.as_deref()
+            && sdm_contract::names::derived_time_written(clock).is_some()
+            && table
+                .column(clock)
+                .is_some_and(|c| c.timestamp_format.is_some())
+        {
+            excluded.push((table.name.clone(), clock.to_owned()));
+        }
+    }
     // An inline text clock's parsed copy is operational only. Its original
     // timestamp feature is still normalized by Times::read, unless the caller
     // excluded it; never send a second copy that bypasses that exclusion.
@@ -5812,19 +5880,61 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
 /// the query and each error PQL found (its message names where), for the
 /// host's words (`PredictiveQuery._refusal`).
 fn unresolved(query: &str, diagnostics: &[sdm_contract::ops::PqlDiagnostic]) -> CoreError {
-    let reasons: Vec<Scalar> = diagnostics
+    let errors: Vec<_> = diagnostics
         .iter()
         .filter(|d| d.severity == sdm_contract::ops::Severity::Error)
-        .map(|d| Scalar::Utf8(d.message.clone()))
         .collect();
+    let correction = |d: &sdm_contract::ops::PqlDiagnostic| {
+        d.remedy
+            .as_ref()
+            .and_then(|r| r.fields.get("correction"))
+            .and_then(|value| match value {
+                Detail::Scalar(Scalar::Utf8(text)) => Some(text.clone()),
+                _ => None,
+            })
+    };
     invalid(
         Sentence::Unresolved,
         "the query does not resolve against the schema",
         "query",
     )
-    .with_field("reason", Detail::text("unresolved"))
+    .with_field(
+        "reason",
+        Detail::text(errors.first().map_or("unresolved", |d| d.code.as_str())),
+    )
     .with_field("query", Detail::text(query))
-    .with_field("reasons", Detail::List(reasons))
+    .with_field(
+        "reasons",
+        Detail::List(
+            errors
+                .iter()
+                .map(|d| {
+                    Scalar::Utf8(match correction(d) {
+                        Some(fix) => format!("{} {fix}", d.message),
+                        None => d.message.clone(),
+                    })
+                })
+                .collect(),
+        ),
+    )
+    .with_field(
+        "codes",
+        Detail::List(
+            errors
+                .iter()
+                .map(|d| Scalar::Utf8(d.code.clone()))
+                .collect(),
+        ),
+    )
+    .with_field(
+        "remedies",
+        Detail::List(
+            errors
+                .iter()
+                .filter_map(|d| correction(d).map(Scalar::Utf8))
+                .collect(),
+        ),
+    )
 }
 
 /// The refusal of anchors set apart where one is each entity's own time
@@ -7649,6 +7759,8 @@ async fn step_rows(
             (rows, batch)
         }
     };
+    // Apply the same time, boolean and exact-number conversions as a direct read.
+    let rows = times.read(asker, table, rows)?;
     let found = Arc::clone(named(&rows, column)?);
     Ok((found, batch.into_iter().map(Some).collect()))
 }
@@ -7686,6 +7798,7 @@ async fn step_batch(
             (rows, batch)
         }
     };
+    let rows = times.read(asker, table, rows)?;
     Ok((rows, batch.into_iter().map(Some).collect()))
 }
 
@@ -8189,6 +8302,11 @@ fn tested(target: labels::Target, test: &Test) -> labels::Target {
         Test::In(values) => labels::Target::Member {
             target,
             values: values.clone(),
+        },
+        Test::Text(op, value) => labels::Target::Text {
+            target,
+            op: *op,
+            value: value.clone(),
         },
     }
 }
@@ -8924,15 +9042,15 @@ mod lifted {
     }
 
     #[test]
-    fn a_text_operator_is_refused_by_its_rule() {
-        let query = lifted(
+    fn text_filters_are_evaluated_by_the_client() {
+        let query = validated(
             "PREDICT COUNT(orders.* WHERE orders.status STARTS WITH 'a', 0, 30, days) \
              FOR EACH users.user_id",
             true,
-            Rule::TextOrder,
-            |c| c.text_order = true,
-        );
-        refused_by(asked(&query.0, &query.1), Rule::TextOrder);
+            |_| (),
+        )
+        .unwrap();
+        assert!(asked(&query.0, &query.1).is_ok());
     }
 
     #[test]

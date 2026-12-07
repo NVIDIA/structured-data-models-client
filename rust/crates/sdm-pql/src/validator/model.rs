@@ -253,10 +253,8 @@ impl ModelValidator<'_> {
         };
         if let Some((target, op, value, input_op)) = condition {
             let string_value = ast::dtype(&value) == Some(ast::NodeDtype::Plain(Dtype::String));
-            let unsupported = matches!(
-                op,
-                Op::Str(_) | Op::Rel(RelOp::Leq | RelOp::Geq | RelOp::Lt | RelOp::Gt)
-            );
+            let unsupported =
+                matches!(op, Op::Rel(RelOp::Leq | RelOp::Geq | RelOp::Lt | RelOp::Gt));
             if string_value && unsupported && !self.permits.text_order {
                 let op_rep = input_op.unwrap_or_else(|| op.value().to_string());
                 response.errors.push(ValidationError::new(
@@ -291,6 +289,7 @@ impl ModelValidator<'_> {
             } else if !(matches!(target_stype, Some(Stype::Numerical | Stype::Categorical))
                 || (target_stype == Some(Stype::Timestamp) && self.permits.timestamp_columns)
                 || target_stype == Some(Stype::Id)
+                || target_stype == Some(Stype::Text)
                 || self.permits.any_column_in_filters)
             {
                 response.errors.push(ValidationError::new(

@@ -460,6 +460,8 @@ pub enum OperationResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CheckColumn {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_format: Option<String>,
     pub name: String,
     pub dtype: Option<String>,
     pub stype: Given<String>,
@@ -708,6 +710,8 @@ pub struct DescribeSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SourceSpec {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub timestamp_formats: BTreeMap<String, BTreeMap<String, String>>,
     /// The tables to describe, in order, each by the name the schema gives
     /// it and the name the source holds it under; empty, every table the
     /// source lists, each under its own name.
@@ -856,6 +860,8 @@ pub struct DescribedColumn {
     /// schema, what the host holds, from which the core marks the columns
     /// joined on again.
     pub stype_before_key: Option<Stype>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_format: Option<String>,
     /// Whether the column may hold no value, as the catalog declares it:
     /// neither declared `NOT NULL` nor part of the declared primary key.
     pub nullable: bool,
@@ -974,6 +980,10 @@ pub struct HeldSchema {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SchemaInference {
+    /// Physical columns of hidden folded keys in the operational schema.
+    /// Their raw values still identify rows when they have timestamp formats.
+    #[serde(skip)]
+    pub folded_key_parts: Vec<ColumnRef>,
     /// Older records have no evidence of whether missing choices were explicit.
     pub unknown_tables: BTreeSet<String>,
     pub key_declared: BTreeSet<String>,
@@ -1062,6 +1072,8 @@ pub struct HeldColumn {
     /// What the column meant before the schema joined on it, as the host
     /// holds it ([`DescribedColumn::stype_before_key`]).
     pub stype_before_key: Option<Stype>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_format: Option<String>,
     /// What the source said of the column when it was described or last
     /// edited, as the core answered it; absent from the JSON for a column
     /// the source was never asked of (built by hand). A column with none,

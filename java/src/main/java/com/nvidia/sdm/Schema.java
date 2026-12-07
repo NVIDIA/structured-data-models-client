@@ -209,7 +209,7 @@ public final class Schema {
         Host.run(operation, attachments, new Host.Call(chosen.provider(), null, held))) {
       Results.Described described =
           (Results.Described) Results.expect(finished.result(), "describe_source");
-      return described(read(finished.bytes(described.description())), source)
+      return options.applyFormats(described(read(finished.bytes(described.description())), source))
           .withConversionNotes(described.notes());
     }
   }
@@ -370,6 +370,27 @@ public final class Schema {
   }
 
   // --- edits ----------------------------------------------------------------------------
+
+  /** Set a column's date pattern or Unix epoch unit. A null format restores the default. */
+  public Schema withTimestampFormat(String tableName, String columnName, String format) {
+    Table table = table(tableName);
+    Column column = table.column(columnName);
+    if (format != null && format.isBlank()) {
+      throw new StructuredDataException("timestamp format must be nonempty", "INVALID_REQUEST",
+          Map.of("table", tableName, "column", columnName), null);
+    }
+    List<Column> columns = new ArrayList<>(table.columns());
+    columns.set(columns.indexOf(column), new Column(column.name(), column.dtype(), column.stype(),
+        column.stypeBeforeKey(), column.source(), format));
+    List<Table> changed = new ArrayList<>(tables);
+    changed.set(changed.indexOf(table), new Table(table.name(), table.sourceName(), columns,
+        table.primaryKey(), table.timeColumn().orElse(null), table.endTimeColumn().orElse(null),
+        table.duplicateKeysOrNull(), table.calculatedColumns()));
+    Schema result = new Schema(changed, relationships, source, conversionNotes);
+    result.data = data;
+    result.inference = inference;
+    return result;
+  }
 
   /** This schema with {@code table}'s primary key set to {@code columns}, in order. */
   public Schema withPrimaryKey(String table, String... columns) {
@@ -603,6 +624,7 @@ public final class Schema {
         each.put("name", column.name());
         each.put("dtype", column.dtype());
         each.put("stype", column.stype());
+        column.timestampFormat().ifPresent(format -> each.put("timestamp_format", format));
         each.put("stype_before_key", column.stypeBeforeKey());
         if (column.source() != null) {
           each.put("source", column.source());
@@ -698,7 +720,8 @@ public final class Schema {
                 (String) dtype,
                 (String) column.get("stype"),
                 (String) column.get("stype_before_key"),
-                facts));
+                facts,
+                (String) column.get("timestamp_format")));
       }
       tables.add(table(table, columns));
     }
@@ -723,7 +746,8 @@ public final class Schema {
                 (String) column.get("dtype"),
                 (String) column.get("stype"),
                 (String) column.get("stype_before_key"),
-                (Map<String, Object>) column.get("source")));
+                (Map<String, Object>) column.get("source"),
+                (String) column.get("timestamp_format")));
       }
       tables.add(table(table, columns));
     }

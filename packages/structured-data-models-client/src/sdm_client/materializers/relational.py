@@ -52,6 +52,7 @@ class RelationalMaterializer:
 
         self._core_notice_state = _NoticeState()
         self._core_frame_graph: Any = None
+        self._core_frame_formats: tuple[tuple[str, str, str], ...] = ()
         self._core_frame_lock = threading.Lock()
 
     def materialize(

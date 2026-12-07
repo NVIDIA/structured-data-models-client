@@ -53,6 +53,32 @@ class LabelArithmeticTest {
             NestedCountFiltersTest.assertLabels(schema, "PREDICT COUNT(Sales.* WHERE " + condition + suffix,
                 NestedCountFiltersTest.ANCHOR, Map.of(0L, 1.0, 1L, 3.0, 2L, 1.0));
           }
+          for (String condition : List.of("Sales.Channel CONTAINS 'web'", "Sales.Channel LIKE '%web%'",
+              "Sales.Channel STARTS WITH 'we'", "Sales.Channel ENDS WITH 'eb'")) {
+            NestedCountFiltersTest.assertLabels(schema, "PREDICT COUNT(Sales.* WHERE " + condition + suffix,
+                NestedCountFiltersTest.ANCHOR, Map.of(0L, 1.0, 1L, 2.0, 2L, 0.0));
+          }
+          for (String condition : List.of("Sales.Channel CONTAINS 'WEB'", "Sales.Channel CONTAINS '雪'")) {
+            NestedCountFiltersTest.assertLabels(schema, "PREDICT COUNT(Sales.* WHERE " + condition + suffix,
+                NestedCountFiltersTest.ANCHOR, Map.of(0L, 0.0, 1L, 0.0, 2L, 0.0));
+          }
+          var mismatch = assertThrows(StructuredDataException.class,
+              () -> PredictiveQuery.parse("PREDICT COUNT(Sales.* WHERE Sales.Amount = '7'" + suffix)
+                  .labels(schema, LabelsOptions.builder(100).anchorTime(NestedCountFiltersTest.ANCHOR).build()));
+          assertEquals("INVALID_REQUEST", mismatch.code());
+          assertEquals("PQL_TYPE_CONSTANT_MISMATCH", mismatch.details().get("reason"));
+          assertTrue(mismatch.getMessage().contains("Sales.Amount = 7"));
+          assertTrue(mismatch.details().get("remedies").toString().contains("Sales.Amount = 7"));
+          NestedCountFiltersTest.assertLabels(schema, "PREDICT COUNT(Sales.* WHERE Sales.Amount = 7" + suffix,
+              NestedCountFiltersTest.ANCHOR, Map.of(0L, 0.0, 1L, 1.0, 2L, 0.0));
+          var notices = AmbiguousLinksTest.warningsOf("FILTER_CHOSE_EXAMPLES", () -> {
+              NestedCountFiltersTest.assertLabels(schema,
+                  "PREDICT COUNT(Sales.*" + suffix + " WHERE NOT (Sales.Channel = 'web')",
+                  java.time.LocalDateTime.of(2024, 3, 31, 0, 0), Map.of(2L, 0.0));
+              return null;
+          });
+          assertEquals(1, notices.size());
+          assertTrue(notices.get(0).contains("NOT (COUNT("), notices.toString());
           var error = assertThrows(StructuredDataException.class,
               () -> PredictiveQuery.parse("PREDICT SUM(Sales.WideAmount" + suffix).labels(schema,
                   LabelsOptions.builder(100).anchorTime(NestedCountFiltersTest.ANCHOR).build()));

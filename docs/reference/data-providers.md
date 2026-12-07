@@ -240,6 +240,20 @@ The built-in DuckDB source took 25 s to 51 s on the same queries.
 A source that declares a request must answer it exactly as the client would: the same rows, and, with `per_seed`, the same order.
 Running the same queries with and without the request declared, and comparing the requests they make, checks that, as [`test_trino_source.py`](../../packages/structured-data-models-client/tests/test_trino_source.py) does.
 
+## Optional operations without SQL
+
+Custom sources can opt into the same typed optimizations used by built-in sources.
+All three capabilities default to false, independently; undeclared operations keep their existing bounded fallback.
+Python uses the types in `sdm_client.provider`; Java uses the matching nested records in `DataRequest` and builder methods on `Capabilities`.
+
+- `Relation.group` is a `Grouped`: distinct non-null values from its `GroupedSide` relations, a count of member rows through the cutoff, and an optional earliest member time.
+- `Relation.mask` is a `Masked`: its column becomes null where the typed filter does not hold. Apply the entire filter exactly, even when ordinary scans may return extra rows.
+- `Relation.derived_time` is a `DerivedTimeColumn`: follow its `DerivedTimeStep` links, read its named column, and append a time using `TimeReading.TIME` or `YYYYMMDD`. Missing links and invalid YYYYMMDD dates produce nulls.
+- `PathTotals` carries a `PathRead` and `PathTotal`. Follow distinct keys through every `PathHop`, preserve duplicate fact rows, and apply each seed's exact lower and upper time bounds. Return the int64 columns `BATCH_COLUMN`, `PATH_GROUP`, `PATH_COUNT`, `PATH_HIGH`, `PATH_LOW`, and `PATH_VALUE`. A broken climb has a null group; the exact sum is `high * 2**32 + low`; MIN/MAX use `PATH_VALUE`.
+
+These forms contain no SQL expressions. They are separate from `derived_relations`, which supports a source's SQL expressions for semantic models.
+Advertise an optimization only when the source implements its whole contract. A source that cannot apply a join, member filter, or date window exactly must leave that capability disabled. The core sends path totals only for eligible unfiltered exact aggregates; other aggregates use row reads. If the declared fallback budget is insufficient, the operation fails with a resource-limit error. If a declared source operation fails, that failure is reported rather than silently retried as a scan.
+
 ## Describe answers
 
 Each `describe` request asks for one part of the catalog, for the tables it names, or every table when it names none.
@@ -251,6 +265,8 @@ Each `describe` request asks for one part of the catalog, for the tables it name
 | `keys` | key the table declares | `kind` (`primary`, `unique` or `foreign`), `columns` (a list) |
 | `foreign_keys` | column pair of each foreign key | `key` (a number naming the key), `referenced_table`, `columns`, `referenced_columns` |
 | `namespace` | part of the namespace a one-part table name is read in, outermost first | `name` |
+
+The columns answer may also include an optional string column `dtype`, using the core's logical type names, such as `bool`. The `type` field is the source's descriptive type name; a generic source returning `type="BOOLEAN"` alone does not override integer Arrow storage. Declare `dtype="bool"` when integer-backed values are boolean: zero is false, nonzero is true, and null remains null. Integer flags left as integers use comparisons such as `weekend = 1`. Python can also explicitly set `schema['events']['weekend'].dtype = 'bool'` before querying.
 
 An empty answer is valid for `keys`, `foreign_keys` and `namespace`.
 A source that declares no primary or foreign keys, such as Trino, still works: name the keys, time columns and relationships when building the schema, as the example does.
@@ -271,11 +287,14 @@ Each default is a plain source of tables, so a source declares only what differs
 | `engine` | `engine` | The database engine, by the name messages use (`duckdb`, `sqlite`, `postgres`, `databricks`, `snowflake`); its semantic models are read in that engine's SQL |
 | `semantic_model` | `semanticModel` | The semantic model the source is read through: its name, and whether its expressions are trusted |
 | `derived_relations` | `derivedRelations` | The source reads a derived relation (`Relation.columns`, `Relation.filter`) |
+| `grouped_relations` | `groupedRelations` | The source computes typed `Grouped` and `Masked` relations exactly |
+| `derived_times` | `derivedTimes` | The source computes a typed `DerivedTimeColumn`, including links and missing values |
+| `join_paths` | `joinPaths` | The source answers exact `PathTotals` for all hops and each seed's window |
 | `text_times` | `textTimes` | How the client reads a time stored as text |
 | `index_advice` | `indexAdvice` | Which indexes serve the sampler's reads, for its warning of missing ones |
 | `sample_by_row_count` | `sampleByRowCount` | Size a sample by the table's rows, which the client counts first |
 | `sample_by_key_type` | `sampleByKeyType` | Order a seeded sample by the key's data type, which the client names |
-| `neighbor_lookback` | `neighborLookback` | Look back from each seed only as far as the table's rate of rows says |
+| `neighbor_lookback` | `neighborLookback` | Apply warehouse date-bound arithmetic to legacy negative or expression limits. For nonnegative integer limits, all history through the seed's anchor is eligible. |
 | `keys_optional` | `keysOptional` | Read a failed read of declared keys as no declared keys |
 | `key_enforcement` | `keyEnforcement` | The catalog answers which tables enforce their keys |
 | `compares_stored_times` | `comparesStoredTimes` | Compare a window's bounds with the stored text of its column |
@@ -312,7 +331,7 @@ A key set, a `KeyIn`'s or a `neighbors` or `lookup`'s seeds, can be read as ofte
 A `HasRows` holds for a row whose `column` is the `key` of at least `at_least` rows of its `table` meeting its `filters`.
 Along a route of several tables it is nested: its `filters` hold another `HasRows` for the next table on the route, whose `column` is a column of the table the outer one reads.
 Writing each filter in `filters` as its own condition, as for the row's own filters, answers the nested form.
-The client applies every value filter itself to the rows it gets, so a source may return more rows than a value filter holds for, but never fewer.
+For row-returning scans and samples, the client applies every value filter itself to the rows it gets, so a source may return more rows than a value filter holds for, but never fewer. Aggregate answers and masks require exact filters; rows already counted or masked cannot be corrected locally.
 A source whose engine cannot write a value may leave that filter out, which only widens its read.
 Declaring a kind the engine handles makes a selective query read fewer rows.
 

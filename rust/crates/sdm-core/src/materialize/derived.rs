@@ -329,6 +329,13 @@ impl DerivedTime {
     }
 
     fn text_source(&self) -> bool {
+        if self
+            .table
+            .column(self.column())
+            .is_some_and(|c| c.timestamp_format.is_some())
+        {
+            return false;
+        }
         let holder = self
             .derived
             .steps
@@ -367,6 +374,7 @@ impl DerivedTime {
     ) -> Result<RecordBatch, CoreError> {
         let values = self.raw_values(asker, rows).await?;
         let order = if matches!(values.data_type(), arrow_schema::DataType::Utf8)
+            && self.text_source()
             && values.null_count() != values.len()
         {
             if self.times.text.is_none() {
@@ -868,6 +876,9 @@ fn in_source(
         at = &step.parent;
     }
     let read = column(at, &derived.read)?;
+    if read.timestamp_format.is_some() {
+        return None;
+    }
     let (reading, received) = match &read.received {
         ColumnType::Timestamp { zone: None, .. } | ColumnType::Date32 => {
             (TimeReading::Time, read.received.clone())
@@ -1102,9 +1113,9 @@ pub(crate) fn register(
             .first()
             .map_or_else(|| one.read.clone(), |s| s.link.clone());
         let whole_numbers = one.steps.is_empty()
-            && table
-                .column(&one.read)
-                .is_some_and(|c| sdm_schema::derive::whole_numbers(c.dtype));
+            && table.column(&one.read).is_some_and(|c| {
+                c.timestamp_format.is_none() && sdm_schema::derive::whole_numbers(c.dtype)
+            });
         asker.derive_time(
             table.source.clone(),
             Arc::new(DerivedTime {
@@ -1494,6 +1505,7 @@ mod parent_cache_tests {
                     received: ColumnType::Utf8,
                     dtype: Dtype::Time,
                     stype: Stype::Timestamp,
+                    timestamp_format: None,
                     stype_before_key: None,
                     nullable: false,
                     unique: false,
@@ -1595,6 +1607,7 @@ mod parent_cache_tests {
                         received: ColumnType::Int64,
                         dtype: Dtype::Int64,
                         stype: Stype::Numerical,
+                        timestamp_format: None,
                         stype_before_key: None,
                         nullable: false,
                         unique: false,

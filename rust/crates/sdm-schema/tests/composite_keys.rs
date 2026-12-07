@@ -40,6 +40,7 @@ fn column(name: &str, dtype: Dtype) -> DescribedColumn {
         } else {
             Stype::Numerical
         },
+        timestamp_format: None,
         stype_before_key: None,
         nullable: true,
         unique: false,

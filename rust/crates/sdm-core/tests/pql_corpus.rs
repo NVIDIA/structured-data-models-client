@@ -315,7 +315,7 @@ fn diagnostic_rules_return_their_named_errors() {
         (
             "schema-1",
             "RELATIONAL",
-            r###"PREDICT COUNT(orders.* WHERE orders.status LIKE 'ship%', 0, 30, days) FOR EACH users.user_id"###,
+            r###"PREDICT COUNT(orders.* WHERE orders.status < 'ship', 0, 30, days) FOR EACH users.user_id"###,
             &["PQL_MODEL_NO_STRING_COMPARISON"],
         ),
         (
@@ -440,7 +440,7 @@ fn comparisons_of_one_table_side_by_side_are_one_count_in_the_entity_filter() {
         ),
         (
             "NOT orders.status = 'paid' AND users.age > 30",
-            vec!["COUNT(orders.* WHERE orders.status = 'paid', -INF, 0, days) > 0"],
+            vec!["NOT (COUNT(orders.* WHERE orders.status = 'paid', -INF, 0, days) > 0)"],
         ),
         (
             "orders.status = 'paid' AND users.age > 30 AND orders.amount > 100",

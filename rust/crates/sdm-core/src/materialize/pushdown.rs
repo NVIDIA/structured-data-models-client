@@ -154,7 +154,7 @@ fn tested(table: &Table, column: &str, test: &Test, negated: bool) -> Option<Fil
         // `= NULL` meets no row in the labels; not written.
         Test::Compare(_, None) => None,
         Test::In(values) if !negated => member(column, kind, values),
-        Test::In(_) => None,
+        Test::In(_) | Test::Text(..) => None,
     }
 }
 
@@ -684,6 +684,7 @@ mod tests {
                     received: received.clone(),
                     dtype: Dtype::Unsupported,
                     stype: Stype::Numerical,
+                    timestamp_format: None,
                     stype_before_key: None,
                     nullable: true,
                     unique: false,

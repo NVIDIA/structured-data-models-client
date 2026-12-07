@@ -8,7 +8,7 @@ import os
 
 import pandas as pd
 import pytest
-from customer_journeys import ANCHOR, PREDICT_AT, materialized
+from customer_journeys import ANCHOR, PREDICT_AT, materialized, purchases
 from customer_journeys import described as purchases_schema
 from test_chain_aggregation_integrity import described as category_schema
 from test_chain_aggregation_integrity import materialized as category_request
@@ -45,12 +45,49 @@ pytestmark = [
         'open-filter',
         'nested-filter',
         'parent-availability',
+        'text-filter',
+        'formatted-clock',
     ],
 )
 def test_relationship_request_returns_each_scored_id(
     source, scenario, tmp_path
 ):
-    if scenario == 'parent-availability':
+    if scenario in ('text-filter', 'formatted-clock'):
+        data = purchases()
+        asked = [0, 1]
+        text = 'PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Customers.CustomerKey'
+        if scenario == 'text-filter':
+            data['Products']['Name'] = ['shoe', 'SHOE', '雪靴']
+            text = (
+                "PREDICT SUM(Sales.Amount WHERE Products.Name CONTAINS 'shoe', 0, 30, days) "
+                'FOR EACH Customers.CustomerKey'
+            )
+        else:
+            data['Sales']['PurchasedAt'] = data[
+                'Sales'
+            ].PurchasedAt.dt.strftime('%d/%m/%Y')
+        with purchases_schema(
+            source,
+            data,
+            tmp_path,
+            timestamp_formats={'Sales': {'PurchasedAt': '%d/%m/%Y'}}
+            if scenario == 'formatted-clock'
+            else None,
+        ) as schema:
+            request = materialized(text, schema, asked)
+        expected = {
+            customer: (customer + 1) * 13.0
+            if scenario == 'formatted-clock' or customer % 3 == 0
+            else 0.0
+            for customer in range(24)
+        }
+        assert (
+            request.context.instance_table.set_index(
+                '__kumo_entity_ref_0'
+            ).TARGET.to_dict()
+            == expected
+        )
+    elif scenario == 'parent-availability':
         asked = [0, 1]
         request = available_request(source, tmp_path)
         for half in ('context', 'predict'):

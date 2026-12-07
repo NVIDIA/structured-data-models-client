@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/94",
+  "$id": "sdm-contract/95",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -3399,6 +3399,12 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "timestamp_format": {
+          "type": [
+            "string",
+            "null"
           ]
         },
         "source": {
@@ -7252,6 +7258,12 @@
       "description": "A standalone column's declared meaning checked without a fabricated schema.",
       "type": "object",
       "properties": {
+        "timestamp_format": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "name": {
           "type": "string"
         },
@@ -11447,6 +11459,15 @@
       "description": "The tables a source is described by, and what the caller declared of\nthem.",
       "type": "object",
       "properties": {
+        "timestamp_formats": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
         "tables": {
           "description": "The tables to describe, in order, each by the name the schema gives\nit and the name the source holds it under; empty, every table the\nsource lists, each under its own name.",
           "type": "array",
@@ -11649,6 +11670,12 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "timestamp_format": {
+          "type": [
+            "string",
+            "null"
           ]
         },
         "nullable": {
@@ -15621,15 +15648,15 @@
           "type": "boolean"
         },
         "grouped_relations": {
-          "description": "The provider reads the core's grouped and masked relations\n([`Relation::group`], [`Relation::mask`]): the built-in SQL kit's,\nwhich no host's mapping of a source's capabilities declares. Left\nout, `false`: the core builds such tables from its own reads.",
+          "description": "The provider reads the core's grouped and masked relations\n([`Relation::group`], [`Relation::mask`]), applying every member\nfilter and cutoff exactly. Left out, `false`: the core builds such\ntables from its own bounded reads.",
           "type": "boolean"
         },
         "join_paths": {
-          "description": "The provider answers the core's own join path totals\n([`DataRequest::PathTotals`]): the\nbuilt-in SQL kit's, which no host's mapping of a source's\ncapabilities declares. Left out, `false`: the core reads a path a\nstep at a time.",
+          "description": "The provider answers the core's own join path totals\n([`DataRequest::PathTotals`]), applying every join and seed window\nexactly. Aggregate answers cannot be corrected locally. Left out,\n`false`: the core reads a path a step at a time.",
           "type": "boolean"
         },
         "derived_times": {
-          "description": "The provider reads the core's derived time columns\n([`Relation::derived_time`]): the built-in SQL kit's, which no\nhost's mapping of a source's capabilities declares. Left out,\n`false`: the core computes such a time on the rows it reads.",
+          "description": "The provider reads the core's derived time columns\n([`Relation::derived_time`]), following all links and preserving\nmissing values. Left out, `false`: the core computes such a time\non the rows it reads.",
           "type": "boolean"
         },
         "sample_rows": {
@@ -15637,7 +15664,7 @@
           "type": "boolean"
         },
         "neighbor_lookback": {
-          "description": "The provider's neighbor reads by a foreign key over a table with a\ntime column look back no further than the reference's warehouse\nsamplers do (`_by_fkey`): from each seed's anchor back by five\ntimes the rows asked over the table's rate of rows per referenced\nrow and second, at most five years, the seconds rounded up. The\ncore counts the table's and the referenced table's rows, reads the\ntable's time bounds, and bounds each such read from below by that\nlook-back, exclusive (contract v28). Left out, `false`: no lower\nbound.",
+          "description": "The provider uses warehouse date-bound arithmetic for legacy negative\nand expression neighbor limits (contract v28). Nonnegative integer\nlimits keep all history through each seed's anchor eligible, including\nrows before a table-wide rate estimate. Left out, `false`.",
           "type": "boolean"
         },
         "keys_optional": {
@@ -17155,6 +17182,7 @@
         "time_constant_past",
         "time_series_irregular",
         "frame_rows_dropped",
+        "timestamp_format_unread",
         "frame_time_unread",
         "frame_time_empty",
         "frame_time_order",
@@ -17352,6 +17380,7 @@
         "view_table_expression_dropped",
         "view_table_expression_dropped_untrusted",
         "view_relationship_refused",
+        "query_correction",
         "view_measure_note",
         "view_time_column_note",
         "view_time_column_note_added",

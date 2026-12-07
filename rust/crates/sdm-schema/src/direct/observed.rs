@@ -140,6 +140,7 @@ fn inferred_column(c: ObservedColumn) -> InferredColumn {
         name: c.name,
         dtype: c.dtype,
         stype: c.stype,
+        timestamp_format: None,
         stype_before_key: None,
         received,
         nullable: true,

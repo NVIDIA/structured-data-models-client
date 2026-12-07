@@ -65,6 +65,7 @@ pub struct InferredColumn {
     /// identifier (a keyless table keyed by the column its declared foreign
     /// keys refer to), as the reference's key setter records it.
     pub stype_before_key: Option<Stype>,
+    pub timestamp_format: Option<String>,
     /// The column's type as admitted from the preview.
     pub received: ColumnType,
     /// Whether the catalog lets the column hold no value.
@@ -862,6 +863,7 @@ fn preview_with(
             name: declared.name.clone(),
             dtype,
             stype,
+            timestamp_format: None,
             stype_before_key: None,
             received: facts.received,
             nullable: facts.nullable,

@@ -337,15 +337,17 @@ class _Warehouse(SnowflakeConnection):
         assert sql.count('?') == len(parameters)
         if window:
             assert '"ts" <= TMP.__KUMO_END_TIME__' in sql
-            assert '"ts" > TMP.__KUMO_START_TIME__' in sql
-            assert all(len(seed) == 3 for seed in seeds)
-            assert all(
-                seed[1] is not None and seed[2] is not None for seed in seeds
-            )
-            assert list(parameters[1:]) == [
-                max(seed[1] for seed in seeds),
-                min(seed[2] for seed in seeds),
-            ]
+            assert all(seed[1] is not None for seed in seeds)
+            bounds = [max(seed[1] for seed in seeds)]
+            if '__KUMO_START_TIME__' in text:
+                assert '"ts" > TMP.__KUMO_START_TIME__' in sql
+                assert all(len(seed) == 3 for seed in seeds)
+                assert all(seed[2] is not None for seed in seeds)
+                bounds.append(min(seed[2] for seed in seeds))
+            else:
+                # Neighbor history is bounded by the example cutoff only.
+                assert all(len(seed) == 2 for seed in seeds)
+            assert list(parameters[1:]) == bounds
         else:
             assert 'f.value::NUMBER as __KUMO_ID__' in sql
             assert len(parameters) == 1

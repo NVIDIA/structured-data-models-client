@@ -324,13 +324,14 @@ impl TypeValidator<'_> {
         let target = target_of(node);
         let target_dtype = dt(&target);
         let target_text = ast::to_string(&target);
+        let equality = matches!(op, Op::Rel(RelOp::Eq | RelOp::Neq));
         if Self::mismatch(target_dtype, &typed_val, true) {
-            let quote_helper = if target_dtype.is_string() {
+            let quote_helper = if target_dtype.is_string() && equality {
                 " Did you forget to add quotes?"
             } else {
                 ""
             };
-            response.errors.push(ValidationError::new(
+            let error = ValidationError::new(
                 "Type Mismatch",
                 format!(
                     "{}: Expression {target_text} has type {target_dtype} but constant {} has \
@@ -341,9 +342,31 @@ impl TypeValidator<'_> {
                 ),
                 codes::TYPE_CONSTANT_MISMATCH,
                 span(node),
-            ));
+            );
+            let correction = match &typed_val {
+                Literal::Str(text) if target_dtype.is_numerical() => match PyInt::parse(text) {
+                    Ok(value) => {
+                        (!value.lt(i64::MIN) && !value.gt(i64::MAX)).then(|| value.to_string())
+                    }
+                    Err(_) => crate::literal::read_float(text)
+                        .ok()
+                        .filter(|value| value.is_finite())
+                        .map(|value| format!("{value:?}")),
+                },
+                Literal::Int(_) | Literal::Float(_) | Literal::Bool(_)
+                    if target_dtype.is_string() && equality =>
+                {
+                    Some(format!("'{typed_val}'"))
+                }
+                _ => None,
+            };
+            response.errors.push(match correction {
+                Some(value) => {
+                    error.with_remedy(format!("Use {target_text} {} {value}.", op.value()))
+                }
+                None => error,
+            });
         }
-        let equality = matches!(op, Op::Rel(RelOp::Eq | RelOp::Neq));
         if typed_val == Literal::Null && !equality {
             response.errors.push(ValidationError::new(
                 "Type Mismatch",

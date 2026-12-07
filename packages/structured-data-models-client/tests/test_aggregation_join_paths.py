@@ -296,7 +296,7 @@ def test_a_table_with_no_route_keeps_the_original_message():
             'PREDICT SUM(Z.z_amt, 0, 30, days) FOR EACH A.a_id', schema
         ).materialize(indices=[1, 2], model=KumoRelational())
     message = str(raised.value)
-    assert 'There is no foreign key from table Z to table A' in message
+    assert "No configured relationship path connects 'Z' and 'A'." in message
     assert 'reaches' not in message
 
 

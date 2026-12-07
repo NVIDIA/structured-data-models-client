@@ -76,6 +76,7 @@ fn column(
         received,
         dtype,
         stype,
+        timestamp_format: None,
         stype_before_key: None,
         nullable: !unique,
         unique,

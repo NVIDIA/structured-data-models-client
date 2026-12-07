@@ -81,6 +81,11 @@ def check_column(column: Any, stype: Any, *, validate_stype: bool) -> None:
                     'dtype': getattr(column, 'dtype', None),
                     'stype': _text(stype),
                     'validate_stype': validate_stype,
+                    **(
+                        {'timestamp_format': column.timestamp_format}
+                        if column.timestamp_format
+                        else {}
+                    ),
                 }
             )
         },

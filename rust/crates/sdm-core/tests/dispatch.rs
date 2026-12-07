@@ -106,6 +106,7 @@ fn attachments_of(operation: &Operation) -> Attachments {
         Operation::DescribeSource(d) => Attachments::from([(
             d.source,
             json(&SourceSpec {
+                timestamp_formats: Default::default(),
                 tables: vec![NamedTable {
                     name: "t".into(),
                     source: "t".into(),
@@ -695,6 +696,7 @@ fn a_negative_seed_is_refused_by_the_core_and_a_seed_of_any_size_is_taken() {
 fn describe_named(tables: &[(&str, &str)]) -> Result<sdm_core::Run, CoreError> {
     let operation = describe(duckdb());
     let spec = SourceSpec {
+        timestamp_formats: Default::default(),
         tables: tables
             .iter()
             .map(|(name, source)| NamedTable {

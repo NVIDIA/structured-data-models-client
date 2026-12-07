@@ -38,6 +38,49 @@ DAY = pd.Timedelta(days=1)
 
 
 @pytest.mark.parametrize('source', CUSTOMER_SOURCES)
+def test_text_count_and_date_extrema_match_explicit_values(source, tmp_path):
+    data = purchases()
+    sales = data['Sales']
+    sales['Note'] = [None, '', 'x', 'y'] * (len(sales) // 4) + [None, '']
+    sales['PromisedAt'] = CUSTOMER_ANCHOR + pd.to_timedelta(
+        sales.CustomerKey.fillna(-1) - 12, unit='D'
+    )
+    sales.loc[sales.CustomerKey == 3, 'PromisedAt'] = pd.NaT
+    data['Sales'] = sales[
+        ~((sales.CustomerKey == 0) & (sales.PurchasedAt > CUSTOMER_ANCHOR))
+    ]
+    with described(source, data, tmp_path) as schema:
+        for target in [
+            'COUNT(Sales.Note, 0, 30, days)',
+            'COUNT(Sales.* WHERE Sales.Note IS NOT NULL, 0, 30, days)',
+        ]:
+            labels = PredictiveQuery(
+                f'PREDICT {target} FOR EACH Customers.CustomerKey', schema
+            ).labels(100, anchor_time=CUSTOMER_ANCHOR)
+            assert labels.set_index('ENTITY').TARGET.to_dict() == {
+                customer: 0 if customer == 0 else 3 for customer in range(24)
+            }
+        for condition, expected in [
+            (
+                'MIN(Sales.PromisedAt, -INF, 0, days) < 2024-03-01',
+                set(range(12)) - {3},
+            ),
+            (
+                'MAX(Sales.PromisedAt, -INF, 0, days) > 2024-03-01',
+                set(range(13, 24)),
+            ),
+        ]:
+            labels = PredictiveQuery(
+                'PREDICT COUNT(Sales.*, 0, 30, days) '
+                f'FOR EACH Customers.CustomerKey WHERE {condition}',
+                schema,
+            ).labels(100, anchor_time=CUSTOMER_ANCHOR)
+            assert labels.set_index('ENTITY').TARGET.to_dict() == {
+                customer: 0 if customer == 0 else 4 for customer in expected
+            }
+
+
+@pytest.mark.parametrize('source', CUSTOMER_SOURCES)
 @pytest.mark.parametrize(
     'aggregation, expected',
     [('FIRST', {0: 101, 3: 202}), ('LAST', {0: 303, 3: 202})],

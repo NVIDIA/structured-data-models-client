@@ -69,9 +69,8 @@ def chosen(source: p.Source) -> tuple[dict[str, Any], HostProvider]:
             f'{type(declared).__name__}'
         )
     wire = capabilities(declared)
-    # The built-in SQL kit reads the core's grouped and masked relations, its
-    # derived times and its join path totals, which no source's public
-    # capabilities declare.
+    # The built-in SQL kit retains its existing engine capability selection.
+    # Custom sources declare the same typed operations publicly.
     from sdm_client._rust.sql_kit import KitRun
 
     if isinstance(source, KitRun):
@@ -113,8 +112,8 @@ class HostProvider:
         if isinstance(self._source, KitRun) and _names_the_cores(
             step['request']
         ):
-            # The core's own relations go to the built-in kit as the core
-            # wrote them: a public request has no place for them.
+            # Keep the built-in kit's wire fast path; custom sources receive
+            # the equivalent public typed request below.
             readers = {at: _reader(key) for at, key in (keys or {}).items()}
             answer = self._source._answer_wire(step['request'], readers)
         else:
@@ -174,14 +173,13 @@ class HostProvider:
         return failure(told)
 
 
-#: The core's own requests, which only the built-in SQL kit answers.
+#: Requests using the built-in SQL kit's existing wire fast path.
 _CORES_REQUESTS = frozenset({'path_totals'})
 
 
 def _names_the_cores(wire: Any) -> bool:
-    r"""Whether a request's JSON is one of the core's own requests or names
-    a grouped or masked relation or a derived time, the core's own, which
-    only the built-in SQL kit reads."""
+    r"""Whether a request uses an optimized relation or path form handled
+    by the built-in kit's wire fast path and the public typed adapter."""
     if isinstance(wire, Mapping) and wire.get('request') in _CORES_REQUESTS:
         return True
     if isinstance(wire, Mapping):
@@ -233,6 +231,9 @@ def capabilities(declared: p.Capabilities) -> dict[str, Any]:
         },
         'fallback_text_order': _named(declared.fallback_text_order),
         'derived_relations': declared.derived_relations,
+        'grouped_relations': declared.grouped_relations,
+        'derived_times': declared.derived_times,
+        'join_paths': declared.join_paths,
         'sample_rows': declared.sample_by_row_count,
         'neighbor_lookback': declared.neighbor_lookback,
         'keys_optional': declared.keys_optional,
@@ -296,6 +297,9 @@ def read_capabilities(wire: Mapping[str, Any]) -> p.Capabilities:
         if view is None
         else p.SemanticModel(view['name'], view['trust_expressions'] is True),
         derived_relations=wire.get('derived_relations') is True,
+        grouped_relations=wire.get('grouped_relations') is True,
+        derived_times=wire.get('derived_times') is True,
+        join_paths=wire.get('join_paths') is True,
         sample_by_row_count=wire.get('sample_rows') is True,
         sample_by_key_type=wire.get('samples_by_key_dtype') is True,
         neighbor_lookback=wire.get('neighbor_lookback') is True,
@@ -403,32 +407,32 @@ def _read_request(wire: Mapping[str, Any], keys: _KeySetsRead) -> p.DataRequest:
     kind = wire['request']
     if kind == 'describe':
         return p.Describe(
-            tables=tuple(_relation(t) for t in wire['tables']),
+            tables=tuple(_relation(t, keys) for t in wire['tables']),
             part=p.DescribePart(wire['part']),
         )
     if kind == 'scan':
         return p.Scan(
-            table=_relation(wire['table']),
+            table=_relation(wire['table'], keys),
             columns=tuple(wire['columns']),
             filters=_filters(wire['filters'], keys),
             limit=wire.get('limit'),
         )
     if kind == 'preview':
         return p.Preview(
-            table=_relation(wire['table']),
+            table=_relation(wire['table'], keys),
             columns=tuple(wire['columns']),
             limit=wire['limit'],
         )
     if kind == 'count_rows':
         return p.CountRows(
-            table=_relation(wire['table']),
+            table=_relation(wire['table'], keys),
             filters=_filters(wire['filters'], keys),
         )
     if kind == 'key_counts':
         return p.KeyCounts(
             keys=tuple(
                 p.TableKey(
-                    table=_relation(key['table']),
+                    table=_relation(key['table'], keys),
                     columns=tuple(key['columns']),
                     label=at if key.get('label') is None else key['label'],
                     unique=key.get('unique') is True,
@@ -439,21 +443,21 @@ def _read_request(wire: Mapping[str, Any], keys: _KeySetsRead) -> p.DataRequest:
     if kind == 'time_bounds':
         return p.TimeBounds(
             columns=tuple(
-                p.TableColumn(_relation(c['table']), c['column'])
+                p.TableColumn(_relation(c['table'], keys), c['column'])
                 for c in wire['columns']
             )
         )
     if kind == 'column_ranges':
         return p.ColumnRanges(
-            table=_relation(wire['table']), columns=tuple(wire['columns'])
+            table=_relation(wire['table'], keys), columns=tuple(wire['columns'])
         )
     if kind == 'repeated_key':
         return p.RepeatedKey(
-            table=_relation(wire['table']), key=tuple(wire['key'])
+            table=_relation(wire['table'], keys), key=tuple(wire['key'])
         )
     if kind == 'sample_entities':
         return p.SampleEntities(
-            table=_relation(wire['table']),
+            table=_relation(wire['table'], keys),
             key=tuple(wire['key']),
             n=wire['n'],
             seed=_value(wire['seed']),
@@ -465,7 +469,7 @@ def _read_request(wire: Mapping[str, Any], keys: _KeySetsRead) -> p.DataRequest:
     if kind == 'neighbors':
         window = wire.get('window')
         return p.Neighbors(
-            table=_relation(wire['table']),
+            table=_relation(wire['table'], keys),
             key=tuple(wire['key']),
             columns=tuple(wire['columns']),
             seeds=_key_set(wire['seeds'], keys),
@@ -475,17 +479,37 @@ def _read_request(wire: Mapping[str, Any], keys: _KeySetsRead) -> p.DataRequest:
         )
     if kind == 'lookup':
         return p.Lookup(
-            table=_relation(wire['table']),
+            table=_relation(wire['table'], keys),
             key=tuple(wire['key']),
             columns=tuple(wire['columns']),
             seeds=_key_set(wire['seeds'], keys),
+        )
+    if kind == 'path_totals':
+        path, total = wire['path'], wire['total']
+        return p.PathTotals(
+            p.PathRead(
+                _key_set(path['seeds'], keys),
+                tuple(
+                    p.PathHop(
+                        _relation(h['table'], keys), h['key'], h['column']
+                    )
+                    for h in path['hops']
+                ),
+                path['climb'],
+                _relation(path['table'], keys),
+                path['key'],
+                _window(path['window']),
+            ),
+            p.PathTotal(
+                p.PathAggregation(total['aggregation']), total.get('column')
+            ),
         )
     raise ValueError(
         f'the core sent a data request this host does not know: {kind!r}'
     )
 
 
-def _relation(wire: Mapping[str, Any]) -> p.Relation:
+def _relation(wire: Mapping[str, Any], keys: _KeySetsRead) -> p.Relation:
     return p.Relation(
         parts=tuple(wire['source']),
         columns=tuple(
@@ -498,6 +522,51 @@ def _relation(wire: Mapping[str, Any]) -> p.Relation:
         ),
         filter=wire.get('filter'),
         found=wire.get('found') is True,
+        group=None
+        if wire.get('group') is None
+        else _grouped(wire['group'], keys),
+        mask=None
+        if wire.get('mask') is None
+        else p.Masked(
+            wire['mask']['column'],
+            tuple(wire['mask']['columns']),
+            _filter(wire['mask']['filter'], keys),
+        ),
+        derived_time=None
+        if wire.get('derived_time') is None
+        else _derived_time(wire['derived_time'], keys),
+    )
+
+
+def _grouped(wire: Mapping[str, Any], keys: _KeySetsRead) -> p.Grouped:
+    return p.Grouped(
+        tuple(wire['columns']),
+        tuple(
+            p.GroupedSide(
+                _relation(s['table'], keys),
+                tuple(s['columns']),
+                s.get('members') is True,
+            )
+            for s in wire['sides']
+        ),
+        wire.get('cutoff'),
+        None if wire.get('stored') is None else _value(wire['stored']),
+        wire.get('binary_order') is True,
+        wire.get('floats') is True,
+    )
+
+
+def _derived_time(
+    wire: Mapping[str, Any], keys: _KeySetsRead
+) -> p.DerivedTimeColumn:
+    return p.DerivedTimeColumn(
+        wire['column'],
+        tuple(
+            p.DerivedTimeStep(s['link'], _relation(s['table'], keys), s['key'])
+            for s in wire.get('steps', ())
+        ),
+        wire['read'],
+        p.TimeReading(wire['reading']),
     )
 
 
@@ -530,7 +599,7 @@ def _filter(wire: Mapping[str, Any], keys: _KeySetsRead) -> p.Filter:
     if kind == 'has_rows':
         return p.HasRows(
             column=wire['column'],
-            table=_relation(wire['table']),
+            table=_relation(wire['table'], keys),
             key=wire['key'],
             filters=_filters(wire['filters'], keys),
             at_least=wire['at_least'],
@@ -632,51 +701,53 @@ def write_request(
     wire: dict[str, Any]
     if isinstance(request, p.Describe):
         wire = {
-            'tables': [_write_relation(t) for t in request.tables],
+            'tables': [_write_relation(t, keys) for t in request.tables],
             'part': request.part.value,
         }
     elif isinstance(request, p.Scan):
         wire = {
-            'table': _write_relation(request.table),
+            'table': _write_relation(request.table, keys),
             'columns': list(request.columns),
             'filters': filters(request.filters, keys),
             'limit': request.limit,
         }
     elif isinstance(request, p.Preview):
         wire = {
-            'table': _write_relation(request.table),
+            'table': _write_relation(request.table, keys),
             'columns': list(request.columns),
             'limit': request.limit,
         }
     elif isinstance(request, p.CountRows):
         wire = {
-            'table': _write_relation(request.table),
+            'table': _write_relation(request.table, keys),
             'filters': filters(request.filters, keys),
         }
     elif isinstance(request, p.KeyCounts):
         wire = {
-            'keys': [_write_key(key, at) for at, key in enumerate(request.keys)]
+            'keys': [
+                _write_key(key, at, keys) for at, key in enumerate(request.keys)
+            ]
         }
     elif isinstance(request, p.TimeBounds):
         wire = {
             'columns': [
-                {'table': _write_relation(c.table), 'column': c.column}
+                {'table': _write_relation(c.table, keys), 'column': c.column}
                 for c in request.columns
             ]
         }
     elif isinstance(request, p.ColumnRanges):
         wire = {
-            'table': _write_relation(request.table),
+            'table': _write_relation(request.table, keys),
             'columns': list(request.columns),
         }
     elif isinstance(request, p.RepeatedKey):
         wire = {
-            'table': _write_relation(request.table),
+            'table': _write_relation(request.table, keys),
             'key': list(request.key),
         }
     elif isinstance(request, p.SampleEntities):
         wire = {
-            'table': _write_relation(request.table),
+            'table': _write_relation(request.table, keys),
             'key': list(request.key),
             'n': request.n,
             'seed': write_value(request.seed),
@@ -689,7 +760,7 @@ def write_request(
             wire['rows'] = request.rows
     elif isinstance(request, p.Neighbors):
         wire = {
-            'table': _write_relation(request.table),
+            'table': _write_relation(request.table, keys),
             'key': list(request.key),
             'columns': list(request.columns),
             'seeds': keys.write(request.seeds),
@@ -701,17 +772,40 @@ def write_request(
         }
     elif isinstance(request, p.Lookup):
         wire = {
-            'table': _write_relation(request.table),
+            'table': _write_relation(request.table, keys),
             'key': list(request.key),
             'columns': list(request.columns),
             'seeds': keys.write(request.seeds),
+        }
+    elif isinstance(request, p.PathTotals):
+        path = request.path
+        wire = {
+            'path': {
+                'seeds': keys.write(path.seeds),
+                'hops': [
+                    {
+                        'table': _write_relation(h.table, keys),
+                        'key': h.key,
+                        'column': h.column,
+                    }
+                    for h in path.hops
+                ],
+                'climb': path.climb,
+                'table': _write_relation(path.table, keys),
+                'key': path.key,
+                'window': _write_window(path.window),
+            },
+            'total': {
+                'aggregation': request.total.aggregation.value,
+                'column': request.total.column,
+            },
         }
     else:
         raise TypeError(f'not a data request: {type(request).__name__}')
     return {'request': request.name, **wire}, keys.given
 
 
-def _write_relation(relation: p.Relation) -> dict[str, Any]:
+def _write_relation(relation: p.Relation, keys: _KeySets) -> dict[str, Any]:
     wire: dict[str, Any] = {'source': list(relation.parts)}
     if relation.columns:
         wire['columns'] = [
@@ -730,12 +824,58 @@ def _write_relation(relation: p.Relation) -> dict[str, Any]:
         wire['filter'] = relation.filter
     if relation.found:
         wire['found'] = True
+    if relation.group is not None:
+        group = relation.group
+        given: dict[str, Any] = {
+            'columns': list(group.columns),
+            'sides': [
+                {
+                    'table': _write_relation(side.table, keys),
+                    'columns': list(side.columns),
+                    **({'members': True} if side.members else {}),
+                }
+                for side in group.sides
+            ],
+        }
+        if group.cutoff is not None:
+            given['cutoff'] = group.cutoff
+        if group.stored is not None:
+            given['stored'] = write_value(group.stored)
+        if group.binary_order:
+            given['binary_order'] = True
+        if group.floats:
+            given['floats'] = True
+        wire['group'] = given
+    if relation.mask is not None:
+        mask = relation.mask
+        wire['mask'] = {
+            'column': mask.column,
+            'columns': list(mask.columns),
+            'filter': _write_filter(mask.filter, keys),
+        }
+    if relation.derived_time is not None:
+        time = relation.derived_time
+        given = {
+            'column': time.column,
+            'read': time.read,
+            'reading': time.reading.value,
+        }
+        if time.steps:
+            given['steps'] = [
+                {
+                    'link': s.link,
+                    'table': _write_relation(s.table, keys),
+                    'key': s.key,
+                }
+                for s in time.steps
+            ]
+        wire['derived_time'] = given
     return wire
 
 
-def _write_key(key: p.TableKey, at: int) -> dict[str, Any]:
+def _write_key(key: p.TableKey, at: int, keys: _KeySets) -> dict[str, Any]:
     wire: dict[str, Any] = {
-        'table': _write_relation(key.table),
+        'table': _write_relation(key.table, keys),
         'columns': list(key.columns),
     }
     # A key's label is its position unless the request names another.
@@ -792,7 +932,7 @@ def _write_filter(filter: p.Filter, keys: _KeySets) -> dict[str, Any]:
         return {
             'filter': 'has_rows',
             'column': filter.column,
-            'table': _write_relation(filter.table),
+            'table': _write_relation(filter.table, keys),
             'key': filter.key,
             'filters': _write_filters(filter.filters, keys),
             'at_least': filter.at_least,

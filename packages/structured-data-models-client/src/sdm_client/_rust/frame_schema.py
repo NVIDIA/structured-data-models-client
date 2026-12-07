@@ -267,6 +267,7 @@ def from_data(
     *,
     primary_keys: Any = None,
     time_columns: Any = None,
+    timestamp_formats: Any = None,
     relationships: Any = None,
 ) -> Any:
     """Public frame admission followed by core inference and assembly."""
@@ -302,6 +303,20 @@ def from_data(
                     code='INVALID_REQUEST',
                 )
     built, times = infer_tables(tables)
+    if timestamp_formats:
+        for table, formats in timestamp_formats.items():
+            if table not in built:
+                raise StructuredDataError(
+                    f'timestamp format names unknown table {table!r}',
+                    code='INVALID_REQUEST',
+                )
+            for name, pattern in formats.items():
+                if name not in built[table].columns:
+                    raise StructuredDataError(
+                        f'timestamp format names unknown column {table}.{name}',
+                        code='INVALID_REQUEST',
+                    )
+                built[table][name].timestamp_format = pattern
     result = assemble(
         cls,
         built,

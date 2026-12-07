@@ -306,36 +306,22 @@ answers:
 |---|---|
 | Answered on any value | `=`, `!=`, `IS`, `IS NOT`, `IN` |
 | Answered on numbers and times only | `<`, `<=`, `>`, `>=` |
-| Parsed, then refused | `LIKE`, `NOT LIKE`, `CONTAINS`, `NOT CONTAINS`, `STARTS WITH`, `ENDS WITH`, `IS IN` |
+| Answered on strings only | `LIKE`, `NOT LIKE`, `CONTAINS`, `NOT CONTAINS`, `STARTS WITH`, `ENDS WITH` |
+| Parsed, then refused | `IS IN` |
 
-**The rows above are about a string the model reads as a label.** A string
-column with more than 64 distinct values is read as `text` instead, and then
-no comparison works on it at all, not even `=`:
+String filters are case-sensitive. They work on categorical strings and
+`text` columns, including columns with more than 64 distinct values. A text
+column can be filtered even when the model does not use it as a feature.
+Equality, membership and null checks also work on text. Ordered comparisons
+such as `name < 'shoe'` are refused.
 
-```
-Operations on a text column are not supported in the foundation model queries
-yet.
-```
+Use `CONTAINS 'shoe'` for a substring, `STARTS WITH 'shoe'` for a prefix,
+and `ENDS WITH 'shoe'` for a suffix. `LIKE` accepts a literal or those same
+forms: `'shoe'`, `'shoe%'`, `'%shoe'`, and `'%shoe%'`. Internal wildcards,
+`_`, and escapes are refused. `LIKE '%'` matches every non-null string.
 
-The model does not read a `text` column as a feature either, so a free-text
-column is along for the ride whichever way you come at it. Give the model the
-label you would have searched for, as its own column.
-
-**A string the model does read as a label can only be matched, never ordered
-or searched.** The five in the first row are the whole of it, and all five ask
-the same kind of question: is this value one of these. `IS` and `IS NOT` take
-a value as readily as `NULL`. Ordering a string is refused, and so is looking
-inside one:
-
-```
-Operation < between strings is not supported in the foundation model queries.
-Operation CONTAINS between strings is not supported in the foundation model
-queries.
-```
-
-So match a string against the values it actually takes, rather than a prefix,
-a substring, or a range of them. `IS IN` is the old spelling of `IN` and says
-so:
+`IS` and `IS NOT` accept a value or `NULL`. `IS IN` is the old spelling of
+`IN` and is refused with:
 
 ```
 Operator IS IN is deprecated. Please use operator `IN` instead.

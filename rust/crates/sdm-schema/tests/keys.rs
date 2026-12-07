@@ -21,6 +21,7 @@ fn column(name: &str, unique: bool) -> InferredColumn {
         name: name.into(),
         dtype: Dtype::Int,
         stype: Stype::Id,
+        timestamp_format: None,
         stype_before_key: None,
         received: ColumnType::Int64,
         nullable: true,

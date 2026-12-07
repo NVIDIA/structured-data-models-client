@@ -124,7 +124,7 @@ def purchases():
 
 
 @contextmanager
-def described(source, tables, scratch):
+def described(source, tables, scratch, *, timestamp_formats=None):
     keys = {
         name: 'SaleKey'
         if name == 'Sales'
@@ -150,13 +150,17 @@ def described(source, tables, scratch):
         primary_keys=keys,
         time_columns={'Sales': 'PurchasedAt'},
         relationships=links,
+        timestamp_formats=timestamp_formats,
     )
     if source == 'partial':
         db = PartialPartnerSource(
             {name: arrow(table) for name, table in tables.items()}
         )
         yield Schema.from_source(db, **options)
-        assert {'preview', 'time_bounds', 'scan'} <= set(db.asked), db.asked
+        required = {'preview', 'scan'}
+        if not timestamp_formats:
+            required.add('time_bounds')
+        assert required <= set(db.asked), db.asked
         assert set(db.asked) <= {
             'describe',
             'scan',

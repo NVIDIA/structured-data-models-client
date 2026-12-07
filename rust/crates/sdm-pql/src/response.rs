@@ -56,6 +56,7 @@ pub struct ValidationError {
     pub message: String,
     pub code: &'static str,
     pub span: Option<Span>,
+    pub remedy: Option<String>,
 }
 
 impl ValidationError {
@@ -70,7 +71,14 @@ impl ValidationError {
             message: message.into(),
             code,
             span,
+            remedy: None,
         }
+    }
+
+    pub fn with_remedy(mut self, remedy: impl Into<String>) -> Self {
+        let remedy = remedy.into();
+        self.remedy = Some(remedy);
+        self
     }
 }
 

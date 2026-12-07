@@ -213,15 +213,28 @@ impl<'a> JoinValidator<'a> {
             });
         }
         let mut found = Vec::new();
-        each_existence(&exists::scope(&formula, &key), &mut |table, met| {
-            let written = written(met);
-            found.push(Counted {
-                counted: counted_text(table, &written),
-                condition: written,
-                table: table.to_owned(),
-                home: home.to_owned(),
-            });
-        });
+        each_existence(
+            &exists::scope(&formula, &key),
+            false,
+            &mut |table, met, negated| {
+                let written = written(met);
+                let counted = counted_text(table, &written);
+                found.push(Counted {
+                    counted: if negated {
+                        format!("NOT ({counted})")
+                    } else {
+                        counted
+                    },
+                    condition: if negated {
+                        format!("NOT ({written})")
+                    } else {
+                        written
+                    },
+                    table: table.to_owned(),
+                    home: home.to_owned(),
+                });
+            },
+        );
         ValidationResponse {
             counted: found,
             ..ValidationResponse::default()
@@ -436,16 +449,11 @@ impl<'a> JoinValidator<'a> {
         let through = self.routes.up_path(fkey_table, pkey_table);
         let most = self.routes.most_links();
         let explanation = if through.is_empty() {
-            let pkey_name = self
-                .schema
-                .table(pkey_table)
-                .and_then(|d| d.pkey.clone())
-                .unwrap_or_else(|| "None".to_string());
             format!(
-                "There is no foreign key from table {fkey_table} to table {pkey_table}. To \
-                 unambiguously link each row in '{fkey_table}' to a '{pkey_table}.{pkey_name}', \
-                 exactly one foreign key should point from '{fkey_table}' to \
-                 '{pkey_table}.{pkey_name}'."
+                "No configured relationship path connects '{fkey_table}' and '{pkey_table}'. \
+                 Add relationships using matching key columns. If rows match by a date range, \
+                 prepare a bridge table containing the matching row IDs and link both tables \
+                 through it. Shared dates or similar column names do not create a relationship."
             )
         } else {
             format!(
@@ -706,15 +714,16 @@ fn formula(condition: &NodeRef) -> Formula<NodeRef> {
 /// Each existence of `scoped`, in order, with the table it counts.
 fn each_existence(
     scoped: &Scoped<NodeRef, String>,
-    found: &mut dyn FnMut(&str, &Formula<NodeRef>),
+    negated: bool,
+    found: &mut dyn FnMut(&str, &Formula<NodeRef>, bool),
 ) {
     match scoped {
         Scoped::Leaf(_) => {}
-        Scoped::Some(table, met) => found(table, met),
-        Scoped::Not(inner) => each_existence(inner, found),
+        Scoped::Some(table, met) => found(table, met, negated),
+        Scoped::Not(inner) => each_existence(inner, !negated, found),
         Scoped::Both(_, left, right) => {
-            each_existence(left, found);
-            each_existence(right, found);
+            each_existence(left, negated, found);
+            each_existence(right, negated, found);
         }
     }
 }

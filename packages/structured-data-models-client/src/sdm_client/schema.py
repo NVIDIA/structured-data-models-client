@@ -99,6 +99,8 @@ class Column:
         stype: What the column *means*: ``'numerical'``, ``'categorical'``,
             ``'ID'``, ``'text'``, ``'timestamp'``. This is the one worth
             correcting: it decides how the model encodes the column.
+        timestamp_format: A calendar pattern or Unix epoch unit for reading this
+            column as a time. The default uses the standard date reader.
         stype_declared: Whether the meaning was assigned rather than inferred.
             An all-null column is typed ``categorical`` because a schema has to
             say something, and that placeholder is not a claim about the
@@ -117,6 +119,7 @@ class Column:
     name: str
     dtype: str
     stype: str
+    timestamp_format: str | None = None
     untyped: bool = field(init=False, default=False)
     stype_declared: bool = field(init=False, default=False)
     _stype_before_key: str | None = field(init=False, default=None, repr=False)
@@ -128,6 +131,18 @@ class Column:
     _source: SourceFacts | None = field(
         init=False, default=None, repr=False, compare=False
     )
+
+    def __init__(
+        self,
+        name: str,
+        dtype: str,
+        stype: str,
+        timestamp_format: str | None = None,
+    ) -> None:
+        self.name = name
+        self.dtype = dtype
+        self.timestamp_format = timestamp_format
+        self.stype = stype
 
     def _mark_as_key(self) -> None:
         r"""Type this column as an identifier because the schema joins on it.
@@ -179,6 +194,15 @@ class Column:
         `stype_declared` separates a meaning that was chosen from one that was
         inferred, and a second assignment is what distinguishes them.
         """
+        if (
+            key == 'timestamp_format'
+            and value is not None
+            and (not isinstance(value, str) or not value.strip())
+        ):
+            raise StructuredDataError(
+                f'column {self.name!r} requires a nonempty timestamp format',
+                code='INVALID_REQUEST',
+            )
         if key == 'untyped':
             raise StructuredDataError(
                 "'untyped' is inferred from the values and cannot be set; "
@@ -1075,6 +1099,7 @@ class Schema:
         *,
         primary_keys: Mapping[str, str | Sequence[str]] | None = None,
         time_columns: Mapping[str, str | None] | None = None,
+        timestamp_formats: Mapping[str, Mapping[str, str]] | None = None,
         relationships: Sequence[Relationship] | None = None,
     ) -> Schema:
         r"""Infer a schema from frames.
@@ -1089,6 +1114,8 @@ class Schema:
                 recently validated nothing.
             time_columns: Overrides for the inferred time column of a table.
                 ``None`` says the table has none.
+            timestamp_formats: Per-table column formats, such as ``%d/%m/%Y``,
+                or explicit Unix epoch units ``s``, ``ms``, ``us``, and ``ns``.
             relationships: Overrides for the inferred relationships. Pass an
                 empty sequence to assert there are none.
 
@@ -1115,6 +1142,7 @@ class Schema:
             tables,
             primary_keys=primary_keys,
             time_columns=time_columns,
+            timestamp_formats=_timestamp_formats(timestamp_formats),
             relationships=relationships,
         )
 
@@ -1144,6 +1172,7 @@ class Schema:
         *,
         primary_keys: Mapping[str, str | Sequence[str]] | None = None,
         time_columns: Mapping[str, str | None] | None = None,
+        timestamp_formats: Mapping[str, Mapping[str, str]] | None = None,
         relationships: Sequence[Relationship] | None = None,
         check_keys: bool = True,
     ) -> Schema:
@@ -1209,6 +1238,8 @@ class Schema:
             primary_keys: Overrides for a table's key.
             time_columns: Overrides for a table's time column. ``None``
                 says the table has none.
+            timestamp_formats: Calendar patterns or Unix epoch units for time
+                columns, keyed by table name and then column name.
             relationships: Replaces the relationships, a semantic model's
                 own included. Pass an empty sequence to assert there are
                 none.
@@ -1238,6 +1269,7 @@ class Schema:
             tables,
             primary_keys=primary_keys,
             time_columns=time_columns,
+            timestamp_formats=_timestamp_formats(timestamp_formats),
             relationships=relationships,
             check_keys=check_keys,
         )
@@ -1541,6 +1573,52 @@ def _as_key_tuple(key: Any) -> tuple[str, ...]:
     return tuple(names)
 
 
+def _timestamp_formats(
+    formats: Mapping[str, Mapping[str, str]] | None,
+) -> dict[str, dict[str, str]]:
+    """Validate public mappings and encode them as plain contract objects."""
+    if formats is None:
+        return {}
+    if not isinstance(formats, Mapping):
+        raise StructuredDataError(
+            'timestamp_formats must map table names to column formats',
+            code='INVALID_REQUEST',
+        )
+    encoded: dict[str, dict[str, str]] = {}
+    for table, columns in formats.items():
+        if not isinstance(table, str) or not isinstance(columns, Mapping):
+            raise StructuredDataError(
+                f'timestamp_formats requires a column mapping for table {table!r}',
+                code='INVALID_REQUEST',
+            )
+        encoded[table] = {}
+        for name, pattern in columns.items():
+            if (
+                not isinstance(name, str)
+                or not isinstance(pattern, str)
+                or not pattern.strip()
+            ):
+                raise StructuredDataError(
+                    f'{table}.{name} requires a column name and a nonempty timestamp format',
+                    code='INVALID_REQUEST',
+                )
+            encoded[table][name] = pattern
+    return encoded
+
+
+def _set_timestamp_formats(
+    schema: Schema, formats: Mapping[str, Mapping[str, str]] | None
+) -> None:
+    for table, columns in (formats or {}).items():
+        for name, pattern in columns.items():
+            if table not in schema.tables or name not in schema[table].columns:
+                raise StructuredDataError(
+                    f'timestamp format names unknown column {table}.{name}',
+                    code='INVALID_REQUEST',
+                )
+            schema[table][name].timestamp_format = pattern
+
+
 def _copy_table(table: _T) -> _T:
     r"""The same table again, field for field, judging nothing.
 
@@ -1592,6 +1670,7 @@ def _copy_column(column: Column) -> Column:
         'untyped',
         'stype_declared',
         '_stype_before_key',
+        'timestamp_format',
     ):
         object.__setattr__(made, field_name, getattr(column, field_name))
     # What the source said of it, frozen, so shared; a column

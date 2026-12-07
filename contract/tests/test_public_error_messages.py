@@ -287,7 +287,14 @@ def test_public_refusal_names_the_invalid_input(case_key: str) -> None:
             'StructuredDataError',
             'INVALID_REQUEST',
         )
-        required_words = ['users.d', 'type string', 'constant', 'quotes']
+        required_words = ['users.d', 'type string', 'constant']
+        if case_id in {
+            'decimal.compare-past-precision',
+            'decimal.compare-past-precision-gt',
+        }:
+            assert 'quotes' not in _words(got['message'])
+        else:
+            required_words.append('quotes')
     elif case_key in {
         'key.uint64-above-int64-max@sqlite',
         'key.uint64-above-int64-max@postgres',

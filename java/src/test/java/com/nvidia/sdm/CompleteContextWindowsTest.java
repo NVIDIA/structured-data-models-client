@@ -84,6 +84,46 @@ class CompleteContextWindowsTest {
     }
   }
 
+  @org.junit.jupiter.api.Test
+  void earlierCompleteWindowsSupplyEveryEntityDatePair() throws Exception {
+    try (var db = DriverManager.getConnection("jdbc:duckdb:"); var sql = db.createStatement();
+         var allocator = new RootAllocator()) {
+      sql.execute("CREATE TABLE Customers AS SELECT i::BIGINT CustomerKey FROM range(20) t(i)");
+      sql.execute("CREATE TABLE Sales AS SELECT (i*50+d)::BIGINT SaleKey, i::BIGINT CustomerKey, "
+          + "TIMESTAMP '2024-03-01 12:00:00' - d * INTERVAL '1 day' PurchasedAt, "
+          + "1::DOUBLE Amount FROM range(20) t(i), range(2,52) u(d)");
+      try (var customers = Readers.readTable(db, "Customers", allocator);
+           var sales = Readers.readTable(db, "Sales", allocator)) {
+        var schema = Schema.fromData(Map.of("Customers", customers, "Sales", sales))
+            .withPrimaryKey("Customers", "CustomerKey").withPrimaryKey("Sales", "SaleKey")
+            .withTimeColumn("Sales", "PurchasedAt")
+            .withRelationships(List.of(new Relationship("Sales", "CustomerKey", "Customers", "CustomerKey")));
+        var query = PredictiveQuery.parse("PREDICT MAX(Sales.Amount, 0, 1, days) FOR EACH Customers.CustomerKey");
+        var latest = LocalDate.of(2024, 3, 1);
+        var request = query.materialize(schema, MaterializeOptions.builder().indices(0L)
+            .model(SdmClient.KUMO_RELATIONAL).anchorTime(latest.plusDays(2)).contextAnchorTime(latest)
+            .numContextSamples(1000).option("max_pq_iterations", 1)
+            .option("data_coverage", Map.of("Sales", List.of(List.of("2024-01-01", "2024-03-03")))).build());
+        var draw = request.contextReport().parts().get(0);
+        assertEquals(1000, draw.kept());
+        assertEquals("full", draw.stopped());
+        var payload = cast(Json.read(request.payloads().get(0).getBytes(StandardCharsets.UTF_8)));
+        var rows = PerValueEntitiesTest.rows(cast(cast(payload.get("context")).get("instance_table")));
+        record Pair(long customer, Instant anchor) {}
+        var expected = new HashSet<Pair>();
+        for (int customer = 0; customer < 20; customer++)
+          for (int d = 2; d < 52; d++)
+            expected.add(new Pair(customer, latest.minusDays(d).atStartOfDay().toInstant(ZoneOffset.UTC)));
+        for (var row : rows) {
+          assertEquals(1.0, ((Number) row.get("TARGET")).doubleValue());
+          assertTrue(expected.remove(new Pair(((Number) row.get("__kumo_entity_ref_0")).longValue(),
+              Instant.parse(row.get("__kumo_anchor_time").toString()))));
+        }
+        assertTrue(expected.isEmpty());
+      }
+    }
+  }
+
   @SuppressWarnings("unchecked")
   static Map<String, Object> cast(Object value) { return (Map<String, Object>) value; }
 }

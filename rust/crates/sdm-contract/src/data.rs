@@ -1773,22 +1773,21 @@ pub struct ProviderCapabilities {
     #[serde(default, skip_serializing_if = "is_false")]
     pub derived_relations: bool,
     /// The provider reads the core's grouped and masked relations
-    /// ([`Relation::group`], [`Relation::mask`]): the built-in SQL kit's,
-    /// which no host's mapping of a source's capabilities declares. Left
-    /// out, `false`: the core builds such tables from its own reads.
+    /// ([`Relation::group`], [`Relation::mask`]), applying every member
+    /// filter and cutoff exactly. Left out, `false`: the core builds such
+    /// tables from its own bounded reads.
     #[serde(default, skip_serializing_if = "is_false")]
     pub grouped_relations: bool,
     /// The provider answers the core's own join path totals
-    /// ([`DataRequest::PathTotals`]): the
-    /// built-in SQL kit's, which no host's mapping of a source's
-    /// capabilities declares. Left out, `false`: the core reads a path a
-    /// step at a time.
+    /// ([`DataRequest::PathTotals`]), applying every join and seed window
+    /// exactly. Aggregate answers cannot be corrected locally. Left out,
+    /// `false`: the core reads a path a step at a time.
     #[serde(default, skip_serializing_if = "is_false")]
     pub join_paths: bool,
     /// The provider reads the core's derived time columns
-    /// ([`Relation::derived_time`]): the built-in SQL kit's, which no
-    /// host's mapping of a source's capabilities declares. Left out,
-    /// `false`: the core computes such a time on the rows it reads.
+    /// ([`Relation::derived_time`]), following all links and preserving
+    /// missing values. Left out, `false`: the core computes such a time
+    /// on the rows it reads.
     #[serde(default, skip_serializing_if = "is_false")]
     pub derived_times: bool,
     /// The provider sizes an entity sample by the table's rows, as the
@@ -1798,15 +1797,10 @@ pub struct ProviderCapabilities {
     /// contract v28). Left out, `false`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub sample_rows: bool,
-    /// The provider's neighbor reads by a foreign key over a table with a
-    /// time column look back no further than the reference's warehouse
-    /// samplers do (`_by_fkey`): from each seed's anchor back by five
-    /// times the rows asked over the table's rate of rows per referenced
-    /// row and second, at most five years, the seconds rounded up. The
-    /// core counts the table's and the referenced table's rows, reads the
-    /// table's time bounds, and bounds each such read from below by that
-    /// look-back, exclusive (contract v28). Left out, `false`: no lower
-    /// bound.
+    /// The provider uses warehouse date-bound arithmetic for legacy negative
+    /// and expression neighbor limits (contract v28). Nonnegative integer
+    /// limits keep all history through each seed's anchor eligible, including
+    /// rows before a table-wide rate estimate. Left out, `false`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub neighbor_lookback: bool,
     /// The provider's catalog may fail to read a table's declared keys and

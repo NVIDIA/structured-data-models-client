@@ -297,7 +297,7 @@ class AggregationAlongAChainTest {
   static void assertOneRouteWarning(List<String> said, String chosen, String rule, List<String> found) {
     assertEquals(1, said.size(), said::toString);
     String text = said.get(0);
-    assertTrue(text.contains("the labels follow " + chosen + ", " + rule), text);
+    assertTrue(text.contains("the expression follows " + chosen + ", " + rule), text);
     // Every other route is offered as the via that picks it; routes that differ at their last link
     // may also be chosen by naming it as the entity, and routes sharing it say so.
     assertTrue(text.contains("give the query via: via=["), text);

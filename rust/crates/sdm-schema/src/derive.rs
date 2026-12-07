@@ -20,6 +20,8 @@
 //! SQL source computes it itself, as one more column of the table's
 //! relation (`sdm-core`'s `materialize::derived`).
 
+use std::collections::BTreeSet;
+
 use sdm_contract::names;
 use sdm_contract::ops::{DescribedColumn, DescribedTable, Dtype, SourceDescription, Stype};
 use sdm_contract::types::{ColumnType, Unit};
@@ -157,8 +159,10 @@ pub fn derived(description: &SourceDescription, table: &DescribedTable) -> Optio
         read,
     };
     match table.columns.iter().find(|c| c.name == *time) {
-        Some(column) => (whole_numbers(column.dtype) || table.primary_key == [time.clone()])
-            .then(|| derive(Vec::new(), time.clone())),
+        Some(column) => (column.timestamp_format.is_some()
+            || whole_numbers(column.dtype)
+            || table.primary_key == [time.clone()])
+        .then(|| derive(Vec::new(), time.clone())),
         None => {
             let steps = paths(description, &table.name).into_iter().find(|steps| {
                 let Some(last) = steps.last() else {
@@ -177,6 +181,34 @@ pub fn derived(description: &SourceDescription, table: &DescribedTable) -> Optio
     }
 }
 
+pub(crate) fn linked_columns<'a>(
+    links: &'a [crate::fold::Link],
+    inference: Option<&'a sdm_contract::ops::SchemaInference>,
+) -> BTreeSet<(&'a str, &'a str)> {
+    links
+        .iter()
+        .chain(crate::fold::composite_links(inference))
+        .flatten()
+        .chain(
+            inference
+                .into_iter()
+                .flat_map(|state| &state.folded_key_parts),
+        )
+        .map(|column| (column.table.as_str(), column.column.as_str()))
+        .collect()
+}
+
+/// A configured public column is read as a timestamp. Keys keep their
+/// stored identity, including when a separate clock is derived from the key.
+pub(crate) fn formatted_feature(
+    name: &str,
+    linked: bool,
+    format: Option<&str>,
+    key: &[String],
+) -> bool {
+    format.is_some() && !linked && !key.iter().any(|part| part == name)
+}
+
 /// The run's schema: each table whose time is derived ([`derived`]) given
 /// its hidden time column, a timestamp, which its time column names; and
 /// the derivations, which the run computes the columns by.
@@ -186,8 +218,31 @@ pub fn operational(description: &SourceDescription) -> (SourceDescription, Vec<D
         .iter()
         .filter_map(|table| derived(description, table))
         .collect();
+    let linked = linked_columns(&description.links, description.inference.as_ref());
     let mut out = description.clone();
+    for table in &mut out.tables {
+        for column in &mut table.columns {
+            if formatted_feature(
+                &column.name,
+                linked.contains(&(table.name.as_str(), column.name.as_str())),
+                column.timestamp_format.as_deref(),
+                &table.primary_key,
+            ) {
+                column.stype = Stype::Timestamp;
+            }
+        }
+    }
     for derived in &found {
+        let source_table = derived
+            .steps
+            .last()
+            .map_or(&derived.table, |step| &step.parent);
+        let format = description
+            .tables
+            .iter()
+            .find(|t| &t.name == source_table)
+            .and_then(|t| t.columns.iter().find(|c| c.name == derived.read))
+            .and_then(|c| c.timestamp_format.clone());
         let Some(table) = out.tables.iter_mut().find(|t| t.name == derived.table) else {
             continue;
         };
@@ -199,6 +254,7 @@ pub fn operational(description: &SourceDescription) -> (SourceDescription, Vec<D
             },
             dtype: Dtype::Time,
             stype: Stype::Timestamp,
+            timestamp_format: format,
             stype_before_key: None,
             nullable: true,
             unique: false,
@@ -223,6 +279,7 @@ mod tests {
             received: ColumnType::Int64,
             dtype,
             stype: Stype::Numerical,
+            timestamp_format: None,
             stype_before_key: None,
             nullable: true,
             unique: false,

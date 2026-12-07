@@ -307,6 +307,7 @@ mod tests {
                                 "at" => Stype::Timestamp,
                                 _ => Stype::Id,
                             },
+                            timestamp_format: None,
                             stype_before_key: None,
                             nullable: false,
                             unique: field.name() == "id",

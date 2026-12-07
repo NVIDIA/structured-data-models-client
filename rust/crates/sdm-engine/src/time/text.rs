@@ -27,6 +27,72 @@ use jiff::fmt::strtime;
 use super::text_shapes::{Lead, Shape, Zone, shape};
 use super::{Civil, Instant};
 
+/// Parse a caller-declared calendar pattern, preserving an explicit UTC offset.
+pub fn formatted(value: &str, format: &str) -> Option<i64> {
+    let parsed = strtime::parse(format, value.trim()).ok()?;
+    if let Some(zone) = parsed.iana_time_zone() {
+        let stamp = if parsed.offset().is_some() || parsed.timestamp().is_some() {
+            parsed.to_zoned().ok()?.timestamp()
+        } else {
+            jiff::tz::db()
+                .get(zone)
+                .ok()?
+                .to_ambiguous_timestamp(parsed.to_datetime().ok()?)
+                .unambiguous()
+                .ok()?
+        };
+        return i64::try_from(stamp.as_nanosecond()).ok();
+    }
+    if let Some(stamp) = parsed.timestamp() {
+        return i64::try_from(stamp.as_nanosecond()).ok();
+    }
+    let at = parsed.to_datetime().ok()?;
+    let civil = Civil::new(
+        i64::from(at.year()),
+        at.month() as u8,
+        at.day() as u8,
+        at.hour() as u8,
+        at.minute() as u8,
+        at.second() as u8,
+        at.subsec_nanosecond() as u32,
+    )?;
+    let offset = parsed.offset().map_or(0, |zone| zone.seconds());
+    i64::try_from(Instant::from_civil(&civil, offset).nanos()).ok()
+}
+
+/// Convert an exact decimal count (including scientific notation) to nanoseconds.
+/// Avoid floating-point arithmetic even for integer timestamps past 2^53.
+pub fn epoch_nanos(value: &str, unit: &str) -> Option<i64> {
+    let power: i32 = match unit {
+        "s" => 9,
+        "ms" => 6,
+        "us" => 3,
+        "ns" => 0,
+        _ => return None,
+    };
+    let (mantissa, exponent) = match value.split_once(['e', 'E']) {
+        Some((number, exponent)) => (number, exponent.parse::<i32>().ok()?),
+        None => (value, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let coefficient = format!("{whole}{fraction}").parse::<i128>().ok()?;
+    if coefficient == 0 {
+        return Some(0);
+    }
+    let shift = power
+        .checked_add(exponent)?
+        .checked_sub(i32::try_from(fraction.len()).ok()?)?;
+    let factor = 10_i128.checked_pow(shift.unsigned_abs())?;
+    let nanos = if shift >= 0 {
+        coefficient.checked_mul(factor)?
+    } else if coefficient % factor == 0 {
+        coefficient / factor
+    } else {
+        return None;
+    };
+    i64::try_from(nanos).ok()
+}
+
 /// Why values of text do not read as times here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unread {

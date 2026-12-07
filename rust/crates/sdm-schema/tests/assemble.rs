@@ -126,6 +126,7 @@ fn column(name: &str, dtype: Dtype, stype: Stype) -> InferredColumn {
         name: name.into(),
         dtype,
         stype,
+        timestamp_format: None,
         stype_before_key: None,
         received: match dtype {
             Dtype::String => ColumnType::Utf8,
@@ -552,6 +553,7 @@ fn the_columns_joined_on_are_marked_again_from_what_the_host_holds() {
         received: ColumnType::Int64,
         dtype: Dtype::Date,
         stype: Stype::Id,
+        timestamp_format: None,
         stype_before_key: Some(Stype::Timestamp),
         nullable: true,
         unique: false,

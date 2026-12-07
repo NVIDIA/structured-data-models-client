@@ -16,6 +16,24 @@ use sdm_contract::{CoreError, Detail, Sentence};
 use crate::fold::{ends, hidden_columns, is_composite};
 use crate::held::named_dtype;
 
+/// The query sees the value the time reader produces. Keys keep their
+/// original values for identity even when a derived copy supplies the clock.
+fn query_column(
+    name: &str,
+    dtype: Dtype,
+    stype: Stype,
+    format: Option<&str>,
+    key: &[String],
+    linked: bool,
+) -> GraphColumn {
+    let normalized = crate::derive::formatted_feature(name, linked, format, key);
+    GraphColumn {
+        name: name.to_owned(),
+        dtype: if normalized { Dtype::Time } else { dtype },
+        stype: if normalized { Stype::Timestamp } else { stype },
+    }
+}
+
 /// The graph of the schema a host holds: each column whose data type a
 /// query can name ([`named_dtype`]; another is left out, as the query
 /// language leaves it out), each table's key as it holds it, and each link
@@ -23,6 +41,7 @@ use crate::held::named_dtype;
 /// keys of several columns that inference recorded.
 pub fn from_held(held: &HeldSchema) -> Result<SchemaGraph, CoreError> {
     crate::held::refuse_reserved(held)?;
+    let linked = crate::derive::linked_columns(&held.links, held.inference.as_ref());
     let tables = held
         .tables
         .iter()
@@ -33,11 +52,14 @@ pub fn from_held(held: &HeldSchema) -> Result<SchemaGraph, CoreError> {
                 .iter()
                 .filter_map(|column| {
                     let dtype = named_dtype(column.dtype.as_deref()?)?;
-                    Some(GraphColumn {
-                        name: column.name.clone(),
+                    Some(query_column(
+                        &column.name,
                         dtype,
-                        stype: column.stype,
-                    })
+                        column.stype,
+                        column.timestamp_format.as_deref(),
+                        &table.primary_key,
+                        linked.contains(&(table.name.as_str(), column.name.as_str())),
+                    ))
                 })
                 .collect(),
             key: table.primary_key.clone(),
@@ -75,6 +97,7 @@ pub fn from_held(held: &HeldSchema) -> Result<SchemaGraph, CoreError> {
 /// ([`crate::fold::operational`]): every column with the data type the
 /// description gives it, each table's key, and each link in its order.
 pub fn from_description(description: &SourceDescription) -> Result<SchemaGraph, CoreError> {
+    let linked = crate::derive::linked_columns(&description.links, description.inference.as_ref());
     Ok(with_hidden(SchemaGraph {
         tables: description
             .tables
@@ -84,10 +107,15 @@ pub fn from_description(description: &SourceDescription) -> Result<SchemaGraph, 
                 columns: table
                     .columns
                     .iter()
-                    .map(|column| GraphColumn {
-                        name: column.name.clone(),
-                        dtype: column.dtype,
-                        stype: column.stype,
+                    .map(|column| {
+                        query_column(
+                            &column.name,
+                            column.dtype,
+                            column.stype,
+                            column.timestamp_format.as_deref(),
+                            &table.primary_key,
+                            linked.contains(&(table.name.as_str(), column.name.as_str())),
+                        )
                     })
                     .collect(),
                 key: table.primary_key.clone(),

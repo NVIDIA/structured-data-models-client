@@ -1080,6 +1080,7 @@ sentences! {
     TimeConstantPast = "time_constant_past", E::InvalidRequest;
     TimeSeriesIrregular = "time_series_irregular", W::FrameSchema;
     FrameRowsDropped = "frame_rows_dropped", W::FrameSchema;
+    TimestampFormatUnread = "timestamp_format_unread", E::InvalidRequest;
     FrameTimeUnread = "frame_time_unread", E::InvalidRequest;
     FrameTimeEmpty = "frame_time_empty", E::InvalidRequest;
     FrameTimeOrder = "frame_time_order", E::InvalidRequest;
@@ -1277,6 +1278,7 @@ sentences! {
     ViewTableExpressionDropped = "view_table_expression_dropped", W::ViewReadInPart;
     ViewTableExpressionDroppedUntrusted = "view_table_expression_dropped_untrusted", W::ViewReadInPart;
     ViewRelationshipRefused = "view_relationship_refused", W::ViewReadInPart;
+    QueryCorrection = "query_correction", Code::Note;
     ViewMeasureNote = "view_measure_note", Code::Note;
     ViewTimeColumnNote = "view_time_column_note", Code::Note;
     ViewTimeColumnNoteAdded = "view_time_column_note_added", Code::Note;

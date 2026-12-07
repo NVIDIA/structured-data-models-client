@@ -295,6 +295,13 @@ pub(crate) async fn run(
         assemble::key_by_reference(&mut tables, &declared)?;
     }
     // The keys and time columns named, between the reading and the count.
+    for table in &mut tables {
+        if let Some(formats) = spec.timestamp_formats.get(&table.name) {
+            for column in &mut table.columns {
+                column.timestamp_format = formats.get(&column.name).cloned();
+            }
+        }
+    }
     assemble::apply_keys_and_times(&mut tables, &spec.primary_keys, &spec.time_columns)?;
 
     // The keys counted and held to the reference's rules, before the links

@@ -29,14 +29,23 @@ from sdm_client.context_report import ContextReport
 
 
 def _graph(materializer: Any) -> Any:
-    if materializer._core_frame_graph is not None:
+    schema = materializer.schema
+    formats = tuple(
+        (table.name, column.name, column.timestamp_format)
+        for table in schema.tables.values()
+        for column in table.columns.values()
+        if column.timestamp_format is not None
+    )
+    if (
+        materializer._core_frame_graph is not None
+        and materializer._core_frame_formats == formats
+    ):
         return materializer._core_frame_graph
     import pyarrow as pa
     from pandas.api.types import is_unsigned_integer_dtype
 
     from sdm_client.schema import composite_links_of
 
-    schema = materializer.schema
     names = list(schema.tables)
     composite_columns = {
         (table.name, column)
@@ -94,6 +103,7 @@ def _graph(materializer: Any) -> Any:
     result = results.expect(finished.result, results.PreparedFrameGraph)
     materializer._sanitization_report = result.sanitization
     materializer._core_frame_graph = finished.take(result.graph)
+    materializer._core_frame_formats = formats
     return materializer._core_frame_graph
 
 

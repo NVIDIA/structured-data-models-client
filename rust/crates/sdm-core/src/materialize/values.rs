@@ -196,7 +196,7 @@ fn exact(shape: &Shape, table: &Table, negated: bool) -> Option<Filter> {
             };
             let held = match test {
                 Test::Compare(op, Some(constant)) => compare(*op, scalar(constant, kind)?)?,
-                Test::Compare(_, None) => return None,
+                Test::Compare(_, None) | Test::Text(..) => return None,
                 Test::In(values) => {
                     let values = values
                         .iter()
@@ -376,6 +376,7 @@ pub(super) fn add(
                 received,
                 dtype,
                 stype,
+                timestamp_format: None,
                 stype_before_key: None,
                 nullable: name != table.key,
                 unique: name == table.key,

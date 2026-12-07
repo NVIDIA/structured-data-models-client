@@ -268,6 +268,7 @@ fn table_of(request: &DataRequest) -> Option<String> {
 
 fn source_spec() -> SourceSpec {
     SourceSpec {
+        timestamp_formats: Default::default(),
         tables: Vec::new(),
         primary_keys: BTreeMap::new(),
         time_columns: BTreeMap::new(),
@@ -365,6 +366,7 @@ fn a_semantic_table_with_no_columns_or_key_does_not_read_or_break_other_tables()
     let (description, read) = describe_view(
         &definition,
         SourceSpec {
+            timestamp_formats: Default::default(),
             tables: vec![NamedTable {
                 name: "people".into(),
                 source: Relation::named("USERS"),

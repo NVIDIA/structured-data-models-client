@@ -1323,7 +1323,10 @@ fn diagnostics(response: &parser::ValidationResponse) -> Vec<PqlDiagnostic> {
         message: names::shown(&e.message),
         severity: Severity::Error,
         span: span(e.span),
-        remedy: None,
+        remedy: e.remedy.as_ref().map(|text| sdm_contract::ops::PqlRemedy {
+            sentence: Sentence::QueryCorrection,
+            fields: [("correction".to_owned(), Detail::text(names::shown(text)))].into(),
+        }),
     });
     let warnings = response.warnings.iter().map(|w| PqlDiagnostic {
         code: w.code.to_owned(),

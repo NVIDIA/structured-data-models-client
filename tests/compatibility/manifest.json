@@ -3884,14 +3884,18 @@
           "Schema.relationships",
           "Table.primary_key",
           "Table.time_column",
-          "Column.stype"
+          "Column.stype",
+          "Column.timestamp_format"
         ],
         "java": [
           "Schema.checkConsistent",
           "Schema.withRelationships",
           "Schema.withPrimaryKey",
           "Schema.withTimeColumn",
-          "Schema.withStype"
+          "Schema.withStype",
+          "Column.timestampFormat",
+          "FromSourceOptions.Builder.timestampFormat",
+          "Schema.withTimestampFormat"
         ]
       },
       "tests": {
@@ -3913,7 +3917,9 @@
           "packages/structured-data-models-client/tests/test_frame_edits_core.py::test_frame_time_edit_of_the_key_keeps_the_key_and_origin",
           "packages/structured-data-models-client/tests/test_frame_edits_core.py::test_manual_and_core_frame_table_adoption_use_shared_edits",
           "packages/structured-data-models-client/tests/test_standalone_schema_core.py::test_standalone_table_constructors_preserve_end_time_role",
-          "packages/structured-data-models-client/tests/test_data_providers.py::test_a_lookup_asked_in_parts_is_answered_as_one"
+          "packages/structured-data-models-client/tests/test_data_providers.py::test_a_lookup_asked_in_parts_is_answered_as_one",
+          "packages/structured-data-models-client/tests/test_timestamp_formats.py::test_column_timestamp_format_can_be_set_and_cleared",
+          "packages/structured-data-models-client/tests/test_timestamp_formats.py::test_clearing_epoch_format_restores_integer_calendar_default"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/SchemaTest.java#theShopIsDescribedAsTheReferenceDescribesIt",
@@ -3925,18 +3931,22 @@
           "java/src/test/java/com/nvidia/sdm/DirectOptionsTest.java#temporalTaskOptionIsRefusedBeforeNetworkAndFalseIsNotTemporal",
           "java/src/test/java/com/nvidia/sdm/DirectOptionsTest.java#nativeInferenceChecksRejectLossyIntegersBeforeSending",
           "java/src/test/java/com/nvidia/sdm/DirectOptionsTest.java#explicitTaskOverridesPqlInferenceForBothScoringPaths",
-          "java/src/test/java/com/nvidia/sdm/DirectOptionsTest.java#frameKeyEditsCheckActualRowsAndPreserveOriginalSchema"
+          "java/src/test/java/com/nvidia/sdm/DirectOptionsTest.java#frameKeyEditsCheckActualRowsAndPreserveOriginalSchema",
+          "java/src/test/java/com/nvidia/sdm/TimestampFormatsTest.java"
         ]
       },
       "gate": "local",
       "ownership": {
         "paths": [
-          "rust/crates/sdm-core/src/edit.rs"
+          "rust/crates/sdm-core/src/edit.rs",
+          "rust/crates/sdm-engine/src/time/text.rs"
         ],
         "operations": [
           "edit_schema",
           "check_column",
-          "assemble_frame_schema"
+          "assemble_frame_schema",
+          "prepare_frame_graph",
+          "describe_source"
         ]
       },
       "scope": {
@@ -4491,7 +4501,8 @@
           "java/src/test/java/com/nvidia/sdm/internal/HostProviderVectorsTest.java#aValueKeepsItsExactType",
           "java/src/test/java/com/nvidia/sdm/BuiltInSourceAnswerTest.java#aBuiltInSourceAnswersDirectlyWhatARunReceives",
           "java/src/test/java/com/nvidia/sdm/SourceStreamingTest.java",
-          "java/src/test/java/com/nvidia/sdm/internal/ArrowPageTest.java"
+          "java/src/test/java/com/nvidia/sdm/internal/ArrowPageTest.java",
+          "java/src/test/java/com/nvidia/sdm/OptimizedSourceTest.java"
         ],
         "python": [
           "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_is_read_as_the_shared_vectors_say",
@@ -4507,7 +4518,9 @@
           "packages/structured-data-models-client/tests/test_data_providers.py::test_each_failure_read_and_written_again_tells_the_same",
           "packages/structured-data-models-client/tests/test_data_providers.py::test_a_value_keeps_its_exact_type",
           "packages/structured-data-models-client/tests/test_source_streaming.py",
-          "packages/structured-data-models-client/tests/test_derived_time_streaming.py"
+          "packages/structured-data-models-client/tests/test_derived_time_streaming.py",
+          "packages/structured-data-models-client/tests/test_source_optimized.py",
+          "packages/structured-data-models-client/tests/test_source_boolean_flags.py"
         ]
       },
       "gate": "local",
@@ -6262,7 +6275,7 @@
       }
     }
   ],
-  "public_api_snapshot_sha256": "dd45bf8232e4080721e62957d71244f353d7c01f2e4fd9c34ef57745adba5030",
+  "public_api_snapshot_sha256": "d0ba7180e5653724a7923078a80de301ba603de6f9ce8dd424f6b155a0fcb450",
   "api_inventory": {
     "python": {
       "sdm_api.Endpoint": {
@@ -6335,13 +6348,28 @@
         "capability": "wire-vocabulary"
       },
       "sdm_client.Column": {
-        "capability": "schema-edits"
+        "capability": "schema-edits",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_timestamp_formats.py::test_column_timestamp_format_can_be_set_and_cleared",
+            "behavior": "The public column constructor accepts an explicit date pattern or epoch unit and retains the old default when omitted."
+          }
+        ]
       },
       "sdm_client.Column.check_consistent": {
         "capability": "schema-edits"
       },
       "sdm_client.Column.stype_declared": {
         "capability": "schema-edits"
+      },
+      "sdm_client.Column.timestamp_format": {
+        "capability": "schema-edits",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_timestamp_formats.py::test_clearing_epoch_format_restores_integer_calendar_default",
+            "behavior": "Assigning None to an epoch format restores the integer YYYYMMDD clock for later labels."
+          }
+        ]
       },
       "sdm_client.Column.untyped": {
         "capability": "schema-edits"
@@ -7400,7 +7428,13 @@
         "capability": "schema-edits"
       },
       "sdm_client.Schema.from_data": {
-        "capability": "schema-edits"
+        "capability": "schema-edits",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_timestamp_formats.py::test_clearing_epoch_format_restores_integer_calendar_default",
+            "behavior": "The factory accepts a per-table timestamp format mapping. Entity labels use the declared epoch unit."
+          }
+        ]
       },
       "sdm_client.Schema.from_relbench": {
         "capability": "relbench",
@@ -7417,6 +7451,10 @@
           {
             "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_a_lookup_asked_in_parts_is_answered_as_one",
             "behavior": "A schema is built from a caller's own Source, which declares no keys, with the keys the caller names."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_timestamp_formats.py::test_clearing_epoch_format_restores_integer_calendar_default",
+            "behavior": "The factory accepts a per-table timestamp format mapping. Entity labels use the declared epoch unit."
           }
         ]
       },
@@ -7933,8 +7971,8 @@
         "capability": "data-providers",
         "assertions": [
           {
-            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_capabilities_declared_is_sent_as_the_shared_vectors_say",
-            "behavior": "Declared capabilities reach the core as the shared vectors write them, in both languages."
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_capabilities_read_and_written_again_are_the_ones_sent",
+            "behavior": "Optional grouped, derived-clock and exact path capabilities reach the core independently and default to disabled."
           }
         ]
       },
@@ -8293,8 +8331,8 @@
         "capability": "data-providers",
         "assertions": [
           {
-            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_is_read_as_the_shared_vectors_say",
-            "behavior": "Each request and filter the core sends is read into the public types as the shared vectors say, in both languages."
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
           }
         ]
       },
@@ -8995,8 +9033,8 @@
         "capability": "data-providers",
         "assertions": [
           {
-            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_is_read_as_the_shared_vectors_say",
-            "behavior": "Each request and filter the core sends is read into the public types as the shared vectors say, in both languages."
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
           }
         ]
       },
@@ -9449,6 +9487,312 @@
             "behavior": "Constraints survive snapshots, saved schemas and unrelated edits, and are removed with their relationship."
           }
         ]
+      },
+      "sdm_client.provider.Capabilities.derived_times": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_capabilities_read_and_written_again_are_the_ones_sent",
+            "behavior": "Optional grouped, derived-clock and exact path capabilities reach the core independently and default to disabled."
+          }
+        ]
+      },
+      "sdm_client.provider.Capabilities.grouped_relations": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_capabilities_read_and_written_again_are_the_ones_sent",
+            "behavior": "Optional grouped, derived-clock and exact path capabilities reach the core independently and default to disabled."
+          }
+        ]
+      },
+      "sdm_client.provider.Capabilities.join_paths": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_capabilities_read_and_written_again_are_the_ones_sent",
+            "behavior": "Optional grouped, derived-clock and exact path capabilities reach the core independently and default to disabled."
+          }
+        ]
+      },
+      "sdm_client.provider.DerivedTimeColumn": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.DerivedTimeStep": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.Grouped": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.Grouped.binary_order": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.Grouped.cutoff": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.Grouped.floats": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.Grouped.stored": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.GroupedSide": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.GroupedSide.members": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.Masked": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.PATH_COUNT": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_source_optimized.py::test_optional_path_totals_match_bounded_fallback",
+            "behavior": "Named answer columns deliver exact aggregate labels through a real non-SQL Source."
+          }
+        ]
+      },
+      "sdm_client.provider.PATH_GROUP": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_source_optimized.py::test_optional_path_totals_match_bounded_fallback",
+            "behavior": "Named answer columns deliver exact aggregate labels through a real non-SQL Source."
+          }
+        ]
+      },
+      "sdm_client.provider.PATH_HIGH": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_source_optimized.py::test_optional_path_totals_match_bounded_fallback",
+            "behavior": "Named answer columns deliver exact aggregate labels through a real non-SQL Source."
+          }
+        ]
+      },
+      "sdm_client.provider.PATH_LOW": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_source_optimized.py::test_optional_path_totals_match_bounded_fallback",
+            "behavior": "Named answer columns deliver exact aggregate labels through a real non-SQL Source."
+          }
+        ]
+      },
+      "sdm_client.provider.PATH_VALUE": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_source_optimized.py::test_optional_path_totals_match_bounded_fallback",
+            "behavior": "Named answer columns deliver exact aggregate labels through a real non-SQL Source."
+          }
+        ]
+      },
+      "sdm_client.provider.PathAggregation": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.PathAggregation.COUNT": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.PathAggregation.MAX": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.PathAggregation.MIN": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.PathAggregation.SUM": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.PathHop": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.PathRead": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.PathTotal": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.PathTotals": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.PathTotals.name": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.Relation.derived_time": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.Relation.group": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.Relation.mask": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.TimeReading": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.TimeReading.TIME": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.TimeReading.YYYYMMDD": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
       }
     },
     "java": {
@@ -9514,6 +9858,15 @@
       },
       "com.nvidia.sdm.Column#public java.lang.String toString();": {
         "capability": "schema-edits"
+      },
+      "com.nvidia.sdm.Column#public java.util.Optional<java.lang.String> timestampFormat();": {
+        "capability": "schema-edits",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/TimestampFormatsTest.java#formatsControlLabelsAndImmutableEdits",
+            "behavior": "Column.timestampFormat returns the declared format and an empty Optional after clearing."
+          }
+        ]
       },
       "com.nvidia.sdm.ColumnExplanations": {
         "capability": "column-explanations",
@@ -10315,6 +10668,15 @@
       },
       "com.nvidia.sdm.FromSourceOptions$Builder#public com.nvidia.sdm.FromSourceOptions$Builder timeColumn(java.lang.String, java.lang.String);": {
         "capability": "schema-edits"
+      },
+      "com.nvidia.sdm.FromSourceOptions$Builder#public com.nvidia.sdm.FromSourceOptions$Builder timestampFormat(java.lang.String, java.lang.String, java.lang.String);": {
+        "capability": "schema-edits",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/TimestampFormatsTest.java#formatsControlLabelsAndImmutableEdits",
+            "behavior": "The source builder configures a per-column date pattern before extraction and the resulting labels honor day-first order."
+          }
+        ]
       },
       "com.nvidia.sdm.GradientExplanations": {
         "capability": "gradient-explanations"
@@ -11291,6 +11653,33 @@
       "com.nvidia.sdm.Schema#public com.nvidia.sdm.Schema withTimeColumn(java.lang.String, java.lang.String);": {
         "capability": "schema-edits"
       },
+      "com.nvidia.sdm.Schema#public com.nvidia.sdm.Schema withTimestampFormat(java.lang.String, java.lang.String, java.lang.String);": {
+        "capability": "schema-edits",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/TimestampFormatsTest.java#formatsControlLabelsAndImmutableEdits",
+            "behavior": "Editing the timestamp format returns a new schema with month-first labels and preserves day-first labels on the original schema."
+          }
+        ]
+      },
+      "com.nvidia.sdm.Schema#public com.nvidia.sdm.Schema withUniqueRelationship(com.nvidia.sdm.Relationship);": {
+        "capability": "schema-refinement",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/UniqueRelationshipTest.java#validatesCurrentRowsAndPreservesExplicitPolicy",
+            "behavior": "Validates current alternate-key uniqueness and unlinked rows, supports explicit opt-out for unmatched rows and retains primary IDs."
+          }
+        ]
+      },
+      "com.nvidia.sdm.Schema#public com.nvidia.sdm.Schema withUniqueRelationship(com.nvidia.sdm.Relationship, boolean);": {
+        "capability": "schema-refinement",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/UniqueRelationshipTest.java#validatesCurrentRowsAndPreservesExplicitPolicy",
+            "behavior": "Validates current alternate-key uniqueness and unlinked rows, supports explicit opt-out for unmatched rows and retains primary IDs."
+          }
+        ]
+      },
       "com.nvidia.sdm.Schema#public com.nvidia.sdm.Schema withoutColumn(java.lang.String, java.lang.String);": {
         "capability": "schema-edits"
       },
@@ -11483,6 +11872,10 @@
           {
             "test": "java/src/test/java/com/nvidia/sdm/internal/HostProviderFiltersTest.java#aSourcesDeclaredFiltersReachTheCore",
             "behavior": "A caller's own Source declares its capabilities, and the value filters it declares reach the core."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/OptimizedSourceTest.java#pathTotalsAndPartialFallbackKeepExactWindows",
+            "behavior": "Typed exact path totals cross the Java Source boundary and match bounded scan fallback with fewer returned rows."
           }
         ]
       },
@@ -11674,24 +12067,6 @@
       },
       "com.nvidia.sdm.TimeSeriesOptions$Builder#public com.nvidia.sdm.TimeSeriesOptions$Builder timestampsColumn(java.lang.String);": {
         "capability": "timeseries-preparation"
-      },
-      "com.nvidia.sdm.Schema#public com.nvidia.sdm.Schema withUniqueRelationship(com.nvidia.sdm.Relationship);": {
-        "capability": "schema-refinement",
-        "assertions": [
-          {
-            "test": "java/src/test/java/com/nvidia/sdm/UniqueRelationshipTest.java#validatesCurrentRowsAndPreservesExplicitPolicy",
-            "behavior": "Validates current alternate-key uniqueness and unlinked rows, supports explicit opt-out for unmatched rows and retains primary IDs."
-          }
-        ]
-      },
-      "com.nvidia.sdm.Schema#public com.nvidia.sdm.Schema withUniqueRelationship(com.nvidia.sdm.Relationship, boolean);": {
-        "capability": "schema-refinement",
-        "assertions": [
-          {
-            "test": "java/src/test/java/com/nvidia/sdm/UniqueRelationshipTest.java#validatesCurrentRowsAndPreservesExplicitPolicy",
-            "behavior": "Validates current alternate-key uniqueness and unlinked rows, supports explicit opt-out for unmatched rows and retains primary IDs."
-          }
-        ]
       }
     }
   },
@@ -12053,7 +12428,7 @@
     {
       "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
       "record": "api_contracts/schema-edits",
-      "reason": "The frame time-edit test is renamed for its new behavior: a table's key may also be its time column and stays the key, as the owner's rule to refuse only when no answer exists asks; the other schema-edit tests and the API are unchanged."
+      "reason": "The frame time-edit test is renamed for its new behavior: a table's key may also be its time column and stays the key, as the owner's rule to refuse only when no answer exists asks; the other schema-edit tests and the API are unchanged. Column-level timestamp formats and epoch units share Rust parsing in frame, database and custom Source schema journeys. Clearing a format restores default time reading."
     },
     {
       "base_commit": "0048967c50a55d32a33d3590d12a2ff05f7eafda",
@@ -12299,6 +12674,226 @@
       "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
       "record": "api_contracts/data-providers",
       "reason": "Exercise bounded batch consumption through the public custom Source interface, including whole-table schema facts beyond the preview and existing source limits. Page custom Source streams across Python and Java boundaries with run-owned cursor cleanup. Preserve bounded reductions through parsed and linked clocks, and retain only demanded parent values."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/python/sdm_client.Column",
+      "reason": "The public column constructor accepts an explicit date pattern or epoch unit and retains the old default when omitted."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/python/sdm_client.Column.timestamp_format",
+      "reason": "Assigning None to an epoch format restores the integer YYYYMMDD clock for later labels."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/python/sdm_client.Schema.from_source",
+      "reason": "The factory accepts a per-table timestamp format mapping. Entity labels use the declared epoch unit."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/python/sdm_client.Schema.from_data",
+      "reason": "The factory accepts a per-table timestamp format mapping. Entity labels use the declared epoch unit."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.Column#public java.util.Optional<java.lang.String> timestampFormat();",
+      "reason": "Column.timestampFormat returns the declared format and an empty Optional after clearing."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.FromSourceOptions$Builder#public com.nvidia.sdm.FromSourceOptions$Builder timestampFormat(java.lang.String, java.lang.String, java.lang.String);",
+      "reason": "The source builder configures a per-column date pattern before extraction and the resulting labels honor day-first order."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.Schema#public com.nvidia.sdm.Schema withTimestampFormat(java.lang.String, java.lang.String, java.lang.String);",
+      "reason": "Editing the timestamp format returns a new schema with month-first labels and preserves day-first labels on the original schema."
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.Capabilities",
+      "reason": "Optional grouped, derived-clock and exact path capabilities reach the core independently and default to disabled.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.Capabilities.derived_times",
+      "reason": "Optional grouped, derived-clock and exact path capabilities reach the core independently and default to disabled.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.Capabilities.grouped_relations",
+      "reason": "Optional grouped, derived-clock and exact path capabilities reach the core independently and default to disabled.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.Capabilities.join_paths",
+      "reason": "Optional grouped, derived-clock and exact path capabilities reach the core independently and default to disabled.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.DataRequest",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.DerivedTimeColumn",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.DerivedTimeStep",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.Grouped",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.Grouped.binary_order",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.Grouped.cutoff",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.Grouped.floats",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.Grouped.stored",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.GroupedSide",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.GroupedSide.members",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.Masked",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.PATH_COUNT",
+      "reason": "Named answer columns deliver exact aggregate labels through a real non-SQL Source.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.PATH_GROUP",
+      "reason": "Named answer columns deliver exact aggregate labels through a real non-SQL Source.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.PATH_HIGH",
+      "reason": "Named answer columns deliver exact aggregate labels through a real non-SQL Source.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.PATH_LOW",
+      "reason": "Named answer columns deliver exact aggregate labels through a real non-SQL Source.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.PATH_VALUE",
+      "reason": "Named answer columns deliver exact aggregate labels through a real non-SQL Source.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.PathAggregation",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.PathAggregation.COUNT",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.PathAggregation.MAX",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.PathAggregation.MIN",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.PathAggregation.SUM",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.PathHop",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.PathRead",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.PathTotal",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.PathTotals",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.PathTotals.name",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.Relation",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.Relation.derived_time",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.Relation.group",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.Relation.mask",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.TimeReading",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.TimeReading.TIME",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.TimeReading.YYYYMMDD",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
     }
   ],
   "capabilities": [

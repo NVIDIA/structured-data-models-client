@@ -428,6 +428,11 @@ fn like_to_str_op(value: &NodeRef, negate: bool) -> Result<(StrOp, String), Buil
                 .to_string(),
         ));
     };
+    if text.trim_matches('%').contains(['%', '_', '\\']) {
+        return Err(BuildError::Syntax(
+            "LIKE supports % only at the start or end. Internal wildcards, _ and escapes are not supported. Use CONTAINS, STARTS WITH or ENDS WITH for literal text.".to_owned(),
+        ));
+    }
     let raw = match &value.borrow().kind {
         Kind::Constant {
             value: ConstValue::Text(raw),

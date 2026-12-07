@@ -856,6 +856,14 @@ pub enum RelOp {
     Ge,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextOp {
+    Contains,
+    NotContains,
+    StartsWith,
+    EndsWith,
+}
+
 /// How `AND` and `OR` join two conditions (`execute_bool_op`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoolOp {
@@ -1202,6 +1210,11 @@ pub enum Target {
         target: Box<Target>,
         values: Vec<Constant>,
     },
+    Text {
+        target: Box<Target>,
+        op: TextOp,
+        value: String,
+    },
     /// `NOT condition`.
     Not(Box<Target>),
     /// `left AND right`, `left OR right`.
@@ -1237,6 +1250,7 @@ pub struct Truth {
 enum Test<'a> {
     Compare(RelOp, Option<&'a Constant>),
     In(&'a [Constant]),
+    Text(TextOp, &'a str),
 }
 
 /// `target`'s truth for each row, a condition, `NOT`, `AND` or `OR`
@@ -1257,6 +1271,7 @@ pub fn truth(target: &Target) -> Result<Truth, CoreError> {
             constant,
         } => leaf(target, &Test::Compare(*op, constant.as_ref()), false),
         Target::Member { target, values } => leaf(target, &Test::In(values), false),
+        Target::Text { target, op, value } => leaf(target, &Test::Text(*op, value), false),
         Target::Not(inner) => {
             let Truth { values, mask } = truth(inner)?;
             Ok(Truth {
@@ -1316,12 +1331,28 @@ fn leaf(target: &Target, test: &Test<'_>, top: bool) -> Result<Truth, CoreError>
                 },
                 Test::Compare(op, Some(constant)) => column_compare(column, *op, constant)?,
                 Test::In(values) => column_member(column, values, top)?,
+                Test::Text(op, value) => {
+                    let Column::Text(rows) = column else {
+                        return Err(unpaired());
+                    };
+                    rows.iter()
+                        .map(|row| {
+                            row.as_deref().is_some_and(|row| match op {
+                                TextOp::Contains => row.contains(value),
+                                TextOp::NotContains => !row.contains(value),
+                                TextOp::StartsWith => row.starts_with(value),
+                                TextOp::EndsWith => row.ends_with(value),
+                            })
+                        })
+                        .collect()
+                }
             };
             Ok(Truth { values, mask })
         }
         Target::Aggregated(aggregated) => {
             let rows = aggregated.values.iter().zip(&aggregated.present);
             let values = match test {
+                Test::Text(..) => return Err(unpaired()),
                 Test::Compare(op, None) => match op {
                     // The executor compares the values it packed, each
                     // present.
@@ -1651,6 +1682,9 @@ fn labelled(target: &Target, classes: bool) -> Result<Labelled, CoreError> {
             target: inner,
             values,
         } => Ok(kept_truth(leaf(inner, &Test::In(values), true)?)),
+        Target::Text { target, op, value } => {
+            Ok(kept_truth(leaf(target, &Test::Text(*op, value), true)?))
+        }
         Target::Not(_) | Target::Both { .. } => Ok(kept_truth(truth(target)?)),
     }
 }
