@@ -495,7 +495,7 @@ public final class TrinoSource implements Source {
   /** Each row of a key set as typed values, its {@code columns} in order. */
   private static List<List<Value>> keyRows(KeySet keys, List<String> columns) throws Exception {
     List<List<Value>> rows = new ArrayList<>();
-    try (ArrowReader reader = keys.reader()) {
+    try (ArrowReader reader = keys.openReader()) {
       while (reader.loadNextBatch()) {
         VectorSchemaRoot root = reader.getVectorSchemaRoot();
         for (int at = 0; at < root.getRowCount(); at++) {

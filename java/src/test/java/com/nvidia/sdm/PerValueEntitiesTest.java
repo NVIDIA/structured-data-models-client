@@ -471,7 +471,8 @@ class PerValueEntitiesTest {
     Set<Object> out = new HashSet<>();
     for (int row = 0; row < TRANSACTIONS; row++) {
       int cid = (int) (long) (Long) t.get("cid").get(row);
-      if (CITIES[cid] != null && !((LocalDateTime) t.get("at").get(row)).isAfter(anchor)) out.add(CITIES[cid]);
+      if (CITIES[cid] != null && !((LocalDateTime) t.get("at").get(row)).isAfter(anchor)
+          && !days(JOINED[cid]).isAfter(anchor)) out.add(CITIES[cid]);
     }
     out.retainAll(valuesAt(anchor, "city", everyone()));
     return out;
@@ -480,6 +481,9 @@ class PerValueEntitiesTest {
   @Test void aFilterOnAnAggregateFiltersValues() throws Exception {
     var labels = labels(materialize(SUM_PER + CITY + " WHERE " + AT_LEAST_ONE, shop(), List.of("Paris")));
     var kept = sorted(withATransactionBy(ANCHOR));
+    // Lyon's only past transaction is tid 18, February 10, for customer
+    // 5, whose March 16 membership is unavailable at the March 1 cutoff.
+    assertEquals(List.of("", "Nice", "Nice ", "Paris", "Rome"), kept);
     assertTrue(!kept.isEmpty() && kept.size() < valuesAt(ANCHOR, "city", everyone()).size(), "the filter keeps all");
     assertEquals(kept, atAnchor(labels, "city"));
     assertEquals(expectedSums(labels, "city", everyone()), values(labels));

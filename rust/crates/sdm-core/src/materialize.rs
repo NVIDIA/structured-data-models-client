@@ -5547,6 +5547,7 @@ pub(crate) async fn one(
                     Arc::clone(&keys),
                     Some(starts),
                     ends,
+                    &lag_anchors,
                 )
                 .await
                 .map_err(|error| match &frames {
@@ -6800,6 +6801,16 @@ pub(crate) struct HopRead<'a> {
 }
 
 impl Fetch<'_> {
+    /// Intermediate dated relations must be read as of each example's
+    /// cutoff. The target table has its own window and the entity its own
+    /// admission rules; neither is an intermediate relation.
+    fn timed_hops(&self) -> bool {
+        self.tables
+            .iter()
+            .skip(1)
+            .take(self.tables.len().saturating_sub(2))
+            .any(|table| table.time_column.is_some())
+    }
     fn key(&self) -> PathKey {
         self.path.key()
     }
@@ -7178,7 +7189,27 @@ impl Labelling<'_> {
         let keys = take(self.entity_key, &self.examples.index)?;
         let anchors = &self.examples.anchors;
         let mut folded = BTreeMap::new();
+        let mut reads = Vec::new();
         for fetch in fetches {
+            let ends = if fetch.timed_hops() {
+                wanted
+                    .iter()
+                    .filter(|w| w.key() == fetch.key())
+                    .map(|w| w.end)
+                    .fold(Vec::new(), |mut ends, end| {
+                        if !ends.contains(&end) {
+                            ends.push(end);
+                        }
+                        ends
+                    })
+            } else {
+                vec![fetch.end]
+            };
+            for end in ends {
+                reads.push((fetch, end));
+            }
+        }
+        for (fetch, end) in reads {
             let (asker, reserved) = nested::diagnostics(self, &fetch.table.name)?;
             let scoped = Labelling {
                 asker: &asker,
@@ -7186,11 +7217,11 @@ impl Labelling<'_> {
                 ..*self
             };
             let starts = shifted_start(anchors, fetch.start, "anchor_time")?;
-            let ends = shifted(anchors, fetch.end, "anchor_time")?;
+            let ends = shifted(anchors, end, "anchor_time")?;
             let mut mine: Vec<&Windowed> = wanted
                 .iter()
                 .copied()
-                .filter(|w| w.key() == fetch.key())
+                .filter(|w| w.key() == fetch.key() && (!fetch.timed_hops() || w.end == end))
                 .collect();
             // The exact aggregations the source sums itself, where it reads
             // the route in one statement; the rest read as rows and folded.
@@ -7208,7 +7239,7 @@ impl Labelling<'_> {
                 );
                 continue;
             }
-            let seeded = seeded(scoped.asker, self.times, fetch, &keys).await?;
+            let seeded = seeded(scoped.asker, self.times, fetch, &keys, &ends).await?;
             let mut pending = vec![(0..seeded.walked.groups).collect::<Vec<usize>>()];
             let mut whole: Option<Folded> = None;
             while let Some(chosen) = pending.pop() {
@@ -7246,7 +7277,18 @@ impl Labelling<'_> {
             }
             let mut whole = whole.ok_or_else(|| internal("a fetch's rows were not read"))?;
             whole.aggregated.extend(summed);
-            folded.insert(fetch.key(), whole);
+            if let Some(previous) = folded.get_mut(&fetch.key()) {
+                previous.aggregated.extend(whole.aggregated);
+                previous.picked.extend(whole.picked);
+                if whole.links.is_some() {
+                    previous.links = whole.links;
+                }
+                previous.unreached.extend(whole.unreached);
+                previous.unreached.sort_unstable();
+                previous.unreached.dedup();
+            } else {
+                folded.insert(fetch.key(), whole);
+            }
         }
         Ok(folded)
     }
@@ -7486,8 +7528,9 @@ async fn fetch_rows(
     keys: ArrayRef,
     starts: Option<Vec<i64>>,
     ends: Vec<i64>,
+    cutoffs: &[i64],
 ) -> Result<Fetched, CoreError> {
-    let seeded = seeded(asker, times, fetch, &keys).await?;
+    let seeded = seeded(asker, times, fetch, &keys, cutoffs).await?;
     let all: Vec<usize> = (0..seeded.walked.groups).collect();
     chunk_rows(asker, times, fetch, &seeded, &all, starts.as_deref(), &ends)
         .await?
@@ -7509,29 +7552,34 @@ async fn seeded(
     times: &Times,
     fetch: &Fetch<'_>,
     keys: &ArrayRef,
+    cutoffs: &[i64],
 ) -> Result<Seeded, CoreError> {
     // The distinct entities, and which each example is.
     let (entities, of_example) = distinct_keys(keys)?;
-    let walked = walk(asker, times, fetch, &entities).await?;
-    let mut examples_of: Vec<Vec<usize>> = vec![Vec::new(); entities.len()];
-    for (example, entity) in of_example.iter().enumerate() {
-        if let Some(entity) = entity {
-            examples_of[*entity].push(example);
-        }
-    }
+    // Without dated intermediates, repeated examples of one entity share
+    // the entire walk, including its key-association budget.
+    let timed = fetch.timed_hops();
+    let unique;
+    let origins = if timed {
+        &of_example
+    } else {
+        unique = (0..entities.len()).map(Some).collect::<Vec<_>>();
+        &unique
+    };
+    let walked = walk(asker, times, fetch, &entities, origins, cutoffs).await?;
     let mut examples_of_group: Vec<Vec<usize>> = vec![Vec::new(); walked.groups];
-    for (entity, examples) in examples_of.iter().enumerate() {
-        if let Some(group) = walked.group_of[entity] {
-            examples_of_group[group].extend(examples);
-        }
-    }
     let mut unreached: Vec<usize> = Vec::new();
     let mut group_of_example: Vec<Option<usize>> = vec![None; of_example.len()];
     for (example, entity) in of_example.iter().enumerate() {
-        if entity.is_none_or(|e| walked.unreached[e]) {
+        let origin = if timed { Some(example) } else { *entity };
+        if entity.is_none() || origin.is_none_or(|origin| walked.unreached[origin]) {
             unreached.push(example);
         }
-        group_of_example[example] = entity.and_then(|e| walked.group_of[e]);
+        let group = origin.and_then(|origin| walked.group_of[origin]);
+        group_of_example[example] = group;
+        if let Some(group) = group {
+            examples_of_group[group].push(example);
+        }
     }
     Ok(Seeded {
         walked,
@@ -7602,6 +7650,14 @@ async fn chunk_rows(
         return Ok(None);
     };
     let bounds = labels::Bounds { starts, ends };
+    // Groups::used allocates windows for all groups and examples. Bound
+    // these and the live Arrow/row buffers before building those windows.
+    if let Some(memory) = asker.memory()
+        && label_read_bytes(&read.rows, &[], &seed_groups, walked.groups, ends.len())?
+            > memory.available
+    {
+        return Ok(None);
+    }
     // The rows some example's window holds, each once, in the order read.
     let timed: Vec<usize> = (0..read.times.len())
         .filter(|&row| read.times[row].is_some())
@@ -7626,9 +7682,25 @@ async fn chunk_rows(
         .filter(|(_, used)| **used)
         .map(|(&row, _)| row)
         .collect();
+    let kept_seeds = seeds_of(&kept);
+    // A target row can belong to many dated route groups. Its sorted row
+    // index and timestamp repeat for each membership; counting Arrow rows
+    // alone does not bound this allocation. None invokes the caller's
+    // existing split into smaller groups, before Groups::new allocates.
+    if let Some(memory) = asker.memory()
+        && label_read_bytes(
+            &read.rows,
+            &kept_seeds,
+            &seed_groups,
+            walked.groups,
+            ends.len(),
+        )? > memory.available
+    {
+        return Ok(None);
+    }
     let groups = labels::Groups::new(
         &times_of(&kept),
-        &seeds_of(&kept),
+        &kept_seeds,
         &seed_groups,
         &group_of_example,
         walked.groups,
@@ -7774,7 +7846,13 @@ async fn some_row(
                 std::slice::from_ref(&column),
             )
             .await?;
-            (keys, pairs) = paired(&pairs, named(&batch, &column)?, &of)?;
+            (keys, pairs) = paired_with_limit(
+                &pairs,
+                named(&batch, &column)?,
+                &of,
+                None,
+                Some((&table.name, &column, route_key_limit(asker)?)),
+            )?;
             continue;
         }
         let mut wanted = BTreeSet::new();
@@ -7801,69 +7879,104 @@ async fn some_row(
 }
 
 /// The keys of the aggregated table's joining column that `fetch`'s route
-/// reaches from each entity, walked from the entity's table toward the
-/// aggregated one with no window, whatever the time of a row on the way.
+/// reaches from each example, walked from the entity's table toward the
+/// aggregated one with each dated intermediate row limited to its cutoff.
 struct Walked {
     /// The distinct keys reached, of the column the aggregated table is
     /// read by.
     keys: ArrayRef,
-    /// The group each entity reaches its keys through, none where it
+    /// The group each example reaches its keys through, none where it
     /// reaches none: the key its climb ends at
     /// ([`JoinPath::climb_len`]), which every entity climbing to it shares;
     /// the entity itself where the route does not climb, or where an
     /// entity climbs to more than one key (a repeated key on the way).
+    /// Dated routes keep one group per example, since cutoffs can differ.
     group_of: Vec<Option<usize>>,
     /// How many groups there are.
     groups: usize,
     /// Each (group, key) pair, once.
     pairs: Vec<(usize, usize)>,
-    /// Whether each entity has no label: its own leading steps, read from
+    /// Whether each example has no label: its own leading steps, read from
     /// its side, go up to a parent, and break on a null or dangling link.
     unreached: Vec<bool>,
 }
 
 /// `fetch`'s route walked from `entities`, distinct keys of the entity's
-/// table, to the aggregated table: one unwindowed read per table on the
-/// way, once for each distinct key, keeping each (entity, key) pair once
+/// table, to the aggregated table: one read per table on the way, once
+/// for each distinct key, keeping each (example, key) pair once
 /// (`routes-in-any-direction.md`, points 5 and 6). A step walked up from
 /// the aggregated side reads the rows of its child whose link names the
 /// keys held; one walked down reads the parent's rows those keys name. A
 /// table of values costs no read: its key is the value held. A null at
 /// any step reaches nothing. Past the climb, the keys are walked from the
 /// key each climb ends at, not from each entity, so entities sharing a
-/// parent hold their keys once between them.
+/// parent hold their keys once between them. Dated routes retain examples
+/// separately and check every intermediate row against their own cutoffs.
 async fn walk(
     asker: &Asker,
     times: &Times,
     fetch: &Fetch<'_>,
     entities: &ArrayRef,
+    of_example: &[Option<usize>],
+    cutoffs: &[i64],
 ) -> Result<Walked, CoreError> {
     // The keys held at the table each hop reaches, of the column the next
     // joins on there, and the pairs: (entity, key) on the climb, (group,
     // key) past it.
     let mut current = Arc::clone(entities);
-    let mut pairs: Vec<(usize, usize)> = (0..entities.len()).map(|e| (e, e)).collect();
-    let mut unreached = vec![false; entities.len()];
-    let mut grouped: Option<(Vec<Option<usize>>, usize)> = None;
+    let examples = of_example.len();
+    let mut pairs: Vec<(usize, usize)> = of_example
+        .iter()
+        .enumerate()
+        .filter_map(|(example, entity)| entity.map(|entity| (example, entity)))
+        .collect();
+    let mut unreached = vec![false; examples];
+    // A dated bridge can connect two examples of the same entity to
+    // different rows. Keep their groups separate through the full route.
+    let mut grouped = fetch
+        .timed_hops()
+        .then(|| ((0..examples).map(Some).collect(), examples));
     for hop in fetch.hops()? {
         if !hop.climbing && grouped.is_none() {
-            grouped = Some(turned(&mut pairs, entities.len(), current.len()));
+            grouped = Some(turned(&mut pairs, examples, current.len()));
         }
+        let mut availability = None;
         let (found, of) = match &hop.read {
             // A table of values: the value held is its key, and the only
             // column a step joins on there.
             None => (Arc::clone(&current), (0..current.len()).map(Some).collect()),
+            Some(read)
+                if read.table.name != fetch.table.name
+                    && read.table.name != fetch.path.goal
+                    && read.table.time_column.is_some() =>
+            {
+                let time = read.table.time_column.as_ref().unwrap();
+                let columns = vec![hop.to.clone(), time.clone()];
+                let (batch, of) =
+                    step_batch(asker, times, read.table, read.by, &current, &columns).await?;
+                availability = Some(times_ns(named(&batch, time)?, time)?);
+                (Arc::clone(named(&batch, &hop.to)?), of)
+            }
             Some(read) => step_rows(asker, times, read.table, read.by, &current, &hop.to).await?,
         };
-        (current, pairs) = paired(&pairs, &found, &of)?;
+        let table = hop
+            .read
+            .as_ref()
+            .map_or(fetch.path.goal.as_str(), |read| read.table.name.as_str());
+        (current, pairs) = paired_with_limit(
+            &pairs,
+            &found,
+            &of,
+            availability.as_deref().map(|times| (times, cutoffs)),
+            Some((table, &hop.to, route_key_limit(asker)?)),
+        )?;
         // On the climb, a null or dangling link leaves the entity
         // unlabelled, whatever rows a window holds.
         if hop.climbing {
             unreach(&pairs, &mut unreached);
         }
     }
-    let (group_of, groups) =
-        grouped.unwrap_or_else(|| turned(&mut pairs, entities.len(), current.len()));
+    let (group_of, groups) = grouped.unwrap_or_else(|| turned(&mut pairs, examples, current.len()));
     Ok(Walked {
         keys: current,
         group_of,
@@ -8002,11 +8115,41 @@ fn holding(
         .map_err(|_| internal("keys could not be compared"))?;
     let held = arrow_cast::cast(held, keys.data_type())
         .map_err(|_| internal("a link column could not be read as its keys"))?;
+    // Match the frame key index's numeric equality: either sign of zero
+    // names one value, and NaN payloads name one value. Keep nulls missing;
+    // these are join keys, not COUNT_DISTINCT inputs.
+    let canonical = |array: &ArrayRef| -> ArrayRef {
+        match array.data_type() {
+            DataType::Float64 => Arc::new(arrow_array::Float64Array::from_iter(
+                array.as_primitive::<Float64Type>().iter().map(|value| {
+                    value.map(|value| {
+                        if value.is_nan() {
+                            f64::NAN
+                        } else {
+                            value + 0.0
+                        }
+                    })
+                }),
+            )),
+            DataType::Float32 => Arc::new(arrow_array::Float32Array::from_iter(
+                array.as_primitive::<Float32Type>().iter().map(|value| {
+                    value.map(|value| {
+                        if value.is_nan() {
+                            f32::NAN
+                        } else {
+                            value + 0.0
+                        }
+                    })
+                }),
+            )),
+            _ => Arc::clone(array),
+        }
+    };
     let wanted = converter
-        .convert_columns(std::slice::from_ref(keys))
+        .convert_columns(&[canonical(keys)])
         .map_err(|_| internal("keys could not be compared"))?;
     let have = converter
-        .convert_columns(std::slice::from_ref(&held))
+        .convert_columns(&[canonical(&held)])
         .map_err(|_| internal("keys could not be compared"))?;
     let mut at: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
     for key in 0..keys.len() {
@@ -8047,22 +8190,65 @@ fn holding(
 /// The pairs `pairs` reach through a step: each (entity, key) to each value
 /// found for that key, `of` giving the key each value was found for; the
 /// distinct values, nulls dropped, and the pairs over them, each once.
-fn paired(
+fn route_key_limit(asker: &Asker) -> Result<usize, CoreError> {
+    let limits = if asker.data().is_some() {
+        asker.fallback_limits()?
+    } else {
+        sdm_contract::data::FallbackLimits {
+            max_rows: u64::MAX,
+            max_bytes: asker.memory().map_or(u64::MAX, |memory| memory.available),
+        }
+    };
+    // Each pair is held in a set then its output vector; allow for the
+    // set's links as well as the two indices. Use existing budgets, not
+    // an independent fixed cap that could reject an adequately sized run.
+    let per_pair = (6 * std::mem::size_of::<usize>()) as u64;
+    Ok(usize::try_from(limits.max_rows.min(limits.max_bytes / per_pair)).unwrap_or(usize::MAX))
+}
+
+fn route_limit(table: &str, column: &str, keys: usize, limit: usize) -> CoreError {
+    CoreError::new(
+        Sentence::RouteKeyLimit,
+        "a route step exceeded its key budget",
+    )
+    .with_field("table", Detail::text(table))
+    .with_field("column", Detail::text(column))
+    .with_field("keys", count(keys))
+    .with_field("limit", count(limit))
+}
+
+fn paired_with_limit(
     pairs: &[(usize, usize)],
     found: &ArrayRef,
     of: &[Option<usize>],
+    availability: Option<(&[Option<i64>], &[i64])>,
+    limit: Option<(&str, &str, usize)>,
 ) -> Result<(ArrayRef, Vec<(usize, usize)>), CoreError> {
     let (distinct, which) = distinct_keys(found)?;
+    if let Some((table, column, limit)) = limit
+        && distinct.len() > limit
+    {
+        return Err(route_limit(table, column, distinct.len(), limit));
+    }
     let mut by_key: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (row, key) in of.iter().enumerate() {
-        if let (Some(key), Some(value)) = (key, which[row]) {
-            by_key.entry(*key).or_default().push(value);
+        if let (Some(key), Some(_)) = (key, which[row]) {
+            by_key.entry(*key).or_default().push(row);
         }
     }
     let mut next = BTreeSet::new();
     for &(entity, key) in pairs {
-        for &value in by_key.get(&key).into_iter().flatten() {
-            next.insert((entity, value));
+        for &row in by_key.get(&key).into_iter().flatten() {
+            if availability.is_none_or(|(times, cutoffs)| {
+                times[row].is_some_and(|time| time <= cutoffs[entity])
+            }) {
+                next.insert((entity, which[row].unwrap()));
+                if let Some((table, column, limit)) = limit
+                    && next.len() > limit
+                {
+                    return Err(route_limit(table, column, next.len(), limit));
+                }
+            }
         }
     }
     Ok((distinct, next.into_iter().collect()))
@@ -8089,7 +8275,7 @@ async fn looked_up_rows(
 ) -> Result<Option<RecordBatch>, CoreError> {
     let seeds = sample::seeds(Arc::clone(keys), vec![])?;
     let rows = one_batch(
-        &ask(
+        &route_rows(
             asker,
             sample::by_pkey(table, vec![column.to_owned()], key_set(asker, seeds)?, true)?,
         )
@@ -8126,12 +8312,29 @@ async fn keyed_rows(
     }
     let seeds = sample::seeds(Arc::clone(keys), vec![])?;
     one_batch(
-        &ask(
+        &route_rows(
             asker,
             sample::by_link(table, key, wanted, key_set(asker, seeds)?),
         )
         .await?,
     )
+}
+
+/// Bound source pages before the route builds its row indexes. This uses
+/// the same row and byte allowance as scan fallback, including memory
+/// already retained by enclosing operations.
+async fn route_rows(asker: &Asker, request: DataRequest) -> Result<ArrowData, CoreError> {
+    let limits = asker.fallback_limits()?;
+    let budget = Budget {
+        rows: limits.max_rows,
+        bytes: limits.max_bytes,
+        copies: 2,
+        per_row: (4 * std::mem::size_of::<usize>()) as u64,
+        past_rows: crate::fallback::over(&request, "max_rows", limits.max_rows),
+        past_bytes: crate::fallback::over(&request, "max_bytes", limits.max_bytes),
+    };
+    let name = request.name();
+    crate::describe::data(asker.fetch_within(request, budget)?.await, name)
 }
 
 /// The rows of `fetch`'s aggregated table whose joining column, by the
@@ -8236,6 +8439,35 @@ const HELD_PER_ROW: u64 = (3 * std::mem::size_of::<usize>()
     + std::mem::size_of::<bool>()
     + std::mem::size_of::<usize>()) as u64;
 
+/// Peak label-read buffers, including the memberships duplicated across
+/// groups. Empty `seed_of` preflights the windows before their rows are
+/// selected; the kept seeds then bound Groups::new's full allocation.
+fn label_read_bytes(
+    rows: &RecordBatch,
+    seed_of: &[usize],
+    seed_groups: &[Vec<usize>],
+    groups: usize,
+    examples: usize,
+) -> Result<u64, CoreError> {
+    let memberships = seed_of.iter().fold(0_u64, |held, &seed| {
+        held.saturating_add(seed_groups[seed].len() as u64)
+    });
+    let per_group =
+        (std::mem::size_of::<Vec<(i64, i64)>>() + 2 * std::mem::size_of::<usize>()) as u64;
+    // Original and merged windows can coexist, with spare Vec capacity;
+    // the caller's example groups and Groups::new's map also remain live.
+    let per_example = (4 * std::mem::size_of::<(i64, i64)>()
+        + std::mem::size_of::<Option<usize>>()
+        + std::mem::size_of::<Option<u32>>()) as u64;
+    let per_membership = (std::mem::size_of::<u32>() + std::mem::size_of::<i64>()) as u64;
+    Ok(crate::memory::batch_bytes(rows)?
+        .saturating_mul(HELD_COPIES)
+        .saturating_add((rows.num_rows() as u64).saturating_mul(HELD_PER_ROW))
+        .saturating_add((groups as u64).saturating_add(1).saturating_mul(per_group))
+        .saturating_add((examples as u64).saturating_mul(per_example))
+        .saturating_add(memberships.saturating_mul(per_membership)))
+}
+
 /// The distinct non-null values of `keys`, in the order first met, and
 /// which of them each value is; none for a null.
 fn distinct_keys(keys: &ArrayRef) -> Result<(ArrayRef, Vec<Option<usize>>), CoreError> {
@@ -8297,7 +8529,27 @@ fn aggregate(
         // A distinct count reads each row's value as a code, one per
         // distinct value, of any type.
         (Some(column), Some(labels::Aggregation::CountDistinct)) => {
-            let (_, which) = distinct_keys(named(&fetched.rows, column)?)?;
+            let array = named(&fetched.rows, column)?;
+            // Keep the source's precision while using numeric equality for
+            // zeros and the label engine's missing-value rule for NaN.
+            let normalized: ArrayRef = match array.data_type() {
+                DataType::Float64 => Arc::new(arrow_array::Float64Array::from(
+                    array
+                        .as_primitive::<Float64Type>()
+                        .iter()
+                        .map(|value| value.filter(|v| !v.is_nan()).map(|v| v + 0.0))
+                        .collect::<Vec<_>>(),
+                )),
+                DataType::Float32 => Arc::new(arrow_array::Float32Array::from(
+                    array
+                        .as_primitive::<Float32Type>()
+                        .iter()
+                        .map(|value| value.filter(|v| !v.is_nan()).map(|v| v + 0.0))
+                        .collect::<Vec<_>>(),
+                )),
+                _ => Arc::clone(array),
+            };
+            let (_, which) = distinct_keys(&normalized)?;
             labels::Values::Int(
                 which
                     .into_iter()
@@ -8769,6 +9021,264 @@ async fn walk_examples(
 #[cfg(test)]
 mod tests {
 
+    #[test]
+    fn dated_value_hops_match_both_signs_of_floating_zero() {
+        for values in [
+            Arc::new(arrow_array::Float64Array::from(vec![
+                Some(-0.0),
+                Some(0.0),
+                Some(1.0),
+                Some(f64::NAN),
+                Some(f64::from_bits(f64::NAN.to_bits() + 1)),
+                None,
+                Some(1.0 + f64::EPSILON),
+            ])) as ArrayRef,
+            Arc::new(arrow_array::Float32Array::from(vec![
+                Some(-0.0),
+                Some(0.0),
+                Some(1.0),
+                Some(f32::NAN),
+                Some(f32::from_bits(f32::NAN.to_bits() + 1)),
+                None,
+                Some(1.0 + f32::EPSILON),
+            ])) as ArrayRef,
+        ] {
+            let rows = RecordBatch::try_from_iter([("value", values.clone())]).unwrap();
+            for (key, expected) in [(0, 2), (1, 2), (2, 1), (3, 2), (5, 0), (6, 1)] {
+                let keys = values.slice(key, 1);
+                let (held, batches) = holding(&rows, "value", &keys, &["value".into()]).unwrap();
+                assert_eq!(held.num_rows(), expected);
+                assert_eq!(batches, vec![0; expected]);
+            }
+        }
+    }
+
+    #[test]
+    fn label_chunks_bound_shared_memberships_before_building_groups() {
+        use arrow_array::{Float64Array, Int64Array, StringArray, TimestampNanosecondArray};
+        use sdm_contract::facts::{MemoryFact, MemoryReading};
+        let mut run = crate::run::Run::new(|asker| async move {
+            let description =
+                sdm_schema::held::read(super::lifted::held_schema(true), &BTreeMap::new(), true)?
+                    .description;
+            let mut graph = Graph::new(&description)?;
+            graph
+                .tables
+                .retain(|table| matches!(table.name.as_str(), "users" | "orders"));
+            graph.edges.retain(|edge| edge.child == "orders");
+            let rows = 5000;
+            let orders = RecordBatch::try_from_iter([
+                (
+                    "order_id",
+                    Arc::new(Int64Array::from_iter_values(0..rows as i64)) as ArrayRef,
+                ),
+                (
+                    "user_id",
+                    Arc::new(Int64Array::from(vec![1; rows])) as ArrayRef,
+                ),
+                (
+                    "amount",
+                    Arc::new(Float64Array::from(vec![1.0; rows])) as ArrayRef,
+                ),
+                (
+                    "status",
+                    Arc::new(StringArray::from(vec!["paid"; rows])) as ArrayRef,
+                ),
+                (
+                    "ordered_at",
+                    Arc::new(TimestampNanosecondArray::from(vec![1; rows])) as ArrayRef,
+                ),
+            ])
+            .unwrap();
+            let users = RecordBatch::try_from_iter([
+                ("user_id", Arc::new(Int64Array::from(vec![1])) as ArrayRef),
+                ("age", Arc::new(Int64Array::from(vec![20])) as ArrayRef),
+            ])
+            .unwrap();
+            let mut times = Times::for_frames(Reader::new(2024));
+            times.frames = Some(frames::FrameGraph::for_test(
+                &graph,
+                BTreeMap::from([("users".into(), users), ("orders".into(), orders)]),
+            )?);
+            let fetch = Fetch {
+                table: graph.table("orders").unwrap(),
+                path: orders_to_users(),
+                tables: vec![
+                    graph.table("orders").unwrap(),
+                    graph.table("users").unwrap(),
+                ],
+                start: None,
+                end: Offset::of(0, TimeUnit::Days),
+                columns: BTreeSet::from(["ordered_at".into(), "amount".into()]),
+                references: vec![],
+            };
+            let examples = 1000;
+            let keys: ArrayRef = Arc::new(Int64Array::from(vec![1; examples]));
+            let ends = vec![2; examples];
+            let shared = seeded(&asker, &times, &fetch, &keys, &ends).await?;
+            // An undated route walks one identity, however many anchors
+            // reuse it, then maps that identity's group to every example.
+            assert_eq!(shared.walked.group_of, [Some(0)]);
+            assert_eq!(shared.group_of_example, vec![Some(0); examples]);
+            // Dated routes can keep separate groups which all reach one
+            // target key. Recreate that reached set at the chunk boundary.
+            let separate = Seeded {
+                walked: Walked {
+                    keys: shared.walked.keys,
+                    group_of: (0..examples).map(Some).collect(),
+                    groups: examples,
+                    pairs: (0..examples).map(|group| (group, 0)).collect(),
+                    unreached: vec![false; examples],
+                },
+                examples_of_group: (0..examples).map(|example| vec![example]).collect(),
+                group_of_example: (0..examples).map(Some).collect(),
+                unreached: vec![],
+            };
+            let all: Vec<_> = (0..examples).collect();
+            assert!(
+                chunk_rows(&asker, &times, &fetch, &separate, &all, None, &ends)
+                    .await?
+                    .is_none()
+            );
+            let smaller = chunk_rows(&asker, &times, &fetch, &separate, &all[..100], None, &ends)
+                .await?
+                .expect("a smaller group read fits the memory allowance");
+            let mut held = Vec::new();
+            smaller.groups.rows_of(
+                0,
+                labels::Bounds {
+                    starts: None,
+                    ends: &ends,
+                },
+                &mut held,
+            );
+            assert_eq!(held.len(), rows);
+            smaller.groups.rows_of(
+                100,
+                labels::Bounds {
+                    starts: None,
+                    ends: &ends,
+                },
+                &mut held,
+            );
+            assert!(held.is_empty());
+            Ok(sdm_contract::ops::OperationResult::ValidateQuery(
+                sdm_contract::ops::QueryValidation {
+                    accepted: true,
+                    diagnostics: vec![],
+                    query: None,
+                },
+            ))
+        })
+        .held_to(Some(MemoryFact {
+            available: 16 * 1024 * 1024,
+            read_from: MemoryReading::Cgroup,
+        }));
+        assert!(matches!(
+            run.next().unwrap(),
+            sdm_contract::Step::Done { .. }
+        ));
+    }
+
+    #[test]
+    fn shared_target_rows_fit_only_when_group_memberships_are_chunked() {
+        let rows = RecordBatch::try_from_iter([(
+            "value",
+            Arc::new(arrow_array::Int64Array::from(vec![1; 100_000])) as ArrayRef,
+        )])
+        .unwrap();
+        let seed_of = vec![0; rows.num_rows()];
+        let available = 256 * 1024 * 1024;
+        // One thousand examples reach the same target key through a dated
+        // bridge. Arrow rows fit, but their sorted group indexes do not.
+        assert!(
+            label_read_bytes(&rows, &seed_of, &[(0..1000).collect()], 1000, 1000).unwrap()
+                > available
+        );
+        // The existing group chunking can label them in smaller reads.
+        assert!(
+            label_read_bytes(&rows, &seed_of, &[(0..100).collect()], 1000, 1000).unwrap()
+                < available
+        );
+    }
+
+    #[test]
+    fn route_expansion_is_refused_at_the_configured_key_budget() {
+        let found: ArrayRef = Arc::new(arrow_array::Int64Array::from(vec![10, 11, 12]));
+        let pairs = [(0, 0), (1, 0)];
+        let of = [Some(0); 3];
+        let error =
+            paired_with_limit(&pairs, &found, &of, None, Some(("bridge", "next", 5))).unwrap_err();
+        assert_eq!(error.sentence, Sentence::RouteKeyLimit);
+        assert_eq!(error.fields["table"], Detail::text("bridge"));
+        assert_eq!(error.fields["column"], Detail::text("next"));
+        assert_eq!(error.fields["keys"], count(6));
+        assert_eq!(error.fields["limit"], count(5));
+        let (_, within) =
+            paired_with_limit(&pairs, &found, &of, None, Some(("bridge", "next", 6))).unwrap();
+        assert_eq!(within, [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2)]);
+    }
+
+    #[test]
+    fn repeated_entity_examples_use_separate_inclusive_bridge_cutoffs() {
+        let found: ArrayRef = Arc::new(arrow_array::Int64Array::from(vec![10, 20, 30]));
+        let (_, pairs) = paired_with_limit(
+            &[(0, 0), (1, 0)],
+            &found,
+            &[Some(0); 3],
+            Some((&[Some(1), Some(2), None], &[1, 2])),
+            Some(("bridge", "next", 10)),
+        )
+        .unwrap();
+        assert_eq!(pairs, [(0, 0), (1, 0), (1, 1)]);
+    }
+
+    #[test]
+    fn distinct_float_counts_merge_signed_zero_skip_nan_and_preserve_precision() {
+        let values: Vec<ArrayRef> = vec![
+            Arc::new(arrow_array::Float64Array::from(vec![
+                Some(-0.0),
+                Some(0.0),
+                Some(f64::NAN),
+                None,
+                Some(1.0),
+                Some(1.0 + f64::EPSILON),
+                Some(f64::INFINITY),
+            ])),
+            Arc::new(arrow_array::Float32Array::from(vec![
+                Some(-0.0),
+                Some(0.0),
+                Some(f32::NAN),
+                None,
+                Some(1.0),
+                Some(1.0 + f32::EPSILON),
+                Some(f32::INFINITY),
+            ])),
+        ];
+        for values in values {
+            let rows = RecordBatch::try_from_iter([("value", values)]).unwrap();
+            let fetched = Fetched {
+                rows,
+                groups: labels::Groups::new(&[1; 7], &[0; 7], &[vec![0]], &[Some(0)], 1).unwrap(),
+                unreached: vec![],
+            };
+            let window = Windowed {
+                aggregation: Some(labels::Aggregation::CountDistinct),
+                pick: None,
+                table: "orders".into(),
+                path: orders_to_users(),
+                column: Some("value".into()),
+                filter: None,
+                start: None,
+                end: Offset::of(0, TimeUnit::Days),
+                exists: vec![],
+            };
+            let answer = aggregate(&window, &fetched, &[2], 1, "anchor_time").unwrap();
+            assert_eq!(answer.values, vec![4.0]);
+            assert_eq!(answer.present, vec![true]);
+        }
+    }
+
     /// A row position past what 32 bits hold is taken by a 64-bit index,
     /// never wrapped to a row near the start.
     #[test]
@@ -9121,6 +9631,10 @@ mod lifted {
     /// Users who order, with a time, and like items, with none; or, with no
     /// times at all, only the likes.
     fn schema(timed: bool) -> sdm_contract::graph::SchemaGraph {
+        sdm_schema::graph::from_held(&held_schema(timed)).unwrap()
+    }
+
+    pub(super) fn held_schema(timed: bool) -> HeldSchema {
         let id = |name: &str| serde_json::json!({"name": name, "dtype": "int", "stype": "ID"});
         let table = |name: &str, key: &str, time: Option<&str>, columns: Vec<serde_json::Value>| {
             serde_json::json!({"name": name, "source": {"source": [name]}, "primary_key": [key],
@@ -9159,9 +9673,7 @@ mod lifted {
             ]));
             links.push(link("orders", "user_id", "users"));
         }
-        let held: HeldSchema =
-            serde_json::from_value(serde_json::json!({"tables": tables, "links": links})).unwrap();
-        sdm_schema::graph::from_held(&held).unwrap()
+        serde_json::from_value(serde_json::json!({"tables": tables, "links": links})).unwrap()
     }
 
     fn facts() -> HostFacts {

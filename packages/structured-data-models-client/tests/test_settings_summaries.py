@@ -4,7 +4,7 @@
 
 import json
 import threading
-import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -29,7 +29,8 @@ def summary_server():
         'calls': [],
         'status': 200,
         'body': b'{"choices":[{"message":{"content":" A summary. "}}]}',
-        'delay': 0,
+        'received': threading.Event(),
+        'release': None,
     }
 
     class Handler(BaseHTTPRequestHandler):
@@ -43,7 +44,9 @@ def summary_server():
                     ),
                 )
             )
-            time.sleep(state['delay'])
+            state['received'].set()
+            if state['release'] is not None:
+                state['release'].wait()
             self.send_response(state['status'])
             self.end_headers()
             try:
@@ -129,21 +132,41 @@ def test_malformed_summary_is_error(summary_server, body):
     assert len(state['calls']) == 1
 
 
-def test_summary_status_timeout_and_no_secret_leak(summary_server):
+@pytest.mark.parametrize('status', [500, 302])
+def test_summary_status_is_not_retried_or_leaked(summary_server, status):
     url, state = summary_server
-    # A status answers at once; only the slow answer is timed, a second
-    # past its timeout, so a busy machine can neither time out a status
-    # nor answer before the timeout.
-    for status, delay, timeout in [(500, 0, 30), (302, 0, 30), (200, 1, 0.2)]:
-        state.update(status=status, delay=delay)
-        summarizer = ExplanationSummarizer(
-            url, 'model', api_key='secret', timeout=timeout
+    state['status'] = status
+    summarizer = ExplanationSummarizer(
+        url, 'model', api_key='secret', timeout=30
+    )
+    with pytest.raises(StructuredDataError) as error:
+        summarizer.summarize(ExplanationView({}), '', None)
+    assert error.value.code == 'TRANSPORT_ERROR'
+    assert 'secret' not in str(error.value)
+    assert len(state['calls']) == 1
+
+
+def test_summary_timeout_is_not_retried_or_leaked(summary_server):
+    url, state = summary_server
+    state['release'] = threading.Event()
+    summarizer = ExplanationSummarizer(
+        url, 'model', api_key='secret', timeout=2
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(
+            summarizer.summarize, ExplanationView({}), '', None
         )
-        with pytest.raises(StructuredDataError) as error:
-            summarizer.summarize(ExplanationView({}), '', None)
-        assert error.value.code == 'TRANSPORT_ERROR'
-        assert 'secret' not in str(error.value)
-    assert len(state['calls']) >= 2
+        try:
+            # Prove the request reached the server before observing its timeout.
+            # Hold the answer until the client finishes, avoiding a sleep race.
+            assert state['received'].wait(timeout=10)
+            with pytest.raises(StructuredDataError) as error:
+                result.result(timeout=10)
+            assert error.value.code == 'TRANSPORT_ERROR'
+            assert 'secret' not in str(error.value)
+            assert len(state['calls']) == 1
+        finally:
+            state['release'].set()
 
 
 @pytest.mark.parametrize(

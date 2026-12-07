@@ -93,6 +93,7 @@ public final class RelationalMaterializer implements AutoCloseable {
       MaterializedRequest retained = new MaterializedRequest(state, finished);
       return new Request(schema, retained, query.text(), gathered.query(),
           PredictiveQuery.inferenceAsked(options.options().get("inference_config"))).withSanitizationReport(sanitizationReport)
+          .withQueryOptions(query)
           .withContextReport(ContextReport.reported(finished.result().get("context")));
     }
   }

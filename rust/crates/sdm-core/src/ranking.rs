@@ -385,6 +385,13 @@ pub(crate) async fn predict(
             .with_field("candidates", positions(&cold)),
         );
     }
+    asker.warn(
+        sdm_contract::CoreWarning::new(
+            Sentence::RankingCalls,
+            "the ranking uses one model call per scored candidate",
+        )
+        .with_field("calls", count(questions.len() - cold.len())),
+    );
     // Each question left asked as a classification, in order, a refusal
     // said of its candidate, with how many were answered before it.
     let mut answers = Vec::with_capacity(questions.len() - cold.len());

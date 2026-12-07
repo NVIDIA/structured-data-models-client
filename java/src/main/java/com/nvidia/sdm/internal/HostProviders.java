@@ -587,7 +587,7 @@ public final class HostProviders {
         if (at == null) {
           at = ids.size() + 1;
           ids.put(keys, at);
-          given.put(at, keys.reader());
+          given.put(at, keys.openReader());
         }
         Map<String, Object> wire = new LinkedHashMap<>();
         wire.put("attachment", (long) at);

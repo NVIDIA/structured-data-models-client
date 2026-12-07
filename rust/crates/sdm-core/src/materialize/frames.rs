@@ -49,6 +49,27 @@ impl Drop for Lease {
     }
 }
 impl FrameGraph {
+    #[cfg(test)]
+    pub(super) fn for_test(
+        graph: &Graph,
+        input: BTreeMap<String, RecordBatch>,
+    ) -> Result<Self, CoreError> {
+        Ok(Self(Arc::new(Owner {
+            description: SourceDescription {
+                inference: None,
+                tables: vec![],
+                links: vec![],
+            },
+            snapshot: Snapshot::new(graph, input)?,
+            graph: graph.clone(),
+            types: Default::default(),
+            identity_types: BTreeMap::new(),
+            folds: vec![],
+            neighbors: Arc::new(Mutex::new(Mt19937::seeded(123))),
+            busy: AtomicBool::new(false),
+        })))
+    }
+
     pub(super) fn lease(&self) -> Result<Lease, CoreError> {
         if self
             .0

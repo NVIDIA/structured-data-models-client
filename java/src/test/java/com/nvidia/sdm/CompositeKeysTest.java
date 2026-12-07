@@ -406,7 +406,7 @@ class CompositeKeysTest {
   static List<Double> expected(List<Label> labels, String query) {
     var offers = tables().get("offers").columns();
     var lines = tables().get("lines").columns();
-    List<long[]> rows = new ArrayList<>(); // entity, day, value * 1000
+    List<long[]> rows = new ArrayList<>(); // entity, day, value * 1000, offer availability day
     if (query.equals(THROUGH_OFFERS) || query.equals(FOR_EACH_OFFER)) {
       // A line reaches the seller of the offer its two columns name; per offer id, it counts
       // toward the offer id of that offer.
@@ -415,19 +415,21 @@ class CompositeKeysTest {
         for (int j = 0; j < offers.get("offer_id").size(); j++) {
           if (offers.get("offer_id").get(j).equals(lines.get("offer_id").get(i))
               && offers.get("product_id").get(j).equals(lines.get("product_id").get(i)))
-            rows.add(new long[] {(Long) offers.get(entity).get(j), (Integer) lines.get("sold").get(i), 1000});
+            rows.add(new long[] {(Long) offers.get(entity).get(j), (Integer) lines.get("sold").get(i),
+                1000, (Integer) offers.get("listed").get(j)});
         }
       }
     } else {
       for (int j = 0; j < offers.get("offer_id").size(); j++)
         rows.add(new long[] {(Long) offers.get("product_id").get(j), (Integer) offers.get("listed").get(j),
-            Math.round((Double) offers.get("price").get(j) * 1000)});
+            Math.round((Double) offers.get("price").get(j) * 1000), (Integer) offers.get("listed").get(j)});
     }
     List<Double> out = new ArrayList<>();
     for (Label label : labels) {
       long total = 0;
       for (long[] row : rows)
-        if (row[0] == label.entity() && row[1] > label.anchor() && row[1] <= label.anchor() + WINDOW) total += row[2];
+        if (row[0] == label.entity() && row[1] > label.anchor() && row[1] <= label.anchor() + WINDOW
+            && row[3] <= label.anchor() + WINDOW) total += row[2];
       out.add(total / 1000.0);
     }
     return out;
@@ -439,6 +441,14 @@ class CompositeKeysTest {
     var want = expected(labels, query);
     assertEquals(want, labels.stream().map(Label::label).toList(), labels::toString);
     assertTrue(want.stream().anyMatch(v -> v > 0), "nothing was reached");
+    if (query.equals(THROUGH_OFFERS)) {
+      // Line 4 was sold March 16, but offer (4, 0) was listed April 10,
+      // after the March 31 cutoff. Line 6 reaches seller 1 through offer
+      // (0, 1), listed March 6, and remains one of its five counted lines.
+      Map<Long, Double> bySeller = new TreeMap<>();
+      labels.stream().filter(l -> l.anchor() == 0).forEach(l -> bySeller.put(l.entity(), l.label()));
+      assertEquals(Map.of(0L, 7.0, 1L, 5.0, 2L, 8.0, 3L, 0.0), bySeller);
+    }
   }
 
   /** What {@code action} wrote to the warnings' log, which the tests' SLF4J binding writes to stderr. */
@@ -485,6 +495,11 @@ class CompositeKeysTest {
     var want = expected(labels, FOR_EACH_OFFER);
     assertEquals(want, labels.stream().map(Label::label).toList(), labels::toString);
     assertTrue(want.stream().anyMatch(v -> v > 0), "nothing was reached");
+    // Offer id 4 keeps lines 16 and 40 through the available (4, 2)
+    // offer; lines 4, 28 and 52 need (4, 0), not listed until April 10.
+    Map<Long, Double> byOffer = new TreeMap<>();
+    labels.stream().filter(l -> l.anchor() == 0).forEach(l -> byOffer.put(l.entity(), l.label()));
+    assertEquals(Map.of(0L, 5.0, 1L, 2.0, 3L, 5.0, 4L, 2.0), byOffer);
   }
 
   /** Equal to itself rebuilt, and to nothing that lacks the link of two columns. */

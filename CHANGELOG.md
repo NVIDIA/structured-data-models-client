@@ -7,6 +7,40 @@ these packages. The three Python distributions share one version.
 
 ## Unreleased
 
+### Compatibility with 2.0.0
+
+- The release candidate is `2.1.0rc1`. New public options and behavior changes
+  require a minor release under the compatibility policy.
+- Public Python exports remain available. Additions include `via`, `window_on`,
+  `context_indices`, `timestamp_formats`, `Column.timestamp_format`,
+  `Schema.with_unique_relationship`, and optional Source capabilities for
+  grouped relations, derived times and path totals. Existing Sources can leave
+  these capabilities disabled and use bounded fallback reads.
+- Context selection is independent of the entities being scored. Explicit
+  `context_indices` must be eligible, labelled examples; scored answers are
+  excluded when they would leak the target. Historical examples require a
+  complete target window, and dated related rows must be available at each
+  example's anchor. Undated input tables produce a historical-availability
+  warning. These corrections can change context rows and predictions.
+- Date, timestamp and complete composite entity keys retain their original
+  identities in results. Static categorical ID targets are accepted without
+  exposing their answer-bearing links as features. The fixed client-side
+  10-class check is removed; deployment class limits still apply at the model.
+- Ranking accepts more than 200 supplied candidates and more than 20 results;
+  model-managed `top_k` remains limited to 20. Forecasts accept 1–10,000 steps.
+  Entity lists intersect explicit scoring indices, so excluded indices no
+  longer bypass the PQL entity selection. Unsupported ranking options are
+  refused by name. Each ranking candidate and forecast step must fit one call.
+- Query acceptance, selected routes and clocks, label arithmetic, warnings and
+  some diagnostic codes change as detailed below. In particular, integer
+  overflow and order-dependent float sums are corrected; labels are not
+  promised to match 2.0.0 bit for bit.
+- Native host/core contract versions 76–97 are internal matching-build
+  versions, not model HTTP API versions. The generated `sdm_api` model types
+  are unchanged. Saved request state now retains temporal/composite identity
+  metadata locally; matching Python/Java bindings and native builds are
+  required. This internal version change alone is not a public API removal.
+
 ### Changed
 
 - **A window counts by one clock, and `window_on` picks it.**
@@ -15,11 +49,13 @@ these packages. The three Python distributions share one version.
   Where it counts another table's rows (order items for products), each target row counts once.
   With no such table, or several, the query is refused and lists them (`PQL_TIME_TABLE_HAS_NO_TIME_COLUMN`, `PQL_TIME_WINDOW_SEVERAL_CLOCKS`).
   `PredictiveQuery(text, schema, window_on='orders')` in Python, and `PredictiveQuery.parse(text).windowOn("orders")` in Java, pick one (`PQL_TIME_WINDOW_ON_NOT_A_CANDIDATE` when it is not on the path).
+  A query with no windowed target or condition rejects `window_on`, including through Java's Tabular materialization paths. A static target with a windowed entity filter accepts a clock on that filter's path. Java retains `via` and `windowOn` when splitting or saving a request.
   A query whose target table and a parent on its path both have a time, which used to count by the target's own time, now asks which.
   Contract 90 carries `window_on` with the query, beside `via`.
-- **When two tables are joined by more than one path, the query follows the one most rows follow, and `via` picks another.**
+- **`via` resolves parallel links; other competing routes use row coverage.**
   An aggregation used to pick the path whose link columns were most filled in, by a margin of 10 points, and a column read on another table the first path by name, so the target and a filter could follow different paths, and keys naming no row counted as reaching one.
-  Now, among the paths of the first kind with the fewest links, the run follows the one along which the most rows of the counted table reach a row of the other, counted on the rows themselves with requests every source answers; equal counts fall to the first by name.
+  Parallel links between the same two tables, such as `messages.sender_id` and `messages.recipient_id` into `users`, require an explicit `via`; without one the query is refused as `PQL_JOIN_AMBIGUOUS_FOREIGN_KEY`, naming the alternatives.
+  For other competing routes, among the paths of the first kind with the fewest links, the run follows the one along which the most rows of the counted table reach a row of the other, counted on the rows themselves with requests every source answers; equal counts fall to the first by name.
   One path serves the target and every filter on the same two tables.
   The warning names the path taken, every path found, and the `via` that picks each other one.
   `PredictiveQuery(text, schema, via=['promotions.product_id'])` in Python, and `PredictiveQuery.parse(text).via(List.of("promotions.product_id"))` in Java, name the link columns the paths must use; the PQL text is unchanged.
@@ -52,7 +88,7 @@ these packages. The three Python distributions share one version.
   `PREDICT customers.segment FOR EACH orders.order_id`, a column of the table a link of the entity's table points at, was refused as an implicit join (`PQL_MODEL_NO_IMPLICIT_JOIN`), and the entity filter could name such a column one link up only.
   Both now read the column of any table the entity's row reaches by links up within six links, along the route the schema chooses, one value for each entity; the target's column is kept out of what the model reads.
   The column is read as its row is now, whatever the anchor time; the client warns of it in the entity filter and `ASSUMING` with `ROUTE_CHOSEN` (`reference_read_as_now`).
-  A table reached by two links of one length, such as `orders.buyer` and `orders.seller` into `users`, is read along the one the schema chooses and warned of (`reference_route_chosen`), where it was refused as `PQL_JOIN_AMBIGUOUS_FOREIGN_KEY`; that code and `PQL_MODEL_NO_IMPLICIT_JOIN` are gone.
+  Parallel links such as `orders.buyer` and `orders.seller` into `users` require `via`, as described above. Other competing reference routes are reported with `reference_route_chosen`. The blanket `PQL_MODEL_NO_IMPLICIT_JOIN` refusal is removed for supported scalar targets.
   A column many rows hold for one entity is refused as before.
 - **An aggregation's filter reads a column of any table its rows reach up links.**
   `WHERE` inside an aggregation could name a column of a table one link up from the aggregated rows, and nothing further.
@@ -72,6 +108,7 @@ these packages. The three Python distributions share one version.
   It counts the last draw's rows and candidate examples, and how many of those reach no row along the target's route (a link on the way is empty or names no row), have no answer in their window, or do not meet the query's conditions, then says why no larger draw followed: the source had no more rows, another draw would pass the rows one request's context may read, or `context_time_limit` was reached.
 - **A ranking names the candidates no context example reaches.**
   Materializing a ranking now warns `CANDIDATES_WITHOUT_POSITIVES`, naming each candidate whose context holds no positive example, which `predict` leaves out of the ranking, unscored, as before.
+  Before prediction starts, `RANKING_CALLS` reports the number of model calls after duplicate and unscorable candidates are removed. Python and Java use the same count.
   Contract 88 adds the two warnings.
 - **A context draw checks for rows in the window along the whole route.**
   A query whose target has no answer over no rows (`AVG`, `MIN`, `MAX`), or whose condition counts rows in a window, sends the source the check that an entity has such rows, so the draw is of entities that may give an example.
@@ -144,13 +181,17 @@ these packages. The three Python distributions share one version.
 - **A built-in database adds up exact labels along a join path in one statement.**
   On DuckDB, SQLite, Postgres, Snowflake and Databricks, a count, and a sum, smallest or largest value of integers, along a route of links was read one link at a time: the keys each step reached went back to the client and out again in the next statement, and the rows came back to be added up.
   The client now sends the whole route as one statement, and the database adds up each example's window with running totals over each entity's or shared parent's rows, sorted once, so only one number per example comes back.
-  Float sums and averages, integer averages and decimals are read as before, a link at a time, and added up by the client in the order the rows were read, so every label is the same to the last bit.
-  Labels and warnings are unchanged; the requests a built-in database is sent change.
+  Float sums and averages, integer averages and decimals are read a link at a time and use the shared exact accumulator. Integer SQL totals are returned in exact parts and combined before conversion to the model's float32 label.
+  The SQL optimization preserves the exact arithmetic described below; it does not promise the overflow or rounding behavior of 2.0.0.
   A source of your own, frames, and a route through a table of a column's values that the client builds itself are read a step at a time, as before.
+- **Integer sums no longer wrap, and sums and means do not depend on row order.**
+  In 2.0.0, an integer `SUM` used signed 64-bit wrapping arithmetic: `i64::MAX + 1` produced approximately `-9.22e18`. It now accumulates exactly and produces approximately `+9.22e18`, rounded once to the model's float32 label.
+  `SUM` and `AVG` also accumulate float32-converted inputs exactly and round once, so cancellation and source row order can change labels relative to 2.0.0. Integer means use the exact sum divided by the count. This applies to frames, custom Sources and SQL paths alike.
+  Finite totals outside the float32 model range are refused with a model-range error; intermediate sums may exceed that range and cancel back into it. `MIN` and `MAX` distinguish signed zero deterministically.
 - **Gathering labels no longer copies a row for each example that takes it.**
   A row of the aggregated table that several examples' windows hold, such as a fact of a country many examples predict for, or every past fact under a window open to the past, was copied once for each of those examples before the labels were added up.
   Each row is now held once, sorted by time for each entity or shared parent, and each example's window is found in it by its two ends, so memory grows with the rows read rather than with the rows times the examples.
-  A float sum still adds its rows in the order they were read, so every label is the same to the last bit, and so are requests and warnings.
+  This reduces memory without changing the exact label arithmetic described above. It does not restore the order-dependent sums from 2.0.0.
 - **Labels through a shared parent hold each parent's keys once.**
   For a route through a shared parent, such as `facts -> accounts -> branches <- cards` with `FOR EACH cards.card_id`, gathering labels kept one entry for every card and every account under its branch.
   It now keeps the accounts once for each branch, which the cards of that branch share, so this part of the work grows with the accounts, not with the cards times the accounts.
@@ -190,15 +231,15 @@ these packages. The three Python distributions share one version.
   An aggregation over a table more than one link away from the entity is now answered, where 1.0 refused it.
   For example, `PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.id` follows details to orders to territories.
   The client follows a route of child-to-parent foreign keys, up to six links, and reads the window off the aggregated table's own time column.
-  Where there is more than one route, it applies these rules in order until one route is left: fewest links; then coverage, leaving aside a route whose links hold a key on at least 10 percentage points fewer rows than the best one; then link columns named as the keys they point to, ahead of role links such as `return_order_id`; then the first by its link columns (`table.column`, in order).
+  Parallel links require `via`; other competing routes follow the row-coverage rules described above. The former 10-percentage-point non-null threshold no longer selects a route.
   The order the schema declares relationships in never decides.
   Coverage is counted once per request, by the source's key counts or from the tables in memory.
   Whenever more than one route exists, a `ROUTE_CHOSEN` warning names the route followed and the rule that chose it, and lists every route found, up to ten.
   A query that 1.0 answered along one link gets the same answer, now with that warning where a longer route also exists.
-  A table with two foreign keys into the same parent is no longer refused: one is chosen by the rules above, with the warning.
+  A table with two foreign keys into the same parent is accepted when `via` chooses the intended link.
   A row whose key is null at any step reaches no entity, and a row reached twice counts once.
   A ranking with `candidates=` is answered along a chain, since it asks one count per candidate.
-  A list-valued target sent whole, without `candidates=`, and `PredictiveQuery.labels` are still refused along a chain.
+  List-valued targets and `PredictiveQuery.labels` are also supported along a chain.
 - **Routes that step down a link, and many-to-many.**
   An aggregation now follows a route that goes down a link as well as up, where 2.0.0 refused it: through a bridge table, `PREDICT SUM(sales.amount, 0, 30, days) FOR EACH promotions.promotion_id` with `sale_promotions` linking sales to promotions; a link to a repeated column inside a longer route; and the values of a column of a table reached through a shared parent.
   An entity's label aggregates the set of rows the route joins to it: each row counts once per entity and may count toward several, so a sale in two promotions counts toward both, and a sale reaching a category through two of its products counts once.
@@ -207,7 +248,7 @@ these packages. The three Python distributions share one version.
 - **A filter on a column of the table a link points at.**
   `PREDICT SUM(sales.amount WHERE products.color = 'Red', 0, 30, days) FOR EACH customers.customer_id` is now answered, where 2.0.0 refused it as an implicit join: the client reads each sale's product color and keeps the red ones; a sale with no product, or one naming no product, is not kept.
   The same holds inside an entity filter, `WHERE COUNT(sales.* WHERE products.color = 'Red', -INF, 0, days) > 0`.
-  A column of another table named as the target, `PREDICT users.age FOR EACH orders.order_id`, is still refused.
+  A scalar target such as `PREDICT users.age FOR EACH orders.order_id` is also supported when each order reaches one user along the selected parent route. A target with multiple values per entity still needs an explicit aggregation.
 - **A one-to-one extension table.**
   A table whose key is also its link to the table it extends, such as `customer_details.customer_id` pointing at `customers.customer_id`, is now followed like any other link, where 2.0.0 refused every query on such a schema; the request writes the link as a copy of the key.
   The declared link says which table extends which, so both tables are entities: `FOR EACH customer_details.customer_id` gets the sales of the customer it extends.
@@ -222,7 +263,7 @@ these packages. The three Python distributions share one version.
   A `ROUTE_CHOSEN` warning is always given: it names the shared parent, says what each label counts, counts the entity rows left without a label, and lists every route found.
   Adding a direct link later, such as `transactions.card_id`, switches the labels to that upward route and changes what they count.
   A ranking with `candidates=` is answered through a shared parent, since it asks one count per candidate.
-  A list-valued target sent whole, without `candidates=`, and `PredictiveQuery.labels` are still refused through a shared parent.
+  List-valued targets and `PredictiveQuery.labels` are also supported through a shared parent.
 - **A link named as the entity.**
   `FOR EACH orders.ship_to_address_id`, where the column is a single-column foreign key, now predicts for the rows it refers to, `addresses`, and the labels follow that link and no other, where 1.0 refused the column as not a key.
   A table further away follows a route up to `orders`, chosen by the rules above, and then the link; for a link from a table to itself, such as `FOR EACH employees.manager_id`, each manager counts the rows of its direct reports only.
@@ -234,8 +275,8 @@ these packages. The three Python distributions share one version.
   A primary key of several columns, and a foreign key of several column pairs referring to one, are now kept and followed, where 1.0 dropped such a key at describe or refused it at materialize.
   DuckDB, SQLite, Postgres, Databricks and Snowflake catalogs, a caller's own source and frames in memory are read alike; Databricks now reads every key and foreign key whole, pairing foreign key columns by their place in the referenced key.
   A link between keys of several columns is kept privately and never listed in `Schema.relationships`, which still holds links of one column only; `link_report()` and `print_links()` show it by its real columns, such as `lines (offer_id, product_id) -> offers (offer_id, product_id)`, and building the schema says so in one `COMPOSITE_LINKS` warning.
-  Such a link survives copying and pickling, compares in Java's `Schema.equals`, and is found again by the columns' names when a schema is rebuilt from its tables and relationships or a key of several columns is set; a declared link whose columns are named differently is lost in such a rebuild.
-  Every part of a key folds exactly by its value, including floats, dates, timestamps and decimals, and the time column may be one part of a key of several columns; a key of only the time column is still refused.
+  Such a link survives snapshots, copying and pickling and compares in Java's `Schema.equals`. Python's direct `Schema(tables, relationships)` constructor uses only the supplied relationships, including an empty list; it does not infer hidden compound links. Use a snapshot or copy to retain the existing compound links.
+  Every part of a key folds exactly by its value, including floats, dates, timestamps and decimals. The time column may be part of a compound key or the entire primary key; a date or timestamp key is accepted, while a time of day without a date is not.
   A row missing any part of its key is dropped, and a foreign key missing any part links nothing.
   A link given to one column of such a key, from a table holding the key's other columns by name, is read as the link of the whole key with a warning; otherwise it goes through the table of that column's values.
   `FOR EACH offers.offer_id`, naming one column of the key, predicts once per distinct `offer_id`.
@@ -287,7 +328,7 @@ these packages. The three Python distributions share one version.
 
 - **A source reads a key set as often as it needs.**
   A key set (a `KeyIn` filter's keys, or a `neighbors` or `lookup` request's seeds) could be read only once: a second read failed in Java and read no keys in Python, so a source that read the keys again, such as one testing each row against them, failed or kept no rows.
-  Each read of a key set's `reader` (Java: each call of `reader()`) is now a new stream of every key, from the first, independent of any other, and the client reads the keys it sends only once.
+  Each read of Python's `KeySet.reader` is now a new stream of every key, from the first, independent of any other. Java's `reader()` retains its existing reader identity so existing batch loops continue advancing; `openReader()` explicitly opens an independent replay. Close each acquired replay after use.
   A key set built from a reader reads it whole, once.
 - **A source of your own no longer fails to describe once its tables add up past the fallback's row limit.**
   A `Source` answering only `describe` and `scan`, with `Fallback(max_rows=10_000_000)` as the documentation sets it, failed in `Schema.from_source` once all its tables together held more than 10M rows: the key counts read every table in one request, and the limit counted the rows of all of them.
@@ -345,6 +386,20 @@ these packages. The three Python distributions share one version.
   `PREDICT SUM(sales.amount, 0, 30, days) FOR EACH promotions.promotion_id`, where `sale_promotions` links sales to promotions and has no primary key, failed with `INTERNAL_ERROR` on a database such as DuckDB or SQLite and on a `Source` of your own, though it was answered on tables in memory.
   Gathering labels asked every table a route steps through for its key, where a table the route steps down into, such as a bridge, is read by its links alone.
   It now asks for a key only of a table the route steps up into, so such a route is answered on every source, each sale counted once for each promotion it is linked to, however often the link repeats; two turns through a table with no key, such as `sales -> products <- stock -> shops`, are answered too.
+
+- Dated intermediate rows now limit which targets a route reaches for each
+  example. Future labels use each aggregation's own upper bound; history and
+  lag inputs use the example's anchor (or an earlier history bound). Routes
+  bound distinct keys and key associations by the existing source row and
+  memory allowances, and split label reads before shared target rows produce
+  oversized per-example indexes.
+- `COUNT_DISTINCT` merges positive and negative floating-point zero, excludes
+  NaN and null, and preserves the precision of distinct finite values.
+- Grouped per-value sizes use bounded client reads when their member clock has
+  a timezone or its catalog type cannot prove wall-time semantics, including
+  bare `TIMESTAMP`. This preserves UTC cutoffs under non-UTC SQL sessions and
+  sources that strip timezone metadata in transport; explicitly unzoned types
+  retain grouped pushdown. Ambiguous types may therefore require more reads.
 
 ## 2.0.0 - 2026-11-25
 

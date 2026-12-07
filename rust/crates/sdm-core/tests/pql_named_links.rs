@@ -332,7 +332,7 @@ fn routes_up_to_the_link_s_table_are_chosen_among_then_the_link_taken() {
         refused
             .diagnostics
             .iter()
-            .any(|d| d.code == "PQL_VIA_NOT_USABLE")
+            .any(|d| d.code == "PQL_JOIN_AMBIGUOUS_FOREIGN_KEY")
     );
     let schema = schema();
     for link in ["details.a_order_id", "details.b_order_id"] {

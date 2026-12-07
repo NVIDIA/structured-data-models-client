@@ -36,8 +36,8 @@ No public API change in Python or Java: no new names, types, options or listed r
    - They take part in equality in both hosts: Java `equals` (`Schema.java:750`) compares them, though not the rest of `inference`.
    - The printout shows them by real columns: `lines (offer_id, product_id) -> offers (offer_id, product_id)`.
    - Schema build reports them in one warning by real columns; no warning or message ever shows or asks for a hidden name.
-   - `Schema(schema.tables, schema.relationships)` gets them back without I/O: Python `Schema.__init__` (`schema.py:919-972`) and Java's constructor call one `sdm-schema` step that links each table holding every column of another table's key of several columns, by name (point 6).
-   - Single-column links are still never inferred there; a declared composite link whose columns are named differently is lost in such a rebuild (Not doing).
+   - Python `Schema(tables, relationships)` uses only the relationships supplied, including an explicit empty list; it does not infer compound links by name. Use `snapshot()`, copy or pickle to preserve the existing schema's compound links. `from_data` and `from_source` remain the inference entry points.
+   - Compound links cannot be expressed in the single-column `relationships` list, so a rebuild from only tables and relationships does not preserve them.
    - Removing a table or changing its key removes its composite links.
 3. **The fold, on both sides of every link, inside the core only.**
    - A key of several columns is folded into one hidden column, and each foreign key of several columns on its own table, its parts ordered as the target key's.
@@ -84,14 +84,14 @@ No public API change in Python or Java: no new names, types, options or listed r
 - Listing composite links in `schema.relationships`, or any public hidden name.
 - Sending tuple edges to the model instead of the folded column.
 - Folding in each dialect's SQL, or inferring links from differently named columns.
-- Keeping a declared composite link with differently named columns through a rebuild from `tables` and `relationships`; copy and pickle keep it.
+- Keeping compound links through a Python rebuild from `tables` and `relationships`. Snapshot, copy and pickle keep them.
 
 ## Tests
 
 The two failing files change their expectations as follows, in Python and Java, on DuckDB, SQLite, frames in memory and a caller's own source:
 - `schema.relationships` holds only single-column links, `OFFERS_TO_PRODUCTS` and `OFFERS_TO_SELLERS`, and no `__kumo` name.
 - The printout shows `(offer_id, product_id)` on both ends, and schema build gives one warning naming that link by real columns.
-- A schema rebuilt from its tables and relationships, and a pickled or copied one, still labels `THROUGH_OFFERS` correctly.
+- A pickled, copied or snapshotted schema still labels `THROUGH_OFFERS` correctly. Rebuilding it with only scalar relationships leaves that route disconnected.
 - `FOR EACH offers.offer_id` gives one label per distinct `offer_id`, matching a direct computation; it needs `per-value-entities.md` landed.
 - A link to one column of the key, when the source lacks the other: labels through the value table, with a warning.
 - The float test becomes: the key `(offer_id, price)` is kept and labels match; new cases with a date, a timestamp and a decimal with scale as a part, and `(id, snapshot_date)` with the time column as a part.
@@ -126,7 +126,7 @@ Java `hashCode` matches the widened `equals`.
 The fold is read back from the folded value for a key set: each part is written tagged by its kind, so the core reads a key set's folded values back into typed parts with no memo of the rows it read.
 A date folds as the instant of its midnight, so a date meets a timestamp of that instant with no cast.
 A part of a key of several columns that cannot identify a row alone (a date, a timestamp) keeps its own meaning; only the parts that can are marked identifiers.
-Java has no public constructor from tables and relationships; its edits keep the links, and setting a key of several columns finds the links to it by name, as Python's `Schema(tables, relationships)` does.
+Java has no public constructor from tables and relationships. Its edits keep the links, and setting a key of several columns finds the links to it by name.
 Python's `Schema` compares by identity, so only Java's `equals` holds the links; Python's copies and pickles keep them.
 Snowflake keys are still read from `DESCRIBE TABLE`, whose primary key flags give a key of several columns in column order rather than `key_sequence` order; `SHOW PRIMARY KEYS` and `SHOW UNIQUE KEYS` need recorded answers the offline Snowflake fixtures do not hold yet.
 A foreign key of several columns to a unique constraint other than the primary key is left out with a warning rather than read through a table of values.

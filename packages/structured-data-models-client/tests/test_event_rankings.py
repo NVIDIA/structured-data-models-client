@@ -39,6 +39,25 @@ def shop():
     return data
 
 
+@pytest.mark.parametrize('source', ['frames', 'duckdb', 'custom', 'partial'])
+def test_ranking_does_not_treat_list_cells_as_scalar_candidates(
+    source, tmp_path
+):
+    data = shop()
+    data['Sales']['Tags'] = [['web', 'store']] * len(data['Sales'])
+    # LIST_DISTINCT ranks the distinct scalar values across event rows. A
+    # nested input column has no scalar equality or membership interpretation.
+    with pytest.raises(StructuredDataError) as error:
+        with described(source, data, tmp_path) as schema:
+            PredictiveQuery(
+                'PREDICT LIST_DISTINCT(Sales.Tags, 0, 30, days) '
+                'RANK TOP 2 FOR EACH Customers.CustomerKey',
+                schema,
+            ).materialize(indices=[1], candidates=['web', 'store'])
+    assert error.value.code in {'INVALID_REQUEST', 'UNSUPPORTED_REQUEST'}
+    assert 'Tags' in str(error.value)
+
+
 @pytest.mark.parametrize('source', SOURCES)
 @pytest.mark.parametrize(
     ('column', 'condition', 'candidates'),

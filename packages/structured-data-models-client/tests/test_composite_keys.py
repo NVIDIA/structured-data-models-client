@@ -13,8 +13,8 @@ DuckDB, SQLite, frames in memory and a caller's own source.
 
 `schema.relationships` stays a list of single-column `Relationship`s and
 never holds the link of two columns or a hidden name: the schema keeps that
-link privately, prints it by its real columns, and finds it again by name
-when rebuilt from its tables and relationships.
+link privately and prints it by its real columns. Copying preserves it;
+rebuilding from explicit tables and relationships does not infer more links.
 
 `FOR EACH offers.offer_id` names one column of the key, and is one
 prediction per distinct `offer_id` (a table of values,
@@ -365,6 +365,10 @@ def expected(labels: pd.DataFrame, query: str) -> list[float]:
             & (rows['time'] > anchor)
             & (rows['time'] <= anchor + WINDOW)
         ]
+        if query in (THROUGH_OFFERS, FOR_EACH_OFFER):
+            # E.g. line 4 was sold March 16, but its offer (4, 0) was
+            # listed April 10, after the March 31 label upper bound.
+            hits = hits[hits['listed'] <= anchor + WINDOW]
         answers.append(float(hits['value'].sum()))
     return answers
 
@@ -449,14 +453,41 @@ def test_relationships_given_keep_the_declared_link_of_two_columns(
 
 
 @pytest.mark.parametrize('route', ROUTES)
-def test_a_rebuilt_schema_keeps_the_link_of_two_columns(route, tmp_path):
-    """Rebuilt from its tables and relationships, the schema finds the link
-    of two columns again by name, with no I/O."""
+@pytest.mark.parametrize('keep_scalar_links', [False, True])
+def test_a_rebuilt_schema_uses_only_its_declared_relationships(
+    route, tmp_path, keep_scalar_links
+):
+    """Explicit relationships never acquire an undeclared compound link."""
     schema, _ = described(route, tmp_path)
-    rebuilt = Schema(schema.tables, schema.relationships, source=schema.source)
-    assert list(rebuilt.relationships) == list(schema.relationships)
-    assert COMPOSITE_LINK in links_printed(rebuilt)
-    assert_labels_match(THROUGH_OFFERS, rebuilt)
+    links = list(schema.relationships) if keep_scalar_links else []
+    rebuilt = Schema(schema.tables, links, source=schema.source)
+    assert list(rebuilt.relationships) == links
+    assert COMPOSITE_LINK not in links_printed(rebuilt)
+    with pytest.raises(
+        StructuredDataError, match='No configured relationship path connects'
+    ):
+        PredictiveQuery(THROUGH_OFFERS, rebuilt).labels(10, anchor_time=ANCHOR)
+
+
+@pytest.mark.parametrize('source', ['custom', 'partner', 'partial'])
+def test_declared_non_sql_schema_does_not_infer_compound_links(
+    source, tmp_path
+):
+    from test_linked_dates import described as source_schema
+
+    with source_schema(
+        source, frames(), dict(primary_keys=KEYS, time_columns=TIMES), tmp_path
+    ) as schema:
+        assert COMPOSITE_LINK in links_printed(schema)
+        rebuilt = Schema(schema.tables, [], source=schema.source)
+        assert COMPOSITE_LINK not in links_printed(rebuilt)
+        with pytest.raises(
+            StructuredDataError,
+            match='No configured relationship path connects',
+        ):
+            PredictiveQuery(THROUGH_OFFERS, rebuilt).labels(
+                10, anchor_time=ANCHOR
+            )
 
 
 def test_a_copied_or_pickled_schema_keeps_the_link_of_two_columns(tmp_path):
@@ -650,6 +681,7 @@ def typed_expected(labels: pd.DataFrame, kind: str) -> list[float]:
             (rows['seller_id'] == entity)
             & (rows['sold'] > anchor)
             & (rows['sold'] <= anchor + WINDOW)
+            & (rows['listed'] <= anchor + WINDOW)
         ]
         answers.append(float(len(hits)))
     return answers

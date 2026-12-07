@@ -76,6 +76,30 @@ class ContextIndicesTest {
   }
 
   @ParameterizedTest @ValueSource(booleans = {false, true})
+  void suppliedRowsHonorSelectedContext(boolean explicitModel) throws Exception {
+    try (var allocator = new RootAllocator(); var table = customers(allocator);
+        var root = ArrowColumns.batch(new org.apache.arrow.vector.types.pojo.Schema(List.of(
+            ArrowColumns.field("CustomerKey", ArrowColumns.INT64, null),
+            ArrowColumns.field("Age", ArrowColumns.INT64, null))),
+            List.of(List.of(20L), List.of(40L)), allocator);
+        var predict = new Table(root.getFieldVectors())) {
+      var schema = Schema.fromData(Map.of("Customers", table))
+          .withPrimaryKey("Customers", "CustomerKey")
+          .withStype("Customers", "Segment", "categorical");
+      var builder = MaterializeOptions.builder().contextIndices(2L, 3L, 11L);
+      if (explicitModel) builder.model(SdmClient.KUMO_TABULAR);
+      var request = PredictiveQuery.parse("PREDICT Customers.Segment FOR EACH Customers.CustomerKey")
+          .materialize(schema, predict, builder.build());
+      assertEquals(Map.of(2L, "Gold", 3L, "Silver"), contextLabels(request));
+      assertEquals(1, request.predictRows());
+      assertFalse(request.isRelational());
+      assertThrows(StructuredDataException.class, () ->
+          PredictiveQuery.parse("PREDICT Customers.Segment FOR EACH Customers.CustomerKey")
+              .materialize(schema, predict, MaterializeOptions.builder().contextIndices(11L, 12L).build()));
+    }
+  }
+
+  @ParameterizedTest @ValueSource(booleans = {false, true})
   void singleTableSelectionKeepsTabularDispatch(boolean explicitModel) throws Exception {
     try (var allocator = new RootAllocator(); var table = customers(allocator)) {
       var schema = Schema.fromData(Map.of("Customers", table))

@@ -729,6 +729,7 @@ warning_codes! {
     OutputsAbsent = "OUTPUTS_ABSENT",
     StepsUnexplained = "STEPS_UNEXPLAINED",
     ForecastCalls = "FORECAST_CALLS",
+    RankingCalls = "RANKING_CALLS",
     MissingIndices = "MISSING_INDICES",
     ContextBeforeData = "CONTEXT_BEFORE_DATA",
     AnchorAfterData = "ANCHOR_AFTER_DATA",
@@ -969,6 +970,7 @@ sentences! {
     TestOperationRefused = "test_operation_refused", E::InvalidRequest;
     FallbackLimit = "fallback_limit", E::UnsupportedRequest, rule "fallback_limit";
     StepTooLarge = "step_too_large", E::UnsupportedRequest, rule "step_rows";
+    RouteKeyLimit = "route_key_limit", E::UnsupportedRequest, rule "route_keys";
     FallbackUnordered = "fallback_unordered", E::UnsupportedRequest, rule "fallback";
     FallbackTimePast = "fallback_time_past", E::UnsupportedRequest, rule "fallback";
     FallbackTimeType = "fallback_time_type", E::UnsupportedRequest, rule "fallback";
@@ -1169,6 +1171,7 @@ sentences! {
     IndicesOutsideList = "indices_outside_list", W::FilterChoseExamples;
     AnchorTooLateSeveral = "anchor_too_late_several", E::InvalidRequest;
     ForecastCalls = "forecast_calls", W::ForecastCalls;
+    RankingCalls = "ranking_calls", W::RankingCalls;
     ForecastTopK = "forecast_top_k", E::InvalidRequest, rule "forecast_top_k";
     NotYetMaterialize = "not_yet_materialize", E::UnsupportedRequest;
     MissingIndexTable = "missing_index_table", W::MissingIndices;

@@ -260,6 +260,24 @@ fn pushed(
     if !pushdown {
         return Ok(None);
     }
+    // Grouped SQL cutoffs carry no source timestamp type. A zone-less
+    // literal can therefore be interpreted in a warehouse's session zone
+    // when the member clock holds instants. Use the bounded, normalized
+    // core reader for those members; unzoned clocks retain pushdown.
+    if table
+        .columns
+        .last()
+        .and_then(|member| graph.table(&member.table))
+        .and_then(|table| {
+            table
+                .time_column
+                .as_ref()
+                .and_then(|time| table.column(time))
+        })
+        .is_some_and(|column| !grouped_clock(&column.received, column.declared_type.as_deref()))
+    {
+        return Ok(None);
+    }
     for linked in &table.columns {
         let holding = graph
             .table(&linked.table)
@@ -347,6 +365,49 @@ fn pushed(
         group: Some(Box::new(group)),
         ..Relation::named(table.name.clone())
     }))
+}
+
+/// Whether a grouped cutoff can compare the clock to a wall-time literal.
+/// Some source transports normalize instants and strip the Arrow zone.
+/// Admit their opaque declarations only when they explicitly name wall
+/// time. Bare TIMESTAMP is ambiguous across sources and falls back too.
+fn grouped_clock(received: &ColumnType, declared: Option<&str>) -> bool {
+    let ColumnType::Timestamp { zone, .. } = received else {
+        return true;
+    };
+    if zone.is_some() {
+        return false;
+    }
+    let Some(declared) = declared else {
+        return true;
+    };
+    let mut precision = false;
+    let kind: String = declared
+        .chars()
+        .filter(|&c| match c {
+            '(' => {
+                precision = true;
+                false
+            }
+            ')' => {
+                precision = false;
+                false
+            }
+            _ => !precision,
+        })
+        .collect();
+    matches!(
+        kind.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_uppercase()
+            .as_str(),
+        "TIMESTAMP WITHOUT TIME ZONE"
+            | "TIMESTAMP_NTZ"
+            | "TIMESTAMP_NS"
+            | "TIMESTAMP_MS"
+            | "TIMESTAMP_S"
+    )
 }
 
 /// Each table of values added to `graph`, with a link from each column
@@ -1402,4 +1463,40 @@ pub(super) fn hops(
         );
     }
     taken
+}
+
+#[cfg(test)]
+mod cutoff_tests {
+    use super::*;
+
+    #[test]
+    fn grouped_cutoffs_refuse_zones_stripped_by_source_transport() {
+        let normalized = ColumnType::Timestamp {
+            unit: Unit::Us,
+            zone: None,
+        };
+        for declared in [
+            "TIMESTAMP_LTZ(6)",
+            "TIMESTAMP_TZ(9)",
+            "timestamptz",
+            "timestamp(3) with time zone",
+            "TIMESTAMP",
+        ] {
+            assert!(!grouped_clock(&normalized, Some(declared)), "{declared}");
+        }
+        for declared in [
+            None,
+            Some("TIMESTAMP_NTZ(9)"),
+            Some("TIMESTAMP_NS"),
+            Some("timestamp(3) without time zone"),
+        ] {
+            assert!(grouped_clock(&normalized, declared), "{declared:?}");
+        }
+        let zoned = ColumnType::Timestamp {
+            unit: Unit::Us,
+            zone: Some("UTC".into()),
+        };
+        assert!(!grouped_clock(&zoned, None));
+        assert!(grouped_clock(&ColumnType::Date32, Some("DATE")));
+    }
 }

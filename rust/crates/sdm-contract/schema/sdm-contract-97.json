@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/96",
+  "$id": "sdm-contract/97",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -4144,7 +4144,7 @@
           "$ref": "#/$defs/HeldSchema"
         },
         "query": {
-          "type": "string"
+          "$ref": "#/$defs/Question"
         },
         "indices": {
           "type": "array",
@@ -4182,6 +4182,37 @@
         "schema",
         "query",
         "indices"
+      ]
+    },
+    "Question": {
+      "description": "How a [`Question`] is written: its text alone, or its text and `via`.",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "via": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "window_on": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "text"
+          ]
+        }
       ]
     },
     "ArrowDescription": {
@@ -8420,37 +8451,6 @@
         "query",
         "size",
         "max_iterations"
-      ]
-    },
-    "Question": {
-      "description": "How a [`Question`] is written: its text alone, or its text and `via`.",
-      "anyOf": [
-        {
-          "type": "string"
-        },
-        {
-          "type": "object",
-          "properties": {
-            "text": {
-              "type": "string"
-            },
-            "via": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            },
-            "window_on": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          "required": [
-            "text"
-          ]
-        }
       ]
     },
     "Seed": {
@@ -17070,6 +17070,7 @@
         "test_operation_refused",
         "fallback_limit",
         "step_too_large",
+        "route_key_limit",
         "fallback_unordered",
         "fallback_time_past",
         "fallback_time_type",
@@ -17270,6 +17271,7 @@
         "indices_outside_list",
         "anchor_too_late_several",
         "forecast_calls",
+        "ranking_calls",
         "forecast_top_k",
         "not_yet_materialize",
         "missing_index_table",

@@ -630,7 +630,9 @@ mod tests {
 
     #[test]
     fn nested_frame_reads_share_the_memory_still_held_by_outer_rows() {
-        run(false, 1, false, true, true).expect("ordinary frame reads retain their behavior");
+        let error = run(false, 1, false, true, true)
+            .expect_err("even an ordinary frame read must fit its grouping indexes");
+        assert_eq!(error.sentence, Sentence::StepTooLarge);
         run(false, 4096, false, true, true).expect("the inner frame read alone fits");
         run(true, 16384, false, true, true).expect("the complete nested frame count fits");
         let error = run(true, 4096, false, true, true)

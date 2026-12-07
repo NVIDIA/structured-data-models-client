@@ -23,10 +23,11 @@ def promotion_totals(
     *,
     observed_through: pd.Timestamp,
 ) -> pd.DataFrame:
-    """Credit each sale to every matching product promotion in [StartDate, EndDate].
+    """Credit sales on every calendar date from StartDate through EndDate.
 
     observed_through confirms complete sales coverage through that instant.
     Incomplete periods and totals containing missing amounts stay unknown.
+    Promotion boundaries must be midnight dates in the sales' timezone.
     """
     for table, name, columns in [
         (promotions, 'Promotions', ['StartDate', 'EndDate']),
@@ -40,6 +41,20 @@ def promotion_totals(
                 raise ValueError(
                     f'{name}.{column}: provide valid, parsed dates for every row.'
                 )
+            if name == 'Promotions':
+                dates = table[column].dt.tz_localize(None)
+                if (dates != dates.dt.normalize()).any():
+                    raise ValueError(
+                        f'{name}.{column}: provide calendar dates at midnight.'
+                    )
+    timezone = sales.PurchasedAt.dt.tz
+    if any(
+        str(promotions[column].dt.tz) != str(timezone)
+        for column in ('StartDate', 'EndDate')
+    ):
+        raise ValueError(
+            'Promotion dates and PurchasedAt must use the same timezone.'
+        )
     if (promotions.EndDate < promotions.StartDate).any():
         raise ValueError('Promotions.EndDate: must be on or after StartDate.')
     if (
@@ -57,18 +72,30 @@ def promotion_totals(
         raise ValueError(
             'observed_through: provide the confirmed end of sales coverage.'
         )
+    observed = pd.Timestamp(observed_through)
+    if (observed.tz is None) != (timezone is None):
+        raise ValueError(
+            'observed_through must match the sales timezone awareness.'
+        )
+    if timezone is not None:
+        observed = observed.tz_convert(timezone)
+    observed = observed.tz_localize(None)
+    purchased = sales.PurchasedAt.dt.tz_localize(None)
     totals = []
     for promotion in promotions.itertuples():
-        if (
-            pd.isna(promotion.ProductKey)
-            or promotion.EndDate > observed_through
-        ):
+        # Compare local dates so clock changes do not shift the final day.
+        end_exclusive = promotion.EndDate.tz_localize(None) + pd.Timedelta(
+            days=1
+        )
+        if pd.isna(promotion.ProductKey) or end_exclusive > observed:
             totals.append(float('nan'))
             continue
         matching = sales.loc[
             (sales.ProductKey == promotion.ProductKey)
-            & sales.PurchasedAt.between(
-                promotion.StartDate, promotion.EndDate, inclusive='both'
+            & purchased.between(
+                promotion.StartDate.tz_localize(None),
+                end_exclusive,
+                inclusive='left',
             ),
             'Amount',
         ]

@@ -7,6 +7,8 @@ package com.nvidia.sdm;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.nvidia.sdm.InMemoryProviderExampleTest.InMemorySource;
 import com.nvidia.sdm.provider.Capabilities;
@@ -74,11 +76,11 @@ class KeySetRereadTest {
    */
   static List<Object> interleaved(DataRequest.KeySet keys) throws Exception {
     List<Object> outer = new ArrayList<>();
-    try (ArrowReader first = keys.reader()) {
+    try (ArrowReader first = keys.openReader()) {
       boolean more = first.loadNextBatch();
       if (more) outer.addAll(column(first.getVectorSchemaRoot()));
       List<Object> inner = new ArrayList<>();
-      try (ArrowReader second = keys.reader()) {
+      try (ArrowReader second = keys.openReader()) {
         while (second.loadNextBatch()) inner.addAll(column(second.getVectorSchemaRoot()));
       }
       while (more && first.loadNextBatch()) outer.addAll(column(first.getVectorSchemaRoot()));
@@ -145,9 +147,19 @@ class KeySetRereadTest {
           new DataRequest.KeySet(
               schema, com.nvidia.sdm.internal.ArrowData.reader(schema, batches, allocator));
       List<Object> all = List.of(1L, 2L, 3L, 4L, 5L, 6L);
+      assertSame(keys.reader(), keys.reader(), "the legacy accessor must retain cursor identity");
+      List<Object> legacy = new ArrayList<>();
+      int batchCount = 0;
+      while (keys.reader().loadNextBatch()) {
+        assertTrue(++batchCount <= 2, "repeated accessor calls must advance the same stream");
+        legacy.addAll(column(keys.reader().getVectorSchemaRoot()));
+      }
+      assertEquals(all, legacy);
       assertEquals(all, InMemoryProviderExampleTest.keys(keys));
       assertEquals(all, InMemoryProviderExampleTest.keys(keys));
       assertEquals(all, interleaved(keys));
+      keys.reader().close();
+      assertThrows(IllegalStateException.class, keys::openReader);
     }
   }
 }

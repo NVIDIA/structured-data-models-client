@@ -193,6 +193,56 @@ fn assembling_keeps_the_link_apart_and_says_it_once() {
 }
 
 #[test]
+fn explicitly_empty_relationships_suppress_compound_name_inference() {
+    let assemble = |declared, given| {
+        assemble::assemble_frames(
+            SourceDescription {
+                inference: None,
+                tables: shop(Dtype::Int),
+                links: declared,
+            },
+            vec![Default::default(), Default::default()],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            Some(given),
+        )
+        .unwrap()
+        .description
+    };
+    let empty = assemble(vec![], &[]);
+    assert!(empty.links.is_empty());
+    assert!(fold::composite_links(empty.inference.as_ref()).is_empty());
+
+    // Explicit scalar relationships cannot express an authoritative
+    // compound declaration, so it retains the existing catalog contract.
+    let declared = assemble::assemble_converted(
+        SourceDescription {
+            inference: None,
+            tables: shop(Dtype::Int),
+            links: vec![composite()],
+        },
+        vec![Default::default(), Default::default()],
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        Some(&[]),
+    )
+    .unwrap()
+    .description;
+    assert_eq!(
+        fold::composite_links(declared.inference.as_ref()),
+        [composite()]
+    );
+
+    // A deliberate link to one part still translates to the complete key.
+    let named = vec![vec![at("lines", "offer_id"), at("offers", "offer_id")]];
+    let whole = assemble(vec![], &named);
+    assert_eq!(
+        fold::composite_links(whole.inference.as_ref()),
+        [composite()]
+    );
+}
+
+#[test]
 fn a_date_timestamp_or_time_column_may_be_one_part_of_a_key_of_several() {
     let mut tables = vec![table(
         "snapshots",

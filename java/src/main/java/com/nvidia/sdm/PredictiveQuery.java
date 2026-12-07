@@ -82,8 +82,10 @@ public final class PredictiveQuery {
   /**
    * This query with {@code links}, the link columns its paths must use, each {@code
    * "table.column"}, where two tables are joined by more than one path, as Python's {@code via}
-   * is. Without it the client picks the path most rows follow and warns, naming the {@code via}
-   * that picks each other path ({@code docs/development/designs/path-choice.md}).
+   * is. Parallel relationships require a choice here or a link named in {@code FOR EACH}.
+   * Rankings also require a choice between competing event paths. Other equally preferred
+   * routes use the path most rows follow and warn with the {@code via} for each alternative
+   * ({@code docs/development/designs/path-choice.md}).
    *
    * @throws StructuredDataException {@code INVALID_REQUEST} when a link column is null or blank
    */
@@ -184,8 +186,10 @@ public final class PredictiveQuery {
     if (schema.data().size() != 1)
       throw new StructuredDataException("Arrow scoring requires one in-memory table", "INVALID_REQUEST", Map.of(), null);
     Map<String, Object> input = new LinkedHashMap<>();
-    input.put("schema", schema.toHeld()); input.put("query", text);
+    input.put("schema", schema.toHeld()); input.put("query", question());
     input.put("indices", List.of()); input.put("num_context_samples", options.numContextSamples());
+    if (options.contextIndices() != null)
+      input.put("context_indices", options.contextIndices().stream().map(com.nvidia.sdm.internal.ArrowTabular::key).toList());
     input.put("task", options.task());
     try (Host.Finished finished = com.nvidia.sdm.internal.ArrowTabular.run("materialize_predict", input,
         Map.of("table", schema.data().values().iterator().next(), "predict",
@@ -243,7 +247,7 @@ public final class PredictiveQuery {
       if (schema.data().size() != 1) throw new StructuredDataException(
           "Tabular needs one table; choose kumo-relational for related tables", "INVALID_REQUEST", Map.of(), null);
       Map<String, Object> input = new LinkedHashMap<>();
-      input.put("schema", schema.toHeld()); input.put("query", text);
+      input.put("schema", schema.toHeld()); input.put("query", question());
       input.put("indices", options.indices().stream().map(com.nvidia.sdm.internal.ArrowTabular::key).toList());
       if (options.contextIndices() != null)
         input.put("context_indices", options.contextIndices().stream().map(com.nvidia.sdm.internal.ArrowTabular::key).toList());
@@ -306,6 +310,7 @@ public final class PredictiveQuery {
           new com.nvidia.sdm.internal.MaterializedRequest(state, finished);
       return new Request(schema, retained, text, gathered.query(),
               inferenceAsked(options.options().get("inference_config")))
+          .withQueryOptions(this)
           .withContextReport(ContextReport.reported(finished.result().get("context")));
     }
   }

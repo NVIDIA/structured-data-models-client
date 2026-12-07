@@ -480,9 +480,9 @@ public sealed interface DataRequest {
    * A set of keys, as Arrow rows: {@code schema} declares its columns, each with what the core notes
    * of it in its field metadata (such as the joined key's declared type), which a source may ignore.
    *
-   * <p>Each call of {@link #reader()} returns a new reader of every row, from the first, so a
-   * source may read the key set as often as it needs, and hold several readers of it at once, read
-   * in any order. The library closes every reader still open once the request is answered.
+   * <p>{@link #reader()} returns the same cursor on every call, preserving existing source
+   * batch loops. Use {@link #openReader()} for each independent pass over all rows, including
+   * simultaneous readers. The library closes every reader still open once the request is answered.
    *
    * <p>The key set holds its rows: constructing one reads {@code reader} whole and closes it.
    */
@@ -493,9 +493,8 @@ public sealed interface DataRequest {
       reader = ArrowData.rereadable(reader);
     }
 
-    /** A new reader of the key set's rows, from the first, independent of any other. */
-    @Override
-    public ArrowReader reader() {
+    /** A new reader of all rows, from the first, independent of {@link #reader()} and other passes. */
+    public ArrowReader openReader() {
       return ((ArrowData.Rereadable) reader).open();
     }
 

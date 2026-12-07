@@ -466,7 +466,12 @@ fn resolve_here(
         found.insert(
             0,
             PqlDiagnostic {
-                code: parser::codes::VIA_NOT_USABLE.to_owned(),
+                code: if via.is_empty() {
+                    parser::codes::JOIN_AMBIGUOUS_FOREIGN_KEY
+                } else {
+                    parser::codes::VIA_NOT_USABLE
+                }
+                .to_owned(),
                 message,
                 severity: Severity::Error,
                 span: None,
@@ -1065,37 +1070,62 @@ fn target_clocks(
     schema: &SchemaGraph,
     window_on: Option<&str>,
 ) -> Result<Vec<sdm_contract::plan::Clock>, PqlDiagnostic> {
-    let mut found: Vec<(String, String, bool, bool)> = Vec::new();
-    walk(&query.target, &mut |node| {
-        let NodeKind::Join {
-            target, lhs_key, ..
-        } = &node.kind
-        else {
-            return;
-        };
-        let NodeKind::Aggregation {
-            aggregation,
-            target,
-            window: Some(_),
-            ..
-        } = &target.kind
-        else {
-            return;
-        };
-        if let Some(aggregated) = aggregated_table(target) {
-            // Whether the rows' values add up: each row must then count
-            // once, which counting another table's rows does not keep.
-            let adds = matches!(aggregation, Aggregation::Sum | Aggregation::Avg)
-                || (matches!(aggregation, Aggregation::Count)
-                    && counted_column(target).is_some_and(|c| c != "*"));
-            let wildcard = counted_column(target) == Some("*");
-            let pair = (aggregated.to_owned(), lhs_key.table.clone(), adds, wildcard);
-            if !found.contains(&pair) {
-                found.push(pair);
+    let find = |part: &PqlNode| {
+        let mut found: Vec<(String, String, bool, bool)> = Vec::new();
+        walk(part, &mut |node| {
+            let NodeKind::Join {
+                target, lhs_key, ..
+            } = &node.kind
+            else {
+                return;
+            };
+            let NodeKind::Aggregation {
+                aggregation,
+                target,
+                window: Some(_),
+                ..
+            } = &target.kind
+            else {
+                return;
+            };
+            if let Some(aggregated) = aggregated_table(target) {
+                // Whether the rows' values add up: each row must then count
+                // once, which counting another table's rows does not keep.
+                let adds = matches!(aggregation, Aggregation::Sum | Aggregation::Avg)
+                    || (matches!(aggregation, Aggregation::Count)
+                        && counted_column(target).is_some_and(|c| c != "*"));
+                let wildcard = counted_column(target) == Some("*");
+                let pair = (aggregated.to_owned(), lhs_key.table.clone(), adds, wildcard);
+                if !found.contains(&pair) {
+                    found.push(pair);
+                }
             }
+        });
+        found
+    };
+    let mut found = find(&query.target);
+    // A static target can still use a clock in a windowed condition. Keep
+    // that choice meaningful and validate it against that condition's path.
+    if found.is_empty() && window_on.is_some() {
+        found.extend(find(&query.entity));
+        if let Some(assuming) = &query.assuming {
+            found.extend(find(assuming));
         }
-    });
+    }
     let mut clocks = Vec::new();
+    if found.is_empty()
+        && let Some(asked) = window_on
+    {
+        return Err(PqlDiagnostic {
+            code: parser::codes::TIME_WINDOW_ON_NOT_A_CANDIDATE.to_owned(),
+            message: format!(
+                "window_on='{asked}' cannot be used: this query has no windowed aggregation. Remove window_on or use a windowed target or condition."
+            ),
+            severity: Severity::Error,
+            span: None,
+            remedy: None,
+        });
+    }
     for (table, home, adds, wildcard) in found {
         let Some(path) = plan.path(&table, &home) else {
             continue;
@@ -1120,11 +1150,11 @@ fn target_clocks(
         }
         if adds && clock.counted != clock.table {
             return Err(PqlDiagnostic {
-                code: parser::codes::TIME_TABLE_HAS_NO_TIME_COLUMN.to_owned(),
+                code: parser::codes::TIME_AGGREGATION_UNSUPPORTED.to_owned(),
                 message: format!(
                     "The window over '{table}' counts the rows of '{}' by the time of '{}', and a \
                      sum, an average or a count of a column over '{table}' read that way is not \
-                     supported yet. Aggregate '{}' instead, or count '{table}' with COUNT(*) or \
+                     supported. Aggregate '{}' instead, or count '{table}' with COUNT({table}.*) or \
                      COUNT_DISTINCT.",
                     clock.counted, clock.timed, clock.counted
                 ),
@@ -1217,7 +1247,7 @@ fn no_clock(table: &str, refused: sdm_contract::plan::NoClock, wildcard: bool) -
     }
 }
 
-/// The columns a target's window over `clock.table` reads, each read up
+/// The columns a query's windows over `clock.table` read, each read up
 /// from the rows it counts (`clock.counted`), as (their table, the
 /// column): the aggregated column, its filter's columns, and the
 /// aggregated table's key, by which each of its rows counts once.
@@ -1227,17 +1257,37 @@ fn read_up(
     schema: &SchemaGraph,
 ) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
-    walk(&query.target, &mut |node| {
-        if let NodeKind::Column { column } = &node.kind
-            && column.table != clock.counted
-            && column.column != "*"
-        {
-            let read = (column.table.clone(), column.column.clone());
-            if !out.contains(&read) {
-                out.push(read);
+    for part in [
+        Some(&query.target),
+        Some(&query.entity),
+        query.assuming.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        walk(part, &mut |node| {
+            let NodeKind::Aggregation { target, .. } = &node.kind else {
+                return;
+            };
+            if aggregated_table(target) != Some(clock.table.as_str()) {
+                return;
             }
-        }
-    });
+            // A static target's history filter can choose a different
+            // counted table too. Its predicate's parent columns must be
+            // read from those rows, just as a target predicate's are.
+            walk(target, &mut |node| {
+                if let NodeKind::Column { column } = &node.kind
+                    && column.table != clock.counted
+                    && column.column != "*"
+                {
+                    let read = (column.table.clone(), column.column.clone());
+                    if !out.contains(&read) {
+                        out.push(read);
+                    }
+                }
+            });
+        });
+    }
     if let Some(found) = schema.table(&clock.table) {
         for key in &found.key {
             let read = (clock.table.clone(), key.clone());

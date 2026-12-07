@@ -64,10 +64,13 @@ impl Ranked {
     /// The question asked of one candidate, written as `literal`: whether
     /// the entity reaches a row of the ranked table holding it in the
     /// window, among the rows the filter keeps, `PREDICT COUNT(<table>.*
-    /// WHERE (<condition>) AND <target>=<literal>, <start>, <end>, <unit>)
-    /// > 0 FOR EACH...`; `quote` spells the table as the query language
+    /// WHERE (<condition>) AND <target>=<literal>, <start>, <end>, <unit>) > 0
+    /// FOR EACH...`; `quote` spells the table as the query language
     /// names it. None where the window has no start, which the client
     /// cannot write (a `TypeError` there).
+    ///
+    /// The ranked column holds scalar cells; `LIST_DISTINCT` collects values
+    /// across rows and does not make this equality a list-membership test.
     pub fn question(&self, literal: &str, quote: fn(&str) -> String) -> Option<String> {
         let Window {
             start: Some(start),

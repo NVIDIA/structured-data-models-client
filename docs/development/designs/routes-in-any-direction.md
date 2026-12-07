@@ -34,7 +34,7 @@ No public API change in Python or Java.
 
    No route turns more than twice or goes down more than once in a row of steps; no table appears twice, so a cycle is never walked, and a link from a table to itself is only ever a whole route of one step, up.
    A pass through a table of values, up into it and straight down out of it, is one step up, as the link to a repeated column it stands for is one link: it neither turns the route nor adds a hop.
-3. **Choice within the kind**, rules in order until one route is left: fewest links; coverage, over up steps only, as today (a route 10 points or more below the best is left aside); fewest role links; first by its steps (`table.column` as shown, folded keys by their real columns, then the direction).
+3. **Choice within the kind:** fewest links first. Parallel relationships require `via`; other ties use actual row reach, then link names, as [path choice](path-choice.md) specifies. The former 10-point non-null threshold and role-name preference no longer apply.
    Within one turn a bridge of two links beats a shared parent of three, so the partner's promotions query never counts every sale of the promotion's country through a hub.
 4. **A named link** (`FOR EACH T.c`, `c` a link to the entity table) is the last step of every route: the route to `T` may be of any kind; only where none reaches `T` do the routes reach the entity's table without it, as today.
    The warning of a route with a turn offers naming the link as the way to choose another, such as `FOR EACH sale_promotions.promotion_id`.
@@ -42,13 +42,14 @@ No public API change in Python or Java.
    - Many-to-many: a sale linked to two promotions counts in full toward each; a sale with two products of one category counts once toward that category.
    - A null or dangling key at any step joins nothing.
    - An entity whose leading up steps, read from its own side, break (a null or dangling link on them) has no label, as a shared parent's entity has today; past the first down step, an entity joined to no row gets 0 for `SUM` and `COUNT`, no label otherwise.
-   - The window applies to the aggregated table's rows alone.
+   - The aggregation window applies to the selected clock's rows. Every dated intermediate row must also be available by that example's cutoff: each future-label aggregation's own upper bound; the example's anchor for history and model inputs, or an earlier history upper bound. Lag reads retain each original example's anchor. A null intermediate time joins nothing; equality with the cutoff is included. Different target horizons never share the widest horizon as an availability cutoff.
 6. **Labels** walk from the entity keys toward the aggregated table, keeping each (entity, key) pair once at every step, so no primary key is needed on the aggregated table:
    - a route-up step, walked from the entity's side, is a `Neighbors` read keyed by the link column; a route-down step is a lookup by key;
    - each distinct key is read once over the union of the examples' windows and filtered per example in memory, so a hub table costs its keys once, not once per entity;
+   - dated intermediates retain a separate route group for each example and enforce its cutoff after reading the step, including when the Source returns extra rows; undated routes share the walk for repeated examples of one entity;
    - a table of values in the middle of a route costs no read, since its key is the value already held, and adds no hop; where the entity is a value of a column, the entity's member filter and masked column apply to the rows the walk passes through (`per-value-entities.md`);
    - in memory, `parent_rows` (`sdm-engine/src/frames.rs:1048`) serves the lookups, and the windowed read gains a last step looked up by the aggregated table's key (today only child to parent, 939);
-   - the reads a route carries are bounded by a limit of keys per step; a route past it is refused naming the step and the count, a register entry the owner approves.
+   - the reads a route carries are bounded by the source's existing fallback row and memory allowances. Each step bounds both distinct keys and key associations; exceeding either is refused as `UNSUPPORTED_REQUEST` with rule `route_keys`, naming the table, column, count and limit. Label reads also count each row's memberships across groups before allocating sorted indexes, splitting groups into smaller reads when needed; a single group that cannot fit is refused.
 7. **Warning:** `ROUTE_CHOSEN` names each step with its direction and the rule that chose the route; a route with a turn spells the whole path out and says what a label counts, for example "each promotion counts every sale linked to it, so a sale linked to two promotions counts toward both".
 8. **Tests:** failing first, `test_routes_in_any_direction.py` and `RoutesInAnyDirectionTest.java`, the three shapes and a hub case (a bridge beside a shared parent through `countries`), labels against a direct pandas computation, on frames, DuckDB and SQLite.
    The generated suite gains a bridge topology and a hub; its oracle's route search is rewritten from points 2 to 5, and its known entries for these shapes go.
@@ -60,4 +61,5 @@ No public API change in Python or Java.
 
 ## Not changed from 2.0.0
 
-- A route of one link, up: same choice, same labels, same warnings.
+- A route of one upward link retains its route choice. The arithmetic and
+  historical-availability corrections in the changelog can still change labels.

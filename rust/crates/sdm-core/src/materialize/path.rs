@@ -47,7 +47,7 @@ pub(super) type TotalKey = (labels::Aggregation, Option<String>, Option<Offset>,
 /// whose time the run derives (a column no source holds), or one whose
 /// key of several columns the run folds.
 pub(super) fn in_one(asker: &Asker, times: &Times, fetch: &Fetch<'_>) -> Result<bool, CoreError> {
-    if times.frames.is_some() || !asker.capabilities()?.join_paths {
+    if times.frames.is_some() || fetch.timed_hops() || !asker.capabilities()?.join_paths {
         return Ok(false);
     }
     let hops = fetch.hops()?;

@@ -4484,7 +4484,8 @@
           "provider.DataRequest"
         ],
         "java": [
-          "Source"
+          "Source",
+          "provider.DataRequest.KeySet.openReader"
         ]
       },
       "tests": {
@@ -4502,7 +4503,8 @@
           "java/src/test/java/com/nvidia/sdm/BuiltInSourceAnswerTest.java#aBuiltInSourceAnswersDirectlyWhatARunReceives",
           "java/src/test/java/com/nvidia/sdm/SourceStreamingTest.java",
           "java/src/test/java/com/nvidia/sdm/internal/ArrowPageTest.java",
-          "java/src/test/java/com/nvidia/sdm/OptimizedSourceTest.java"
+          "java/src/test/java/com/nvidia/sdm/OptimizedSourceTest.java",
+          "java/src/test/java/com/nvidia/sdm/KeySetRereadTest.java"
         ],
         "python": [
           "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_is_read_as_the_shared_vectors_say",
@@ -6283,7 +6285,7 @@
       }
     }
   ],
-  "public_api_snapshot_sha256": "2c8b277860d07a7b3209eda71d36f4631a14459698c345d0d2d0ce9574da44fe",
+  "public_api_snapshot_sha256": "d2659513680cc7cfc08cdfb17a15cdb6ef079cef13ec93cf66214f6fcc939a89",
   "api_inventory": {
     "python": {
       "sdm_api.Endpoint": {
@@ -12483,7 +12485,7 @@
     {
       "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
       "record": "public_api_snapshot_sha256",
-      "reason": "The snapshot records the move from 2.0.0 to 2.0.1rc1, KeySet's public reader and schema attributes, and PredictiveQuery.materialize(context_indices=) for selecting eligible context independently of scored IDs."
+      "reason": "The snapshot records the move from 2.0.0 to 2.1.0rc1, KeySet's public reader and schema attributes, and PredictiveQuery.materialize(context_indices=) for selecting eligible context independently of scored IDs."
     },
     {
       "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
@@ -12738,7 +12740,7 @@
     {
       "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
       "record": "api_contracts/data-providers",
-      "reason": "Exercise bounded batch consumption through the public custom Source interface, including whole-table schema facts beyond the preview and existing source limits. Page custom Source streams across Python and Java boundaries with run-owned cursor cleanup. Preserve bounded reductions through parsed and linked clocks, and retain only demanded parent values."
+      "reason": "Exercise bounded batch consumption through the public custom Source interface, including whole-table schema facts beyond the preview and existing source limits. Page custom Source streams across Python and Java boundaries with run-owned cursor cleanup. Preserve bounded reductions through parsed and linked clocks, and retain only demanded parent values. Preserves the Java KeySet.reader cursor used by existing Source loops and adds KeySet.openReader for explicitly independent replay. The KeySetRereadTest journeys check repeated-accessor loop termination, rereading, interleaved readers and closed-owner refusal. The existing Java per-symbol collector excludes the public provider package; this capability records the behavior without claiming direct inventory coverage for its previously omitted declarations."
     },
     {
       "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",

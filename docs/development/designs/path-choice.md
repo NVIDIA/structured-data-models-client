@@ -28,11 +28,10 @@ So the target and a filter can follow different paths, and there is no way to sa
    For a multi-column relationship, use the tuple shown in the error, such as
    `via=['orders.(tenant_id, ship_to_id)']`. A link named by `FOR EACH` also
    controls filters that follow that relationship from the entity back to related rows.
-   `via` stays on the query object; a request materialized with it already holds labels made with it, so a saved request needs nothing more.
-6. An ambiguous parallel relationship or a `via` that cannot be used is refused before query data is read,
-   with one code, `PQL_VIA_NOT_USABLE`.
-   This covers a column that is not a link, a link no path of the query uses, and two links no single path uses together.
-   The message lists the link columns that would work.
+   Java requests retain `via` when validating their parts or restoring from a snapshot.
+6. A missing choice between parallel relationships is refused with `PQL_JOIN_AMBIGUOUS_FOREIGN_KEY`.
+   A choice that names a column that is not a link, a link no path uses, or links no single path uses together is refused with `PQL_VIA_NOT_USABLE`.
+   Both refusals come before query data is read and list the link columns that would work.
 
 Reach replaces the old coverage step and its 10-point margin; the step that preferred link columns named like their key is gone.
 
@@ -57,11 +56,11 @@ Reach replaces the old coverage step and its 10-point margin; the step that pref
 Each label is checked against pandas, on frames, DuckDB, Postgres, SQLite, `InMemorySource` and `PartnerLikeSource`.
 - Promotions linked to products and to customers: the path most rows follow wins; `via` picks either.
 - Many filled-in keys that point nowhere do not win.
-- Order date vs ship date: a missing choice is refused and the error lists the `via` options.
+- Order date vs ship date: a missing choice is refused with `PQL_JOIN_AMBIGUOUS_FOREIGN_KEY` and the error lists the `via` options.
   Each explicit choice controls labels and filters while both links stay in model inputs.
 - A target and a filter on the same tables follow the same path.
 - A path of an earlier kind, or with fewer links, wins whatever the reach.
 - Exact reach tie: by name.
 - Bad `via` values are refused with `PQL_VIA_NOT_USABLE`, before reading data.
-- `via` stays on the query (Python and Java).
+- `via` stays on the query (Python and Java). Java keeps it when splitting or restoring a request.
 - Java gives the same path and labels as Python.

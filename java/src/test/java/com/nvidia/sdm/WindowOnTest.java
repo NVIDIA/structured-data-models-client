@@ -11,6 +11,8 @@ import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.*;
 import org.apache.arrow.vector.table.Table;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * One clock per window ({@code docs/development/designs/window-clock.md}), as Python's
@@ -76,14 +78,18 @@ class WindowOnTest {
     return out;
   }
 
-  /** Distinct products each customer bought, counted where {@code byOrder} or creation is in the window. */
+  /** Distinct products bought by the cutoff, counted where the chosen clock is in the window. */
   static Map<Long, Long> expected(Set<Long> customers, boolean byOrder) {
     Map<Long, Set<Long>> bought = new TreeMap<>();
     for (long c : customers) bought.put(c, new HashSet<>());
+    var lower = ANCHOR.atStartOfDay();
+    var upper = ANCHOR.plusDays(30).atStartOfDay();
     for (long[] item : ITEMS) {
       long[] order = ORDERS[(int) item[0]];
-      long day = byOrder ? order[1] : CREATED[(int) item[1]];
-      if (day > 0 && day <= 30) bought.get(order[0]).add(item[1]);
+      var placed = ANCHOR.plusDays(order[1]).atTime(1, 0);
+      var clock = byOrder ? placed : ANCHOR.plusDays(CREATED[(int) item[1]]).atTime(1, 0);
+      if (!placed.isAfter(upper) && clock.isAfter(lower) && !clock.isAfter(upper))
+        bought.get(order[0]).add(item[1]);
     }
     Map<Long, Long> out = new TreeMap<>();
     bought.forEach((c, products) -> out.put(c, (long) products.size()));
@@ -106,7 +112,59 @@ class WindowOnTest {
     Map<Long, Long> byOrder = labels(PredictiveQuery.parse(QUERY).windowOn("orders"), schema);
     assertEquals(expected(byOrder.keySet(), true), byOrder);
     Map<Long, Long> byCreation = labels(PredictiveQuery.parse(QUERY).windowOn("products"), schema);
+    // Product 2 was created on day 20, inside the chosen window, but
+    // customers 0 and 2 bought it on days 40 and 31. Those dated orders
+    // are unavailable at the day-30 cutoff, leaving only product 0.
+    assertEquals(Map.of(0L, 1L, 1L, 0L, 2L, 1L, 3L, 0L), byCreation);
     assertEquals(expected(byCreation.keySet(), false), byCreation);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"frames", "custom", "partial"})
+  void staticTargetAcceptsTheClockOfItsHistoryFilter(String route) throws Exception {
+    try (var allocator = new RootAllocator();
+        var customers = table(allocator, Map.of("cid", longs(0, 1, 2, 3), "age", longs(40, 41, 42, 43)), Set.of());
+        var orders = table(allocator, Map.of("oid", index(ORDERS.length),
+            "cid", column(ORDERS, 0), "placed", column(ORDERS, 1)), Set.of("placed"));
+        var source = route.equals("frames") ? null : new GeneratedCasesTest.TablesSource(
+            Map.of("customers", customers, "orders", orders), route.equals("partial"))) {
+      Schema schema = source == null ? Schema.fromData(Map.of("customers", customers, "orders", orders))
+          : Schema.fromSource(source);
+      schema = schema.withPrimaryKey("customers", "cid").withPrimaryKey("orders", "oid")
+          .withTimeColumn("orders", "placed")
+          .withRelationships(List.of(new Relationship("orders", "cid", "customers", "cid")));
+      PredictiveQuery query = PredictiveQuery.parse("PREDICT customers.age FOR EACH customers.cid "
+          + "WHERE COUNT(orders.*, -INF, 0, days) > 0").windowOn("orders");
+      // Only customer 1 has an order before ANCHOR (day -5). The other
+      // customers' future orders cannot qualify them for this static label.
+      assertEquals(Map.of(1L, 41L), labels(query, schema));
+    }
+  }
+
+  @Test
+  void forecastPartsKeepTheChosenClock() throws Exception {
+    String query = QUERY.replace(" FOR EACH", " FORECAST 2 TIMEFRAMES FOR EACH");
+    Request request = PredictiveQuery.parse(query).windowOn("orders")
+        .materialize(schema(true), MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL)
+            .indices(0L).anchorTime(ANCHOR.plusDays(90)).contextAnchorTime(ANCHOR).build());
+    var snapshot = new java.io.ByteArrayOutputStream();
+    request.writeTo(snapshot);
+    request = Request.readFrom(new java.io.ByteArrayInputStream(snapshot.toByteArray()));
+    List<Request> parts = request.parts().orElseThrow();
+    assertEquals(2, parts.size());
+    assertEquals(request.payloads(), parts.stream().flatMap(part -> part.payloads().stream()).toList());
+    for (Request part : parts) {
+      assertEquals("regression", ((Map<?, ?>) ((Map<?, ?>) com.nvidia.sdm.internal.Json.read(
+          part.payloads().get(0).getBytes(java.nio.charset.StandardCharsets.UTF_8))).get("task")).get("kind"));
+      assertEquals("customers", part.entityTable());
+      assertTrue(part.targetMovesWithTime());
+      var saved = new java.io.ByteArrayOutputStream();
+      part.writeTo(saved);
+      Request restored = Request.readFrom(new java.io.ByteArrayInputStream(saved.toByteArray()));
+      assertEquals(part.payloads(), restored.payloads());
+      assertEquals(part.problemType(), restored.problemType());
+      assertEquals(part.targetMovesWithTime(), restored.targetMovesWithTime());
+    }
   }
 
   @Test

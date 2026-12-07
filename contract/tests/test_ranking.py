@@ -492,14 +492,16 @@ def test_unscored_and_duplicate_candidates_do_not_make_extra_calls() -> None:
     # Materializing warns that no context example reaches candidate 9
     # (CANDIDATES_WITHOUT_POSITIVES); predict, that it is left unscored
     # (CANDIDATES_UNSCORED), plus unknown coverage and historical availability
-    # of the clock-free users/items for each of three candidates.
-    assert result['notices'] == ['SDMWarning'] * 8
+    # of the clock-free users/items for each of three candidates, and the
+    # count of model calls before prediction starts.
+    assert result['notices'] == ['SDMWarning'] * 9
     assert Counter(w['code'] for w in boundary.capture.warnings) == {
         'MISSING_INDICES': 3,
         'DATA_COVERAGE_UNKNOWN': 3,
         'HISTORICAL_AVAILABILITY_UNKNOWN': 3,
         'CANDIDATES_WITHOUT_POSITIVES': 1,
         'CANDIDATES_UNSCORED': 1,
+        'RANKING_CALLS': 1,
     }
     assert [
         [table['v'] for table in warning['fields']['tables']]

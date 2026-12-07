@@ -227,6 +227,7 @@ def expected(
         if target == 'COUNT':
             answers.append(float(in_window(holding.joined, anchor).sum()))
             continue
+        holding = holding[holding.joined <= anchor + WINDOW]
         hits = rows[rows.cid.isin(holding.cid) & in_window(rows['at'], anchor)]
         answers.append(float(hits.amount.sum()))
     return answers
@@ -459,7 +460,9 @@ AT_LEAST_ONE = 'COUNT(transactions.*, -INF, 0, days) > 0'
 def with_a_transaction_by(anchor: pd.Timestamp) -> list[str]:
     frame, rows = customers(), transactions()
     active = rows[rows['at'] <= anchor].cid
-    present = frame[frame.cid.isin(active) & frame.city.notna()]
+    present = frame[
+        frame.cid.isin(active) & frame.city.notna() & (frame.joined <= anchor)
+    ]
     return sorted(set(present.city) & set(values_at(anchor)))
 
 
@@ -469,6 +472,9 @@ def test_a_filter_on_an_aggregate_filters_values():
     )
     labels = labels_of(request)
     kept = with_a_transaction_by(ANCHOR)
+    # Lyon's only past transaction is February 10 for customer 5, whose
+    # March 16 membership is unavailable at the March 1 history cutoff.
+    assert 'Lyon' not in kept
     assert 0 < len(kept) < len(values_at(ANCHOR)), 'the filter keeps all'
     assert at_anchor(labels) == kept
     assert labels.label.tolist() == expected(labels)
@@ -707,6 +713,11 @@ def duckdb_schema(with_tags: bool = False) -> Schema:
         connection.register('frame', _arrow(table))
         connection.execute(f'CREATE TABLE {name} AS SELECT * FROM frame')
         connection.unregister('frame')
+    # Keep grouped-pushdown coverage on an explicitly wall-time column,
+    # independent of pandas' default timestamp precision.
+    connection.execute(
+        'ALTER TABLE customers ALTER COLUMN joined TYPE TIMESTAMP_NS'
+    )
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         return Schema.from_source(

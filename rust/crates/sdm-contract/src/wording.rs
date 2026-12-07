@@ -781,6 +781,9 @@ pub fn template(sentence: Sentence) -> Template {
         S::StepTooLarge => said(
             r#"The rows of {table} that one {entity} reaches through {column} need more memory than this process has: {available:,} bytes, as {read_from} reads it. Name a narrower link with FOR EACH, filter the entities with WHERE, shorten the window, or run with more memory."#,
         ),
+        S::RouteKeyLimit => said(
+            r#"The route step through {table}.{column} needs {keys:,} keys or key associations, exceeding its limit of {limit:,} from the source's row budget and the run's memory allowance. Filter the entities, narrow the relationship, or increase the source's fallback budget."#,
+        ),
         S::FallbackLimit => said(
             r#"the {request} request is past the {limit} the in-memory fallback of this data source declares, {most:,}"#,
         ),
@@ -834,6 +837,9 @@ pub fn template(sentence: Sentence) -> Template {
         S::CandidatesEmpty => said(r#"candidates is empty, so there is nothing to rank"#),
         S::ForecastCalls => {
             said(r#"This forecast needs {steps:,} model calls, one for each step."#)
+        }
+        S::RankingCalls => {
+            said(r#"This ranking needs {calls:,} model calls, one for each scored candidate."#)
         }
         S::TooManySteps => said(
             r#"{steps} forecast steps means {steps} calls, one for each, because the model has no task that answers them together. That is past the {limit} this will do without being told to; ask about fewer, or {advice:raise_most_parts()} if the wait is what you want."#,

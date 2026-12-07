@@ -86,8 +86,10 @@ class PredictiveQuery:
         data: A schema or mapping of table names to DataFrames.
         via: The link columns the query's paths must use, each
             ``'table.column'``, where two tables are joined by more than one
-            path. Without it the client picks the path most rows follow and
-            warns, naming the ``via`` that picks each other path.
+            path. Parallel relationships require a choice here or a link named
+            in ``FOR EACH``. Rankings also require a choice between competing
+            event paths. Other equally preferred routes use the path most rows
+            follow and warn with the ``via`` for each alternative.
         window_on: The table whose time a window in the target counts by,
             where several tables on the query's path have a time, e.g.
             ``window_on='orders'``. Where exactly one does, it is used and

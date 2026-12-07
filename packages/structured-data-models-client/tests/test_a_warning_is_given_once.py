@@ -12,6 +12,7 @@ candidate. The same case as `AWarningIsGivenOnceTest.java`.
 
 from __future__ import annotations
 
+import json
 import warnings
 
 import pandas as pd
@@ -74,3 +75,52 @@ def test_a_ranking_says_what_its_candidates_notice_once():
     unlinked = [text for text in said if 'notes' in text]
     assert len(unlinked) == 1, said
     assert len(said) == len(set(said)), said
+
+
+def test_ranking_reports_actual_call_count_before_contacting_the_endpoint():
+    from test_decomposition_is_faithful import shop
+    from test_tabular_direct_core import Endpoint, client
+
+    request = PredictiveQuery(
+        'PREDICT LIST_DISTINCT(buys.iid, 0, 30, days) RANK TOP 2 FOR EACH users.uid',
+        shop(),
+    ).materialize(indices=[1], candidates=[10, 10, 11, 999])
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+
+        class CountedEndpoint(Endpoint):
+            def predict_body(self, body):
+                notices = [
+                    str(w.message)
+                    for w in caught
+                    if 'RANKING_CALLS' in str(w.message)
+                ]
+                assert notices == [
+                    '[RANKING_CALLS] This ranking needs 2 model calls, one for each scored candidate.'
+                ]
+                payload = json.loads(body)
+                self.calls.append(payload)
+                rows = payload['predict']['instance_table']
+                key = rows['columns'].index('instance_id')
+                return json.dumps(
+                    {
+                        'model': 'kumo-relational',
+                        'id': 'answer',
+                        'metadata': {},
+                        'predictions': [
+                            {
+                                'id': str(row[key]),
+                                'row_index': i,
+                                'probabilities': {'true': 0.75, 'false': 0.25},
+                            }
+                            for i, row in enumerate(rows['rows'])
+                        ],
+                    }
+                ).encode()
+
+        endpoint = CountedEndpoint()
+        with client(endpoint) as model_client:
+            result = model_client.predict(request, model=KumoRelational())
+        assert len(endpoint.calls) == 2
+        assert result.unscored_candidates == (999,)

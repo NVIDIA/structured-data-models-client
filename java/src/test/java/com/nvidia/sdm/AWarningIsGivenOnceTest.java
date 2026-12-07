@@ -79,4 +79,23 @@ class AWarningIsGivenOnceTest {
     assertEquals(1, said.stream().filter(line -> line.contains("notes")).count(), said::toString);
     assertEquals(new HashSet<>(said).size(), said.size(), said::toString);
   }
+
+  @Test void rankingReportsCallsAfterDeduplicationAndColdCandidates() throws Exception {
+    Request request = PredictiveQuery.parse(RelationalTest.RANK).materialize(
+        RelationalTest.fixture(true, true), RelationalTest.options(1L, 2L)
+            .anchorTime(java.time.LocalDate.of(2024, 6, 1))
+            .candidates(List.of(1L, 1L, 2L, 99L)).build());
+    PrintStream original = System.err;
+    ByteArrayOutputStream written = new ByteArrayOutputStream();
+    System.setErr(new PrintStream(written, true, StandardCharsets.UTF_8));
+    try (var endpoint = new RelationalTest.Endpoint(); var client = endpoint.client()) {
+      assertEquals(2, client.predict(request, SdmClient.KUMO_RELATIONAL).rows());
+    } finally {
+      System.setErr(original);
+    }
+    List<String> said = written.toString(StandardCharsets.UTF_8).lines()
+        .filter(line -> line.contains("RANKING_CALLS")).toList();
+    assertEquals(1, said.size(), written::toString);
+    assertTrue(said.get(0).contains("2 model calls, one for each scored candidate"));
+  }
 }

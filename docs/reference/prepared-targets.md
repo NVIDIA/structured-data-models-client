@@ -29,11 +29,15 @@ seconds. Choose a reference date and a calendar rule before converting it.
 
 ## Totals for promotions
 
-Match sales by product and by each promotion's dates. The example includes
-both endpoints and credits a sale to every matching promotion if periods
-overlap. For a promotion from 1 March through 7 March, a 5 March sale counts
-and a 9 March sale does not. Choose different overlap or boundary rules
-explicitly if the business requires them.
+Match sales by product and by each promotion's calendar dates. `StartDate`
+and `EndDate` must be parsed midnight dates in the sales' timezone. The
+example includes every purchase on both endpoint dates and credits a sale
+to every matching promotion if periods overlap. For a promotion from 1 March
+through 7 March, a sale at 23:59 on 7 March counts and a sale at midnight on
+8 March does not. The comparison is `[StartDate, midnight after EndDate)`;
+the next midnight is a calendar boundary, including across daylight saving
+time. Choose different overlap or timestamp boundary rules explicitly if
+the business requires them.
 
 ```python
 promotions = promotion_totals(
@@ -41,7 +45,8 @@ promotions = promotion_totals(
 )
 ```
 
-`observed_through` must describe confirmed sales coverage. A completed
+`observed_through` must describe confirmed sales coverage through an instant
+at or after the midnight following `EndDate`. A completed
 promotion with no sales has a total of zero. A period whose outcome is not
 yet known, or whose matching sales contain missing amounts, has a missing
 total. Missing or reversed dates fail with the column name. For large data,

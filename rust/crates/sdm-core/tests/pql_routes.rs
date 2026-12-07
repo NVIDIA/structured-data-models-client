@@ -129,7 +129,7 @@ fn require_choice(
     let diagnostic = refused
         .diagnostics
         .iter()
-        .find(|d| d.code == "PQL_VIA_NOT_USABLE")
+        .find(|d| d.code == "PQL_JOIN_AMBIGUOUS_FOREIGN_KEY")
         .expect("parallel relationships require an explicit choice");
     let offered: Vec<_> = diagnostic
         .message
@@ -151,6 +151,166 @@ fn one_route_offers_no_choice() {
     let validation = read(1, false);
     assert_eq!(followed(&validation), ["k00"]);
     assert!(validation.plan.unwrap().choices.is_empty());
+}
+
+#[test]
+fn a_static_filter_clock_keeps_its_predicates_parent_reference() {
+    let mut graph = named_schema("schema-1");
+    graph.tables.retain(|table| table.name != "reviews");
+    graph.links.retain(|link| link.child != "reviews");
+    let products = graph
+        .tables
+        .iter_mut()
+        .find(|table| table.name == "products")
+        .unwrap();
+    products.time_column = Some("created_at".into());
+    products.columns.extend([
+        column("created_at", Dtype::Time, Stype::Timestamp),
+        column("brand_id", Dtype::Int, Stype::Id),
+    ]);
+    graph.tables.push(GraphTable {
+        name: "brands".into(),
+        key: vec!["brand_id".into()],
+        time_column: None,
+        end_time_column: None,
+        columns: vec![
+            column("brand_id", Dtype::Int, Stype::Id),
+            column("country", Dtype::String, Stype::Categorical),
+        ],
+    });
+    graph
+        .links
+        .push(GraphLink::one("products", "brand_id", "brands", "brand_id"));
+    let validation = resolve(
+        Question { window_on: Some("orders".into()), ..Question::text(
+            "PREDICT users.age FOR EACH users.user_id WHERE COUNT(products.* WHERE brands.country = 'US', -INF, 0, days) > 0"
+        ) },
+        &graph, &profile("RELATIONAL"), &facts(), &NoZones,
+    ).unwrap();
+    assert!(validation.query.is_some(), "{:?}", validation.diagnostics);
+    assert!(
+        validation
+            .plan
+            .unwrap()
+            .reference("orders", "brands")
+            .is_some(),
+        "the predicate must be readable from the rows its clock counts"
+    );
+}
+
+#[test]
+fn a_static_target_keeps_a_clock_used_by_its_windowed_entity_filter() {
+    let graph = named_schema("schema-1");
+    for (clock, accepted) in [("orders", true), ("reviews", false), ("missing", false)] {
+        let validation = resolve(
+            Question {
+                window_on: Some(clock.into()),
+                ..Question::text("PREDICT users.age FOR EACH users.user_id WHERE COUNT(orders.*, -INF, 0, days) > 0")
+            },
+            &graph,
+            &profile("RELATIONAL"),
+            &facts(),
+            &NoZones,
+        ).unwrap();
+        assert_eq!(
+            validation.query.is_some(),
+            accepted,
+            "{clock}: {:?}",
+            validation.diagnostics
+        );
+        if !accepted {
+            assert!(
+                validation
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "PQL_TIME_WINDOW_ON_NOT_A_CANDIDATE")
+            );
+        }
+    }
+    let mut graph = schema(2, false);
+    graph.tables[0]
+        .columns
+        .push(column("age", Dtype::Int, Stype::Numerical));
+    let validation = resolve(
+        Question {
+            window_on: Some("events".into()),
+            ..Question::text(
+                "PREDICT users.age FOR EACH users.user_id WHERE COUNT(events.*, -INF, 0, days) > 0",
+            )
+        },
+        &graph,
+        &profile("RELATIONAL"),
+        &facts(),
+        &NoZones,
+    )
+    .unwrap();
+    assert!(validation.query.is_none());
+    assert!(
+        validation
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "PQL_JOIN_AMBIGUOUS_FOREIGN_KEY")
+    );
+}
+
+#[test]
+fn a_static_target_refuses_an_inapplicable_window_clock() {
+    let graph = named_schema("schema-3");
+    for clock in ["people", "misspelled"] {
+        let validation = resolve(
+            Question {
+                window_on: Some(clock.into()),
+                ..Question::text("PREDICT people.churn FOR EACH people.person_id")
+            },
+            &graph,
+            &profile("RELATIONAL"),
+            &facts(),
+            &NoZones,
+        )
+        .unwrap();
+        assert!(
+            validation.query.is_none(),
+            "{clock}: clock was silently ignored"
+        );
+        assert!(
+            validation
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "PQL_TIME_WINDOW_ON_NOT_A_CANDIDATE")
+        );
+    }
+}
+
+#[test]
+fn an_unsupported_clock_shape_is_distinct_from_a_missing_clock() {
+    let graph = named_schema("schema-1");
+    for aggregation in ["SUM", "AVG", "COUNT"] {
+        let validation = resolve(
+            Question {
+                via: vec!["orders.product_id".into()],
+                window_on: Some("orders".into()),
+                ..Question::text(format!(
+                    "PREDICT {aggregation}(products.price, 0, 30, days) FOR EACH users.user_id"
+                ))
+            },
+            &graph,
+            &profile("RELATIONAL"),
+            &facts(),
+            &NoZones,
+        )
+        .unwrap();
+        assert!(validation.query.is_none());
+        let diagnostic = validation
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "PQL_TIME_AGGREGATION_UNSUPPORTED")
+            .unwrap_or_else(|| panic!("{:?}", validation.diagnostics));
+        assert!(
+            diagnostic.message.contains("COUNT(products.*)"),
+            "{}",
+            diagnostic.message
+        );
+    }
 }
 
 #[test]

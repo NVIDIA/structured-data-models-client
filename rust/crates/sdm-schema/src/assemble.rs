@@ -388,10 +388,10 @@ fn assemble_described(
         for link in declared.iter().filter(|link| fold::is_composite(link)) {
             keep(&described, link, &mut composite, &mut warnings);
         }
-        // And those found by name, which the caller's relationships cannot
-        // state either, so giving them removes none (`composite-key-fixes.md`,
-        // rule 6), as `Schema(tables, relationships)` keeps them.
-        if infer_by_name {
+        // A nonempty scalar relationship list retains the existing compound
+        // name-inference behavior. An explicit empty list requests no inferred
+        // links; authoritative catalog declarations above remain intact.
+        if infer_by_name && !given.is_empty() {
             for link in fold::links_by_name(&described) {
                 let (foreign, referenced) = fold::ends(&link);
                 let held_already = composite.iter().any(|kept| {

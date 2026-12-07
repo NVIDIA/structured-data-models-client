@@ -325,7 +325,20 @@ A `scan` or `sample_entities` carries the conditions its rows must meet; all of 
 
 **Keys and times, where declared.** Where the client answers a request in memory from a scan, the scan carries `KeyIn` (the row's key is one of a key set's) only to a source declaring `In`, and `TimeRange` only to one declaring `Compare`.
 A source declaring neither is scanned whole, as before, and the client keeps the rows it needs itself.
-A key set, a `KeyIn`'s or a `neighbors` or `lookup`'s seeds, can be read as often as a source needs: each read of its `reader` (Java: each call of `reader()`) is a new stream of every row, from the first, independent of any other.
+A key set, a `KeyIn`'s or a `neighbors` or `lookup`'s seeds, can be read as often as a source needs: each read of its Python `reader` or call to Java `openReader()` is a new stream of every row, from the first, independent of any other.
+
+Java `reader()` keeps the same cursor as in 2.0.0, so existing batch loops continue to
+advance and terminate. Use `openReader()` when reading the keys again or holding multiple
+independent readers:
+
+```java
+try (var reader = keys.openReader()) {
+  while (reader.loadNextBatch()) {
+    var batch = reader.getVectorSchemaRoot();
+    // Read this batch before advancing the same reader.
+  }
+}
+```
 
 **Applied where declared.** Value filters reach a source only where it declares their kind in `Capabilities.filters`: comparisons (`Compare`), `In`, `IsNull`, `OR` (`AnyOf`), `AND` (`AllOf`), and the window check `HasRows`.
 A `HasRows` holds for a row whose `column` is the `key` of at least `at_least` rows of its `table` meeting its `filters`.

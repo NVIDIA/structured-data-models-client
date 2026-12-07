@@ -764,15 +764,9 @@ class Schema:
         # question does not read them again. Set by the first read.
         self._engine_tables: Any = None
         self._conversion_notes: tuple[str, ...] = ()
-        # A link between keys of several columns is no relationship, so a
-        # schema built from tables and relationships finds such links again
-        # by the columns' names, as the core infers them, with no I/O
-        # (``composite-keys.md``, point 6).
-        if any(
-            len(_as_key_tuple(table.primary_key)) > 1
-            for table in self._tables.values()
-        ):
-            self._inference['composite_links'] = _composite_links_by_name(self)
+        # This constructor takes declared relationships, including an empty
+        # list. Only from_data/from_source infer links; snapshot/copy preserve
+        # the compound links already held by a schema.
 
     def materialize_examples(
         self,
@@ -1909,16 +1903,6 @@ def links_of(schema: Schema) -> list[list[dict[str, str]]]:
 def _columns_text(columns: Iterable[str]) -> str:
     r"""A key of several columns as a person reads it: ``(a, b)``."""
     return '(' + ', '.join(columns) + ')'
-
-
-def _composite_links_by_name(schema: Schema) -> list[list[dict[str, str]]]:
-    r"""The links between keys of several columns ``schema``'s tables make
-    by their columns' names, as the core infers them."""
-    from sdm_client._rust.direct import _call
-    from sdm_client._rust.spec import held_schema
-
-    links: Any = _call('composite_links_by_name', held_schema(schema))
-    return [[dict(end) for end in link] for link in links]
 
 
 def composite_links_of(schema: Schema) -> list[list[dict[str, str]]]:

@@ -931,7 +931,7 @@ fn materialize(
         task,
         entity_table: table.name.clone(),
         schema: Some(input.schema.clone()),
-        query: Some(input.query.clone()),
+        query: Some(input.query.text.clone()),
         context_identity: None,
         inference: DirectInference::default(),
         task_options: DirectInference::default(),

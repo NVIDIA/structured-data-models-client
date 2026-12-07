@@ -380,9 +380,19 @@ def test_window_on_picks_the_product_creation_date(
 
     def expected(customer: int, anchor: pd.Timestamp) -> int:
         mine = rows[
-            (rows.customer_id == customer) & in_window(rows.created_at, anchor)
+            (rows.customer_id == customer)
+            & in_window(rows.created_at, anchor)
+            & (rows.order_date <= anchor + 30 * DAY)
         ]
         return mine.product_id.nunique()
+
+    # Customer 9's product 1 was created December 12, but its connecting
+    # order is December 25, past the November 24 window's December 24 end.
+    witness = rows[(rows.customer_id == 9) & (rows.product_id == 1)]
+    assert not witness.empty
+    assert not witness.empty
+    assert witness.created_at.eq(pd.Timestamp('2024-12-12')).all()
+    assert witness.order_date.gt(pd.Timestamp('2024-12-24')).all()
 
     check(
         labels(PRODUCTS, source, tmp_path, data=data, window_on='products'),

@@ -1061,7 +1061,7 @@ def test_the_link_is_printed_by_its_real_columns_and_never_listed(
     ids=[f'rebuilt-{s}-{d}' for s, d in ROUTES]
     + ['copied-frames-user', 'pickled-frames-user'],
 )
-def test_a_rebuilt_copied_or_pickled_schema_keeps_the_labels(
+def test_rebuilding_uses_explicit_links_while_copying_preserves_them(
     route: tuple[str, str], keep: str, tmp_path: Path
 ) -> None:
     world = part_world('text')
@@ -1075,6 +1075,16 @@ def test_a_rebuilt_copied_or_pickled_schema_keeps_the_labels(
             'copied': lambda: copy.deepcopy(schema),
             'pickled': lambda: pickle.loads(pickle.dumps(schema)),
         }[keep]()
+        if keep == 'rebuilt':
+            assert list(kept.relationships) == list(schema.relationships)
+            assert 'children (a, b, c)' not in kept.link_report().to_text()
+            answer = ask(replace(got, schema=kept), COUNTS)
+            assert answer.error is not None
+            assert answer.error.code == 'INVALID_REQUEST'
+            assert 'No configured relationship path connects' in str(
+                answer.error
+            )
+            return
         assert_counts_per_group(replace(got, schema=kept), world)
 
 

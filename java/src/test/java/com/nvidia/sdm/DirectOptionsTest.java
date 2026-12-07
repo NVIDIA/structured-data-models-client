@@ -11,9 +11,33 @@ import java.util.Map;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.table.Table;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 /** Public option journeys through Arrow, Rust validation and HTTP payloads. */
 class DirectOptionsTest {
+  @ParameterizedTest
+  @CsvSource({"false,false,window", "false,true,window", "true,false,window", "true,true,window",
+      "false,false,via", "false,true,via", "true,false,via", "true,true,via"})
+  void tabularMaterializationValidatesSelectors(boolean supplied, boolean explicitModel, String selector) {
+    try (RootAllocator allocator = new RootAllocator(); Table all = TabularTest.table(allocator, true, 1, 2, 3, 4);
+        Table scoring = TabularTest.table(allocator, false, 5)) {
+      Schema schema = Schema.fromData(Map.of("data", all));
+      PredictiveQuery plain = PredictiveQuery.parse("PREDICT data.y FOR EACH data.id");
+      PredictiveQuery query = selector.equals("window") ? plain.windowOn("typo") : plain.via(List.of("data.id"));
+      var builder = MaterializeOptions.builder();
+      if (!supplied) builder.indices(4L);
+      if (explicitModel) builder.model(SdmClient.KUMO_TABULAR);
+      MaterializeOptions options = builder.build();
+      var error = assertThrows(StructuredDataException.class, () -> {
+        if (supplied) query.materialize(schema, scoring, options);
+        else query.materialize(schema, options);
+      });
+      assertEquals("INVALID_REQUEST", error.code());
+      assertTrue(error.getMessage().contains("PQL is not valid"), error.getMessage());
+    }
+  }
+
   @Test void directSchemaAndOptionsAreOwnedAndInferenceTravelsOnPredictAndScore() throws Exception {
     Request request;
     Map<String, Object> nested = new LinkedHashMap<>();

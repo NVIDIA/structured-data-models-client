@@ -45,6 +45,19 @@ public final class Request {
   private byte[] predictData;
   private Map<String, Object> direct;
   private com.nvidia.sdm.internal.MaterializedRequest materialized;
+  private List<String> via = List.of();
+  private String windowOn;
+
+  Request withQueryOptions(PredictiveQuery asked) {
+    via = asked.via();
+    windowOn = asked.windowOn();
+    return this;
+  }
+
+  private PredictiveQuery question(String text) {
+    PredictiveQuery asked = PredictiveQuery.parse(text).via(via);
+    return windowOn == null ? asked : asked.windowOn(windowOn);
+  }
 
   /** A Tabular request from Arrow tables. The constructor takes an owned snapshot. */
   public Request(org.apache.arrow.vector.table.Table context,
@@ -139,6 +152,8 @@ public final class Request {
     saved.put("schema", schema.saved(writer));
     if(facts instanceof Results.ExampleFacts e) saved.put("example_facts", Map.of("entity_table",e.entityTable(),"kind",e.problemType(),"windowed",e.windowed(),"num_forecasts",e.numForecasts()));
     saved.put("query", query); saved.put("inference", inference); saved.put("task_options", taskOptions);
+    if (!via.isEmpty()) saved.put("query_via", via);
+    if (windowOn != null) saved.put("query_window_on", windowOn);
     if (direct()) {
       saved.put("kind", "direct_request"); saved.put("input", direct);
       saved.put("context", writer.blob(contextData)); saved.put("predict", writer.blob(predictData));
@@ -162,6 +177,10 @@ public final class Request {
     }
     Schema schema = Schema.restored(saved.get("schema"), reader);
     String query = Snapshots.text(saved.get("query"));
+    List<String> via = saved.containsKey("query_via") ? Snapshots.texts(saved.get("query_via")) : List.of();
+    String windowOn = saved.containsKey("query_window_on") ? Snapshots.text(saved.get("query_window_on")) : null;
+    PredictiveQuery asked = query.isEmpty() ? null : PredictiveQuery.parse(query).via(via);
+    if (asked != null && windowOn != null) asked = asked.windowOn(windowOn);
     Map<String, Object> inference = com.nvidia.sdm.internal.DirectOptions.snapshot(Snapshots.object(saved.get("inference")));
     Map<String, Object> taskOptions = com.nvidia.sdm.internal.DirectOptions.snapshot(Snapshots.object(saved.get("task_options")));
     Request request;
@@ -203,7 +222,7 @@ public final class Request {
       Map<String, Object> operation = Map.of("op", "validate_query", "query", 1, "schema", 2,
           "profile", Map.of("name", "RELATIONAL"));
       try (Host.Finished finished = Host.run(operation,
-          Map.of(1, Host.attachment(query), 2, Host.attachment(schema.toHeld())))) {
+          Map.of(1, Host.attachment(asked == null ? query : asked.question()), 2, Host.attachment(schema.toHeld())))) {
         Results.Validated result = (Results.Validated) Results.expect(finished.result(), "validate_query");
         if (!result.accepted() || result.query() == null) throw Snapshots.invalid("snapshot query is not accepted", null);
         request = new Request(schema, com.nvidia.sdm.internal.MaterializedRequest.restored(state, attachments),
@@ -219,6 +238,7 @@ public final class Request {
     }
     request.inference = inference;
     request.taskOptions = taskOptions;
+    if (asked != null) request.withQueryOptions(asked);
     reader.complete();
     return request;
   }
@@ -346,14 +366,16 @@ public final class Request {
     List<Request> result = new ArrayList<>();
     for (com.nvidia.sdm.internal.MaterializedRequest part : materialized.questions()) {
       String text = part.query();
+      PredictiveQuery asked = question(text);
       Map<String, Object> operation = Map.of("op", "validate_query", "query", 1, "schema", 2,
           "profile", Map.of("name", "RELATIONAL"));
       try (Host.Finished finished = Host.run(operation,
-          Map.of(1, Host.attachment(text), 2, Host.attachment(schema.toHeld())))) {
+          Map.of(1, Host.attachment(asked.question()), 2, Host.attachment(schema.toHeld())))) {
         Results.Validated validated = (Results.Validated) Results.expect(finished.result(), "validate_query");
         if (!validated.accepted() || validated.query() == null)
           throw new StructuredDataException("core produced an invalid request part", "INTERNAL_ERROR", Map.of(), null);
         result.add(new Request(schema, part, text, validated.query(), inferenceAsked)
+            .withQueryOptions(asked)
             .withSanitizationReport(sanitizationReport)
             .withContextReport(contextReport));
       }
