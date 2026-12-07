@@ -112,15 +112,14 @@ fn chosen(asker: &Asker, asked: &mut Asked, plan: &mut Plan, reach: &[u64]) -> V
                 reference.path = decision.chosen.clone();
             }
         }
-        let mut windows = Vec::new();
-        asked.target.windowed_mut(&mut windows);
-        for shape in &mut asked.choosing {
-            shape.windowed_mut(&mut windows);
-        }
-        for windowed in windows {
+        let mut choose = |windowed: &mut Windowed| {
             if windowed.key() == decision.validated {
                 windowed.path = decision.chosen.clone();
             }
+        };
+        asked.target.visit_windows_mut(&mut choose);
+        for shape in &mut asked.choosing {
+            shape.visit_windows_mut(&mut choose);
         }
         if decision.after_labels {
             shared.push(SharedWarning {

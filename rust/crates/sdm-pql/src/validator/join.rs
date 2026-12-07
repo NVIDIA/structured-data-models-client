@@ -196,6 +196,17 @@ impl<'a> JoinValidator<'a> {
             _ => None,
         };
         let formula = formula(condition);
+        if let Some((outer, inner)) = ambiguous_chain(&formula, &key, self.routes, home) {
+            return ValidationResponse::error(ValidationError::new(
+                "Ambiguous related-row filter",
+                format!(
+                    "{}: Conditions on '{outer}' and '{inner}' do not specify whether they must match within the same '{outer}' row. Use nested COUNT for the same-row condition, or separate explicit COUNT expressions for independent matches.",
+                    loc_start(condition)
+                ),
+                codes::JOIN_EVENT_COLUMN_IN_ENTITY_FILTER,
+                span(condition),
+            ));
+        }
         if let Some(table) = exists::repeated(&formula, &key).into_iter().next() {
             return repeated_table(condition, &formula, &table, home, &|leaf| {
                 key(leaf).as_ref() == Some(&table)
@@ -526,6 +537,26 @@ impl<'a> JoinValidator<'a> {
                 let target_table = ast::column_name(&target)
                     .map(|c| c.table_name)
                     .unwrap_or_default();
+                if context == Context::Aggregation
+                    && contains_aggregation(&condition)
+                    && self
+                        .schema
+                        .table(&target_table)
+                        .is_none_or(|t| t.pkey.is_none())
+                {
+                    return Ok((
+                        node.clone(),
+                        ValidationResponse::error(ValidationError::new(
+                            "Nested count needs row identity",
+                            format!(
+                                "{}: Nested COUNT needs a primary key on '{target_table}' to match each row to its own related rows. Configure that table's primary key before asking this query.",
+                                loc_start(node)
+                            ),
+                            codes::JOIN_AMBIGUOUS_TARGET_VALUE,
+                            span(node),
+                        )),
+                    ));
+                }
                 let (new_target, target_response) =
                     self.infer_joins(&target, source_table, context)?;
                 if !ast::is_column(&new_target) {
@@ -588,6 +619,57 @@ fn missing(node: &NodeRef, explanation: &str) -> ValidationResponse {
         codes::JOIN_MISSING_FOREIGN_KEY,
         span(node),
     ))
+}
+
+/// Implicit comparisons along one event chain do not bind to one shared row.
+fn ambiguous_chain(
+    formula: &Formula<NodeRef>,
+    key: &dyn Fn(&NodeRef) -> Option<String>,
+    routes: &dyn Routes,
+    home: &str,
+) -> Option<(String, String)> {
+    fn tables(
+        formula: &Formula<NodeRef>,
+        key: &dyn Fn(&NodeRef) -> Option<String>,
+        out: &mut BTreeSet<String>,
+    ) {
+        match formula {
+            Formula::Leaf(node) => {
+                out.extend(key(node));
+            }
+            Formula::Not(inner) => tables(inner, key, out),
+            Formula::Both(_, left, right) => {
+                tables(left, key, out);
+                tables(right, key, out);
+            }
+        }
+    }
+    match formula {
+        Formula::Leaf(_) => None,
+        Formula::Not(inner) => ambiguous_chain(inner, key, routes, home),
+        Formula::Both(op, left, right) => {
+            if *op == exists::Op::And {
+                let mut a = BTreeSet::new();
+                let mut b = BTreeSet::new();
+                tables(left, key, &mut a);
+                tables(right, key, &mut b);
+                for left in &a {
+                    for right in &b {
+                        if left != right {
+                            if routes.up_path(right, home).contains(left) {
+                                return Some((left.clone(), right.clone()));
+                            }
+                            if routes.up_path(left, home).contains(right) {
+                                return Some((right.clone(), left.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            ambiguous_chain(left, key, routes, home)
+                .or_else(|| ambiguous_chain(right, key, routes, home))
+        }
+    }
 }
 
 /// Whether the subtree holds an aggregation.

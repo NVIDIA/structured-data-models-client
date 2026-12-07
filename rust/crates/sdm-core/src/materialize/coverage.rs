@@ -43,15 +43,23 @@ struct Required {
 }
 
 fn required(asked: &Asked) -> Vec<Required> {
-    asked
-        .every_windowed()
-        .into_iter()
-        .map(|w| Required {
-            table: w.table.clone(),
-            start: w.start,
-            end: w.end,
-        })
-        .collect()
+    fn append(windows: &[&Windowed], out: &mut Vec<Required>) {
+        for w in windows {
+            out.push(Required {
+                table: w.table.clone(),
+                start: w.start,
+                end: w.end,
+            });
+            if let Some(filter) = &w.filter {
+                let mut inner = Vec::new();
+                filter.windowed(&mut inner);
+                append(&inner, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    append(&asked.every_windowed(), &mut out);
+    out
 }
 
 impl Coverage {

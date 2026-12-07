@@ -337,7 +337,7 @@ pub const UNSUPPORTED: &[Unsupported] = &[
         R::NestedAggregation,
         Pql("PQL_MODEL_NO_NESTED_AGGREGATION"),
         Validator,
-        "an aggregation inside an aggregation",
+        "nested aggregations other than COUNT inside COUNT in an entity filter",
         Planned(8),
     )
     .instead("Ask the inner aggregation as its own query."),

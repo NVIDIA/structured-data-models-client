@@ -66,6 +66,7 @@ pub(crate) mod frames;
 mod identity;
 pub(crate) mod label_query;
 mod lookups;
+mod nested;
 mod path;
 mod pushdown;
 mod reach;
@@ -429,22 +430,25 @@ enum Shape {
 }
 
 impl Shape {
-    /// The target's windowed aggregations, in the order the reference's
-    /// sampler meets them (`_add_time_offset`, depth first, left to
-    /// right); a query with one is temporal (`QueryType.TEMPORAL`), one
-    /// without static. A filter holds none.
-    fn windowed_mut<'a>(&'a mut self, into: &mut Vec<&'a mut Windowed>) {
+    /// Visit every path, including paths inside nested filters.
+    fn visit_windows_mut(&mut self, visit: &mut impl FnMut(&mut Windowed)) {
         match self {
             Shape::Column(_) => {}
-            Shape::Aggregated(windowed) | Shape::Links(windowed) => into.push(windowed),
-            Shape::Condition { target, .. } | Shape::Not(target) => target.windowed_mut(into),
+            Shape::Aggregated(windowed) | Shape::Links(windowed) => {
+                visit(windowed);
+                if let Some(filter) = &mut windowed.filter {
+                    filter.visit_windows_mut(visit);
+                }
+            }
+            Shape::Condition { target, .. } | Shape::Not(target) => target.visit_windows_mut(visit),
             Shape::Both { left, right, .. } => {
-                left.windowed_mut(into);
-                right.windowed_mut(into);
+                left.visit_windows_mut(visit);
+                right.visit_windows_mut(visit);
             }
         }
     }
 
+    /// Windows in this row scope; nested filters are read in their own scope.
     fn windowed<'a>(&'a self, into: &mut Vec<&'a Windowed>) {
         match self {
             Shape::Column(_) => {}
@@ -1241,7 +1245,10 @@ fn filter_scoped(
 ) -> Result<Shape, CoreError> {
     use exists::Scoped;
     Ok(match scoped {
-        Scoped::Leaf(node) => condition_shape(node, &|node| operand(node, home, plan))?,
+        Scoped::Leaf(node) => condition_shape(node, &|node| match &node.kind {
+            NodeKind::Aggregation { .. } | NodeKind::Join { .. } => shape(node, home, plan),
+            _ => operand(node, home, plan),
+        })?,
         Scoped::Some(reference, met) => {
             let table = &plan
                 .references
@@ -4352,6 +4359,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // For each route through a shared parent, how many of the entities the
     // last draw labelled reach no parent.
     let mut unreached_entities: BTreeMap<PathKey, usize> = BTreeMap::new();
+    let nested_unreached = NestedUnreached::default();
     // A static target read along a reference is its table's column.
     let two_whole = match (&frames, &asked.target) {
         (Some(frame), Shape::Column(column)) if asked.task == Task::Regression => {
@@ -5039,6 +5047,10 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
         // rows read for them.
         let entity_rows: Vec<usize> = examples.index.iter().map(|&i| kept[i]).collect();
         let labelling = Labelling {
+            graph: &graph,
+            plan: &plan,
+            nested_unreached: Some(&nested_unreached),
+            nested_unreached_reserved: 0,
             asker,
             times: &read_times,
             sampled: &sampled,
@@ -5046,7 +5058,9 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             entity_key: &entity_key,
             examples: &examples,
         };
-        let fetched = labelling.read(&labelled_fetches, &asked).await?;
+        let fetched = labelling
+            .read(&labelled_fetches, &asked.every_windowed())
+            .await?;
         for (key, rows) in &fetched {
             if key.1.iter().any(|up| !up) {
                 let unreached: Vec<usize> =
@@ -5140,9 +5154,17 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // Each route through a shared parent said, with how many of the
     // entities labelled reach no parent.
     for pending in shared_warnings {
-        let unreached = unreached_entities.get(&pending.route).copied().unwrap_or(0);
+        let unreached = nested_unreached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys
+            .get(&pending.route)
+            .map(BTreeSet::len)
+            .or_else(|| unreached_entities.get(&pending.route).copied())
+            .unwrap_or(0);
         asker.warn(pending.said(unreached));
     }
+    drop(nested_unreached);
     let gathered = labelled_rows.len().min(context_examples);
     if gathered == 0 && (answering > 0 || context_indices.is_some()) {
         return Err(
@@ -6591,6 +6613,12 @@ fn fetches<'g>(
         for test in &windowed.exists {
             columns.remove(&test.name);
         }
+        if nested::has_counts(windowed) {
+            let table = graph
+                .table(&windowed.table)
+                .ok_or_else(|| internal("nested home absent"))?;
+            columns.insert(graph_key(table)?);
+        }
         // A column of another table is read along its reference's path,
         // from the column of the aggregated table the path starts from,
         // which the aggregated table's read holds. Each aggregation's in
@@ -6713,10 +6741,23 @@ fn earliest(first: Option<Offset>, second: Option<Offset>) -> Option<Offset> {
     Some(pooled(first?, second?, true))
 }
 
+#[derive(Default)]
+struct NestedMissing {
+    keys: BTreeMap<PathKey, BTreeSet<keys::Key>>,
+    bytes: u64,
+}
+
+type NestedUnreached = Mutex<NestedMissing>;
+
 /// What a run's labels are read from: the entity rows sampled and, for
 /// each table the target aggregates, its rows each example's windows hold
 /// (`_sample_query_data`).
 struct Labelling<'a> {
+    graph: &'a Graph,
+    plan: &'a Plan,
+    nested_unreached: Option<&'a NestedUnreached>,
+    /// Diagnostic bytes already reserved by this scope's asker.
+    nested_unreached_reserved: u64,
     asker: &'a Asker,
     times: &'a Times,
     /// The entity sample, and each example's row of it.
@@ -6810,16 +6851,18 @@ impl Labelling<'_> {
     async fn read(
         &self,
         fetches: &[Fetch<'_>],
-        asked: &Asked,
+        wanted: &[&Windowed],
     ) -> Result<BTreeMap<PathKey, Folded>, CoreError> {
         let keys = take(self.entity_key, &self.examples.index)?;
         let anchors = &self.examples.anchors;
-        let mut wanted = Vec::new();
-        for shape in std::iter::once(&asked.target).chain(&asked.choosing) {
-            shape.windowed(&mut wanted);
-        }
         let mut folded = BTreeMap::new();
         for fetch in fetches {
+            let (asker, reserved) = nested::diagnostics(self, &fetch.table.name)?;
+            let scoped = Labelling {
+                asker: &asker,
+                nested_unreached_reserved: reserved,
+                ..*self
+            };
             let starts = shifted_start(anchors, fetch.start, "anchor_time")?;
             let ends = shifted(anchors, fetch.end, "anchor_time")?;
             let mut mine: Vec<&Windowed> = wanted
@@ -6829,7 +6872,7 @@ impl Labelling<'_> {
                 .collect();
             // The exact aggregations the source sums itself, where it reads
             // the route in one statement; the rest read as rows and folded.
-            let (summed, broken) = self.path_totals(fetch, &mine, &keys).await?;
+            let (summed, broken) = scoped.path_totals(fetch, &mine, &keys).await?;
             mine.retain(|w| !summed.contains_key(&format!("{w:?}")));
             if let (true, Some(unreached)) = (mine.is_empty(), broken) {
                 folded.insert(
@@ -6843,12 +6886,19 @@ impl Labelling<'_> {
                 );
                 continue;
             }
-            let seeded = seeded(self.asker, self.times, fetch, &keys).await?;
+            let seeded = seeded(scoped.asker, self.times, fetch, &keys).await?;
             let mut pending = vec![(0..seeded.walked.groups).collect::<Vec<usize>>()];
             let mut whole: Option<Folded> = None;
             while let Some(chosen) = pending.pop() {
+                // A prior chunk can have recorded more missing keys.
+                let (asker, reserved) = nested::diagnostics(self, &fetch.table.name)?;
+                let scoped = Labelling {
+                    asker: &asker,
+                    nested_unreached_reserved: reserved,
+                    ..*self
+                };
                 let read = chunk_rows(
-                    self.asker,
+                    scoped.asker,
                     self.times,
                     fetch,
                     &seeded,
@@ -6859,14 +6909,14 @@ impl Labelling<'_> {
                 .await?;
                 let Some(rows) = read else {
                     if chosen.len() < 2 {
-                        return Err(too_large(self.asker, fetch));
+                        return Err(too_large(scoped.asker, fetch));
                     }
                     let (first, second) = chosen.split_at(chosen.len() / 2);
                     pending.push(second.to_vec());
                     pending.push(first.to_vec());
                     continue;
                 };
-                let part = self.fold(&mine, &rows)?;
+                let part = scoped.fold(&mine, &rows).await?;
                 match &mut whole {
                     None => whole = Some(part),
                     Some(whole) => whole.merge(part, &rows.groups),
@@ -6926,7 +6976,7 @@ impl Labelling<'_> {
 
     /// Each of `wanted`, aggregations of one fetch's rows and its link
     /// target, over `fetched`.
-    fn fold(&self, wanted: &[&Windowed], fetched: &Fetched) -> Result<Folded, CoreError> {
+    async fn fold(&self, wanted: &[&Windowed], fetched: &Fetched) -> Result<Folded, CoreError> {
         let mut aggregated = BTreeMap::new();
         let mut picked = BTreeMap::new();
         let mut links = None;
@@ -6959,13 +7009,17 @@ impl Labelling<'_> {
                     }
                     aggregated.insert(
                         format!("{windowed:?}"),
-                        aggregate(
-                            windowed,
-                            fetched,
-                            &self.examples.anchors,
-                            self.examples.index.len(),
-                            "anchor_time",
-                        )?,
+                        if nested::has_counts(windowed) {
+                            nested::aggregate(self, windowed, fetched).await?
+                        } else {
+                            aggregate(
+                                windowed,
+                                fetched,
+                                &self.examples.anchors,
+                                self.examples.index.len(),
+                                "anchor_time",
+                            )?
+                        },
                     );
                 }
                 None => links = Some(link_labels(windowed, fetched, &self.examples.anchors)?),
@@ -7769,9 +7823,21 @@ async fn windowed_rows(
     ends: Vec<i64>,
 ) -> Result<Option<Read>, CoreError> {
     if let Some(frames) = &times.frames {
-        return frames
-            .fetch(fetch, &keys, starts.as_deref(), &ends)
-            .map(Some);
+        let read = frames.fetch(fetch, &keys, starts.as_deref(), &ends)?;
+        // Ordinary frame reads retain their existing behavior. A nested
+        // read shares memory with live outer rows, just as a source read
+        // below does, and must fit its remaining allowance before folding.
+        if asker.has_retained_memory()
+            && let Some(memory) = asker.memory()
+        {
+            let held = crate::memory::batch_bytes(&read.rows)?
+                .saturating_mul(HELD_COPIES)
+                .saturating_add((read.rows.num_rows() as u64).saturating_mul(HELD_PER_ROW));
+            if held > memory.available {
+                return Ok(None);
+            }
+        }
+        return Ok(Some(read));
     }
     let seeds_asked = keys.len();
     let table = fetch.table;

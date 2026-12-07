@@ -206,6 +206,10 @@ pub struct Asker {
     shared: Arc<Mutex<Shared>>,
     /// The run's data access, for an operation that names a provider.
     data: Option<DataAccess>,
+    /// Memory retained by callers while this scope reads more rows.
+    /// Clone-local so a recursive read cannot spend its parent's allowance
+    /// again, and dropping it restores the parent's unchanged allowance.
+    retained_memory: u64,
 }
 
 impl Asker {
@@ -530,7 +534,7 @@ impl Asker {
                 let plans = self.bind(data, &request, plan)?;
                 return Ok(self.ask_bound(plans));
             }
-            Route::Fallback(limits) => limits,
+            Route::Fallback(limits) => self.remaining_limits(limits),
         };
         // The in-memory fallback: the request is never the host's;
         // its seeds, attached for the host, come back to the core.
@@ -661,13 +665,27 @@ impl Asker {
     /// Limits also apply to source reads used to derive an in-memory clock.
     pub(crate) fn fallback_limits(&self) -> Result<sdm_contract::data::FallbackLimits, CoreError> {
         let memory = lock(&self.shared).memory;
-        Ok(self
+        let limits = self
             .capabilities()?
             .fallback
             .unwrap_or(sdm_contract::data::FallbackLimits {
                 max_rows: u64::MAX,
                 max_bytes: memory.map_or(u64::MAX, |memory| memory.available),
-            }))
+            });
+        Ok(self.remaining_limits(limits))
+    }
+
+    fn remaining_limits(
+        &self,
+        mut limits: sdm_contract::data::FallbackLimits,
+    ) -> sdm_contract::data::FallbackLimits {
+        if self.retained_memory != 0 {
+            limits.max_bytes = limits.max_bytes.saturating_sub(self.retained_memory);
+            if let Some(memory) = self.memory() {
+                limits.max_bytes = limits.max_bytes.min(memory.available);
+            }
+        }
+        limits
     }
 
     /// [`Asker::fetch`], the answer held to `budget` as each page arrives.
@@ -919,7 +937,23 @@ impl Asker {
     /// The memory the host's process may still take, as the host read it
     /// when the run started; none where it cannot tell.
     pub fn memory(&self) -> Option<sdm_contract::facts::MemoryFact> {
-        lock(&self.shared).memory
+        lock(&self.shared).memory.map(|mut memory| {
+            memory.available = memory.available.saturating_sub(self.retained_memory);
+            memory
+        })
+    }
+
+    /// A child scope whose reads share the allowance with `bytes` its
+    /// caller keeps alive. Descendants inherit all prior reservations.
+    pub(crate) fn with_retained_memory(&self, bytes: u64) -> Self {
+        let mut child = self.clone();
+        child.retained_memory = child.retained_memory.saturating_add(bytes);
+        child
+    }
+
+    /// Whether a recursive caller is keeping rows alive during this read.
+    pub(crate) fn has_retained_memory(&self) -> bool {
+        self.retained_memory != 0
     }
 
     /// Gives a warning, after every warning given before it.
@@ -1372,6 +1406,7 @@ impl Run {
         let body = make(Asker {
             shared: Arc::clone(&shared),
             data,
+            retained_memory: 0,
         });
         Self {
             state: State::Ready,
@@ -1763,6 +1798,39 @@ mod tests {
             tables: vec![],
             part: DescribePart::Tables,
         }
+    }
+
+    #[test]
+    fn retained_memory_is_inherited_without_changing_the_parent_scope() {
+        use sdm_contract::facts::{MemoryFact, MemoryReading};
+        let mut run = Run::new(|asker| async move {
+            let child = asker.with_retained_memory(300);
+            let grandchild = child.with_retained_memory(500);
+            assert_eq!(asker.memory().unwrap().available, 1000);
+            assert_eq!(child.memory().unwrap().available, 700);
+            assert_eq!(grandchild.memory().unwrap().available, 200);
+            assert_eq!(grandchild.clone().memory().unwrap().available, 200);
+            assert_eq!(
+                grandchild
+                    .with_retained_memory(u64::MAX)
+                    .memory()
+                    .unwrap()
+                    .available,
+                0
+            );
+            Ok(sdm_contract::ops::OperationResult::ValidateQuery(
+                sdm_contract::ops::QueryValidation {
+                    accepted: true,
+                    diagnostics: vec![],
+                    query: None,
+                },
+            ))
+        })
+        .held_to(Some(MemoryFact {
+            available: 1000,
+            read_from: MemoryReading::Cgroup,
+        }));
+        assert!(matches!(run.next().unwrap(), Step::Done { .. }));
     }
 
     #[test]

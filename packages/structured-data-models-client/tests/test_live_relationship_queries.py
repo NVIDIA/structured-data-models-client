@@ -10,7 +10,12 @@ import pandas as pd
 import pytest
 from customer_journeys import ANCHOR, PREDICT_AT, materialized
 from customer_journeys import described as purchases_schema
+from test_chain_aggregation_integrity import described as category_schema
+from test_chain_aggregation_integrity import materialized as category_request
+from test_chain_aggregation_integrity import tables as category_tables
 from test_linked_dates import described
+from test_nested_count_filters import QUERY as NESTED
+from test_nested_count_filters import shop
 from test_nullable_integer_ids import BIG, tables
 from test_nullable_integer_ids import QUERY as SALES
 from test_parallel_link_choice import QUERY as DATES
@@ -28,12 +33,54 @@ pytestmark = [
 
 @pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
 @pytest.mark.parametrize(
-    'scenario', ['related-answer', 'large-id', 'OrderDateKey', 'ShipDateKey']
+    'scenario',
+    [
+        'related-answer',
+        'large-id',
+        'OrderDateKey',
+        'ShipDateKey',
+        'category-total',
+        'open-filter',
+        'nested-filter',
+    ],
 )
 def test_relationship_request_returns_each_scored_id(
     source, scenario, tmp_path
 ):
-    if scenario == 'large-id':
+    if scenario == 'category-total':
+        asked = [10, 20]
+        with category_schema(source, category_tables(), tmp_path) as schema:
+            request = category_request(schema, [1, 1])
+    elif scenario in ('open-filter', 'nested-filter'):
+        data, options = shop()
+        asked = [1, 2]
+        text = (
+            NESTED
+            if scenario == 'nested-filter'
+            else (
+                'PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Customers.CustomerKey '
+                "WHERE COUNT(Orders.* WHERE Orders.Status = 'paid', -INF, 0) > 0"
+            )
+        )
+        with described(source, data, options, tmp_path) as schema:
+            request = PredictiveQuery(text, schema).materialize(
+                indices=asked,
+                model=KumoRelational(),
+                anchor_time=PREDICT_AT,
+                context_anchor_time=ANCHOR,
+                num_context_samples=24,
+            )
+        context = request.context.instance_table
+        expected = (
+            {1: 26.0, 2: 39.0}
+            if scenario == 'nested-filter'
+            else {0: 13.0, 1: 26.0, 2: 39.0, 3: 52.0}
+        )
+        assert (
+            context.set_index('__kumo_entity_ref_0').TARGET.to_dict()
+            == expected
+        )
+    elif scenario == 'large-id':
         asked = [BIG + 1, BIG]
         with purchases_schema(source, tables(BIG), tmp_path) as schema:
             request = materialized(SALES, schema, asked)

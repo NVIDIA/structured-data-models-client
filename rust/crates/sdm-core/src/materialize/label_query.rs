@@ -584,6 +584,10 @@ pub(crate) async fn extract(
     examples.anchors.truncate(trials);
     let entity_rows: Vec<usize> = examples.index.iter().map(|i| kept[*i]).collect();
     let labelling = Labelling {
+        graph: &graph,
+        plan: &plan,
+        nested_unreached: None,
+        nested_unreached_reserved: 0,
         asker,
         times: &times,
         sampled: &sampled,
@@ -591,7 +595,9 @@ pub(crate) async fn extract(
         entity_key: &entity_key,
         examples: &examples,
     };
-    let fetched = labelling.read(&all_fetches, &asked).await?;
+    let fetched = labelling
+        .read(&all_fetches, &asked.every_windowed())
+        .await?;
     let labelled = label_examples(
         &asked,
         &labelling,

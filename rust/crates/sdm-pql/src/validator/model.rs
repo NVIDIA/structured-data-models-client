@@ -147,10 +147,10 @@ impl ModelValidator<'_> {
         for part in &parts {
             response = response.merge(self.find_disabled_ops(part));
         }
-        response = response.merge(self.find_disabled_aggrs(&query.entity_ast, false, false));
-        response = response.merge(self.find_disabled_aggrs(&query.target_ast, true, false));
+        response = response.merge(self.find_disabled_aggrs(&query.entity_ast, false, None, true));
+        response = response.merge(self.find_disabled_aggrs(&query.target_ast, true, None, false));
         if let Some(whatif) = &query.whatif_ast {
-            response = response.merge(self.find_disabled_aggrs(whatif, false, false));
+            response = response.merge(self.find_disabled_aggrs(whatif, false, None, false));
         }
         response = response.merge(self.find_key_cols(&query.entity_ast, false, false, true));
         let category_target = ast::column_name(&query.target_ast)
@@ -316,7 +316,8 @@ impl ModelValidator<'_> {
         &self,
         node: &NodeRef,
         mut permit_list_distinct: bool,
-        mut nested_aggr: bool,
+        mut parent: Option<AggregationType>,
+        nested_counts: bool,
     ) -> ValidationResponse {
         let mut response = ValidationResponse::default();
         if let Some(aggr) = ast::aggr(node) {
@@ -332,7 +333,7 @@ impl ModelValidator<'_> {
                 stype,
                 Some(Stype::Numerical | Stype::Categorical | Stype::Id)
             );
-            let in_target = permit_list_distinct && !nested_aggr;
+            let in_target = permit_list_distinct && parent.is_none();
             let any_predicted = !in_target
                 || match aggr {
                     AggregationType::Count | AggregationType::CountDistinct => true,
@@ -374,26 +375,35 @@ impl ModelValidator<'_> {
                     span(node),
                 ));
             }
-            if nested_aggr && !self.permits.nested_aggregation {
+            if parent.is_some()
+                && !self.permits.nested_aggregation
+                && !(nested_counts
+                    && parent == Some(AggregationType::Count)
+                    && aggr == AggregationType::Count)
+            {
                 response.errors.push(ValidationError::new(
                     "Unsupported nested aggregation",
                     format!(
-                        "{}: Nesting aggregations is not supported in the foundation model \
-                         queries.",
+                        "{}: Nested aggregations are supported only as COUNT inside COUNT \
+                         in an entity filter. Other nested aggregations are not supported in foundation model queries.",
                         loc_start(node)
                     ),
                     codes::MODEL_NO_NESTED_AGGREGATION,
                     span(node),
                 ));
             }
-            nested_aggr = true;
+            parent = Some(aggr);
         }
         if ast::is_condition(node) {
             permit_list_distinct = false;
         }
         for child in ast::children(node) {
-            response =
-                response.merge(self.find_disabled_aggrs(&child, permit_list_distinct, nested_aggr));
+            response = response.merge(self.find_disabled_aggrs(
+                &child,
+                permit_list_distinct,
+                parent,
+                nested_counts,
+            ));
         }
         response
     }

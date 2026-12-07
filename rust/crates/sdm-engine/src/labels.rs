@@ -452,6 +452,26 @@ pub struct Groups {
 }
 
 impl Groups {
+    /// Bytes retained by this grouping, including spare vector capacity.
+    /// Memberships can repeat one row across many groups, so the row count
+    /// alone does not bound these buffers.
+    pub fn memory_size(&self) -> u64 {
+        (std::mem::size_of::<Self>() as u64)
+            .saturating_add(
+                (self.group_of.capacity() as u64)
+                    .saturating_mul(std::mem::size_of::<Option<u32>>() as u64),
+            )
+            .saturating_add(
+                (self.bounds.capacity() as u64).saturating_mul(std::mem::size_of::<usize>() as u64),
+            )
+            .saturating_add(
+                (self.order.capacity() as u64).saturating_mul(std::mem::size_of::<u32>() as u64),
+            )
+            .saturating_add(
+                (self.times.capacity() as u64).saturating_mul(std::mem::size_of::<i64>() as u64),
+            )
+    }
+
     /// The rows at `times` (nanoseconds since the epoch), row `r` read for
     /// seed `seed_of[r]`, whose rows count toward the groups
     /// `seed_groups[seed]`; and each example's group, `group_of`, of

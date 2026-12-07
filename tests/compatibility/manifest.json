@@ -5087,7 +5087,10 @@
           "packages/structured-data-models-client/tests/test_complete_context_windows.py",
           "packages/structured-data-models-client/tests/test_undated_filter_notice.py",
           "packages/structured-data-models-client/tests/test_related_value_lookups.py",
-          "packages/structured-data-models-client/tests/test_nullable_integer_ids.py"
+          "packages/structured-data-models-client/tests/test_nullable_integer_ids.py",
+          "packages/structured-data-models-client/tests/test_nested_count_filters.py",
+          "packages/structured-data-models-client/tests/test_chain_aggregation_integrity.py",
+          "packages/structured-data-models-client/tests/test_an_unbounded_past_window_filters_the_entities.py"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/RelationalTest.java#candidateNumbersKeepTheirExactValuesAcrossTheBoundary",
@@ -5634,11 +5637,15 @@
         "python": [
           "packages/structured-data-models-client/tests/test_labels.py",
           "packages/structured-data-models-client/tests/test_related_value_lookups.py",
-          "packages/structured-data-models-client/tests/test_nullable_integer_ids.py"
+          "packages/structured-data-models-client/tests/test_nullable_integer_ids.py",
+          "packages/structured-data-models-client/tests/test_nested_count_filters.py",
+          "packages/structured-data-models-client/tests/test_chain_aggregation_integrity.py",
+          "packages/structured-data-models-client/tests/test_an_unbounded_past_window_filters_the_entities.py"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/LabelsTest.java",
-          "java/src/test/java/com/nvidia/sdm/RelatedValueLookupsTest.java"
+          "java/src/test/java/com/nvidia/sdm/RelatedValueLookupsTest.java",
+          "java/src/test/java/com/nvidia/sdm/NestedCountFiltersTest.java"
         ]
       },
       "gate": "local",
@@ -12262,12 +12269,12 @@
     {
       "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
       "record": "api_contracts/relational-materialization",
-      "reason": "Adds confirmed recording intervals through existing generic materialize options and one suppressible undated-filter notice per query configuration. Tests cover exact historical labels and input cutoffs, calendar steps, explicit-date validation, notice lifetime and representative non-SQL Sources in Python and Java. Validate unique current keys for scalar related-value lookups, preserve missing matches and hidden answers, and protect nullable integer identity without extra conversion reads across SQL and representative custom Sources."
+      "reason": "Adds confirmed recording intervals through existing generic materialize options and one suppressible undated-filter notice per query configuration. Tests cover exact historical labels and input cutoffs, calendar steps, explicit-date validation, notice lifetime and representative non-SQL Sources in Python and Java. Validate unique current keys for scalar related-value lookups, preserve missing matches and hidden answers, and protect nullable integer identity without extra conversion reads across SQL and representative custom Sources. Execute correlated COUNT-inside-COUNT entity filters with each example cutoff, coverage checks and bounded recursive reads. Verify chain totals and unbounded filters across SQL and representative custom Sources."
     },
     {
       "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
       "record": "api_contracts/labels-only",
-      "reason": "Check scalar related-value key uniqueness, composite and missing matches, unchanged plural filters and exact nullable integer IDs through public label queries across SQL and representative custom Sources."
+      "reason": "Check scalar related-value key uniqueness, composite and missing matches, unchanged plural filters and exact nullable integer IDs through public label queries across SQL and representative custom Sources. Execute correlated COUNT-inside-COUNT entity filters with each example cutoff, coverage checks and bounded recursive reads. Verify chain totals and unbounded filters across SQL and representative custom Sources."
     }
   ],
   "capabilities": [
