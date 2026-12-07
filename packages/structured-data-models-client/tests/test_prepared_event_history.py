@@ -359,10 +359,10 @@ def test_list_expansion_does_not_round_large_product_ids(
             'PREDICT COUNT(Items.*, 0, 2, days) FOR EACH Items.ProductKey',
             schema,
         ).labels(100, anchor_time=pd.Timestamp('2024-03-01'))
-    assert labels.set_index('ENTITY').TARGET.to_dict() == {
-        ids[0]: 1,
-        ids[1]: 1,
-    }
+    assert sorted(zip(labels.ENTITY, labels.TARGET, strict=True)) == [
+        (ids[0], 1),
+        (ids[1], 1),
+    ]
 
 
 @pytest.mark.parametrize(
