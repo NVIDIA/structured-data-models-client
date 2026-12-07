@@ -159,6 +159,59 @@ def run(case: Case, scratch: Path, source: str | None = None) -> Outcome:
     return Outcome(request, None, [str(w.message) for w in caught])
 
 
+def historical_refusal(case: Case, found: oracle.Answer) -> bool:
+    return bool(
+        set(case.grown.indices)
+        - oracle.historical_entities(case, found, PREDICT_AT)
+    )
+
+
+def ground_truth(
+    case: Case, found: oracle.Answer
+) -> dict[pd.Timestamp, dict[Any, Any]]:
+    """Raw labels at each historical anchor, before model-input availability."""
+    if found.task == 'ranking':
+        # Raw LIST_DISTINCT also returns dangling target IDs that were not selected as
+        # ranking candidates. Preserve them in this independent label check.
+        table, column = (
+            ('facts', 'd0_id')
+            if case.question.target == 'rank'
+            else ('d0', 'd0s_id')
+        )
+        candidates = [
+            oracle._plain(value)
+            for value in case.grown.tables[table][column].dropna().unique()
+        ]
+        case = replace(case, grown=replace(case.grown, candidates=candidates))
+    anchors = [CONTEXT_AT]
+    if case.question.windowed:
+        step = pd.Timedelta(days=case.question.end - case.question.start)
+        first = oracle.times(case).min()
+        while anchors[-1] - step >= first:
+            anchors.append(anchors[-1] - step)
+    expected = {}
+    for anchor in anchors:
+        values = {}
+        for entity in found.entities:
+            if not oracle.passes_entity_filter(case, found, entity, anchor):
+                continue
+            value = oracle.label(case, found, entity, anchor)
+            if found.task == 'ranking' and value is not None:
+                value = [
+                    candidate
+                    for candidate, present in zip(
+                        case.grown.candidates, value, strict=True
+                    )
+                    if present
+                ]
+                if not value:
+                    continue  # LIST_DISTINCT labels omit empty link targets.
+            if value is not None:
+                values[entity] = value
+        expected[anchor] = values
+    return expected
+
+
 def _key(value: Any) -> tuple[str, Any]:
     return (oracle._kind(value), value)
 
@@ -194,6 +247,8 @@ def judge(case: Case, outcome: Outcome) -> list[str]:
             and oracle.no_context(looked, expected, CONTEXT_AT)
         ):
             expected, reason = None, oracle.NoAnswer('no-context')
+        if expected is not None and historical_refusal(looked, expected):
+            expected, reason = None, oracle.NoAnswer('historical-entity')
         if expected is not None:
             return [
                 *problems,
@@ -216,6 +271,11 @@ def judge(case: Case, outcome: Outcome) -> list[str]:
         return problems
     if expected is None:
         return [*problems, f'answered where the oracle refuses: {reason}']
+    if historical_refusal(looked, expected):
+        return [
+            *problems,
+            'answered with historically unavailable scored entity rows',
+        ]
     request = outcome.request
     parts = request.parts or (request,)
     kinds = {part.task.kind for part in parts}
@@ -266,7 +326,7 @@ def _context(
             problems.append(
                 f'an anchor whose window reaches past the data: {anchor}'
             )
-        want = oracle.labelled(case, expected, anchor)
+        want = oracle.context_labelled(case, expected, anchor)
         if expected.task == 'ranking':
             want = {e: v[part] for e, v in want.items()}
         want_keyed = {_key(e): v for e, v in want.items()}
@@ -319,6 +379,102 @@ def test_a_generated_case_is_answered_as_the_oracle_says(
         f'{case.query}\nsource: {case.source}\noracle: {route}\n'
         + '\n'.join(problems)
     )
+
+
+HISTORICAL_CASES = [
+    pytest.param(case, id=case.name)
+    for case in cases()
+    if _refusal(case) is None
+    and historical_refusal(as_stored(case), oracle.answer(as_stored(case)))
+]
+
+
+def test_parent_clock_eligibility_does_not_change_future_ground_truth() -> None:
+    case = next(
+        param.values[0]
+        for param in HISTORICAL_CASES
+        if param.id
+        == 'd1_down_plain_int_entity-key_time-timestamp-sum-float-numerical-nulls-0..30-frames-s0'
+    )
+    found = oracle.answer(case)
+    assert oracle.historical_entities(case, found, CONTEXT_AT) == {
+        2,
+        3,
+        6,
+        8,
+        11,
+    }
+    assert oracle.label(case, found, 10, CONTEXT_AT) == 37.5
+    assert 10 not in oracle.context_labelled(case, found, CONTEXT_AT)
+    assert oracle.historical_entities(case, found, PREDICT_AT) == {
+        2,
+        3,
+        5,
+        6,
+        7,
+        8,
+        10,
+        11,
+        12,
+    }
+
+
+@pytest.mark.parametrize('case', HISTORICAL_CASES)
+def test_historical_input_refusal_preserves_raw_labels_and_eligible_materialization(
+    case: Case, tmp_path: Path
+) -> None:
+    looked = as_stored(case)
+    expected = oracle.answer(looked)
+    grown = case.grown
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        with opened(case.source, grown.tables, tmp_path) as db:
+            given = dict(
+                primary_keys=grown.keys,
+                time_columns=grown.times,
+                relationships=grown.links,
+            )
+            schema = (
+                Schema.from_data(grown.tables, **given)
+                if db is None
+                else Schema.from_source(db, **given)
+            )
+            for (table, column), stype in grown.stypes.items():
+                schema[table][column].stype = stype
+            query = PredictiveQuery(
+                case.query.replace(' RANK TOP 2', ''), schema, via=case.via
+            )
+            for anchor, wanted in ground_truth(looked, expected).items():
+                rows = query.labels(1000, anchor_time=anchor)
+                actual = {
+                    _key(oracle._plain(entity)): value
+                    for entity, value in zip(
+                        rows['ENTITY'], rows['TARGET'], strict=True
+                    )
+                }
+                assert len(rows) == len(actual), 'duplicate label entity'
+                assert set(actual) == {_key(entity) for entity in wanted}
+                for entity, value in wanted.items():
+                    got = actual[_key(entity)]
+                    if expected.task == 'ranking':
+                        assert set(map(_key, got)) == set(map(_key, value))
+                    else:
+                        assert oracle.same(value, oracle._plain(got)), (
+                            entity,
+                            anchor,
+                            value,
+                            got,
+                        )
+    available = oracle.historical_entities(looked, expected, PREDICT_AT)
+    eligible = replace(
+        case,
+        grown=replace(
+            grown,
+            indices=[entity for entity in grown.indices if entity in available],
+        ),
+    )
+    assert eligible.grown.indices
+    assert not judge(eligible, run(eligible, tmp_path)), case.query
 
 
 # --- saved cases ---------------------------------------------------------------
@@ -381,6 +537,19 @@ def saved(case: Case, scratch: Path) -> dict[str, Any]:
         expected = oracle.answer(framed)
     except oracle.NoAnswer as no:
         return refused(no.reason)
+    if historical_refusal(framed, expected):
+        out['ground_truth'] = {
+            str(anchor.date()): [
+                [_typed(entity), _typed(value)]
+                for entity, value in sorted(labels.items(), key=repr)
+            ]
+            for anchor, labels in ground_truth(framed, expected).items()
+        }
+        return refused(
+            'no-context'
+            if oracle.no_context(framed, expected, CONTEXT_AT)
+            else 'historical-entity'
+        )
     outcome = run(framed, scratch, 'frames')
     if why or judge(framed, outcome):
         out['known'] = why or 'differs from the oracle on frames'
@@ -403,7 +572,7 @@ def saved(case: Case, scratch: Path) -> dict[str, Any]:
         )
         each = {}
         for anchor in anchors:
-            want = oracle.labelled(framed, expected, anchor)
+            want = oracle.context_labelled(framed, expected, anchor)
             if expected.task == 'ranking':
                 want = {e: v[index] for e, v in want.items()}
             each[str(anchor.date())] = [

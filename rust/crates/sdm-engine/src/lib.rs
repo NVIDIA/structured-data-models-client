@@ -14,6 +14,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod availability;
 pub mod fold;
 pub mod frame_identity;
 pub mod frame_labels;

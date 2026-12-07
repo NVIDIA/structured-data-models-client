@@ -29,13 +29,16 @@ import math
 import struct
 from collections.abc import Mapping
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 
 from sdm_client import provider as p
 from sdm_client._rust import codec
 from sdm_client.errors import StructuredDataError
+
+if TYPE_CHECKING:
+    from sdm_client._rust.run import Page
 
 __all__ = [
     'HostProvider',
@@ -95,12 +98,17 @@ class HostProvider:
 
     def __init__(self, source: p.Source) -> None:
         self._source = source
+        self._streams: dict[str, pa.RecordBatchReader] = {}
+        self._next_stream = 0
 
     def __call__(
         self, step: dict[str, Any], keys: Mapping[int, Any] | None = None
-    ) -> p.ArrowStream:
+    ) -> p.ArrowStream | Page:
         from sdm_client._rust.sql_kit import KitRun
 
+        continuation = step.get('continuation')
+        if continuation is not None:
+            return self._page(continuation)
         expected = expected_schema(step['plan'].get('expect'))
         if isinstance(self._source, KitRun) and _names_the_cores(
             step['request']
@@ -118,7 +126,38 @@ class HostProvider:
                 'it returns an object exporting an Arrow stream '
                 '(__arrow_c_stream__), such as a pyarrow Table'
             )
-        return answer
+        # Passing a whole C stream across the native attachment boundary
+        # imports every batch eagerly. Keep its cursor here and hand over one
+        # batch per existing fetch continuation; the Rust consumer chooses
+        # whether to retain or reduce those pages.
+        reader = _reader(answer)
+        self._next_stream += 1
+        continuation = f'source-stream-{self._next_stream}'
+        self._streams[continuation] = reader
+        return self._page(continuation)
+
+    def _page(self, continuation: str) -> p.ArrowStream | Page:
+        from sdm_client._rust.run import Page
+
+        reader = self._streams[continuation]
+        try:
+            batch = reader.read_next_batch()
+        except StopIteration:
+            del self._streams[continuation]
+            schema = reader.schema
+            reader.close()
+            return pa.Table.from_batches([], schema=schema)
+        except Exception:
+            del self._streams[continuation]
+            reader.close()
+            raise
+        return Page(pa.Table.from_batches([batch]), continuation)
+
+    def close(self) -> None:
+        """Release unfinished cursors when their owning run stops early."""
+        streams, self._streams = self._streams, {}
+        for reader in streams.values():
+            reader.close()
 
     def error_fields(self, error: Exception) -> dict[str, Any] | None:
         r"""What ``error`` tells the core, by the source's ``failure``: the

@@ -12,13 +12,11 @@
 //! - A windowed aggregation ([`aggregate`], `execute_aggregation`) takes, of
 //!   each example, the rows whose value is present and whose time is after
 //!   its window's start, when it has one, and not after its end, in row
-//!   order: `SUM` of a float at float32 with Kahan's compensation (register
-//!   PK-2), of an integer in int64, of a decimal exactly at any size;
-//!   `COUNT` the rows; `AVG` a float's
-//!   Kahan sum at float32 over the count, an integer's at float64, a
-//!   decimal's exact sum over the count, at any size; `MIN` and `MAX`
-//!   exactly; then each read at float32, a decimal's exact value rounded
-//!   once to the nearest float32.
+//!   order: `SUM` adds the converted values exactly; `COUNT` counts the
+//!   rows; `AVG` divides the exact sum by the count; `MIN` and `MAX` pick
+//!   exactly. Each result is rounded once to the nearest float32, ties to
+//!   even. A sum or mean of finite values that rounds past finite float32
+//!   is refused with the model's range rather than returned as infinity.
 //!   An example with no row is 0 for `SUM` and `COUNT` and has no label
 //!   for the others.
 //! - A condition (`column_compare`, `execute_rel_op`) compares the values its
@@ -39,7 +37,7 @@
 //! What the executor does by a path this does not port is refused by name
 //! ([`crate::not_yet`], B-3).
 
-use sdm_contract::{CoreError, Sentence};
+use sdm_contract::{CoreError, Detail, Sentence};
 
 use crate::not_yet;
 
@@ -418,7 +416,7 @@ pub fn aggregate(
         present: vec![false; examples],
     };
     for (at, rows) in taken.iter().enumerate() {
-        (out.values[at], out.present[at]) = of_rows(aggregation, values, rows);
+        (out.values[at], out.present[at]) = of_rows(aggregation, values, rows)?;
     }
     Ok(out)
 }
@@ -714,7 +712,7 @@ pub fn fold(
                 .map(|&row| row as usize)
                 .filter(|&row| values.present(row) && kept.is_none_or(|k| k[row])),
         );
-        (out.values[example], out.present[example]) = of_rows(aggregation, values, &rows);
+        (out.values[example], out.present[example]) = of_rows(aggregation, values, &rows)?;
     }
     Ok(out)
 }
@@ -722,13 +720,17 @@ pub fn fold(
 /// `aggregation` of `values` over `rows`, in that order, at float32, and
 /// whether it has a value: `SUM` and `COUNT` always, the others where a row
 /// is taken.
-fn of_rows(aggregation: Aggregation, values: &Values, rows: &[usize]) -> (f32, bool) {
+fn of_rows(
+    aggregation: Aggregation,
+    values: &Values,
+    rows: &[usize],
+) -> Result<(f32, bool), CoreError> {
     let present = matches!(
         aggregation,
         Aggregation::Sum | Aggregation::Count | Aggregation::CountDistinct
     ) || !rows.is_empty();
     if !present {
-        return (0.0, false);
+        return Ok((0.0, false));
     }
     let value = match aggregation {
         Aggregation::Count => rows.len() as i64 as f32,
@@ -817,7 +819,30 @@ fn of_rows(aggregation: Aggregation, values: &Values, rows: &[usize]) -> (f32, b
             }
         }
     };
-    (value, true)
+    if value.is_infinite()
+        && matches!(aggregation, Aggregation::Sum | Aggregation::Avg)
+        && match values {
+            // Existing input conversions and explicit infinity behavior
+            // are unchanged. This error concerns overflow of finite terms.
+            Values::Float(values) => rows
+                .iter()
+                .all(|&row| values[row].is_some_and(f32::is_finite)),
+            _ => true,
+        }
+    {
+        let operation = if aggregation == Aggregation::Sum {
+            "SUM"
+        } else {
+            "AVG"
+        };
+        let reason = format!(
+            "{operation} result exceeds the model's finite float32 range; rescale the values before aggregation"
+        );
+        return Err(CoreError::new(Sentence::LabelsInvalid, &reason)
+            .with_field("field", Detail::text("aggregation"))
+            .with_field("reason", Detail::text(reason)));
+    }
+    Ok((value, true))
 }
 
 /// A comparison a condition makes.
@@ -2014,12 +2039,59 @@ mod tests {
         let inf = f32::INFINITY;
         assert!(one(Aggregation::Sum, floats(&[inf, 1.0])).is_infinite());
         assert!(one(Aggregation::Sum, floats(&[inf, -inf])).is_nan());
-        assert_eq!(one(Aggregation::Sum, floats(&[f32::MAX, f32::MAX])), inf);
         // -0 is below +0 for MIN and MAX in either order.
         for order in [[-0.0_f32, 0.0], [0.0, -0.0]] {
             assert!(one(Aggregation::Max, floats(&order)).is_sign_positive());
             assert!(one(Aggregation::Min, floats(&order)).is_sign_negative());
         }
+    }
+
+    #[test]
+    fn only_the_final_sum_or_mean_must_fit_finite_float32() {
+        let sum = |aggregation, values: &Values| {
+            let n = values.len();
+            aggregate(
+                aggregation,
+                1,
+                &vec![0; n],
+                values,
+                &vec![Some(0); n],
+                bounds(&[0]),
+            )
+        };
+        for sign in [-1.0, 1.0] {
+            let values = floats(&[sign * f32::MAX, sign * f32::MAX]);
+            let error = sum(Aggregation::Sum, &values).unwrap_err();
+            assert_eq!(error.sentence, Sentence::LabelsInvalid);
+            assert!(error.message.contains("float32 range"));
+            assert_eq!(
+                sum(Aggregation::Avg, &values).unwrap().values,
+                [sign * f32::MAX]
+            );
+            let cancelled = floats(&[sign * f32::MAX, sign * f32::MAX, -sign * f32::MAX]);
+            assert_eq!(
+                sum(Aggregation::Sum, &cancelled).unwrap().values,
+                [sign * f32::MAX]
+            );
+        }
+        let decimal = Values::Decimal {
+            values: vec![Some(90_000_000_000_000_000_000_000_000_000_000_000_000); 4],
+            precision: 38,
+            scale: 0,
+        };
+        assert_eq!(
+            sum(Aggregation::Sum, &decimal).unwrap_err().sentence,
+            Sentence::LabelsInvalid
+        );
+        assert_eq!(sum(Aggregation::Avg, &decimal).unwrap().values, [9e37_f32]);
+        let mut scaled = decimal;
+        if let Values::Decimal { scale, .. } = &mut scaled {
+            *scale = -1;
+        }
+        assert_eq!(
+            sum(Aggregation::Avg, &scaled).unwrap_err().sentence,
+            Sentence::LabelsInvalid
+        );
     }
 
     #[test]

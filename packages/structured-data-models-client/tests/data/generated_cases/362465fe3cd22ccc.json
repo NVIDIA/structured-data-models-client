@@ -3,97 +3,101 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
-  "labels": [
-   {
-    "2024-01-01": [
-     [
-      {
-       "type": "str",
-       "value": "returns11"
-      },
-      {
-       "type": "float",
-       "value": 1.87
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "returns3"
-      },
-      {
-       "type": "float",
-       "value": 1.87
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "returns6"
-      },
-      {
-       "type": "float",
-       "value": 9.4
-      }
-     ]
-    ],
-    "2024-01-31": [
-     [
-      {
-       "type": "str",
-       "value": "returns10"
-      },
-      {
-       "type": "float",
-       "value": 37.61
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "returns12"
-      },
-      {
-       "type": "float",
-       "value": 32.49
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "returns5"
-      },
-      {
-       "type": "float",
-       "value": 27.54
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "returns8"
-      },
-      {
-       "type": "float",
-       "value": 23.93
-      }
-     ]
-    ],
-    "2024-03-01": [
-     [
-      {
-       "type": "str",
-       "value": "returns7"
-      },
-      {
-       "type": "float",
-       "value": 15.5
-      }
-     ]
-    ]
-   }
+  "code": "INVALID_REQUEST",
+  "one_of": [],
+  "refusal": "no-context",
+  "says": [
+   "Failed to collect any context examples"
+  ]
+ },
+ "ground_truth": {
+  "2023-12-02": [],
+  "2024-01-01": [
+   [
+    {
+     "type": "str",
+     "value": "returns11"
+    },
+    {
+     "type": "float",
+     "value": 1.87
+    }
+   ],
+   [
+    {
+     "type": "str",
+     "value": "returns3"
+    },
+    {
+     "type": "float",
+     "value": 1.87
+    }
+   ],
+   [
+    {
+     "type": "str",
+     "value": "returns6"
+    },
+    {
+     "type": "float",
+     "value": 9.4
+    }
+   ]
   ],
-  "task": "regression"
+  "2024-01-31": [
+   [
+    {
+     "type": "str",
+     "value": "returns10"
+    },
+    {
+     "type": "float",
+     "value": 37.61
+    }
+   ],
+   [
+    {
+     "type": "str",
+     "value": "returns12"
+    },
+    {
+     "type": "float",
+     "value": 32.49
+    }
+   ],
+   [
+    {
+     "type": "str",
+     "value": "returns5"
+    },
+    {
+     "type": "float",
+     "value": 27.54
+    }
+   ],
+   [
+    {
+     "type": "str",
+     "value": "returns8"
+    },
+    {
+     "type": "float",
+     "value": 23.93
+    }
+   ]
+  ],
+  "2024-03-01": [
+   [
+    {
+     "type": "str",
+     "value": "returns7"
+    },
+    {
+     "type": "float",
+     "value": 15.5
+    }
+   ]
+  ]
  },
  "indices": [
   {

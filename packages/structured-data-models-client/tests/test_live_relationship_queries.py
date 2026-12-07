@@ -20,6 +20,8 @@ from test_nullable_integer_ids import BIG, tables
 from test_nullable_integer_ids import QUERY as SALES
 from test_parallel_link_choice import QUERY as DATES
 from test_parallel_link_choice import dated_sales
+from test_parent_time_availability import item_rows
+from test_parent_time_availability import materialize as available_request
 from test_related_value_lookups import TARGET, world
 
 from sdm_client import KumoRelational, PredictiveQuery, SDMClient
@@ -42,12 +44,18 @@ pytestmark = [
         'category-total',
         'open-filter',
         'nested-filter',
+        'parent-availability',
     ],
 )
 def test_relationship_request_returns_each_scored_id(
     source, scenario, tmp_path
 ):
-    if scenario == 'category-total':
+    if scenario == 'parent-availability':
+        asked = [0, 1]
+        request = available_request(source, tmp_path)
+        for half in ('context', 'predict'):
+            assert set(item_rows(request, half).marker) == {1, 4}
+    elif scenario == 'category-total':
         asked = [10, 20]
         with category_schema(source, category_tables(), tmp_path) as schema:
             request = category_request(schema, [1, 1])

@@ -191,6 +191,11 @@ struct Shared {
     /// The hidden columns the run's schema folds keys of several columns
     /// into ([`Asker::fold`]), which every request is read through.
     folds: Option<Arc<crate::folding::Folds>>,
+    /// One duplicate example found while streaming a schema key count.
+    /// Consumed by its immediately following repeated-key check.
+    repeated_keys: BTreeMap<(Relation, Vec<String>), ArrowData>,
+    schema_keys: BTreeMap<Relation, Vec<String>>,
+    counted_keys: BTreeMap<(Relation, Vec<String>), crate::fallback::KeySummary>,
 }
 
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -213,6 +218,43 @@ pub struct Asker {
 }
 
 impl Asker {
+    pub(crate) fn schema_key(&self, table: Relation, key: Vec<String>) {
+        lock(&self.shared).schema_keys.insert(table, key);
+    }
+
+    pub(crate) fn take_schema_key(&self, table: &Relation) -> Option<Vec<String>> {
+        lock(&self.shared).schema_keys.remove(table)
+    }
+
+    pub(crate) fn remember_counted(
+        &self,
+        table: Relation,
+        key: Vec<String>,
+        summary: crate::fallback::KeySummary,
+    ) {
+        lock(&self.shared)
+            .counted_keys
+            .insert((table, key), summary);
+    }
+
+    pub(crate) fn take_counted(
+        &self,
+        table: &Relation,
+        key: &[String],
+    ) -> Option<crate::fallback::KeySummary> {
+        lock(&self.shared)
+            .counted_keys
+            .remove(&(table.clone(), key.to_vec()))
+    }
+    pub(crate) fn remember_repeated(&self, table: Relation, key: Vec<String>, rows: ArrowData) {
+        lock(&self.shared).repeated_keys.insert((table, key), rows);
+    }
+
+    pub(crate) fn take_repeated(&self, table: &Relation, key: &[String]) -> Option<ArrowData> {
+        lock(&self.shared)
+            .repeated_keys
+            .remove(&(table.clone(), key.to_vec()))
+    }
     /// The run's data access, for an operation that names a provider.
     pub(crate) fn data(&self) -> Option<&DataAccess> {
         self.data.as_ref()
@@ -369,6 +411,12 @@ impl Asker {
             };
             return Ok(match unfold {
                 None => inner,
+                Some(unfold) if budget.is_some() => {
+                    self.map_pages(inner, *budget.expect("matched a budget"), move |data, _| {
+                        let reply = unfold.apply(Reply::Fetch(FetchResult::Data(data)));
+                        Box::pin(async move { (reply, false) })
+                    })
+                }
                 Some(unfold) => Ask {
                     shared: Arc::clone(&self.shared),
                     state: AskState::Fallback(Box::pin(async move { unfold.apply(inner.await) })),
@@ -456,14 +504,17 @@ impl Asker {
                 let hidden = time.column();
                 let named = columns.iter().any(|c| c == hidden)
                     || filters.iter().any(|f| f.columns().contains(&hidden));
-                Ok(named.then(|| {
-                    answer(Box::pin(crate::materialize::derived::scan(
+                if named {
+                    crate::materialize::derived::scan(
                         self.clone(),
                         time,
                         request.clone(),
                         budget.cloned(),
-                    )))
-                }))
+                    )
+                    .map(Some)
+                } else {
+                    Ok(None)
+                }
             }
             // A scan of another table naming this one in a nested filter
             // is the source's, as the core sends no such filter on a time
@@ -679,6 +730,22 @@ impl Asker {
         &self,
         mut limits: sdm_contract::data::FallbackLimits,
     ) -> sdm_contract::data::FallbackLimits {
+        let shared = lock(&self.shared);
+        let cached = shared
+            .repeated_keys
+            .values()
+            .chain(
+                shared
+                    .counted_keys
+                    .values()
+                    .filter_map(|summary| summary.example.as_ref()),
+            )
+            .flat_map(|data| &data.batches)
+            .fold(0u64, |bytes, batch| {
+                bytes.saturating_add(crate::memory::batch_bytes(batch).unwrap_or(u64::MAX))
+            });
+        drop(shared);
+        limits.max_bytes = limits.max_bytes.saturating_sub(cached);
         if self.retained_memory != 0 {
             limits.max_bytes = limits.max_bytes.saturating_sub(self.retained_memory);
             if let Some(memory) = self.memory() {
@@ -695,6 +762,33 @@ impl Asker {
         budget: Budget,
     ) -> Result<Ask, CoreError> {
         self.fetch_budgeted(request, Some(Box::new(budget)))
+    }
+
+    /// Transform admitted pages asynchronously while preserving the single
+    /// fetch protocol. `true` stops after the transformed page (for a scan's
+    /// accepted-row limit); raw rows remain cumulative across input pages.
+    pub(crate) fn map_pages(
+        &self,
+        inner: Ask,
+        budget: Budget,
+        map: impl Fn(ArrowData, Budget) -> Pin<Box<dyn Future<Output = (Reply, bool)> + Send>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Ask {
+        Ask {
+            shared: Arc::clone(&self.shared),
+            state: AskState::Mapped(Box::new(Mapped {
+                input: Some(Box::new(inner)),
+                map: Arc::new(map),
+                active: None,
+                pages: None,
+                budget: budget.clone(),
+                rows: 0,
+            })),
+            budget: Some(Box::new(budget)),
+            raw: false,
+        }
     }
 
     /// `plan` bound as the run's provider binds it (`DataAccess::bind`):
@@ -892,7 +986,11 @@ impl Asker {
             .collect();
         Ask {
             shared: Arc::clone(&self.shared),
-            state: AskState::Chunks(Box::new(Chunked { parts, expect })),
+            state: AskState::Chunks(Box::new(Chunked {
+                parts,
+                expect,
+                schema: None,
+            })),
             budget: None,
             raw: false,
         }
@@ -1100,10 +1198,17 @@ struct PlannedFetch {
 struct Chunked {
     parts: Vec<Part>,
     expect: ExpectedSchema,
+    schema: Option<ArrowData>,
 }
 
 enum AskState {
     New(Asked),
+    NextPage {
+        fetch: Box<(DataRequest, FetchPlan)>,
+        continuation: String,
+        schema: ArrowData,
+    },
+    Mapped(Box<Mapped>),
 
     /// Asked as several fetches in one step, each a chunk of the request's
     /// key set, whose answers, joined in order, are the request's
@@ -1121,6 +1226,20 @@ enum AskState {
         pages: Option<ArrowData>,
     },
     Answered,
+}
+
+type PageMap = Arc<
+    dyn Fn(ArrowData, Budget) -> Pin<Box<dyn Future<Output = (Reply, bool)> + Send>> + Send + Sync,
+>;
+type Mapping = Pin<Box<dyn Future<Output = (Box<Ask>, Reply, bool, u64)> + Send>>;
+
+struct Mapped {
+    input: Option<Box<Ask>>,
+    map: PageMap,
+    active: Option<Mapping>,
+    pages: Option<ArrowData>,
+    budget: Budget,
+    rows: u64,
 }
 
 /// The run's next reply id, or `None` once they are used up, which ends the
@@ -1172,12 +1291,46 @@ fn poll_parts(
     context: &mut Context<'_>,
 ) -> Poll<Reply> {
     let mut pending = false;
+    let mut remaining = budget.clone();
     for part in parts.iter_mut() {
         if let Part::Asking(ask) = part {
+            // A budgeted request reads chunks in order. A later child
+            // cannot collect a whole answer outside the parent's allowance.
+            if remaining.is_some() {
+                ask.budget = remaining.clone();
+            }
             match Pin::new(ask.as_mut()).poll(context) {
                 Poll::Ready(reply) => *part = Part::Answered(reply),
+                Poll::Pending if budget.is_some() => return Poll::Pending,
                 Poll::Pending => pending = true,
             }
+        }
+        if budget.is_some()
+            && let Part::Answered(reply) = part
+            && !matches!(reply, Reply::Fetch(FetchResult::Data(_)))
+        {
+            return Poll::Ready(reply.clone());
+        }
+        if let (Some(remaining), Part::Answered(Reply::Fetch(FetchResult::Data(data)))) =
+            (&mut remaining, part)
+        {
+            if let Some(error) = remaining.exceeded(data) {
+                return Poll::Ready(Reply::Fetch(FetchResult::Refused(error)));
+            }
+            let rows: u64 = data
+                .batches
+                .iter()
+                .map(|batch| batch.num_rows() as u64)
+                .sum();
+            remaining.rows = remaining.rows.saturating_sub(rows);
+            let mut bytes = rows.saturating_mul(remaining.per_row);
+            for batch in &data.batches {
+                match crate::memory::batch_bytes(batch) {
+                    Ok(size) => bytes = bytes.saturating_add(size.saturating_mul(remaining.copies)),
+                    Err(error) => return Poll::Ready(Reply::Fetch(FetchResult::Refused(error))),
+                }
+            }
+            remaining.bytes = remaining.bytes.saturating_sub(bytes);
         }
     }
     if pending {
@@ -1223,12 +1376,40 @@ impl Future for Ask {
     type Output = Reply;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Reply> {
-        let this = self.get_mut();
+        self.get_mut().poll_reply(context, false)
+    }
+}
+
+impl Ask {
+    /// Consume one admitted page without retaining prior pages. The caller
+    /// carries its cumulative row count and retained-state allowance forward
+    /// in `budget`. Ordinary fetches keep their existing whole-answer API.
+    pub(crate) async fn next_page(&mut self, budget: Budget) -> Option<Reply> {
+        if matches!(self.state, AskState::Answered) {
+            return None;
+        }
+        self.budget = Some(Box::new(budget));
+        Some(std::future::poll_fn(|context| self.poll_reply(context, true)).await)
+    }
+
+    fn poll_reply(&mut self, context: &mut Context<'_>, streamed: bool) -> Poll<Reply> {
+        let this = self;
+        if let AskState::Mapped(mapped) = &mut this.state {
+            return match mapped.poll(&this.budget, context, streamed) {
+                Poll::Ready((reply, done)) => {
+                    if done {
+                        this.state = AskState::Answered;
+                    }
+                    Poll::Ready(reply)
+                }
+                Poll::Pending => Poll::Pending,
+            };
+        }
 
         // The fallback's own asks, and a chunked request's fetches, lock the
         // run's state as they are polled.
         if let AskState::Fallback(answer) = &mut this.state {
-            return answer.as_mut().poll(context).map(|reply| {
+            let result = answer.as_mut().poll(context).map(|reply| {
                 if let Reply::Fetch(FetchResult::Data(data)) = &reply
                     && let Some(error) = past(&this.budget, data)
                 {
@@ -1236,13 +1417,59 @@ impl Future for Ask {
                 }
                 reply
             });
+            if streamed && result.is_ready() {
+                this.state = AskState::Answered;
+            }
+            return result;
         }
         if let AskState::Chunks(chunked) = &mut this.state {
-            let Chunked { parts, expect } = chunked.as_mut();
-            return poll_parts(parts, expect, &this.shared, &this.budget, context);
+            if streamed {
+                return match chunked.poll_page(&this.budget, context) {
+                    Poll::Ready((reply, done)) => {
+                        if done {
+                            this.state = AskState::Answered;
+                        }
+                        Poll::Ready(reply)
+                    }
+                    Poll::Pending => Poll::Pending,
+                };
+            }
+            let Chunked { parts, expect, .. } = chunked.as_mut();
+            let result = poll_parts(parts, expect, &this.shared, &this.budget, context);
+            if streamed && result.is_ready() {
+                this.state = AskState::Answered;
+            }
+            return result;
         }
         let mut shared = lock(&this.shared);
         match mem::replace(&mut this.state, AskState::Answered) {
+            AskState::NextPage {
+                fetch,
+                continuation,
+                schema,
+            } => {
+                let Some(id) = next_reply(&mut shared) else {
+                    return Poll::Pending;
+                };
+                if this.raw {
+                    shared.raw.insert(id);
+                }
+                let (request, plan) = (*fetch).clone();
+                let purpose = shared.purpose;
+                shared.fetches.push(FetchStep {
+                    id,
+                    request,
+                    plan,
+                    continuation: Some(continuation),
+                    purpose,
+                });
+                this.state = AskState::Asked {
+                    id,
+                    fetch: Some(fetch),
+                    pages: Some(schema),
+                };
+                Poll::Pending
+            }
             AskState::New(asked) => {
                 // Out of ids, the request is never asked; the run finishes
                 // with the error at its next step.
@@ -1314,6 +1541,18 @@ impl Future for Ask {
                             .get_or_insert_with(|| internal("a page answered no fetch"));
                         return Poll::Pending;
                     };
+                    if streamed {
+                        this.state = AskState::NextPage {
+                            fetch: asked,
+                            continuation,
+                            schema: ArrowData {
+                                schema: Arc::clone(&pages.schema),
+                                received: Arc::clone(&pages.received),
+                                batches: Vec::new(),
+                            },
+                        };
+                        return Poll::Ready(Reply::Fetch(FetchResult::Data(pages)));
+                    }
                     let Some(next) = next_reply(&mut shared) else {
                         return Poll::Pending;
                     };
@@ -1350,10 +1589,148 @@ impl Future for Ask {
                 },
                 Some(reply) => Poll::Ready(reply),
             },
-            AskState::Fallback(_) | AskState::Chunks(_) => {
+            AskState::Fallback(_) | AskState::Chunks(_) | AskState::Mapped(_) => {
                 unreachable!("polled above")
             }
             AskState::Answered => panic!("a request's reply was awaited after it was taken"),
+        }
+    }
+}
+
+impl Chunked {
+    fn poll_page(
+        &mut self,
+        budget: &Option<Box<Budget>>,
+        context: &mut Context<'_>,
+    ) -> Poll<(Reply, bool)> {
+        for part in &mut self.parts {
+            let Part::Asking(ask) = part else {
+                continue;
+            };
+            ask.budget = budget.clone();
+            let Poll::Ready(reply) = ask.poll_reply(context, true) else {
+                return Poll::Pending;
+            };
+            let Reply::Fetch(FetchResult::Data(data)) = reply else {
+                return Poll::Ready((reply, true));
+            };
+            if let Err(error) = check_expected(&self.expect, &data) {
+                return Poll::Ready((Reply::Fetch(FetchResult::Refused(error)), true));
+            }
+            let data = match add_page(self.schema.take(), data) {
+                Ok(data) => data,
+                Err(error) => {
+                    return Poll::Ready((Reply::Fetch(FetchResult::Refused(error)), true));
+                }
+            };
+            let schema = ArrowData {
+                schema: Arc::clone(&data.schema),
+                received: Arc::clone(&data.received),
+                batches: Vec::new(),
+            };
+            self.schema = Some(schema.clone());
+            if matches!(ask.state, AskState::Answered) {
+                *part = Part::Answered(Reply::Fetch(FetchResult::Data(schema)));
+            }
+            let done = self
+                .parts
+                .iter()
+                .all(|part| matches!(part, Part::Answered(_)));
+            return Poll::Ready((Reply::Fetch(FetchResult::Data(data)), done));
+        }
+        Poll::Ready((
+            Reply::Fetch(FetchResult::Refused(internal(
+                "a request bound into no fetch",
+            ))),
+            true,
+        ))
+    }
+}
+
+impl Mapped {
+    fn poll(
+        &mut self,
+        outer: &Option<Box<Budget>>,
+        context: &mut Context<'_>,
+        streamed: bool,
+    ) -> Poll<(Reply, bool)> {
+        loop {
+            if self.active.is_none() {
+                let mut input = self
+                    .input
+                    .take()
+                    .expect("a mapped request retains its input");
+                let mut budget = self.budget.clone();
+                budget.rows = budget.rows.saturating_sub(self.rows);
+                if let Some(outer) = outer {
+                    budget.bytes = budget.bytes.min(outer.bytes);
+                }
+                if !streamed && let Some(pages) = &self.pages {
+                    for batch in &pages.batches {
+                        match crate::memory::batch_bytes(batch) {
+                            Ok(bytes) => budget.bytes = budget.bytes.saturating_sub(bytes),
+                            Err(error) => {
+                                return Poll::Ready((
+                                    Reply::Fetch(FetchResult::Refused(error)),
+                                    true,
+                                ));
+                            }
+                        }
+                    }
+                }
+                let map = Arc::clone(&self.map);
+                self.active = Some(Box::pin(async move {
+                    let reply = input
+                        .next_page(budget.clone())
+                        .await
+                        .expect("a mapped input has another page");
+                    let done = matches!(input.state, AskState::Answered);
+                    match reply {
+                        Reply::Fetch(FetchResult::Data(data)) => {
+                            let rows = data
+                                .batches
+                                .iter()
+                                .map(|batch| batch.num_rows() as u64)
+                                .sum();
+                            let (reply, stop) = map(data, budget).await;
+                            (input, reply, done || stop, rows)
+                        }
+                        other => (input, other, true, 0),
+                    }
+                }));
+            }
+            let Poll::Ready((input, reply, done, rows)) =
+                self.active.as_mut().unwrap().as_mut().poll(context)
+            else {
+                return Poll::Pending;
+            };
+            self.active = None;
+            self.input = Some(input);
+            self.rows = self.rows.saturating_add(rows);
+            let Reply::Fetch(FetchResult::Data(data)) = reply else {
+                return Poll::Ready((reply, true));
+            };
+            let joined = match add_page(self.pages.take(), data) {
+                Ok(data) => data,
+                Err(error) => {
+                    return Poll::Ready((Reply::Fetch(FetchResult::Refused(error)), true));
+                }
+            };
+            if let Some(error) = past(outer, &joined) {
+                return Poll::Ready((Reply::Fetch(FetchResult::Refused(error)), true));
+            }
+            if streamed {
+                self.pages = Some(ArrowData {
+                    schema: Arc::clone(&joined.schema),
+                    received: Arc::clone(&joined.received),
+                    batches: Vec::new(),
+                });
+                return Poll::Ready((Reply::Fetch(FetchResult::Data(joined)), done));
+            }
+            if done {
+                return Poll::Ready((Reply::Fetch(FetchResult::Data(joined)), true));
+            }
+            self.pages = Some(joined);
         }
     }
 }

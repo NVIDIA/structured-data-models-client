@@ -17,16 +17,30 @@ So the label never depends on row order or on the source.
 - Integers are added exactly, as decimals already are, so they never wrap.
 - A mean is the exact sum divided by the count, rounded once.
 - Infinities: one kind gives itself, both kinds give NaN. NaN rows have no value and are skipped.
-- An exact zero sum is +0. A sum past the 32-bit range is an infinity.
+- An exact zero sum is +0. A sum or mean of finite converted values that
+  cannot round to a finite float32 raises a clear model-range error.
+  Intermediate sums may exceed that range and cancel back into it.
 - `MIN` and `MAX` treat -0 as below +0, so the row order never decides between them.
 
 ## Where the fix lives
 
-One place: the label code in `sdm-engine` (`labels.rs`), used for every source.
+The label code in `sdm-engine` (`labels.rs`) is used for every source.
 Floats go through `FloatSum`, a fixed-point sum in units of 2**-149 (the smallest 32-bit float step) held in six 64-bit words.
 Integers go through the existing exact decimal sum at scale 0.
 The row sort in `fold` and the two order-dependent (Kahan) sums are gone.
-Nothing changes in Python, Java or the request.
+Optimized SQL integer sums return two exact parts. The core combines them
+in 128 bits and converts directly to float32, without narrowing back to the
+column's 64 bits. Floating-point and decimal sums use the shared exact
+accumulator rather than a database's order-dependent floating-point `SUM`.
+Nothing changes in Python, Java, source column types or the request format.
+
+Float32 output still rounds ordinary decimal values: an exact total of
+`0.1` is represented as `0.10000000149011612`. This is normal model-format
+rounding, not a change to the stored data. Existing float inputs are still
+converted to float32 before arithmetic; for example, `16777217.0` becomes
+`16777216.0`. Exact accumulation preserves those converted values, not
+precision already lost during input conversion. Out-of-range finite totals
+require rescaling the values before aggregation.
 
 ## Limit
 

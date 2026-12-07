@@ -43,7 +43,7 @@
 //! unit truncated toward zero, a date at its midnight.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
@@ -69,7 +69,7 @@ use sdm_contract::types::Unit;
 use sdm_contract::{CoreError, Detail, Scalar, Sentence};
 use sdm_engine::random::{Entropy, default_rng};
 
-use crate::run::{ArrowData, Asker, Budget, FetchResult, Reply, internal, schema_mismatch};
+use crate::run::{ArrowData, Ask, Asker, Budget, FetchResult, Reply, internal, schema_mismatch};
 
 /// The answer to `request`, an optional request the run's provider does not
 /// declare, within `limits`: the rows the fallback computed, or the
@@ -118,15 +118,186 @@ struct Held<'a> {
 
 /// A scan's rows, as one batch, with the schema the provider handed them
 /// over in (`ArrowData::received`).
+#[derive(Clone)]
 struct Scanned {
     batch: RecordBatch,
     received: SchemaRef,
 }
 
 impl Held<'_> {
-    /// The rows of `columns` of `table` meeting `filters`, at most `most`
-    /// of them where given: asked as a `scan` of at most one row past what
-    /// is left of the row limit.
+    /// Consume a scan one admitted page at a time, retaining only the
+    /// reducer's state. Rows are cumulative; bytes bound the live page,
+    /// seeds and reducer state together, never the sum of discarded pages.
+    async fn reduce(
+        &mut self,
+        table: &Relation,
+        columns: Vec<String>,
+        filters: Vec<Filter>,
+        most: Option<u64>,
+        consume: impl FnMut(&mut Self, Scanned) -> Result<(), CoreError>,
+    ) -> Result<(), Failed> {
+        let declared = &self.asker.capabilities()?.filters;
+        let derived = self.asker.derives(table);
+        let sent = filters
+            .iter()
+            .filter(|filter| {
+                applied_by(filter, declared)
+                    || (derived && matches!(filter, Filter::TimeRange { .. }))
+            })
+            .cloned()
+            .collect();
+        let mut columns = columns;
+        // Source filters may return a superset. Recheck every locally
+        // readable condition, whether or not it was sent to the source.
+        for filter in &filters {
+            columns.extend(filter.columns().into_iter().map(str::to_owned));
+        }
+        let limit = match (self.limits.max_rows.checked_add(1), most) {
+            (Some(past), Some(most)) => Some(past.min(most)),
+            (past, most) => past.or(most),
+        };
+        let rows = 0u64;
+        let budget = |held: &Self, rows: u64| Budget {
+            rows: held.limits.max_rows.saturating_sub(rows),
+            bytes: held.limits.max_bytes.saturating_sub(held.bytes),
+            copies: 1,
+            per_row: 0,
+            past_rows: over(held.request, "max_rows", held.limits.max_rows),
+            past_bytes: over(held.request, "max_bytes", held.limits.max_bytes),
+        };
+        let scan = self.asker.fetch_within(
+            DataRequest::Scan {
+                table: table.clone(),
+                columns: unique(&columns),
+                filters: sent,
+                limit,
+            },
+            budget(self, rows),
+        )?;
+        self.reduce_ask(scan, filters, consume).await
+    }
+
+    async fn reduce_ask(
+        &mut self,
+        mut scan: Ask,
+        filters: Vec<Filter>,
+        mut consume: impl FnMut(&mut Self, Scanned) -> Result<(), CoreError>,
+    ) -> Result<(), Failed> {
+        let mut rows = 0u64;
+        let budget = |held: &Self, rows: u64| Budget {
+            rows: held.limits.max_rows.saturating_sub(rows),
+            bytes: held.limits.max_bytes.saturating_sub(held.bytes),
+            copies: 1,
+            per_row: 0,
+            past_rows: over(held.request, "max_rows", held.limits.max_rows),
+            past_bytes: over(held.request, "max_bytes", held.limits.max_bytes),
+        };
+        while let Some(reply) = scan.next_page(budget(self, rows)).await {
+            let data = match reply {
+                Reply::Fetch(FetchResult::Data(data)) => data,
+                Reply::Fetch(FetchResult::Error(error)) => return Err(Failed::Provider(error)),
+                Reply::Fetch(FetchResult::Refused(error)) => return Err(Failed::Core(error)),
+                _ => {
+                    return Err(
+                        internal("a scan the fallback asked is not answered with data").into(),
+                    );
+                }
+            };
+            let mut page_bytes = 0u64;
+            for batch in &data.batches {
+                rows = rows.saturating_add(batch.num_rows() as u64);
+                page_bytes = page_bytes.saturating_add(crate::memory::batch_bytes(batch)?);
+            }
+            self.reserve(page_bytes)?;
+            let batches = if data.batches.is_empty() {
+                vec![RecordBatch::new_empty(data.schema)]
+            } else {
+                data.batches
+            };
+            for batch in batches {
+                self.check_text_order(&batch)?;
+                let received = if data.received.fields().len() == batch.num_columns() {
+                    Arc::clone(&data.received)
+                } else {
+                    batch.schema()
+                };
+                let mut scanned = Scanned { batch, received };
+                if !filters.is_empty() {
+                    // Filtering retains the raw arrays while allocating a
+                    // filtered copy, mask stack and numeric comparison cast.
+                    fn depth(filter: &Filter) -> u64 {
+                        match filter {
+                            Filter::AllOf { filters } | Filter::AnyOf { filters } => {
+                                1 + filters.iter().map(depth).max().unwrap_or(0)
+                            }
+                            _ => 1,
+                        }
+                    }
+                    let scratch = crate::memory::batch_bytes(&scanned.batch)?.saturating_add(
+                        (scanned.batch.num_rows() as u64)
+                            .saturating_mul(10 + filters.iter().map(depth).max().unwrap_or(0)),
+                    );
+                    self.reserve(scratch)?;
+                    let mask = crate::value_filter::may_hold(&scanned.batch, &filters)?;
+                    scanned.batch =
+                        arrow_select::filter::filter_record_batch(&scanned.batch, &mask.into())
+                            .map_err(|_| internal("the fallback's own filters do not apply"))?;
+                    self.bytes = self.bytes.saturating_sub(scratch);
+                }
+                let scratch = if matches!(
+                    self.request,
+                    DataRequest::CountRows { .. } | DataRequest::Preview { .. }
+                ) {
+                    0
+                } else {
+                    let names: Vec<&str> = match self.request {
+                        DataRequest::Neighbors {
+                            key, order, window, ..
+                        } => {
+                            key.iter()
+                                .map(String::as_str)
+                                .chain(order.iter().flat_map(|order| {
+                                    order.0.iter().map(|term| term.column.as_str())
+                                }))
+                                .chain(window.iter().map(|window| window.column.as_str()))
+                                .collect()
+                        }
+                        DataRequest::Lookup { key, .. } => key.iter().map(String::as_str).collect(),
+                        _ => scanned
+                            .batch
+                            .schema_ref()
+                            .fields()
+                            .iter()
+                            .map(|field| field.name().as_str())
+                            .collect(),
+                    };
+                    let indices: Vec<_> = scanned
+                        .batch
+                        .schema_ref()
+                        .fields()
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(at, field)| {
+                            names.contains(&field.name().as_str()).then_some(at)
+                        })
+                        .collect();
+                    row_work(
+                        &scanned
+                            .batch
+                            .project(&indices)
+                            .map_err(|_| internal("comparison columns cannot be projected"))?,
+                    )?
+                };
+                self.reserve(scratch)?;
+                consume(self, scanned)?;
+                self.bytes = self.bytes.saturating_sub(scratch);
+            }
+            self.bytes = self.bytes.saturating_sub(page_bytes);
+        }
+        Ok(())
+    }
+
+    /// Collect only a preview's bounded result.
     async fn scan(
         &mut self,
         table: &Relation,
@@ -134,83 +305,33 @@ impl Held<'_> {
         filters: Vec<Filter>,
         most: Option<u64>,
     ) -> Result<Scanned, Failed> {
-        // The filters the provider applies go with the scan
-        // ([`applied_by`]); the rest are applied here to the rows read, so
-        // a source is never sent a filter it does not declare.
-        // A time the run derives takes its time range whatever the source
-        // declares: the run applies it to the rows read, bounding them at
-        // the source where it can (`materialize::derived`).
-        let declared = &self.asker.capabilities()?.filters;
-        let derived = self.asker.derives(table);
-        let (sent, kept): (Vec<Filter>, Vec<Filter>) = filters.into_iter().partition(|f| {
-            applied_by(f, declared) || (derived && matches!(f, Filter::TimeRange { .. }))
-        });
-        let mut columns = columns;
-        for filter in &kept {
-            columns.extend(filter.columns().into_iter().map(str::to_owned));
-        }
-        let columns = unique(&columns);
-        let filters = sent;
-        // The row limit holds each scan, a table's rows, on its own: a
-        // request reading several tables (`key_counts` of every table of
-        // a schema) may read each up to the limit. The byte limit holds
-        // everything the request holds at once.
-        let left = self.limits.max_rows;
-        // No limit where neither the row limit nor `most` bounds the scan:
-        // a source is never sent a limit past what it can take (Postgres
-        // refuses a LIMIT past a bigint).
-        let limit = match (left.checked_add(1), most) {
-            (Some(past), Some(most)) => Some(past.min(most)),
-            (past, most) => past.or(most),
-        };
-        // Held to what is left of both limits as each page arrives.
-        let budget = Budget {
-            rows: left,
-            bytes: self.limits.max_bytes.saturating_sub(self.bytes),
-            copies: 1,
-            per_row: 0,
-            past_rows: over(self.request, "max_rows", self.limits.max_rows),
-            past_bytes: over(self.request, "max_bytes", self.limits.max_bytes),
-        };
-        let asked = self
-            .asker
-            .fetch_within(
-                DataRequest::Scan {
-                    table: table.clone(),
-                    columns,
-                    filters,
-                    limit,
-                },
-                budget,
-            )?
-            .await;
-        let data = match asked {
-            Reply::Fetch(FetchResult::Data(data)) => data,
-            Reply::Fetch(FetchResult::Error(error)) => return Err(Failed::Provider(error)),
-            Reply::Fetch(FetchResult::Refused(error)) => return Err(Failed::Core(error)),
-            _ => {
-                return Err(internal("a scan the fallback asked is not answered with data").into());
-            }
-        };
-        let batch = concat_batches(&data.schema, &data.batches)
+        let mut batches = Vec::new();
+        let mut received = None;
+        self.reduce(table, columns, filters, most, |held, scanned| {
+            held.hold(&scanned.batch)?;
+            received = Some(scanned.received);
+            batches.push(scanned.batch);
+            Ok(())
+        })
+        .await?;
+        let schema = batches
+            .first()
+            .ok_or_else(|| internal("a scan returned no schema"))?
+            .schema();
+        let batch = concat_batches(&schema, &batches)
             .map_err(|_| internal("a scan's pages do not make one batch"))?;
-        if batch.num_rows() as u64 > self.limits.max_rows {
-            return Err(over(self.request, "max_rows", self.limits.max_rows).into());
+        Ok(Scanned {
+            batch,
+            received: received.unwrap_or(schema),
+        })
+    }
+
+    fn reserve(&mut self, bytes: u64) -> Result<(), CoreError> {
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes > self.limits.max_bytes {
+            return Err(over(self.request, "max_bytes", self.limits.max_bytes));
         }
-        self.hold(&batch)?;
-        self.check_text_order(&batch)?;
-        let received = if data.received.fields().len() == batch.num_columns() {
-            data.received
-        } else {
-            batch.schema()
-        };
-        let mut scanned = Scanned { batch, received };
-        if !kept.is_empty() {
-            let mask = crate::value_filter::may_hold(&scanned.batch, &kept)?;
-            scanned.batch = arrow_select::filter::filter_record_batch(&scanned.batch, &mask.into())
-                .map_err(|_| internal("the fallback's own filters do not apply"))?;
-        }
-        Ok(scanned)
+        Ok(())
     }
 
     // Only columns compared by the core need compatible collation. Feature
@@ -405,70 +526,124 @@ async fn answered(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<Arrow
         }
         DataRequest::ColumnRanges { table, columns } => {
             named(request, "columns", columns)?;
-            let scanned = held.scan(table, unique(columns), vec![], None).await?;
+            let mut ranges: Vec<Range> = Vec::new();
+            let mut total = 0usize;
+            let key = held.asker.take_schema_key(table);
+            let mut counted = KeyCount::default();
+            let mut asked = columns.clone();
+            if let Some(key) = &key {
+                asked.extend(key.iter().cloned());
+            }
+            held.reduce(table, unique(&asked), vec![], None, |held, scanned| {
+                if let Some(key) = &key {
+                    counted.extend(held, &scanned, key)?;
+                }
+                total += scanned.batch.num_rows();
+                if ranges.is_empty() {
+                    for name in columns {
+                        let at = scanned.index(name)?;
+                        ranges.push(Range::new(
+                            scanned.batch.schema_ref().field(at).clone(),
+                            scanned.received.field(at).clone(),
+                        ));
+                    }
+                }
+                for (name, range) in columns.iter().zip(&mut ranges) {
+                    let before = range.bytes()?;
+                    range.extend(request, scanned.batch.column(scanned.index(name)?))?;
+                    held.bytes = held.bytes.saturating_sub(before);
+                    held.reserve(range.bytes()?)?;
+                }
+                Ok(())
+            })
+            .await?;
+            if let Some(key) = key {
+                held.bytes = held.bytes.saturating_sub(counted.key_bytes);
+                held.asker
+                    .remember_counted(table.clone(), key, counted.summary());
+            }
             let mut out = Out::default();
-            out.push_count("count", scanned.batch.num_rows());
-            for name in columns {
-                let at = scanned.index(name)?;
-                let column = scanned.batch.column(at);
-                let present = all_valid(std::slice::from_ref(column));
-                let rows = ordered_rows(request, "columns", std::slice::from_ref(column))?;
-                let mut held_rows: Vec<u32> = (0..column.len())
-                    .filter(|&row| holds(&present, row))
-                    .map(position)
-                    .collect();
-                held_rows.sort_by(|&a, &b| rows.row(a as usize).cmp(&rows.row(b as usize)));
-                for (label, pick) in [("min", held_rows.first()), ("max", held_rows.last())] {
-                    let picked = take(column, &UInt32Array::from(vec![pick.copied()]), None)
-                        .map_err(|_| internal("a column's extreme value cannot be taken"))?;
-                    let field = scanned.batch.schema_ref().field(at).clone();
-                    let received = scanned.received.field(at).clone();
+            out.push_count("count", total);
+            for range in ranges {
+                for (label, value) in [("min", range.low), ("max", range.high)] {
+                    let value = value
+                        .map(|(_, value)| value)
+                        .unwrap_or_else(|| arrow_array::new_null_array(range.field.data_type(), 1));
                     out.push(
-                        field.with_name(label).with_nullable(true),
-                        received.with_name(label).with_nullable(true),
-                        picked,
+                        range.field.clone().with_name(label).with_nullable(true),
+                        range.received.clone().with_name(label).with_nullable(true),
+                        value,
                     );
                 }
-                out.push_count("count", held_rows.len());
+                out.push_count("count", range.count);
             }
             held.finish(out)
         }
         DataRequest::RepeatedKey { table, key } => {
             named(request, "key", key)?;
-            let scanned = held.scan(table, unique(key), vec![], None).await?;
-            let arrays = scanned.columns(key)?;
-            let present = all_valid(&arrays);
-            let rows = equal_rows(request, "key", &arrays)?;
-            let mut seen = BTreeSet::new();
-            let repeated = (0..scanned.batch.num_rows())
-                .filter(|&row| holds(&present, row))
-                .find(|&row| !seen.insert(rows.row(row)));
-            let kept: Vec<u32> = repeated.into_iter().map(position).collect();
-            let mut out = Out::default();
-            out.project(&scanned, key, &kept)?;
-            held.finish(out)
+            if let Some(data) = held.asker.take_repeated(table, key) {
+                return Ok(data);
+            }
+            let mut counted = KeyCount::default();
+            held.reduce(table, unique(key), vec![], None, |held, scanned| {
+                counted.extend(held, &scanned, key)
+            })
+            .await?;
+            counted
+                .example
+                .ok_or_else(|| internal("a key scan returned no schema").into())
         }
         DataRequest::KeyCounts { keys } => {
             let (mut positions, mut counts) = (vec![], [vec![], vec![], vec![]]);
+            let mut tables = BTreeMap::<Relation, Vec<usize>>::new();
+            let mut counted: Vec<KeyCount> = (0..keys.len()).map(|_| KeyCount::default()).collect();
             for (at, key) in keys.iter().enumerate() {
-                let scanned = held
-                    .scan(&key.table, unique(&key.columns), vec![], None)
-                    .await?;
-                let arrays = scanned.columns(&key.columns)?;
-                let present = all_valid(&arrays);
-                let rows = equal_rows(request, "keys", &arrays)?;
-                let total = scanned.batch.num_rows();
-                let distinct: BTreeSet<_> = (0..total)
-                    .filter(|&row| holds(&present, row))
-                    .map(|row| rows.row(row))
+                if let Some(summary) = held.asker.take_counted(&key.table, &key.columns) {
+                    counted[at] = KeyCount {
+                        total: summary.total,
+                        distinct: summary.distinct,
+                        missing: summary.missing,
+                        example: summary.example,
+                        ..KeyCount::default()
+                    };
+                } else {
+                    tables.entry(key.table.clone()).or_default().push(at);
+                }
+            }
+            for (table, indices) in tables {
+                let columns = indices
+                    .iter()
+                    .flat_map(|&at| keys[at].columns.iter().cloned())
                     .collect();
-                let missing = (0..total).filter(|&row| !holds(&present, row)).count();
-                // Labelled as the dialects label it: its label, where it
-                // gives one, else its position.
+                held.reduce(&table, columns, vec![], None, |held, scanned| {
+                    for &at in &indices {
+                        counted[at].extend(held, &scanned, &keys[at].columns)?;
+                    }
+                    Ok(())
+                })
+                .await?;
+                // Distinct sets are needed only through this table's final
+                // page. Keep the single duplicate example for schema checks.
+                for &at in &indices {
+                    held.bytes = held.bytes.saturating_sub(counted[at].key_bytes);
+                    counted[at].seen.clear();
+                }
+            }
+            for (at, (key, counted)) in keys.iter().zip(counted).enumerate() {
                 positions
                     .push(i32::try_from(key.label_at(at)).map_err(|_| internal("too many keys"))?);
-                for (count, value) in counts.iter_mut().zip([total, distinct.len(), missing]) {
+                for (count, value) in
+                    counts
+                        .iter_mut()
+                        .zip([counted.total, counted.distinct, counted.missing])
+                {
                     count.push(i64_of(value)?);
+                }
+                if let Some(example) = counted.example
+                    && example.batches.iter().any(|batch| batch.num_rows() != 0)
+                {
+                    held.asker
+                        .remember_repeated(key.table.clone(), key.columns.clone(), example);
                 }
             }
             let [n, d, z] = counts;
@@ -484,17 +659,36 @@ async fn answered(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<Arrow
             held.finish(Out::fixed(&fields, columns))
         }
         DataRequest::TimeBounds { columns } => {
-            let (mut positions, mut lows, mut highs) = (vec![], vec![], vec![]);
+            let mut lows = vec![None; columns.len()];
+            let mut highs = vec![None; columns.len()];
+            let mut tables = BTreeMap::<Relation, Vec<usize>>::new();
             for (at, column) in columns.iter().enumerate() {
-                let scanned = held
-                    .scan(&column.table, vec![column.column.clone()], vec![], None)
-                    .await?;
-                let index = scanned.index(&column.column)?;
-                let times = held.times_us("columns", scanned.batch.column(index))?;
-                positions.push(i32::try_from(at).map_err(|_| internal("too many columns"))?);
-                lows.push(times.iter().flatten().min().copied());
-                highs.push(times.iter().flatten().max().copied());
+                tables.entry(column.table.clone()).or_default().push(at);
             }
+            for (table, indices) in tables {
+                let names = indices
+                    .iter()
+                    .map(|&at| columns[at].column.clone())
+                    .collect();
+                held.reduce(&table, names, vec![], None, |held, scanned| {
+                    for &at in &indices {
+                        let index = scanned.index(&columns[at].column)?;
+                        for time in held
+                            .times_us("columns", scanned.batch.column(index))?
+                            .into_iter()
+                            .flatten()
+                        {
+                            lows[at] = Some(lows[at].map_or(time, |low: i64| low.min(time)));
+                            highs[at] = Some(highs[at].map_or(time, |high: i64| high.max(time)));
+                        }
+                    }
+                    Ok(())
+                })
+                .await?;
+            }
+            let positions = (0..columns.len())
+                .map(|at| i32::try_from(at).map_err(|_| internal("too many columns")))
+                .collect::<Result<Vec<_>, _>>()?;
             let columns: Vec<ArrayRef> = vec![
                 Arc::new(Int32Array::from(positions)),
                 Arc::new(TimestampMicrosecondArray::from(lows)),
@@ -526,23 +720,7 @@ async fn answered(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<Arrow
                 .ok_or_else(|| {
                     refused(request, "seed", "a sample's seed is a non-negative integer")
                 })?;
-            let projected = unique(columns);
-            // The filters the provider does not apply are applied by the
-            // scan, before the draw, so the sample is of the rows that may
-            // meet them all.
-            let scanned = held
-                .scan(table, projected.clone(), filters.clone(), None)
-                .await?;
-            // A defined ordering of the same data: every projected column,
-            // by the row format's order, so equal rows are equal in all.
-            let rows = ordered_rows(request, "columns", &scanned.columns(&projected)?)?;
-            let mut drawn: Vec<u32> = (0..scanned.batch.num_rows()).map(position).collect();
-            drawn.sort_by(|&a, &b| rows.row(a as usize).cmp(&rows.row(b as usize)));
-            default_rng(&Entropy::from_u128(seed)).shuffle(&mut drawn);
-            drawn.truncate(usize_of(*n));
-            let mut out = Out::default();
-            out.project(&scanned, columns, &drawn)?;
-            held.finish(out)
+            stream_sample(held, table, columns, filters, *n, seed).await
         }
         DataRequest::Neighbors {
             table,
@@ -602,30 +780,24 @@ async fn answered(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<Arrow
             // else the rows a scan for the keys returns. A built-in SQL
             // source applies no key filter in a scan, so a scan would read
             // every entity's rows where the seeds are a few of them.
-            let (scanned, mut pairs) = match derived {
+            let native = match derived {
                 Some(time) if capabilities.optional.contains(&OptionalRequest::Neighbors) => {
                     let bound = native_negative
                         .then(|| per_seed.as_ref().zip(order.as_ref()))
                         .flatten();
-                    neighbors_of(held, &time, table, key, unique(&asked), &seeds, bound).await?
+                    Some(neighbors_of(
+                        held,
+                        time,
+                        table,
+                        key,
+                        unique(&asked),
+                        &seeds,
+                        bound,
+                    )?)
                 }
-                _ => {
-                    let scanned = held.scan(table, unique(&asked), filters, None).await?;
-                    let pairs = joined(request, &scanned, key, &seeds)?;
-                    (scanned, pairs)
-                }
+                _ => None,
             };
-            if let Some(window) = window {
-                pairs = within(held, &scanned, &seeds, window, pairs)?;
-            }
-            if let (Some(limit), Some(TieBreak(terms))) = (limit, order) {
-                pairs = first_per_seed(held, &scanned, &seeds, terms, limit, pairs)?;
-            }
-            let mut out = Out::default();
-            out.batch(&seeds, &pairs)?;
-            let rows: Vec<u32> = pairs.iter().map(|&(_, row)| row).collect();
-            out.project(&scanned, columns, &rows)?;
-            held.finish(out)
+            stream_neighbors(held, unique(&asked), filters, &seeds, limit, native).await
         }
         DataRequest::Lookup {
             table,
@@ -638,34 +810,64 @@ async fn answered(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<Arrow
             let mut asked = key.clone();
             asked.extend(columns.iter().cloned());
             let filters = key_in(held, key, &seeds)?.into_iter().collect();
-            let scanned = held.scan(table, unique(&asked), filters, None).await?;
-            let pairs = joined(request, &scanned, key, &seeds)?;
-            // One row per batch holding a match, with the count of matches
-            // over the batch, in the order the batches first match.
             let batches = batch_rows(request, &seeds)?;
-            let mut first: Vec<(u32, u32)> = vec![];
-            let mut matches: BTreeMap<_, (usize, i64)> = BTreeMap::new();
-            for &(seed, row) in &pairs {
-                let entry = matches
-                    .entry(batches.row(seed as usize))
-                    .or_insert_with(|| {
-                        first.push((seed, row));
-                        (first.len() - 1, 0)
-                    });
-                entry.1 += 1;
-            }
-            let mut counts = vec![0; first.len()];
-            for (at, count) in matches.into_values() {
-                counts[at] = count;
-            }
+            // Batch -> first match in original seed/scan order and exact
+            // multiplicity. No vector of all matching pairs is constructed.
+            let mut matches: BTreeMap<Vec<u8>, (u32, u64, Scanned, i64)> = BTreeMap::new();
+            let mut offset = 0u64;
+            let mut empty = None;
+            held.reduce(table, unique(&asked), filters, None, |held, scanned| {
+                if empty.is_none() {
+                    empty = Some(scanned.empty());
+                }
+                visit_joined(request, &scanned, key, &seeds, |seed, row| {
+                    let batch = batches.row(seed as usize).as_ref().to_vec();
+                    let ordinal = offset + u64::from(row);
+                    match matches.get_mut(&batch) {
+                        Some((first_seed, first_row, first, count)) => {
+                            *count = count
+                                .checked_add(1)
+                                .ok_or_else(|| internal("a lookup's match count is too large"))?;
+                            if (seed, ordinal) < (*first_seed, *first_row) {
+                                held.bytes = held
+                                    .bytes
+                                    .saturating_sub(crate::memory::batch_bytes(&first.batch)?);
+                                *first = scanned.one(row)?;
+                                held.hold(&first.batch)?;
+                                *first_seed = seed;
+                                *first_row = ordinal;
+                            }
+                        }
+                        None => {
+                            let first = scanned.one(row)?;
+                            held.reserve(batch.len() as u64 + 128)?;
+                            held.hold(&first.batch)?;
+                            matches.insert(batch, (seed, ordinal, first, 1));
+                        }
+                    }
+                    Ok(())
+                })?;
+                offset += scanned.batch.num_rows() as u64;
+                Ok(())
+            })
+            .await?;
+            let mut found: Vec<_> = matches.into_values().collect();
+            found.sort_by_key(|(seed, row, _, _)| (*seed, *row));
+            let counts: Vec<i64> = found.iter().map(|(_, _, _, count)| *count).collect();
+            let pairs: Vec<_> = found
+                .iter()
+                .enumerate()
+                .map(|(at, (seed, _, _, _))| (*seed, position(at)))
+                .collect();
+            let scanned = combine(found.into_iter().map(|(_, _, row, _)| row).collect(), empty)?;
             let mut out = Out::default();
-            out.batch(&seeds, &first)?;
+            out.batch(&seeds, &pairs)?;
             out.push(
                 Field::new(MATCHES_COLUMN, DataType::Int64, false),
                 Field::new(MATCHES_COLUMN, DataType::Int64, false),
                 Arc::new(Int64Array::from(counts)),
             );
-            let rows: Vec<u32> = first.iter().map(|&(_, row)| row).collect();
+            let rows: Vec<u32> = pairs.iter().map(|&(_, row)| row).collect();
             out.project(&scanned, columns, &rows)?;
             held.finish(out)
         }
@@ -679,11 +881,20 @@ async fn answered(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<Arrow
             if columns.is_empty() {
                 columns.push(first_column(held, table).await?);
             }
-            let scanned = held
-                .scan(table, unique(&columns), filters.clone(), None)
-                .await?;
+            let mut count = 0usize;
+            held.reduce(
+                table,
+                unique(&columns),
+                filters.clone(),
+                None,
+                |_, scanned| {
+                    count += scanned.batch.num_rows();
+                    Ok(())
+                },
+            )
+            .await?;
             let mut out = Out::default();
-            out.push_count("rows", scanned.batch.num_rows());
+            out.push_count("rows", count);
             held.finish(out)
         }
         DataRequest::Describe { .. } | DataRequest::Scan { .. } => {
@@ -693,6 +904,506 @@ async fn answered(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<Arrow
             Err(internal("a join path read reached the fallback").into())
         }
     }
+}
+
+/// A row chosen by its canonical encoded order. Copies hold only one row,
+/// never a slice retaining a source page.
+#[derive(Clone)]
+struct Picked {
+    key: Vec<u8>,
+    row: Scanned,
+}
+
+impl Picked {
+    fn bytes(&self) -> Result<u64, CoreError> {
+        Ok((self.key.len() as u64)
+            .saturating_add(crate::memory::batch_bytes(&self.row.batch)?)
+            .saturating_add(64))
+    }
+}
+
+/// Keep an extremum and charge its retained storage before the next page.
+fn pick_extreme(
+    held: &mut Held<'_>,
+    current: &mut Option<Picked>,
+    scanned: &Scanned,
+    key: &[u8],
+    at: usize,
+    minimum: bool,
+) -> Result<(), CoreError> {
+    if current.as_ref().is_some_and(|old| {
+        if minimum {
+            old.key.as_slice() <= key
+        } else {
+            old.key.as_slice() >= key
+        }
+    }) {
+        return Ok(());
+    }
+    let picked = Picked {
+        key: key.to_vec(),
+        row: scanned.one(position(at))?,
+    };
+    if let Some(old) = current {
+        held.bytes = held.bytes.saturating_sub(old.bytes()?);
+    }
+    held.reserve(picked.bytes()?)?;
+    *current = Some(picked);
+    Ok(())
+}
+
+/// A lexicographic pivot between two distinct encoded rows. Choosing the
+/// midpoint at the first different byte bounds progress by key width,
+/// including prefix keys and adjacent byte values.
+fn midpoint(low: &[u8], high: &[u8]) -> Vec<u8> {
+    let width = low.len().max(high.len());
+    let mut sum = vec![0u8; width + 1];
+    let mut carry = 0u16;
+    for at in (0..width).rev() {
+        let value = u16::from(low.get(at).copied().unwrap_or(0))
+            + u16::from(high.get(at).copied().unwrap_or(0))
+            + carry;
+        sum[at + 1] = value as u8;
+        carry = value >> 8;
+    }
+    sum[0] = carry as u8;
+    let mut remainder = 0u16;
+    for byte in &mut sum {
+        let value = remainder * 256 + u16::from(*byte);
+        *byte = (value / 2) as u8;
+        remainder = value % 2;
+    }
+    let pivot = sum[1..].to_vec();
+    if pivot.as_slice() <= low || pivot.as_slice() >= high {
+        high.to_vec()
+    } else {
+        pivot
+    }
+}
+
+/// Preserve the registered sorted-row PCG permutation exactly. The first
+/// scan counts rows; only the rank permutation (charged to max_bytes) is
+/// shuffled. Subsequent bounded scans locate those ranks by simultaneous
+/// ordered pivots, retaining extrema and selected rows, never the table.
+async fn stream_sample(
+    held: &mut Held<'_>,
+    table: &Relation,
+    columns: &[String],
+    filters: &[Filter],
+    n: u64,
+    seed: u128,
+) -> Result<ArrowData, Failed> {
+    let request = held.request;
+    let projected = unique(columns);
+    // Hosts consume attachments once; every sample pass gets fresh handles.
+    let mut filter_keys = BTreeMap::new();
+    for id in request.key_sets() {
+        let data = held.asker.taken(id)?;
+        for batch in &data.batches {
+            held.hold(batch)?;
+        }
+        filter_keys.insert(id, data);
+    }
+    let sample_asker = held.asker.clone();
+    let fresh_filters = || -> Result<Vec<Filter>, CoreError> {
+        let mut scan = DataRequest::Scan {
+            table: table.clone(),
+            columns: projected.clone(),
+            filters: filters.to_vec(),
+            limit: None,
+        };
+        let mut renamed = BTreeMap::new();
+        for (id, data) in &filter_keys {
+            renamed.insert(
+                *id,
+                sample_asker.attach(crate::run::Attachment::Arrow(data.clone()))?,
+            );
+        }
+        scan.rename_attachments(&renamed);
+        let DataRequest::Scan { filters, .. } = scan else {
+            unreachable!()
+        };
+        Ok(filters)
+    };
+    let base = held.bytes;
+    let mut total = 0usize;
+    let mut low = None;
+    let mut high = None;
+    let mut empty = None;
+    held.reduce(
+        table,
+        projected.clone(),
+        fresh_filters()?,
+        None,
+        |held, scanned| {
+            if empty.is_none() {
+                empty = Some(scanned.empty());
+            }
+            let rows = ordered_rows(request, "columns", &scanned.columns(&projected)?)?;
+            for at in 0..scanned.batch.num_rows() {
+                let row = rows.row(at);
+                pick_extreme(held, &mut low, &scanned, row.as_ref(), at, true)?;
+                pick_extreme(held, &mut high, &scanned, row.as_ref(), at, false)?;
+            }
+            total += scanned.batch.num_rows();
+            Ok(())
+        },
+    )
+    .await?;
+    // Charge the complete permutation before allocating it; it contains
+    // ranks, not source rows. Its PCG draws match `shuffle(0..total)`.
+    let permutation_bytes = (total as u64).saturating_mul(std::mem::size_of::<usize>() as u64);
+    held.reserve(permutation_bytes)?;
+    let mut drawn: Vec<usize> = (0..total).collect();
+    default_rng(&Entropy::from_u128(seed)).shuffle(&mut drawn);
+    drawn.truncate(usize_of(n));
+    drawn.shrink_to_fit();
+    held.bytes = base;
+    held.reserve((drawn.len() as u64).saturating_mul(std::mem::size_of::<usize>() as u64))?;
+    struct Selection {
+        rank: usize,
+        low: Picked,
+        high: Picked,
+    }
+    let mut selections = Vec::new();
+    if let (Some(low), Some(high)) = (low, high) {
+        for rank in drawn {
+            held.reserve(low.bytes()?.saturating_add(high.bytes()?))?;
+            selections.push(Selection {
+                rank,
+                low: low.clone(),
+                high: high.clone(),
+            });
+        }
+    }
+    while selections
+        .iter()
+        .any(|selection| selection.low.key != selection.high.key)
+    {
+        let mut pivots: Vec<Vec<u8>> = selections
+            .iter()
+            .filter(|selection| selection.low.key != selection.high.key)
+            .map(|selection| midpoint(&selection.low.key, &selection.high.key))
+            .collect();
+        pivots.sort();
+        pivots.dedup();
+        held.reserve(pivots.iter().map(|pivot| pivot.len() as u64 + 64).sum())?;
+        let mut gaps = vec![0usize; pivots.len() + 1];
+        let mut equal = vec![0usize; pivots.len()];
+        let mut exact: Vec<Option<Picked>> = vec![None; pivots.len()];
+        let mut lows: Vec<Option<Picked>> = vec![None; pivots.len() + 1];
+        let mut highs: Vec<Option<Picked>> = vec![None; pivots.len() + 1];
+        held.reduce(
+            table,
+            projected.clone(),
+            fresh_filters()?,
+            None,
+            |held, scanned| {
+                let rows = ordered_rows(request, "columns", &scanned.columns(&projected)?)?;
+                for at in 0..scanned.batch.num_rows() {
+                    let row = rows.row(at);
+                    match pivots.binary_search_by(|pivot| pivot.as_slice().cmp(row.as_ref())) {
+                        Ok(pivot) => {
+                            equal[pivot] += 1;
+                            pick_extreme(
+                                held,
+                                &mut exact[pivot],
+                                &scanned,
+                                row.as_ref(),
+                                at,
+                                true,
+                            )?;
+                        }
+                        Err(gap) => {
+                            gaps[gap] += 1;
+                            pick_extreme(held, &mut lows[gap], &scanned, row.as_ref(), at, true)?;
+                            pick_extreme(held, &mut highs[gap], &scanned, row.as_ref(), at, false)?;
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        if gaps.iter().sum::<usize>() + equal.iter().sum::<usize>() != total {
+            return Err(refused(
+                request,
+                "table",
+                "the source changed while locating sampled ranks",
+            )
+            .into());
+        }
+        let mut below = Vec::with_capacity(pivots.len());
+        let mut count = 0;
+        for at in 0..pivots.len() {
+            count += gaps[at];
+            below.push(count);
+            count += equal[at];
+        }
+        for selection in &mut selections {
+            if selection.low.key == selection.high.key {
+                continue;
+            }
+            let pivot = midpoint(&selection.low.key, &selection.high.key);
+            let at = pivots
+                .binary_search(&pivot)
+                .map_err(|_| internal("a sample pivot disappeared"))?;
+            if selection.rank < below[at] {
+                let candidate = (0..=at)
+                    .rev()
+                    .find_map(|gap| {
+                        highs[gap].as_ref().or_else(|| {
+                            gap.checked_sub(1)
+                                .and_then(|previous| exact[previous].as_ref())
+                        })
+                    })
+                    .ok_or_else(|| internal("a sample rank has no upper bound"))?;
+                if candidate.key >= selection.high.key {
+                    return Err(refused(
+                        request,
+                        "table",
+                        "the source changed while locating sampled ranks",
+                    )
+                    .into());
+                }
+                selection.high = candidate.clone();
+            } else if selection.rank < below[at] + equal[at] {
+                let candidate = exact[at]
+                    .as_ref()
+                    .ok_or_else(|| internal("a sample rank has no equal row"))?;
+                selection.low = candidate.clone();
+                selection.high = candidate.clone();
+            } else {
+                let candidate = (at + 1..lows.len())
+                    .find_map(|gap| {
+                        lows[gap]
+                            .as_ref()
+                            .or_else(|| exact.get(gap).and_then(Option::as_ref))
+                    })
+                    .ok_or_else(|| internal("a sample rank has no lower bound"))?;
+                if candidate.key <= selection.low.key {
+                    return Err(refused(
+                        request,
+                        "table",
+                        "the source changed while locating sampled ranks",
+                    )
+                    .into());
+                }
+                selection.low = candidate.clone();
+            }
+        }
+        held.bytes = base + (selections.len() * std::mem::size_of::<usize>()) as u64;
+        for selection in &selections {
+            held.reserve(
+                selection
+                    .low
+                    .bytes()?
+                    .saturating_add(selection.high.bytes()?),
+            )?;
+        }
+        // The bucket extrema are dropped here before another scan begins.
+    }
+    let scanned = combine(
+        selections
+            .into_iter()
+            .map(|selection| selection.low.row)
+            .collect(),
+        empty,
+    )?;
+    let mut out = Out::default();
+    out.project(
+        &scanned,
+        columns,
+        &(0..scanned.batch.num_rows())
+            .map(position)
+            .collect::<Vec<_>>(),
+    )?;
+    held.finish(out)
+}
+
+/// A bounded neighbor result. Per-batch top-k state is independent of
+/// how many source rows or matching seed/row pairs were discarded.
+async fn stream_neighbors(
+    held: &mut Held<'_>,
+    asked: Vec<String>,
+    filters: Vec<Filter>,
+    seeds: &RecordBatch,
+    limit: Option<u64>,
+    native: Option<Ask>,
+) -> Result<ArrowData, Failed> {
+    let request = held.request;
+    let DataRequest::Neighbors {
+        table,
+        key,
+        columns,
+        window,
+        order,
+        ..
+    } = request
+    else {
+        return Err(internal("a neighbor reducer received another request").into());
+    };
+    let window = window.as_ref();
+    let order = order.as_ref();
+    let batches = batch_rows(request, seeds)?;
+    let limited = limit.zip(order);
+    type Rank = (Vec<u8>, u32, u64);
+    struct Kept {
+        seed: u32,
+        row: Scanned,
+        bytes: u64,
+    }
+    let mut groups: BTreeMap<Vec<u8>, BTreeMap<Rank, Kept>> = BTreeMap::new();
+    let mut empty = None;
+    let mut offset = 0u64;
+    let native_rows = native.is_some();
+    let consume = |held: &mut Held<'_>, scanned: Scanned| {
+        if empty.is_none() {
+            empty = Some(scanned.empty());
+        }
+        let times = window
+            .map(|window| {
+                held.times_ns(
+                    "window",
+                    scanned.batch.column(scanned.index(&window.column)?),
+                )
+            })
+            .transpose()?;
+        let mut bounds = Vec::new();
+        if let Some(window) = window {
+            for (bound, lower) in [(&window.lower, true), (&window.upper, false)] {
+                if let Some(bound) = bound {
+                    let values = seed_column(seeds, &bound.seed_column)?;
+                    if values.data_type() != &DataType::Timestamp(TimeUnit::Nanosecond, None) {
+                        return Err(internal(
+                            "a window bound's seed column is not a timestamp[ns]",
+                        ));
+                    }
+                    bounds.push((values, lower, bound.inclusive));
+                }
+            }
+        }
+        let ordering = if let Some((_, TieBreak(terms))) = limited {
+            let mut arrays = Vec::new();
+            let mut fields = Vec::new();
+            for term in terms {
+                let column = scanned.batch.column(scanned.index(&term.column)?);
+                let values = if term.as_timestamp {
+                    Arc::new(Decimal128Array::from(held.times_ns("order", column)?)) as ArrayRef
+                } else {
+                    compared(column)
+                };
+                fields.push(SortField::new_with_options(
+                    values.data_type().clone(),
+                    SortOptions {
+                        descending: term.descending,
+                        nulls_first: !term.nulls_last,
+                    },
+                ));
+                arrays.push(values);
+            }
+            let converter = RowConverter::new(fields).map_err(|_| unordered(request, "order"))?;
+            Some(convert(request, "order", &converter, &arrays)?)
+        } else {
+            None
+        };
+        let mut visit = |seed: u32, row: u32| {
+            if let Some(times) = &times {
+                let Some(time) = times[row as usize] else {
+                    return Ok(());
+                };
+                for (values, lower, inclusive) in &bounds {
+                    let values = values.as_primitive::<TimestampNanosecondType>();
+                    if values.is_null(seed as usize) {
+                        return Ok(());
+                    }
+                    let bound = i128::from(values.value(seed as usize));
+                    let within = match (*lower, *inclusive) {
+                        (true, true) => time >= bound,
+                        (true, false) => time > bound,
+                        (false, true) => time <= bound,
+                        (false, false) => time < bound,
+                    };
+                    if !within {
+                        return Ok(());
+                    }
+                }
+            }
+            if limited.is_some_and(|(limit, _)| limit == 0) {
+                return Ok(());
+            }
+            let batch_row = batches.row(seed as usize);
+            let batch = batch_row.as_ref();
+            let rank = (
+                ordering
+                    .as_ref()
+                    .map_or_else(Vec::new, |rows| rows.row(row as usize).as_ref().to_vec()),
+                seed,
+                offset + u64::from(row),
+            );
+            let group = groups.entry(batch.to_vec()).or_default();
+            if let Some((limit, _)) = limited
+                && group.len() as u64 >= limit
+            {
+                if group
+                    .last_key_value()
+                    .is_some_and(|(last, _)| last <= &rank)
+                {
+                    return Ok(());
+                }
+                if let Some((_, removed)) = group.pop_last() {
+                    held.bytes = held.bytes.saturating_sub(removed.bytes);
+                }
+            }
+            let row = scanned.one(row)?;
+            let bytes = crate::memory::batch_bytes(&row.batch)?
+                .saturating_add(rank.0.len() as u64)
+                .saturating_add(batch.len() as u64)
+                .saturating_add(128);
+            held.reserve(bytes)?;
+            group.insert(rank, Kept { seed, row, bytes });
+            Ok(())
+        };
+        if native_rows {
+            let seed_rows = scanned
+                .batch
+                .column_by_name(NATIVE_SEED)
+                .ok_or_else(|| internal("native neighbors lost their seed positions"))?
+                .as_primitive::<arrow_array::types::UInt32Type>();
+            for row in 0..scanned.batch.num_rows() {
+                visit(seed_rows.value(row), position(row))?;
+            }
+        } else {
+            visit_joined(request, &scanned, key, seeds, visit)?;
+        }
+        offset += scanned.batch.num_rows() as u64;
+        Ok(())
+    };
+    match native {
+        Some(ask) => held.reduce_ask(ask, Vec::new(), consume).await?,
+        None => held.reduce(table, asked, filters, None, consume).await?,
+    }
+    let mut retained: Vec<_> = groups.into_values().flat_map(BTreeMap::into_iter).collect();
+    if limited.is_none() {
+        retained.sort_by_key(|((_, seed, row), _)| (*seed, *row));
+    }
+    let pairs: Vec<_> = retained
+        .iter()
+        .enumerate()
+        .map(|(at, (_, kept))| (kept.seed, position(at)))
+        .collect();
+    let scanned = combine(
+        retained.into_iter().map(|(_, kept)| kept.row).collect(),
+        empty,
+    )?;
+    let mut out = Out::default();
+    out.batch(seeds, &pairs)?;
+    out.project(
+        &scanned,
+        columns,
+        &(0..pairs.len()).map(position).collect::<Vec<_>>(),
+    )?;
+    held.finish(out)
 }
 
 /// The first column of `table`, as the provider's catalog lists it.
@@ -743,7 +1454,7 @@ fn applied_by(filter: &Filter, declared: &BTreeSet<FilterKind>) -> bool {
 /// The scan's filter to the rows whose `key` one of `seeds` holds, so a
 /// scan for a few keys returns their rows, not the whole table; none
 /// where the provider does not apply it ([`applied_by`]), which then
-/// scans the whole table. [`joined`] still pairs each row with its seeds.
+/// scans the whole table. [`visit_joined`] still pairs each row with its seeds.
 /// A key set past the provider's keys per request is asked in parts.
 fn key_in(
     held: &Held<'_>,
@@ -854,18 +1565,20 @@ fn time_range(
 /// of `seeds`, asked of the source as a `neighbors` of no window, with
 /// an unbounded native negative limit where given, otherwise no limit
 /// or order; `asked` read with the time's own column in place of the
-/// time, and the time read on them; and each seed's rows, as [`joined`]
+/// time, and the time read on them; and each seed's rows, as [`visit_joined`]
 /// pairs them, of its own batch. The windows and limits are the caller's
 /// to apply.
-async fn neighbors_of(
+const NATIVE_SEED: &str = "__sdm_fallback_seed__";
+
+fn neighbors_of(
     held: &mut Held<'_>,
-    time: &crate::materialize::derived::DerivedTime,
+    time: Arc<crate::materialize::derived::DerivedTime>,
     table: &Relation,
     key: &[String],
     asked: Vec<String>,
     seeds: &RecordBatch,
     native_bound: Option<(&NeighborLimit, &TieBreak)>,
-) -> Result<(Scanned, Vec<(u32, u32)>), Failed> {
+) -> Result<Ask, Failed> {
     let mut columns: Vec<String> = asked
         .into_iter()
         .filter(|c| c != time.column() && !key.contains(c))
@@ -895,84 +1608,121 @@ async fn neighbors_of(
         past_rows: over(held.request, "max_rows", held.limits.max_rows),
         past_bytes: over(held.request, "max_bytes", held.limits.max_bytes),
     };
-    let answer = held
-        .asker
-        .fetch_within(
-            DataRequest::Neighbors {
-                table: table.clone(),
-                key: key.to_vec(),
-                columns,
-                seeds: crate::materialize::key_set(held.asker, seeds.clone())?,
-                window: None,
-                per_seed,
-                order,
-            },
-            budget,
-        )?
-        .await;
-    let data = match answer {
-        Reply::Fetch(FetchResult::Data(data)) => data,
-        Reply::Fetch(FetchResult::Error(error)) => return Err(Failed::Provider(error)),
-        Reply::Fetch(FetchResult::Refused(error)) => return Err(Failed::Core(error)),
-        _ => return Err(internal("a neighbors read is not answered with data").into()),
+    let request = DataRequest::Neighbors {
+        table: table.clone(),
+        key: key.to_vec(),
+        columns,
+        seeds: crate::materialize::key_set(held.asker, seeds.clone())?,
+        window: None,
+        per_seed,
+        order,
     };
-    let batch = concat_batches(&data.schema, &data.batches)
-        .map_err(|_| internal("a neighbors read's pages do not make one batch"))?;
-    held.hold(&batch)?;
-    let batches = crate::materialize::batches(&batch, seeds.num_rows())?;
-    // The answer names each row's seed by its batch; the keys, which the
-    // answer leaves out, are the seed's.
-    let seed_batch = arrow_cast::cast(&seed_column(seeds, SEED_BATCH)?, &DataType::Int64)
-        .map_err(|_| internal("a seed's batch is not an integer"))?;
-    let seed_batch = seed_batch.as_primitive::<Int64Type>();
-    let mut of_batch: BTreeMap<i64, u32> = BTreeMap::new();
-    for row in 0..seeds.num_rows() {
-        if seed_batch.is_valid(row) {
-            of_batch
-                .entry(seed_batch.value(row))
-                .or_insert(position(row));
-        }
-    }
-    let seed_rows: Vec<u32> = batches
-        .iter()
-        .map(|b| {
-            i64::try_from(*b)
-                .ok()
-                .and_then(|b| of_batch.get(&b).copied())
-                .ok_or_else(|| internal("a neighbors row names no seed's batch"))
-        })
-        .collect::<Result<_, _>>()?;
-    let rows = time.derive(held.asker, &batch).await?;
-    let mut fields: Vec<Field> = rows
-        .schema()
-        .fields()
-        .iter()
-        .map(|f| f.as_ref().clone())
-        .collect();
-    let mut arrays = rows.columns().to_vec();
-    let indices = UInt32Array::from(seed_rows.clone());
-    for (column, name) in key.iter().zip(seed_key_columns(key.len())) {
-        let values = take(seed_column(seeds, &name)?.as_ref(), &indices, None)
-            .map_err(|_| internal("a seed's key could not be taken"))?;
-        fields.push(Field::new(column, values.data_type().clone(), true));
-        arrays.push(values);
-    }
-    let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
-        .map_err(|_| internal("a neighbors read's keys do not align with its rows"))?;
-    // Seed by seed, the answer's order within each, as [`joined`] pairs.
-    let mut pairs: Vec<(u32, u32)> = seed_rows
-        .into_iter()
-        .enumerate()
-        .map(|(row, seed)| (seed, position(row)))
-        .collect();
-    pairs.sort_by_key(|&(seed, _)| seed);
-    Ok((
-        Scanned {
-            received: batch.schema(),
-            batch,
-        },
-        pairs,
-    ))
+    let inner = held.asker.fetch_within(request.clone(), budget.clone())?;
+    let asker = held.asker.clone();
+    let seeds = seeds.clone();
+    let key = key.to_vec();
+    let context = Arc::new(Mutex::new(None));
+    Ok(held
+        .asker
+        .map_pages(inner, budget, move |data, page_budget| {
+            let limits = asker.fallback_limits();
+            let allowance = limits.as_ref().map_or(0, |limits| {
+                limits.max_bytes.saturating_sub(page_budget.bytes)
+            });
+            let asker = asker.with_retained_memory(allowance);
+            let time = Arc::clone(&time);
+            let seeds = seeds.clone();
+            let key = key.clone();
+            let mut request = request.clone();
+            let context = Arc::clone(&context);
+            Box::pin(async move {
+                let mapped: Result<Reply, CoreError> = async {
+                    let batch = concat_batches(&data.schema, &data.batches)
+                        .map_err(|_| internal("a neighbors read's page does not make one batch"))?;
+                    let batches = crate::materialize::batches(&batch, seeds.num_rows())?;
+                    // The answer names each row's seed by its batch; the keys, which the
+                    // answer leaves out, are the seed's.
+                    let seed_batch =
+                        arrow_cast::cast(&seed_column(&seeds, SEED_BATCH)?, &DataType::Int64)
+                            .map_err(|_| internal("a seed's batch is not an integer"))?;
+                    let seed_batch = seed_batch.as_primitive::<Int64Type>();
+                    let mut of_batch: BTreeMap<i64, u32> = BTreeMap::new();
+                    for row in 0..seeds.num_rows() {
+                        if seed_batch.is_valid(row) {
+                            of_batch
+                                .entry(seed_batch.value(row))
+                                .or_insert(position(row));
+                        }
+                    }
+                    let seed_rows: Vec<u32> = batches
+                        .iter()
+                        .map(|b| {
+                            i64::try_from(*b)
+                                .ok()
+                                .and_then(|b| of_batch.get(&b).copied())
+                                .ok_or_else(|| internal("a neighbors row names no seed's batch"))
+                        })
+                        .collect::<Result<_, _>>()?;
+                    let raw_bytes = crate::memory::batch_bytes(&batch)?;
+                    let retained = raw_bytes
+                        .saturating_mul(2)
+                        .saturating_add((batch.num_rows() as u64).saturating_mul(64));
+                    let rows = time
+                        .derive_page(
+                            &asker.with_retained_memory(retained),
+                            &batch,
+                            || {
+                                // A text context replays this logical answer,
+                                // whose original seed attachment was consumed.
+                                if let DataRequest::Neighbors { seeds: replay, .. } = &mut request {
+                                    *replay = crate::materialize::key_set(&asker, seeds.clone())?;
+                                }
+                                Ok(request)
+                            },
+                            &context,
+                        )
+                        .await?;
+                    let mut fields: Vec<Field> = rows
+                        .schema()
+                        .fields()
+                        .iter()
+                        .map(|f| f.as_ref().clone())
+                        .collect();
+                    let mut arrays = rows.columns().to_vec();
+                    let indices = UInt32Array::from(seed_rows.clone());
+                    for (column, name) in key.iter().zip(seed_key_columns(key.len())) {
+                        let values = take(seed_column(&seeds, &name)?.as_ref(), &indices, None)
+                            .map_err(|_| internal("a seed's key could not be taken"))?;
+                        fields.push(Field::new(column, values.data_type().clone(), true));
+                        arrays.push(values);
+                    }
+                    let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
+                        .map_err(|_| {
+                            internal("a neighbors read's keys do not align with its rows")
+                        })?;
+                    let mut fields = batch
+                        .schema()
+                        .fields()
+                        .iter()
+                        .map(|field| field.as_ref().clone())
+                        .collect::<Vec<_>>();
+                    let mut arrays = batch.columns().to_vec();
+                    fields.push(Field::new(NATIVE_SEED, DataType::UInt32, false));
+                    arrays.push(Arc::new(UInt32Array::from(seed_rows)));
+                    let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
+                        .map_err(|_| internal("native neighbor positions do not align"))?;
+                    Ok(Reply::Fetch(FetchResult::Data(ArrowData::new(
+                        batch.schema(),
+                        vec![batch],
+                    ))))
+                }
+                .await;
+                (
+                    mapped.unwrap_or_else(|error| Reply::Fetch(FetchResult::Refused(error))),
+                    false,
+                )
+            })
+        }))
 }
 
 /// A request's seeds, as one batch, held against the byte limit.
@@ -982,19 +1732,37 @@ fn seeds_of(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<RecordBatch
     let batch = concat_batches(&seeds.schema, &seeds.batches)
         .map_err(|_| internal("the seeds do not make one batch"))?;
     held.hold(&batch)?;
+    held.reserve(row_work(&batch)?)?;
     Ok(batch)
+}
+
+/// Conservative live workspace for row encoding, safe numeric key widening,
+/// time vectors and a page's join index. Measuring each logical row includes
+/// repeated dictionary values rather than only the shared dictionary buffer.
+fn row_work(batch: &RecordBatch) -> Result<u64, CoreError> {
+    let mut expanded = 0u64;
+    for at in 0..batch.num_rows() {
+        expanded = expanded.saturating_add(crate::memory::batch_bytes(&batch.slice(at, 1))?);
+    }
+    Ok(expanded.saturating_mul(2).saturating_add(
+        (batch.num_rows() as u64).saturating_mul(16 * batch.num_columns() as u64 + 24),
+    ))
 }
 
 /// Each seed's row and each row of `scanned` holding its key, every part
 /// of it present and equal, seed by seed, the scan's order within each:
 /// the join of `neighbors` and `lookup`. A key is joined only to seed
 /// columns of its own type, compared by value as the row format holds it.
-fn joined(
+///
+/// Visit matches without allocating the Cartesian product of repeated seeds
+/// and repeated source keys. Only the current page's key index is retained.
+fn visit_joined(
     request: &DataRequest,
     scanned: &Scanned,
     key: &[String],
     seeds: &RecordBatch,
-) -> Result<Vec<(u32, u32)>, CoreError> {
+    mut visit: impl FnMut(u32, u32) -> Result<(), CoreError>,
+) -> Result<(), CoreError> {
     let table = scanned.columns(key)?;
     let seed = seed_key_columns(key.len())
         .iter()
@@ -1043,13 +1811,14 @@ fn joined(
             .or_default()
             .push(position(row));
     }
-    let mut pairs = vec![];
     for at in (0..seeds.num_rows()).filter(|&at| holds(&seed_present, at)) {
         if let Some(rows) = holding.get(&seed_rows.row(at)) {
-            pairs.extend(rows.iter().map(|&row| (position(at), row)));
+            for &row in rows {
+                visit(position(at), row)?;
+            }
         }
     }
-    Ok(pairs)
+    Ok(())
 }
 
 /// Whether `data_type` holds numbers: integers, floats or decimals.
@@ -1090,122 +1859,6 @@ fn integers(array: &ArrayRef) -> Option<ArrayRef> {
         _ => return None,
     };
     Some(Arc::new(values.with_precision_and_scale(38, 0).ok()?))
-}
-
-/// The pairs whose row's window column, read as a time, is within its
-/// seed's bounds; a null on either side is within none.
-fn within(
-    held: &Held<'_>,
-    scanned: &Scanned,
-    seeds: &RecordBatch,
-    window: &Window,
-    pairs: Vec<(u32, u32)>,
-) -> Result<Vec<(u32, u32)>, CoreError> {
-    let times = held.times_ns(
-        "window",
-        scanned.batch.column(scanned.index(&window.column)?),
-    )?;
-    let mut bounds = vec![];
-    for (bound, lower) in [(&window.lower, true), (&window.upper, false)] {
-        let Some(bound) = bound else { continue };
-        let column = seed_column(seeds, &bound.seed_column)?;
-        let DataType::Timestamp(TimeUnit::Nanosecond, None) = column.data_type() else {
-            return Err(internal(
-                "a window bound's seed column is not a timestamp[ns]",
-            ));
-        };
-        let values: Vec<Option<i64>> = column
-            .as_primitive::<TimestampNanosecondType>()
-            .iter()
-            .collect();
-        bounds.push((values, lower, bound.inclusive));
-    }
-    Ok(pairs
-        .into_iter()
-        .filter(|&(seed, row)| {
-            let Some(time) = times[row as usize] else {
-                return false;
-            };
-            bounds.iter().all(|(values, lower, inclusive)| {
-                let Some(bound) = values[seed as usize].map(i128::from) else {
-                    return false;
-                };
-                match (lower, inclusive) {
-                    (true, true) => time >= bound,
-                    (true, false) => time > bound,
-                    (false, true) => time <= bound,
-                    (false, false) => time < bound,
-                }
-            })
-        })
-        .collect())
-}
-
-/// At most `limit` pairs of each batch, the first in the request's order
-/// (`order`'s terms over the pair's row, each read as a time where it says
-/// so), the scan's order breaking ties, ordered by batch, then that order.
-fn first_per_seed(
-    held: &Held<'_>,
-    scanned: &Scanned,
-    seeds: &RecordBatch,
-    terms: &[sdm_contract::data::TieTerm],
-    limit: u64,
-    pairs: Vec<(u32, u32)>,
-) -> Result<Vec<(u32, u32)>, CoreError> {
-    let request = held.request;
-    let seed_at = UInt32Array::from(pairs.iter().map(|&(seed, _)| seed).collect::<Vec<_>>());
-    let row_at = UInt32Array::from(pairs.iter().map(|&(_, row)| row).collect::<Vec<_>>());
-    let taken = |array: &ArrayRef, at: &UInt32Array| {
-        take(array, at, None).map_err(|_| internal("a pair's value cannot be taken"))
-    };
-    let mut fields = vec![SortField::new(
-        seed_column(seeds, SEED_BATCH)?.data_type().clone(),
-    )];
-    let mut sorted = vec![taken(&seed_column(seeds, SEED_BATCH)?, &seed_at)?];
-    for term in terms {
-        let column = scanned.batch.column(scanned.index(&term.column)?);
-        let values = if term.as_timestamp {
-            // A wide internal sort key preserves nanoseconds and UTC instants;
-            // the projected source column keeps its original type and zone.
-            let times: ArrayRef = Arc::new(Decimal128Array::from(held.times_ns("order", column)?));
-            taken(&times, &row_at)?
-        } else {
-            taken(&compared(column), &row_at)?
-        };
-        fields.push(SortField::new_with_options(
-            values.data_type().clone(),
-            SortOptions {
-                descending: term.descending,
-                nulls_first: !term.nulls_last,
-            },
-        ));
-        sorted.push(values);
-    }
-    let converter = RowConverter::new(fields).map_err(|_| unordered(request, "order"))?;
-    let rows = convert(request, "order", &converter, &sorted)?;
-    let batch = convert(
-        request,
-        "order",
-        &RowConverter::new(vec![SortField::new(sorted[0].data_type().clone())])
-            .map_err(|_| unordered(request, "order"))?,
-        &sorted[..1],
-    )?;
-    let mut order: Vec<usize> = (0..pairs.len()).collect();
-    // Stable: equal rows keep the scan's order.
-    order.sort_by(|&a, &b| rows.row(a).cmp(&rows.row(b)));
-    let mut kept = vec![];
-    let mut run: Option<(usize, u64)> = None;
-    for at in order {
-        let count = match run {
-            Some((last, count)) if batch.row(last) == batch.row(at) => count + 1,
-            _ => 1,
-        };
-        run = Some((at, count));
-        if count <= limit {
-            kept.push(pairs[at]);
-        }
-    }
-    Ok(kept)
 }
 
 /// The row format of each seed's batch position, to group by.
@@ -1295,6 +1948,142 @@ fn wall_us(
     }
 }
 
+/// Exact cross-page key state. Encoded keys, rather than source rows, are
+/// retained and charged to the declared byte limit, including tree entries.
+#[derive(Default)]
+struct KeyCount {
+    total: usize,
+    distinct: usize,
+    missing: usize,
+    seen: BTreeSet<Vec<u8>>,
+    key_bytes: u64,
+    example: Option<ArrowData>,
+}
+
+pub(crate) struct KeySummary {
+    total: usize,
+    distinct: usize,
+    missing: usize,
+    pub(crate) example: Option<ArrowData>,
+}
+
+impl KeyCount {
+    fn summary(self) -> KeySummary {
+        KeySummary {
+            total: self.total,
+            distinct: self.distinct,
+            missing: self.missing,
+            example: self.example,
+        }
+    }
+
+    fn extend(
+        &mut self,
+        held: &mut Held<'_>,
+        scanned: &Scanned,
+        key: &[String],
+    ) -> Result<(), CoreError> {
+        let arrays = scanned.columns(key)?;
+        let present = all_valid(&arrays);
+        let rows = equal_rows(held.request, "key", &arrays)?;
+        self.total += scanned.batch.num_rows();
+        for at in 0..scanned.batch.num_rows() {
+            if !holds(&present, at) {
+                self.missing += 1;
+                continue;
+            }
+            let encoded = rows.row(at);
+            if !self.seen.contains(encoded.as_ref()) {
+                // Vec header and B-tree node slots/pointers, in addition
+                // to the owned encoded bytes. Conservative for partial nodes.
+                let bytes = encoded.as_ref().len() as u64 + 64;
+                held.reserve(bytes)?;
+                self.key_bytes += bytes;
+                self.seen.insert(encoded.as_ref().to_vec());
+                self.distinct += 1;
+            } else if self
+                .example
+                .as_ref()
+                .is_none_or(|data| data.batches[0].num_rows() == 0)
+            {
+                let mut out = Out::default();
+                out.project(scanned, key, &[position(at)])?;
+                let data = out.finish()?;
+                for batch in &data.batches {
+                    held.hold(batch)?;
+                }
+                self.example = Some(data);
+            }
+        }
+        if self.example.is_none() {
+            let mut out = Out::default();
+            out.project(scanned, key, &[])?;
+            self.example = Some(out.finish()?);
+        }
+        Ok(())
+    }
+}
+
+/// One column's exact extrema and presence count, independent of paging.
+struct Range {
+    field: Field,
+    received: Field,
+    low: Option<(Vec<u8>, ArrayRef)>,
+    high: Option<(Vec<u8>, ArrayRef)>,
+    count: usize,
+}
+
+impl Range {
+    fn new(field: Field, received: Field) -> Self {
+        Self {
+            field,
+            received,
+            low: None,
+            high: None,
+            count: 0,
+        }
+    }
+
+    fn bytes(&self) -> Result<u64, CoreError> {
+        let mut bytes = 0u64;
+        for (key, value) in self.low.iter().chain(&self.high) {
+            let batch = RecordBatch::try_new(
+                Arc::new(Schema::new(vec![self.field.clone().with_nullable(true)])),
+                vec![Arc::clone(value)],
+            )
+            .map_err(|_| internal("a range's value cannot be held"))?;
+            bytes = bytes
+                .saturating_add(key.len() as u64)
+                .saturating_add(crate::memory::batch_bytes(&batch)?);
+        }
+        Ok(bytes)
+    }
+
+    fn extend(&mut self, request: &DataRequest, column: &ArrayRef) -> Result<(), CoreError> {
+        let present = all_valid(std::slice::from_ref(column));
+        let rows = ordered_rows(request, "columns", std::slice::from_ref(column))?;
+        for at in (0..column.len()).filter(|&at| holds(&present, at)) {
+            self.count += 1;
+            let key = rows.row(at);
+            for (value, minimum) in [(&mut self.low, true), (&mut self.high, false)] {
+                let replace = value.as_ref().is_none_or(|(old, _)| {
+                    if minimum {
+                        key.as_ref() < old.as_slice()
+                    } else {
+                        key.as_ref() > old.as_slice()
+                    }
+                });
+                if replace {
+                    let picked = take(column, &UInt32Array::from(vec![position(at)]), None)
+                        .map_err(|_| internal("a column's extreme value cannot be taken"))?;
+                    *value = Some((key.as_ref().to_vec(), picked));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The answer the fallback builds: its fields as admitted and as received,
 /// and its columns.
 #[derive(Default)]
@@ -1378,6 +2167,23 @@ impl Out {
 }
 
 impl Scanned {
+    fn empty(&self) -> Self {
+        Self {
+            batch: RecordBatch::new_empty(self.batch.schema()),
+            received: Arc::clone(&self.received),
+        }
+    }
+
+    fn one(&self, row: u32) -> Result<Self, CoreError> {
+        let batch =
+            arrow_select::take::take_record_batch(&self.batch, &UInt32Array::from(vec![row]))
+                .map_err(|_| internal("a retained source row cannot be taken"))?;
+        Ok(Self {
+            batch,
+            received: Arc::clone(&self.received),
+        })
+    }
+
     /// The position of the scanned column `name`; a scan answered without
     /// a column it asked for is the provider's mismatch.
     fn index(&self, name: &str) -> Result<usize, CoreError> {
@@ -1396,6 +2202,20 @@ impl Scanned {
             .map(|name| Ok(Arc::clone(self.batch.column(self.index(name)?))))
             .collect()
     }
+}
+
+/// Join only retained result rows, never discarded source pages.
+fn combine(rows: Vec<Scanned>, empty: Option<Scanned>) -> Result<Scanned, CoreError> {
+    let schema = rows
+        .first()
+        .or(empty.as_ref())
+        .ok_or_else(|| internal("a scan returned no schema"))?;
+    let received = Arc::clone(&schema.received);
+    let schema = schema.batch.schema();
+    let batches: Vec<_> = rows.into_iter().map(|row| row.batch).collect();
+    let batch = concat_batches(&schema, &batches)
+        .map_err(|_| internal("retained source rows cannot be joined"))?;
+    Ok(Scanned { batch, received })
 }
 
 /// The refusal of a request past the fallback's declared `limit`.

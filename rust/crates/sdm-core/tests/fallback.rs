@@ -9,6 +9,7 @@
 //! worked out by hand. The conformance kit holds the fallback to the
 //! pushdowns on every provider.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
@@ -706,10 +707,13 @@ fn a_sample_draws_from_the_rows_its_value_filters_keep_where_the_host_applies_no
     users.sort_unstable();
     assert_eq!(users, [Some(2), Some(2), Some(3)]);
     // The host declares no value filter: its scan carries none.
-    let [DataRequest::Scan { filters, .. }] = ran.asked.as_slice() else {
-        panic!("{:?}", ran.asked)
-    };
-    assert!(filters.iter().all(|f| f.kind().is_none()), "{filters:?}");
+    assert!(!ran.asked.is_empty());
+    for request in &ran.asked {
+        let DataRequest::Scan { filters, .. } = request else {
+            panic!("{request:?}")
+        };
+        assert!(filters.iter().all(|f| f.kind().is_none()), "{filters:?}");
+    }
 }
 
 #[test]
@@ -1108,4 +1112,264 @@ fn text_comparisons_need_a_declared_order_only_where_the_source_compares_text_it
             .answer
             .is_ok()
     );
+}
+
+#[test]
+fn a_count_releases_pages_before_reading_the_next_within_its_byte_limit() {
+    let page = Cell::new(0);
+    let ran = run_with(
+        host(&[], Some(limits(100, 64))),
+        DataRequest::CountRows {
+            table: "events".into(),
+            filters: vec![Filter::NotNull {
+                column: "user".into(),
+            }],
+        },
+        None,
+        |_| {
+            let at = page.get();
+            page.set(at + 1);
+            let batch = RecordBatch::try_new(
+                Arc::new(Schema::new(vec![Field::new(
+                    "user",
+                    DataType::Int64,
+                    false,
+                )])),
+                vec![Arc::new(Int64Array::from(vec![at as i64]))],
+            )
+            .unwrap();
+            let data = ArrowData::new(batch.schema(), vec![batch]);
+            if at == 99 {
+                FetchResult::Data(data)
+            } else {
+                FetchResult::Page {
+                    data,
+                    continuation: (at + 1).to_string(),
+                }
+            }
+        },
+    );
+    assert_eq!(int64(&ran.answer.unwrap(), "rows"), [Some(100)]);
+    assert_eq!(page.get(), 100);
+}
+
+fn paged(rows: RecordBatch, size: usize) -> impl Fn(&DataRequest) -> FetchResult {
+    let offset = Cell::new(0usize);
+    let source = scan_of(rows);
+    move |request| {
+        let FetchResult::Data(data) = source(request) else {
+            unreachable!()
+        };
+        let batch = &data.batches[0];
+        let at = offset.get();
+        let count = size.min(batch.num_rows().saturating_sub(at));
+        let next = at + count;
+        let data = ArrowData::new(data.schema, vec![batch.slice(at, count)]);
+        if next < batch.num_rows() {
+            offset.set(next);
+            FetchResult::Page {
+                data,
+                continuation: next.to_string(),
+            }
+        } else {
+            offset.set(0);
+            FetchResult::Data(data)
+        }
+    }
+}
+
+#[test]
+fn paged_samples_match_fixed_numpy_permutations_and_keep_duplicate_rows() {
+    for (seed, expected) in [
+        (7, vec![None, Some("c"), Some("a")]),
+        (8, vec![Some("a"), Some("d"), None]),
+        (999, vec![Some("b"), Some("c"), Some("a")]),
+    ] {
+        let ran = run_with(
+            host(&[], Some(limits(100, 1 << 20))),
+            sample(3, seed),
+            None,
+            paged(table(), 2),
+        );
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|value| value.map(str::to_owned))
+            .collect();
+        assert_eq!(text(&ran.answer.unwrap(), "v"), expected);
+    }
+    let rows =
+        arrow_select::concat::concat_batches(&table().schema(), &[table(), table()]).unwrap();
+    let ran = run_with(
+        host(&[], Some(limits(100, 1 << 20))),
+        sample(100, 7),
+        None,
+        paged(rows, 2),
+    );
+    assert_eq!(ran.answer.unwrap().num_rows(), 12);
+}
+
+#[test]
+fn sampled_float_bits_follow_the_registered_total_order() {
+    use arrow_array::Float64Array;
+    for bits in [
+        vec![
+            0,
+            (-0.0f64).to_bits(),
+            0,
+            (-0.0f64).to_bits(),
+            0,
+            (-0.0f64).to_bits(),
+        ],
+        (0..6).rev().map(|at| f64::NAN.to_bits() + at).collect(),
+    ] {
+        let rows = RecordBatch::try_from_iter([
+            ("user", Arc::new(Int64Array::from(vec![1; 6])) as ArrayRef),
+            (
+                "v",
+                Arc::new(Float64Array::from(
+                    bits.iter()
+                        .map(|bits| f64::from_bits(*bits))
+                        .collect::<Vec<_>>(),
+                )) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let ran = run_with(
+            host(&[], Some(limits(100, 1 << 20))),
+            sample(3, 7),
+            None,
+            paged(rows, 2),
+        );
+        let answer = ran.answer.unwrap();
+        let got: Vec<_> = answer
+            .column_by_name("v")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap()
+            .values()
+            .iter()
+            .map(|value| value.to_bits())
+            .collect();
+        // Float total order preserves signed zero and NaN payload bits.
+        // NumPy's seed-7 permutation of sorted ranks starts 5, 2, 0.
+        let mut sorted = bits.clone();
+        sorted.sort_by(|a, b| f64::from_bits(*a).total_cmp(&f64::from_bits(*b)));
+        assert_eq!(got, [sorted[5], sorted[2], sorted[0]]);
+    }
+}
+
+#[test]
+fn key_counts_and_examples_detect_duplicates_across_pages() {
+    let request = DataRequest::KeyCounts {
+        keys: vec![TableKey {
+            unique: false,
+            table: "events".into(),
+            columns: vec!["user".into()],
+            label: None,
+        }],
+    };
+    let ran = run_with(
+        host(&[], Some(limits(100, 4096))),
+        request,
+        None,
+        paged(table(), 1),
+    );
+    let answer = ran.answer.unwrap();
+    assert_eq!(int64(&answer, "n"), [Some(7)]);
+    assert_eq!(int64(&answer, "d"), [Some(3)]);
+    assert_eq!(int64(&answer, "z"), [Some(1)]);
+    let request = DataRequest::RepeatedKey {
+        table: "events".into(),
+        key: vec!["user".into()],
+    };
+    let ran = run_with(
+        host(&[], Some(limits(100, 4096))),
+        request,
+        None,
+        paged(table(), 1),
+    );
+    assert_eq!(int64(&ran.answer.unwrap(), "user"), [Some(1)]);
+}
+
+#[test]
+fn paged_lookup_counts_every_match_and_capped_neighbors_keep_global_order() {
+    let rows =
+        arrow_select::concat::concat_batches(&table().schema(), &vec![table(); 200]).unwrap();
+    let seeds = seeds(&[Some(1), Some(1), Some(3)], &[100, 100, 100]);
+    let request = DataRequest::Lookup {
+        table: "events".into(),
+        key: vec!["user".into()],
+        columns: vec!["v".into()],
+        seeds: key_set(&seeds),
+    };
+    let ran = run_with(
+        host(&[], Some(limits(2000, 8192))),
+        request,
+        Some(seeds.clone()),
+        paged(rows.clone(), 7),
+    );
+    let answer = ran.answer.unwrap();
+    assert_eq!(
+        int64(&answer, MATCHES_COLUMN),
+        [Some(600), Some(600), Some(200)]
+    );
+    assert_eq!(
+        text(&answer, "v"),
+        [Some("a".into()), Some("a".into()), None]
+    );
+    let request = neighbors(true, Some(2), &seeds);
+    let ran = run_with(
+        host(&[], Some(limits(2000, 8192))),
+        request,
+        Some(seeds),
+        paged(rows, 7),
+    );
+    assert_eq!(
+        text(&ran.answer.unwrap(), "v"),
+        [
+            Some("c".into()),
+            Some("c".into()),
+            Some("c".into()),
+            Some("c".into()),
+            None,
+            None
+        ]
+    );
+}
+
+#[test]
+fn streaming_limits_count_discarded_rows_and_stop_before_another_page() {
+    let ran = run_with(
+        host(&[], Some(limits(4, 4096))),
+        DataRequest::CountRows {
+            table: "events".into(),
+            filters: vec![older_than(9)],
+        },
+        None,
+        paged(table(), 1),
+    );
+    assert_eq!(
+        field(refusal(&ran), "limit"),
+        Some(&Detail::text("max_rows"))
+    );
+    assert_eq!(ran.asked.len(), 5);
+    let ran = run_with(
+        host(&[], Some(limits(100, 64))),
+        DataRequest::KeyCounts {
+            keys: vec![TableKey {
+                unique: false,
+                table: "events".into(),
+                columns: vec!["user".into()],
+                label: None,
+            }],
+        },
+        None,
+        paged(table(), 1),
+    );
+    assert_eq!(
+        field(refusal(&ran), "limit"),
+        Some(&Detail::text("max_bytes"))
+    );
+    assert_eq!(ran.asked.len(), 1);
 }

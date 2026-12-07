@@ -60,6 +60,7 @@ It holds only approved semantics; each owner override lands with its design and 
 - **Through a shared parent:** an entity whose link to the parent is null gets no label (`aggregation-along-a-chain.md:48`); a value only one side of a link to a repeated column holds gets 0 (`per-value-entities.md:46`).
 - **Filters:** inside an aggregation, on the aggregated table; on a value entity, split into the value part and the member part, `OR` and `NOT` lifted (`per-value-entities.md:53-59`).
 - **Targets:** a comparison gives a binary class; a static column its value as the class; a ranking with `candidates=` one count per candidate, its label the set of candidates with a positive count.
+- **Historical model inputs (case 21, 6 Dec):** an entity with reachable configured parent clocks is available only when every nearest parent clock exists and is at or before its cutoff. Explicit unavailable scored identities are refused; unavailable context rows are excluded. This does not change the future rows that define ground truth. Cases exercising this boundary also check the public `labels` API at every historical anchor and repeat materialization with independently eligible indices. For a ranking, raw `LIST_DISTINCT` labels retain every target ID, including IDs outside the selected ranking candidates. Saved cases carry these raw labels for the Java replay before its materialization refusal check.
 
 ### 3. Outcomes, both ways
 

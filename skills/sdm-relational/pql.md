@@ -158,6 +158,16 @@ over the rows an entity's window holds:
 greatest of rows at the same time. A number's `FIRST` or `LAST` is a
 regression, a category's or a key's a class of its values.
 
+`SUM` adds values exactly and `AVG` divides that exact sum by the count, then
+rounds the result once to float32 for the model. Source column types stay
+unchanged. Existing input conversions still apply: floating-point inputs are
+converted to float32 before aggregation, while integers and decimals retain
+their exact values for the calculation. Row order does not change the total.
+A decimal total of `0.1` therefore becomes `0.10000000149011612`, normal
+float32 rounding. If a sum or mean of finite inputs exceeds the finite
+float32 range, the client returns a range error. Rescale the values before
+aggregating them.
+
 ```
 PREDICT SUM(orders.channel, 0, 30, days) FOR EACH users.user_id
 → Aggregation SUM can only operate on integers and floats, but
@@ -333,6 +343,20 @@ Operator IS IN is deprecated. Please use operator `IN` instead.
 
 Combine conditions with `AND`, `OR`, `NOT` and parentheses. A list is written
 `(1, 2, 3)` and needs at least two elements.
+
+Choose explicitly whether missing values count. `NOT (orders.channel = 'web')`
+includes a missing channel, while `orders.channel != 'web'` excludes it.
+These are the existing PQL rules, including when a SQL source runs the query.
+Use the condition inside the aggregation's `WHERE`:
+
+- Exclude missing channels: `orders.channel IS NOT NULL AND orders.channel != 'web'`.
+- Include missing channels: `orders.channel IS NULL OR orders.channel != 'web'`.
+
+For example, count non-web orders, including those with no channel recorded:
+
+```
+PREDICT COUNT(orders.* WHERE orders.channel IS NULL OR orders.channel != 'web', 0, 30, days) FOR EACH users.user_id
+```
 
 ## Asking a counterfactual
 

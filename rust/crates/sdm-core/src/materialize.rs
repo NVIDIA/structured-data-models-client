@@ -1431,29 +1431,6 @@ fn time_constant(value: &str, offset: Option<i32>) -> Result<i64, CoreError> {
 }
 
 /// One batch of a fetch's answer, all its rows.
-/// The rows of `table` holding `columns`, by one `scan` of the run's
-/// provider, read for their times.
-pub(crate) async fn rows_of_table(
-    asker: &Asker,
-    times: &Times,
-    table: &Table,
-    columns: &[String],
-) -> Result<RecordBatch, CoreError> {
-    let read = one_batch(
-        &ask(
-            asker,
-            DataRequest::Scan {
-                table: table.source.clone(),
-                columns: columns.to_vec(),
-                filters: Vec::new(),
-                limit: None,
-            },
-        )
-        .await?,
-    )?;
-    times.read(asker, table, read)
-}
-
 pub(crate) fn one_batch(data: &ArrowData) -> Result<RecordBatch, CoreError> {
     arrow_select::concat::concat_batches(&data.schema, &data.batches)
         .map_err(|_| internal("a fetch's batches do not concatenate"))
@@ -1863,6 +1840,16 @@ impl Times {
         table: &Table,
         batch: RecordBatch,
     ) -> Result<RecordBatch, CoreError> {
+        self.read_ordered(asker, table, batch, None)
+    }
+
+    fn read_ordered(
+        &self,
+        asker: &Asker,
+        table: &Table,
+        batch: RecordBatch,
+        order: Option<sdm_engine::time::text::Order>,
+    ) -> Result<RecordBatch, CoreError> {
         // Its big integers in their columns' tiers first (big_integers).
         let (batch, mut read_any) = big_integers(table, batch)?;
         let (schema, mut fields) = (batch.schema(), Vec::new());
@@ -1872,7 +1859,7 @@ impl Times {
                 .column(field.name())
                 .is_some_and(|c| c.stype == sdm_contract::ops::Stype::Timestamp);
             match timestamp
-                .then(|| self.column(asker, table, field.name(), array))
+                .then(|| self.column(asker, table, field.name(), array, order))
                 .transpose()?
                 .flatten()
             {
@@ -1906,6 +1893,7 @@ impl Times {
         table: &Table,
         name: &str,
         array: &ArrayRef,
+        order: Option<sdm_engine::time::text::Order>,
     ) -> Result<Option<ArrayRef>, CoreError> {
         macro_rules! unzoned {
             ($t:ty) => {
@@ -1952,9 +1940,10 @@ impl Times {
                 let text = array.as_string::<i32>();
                 let values: Vec<Option<&str>> = text.iter().collect();
                 let read = match self.text {
-                    Some(TextTimes::ValueByValue | TextTimes::ClientRules) => {
-                        self.reader.column(&values, self.text_utc)
-                    }
+                    Some(TextTimes::ValueByValue | TextTimes::ClientRules) => match order {
+                        Some(order) => self.reader.column_in_order(&values, self.text_utc, order),
+                        None => self.reader.column(&values, self.text_utc),
+                    },
                     None => return Err(not_yet("text_times")),
                 }
                 .map_err(|why| {
@@ -4571,7 +4560,15 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
                 "max_pq_iterations",
             )
         })?;
+    let mut parent_availability = crate::subgraph::Availability::new(&graph);
     let mut entity_columns = BTreeSet::from([key.clone()]);
+    if parent_availability.inherited(entity) {
+        for path in &parent_availability.paths[&entity.name] {
+            if let Some(edge) = path.first() {
+                entity_columns.extend(edge.child_columns.iter().cloned());
+            }
+        }
+    }
     if let Some(time) = &entity.time_column {
         entity_columns.insert(time.clone());
     }
@@ -4933,6 +4930,24 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
                 };
                 Some(kept.iter().map(|&r| all[r]).collect::<Vec<_>>())
             }
+            None if parent_availability.inherited(entity) => {
+                if let Some(frames) = &frames {
+                    frames.inherited_availability(&entity.name, &entity_key)?
+                } else {
+                    let all = parent_availability
+                        .times(
+                            crate::subgraph::AvailabilityRead {
+                                asker,
+                                graph: &graph,
+                                times: &read_times,
+                            },
+                            entity,
+                            &sampled,
+                        )
+                        .await?;
+                    Some(kept.iter().map(|&row| all[row]).collect())
+                }
+            }
             None => None,
         };
         // The entities, cast to the sampled key's type under the core's rule
@@ -5150,6 +5165,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             }
         }
     };
+    drop(parent_availability);
     coverage::shortage(asker, skipped_coverage_windows);
     // Each route through a shared parent said, with how many of the
     // entities labelled reach no parent.
@@ -5449,6 +5465,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     }
     // Remove the answer's links before either direction of the graph is sampled.
     let original_linked = linked_tables(&graph, &asked.entity_table);
+    let availability_graph = &graph;
     let mut graph = graph.clone();
     graph.edges.retain(|edge| {
         !excluded.iter().any(|(table, column)| {
@@ -5539,7 +5556,8 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     let unread = unread_columns(&graph, &excluded);
     excluded.extend(unread.iter().cloned());
     let train_anchors = anchors.len();
-    let entity_names = crate::subgraph::sample_columns(&graph, entity, &excluded);
+    let entity_names =
+        crate::subgraph::Availability::new(availability_graph).columns(&graph, entity, &excluded);
     // The labelled context's examples before narrowing, then the entities
     // predicted for: the examples the lags were read for.
     let labelled_examples = gathered;
@@ -5547,6 +5565,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
     // entities the whole request scores.
     let mut lag_columns: Option<Vec<sdm_request::payload::LagColumn>> = None;
     let all_scored = num_test;
+    let mut unknown_availability = BTreeSet::new();
     // The columns each call reads of its examples' entity rows: with an
     // anchor at each entity's own time, its time column too, which anchors
     // each row (`_sample_subgraph`), sent only where it is a feature.
@@ -5639,6 +5658,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
                 },
                 asker,
                 graph: &graph,
+                availability_graph,
                 values: &value_names,
                 times: &read_times,
                 anchors: &anchors,
@@ -5654,6 +5674,11 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             (!unseeded).then(|| seed.to_u128()).flatten(),
         )
         .await?;
+        unknown_availability.extend(crate::subgraph::unknown_availability(
+            availability_graph,
+            &anchors,
+            &walked,
+        ));
         let mut walked = walked;
         if !validation.composite_parts.is_empty() {
             composite::wire_parts(&mut walked.tables, &folds)?;
@@ -5765,6 +5790,7 @@ pub(crate) async fn one(asker: &Asker, inputs: Inputs) -> Result<Gathered, CoreE
             u64::try_from(num_test).map_err(|_| internal("a call's rows past u64"))?,
         ));
     }
+    crate::subgraph::warn_unknown_availability(asker, unknown_availability);
     // What the request leaves out, said once as the client says it of all
     // its calls, in its order: the tables no call carries, the columns the
     // model does not read, and the context that answers the question,

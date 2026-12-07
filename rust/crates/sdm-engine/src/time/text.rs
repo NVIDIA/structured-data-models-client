@@ -47,6 +47,95 @@ pub enum Order {
     DayFirst,
 }
 
+/// Constant-size evidence for the same reading across streamed column pages.
+/// Values are parsed in both possible orders; no source rows are retained.
+#[derive(Default)]
+pub struct ColumnContext {
+    rows: usize,
+    listed: usize,
+    first: bool,
+    second: bool,
+    different: bool,
+    outside_both: bool,
+    month: ReadingContext,
+    day: ReadingContext,
+}
+
+#[derive(Default)]
+struct ReadingContext {
+    outside: bool,
+    zoned: bool,
+    unzoned: bool,
+}
+
+impl ReadingContext {
+    fn push(&mut self, read: Read) {
+        match read {
+            Read::Outside { .. } => self.outside = true,
+            Read::Time(_, Some(_)) => self.zoned = true,
+            Read::Time(_, None) => self.unzoned = true,
+            Read::Missing => {}
+        }
+    }
+}
+
+impl ColumnContext {
+    pub fn push(&mut self, reader: Reader, values: &[Option<&str>]) {
+        for value in values.iter().flatten() {
+            self.rows = self.rows.saturating_add(1);
+            if let Some(shape) = shape(value.trim())
+                && shape.lead == Lead::DayOrMonth
+            {
+                self.first |= number(shape.fields[0]) > 12;
+                self.second |= number(shape.fields[1]) > 12;
+            }
+            let month = reader.one(value, Order::MonthFirst);
+            let day = reader.one(value, Order::DayFirst);
+            if matches!(month, Read::Time(..)) || matches!(day, Read::Time(..)) {
+                self.listed = self.listed.saturating_add(1);
+            }
+            self.different |= month != day;
+            self.outside_both |=
+                matches!(month, Read::Outside { .. }) && matches!(day, Read::Outside { .. });
+            self.month.push(month);
+            self.day.push(day);
+        }
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn listed(&self) -> usize {
+        self.listed
+    }
+
+    /// Resolve only after all pages, preserving `Reader::column`'s refusal
+    /// precedence and its column-wide date-order and timezone rules.
+    pub fn finish(&self, utc: bool) -> Result<Order, Unread> {
+        let (order, read) = match (self.first, self.second) {
+            (true, false) => (Order::DayFirst, &self.day),
+            (false, true) => (Order::MonthFirst, &self.month),
+            _ => {
+                if self.outside_both {
+                    return Err(Unread::Outside);
+                }
+                if self.different {
+                    return Err(Unread::Order);
+                }
+                (Order::MonthFirst, &self.month)
+            }
+        };
+        if read.outside {
+            return Err(Unread::Outside);
+        }
+        if !utc && read.zoned && read.unzoned {
+            return Err(Unread::MixedZones);
+        }
+        Ok(order)
+    }
+}
+
 /// One value as the list reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Read {
@@ -316,6 +405,35 @@ impl Reader {
             .collect())
     }
 
+    /// Read a page using the order already established by its complete column.
+    pub fn column_in_order(
+        &self,
+        values: &[Option<&str>],
+        utc: bool,
+        order: Order,
+    ) -> Result<Vec<Option<Instant>>, Unread> {
+        let read: Vec<_> = values
+            .iter()
+            .map(|value| value.map_or(Read::Missing, |value| self.one(value, order)))
+            .collect();
+        if read
+            .iter()
+            .any(|value| matches!(value, Read::Outside { .. }))
+        {
+            return Err(Unread::Outside);
+        }
+        if !utc && mixed(&read) {
+            return Err(Unread::MixedZones);
+        }
+        Ok(read
+            .into_iter()
+            .map(|value| match value {
+                Read::Time(at, _) => Some(at),
+                _ => None,
+            })
+            .collect())
+    }
+
     /// [`Reader::column`] not to UTC: a SQL source's text time column.
     pub fn each(&self, values: &[Option<&str>]) -> Result<Vec<Option<Instant>>, Unread> {
         self.column(values, false)
@@ -451,6 +569,38 @@ fn unread(unread: Unread) -> sdm_schema::infer::TextUnread {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_context_keeps_whole_column_date_and_zone_decisions() {
+        let reader = Reader::new(2026);
+        for values in [
+            vec![Some("01/02/2024"), Some("02/03/2024"), Some("12/31/2024")],
+            vec![Some("01/02/2024"), Some("02/03/2024"), Some("31/12/2024")],
+            vec![Some("01/02/2024"), None, Some("02/03/2024")],
+            vec![Some("31/12/2024"), Some("12/31/2024")],
+            vec![Some("2024-01-01"), Some("not a date")],
+            vec![Some("2024-01-01"), Some("2024-01-01T00:00Z")],
+        ] {
+            for utc in [false, true] {
+                let expected = reader.column(&values, utc);
+                let mut context = ColumnContext::default();
+                for value in &values {
+                    context.push(reader, std::slice::from_ref(value));
+                }
+                let actual = context.finish(utc).and_then(|order| {
+                    values
+                        .iter()
+                        .map(|value| {
+                            reader
+                                .column_in_order(std::slice::from_ref(value), utc, order)
+                                .map(|mut read| read.remove(0))
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                });
+                assert_eq!(actual, expected, "values={values:?}, utc={utc}");
+            }
+        }
+    }
 
     fn column(values: &[&str], utc: bool) -> Result<Vec<Option<String>>, Unread> {
         let values: Vec<Option<&str>> = values.iter().map(|v| Some(*v)).collect();

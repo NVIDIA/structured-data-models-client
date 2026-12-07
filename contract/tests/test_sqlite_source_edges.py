@@ -44,11 +44,12 @@ def _on_the_core(
     monkeypatch: pytest.MonkeyPatch,
     name: str,
     locate_counts: list[int] | None = None,
+    gather_queries: list[list[str]] | None = None,
 ) -> dict[str, Any]:
     r"""The scenario through the public calls on SQLite's core routes:
     ``from_source`` (tables named or not), ``materialize`` and
     validation."""
-    if locate_counts is not None:
+    if locate_counts is not None or gather_queries is not None:
         from sdm_client import PredictiveQuery
         from sdm_client._rust.host_providers import HostProvider
         from sdm_client._rust.providers.sqlite import SqliteProvider
@@ -57,6 +58,7 @@ def _on_the_core(
         provider = SqliteProvider.__call__
         materialize = PredictiveQuery.materialize
         located: list[int] = []
+        gathered: list[str] = []
         # The purpose of the core's step being answered: the source's SQL
         # kit hands its driver each statement below that step.
         asking: dict[str, Any] = {'purpose': None}
@@ -69,21 +71,26 @@ def _on_the_core(
                 asking['purpose'] = None
 
         def fetch(self: Any, step: dict[str, Any], keys: Any = None) -> Any:
-            if asking['purpose'] != 'locate':
-                return provider(self, step, keys)
             with R._runner().StatementLog('sqlite') as log:
                 answer = provider(self, step, keys)
-            located.append(sum(bool(text) for text in log.texts))
+            if asking['purpose'] == 'locate':
+                located.append(sum(bool(text) for text in log.texts))
+            else:
+                gathered.extend(text for text in log.texts if text)
             return answer
 
         monkeypatch.setattr(HostProvider, '__call__', answering)
 
         def call(self: Any, *args: Any, **kwargs: Any) -> Any:
             before = sum(located)
+            before_gather = len(gathered)
             try:
                 return materialize(self, *args, **kwargs)
             finally:
-                locate_counts.append(sum(located) - before)
+                if locate_counts is not None:
+                    locate_counts.append(sum(located) - before)
+                if gather_queries is not None:
+                    gather_queries.append(gathered[before_gather:])
 
         monkeypatch.setattr(SqliteProvider, '__call__', fetch)
         monkeypatch.setattr(PredictiveQuery, 'materialize', call)
@@ -384,14 +391,15 @@ def test_partial_unique_index_refreshes_facts_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     locate: list[int] = []
-    got = _on_the_core(monkeypatch, 'partial-unique', locate)
+    gather: list[list[str]] = []
+    got = _on_the_core(monkeypatch, 'partial-unique', locate, gather)
     assert locate == [7]
-    # Eleven description reads, then seven refresh and six gather reads: the
-    # sampler's index read of a table is the statement its keys were read
-    # by this run, which the source's SQL kit answers once a run
-    # (``sdm-testkit``'s SQLite budget). Parsing the stored text clock before
-    # time filtering adds one gather read; it adds no catalog refresh.
-    assert got['statements'] == {'from_source': 11, 'materialize': 13}
+    # Eleven description reads, then seven refresh and ten gather reads.
+    # Four scoped clock-bearing reads are replayed after text-time inference;
+    # the sampler and root lookup still read once, with no extra refresh.
+    assert got['statements'] == {'from_source': 11, 'materialize': 17}
+    assert len(gather) == 1
+    _text_clock_replays(gather[0])
     _relational_request(got)
 
 
@@ -399,13 +407,31 @@ def test_each_materialize_refreshes_facts_and_keeps_results_stable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     locate: list[int] = []
-    got = _on_the_core(monkeypatch, 'materialize-twice', locate)
+    gather: list[list[str]] = []
+    got = _on_the_core(monkeypatch, 'materialize-twice', locate, gather)
     assert locate == [6, 6]
     # Each table's index read is its keys' statement this run, read once.
-    # The additional text-clock read belongs to gathering, not refresh.
-    assert got['statements'] == {'from_source': 10, 'materialize': 12}
+    # Text-clock inference replays four scoped gathers, not the catalog.
+    assert got['statements'] == {'from_source': 10, 'materialize': 16}
+    assert len(gather) == 2
+    for queries in gather:
+        _text_clock_replays(queries)
     _relational_request(got)
     assert len(got['repeated']) == 1
     # Both calls refresh source facts; the index checks stay cached.
-    assert got['repeated'][0]['statements'] == 12
+    assert got['repeated'][0]['statements'] == 16
     assert got['repeated'][0]['payloads'] == got['payloads']
+
+
+def _text_clock_replays(queries: list[str]) -> None:
+    """The four extra reads replay the clock-bearing scopes, exactly once."""
+    assert len(queries) == 10
+    assert Counter(
+        query.split('\n', 1)[0] for query in queries if '"orders"' in query
+    ) == {
+        'SELECT "ts" FROM "orders"': 2,
+        'SELECT "ts" FROM "orders" WHERE "ts" IS NOT NULL': 2,
+        'SELECT s."batch" AS "__kumo_batch__", t."price", t."ts"': 2,
+        'SELECT s."batch" AS "__kumo_batch__", t."order_id", t."ts", '
+        't."price"': 2,
+    }

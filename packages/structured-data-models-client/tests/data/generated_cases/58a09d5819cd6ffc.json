@@ -3,67 +3,71 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
-  "labels": [
-   {
-    "2024-01-01": [
-     [
-      {
-       "type": "int",
-       "value": 11
-      },
-      {
-       "type": "float",
-       "value": 1.5
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 3
-      },
-      {
-       "type": "float",
-       "value": 1.5
-      }
-     ]
-    ],
-    "2024-01-31": [
-     [
-      {
-       "type": "int",
-       "value": 8
-      },
-      {
-       "type": "float",
-       "value": 23.5
-      }
-     ]
-    ],
-    "2024-03-01": [
-     [
-      {
-       "type": "int",
-       "value": 10
-      },
-      {
-       "type": "float",
-       "value": 37.5
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 12
-      },
-      {
-       "type": "float",
-       "value": 32.0
-      }
-     ]
-    ]
-   }
+  "code": "INVALID_REQUEST",
+  "one_of": [],
+  "refusal": "no-context",
+  "says": [
+   "Failed to collect any context examples"
+  ]
+ },
+ "ground_truth": {
+  "2023-12-02": [],
+  "2024-01-01": [
+   [
+    {
+     "type": "int",
+     "value": 11
+    },
+    {
+     "type": "float",
+     "value": 1.5
+    }
+   ],
+   [
+    {
+     "type": "int",
+     "value": 3
+    },
+    {
+     "type": "float",
+     "value": 1.5
+    }
+   ]
   ],
-  "task": "regression"
+  "2024-01-31": [
+   [
+    {
+     "type": "int",
+     "value": 8
+    },
+    {
+     "type": "float",
+     "value": 23.5
+    }
+   ]
+  ],
+  "2024-03-01": [
+   [
+    {
+     "type": "int",
+     "value": 10
+    },
+    {
+     "type": "float",
+     "value": 37.5
+    }
+   ],
+   [
+    {
+     "type": "int",
+     "value": 12
+    },
+    {
+     "type": "float",
+     "value": 32.0
+    }
+   ]
+  ]
  },
  "indices": [
   {

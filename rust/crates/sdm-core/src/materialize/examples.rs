@@ -355,6 +355,7 @@ async fn run(
     };
     let mut calls = Vec::new();
     let mut sent = BTreeSet::new();
+    let mut unknown_availability = BTreeSet::new();
     for start in (0..predict.num_rows()).step_by(per_call) {
         let count = per_call.min(predict.num_rows() - start);
         let all_keys = arrow_select::concat::concat(&[
@@ -426,6 +427,7 @@ async fn run(
                 link_entity: call.task.link_target_table.as_deref(),
                 asker: &asker,
                 graph: &graph,
+                availability_graph: &graph,
                 // The graph of the caller's own tables: no table of values.
                 values: &std::collections::BTreeSet::new(),
                 times: &times,
@@ -449,6 +451,9 @@ async fn run(
                 "link destination must be reachable in the sampled graph",
             ));
         }
+        unknown_availability.extend(crate::subgraph::unknown_availability(
+            &graph, &anchors, &walked,
+        ));
         sent.extend(walked.tables.iter().map(|t| t.name.clone()));
         let sampled = Sampled {
             num_train: context.num_rows(),
@@ -483,6 +488,7 @@ async fn run(
             count as u64,
         ));
     }
+    crate::subgraph::warn_unknown_availability(&asker, unknown_availability);
     warn_of_unread_columns(&asker, &sent, &unread);
     let mut calls = calls.into_iter();
     let (first, _) = calls.next().ok_or_else(|| internal("no example payload"))?;

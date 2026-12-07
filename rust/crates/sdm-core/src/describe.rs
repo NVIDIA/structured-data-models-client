@@ -170,6 +170,39 @@ pub(crate) async fn run(
             infer::first_values_past_the_years(&previewed, &clocks)?;
             infer::finish(previewed, None)?
         } else {
+            // A fallback range scan can also check the key already chosen
+            // from this preview. Keep only its exact counts and one duplicate
+            // example for the later schema checks, avoiding a second scan.
+            if check_keys
+                && !asker
+                    .capabilities()?
+                    .optional
+                    .contains(&sdm_contract::data::OptionalRequest::KeyCounts)
+                && !asker
+                    .capabilities()?
+                    .optional
+                    .contains(&sdm_contract::data::OptionalRequest::ColumnRanges)
+            {
+                let key = match spec.primary_keys.get(&table.name) {
+                    Some(given) => given
+                        .value()
+                        .and_then(Option::as_ref)
+                        .cloned()
+                        .unwrap_or_default(),
+                    None => previewed.table().primary_key.clone(),
+                };
+                if !key.is_empty()
+                    && key.iter().all(|name| {
+                        previewed
+                            .table()
+                            .columns
+                            .iter()
+                            .any(|column| &column.name == name)
+                    })
+                {
+                    asker.schema_key(table.source.clone(), key);
+                }
+            }
             let asking = DataRequest::ColumnRanges {
                 table: table.source.clone(),
                 columns: asked.clone(),

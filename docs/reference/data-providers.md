@@ -174,9 +174,10 @@ Each value is written as a literal of its `Value.type`, so a decimal keeps its p
 
 Without a fallback, every request the source does not declare fails with `UNSUPPORTED_REQUEST`, so a source answering only `describe` and `scan` declares one.
 `max_rows` holds each scan on its own: a request reading several tables, such as `key_counts` over every table of a schema, may read each table up to it.
-`max_bytes` holds everything one request holds at once: its seeds, the rows of every scan it reads, and its answer.
+`max_bytes` bounds the memory retained by a request: its seeds, current scan page, working state, and answer. Counts, ranges, key checks, lookups, and neighbor selection consume pages without retaining discarded rows. Exact key checks retain encoded distinct keys across pages and can still exceed this limit. Schema range and key checks share a scan where both use the fallback, and reuse a duplicate example instead of scanning again.
 Past either, the request fails with `UNSUPPORTED_REQUEST`, rule `fallback_limit`.
-Declaring `sample_entities` lets the source draw samples itself, which matters for a large table: the fallback reads the whole table to sample it.
+Declaring `sample_entities` lets the source draw samples itself, which matters for a large table. The fallback preserves its exact seeded permutation of canonically sorted rows: it counts rows, shuffles rank indices, then locates the selected ranks with bounded scans. It retains rank indices and selected rows rather than the whole table, but may read the source several times. Each scan obeys `max_rows`, and insufficient space for the indices or retained values fails with the same `max_bytes` error.
+Text clock batches may need a second read of the same selection to resolve date order without buffering the column.
 
 A source that declares any request comparing text must also declare its text order, `fallback_text_order` (Java `fallbackTextOrder`).
 Every optional request but `preview`, `count_rows` and `time_bounds` can compare text: a text key, a UUID key, a key of a column's values, or a time stored as text.

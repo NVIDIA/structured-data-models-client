@@ -20,7 +20,12 @@ from generated_sources import arrow, opened
 
 from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
 from sdm_client.errors import StructuredDataError
-from sdm_client.provider import Fallback
+from sdm_client.provider import (
+    Fallback,
+    NotNull,
+    OptionalRequest,
+    SampleEntities,
+)
 
 QUERY = 'PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Categories.CategoryKey'
 KEYS = {
@@ -191,13 +196,31 @@ def test_explicit_path_reports_a_broken_link_it_reads(source, tmp_path):
 def test_a_bounded_chain_read_refuses_partial_totals(budget):
     class Limited(PartialPartnerSource):
         def capabilities(self):
+            capabilities = super().capabilities()
             return replace(
-                super().capabilities(),
+                capabilities,
+                optional=capabilities.optional
+                | {OptionalRequest.SAMPLE_ENTITIES},
                 fallback=Fallback(
                     max_rows=50 if budget == 'rows' else 10_000,
                     max_bytes=2**20 if budget == 'rows' else 512,
                 ),
             )
+
+        def answer(self, request, expected):
+            if isinstance(request, SampleEntities):
+                # Reach the bounded chain read independently of the fallback
+                # sampler's working memory: this request asks every category.
+                assert request.table.table == 'Categories'
+                categories = self.tables['Categories']
+                assert request.n >= categories.num_rows
+                assert all(
+                    isinstance(f, NotNull) and f.column == 'CategoryKey'
+                    for f in request.filters
+                )
+                self.asked.append(request.name)
+                return categories.select(request.columns)
+            return super().answer(request, expected)
 
     source = Limited({name: arrow(table) for name, table in tables().items()})
     schema = Schema.from_source(

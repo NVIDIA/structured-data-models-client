@@ -4489,7 +4489,9 @@
           "java/src/test/java/com/nvidia/sdm/internal/HostProviderVectorsTest.java#eachCapabilitiesReadAndWrittenAgainAreTheOnesSent",
           "java/src/test/java/com/nvidia/sdm/internal/HostProviderVectorsTest.java#eachFailureReadAndWrittenAgainTellsTheSame",
           "java/src/test/java/com/nvidia/sdm/internal/HostProviderVectorsTest.java#aValueKeepsItsExactType",
-          "java/src/test/java/com/nvidia/sdm/BuiltInSourceAnswerTest.java#aBuiltInSourceAnswersDirectlyWhatARunReceives"
+          "java/src/test/java/com/nvidia/sdm/BuiltInSourceAnswerTest.java#aBuiltInSourceAnswersDirectlyWhatARunReceives",
+          "java/src/test/java/com/nvidia/sdm/SourceStreamingTest.java",
+          "java/src/test/java/com/nvidia/sdm/internal/ArrowPageTest.java"
         ],
         "python": [
           "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_is_read_as_the_shared_vectors_say",
@@ -4503,7 +4505,9 @@
           "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
           "packages/structured-data-models-client/tests/test_data_providers.py::test_each_capabilities_read_and_written_again_are_the_ones_sent",
           "packages/structured-data-models-client/tests/test_data_providers.py::test_each_failure_read_and_written_again_tells_the_same",
-          "packages/structured-data-models-client/tests/test_data_providers.py::test_a_value_keeps_its_exact_type"
+          "packages/structured-data-models-client/tests/test_data_providers.py::test_a_value_keeps_its_exact_type",
+          "packages/structured-data-models-client/tests/test_source_streaming.py",
+          "packages/structured-data-models-client/tests/test_derived_time_streaming.py"
         ]
       },
       "gate": "local",
@@ -4513,7 +4517,10 @@
           "packages/structured-data-models-client/src/sdm_client/_rust/host_providers.py",
           "rust/crates/sdm-data/src/parts.rs",
           "packages/structured-data-models-client/src/sdm_client/_rust/sql_kit.py",
-          "java/src/main/java/com/nvidia/sdm/internal/KitRun.java"
+          "java/src/main/java/com/nvidia/sdm/internal/KitRun.java",
+          "java/src/main/java/com/nvidia/sdm/internal/Host.java",
+          "java/src/main/java/com/nvidia/sdm/internal/ArrowPage.java",
+          "packages/structured-data-models-client/src/sdm_client/_rust/run.py"
         ],
         "operations": [],
         "host_only_reason": "A caller's own provider answers the core's data requests in Java or Python; the operations are the ones every source answers."
@@ -5090,7 +5097,9 @@
           "packages/structured-data-models-client/tests/test_nullable_integer_ids.py",
           "packages/structured-data-models-client/tests/test_nested_count_filters.py",
           "packages/structured-data-models-client/tests/test_chain_aggregation_integrity.py",
-          "packages/structured-data-models-client/tests/test_an_unbounded_past_window_filters_the_entities.py"
+          "packages/structured-data-models-client/tests/test_an_unbounded_past_window_filters_the_entities.py",
+          "packages/structured-data-models-client/tests/test_parent_time_availability.py",
+          "packages/structured-data-models-client/tests/test_exact_label_sums.py::test_filtered_sums_discard_extra_source_rows_before_adding"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/RelationalTest.java#candidateNumbersKeepTheirExactValuesAcrossTheBoundary",
@@ -5108,13 +5117,18 @@
           "java/src/test/java/com/nvidia/sdm/RelationalTest.java#failedDeleteCanRetryAndClientCloseAttemptsEverySession",
           "java/src/test/java/com/nvidia/sdm/CompleteContextWindowsTest.java",
           "java/src/test/java/com/nvidia/sdm/UndatedFilterNoticeTest.java",
-          "java/src/test/java/com/nvidia/sdm/RelatedValueLookupsTest.java"
+          "java/src/test/java/com/nvidia/sdm/RelatedValueLookupsTest.java",
+          "java/src/test/java/com/nvidia/sdm/ParentTimeAvailabilityTest.java"
         ]
       },
       "ownership": {
         "paths": [
           "rust/crates/sdm-core/src/materialize.rs",
-          "rust/crates/sdm-core/src/materialize/lookups.rs"
+          "rust/crates/sdm-core/src/materialize/lookups.rs",
+          "rust/crates/sdm-core/src/subgraph.rs",
+          "rust/crates/sdm-core/src/subgraph/availability.rs",
+          "rust/crates/sdm-engine/src/availability.rs",
+          "rust/crates/sdm-engine/src/frames.rs"
         ],
         "operations": [
           "materialize",
@@ -5640,12 +5654,15 @@
           "packages/structured-data-models-client/tests/test_nullable_integer_ids.py",
           "packages/structured-data-models-client/tests/test_nested_count_filters.py",
           "packages/structured-data-models-client/tests/test_chain_aggregation_integrity.py",
-          "packages/structured-data-models-client/tests/test_an_unbounded_past_window_filters_the_entities.py"
+          "packages/structured-data-models-client/tests/test_an_unbounded_past_window_filters_the_entities.py",
+          "packages/structured-data-models-client/tests/test_missing_channel_filters.py",
+          "packages/structured-data-models-client/tests/test_exact_label_sums.py::test_filtered_sums_discard_extra_source_rows_before_adding"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/LabelsTest.java",
           "java/src/test/java/com/nvidia/sdm/RelatedValueLookupsTest.java",
-          "java/src/test/java/com/nvidia/sdm/NestedCountFiltersTest.java"
+          "java/src/test/java/com/nvidia/sdm/NestedCountFiltersTest.java",
+          "java/src/test/java/com/nvidia/sdm/LabelArithmeticTest.java"
         ]
       },
       "gate": "local",
@@ -5653,7 +5670,9 @@
       "ownership": {
         "paths": [
           "rust/crates/sdm-core/src/materialize.rs",
-          "rust/crates/sdm-core/src/materialize/lookups.rs"
+          "rust/crates/sdm-core/src/materialize/lookups.rs",
+          "rust/crates/sdm-core/src/materialize/path.rs",
+          "rust/crates/sdm-engine/src/labels.rs"
         ],
         "operations": [
           "labels_frames",
@@ -12269,12 +12288,17 @@
     {
       "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
       "record": "api_contracts/relational-materialization",
-      "reason": "Adds confirmed recording intervals through existing generic materialize options and one suppressible undated-filter notice per query configuration. Tests cover exact historical labels and input cutoffs, calendar steps, explicit-date validation, notice lifetime and representative non-SQL Sources in Python and Java. Validate unique current keys for scalar related-value lookups, preserve missing matches and hidden answers, and protect nullable integer identity without extra conversion reads across SQL and representative custom Sources. Execute correlated COUNT-inside-COUNT entity filters with each example cutoff, coverage checks and bounded recursive reads. Verify chain totals and unbounded filters across SQL and representative custom Sources."
+      "reason": "Adds confirmed recording intervals through existing generic materialize options and one suppressible undated-filter notice per query configuration. Tests cover exact historical labels and input cutoffs, calendar steps, explicit-date validation, notice lifetime and representative non-SQL Sources in Python and Java. Validate unique current keys for scalar related-value lookups, preserve missing matches and hidden answers, and protect nullable integer identity without extra conversion reads across SQL and representative custom Sources. Execute correlated COUNT-inside-COUNT entity filters with each example cutoff, coverage checks and bounded recursive reads. Verify chain totals and unbounded filters across SQL and representative custom Sources. Require every nearest parent clock before sampling undated model inputs, preserve sampling order and outcome windows, and explain unavailable historical timing. Cover source and frame sampling, excluded clocks, missing parents and multiple example cutoffs. The offline API gate selects the filtered-sum journey across local SQL and custom Sources. The full numerical matrix remains in the maintained suite, including optional warehouse runs and the documented SQLite decimal exception."
     },
     {
       "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
       "record": "api_contracts/labels-only",
-      "reason": "Check scalar related-value key uniqueness, composite and missing matches, unchanged plural filters and exact nullable integer IDs through public label queries across SQL and representative custom Sources. Execute correlated COUNT-inside-COUNT entity filters with each example cutoff, coverage checks and bounded recursive reads. Verify chain totals and unbounded filters across SQL and representative custom Sources."
+      "reason": "Check scalar related-value key uniqueness, composite and missing matches, unchanged plural filters and exact nullable integer IDs through public label queries across SQL and representative custom Sources. Execute correlated COUNT-inside-COUNT entity filters with each example cutoff, coverage checks and bounded recursive reads. Verify chain totals and unbounded filters across SQL and representative custom Sources. Preserve explicit missing-value filter choices and exact SUM/AVG calculations across SQL and custom Sources. Remove integer narrowing in optimized SQL totals and refuse finite results outside float32 range without changing input conversions or source types. The offline API gate selects the filtered-sum journey across local SQL and custom Sources. The full numerical matrix remains in the maintained suite, including optional warehouse runs and the documented SQLite decimal exception."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_contracts/data-providers",
+      "reason": "Exercise bounded batch consumption through the public custom Source interface, including whole-table schema facts beyond the preview and existing source limits. Page custom Source streams across Python and Java boundaries with run-owned cursor cleanup. Preserve bounded reductions through parsed and linked clocks, and retain only demanded parent values."
     }
   ],
   "capabilities": [

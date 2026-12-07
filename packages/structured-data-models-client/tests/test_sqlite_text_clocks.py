@@ -392,7 +392,10 @@ def test_unbounded_native_neighbors_are_checked_before_clock_parsing(
                     and request.table.table == 'Sales'
                 ):
                     self.neighbors += 1
-                    answer = pa.concat_tables([answer] * 4)
+                    # One oversized page must be refused before parsing.
+                    # Later pages cannot retroactively change a parse error
+                    # in an earlier page that was within the allowance.
+                    answer = pa.concat_tables([answer] * 4).combine_chunks()
                     at = answer.column_names.index('PurchasedAt')
                     answer = answer.set_column(
                         at,
@@ -418,3 +421,62 @@ def test_unbounded_native_neighbors_are_checked_before_clock_parsing(
         assert raised.value.code == 'UNSUPPORTED_REQUEST'
         assert raised.value.details['rule'] == 'fallback_limit'
         assert raised.value.details['limit'] == 'max_' + limit
+
+
+def test_native_neighbor_text_order_uses_later_pages_of_the_same_fetch(
+    tmp_path,
+):
+    tables = purchases()
+    tables['Sales']['PurchasedAt'] = tables['Sales'].PurchasedAt.dt.strftime(
+        '%m/%d/%Y'
+    )
+    with opened('sqlite', tables, tmp_path) as sqlite:
+
+        class PagedNeighbors(Source):
+            def __init__(self, paged):
+                self.paged = paged
+                self.neighbors = 0
+
+            def capabilities(self):
+                return replace(
+                    sqlite.capabilities(),
+                    fallback=Fallback(max_rows=1024, max_bytes=2**25),
+                )
+
+            def answer(self, request, expected):
+                answer = pa.table(sqlite.answer(request, expected))
+                if isinstance(request, Neighbors):
+                    self.neighbors += 1
+                    if self.paged:
+                        # Early ambiguous dates need evidence from later
+                        # rows of this same native neighbor answer.
+                        return pa.RecordBatchReader.from_batches(
+                            answer.schema, answer.to_batches(max_chunksize=1)
+                        )
+                return answer
+
+        results = []
+        for paged in [False, True]:
+            source = PagedNeighbors(paged)
+            schema = Schema.from_source(
+                source,
+                primary_keys={'Customers': 'CustomerKey', 'Sales': 'SaleKey'},
+                time_columns={'Sales': 'PurchasedAt'},
+                relationships=[
+                    Relationship(
+                        'Sales', 'CustomerKey', 'Customers', 'CustomerKey'
+                    )
+                ],
+            )
+            request = PredictiveQuery(
+                SUM + 'Customers.CustomerKey', schema
+            ).materialize(
+                indices=[0, 1],
+                anchor_time=PREDICT_AT,
+                num_context_samples=1,
+                num_neighbors=[2],
+                random_seed=7,
+            )
+            assert source.neighbors > 0
+            results.append(request.payloads)
+        assert results[0] == results[1]

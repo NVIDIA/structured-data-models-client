@@ -10,6 +10,12 @@
    "Failed to collect any context examples"
   ]
  },
+ "ground_truth": {
+  "2023-12-02": [],
+  "2024-01-01": [],
+  "2024-01-31": [],
+  "2024-03-01": []
+ },
  "indices": [
   {
    "type": "int",

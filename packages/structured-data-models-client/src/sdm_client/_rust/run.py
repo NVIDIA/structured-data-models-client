@@ -267,8 +267,12 @@ def run(
             notice_state,
         )
     finally:
-        if state is not None:
-            _keep(core, handle, state)
+        try:
+            if state is not None:
+                _keep(core, handle, state)
+        finally:
+            if isinstance(provider, host_providers.HostProvider):
+                provider.close()
 
 
 def _drops_the_state(refused: Any) -> bool:

@@ -290,10 +290,12 @@ def _keyed(
     )
 
     def answer(step: dict[str, Any], keys: Any) -> Any:
-        seen['keys'] = _tables(keys)
-        seen['control'] = len(json.dumps(step).encode())
-        assert seen['control'] < CONTROL_CAP
-        return provider(step, dict(seen['keys']))
+        handed = _tables(keys)
+        control = len(json.dumps(step).encode())
+        assert control < CONTROL_CAP
+        if step.get('continuation') is None:
+            seen.update(keys=handed, control=control)
+        return provider(step, handed)
 
     kinds = {
         'float': {'type': 'float32'},

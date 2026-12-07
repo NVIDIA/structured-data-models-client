@@ -63,6 +63,14 @@ impl FrameGraph {
         }
         Ok(Lease(self.clone()))
     }
+    pub(super) fn inherited_availability(
+        &self,
+        table: &str,
+        keys: &ArrayRef,
+    ) -> Result<Option<Vec<Option<i64>>>, CoreError> {
+        self.0.snapshot.inherited_availability(table, keys)
+    }
+
     /// Every admitted row of `table`, every column.
     pub(super) fn admitted(&self, table: &str) -> Result<RecordBatch, CoreError> {
         self.0.snapshot.admitted(table)
@@ -295,6 +303,13 @@ impl FrameGraph {
                 .table(&table.name)
                 .ok_or_else(|| internal("sampled frame lost its schema"))?;
             let mut names = crate::subgraph::sample_columns(graph, meaning, excluded);
+            // The snapshot already read operational clocks. This projection
+            // builds model features, so excluded clocks must not reappear.
+            names.retain(|name| {
+                !excluded
+                    .iter()
+                    .any(|(table, column)| table == &meaning.name && column == name)
+            });
             if let Some(key) = &meaning.primary_key
                 && !names.contains(key)
             {

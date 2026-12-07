@@ -1726,10 +1726,17 @@ fn a_materializer_s_later_calls_skip_what_its_first_read() {
         [
             vec![
                 "MISSING_INDICES".to_owned(),
-                "DATA_COVERAGE_UNKNOWN".to_owned()
+                "DATA_COVERAGE_UNKNOWN".to_owned(),
+                "HISTORICAL_AVAILABILITY_UNKNOWN".to_owned()
             ],
-            vec!["DATA_COVERAGE_UNKNOWN".to_owned()],
-            vec!["DATA_COVERAGE_UNKNOWN".to_owned()],
+            vec![
+                "DATA_COVERAGE_UNKNOWN".to_owned(),
+                "HISTORICAL_AVAILABILITY_UNKNOWN".to_owned()
+            ],
+            vec![
+                "DATA_COVERAGE_UNKNOWN".to_owned(),
+                "HISTORICAL_AVAILABILITY_UNKNOWN".to_owned()
+            ],
         ]
     );
     let answered: Vec<&Option<Value>> = calls.iter().map(|call| &call.materialized).collect();

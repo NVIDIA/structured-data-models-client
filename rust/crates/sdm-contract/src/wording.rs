@@ -1410,6 +1410,15 @@ pub fn template(sentence: Sentence) -> Template {
             "This filter uses supplied values for all dates. Historical values are not reconstructed.",
         ),
         S::DataCoverageInvalid => said("Invalid data_coverage: {reason}."),
+        S::HistoricalNeighborExpression => said(
+            "Historical availability filtering requires numeric num_neighbors bounds: a source SQL expression cannot be reapplied after filtering parent clocks. Pass whole-number hop sizes.",
+        ),
+        S::HistoricalEntityUnavailable => said(
+            "Cannot build historical model inputs: {rows} entity rows of {table} lack a parent availability clock at their example cutoff. Choose available indices and context_indices, or a later cutoff; entity identities are not silently dropped.",
+        ),
+        S::HistoricalAvailabilityUnknown => said(
+            "Historical availability is unknown for {tables}: no configured clock is reachable through parent links. Their supplied rows are used at every example cutoff.",
+        ),
         S::DataCoverageUnknown => said(
             "Confirmed data coverage is unknown for {tables}; context sampling keeps its existing behavior and may include incomplete answer periods.",
         ),

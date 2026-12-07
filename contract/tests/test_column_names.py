@@ -13,6 +13,8 @@ import os
 import subprocess
 import sys
 import tempfile
+from collections import Counter
+from contextlib import closing
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -107,7 +109,8 @@ def test_the_name_reading_reads_only_the_name() -> None:
 @functools.cache
 def _core_answer(vector_id: str) -> dict[str, Any]:
     vector = BY_ID[vector_id]
-    answer = R.run(vector)
+    with closing(R._runner()._Boundary()) as boundary:
+        answer = R.run(vector)
     if vector['character'] is None:
         assert answer['outcome'] == {
             'result': 'success',
@@ -115,11 +118,26 @@ def _core_answer(vector_id: str) -> dict[str, Any]:
         }
         assert answer['schema']['tables']
         assert answer['payloads']
-        # Static targets warn about scored answers, temporal targets about coverage.
+        # Every root is clock-free. Static targets also warn about scored
+        # answers; temporal targets also warn about unknown answer coverage.
         assert answer['sdm_warnings'] == {
             'from_source': 0,
-            'materialize': 1,
+            'materialize': 2,
         }
+        codes = {
+            'HISTORICAL_AVAILABILITY_UNKNOWN': 1,
+            'CONTEXT_ANSWERS'
+            if vector['role'] == 'target'
+            else 'DATA_COVERAGE_UNKNOWN': 1,
+        }
+        if vector['database'] != 'postgres':
+            codes['MISSING_INDICES'] = 1
+        assert Counter(w['code'] for w in boundary.capture.warnings) == codes
+        assert [
+            [table['v'] for table in warning['fields']['tables']]
+            for warning in boundary.capture.warnings
+            if warning['code'] == 'HISTORICAL_AVAILABILITY_UNKNOWN'
+        ] == [['users']]
     return answer
 
 

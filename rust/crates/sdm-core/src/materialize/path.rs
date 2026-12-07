@@ -225,11 +225,11 @@ pub(super) async fn total(
         (out.values[example], out.present[example]) = match aggregation {
             labels::Aggregation::Count => (rows as f32, true),
             labels::Aggregation::Sum => {
-                // The exact sum, wrapped to 64 bits as the client's own
-                // integer sum wraps.
+                // Reconstruct the exact sum without narrowing it back to
+                // the source column's 64 bits, then round once to float32.
                 let exact = i128::from(high[row].unwrap_or(0)) * (1_i128 << 32)
                     + i128::from(low[row].unwrap_or(0));
-                (exact as i64 as f32, true)
+                (exact as f32, true)
             }
             labels::Aggregation::Min | labels::Aggregation::Max => match value[row] {
                 Some(value) if rows > 0 => (value as f32, true),

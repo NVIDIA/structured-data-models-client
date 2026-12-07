@@ -23,11 +23,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt32Array};
 use arrow_schema::{Field, Schema, TimeUnit};
 use sdm_contract::data::{
     Bound, CompareOp, DataRequest, DerivedTimeColumn, DerivedTimeStep, Filter, FilterKind,
-    TableKey, TimeReading,
+    MATCHES_COLUMN, TableKey, TimeReading,
 };
 use sdm_contract::ops::SourceDescription;
 use sdm_contract::types::{ColumnType, Unit};
@@ -36,8 +37,8 @@ use sdm_engine::graph::{Graph, Table};
 use sdm_engine::time::Instant;
 use sdm_schema::derive::Derived;
 
-use super::{Times, named, one_batch, rows_of_table};
-use crate::run::{ArrowData, Asker, Budget, FetchResult, Reply, internal};
+use super::{Times, named, one_batch};
+use crate::run::{ArrowData, Ask, Asker, Budget, FetchResult, Reply, internal};
 
 fn unique_parent(path: &Derived, parent: &str, key: &str, repeats: u64) -> Result<(), CoreError> {
     if repeats == 0 {
@@ -267,13 +268,53 @@ pub(crate) struct DerivedTime {
     /// Each table up the path, and the columns its step reads: its key and
     /// the next link, or the time.
     up: Vec<(Table, Vec<String>)>,
-    /// Their rows, read on the first request naming the time.
-    parents: Mutex<Option<Arc<BTreeMap<String, RecordBatch>>>>,
+    /// Only the parent values demanded by the most recent page of each step.
+    /// Missing keys are cached too; unrelated parent rows are never retained.
+    parents: Mutex<ParentCache>,
     /// The table's own column the time is read from: its first link, or
     /// the column itself.
     raw: String,
     /// Whether `raw` holds whole numbers read as `YYYYMMDD`.
     whole_numbers: bool,
+}
+
+type ParentGroup = (String, String, String);
+type ParentValues = BTreeMap<Vec<u8>, Option<ArrayRef>>;
+#[derive(Default)]
+struct ParentCache {
+    groups: BTreeMap<ParentGroup, ParentValues>,
+}
+
+impl ParentCache {
+    fn bytes(&self) -> Result<u64, CoreError> {
+        self.groups
+            .values()
+            .flat_map(|values| values.iter())
+            .try_fold(0u64, |bytes, (key, value)| {
+                Ok(bytes.saturating_add(parent_value_bytes(key, value.as_ref())?))
+            })
+    }
+}
+
+fn parent_value_bytes(key: &[u8], value: Option<&ArrayRef>) -> Result<u64, CoreError> {
+    let value = match value {
+        None => 0,
+        Some(value) => parent_array_bytes(value)?,
+    };
+    Ok((key.len() as u64).saturating_add(value).saturating_add(64))
+}
+
+fn parent_array_bytes(value: &ArrayRef) -> Result<u64, CoreError> {
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new(
+            "value",
+            value.data_type().clone(),
+            true,
+        )])),
+        vec![Arc::clone(value)],
+    )
+    .map_err(|_| internal("a cached parent value cannot be measured"))?;
+    crate::memory::batch_bytes(&batch)
 }
 
 impl DerivedTime {
@@ -287,6 +328,23 @@ impl DerivedTime {
         &self.raw
     }
 
+    fn text_source(&self) -> bool {
+        let holder = self
+            .derived
+            .steps
+            .last()
+            .and_then(|step| {
+                self.up
+                    .iter()
+                    .find(|(table, _)| table.name == step.parent)
+                    .map(|(table, _)| table)
+            })
+            .unwrap_or(&self.table);
+        holder.column(&self.derived.read).is_some_and(|column| {
+            matches!(column.received, ColumnType::Utf8 | ColumnType::LargeUtf8)
+        })
+    }
+
     /// `rows`, read from the table, with the hidden time column appended,
     /// read as a time.
     pub(crate) async fn derive(
@@ -294,18 +352,73 @@ impl DerivedTime {
         asker: &Asker,
         rows: &RecordBatch,
     ) -> Result<RecordBatch, CoreError> {
-        let parents = self.parents(asker).await?;
-        let raw = with_raw_time(&self.derived, rows, &|name| {
-            parents
-                .get(name)
-                .cloned()
-                .ok_or_else(|| internal("a time path's table was not read"))
-        })?;
+        let values = self.raw_values(asker, rows).await?;
+        self.read_values(asker, rows, values, None)
+    }
+
+    /// A page uses the date order established from this logical fetch only.
+    /// Replaying that fetch preserves its source filters and native bounds.
+    pub(crate) async fn derive_page(
+        &self,
+        asker: &Asker,
+        rows: &RecordBatch,
+        request: impl FnOnce() -> Result<DataRequest, CoreError>,
+        context: &Mutex<Option<sdm_engine::time::text::Order>>,
+    ) -> Result<RecordBatch, CoreError> {
+        let values = self.raw_values(asker, rows).await?;
+        let order = if matches!(values.data_type(), arrow_schema::DataType::Utf8)
+            && values.null_count() != values.len()
+        {
+            if self.times.text.is_none() {
+                return Err(super::not_yet("text_times"));
+            }
+            let known = *lock(context);
+            Some(match known {
+                Some(order) => order,
+                None => {
+                    let order = self
+                        .text_reading(
+                            &asker.with_retained_memory(parent_array_bytes(&values)?),
+                            request()?,
+                        )
+                        .await?;
+                    *lock(context) = Some(order);
+                    order
+                }
+            })
+        } else {
+            None
+        };
+        self.read_values(asker, rows, values, order)
+    }
+
+    fn read_values(
+        &self,
+        asker: &Asker,
+        rows: &RecordBatch,
+        values: ArrayRef,
+        order: Option<sdm_engine::time::text::Order>,
+    ) -> Result<RecordBatch, CoreError> {
+        let mut fields: Vec<Field> = rows
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.as_ref().clone())
+            .collect();
+        fields.push(Field::new(
+            &self.derived.column,
+            values.data_type().clone(),
+            true,
+        ));
+        let mut columns = rows.columns().to_vec();
+        columns.push(values);
+        let raw = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
+            .map_err(|_| internal("a derived time does not align with its rows"))?;
         let at = raw.num_columns() - 1;
         let one = raw
             .project(&[at])
             .map_err(|_| internal("a derived time does not project"))?;
-        let read = self.times.read(asker, &self.table, one)?;
+        let read = self.times.read_ordered(asker, &self.table, one, order)?;
         let mut fields: Vec<Field> = raw
             .schema()
             .fields()
@@ -319,24 +432,263 @@ impl DerivedTime {
             .map_err(|_| internal("a derived time does not align with its rows"))
     }
 
-    /// The rows of each table up the path, read once.
-    async fn parents(
+    async fn raw_values(&self, asker: &Asker, rows: &RecordBatch) -> Result<ArrayRef, CoreError> {
+        let mut values = Arc::clone(named(rows, &self.raw)?);
+        for (at, step) in self.derived.steps.iter().enumerate() {
+            let next = self
+                .derived
+                .steps
+                .get(at + 1)
+                .map_or(self.derived.read.as_str(), |step| step.link.as_str());
+            let parent = self
+                .up
+                .iter()
+                .find(|(table, _)| table.name == step.parent)
+                .map(|(table, _)| table)
+                .ok_or_else(|| internal("a time path's table was not planned"))?;
+            values = self
+                .parent_values(asker, parent, &step.parent_column, next, &values)
+                .await?;
+        }
+        Ok(values)
+    }
+
+    /// Text dates can need a later page to decide whether a leading field is
+    /// a day or a month. One bounded pass establishes the requested column's reading
+    /// before any page is filtered or reduced; only constant-size evidence is
+    /// retained. The ordinary page pass still validates every value it reads.
+    async fn text_reading(
         &self,
         asker: &Asker,
-    ) -> Result<Arc<BTreeMap<String, RecordBatch>>, CoreError> {
-        if let Some(read) = lock(&self.parents).as_ref() {
-            return Ok(Arc::clone(read));
+        request: DataRequest,
+    ) -> Result<sdm_engine::time::text::Order, CoreError> {
+        let limits = asker.fallback_limits()?;
+        let budget = |rows| Budget {
+            rows: limits.max_rows.saturating_sub(rows),
+            bytes: limits.max_bytes,
+            copies: 2,
+            per_row: 64,
+            past_rows: crate::fallback::over(&request, "max_rows", limits.max_rows),
+            past_bytes: crate::fallback::over(&request, "max_bytes", limits.max_bytes),
+        };
+        let mut scan = asker.fetch_within(request.clone(), budget(0))?;
+        let mut rows = 0u64;
+        let mut context = sdm_engine::time::text::ColumnContext::default();
+        while let Some(reply) = scan.next_page(budget(rows)).await {
+            let data = crate::describe::data(reply, request.name())?;
+            for batch in data.batches {
+                rows = rows.saturating_add(batch.num_rows() as u64);
+                let retained = crate::memory::batch_bytes(&batch)?.saturating_mul(2);
+                let values = self
+                    .raw_values(&asker.with_retained_memory(retained), &batch)
+                    .await?;
+                let text = values
+                    .as_string_opt::<i32>()
+                    .ok_or_else(|| internal("a text clock changed type during its reading"))?;
+                context.push(self.times.reader, &text.iter().collect::<Vec<_>>());
+            }
         }
-        let mut read = BTreeMap::new();
-        for (parent, columns) in &self.up {
-            read.insert(
-                parent.name.clone(),
-                rows_of_table(asker, &self.times, parent, columns).await?,
+        let order = context.finish(self.times.text_utc).map_err(|why| {
+            if !self.times.text_utc && self.times.linked_path.is_none() {
+                return super::text_unread(why);
+            }
+            use sdm_engine::time::text::Unread;
+            let sentence = match why {
+                Unread::Order => Sentence::FrameTimeOrder,
+                Unread::Outside if context.listed() == 0 => Sentence::FrameTimeEmpty,
+                _ => Sentence::FrameTimeUnread,
+            };
+            CoreError::new(sentence, "the frame time column cannot be read")
+                .with_field(
+                    "column",
+                    Detail::text(
+                        self.times
+                            .linked_path
+                            .as_deref()
+                            .unwrap_or(&self.derived.column),
+                    ),
+                )
+                .with_field("rows", super::count(context.rows()))
+        })?;
+        Ok(order)
+    }
+
+    /// Resolve only this page's distinct parent keys. A source lookup is
+    /// preferred; unsupported lookups use the shared bounded scan reducer.
+    /// Global uniqueness is still checked by `validate_paths` before reading.
+    async fn parent_values(
+        &self,
+        asker: &Asker,
+        parent: &Table,
+        key: &str,
+        next: &str,
+        values: &ArrayRef,
+    ) -> Result<ArrayRef, CoreError> {
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::Int64Type;
+        let key_type = parent
+            .column(key)
+            .ok_or_else(|| internal("a linked time parent has no key column"))?
+            .received
+            .to_arrow();
+        let asked = arrow_cast::cast(values, &key_type)
+            .map_err(|_| internal("a time path's link does not read as its parent's key"))?;
+        let converter = arrow_row::RowConverter::new(vec![arrow_row::SortField::new(key_type)])
+            .map_err(|_| internal("keys could not be compared"))?;
+        let encoded = converter
+            .convert_columns(std::slice::from_ref(&asked))
+            .map_err(|_| internal("keys could not be compared"))?;
+        let mut needed = BTreeMap::<Vec<u8>, usize>::new();
+        for row in 0..asked.len() {
+            if asked.is_valid(row) {
+                needed
+                    .entry(encoded.row(row).as_ref().to_vec())
+                    .or_insert(row);
+            }
+        }
+        let group = (parent.name.clone(), key.to_owned(), next.to_owned());
+        let (mut found, cache_bytes) = {
+            let mut cache = lock(&self.parents);
+            let cached = cache.groups.entry(group.clone()).or_default();
+            // Eviction follows the demanded keys, rather than an invented
+            // cache-size threshold. Repeated pages still reuse their parents.
+            cached.retain(|key, _| needed.contains_key(key));
+            (cached.clone(), cache.bytes()?)
+        };
+        let max_bytes = asker.fallback_limits()?.max_bytes;
+        let over = || {
+            crate::fallback::over(
+                &DataRequest::Scan {
+                    table: parent.source.clone(),
+                    columns: unique(vec![key.to_owned(), next.to_owned()]),
+                    filters: vec![],
+                    limit: None,
+                },
+                "max_bytes",
+                max_bytes,
+            )
+        };
+        // A later page can arrive with less allowance than the page that
+        // populated this cache. Cache hits share that current allowance too.
+        let workspace_bytes = parent_array_bytes(&asked)?
+            .saturating_add((asked.len() as u64).saturating_mul(32))
+            .saturating_add((0..asked.len()).fold(0u64, |bytes, row| {
+                bytes.saturating_add(encoded.row(row).as_ref().len() as u64)
+            }))
+            .saturating_add(needed.keys().fold(0u64, |bytes, key| {
+                bytes.saturating_add(key.len() as u64 + 64)
+            }));
+        if cache_bytes.saturating_add(workspace_bytes) > max_bytes {
+            return Err(over());
+        }
+        let missing: Vec<_> = needed
+            .iter()
+            .filter(|(key, _)| !found.contains_key(*key))
+            .map(|(key, &row)| (key.clone(), row))
+            .collect();
+        if !missing.is_empty() {
+            let indices = UInt32Array::from(
+                missing
+                    .iter()
+                    .map(|(_, row)| {
+                        u32::try_from(*row)
+                            .map_err(|_| internal("a parent key page exceeds the row index range"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
             );
+            let seeds = arrow_select::take::take(asked.as_ref(), &indices, None)
+                .map_err(|_| internal("a linked time's parent keys could not be selected"))?;
+            let request = DataRequest::Lookup {
+                table: parent.source.clone(),
+                key: vec![key.to_owned()],
+                columns: unique(vec![key.to_owned(), next.to_owned()]),
+                seeds: sdm_engine::sample::typed(
+                    super::key_set(asker, sdm_engine::sample::seeds(seeds, vec![])?)?,
+                    parent,
+                    key,
+                ),
+            };
+            let key_bytes: u64 = missing.iter().map(|(key, _)| key.len() as u64 + 64).sum();
+            let scoped = asker.with_retained_memory(
+                cache_bytes
+                    .saturating_add(workspace_bytes)
+                    .saturating_add(key_bytes),
+            );
+            let limits = scoped.fallback_limits()?;
+            let budget = Budget {
+                rows: limits.max_rows,
+                bytes: limits.max_bytes,
+                copies: 2,
+                per_row: 64,
+                past_rows: crate::fallback::over(&request, "max_rows", limits.max_rows),
+                past_bytes: crate::fallback::over(&request, "max_bytes", limits.max_bytes),
+            };
+            let reply = scoped.fetch_within(request.clone(), budget)?.await;
+            let data = crate::describe::data(reply, "lookup")?;
+            let rows = one_batch(&data)?;
+            let positions = super::batches(&rows, missing.len())?;
+            let counts = named(&rows, MATCHES_COLUMN)?.as_primitive::<Int64Type>();
+            let selected = named(&rows, next)?;
+            for (key, _) in &missing {
+                found.insert(key.clone(), None);
+            }
+            let mut returned = BTreeSet::new();
+            for (row, &position) in positions.iter().enumerate() {
+                if !returned.insert(position) || counts.is_null(row) || counts.value(row) != 1 {
+                    unique_parent(&self.derived, &parent.name, key, 1)?;
+                }
+                let value = arrow_select::take::take(
+                    selected.as_ref(),
+                    &UInt32Array::from(vec![row as u32]),
+                    None,
+                )
+                .map_err(|_| internal("a linked time parent value could not be selected"))?;
+                found.insert(missing[position].0.clone(), Some(value));
+            }
+            let mut cache = lock(&self.parents);
+            cache.groups.insert(group, found.clone());
         }
-        let read = Arc::new(read);
-        *lock(&self.parents) = Some(Arc::clone(&read));
-        Ok(read)
+        let value_type = found
+            .values()
+            .flatten()
+            .next()
+            .map(|value| value.data_type().clone())
+            .or_else(|| parent.column(next).map(|column| column.received.to_arrow()))
+            .ok_or_else(|| internal("a linked time parent has no value column"))?;
+        let missing = arrow_array::new_null_array(&value_type, 1);
+        let value_for = |row| {
+            asked
+                .is_valid(row)
+                .then(|| found.get(encoded.row(row).as_ref()))
+                .flatten()
+                .and_then(Option::as_ref)
+                .unwrap_or(&missing)
+        };
+        // Reserve the aligned result before concatenating, including repeated
+        // references to one cached variable-width parent value.
+        let aligned_bytes = (0..asked.len()).try_fold(0u64, |bytes, row| {
+            Ok::<_, CoreError>(bytes.saturating_add(parent_array_bytes(value_for(row))?))
+        })?;
+        let found_keys = found.keys().fold(0u64, |bytes, key| {
+            bytes.saturating_add(key.len() as u64 + 64)
+        });
+        if lock(&self.parents)
+            .bytes()?
+            .saturating_add(workspace_bytes)
+            .saturating_add(found_keys)
+            .saturating_add(aligned_bytes)
+            > max_bytes
+        {
+            return Err(over());
+        }
+        let selected: Vec<&dyn Array> = (0..asked.len())
+            .map(|row| value_for(row).as_ref())
+            .collect();
+        if selected.is_empty() {
+            return Ok(arrow_array::new_empty_array(&value_type));
+        }
+        arrow_select::concat::concat(&selected)
+            .map_err(|_| internal("linked parent values could not be aligned"))
     }
 
     /// The filters on the table's own columns the source may also apply
@@ -767,7 +1119,7 @@ pub(crate) fn register(
                     )
                 })),
                 up,
-                parents: Mutex::new(None),
+                parents: Mutex::new(ParentCache::default()),
                 raw,
                 whole_numbers,
             }),
@@ -776,47 +1128,25 @@ pub(crate) fn register(
     Ok(())
 }
 
-/// The answer to `request`, a `scan` of `time`'s table naming its time
-/// ([`DerivedTime`]).
-pub(crate) async fn scan(
+/// Transform each raw page before requesting the next one. The source's
+/// raw-row safety bound stays cumulative; a scan's output limit counts only
+/// rows remaining after the derived clock's filters.
+pub(crate) fn scan(
     asker: Asker,
     time: Arc<DerivedTime>,
     request: DataRequest,
-    budget: Option<Budget>,
-) -> Reply {
-    refused(scanned(&asker, &time, request, budget).await)
-}
-
-/// The answer to `request`, a `lookup` of `time`'s table naming its time
-/// among its columns.
-pub(crate) async fn lookup(asker: Asker, time: Arc<DerivedTime>, request: DataRequest) -> Reply {
-    refused(looked_up(&asker, &time, request).await)
-}
-
-fn refused(answer: Result<Reply, CoreError>) -> Reply {
-    answer.unwrap_or_else(|error| Reply::Fetch(FetchResult::Refused(error)))
-}
-
-async fn scanned(
-    asker: &Asker,
-    time: &DerivedTime,
-    request: DataRequest,
     remaining: Option<Budget>,
-) -> Result<Reply, CoreError> {
+) -> Result<Ask, CoreError> {
     let limits = asker.fallback_limits()?;
     let mut budget = Budget {
         rows: limits.max_rows,
         bytes: limits.max_bytes,
-        // The raw batches and their concatenation, plus the text reader's
-        // per-row references, parsed instants and the resulting clock.
         copies: 2,
         per_row: 64,
         past_rows: crate::fallback::over(&request, "max_rows", limits.max_rows),
         past_bytes: crate::fallback::over(&request, "max_bytes", limits.max_bytes),
     };
     if let Some(remaining) = remaining {
-        // A surrounding fallback may already hold seeds or another table.
-        // Charge parsing against its remaining allowance, before reading pages.
         if remaining.rows <= budget.rows {
             budget.rows = remaining.rows;
             budget.past_rows = remaining.past_rows;
@@ -840,51 +1170,139 @@ async fn scanned(
     let hidden = time.column();
     let (kept, mut sent): (Vec<Filter>, Vec<Filter>) = filters
         .into_iter()
-        .partition(|f| f.columns().contains(&hidden));
-    sent.extend(time.sent_for(asker, &kept)?);
-    let mut asked: Vec<String> = columns.iter().filter(|c| *c != hidden).cloned().collect();
+        .partition(|filter| filter.columns().contains(&hidden));
+    sent.extend(time.sent_for(&asker, &kept)?);
+    let mut asked: Vec<String> = columns
+        .iter()
+        .filter(|column| *column != hidden)
+        .cloned()
+        .collect();
     asked.push(time.raw.clone());
     for filter in &kept {
         asked.extend(
             filter
                 .columns()
                 .into_iter()
-                .filter(|c| *c != hidden)
+                .filter(|column| *column != hidden)
                 .map(str::to_owned),
         );
     }
     let requested_limit = if kept.is_empty() { limit } else { None };
-    let bounded_limit = budget.rows.checked_add(1);
-    let source_limit = match (requested_limit, bounded_limit) {
+    let source_limit = match (requested_limit, budget.rows.checked_add(1)) {
         (Some(asked), Some(bounded)) => Some(asked.min(bounded)),
         (asked, bounded) => asked.or(bounded),
     };
-    let reply = asker
-        .fetch_within(
-            DataRequest::Scan {
-                table,
-                columns: unique(asked),
-                filters: sent,
-                // Rows the time's filters drop count toward no limit.
-                // The fallback's safety limit still bounds the raw source read.
-                limit: source_limit,
-            },
-            budget,
-        )?
-        .await;
-    let Reply::Fetch(FetchResult::Data(data)) = reply else {
-        return Ok(reply);
+    let mut raw_request = DataRequest::Scan {
+        table,
+        columns: unique(asked),
+        filters: sent,
+        limit: source_limit,
     };
-    let mut rows = time.derive(asker, &one_batch(&data)?).await?;
+    let replay_request = raw_request.clone();
+    let mut replay_keys = BTreeMap::new();
+    if time.text_source() {
+        let mut renamed = BTreeMap::new();
+        for id in raw_request.key_sets() {
+            let data = asker.taken(id)?;
+            for batch in &data.batches {
+                budget.bytes = budget
+                    .bytes
+                    .saturating_sub(crate::memory::batch_bytes(batch)?);
+            }
+            renamed.insert(
+                id,
+                asker.attach(crate::run::Attachment::Arrow(data.clone()))?,
+            );
+            replay_keys.insert(id, data);
+        }
+        raw_request.rename_attachments(&renamed);
+    }
+    let replay = Arc::new(TextScan {
+        request: replay_request,
+        keys: replay_keys,
+        order: Mutex::new(None),
+    });
+    let raw = asker.fetch_within(raw_request, budget.clone())?;
+    let accepted = Arc::new(Mutex::new(0u64));
+    let page_asker = asker.clone();
+    Ok(asker.map_pages(raw, budget, move |data, page_budget| {
+        let asker =
+            page_asker.with_retained_memory(limits.max_bytes.saturating_sub(page_budget.bytes));
+        let time = Arc::clone(&time);
+        let kept = kept.clone();
+        let columns = columns.clone();
+        let accepted = Arc::clone(&accepted);
+        let replay = Arc::clone(&replay);
+        Box::pin(async move {
+            match scan_page(
+                &asker,
+                &time,
+                data,
+                &kept,
+                &columns,
+                (limit, &accepted),
+                &replay,
+            )
+            .await
+            {
+                Ok((data, done)) => (Reply::Fetch(FetchResult::Data(data)), done),
+                Err(error) => (Reply::Fetch(FetchResult::Refused(error)), true),
+            }
+        })
+    }))
+}
+
+struct TextScan {
+    request: DataRequest,
+    keys: BTreeMap<sdm_contract::data::AttachmentId, ArrowData>,
+    order: Mutex<Option<sdm_engine::time::text::Order>>,
+}
+
+async fn scan_page(
+    asker: &Asker,
+    time: &DerivedTime,
+    data: ArrowData,
+    kept: &[Filter],
+    columns: &[String],
+    selection: (Option<u64>, &Mutex<u64>),
+    replay: &TextScan,
+) -> Result<(ArrowData, bool), CoreError> {
+    let (limit, accepted) = selection;
+    let batch = one_batch(&data)?;
+    let retained = crate::memory::batch_bytes(&batch)?.saturating_mul(2);
+    let mut rows = time
+        .derive_page(
+            &asker.with_retained_memory(retained),
+            &batch,
+            || {
+                let mut request = replay.request.clone();
+                let mut renamed = BTreeMap::new();
+                for (id, data) in &replay.keys {
+                    renamed.insert(
+                        *id,
+                        asker.attach(crate::run::Attachment::Arrow(data.clone()))?,
+                    );
+                }
+                request.rename_attachments(&renamed);
+                Ok(request)
+            },
+            &replay.order,
+        )
+        .await?;
     if !kept.is_empty() {
-        let mask = crate::value_filter::may_hold(&rows, &kept)?;
+        let mask = crate::value_filter::may_hold(&rows, kept)?;
         rows = arrow_select::filter::filter_record_batch(&rows, &mask.into())
             .map_err(|_| internal("a derived time's filters do not apply"))?;
     }
-    if let Some(limit) = limit {
-        let most = usize::try_from(limit).unwrap_or(usize::MAX);
-        rows = rows.slice(0, rows.num_rows().min(most));
-    }
+    let done = {
+        let mut accepted = lock(accepted);
+        if let Some(limit) = limit {
+            let remaining = usize::try_from(limit.saturating_sub(*accepted)).unwrap_or(usize::MAX);
+            rows = rows.slice(0, rows.num_rows().min(remaining));
+        }
+        *accepted = accepted.saturating_add(rows.num_rows() as u64);
+        limit.is_some_and(|limit| *accepted >= limit)
+    };
     let indices: Vec<usize> = columns
         .iter()
         .map(|name| {
@@ -896,10 +1314,16 @@ async fn scanned(
     let rows = rows
         .project(&indices)
         .map_err(|_| internal("a derived time's columns do not project"))?;
-    Ok(Reply::Fetch(FetchResult::Data(ArrowData::new(
-        rows.schema(),
-        vec![rows],
-    ))))
+    Ok((ArrowData::new(rows.schema(), vec![rows]), done))
+}
+
+/// The answer to a lookup naming a derived clock among its columns.
+pub(crate) async fn lookup(asker: Asker, time: Arc<DerivedTime>, request: DataRequest) -> Reply {
+    refused(looked_up(&asker, &time, request).await)
+}
+
+fn refused(answer: Result<Reply, CoreError>) -> Reply {
+    answer.unwrap_or_else(|error| Reply::Fetch(FetchResult::Refused(error)))
 }
 
 async fn looked_up(
@@ -1036,5 +1460,209 @@ mod tests {
             }),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod parent_cache_tests {
+    use super::*;
+    use crate::{CompositionRoot, Run};
+    use arrow_array::Int64Array;
+    use sdm_contract::Step;
+    use sdm_contract::data::ProviderChoice;
+    use sdm_contract::ops::{
+        DescribedColumn, Dtype, OperationResult, QueryValidation, SamplerMemo, Stype,
+    };
+    use sdm_engine::time::text::Reader;
+
+    #[test]
+    fn an_ambiguous_text_page_uses_later_column_evidence() {
+        use arrow_array::{StringArray, TimestampNanosecondArray};
+        for max_rows in [2, 100] {
+            let caps = serde_json::from_value(serde_json::json!({
+                "optional": [], "sampling": "seeded_stable", "max_seed": u64::MAX,
+                "text_times": "value_by_value",
+                "fallback": {"max_rows": max_rows, "max_bytes": 4096}
+            }))
+            .unwrap();
+            let access = CompositionRoot::default()
+                .data_access(&ProviderChoice::new(caps))
+                .unwrap();
+            let mut run = Run::with_data(access, |asker| async move {
+                let column = |name: &str| DescribedColumn {
+                    name: name.into(),
+                    received: ColumnType::Utf8,
+                    dtype: Dtype::Time,
+                    stype: Stype::Timestamp,
+                    stype_before_key: None,
+                    nullable: false,
+                    unique: false,
+                    declared_type: None,
+                    catalog: None,
+                    exact_number: None,
+                };
+                let table = Table {
+                    name: "events".into(),
+                    source: "events".into(),
+                    columns: vec![column("day"), column("clock")],
+                    primary_key: None,
+                    time_column: Some("clock".into()),
+                    end_time_column: None,
+                };
+                let rows = RecordBatch::try_from_iter([(
+                    "day",
+                    Arc::new(StringArray::from(vec![
+                        "01/02/2024",
+                        "12/31/2024",
+                        "not a date",
+                    ])) as ArrayRef,
+                )])
+                .unwrap();
+                asker.hold(table.source.clone(), rows.clone());
+                let time = DerivedTime {
+                    derived: Derived {
+                        table: "events".into(),
+                        column: "clock".into(),
+                        steps: vec![],
+                        read: "day".into(),
+                    },
+                    table,
+                    times: Times::new(
+                        Reader::new(2024),
+                        Some(sdm_contract::data::TextTimes::ValueByValue),
+                        &SamplerMemo::default(),
+                    ),
+                    up: vec![],
+                    parents: Mutex::default(),
+                    raw: "day".into(),
+                    whole_numbers: false,
+                };
+                let context = Mutex::new(None);
+                let first = time
+                    .derive_page(
+                        &asker,
+                        &rows.slice(0, 1),
+                        || {
+                            Ok(DataRequest::Scan {
+                                table: "events".into(),
+                                columns: vec!["day".into()],
+                                filters: vec![],
+                                limit: Some(2),
+                            })
+                        },
+                        &context,
+                    )
+                    .await?;
+                let read = first
+                    .column_by_name("clock")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<TimestampNanosecondArray>()
+                    .unwrap();
+                assert_eq!(read.value(0), 1_704_153_600_000_000_000);
+                assert_eq!(
+                    *lock(&context),
+                    Some(sdm_engine::time::text::Order::MonthFirst)
+                );
+                Ok(OperationResult::ValidateQuery(QueryValidation {
+                    accepted: true,
+                    diagnostics: vec![],
+                    query: None,
+                }))
+            });
+            assert!(matches!(run.next().unwrap(), Step::Done { .. }));
+        }
+    }
+
+    #[test]
+    fn cached_parent_values_share_the_current_callers_allowance() {
+        let caps = serde_json::from_value(serde_json::json!({
+            "optional": [], "sampling": "seeded_stable", "max_seed": u64::MAX,
+            "fallback": {"max_rows": 100, "max_bytes": 4096}
+        }))
+        .unwrap();
+        let access = CompositionRoot::default()
+            .data_access(&ProviderChoice::new(caps))
+            .unwrap();
+        let mut run = Run::with_data(access, |asker| async move {
+            let parent = Table {
+                name: "parents".into(),
+                source: "parents".into(),
+                columns: ["id", "day"]
+                    .into_iter()
+                    .map(|name| DescribedColumn {
+                        name: name.into(),
+                        received: ColumnType::Int64,
+                        dtype: Dtype::Int64,
+                        stype: Stype::Numerical,
+                        stype_before_key: None,
+                        nullable: false,
+                        unique: false,
+                        declared_type: None,
+                        catalog: None,
+                        exact_number: None,
+                    })
+                    .collect(),
+                primary_key: Some("id".into()),
+                time_column: None,
+                end_time_column: None,
+            };
+            asker.hold(
+                parent.source.clone(),
+                RecordBatch::try_from_iter([
+                    ("id", Arc::new(Int64Array::from(vec![1])) as ArrayRef),
+                    (
+                        "day",
+                        Arc::new(Int64Array::from(vec![20240101])) as ArrayRef,
+                    ),
+                ])
+                .unwrap(),
+            );
+            let time = DerivedTime {
+                derived: Derived {
+                    table: "facts".into(),
+                    column: "clock".into(),
+                    steps: vec![sdm_schema::derive::Step {
+                        link: "parent".into(),
+                        parent: parent.name.clone(),
+                        parent_column: "id".into(),
+                    }],
+                    read: "day".into(),
+                },
+                table: parent.clone(),
+                times: Times::new(Reader::new(2024), None, &SamplerMemo::default()),
+                up: vec![],
+                parents: Mutex::default(),
+                raw: "parent".into(),
+                whole_numbers: false,
+            };
+            let asked: ArrayRef = Arc::new(Int64Array::from(vec![1; 32]));
+            let values = time
+                .parent_values(&asker, &parent, "id", "day", &asked)
+                .await?;
+            assert_eq!(values.len(), 32);
+            // The first allowance cannot retain the cache; the second can
+            // retain its keys/workspace but cannot also align all 32 values.
+            for allowance in [64, 1900] {
+                let result = time
+                    .parent_values(
+                        &asker.with_retained_memory(4096 - allowance),
+                        &parent,
+                        "id",
+                        "day",
+                        &asked,
+                    )
+                    .await;
+                let error = result.expect_err("cached alignment must use the remaining allowance");
+                assert_eq!(error.sentence, Sentence::FallbackLimit);
+                assert_eq!(error.fields.get("limit"), Some(&Detail::text("max_bytes")));
+            }
+            Ok(OperationResult::ValidateQuery(QueryValidation {
+                accepted: true,
+                diagnostics: vec![],
+                query: None,
+            }))
+        });
+        assert!(matches!(run.next().unwrap(), Step::Done { .. }));
     }
 }
