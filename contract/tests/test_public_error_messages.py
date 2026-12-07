@@ -84,7 +84,13 @@ NAMED: dict[str, list[str]] = {
         'outside the range int64 represents',
         'send the column as strings',
     ],
-    'rank.entities-by-candidates.at': ["'users'", '499', 'candidate 0'],
+    'rank.entities-by-candidates.at': [
+        "'users'",
+        '[8, 9, 10, 11, 12]',
+        '487 more',
+        'candidate 0',
+        'indices',
+    ],
     'sample.anchor-entity.context-time': ["'entity'", 'context'],
     'sample.anchor-entity.no-time-column': ["'users'", 'time column'],
     'sample.anchor-entity.temporal': ["'entity'", 'static'],
@@ -309,6 +315,8 @@ def test_public_refusal_names_the_invalid_input(case_key: str) -> None:
     )
     missing = [word for word in required_words if word not in said]
     assert not missing, f'{case_key}: missing {missing}: {said!r:.300}'
+    if case_id == 'rank.entities-by-candidates.at':
+        assert got['details']['keys'] == list(range(8, 500))
 
 
 def _labelled(label: str, shown: list[list[str]]) -> list[list[str]]:

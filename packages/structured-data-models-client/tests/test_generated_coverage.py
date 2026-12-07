@@ -91,14 +91,7 @@ class Known:
 #: run until its entry is removed, so the list never outlives the fix. A
 #: plan item is owner-approved behaviour not built yet
 #: (`generated-coverage.md`, Order 3).
-KNOWN: list[Known] = [
-    Known(
-        lambda case: case.question.target == 'rank-linked',
-        'plan item (step 5, owner decision D2): a ranking of a column of a '
-        'table with no time is refused for want of a time column, not read '
-        'on the timed rows that reach it',
-    ),
-]
+KNOWN: list[Known] = []
 
 
 def known(case: Case) -> str | None:
