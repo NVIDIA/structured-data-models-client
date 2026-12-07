@@ -1,9 +1,14 @@
 ---
 name: sdm-relational
-description: "Ask kumo-relational a question about an entity and the records linked to it: write the question as a predictive query over a schema of related tables, covering classification, regression, forecasting and ranking the candidates an entity may link to. Triggers: kumo-relational, KumoRelational, PREDICT, FOR EACH, predictive query, PQL, Schema.from_data, Schema.from_source, Relationship, ranking, forecast, link prediction, explanation, Snowflake, Databricks, warehouse, metric view, semantic view, SQL, catalog, SDMClient.in_process, run the model in this process, no NIM."
+description: "Use when writing or troubleshooting Python with SDMClient and KumoRelational: source or S3 reads, Schema and PQL, endpoint model discovery, predictions or sessions, results or explanations, warnings, or in-process inference. Triggers: sdm_client, KumoRelational, PredictiveQuery, Schema.from_source, SDMClient.in_process."
 ---
 
 # Asking kumo-relational
+
+This is a Python SDK reference for `sdm_client` and its data connectors.
+Code blocks show individual SDK steps, sometimes using an existing `schema`,
+`request`, `result`, connection or credentials. Use the section for the API task
+at hand; the complete prediction examples assemble these steps.
 
 An entity, and the records linked to it. The question is written as a
 predictive query, the client gathers each entity's neighbourhood, and the model
@@ -13,6 +18,20 @@ Load [`../sdm-tabular/SKILL.md`](../sdm-tabular/SKILL.md) instead when the quest
 about rows of one table with no links.
 
 Writing the query itself is in [`pql.md`](pql.md).
+
+## Data sources and inference destinations
+
+With an HTTP client, `predict()` and `fit()` send sampled rows, entity IDs and
+context from the materialized request to the configured SDM endpoint.
+`models()` contacts that endpoint to list its models; `capabilities()` is local.
+Use the destination already configured or authorized for the user's task. If
+the inference destination is unknown, ask for it before sending data.
+The `http://localhost:8000` examples assume a user-owned local SDM server
+already running in the caller's environment. Use HTTPS for a remote endpoint.
+
+`SDMClient.in_process()` runs inference in this Python process without an
+inference HTTP call. Its initial weights download and any warehouse or S3
+reads still use the network; see [`references/in-process.md`](references/in-process.md).
 
 ## What it can be asked
 

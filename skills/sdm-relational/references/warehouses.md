@@ -11,6 +11,13 @@ eligible table. After that only the rows a prediction needs leave.
 
 Everything else is the same afterwards: the schema, the query, the request.
 
+This reference covers source setup, schema discovery and file reads as steps
+in the SDK. A warehouse or S3 read brings data into the client; HTTP prediction
+then sends the sampled rows, entity IDs and context to the configured SDM
+endpoint. Use the task's configured or authorized source and endpoint. The
+localhost examples assume the user's local SDM server; use HTTPS remotely.
+See [`../SKILL.md`](../SKILL.md) for choosing the inference destination.
+
 ## A source
 
 A source is a connection plus the namespace its tables live in. Each takes the
@@ -117,18 +124,23 @@ DuckDBSource() holds no table to describe
 Pass `read_only=True` and the connection refuses the missing path instead,
 which says what actually went wrong.
 
-## A warning from the engine to ignore
+## Missing-index performance advice
 
-Sampling a DuckDB or SQLite source prints a suggestion from the engine:
+Sampling a DuckDB or SQLite source can emit `MISSING_INDICES`, suggesting
+indexes that may improve query performance:
 
 ```
 we strongly suggest to create indices ... e.g., automatically by instantiating
 Kumo Relational via KumoRelational(graph, optimize=True).
 ```
 
-**That API is not this one.** `KumoRelational()` here takes no arguments and
-there is no graph object to pass it. The message is the engine talking about
-its own surface; nothing in this client acts on it.
+The `KumoRelational(graph, optimize=True)` suggestion names another API.
+`KumoRelational()` here takes no arguments and creates no indexes. Review the
+source's indexes on primary and foreign keys with its database tools; for
+SQLite, an index on a foreign key followed by the table's time column can
+serve temporal reads. Keep the warning visible while deciding whether to add
+indexes. This performance advice does not replace the client's data-quality
+warnings or refusals.
 
 ## Inside the warehouse's own notebook
 

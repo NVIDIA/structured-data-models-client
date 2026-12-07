@@ -1,5 +1,5 @@
 ## Description: <br>
-Ask kumo-relational a question about an entity and the records linked to it: write the question as a predictive query over a schema of related tables, covering classification, regression, forecasting and ranking the candidates an entity may link to. <br>
+Python SDK reference for SDMClient and KumoRelational: data sources and S3 reads, schemas and predictive queries, endpoint discovery, predictions and sessions, results and explanations, warnings, and in-process inference. Examples illustrate individual API steps and complete prediction calls. <br>
 
 This skill is ready for commercial/non-commercial use. <br>
 
