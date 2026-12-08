@@ -440,6 +440,7 @@ pub(crate) fn merge(
         };
         let (part, held) = decode(description, &data.schema, &data.batches)?;
         descriptors.push(sdm_contract::result::MergeDescriptor {
+            candidate_summary: sdm_request::result::candidate_summary(&part.metadata),
             columns: input.columns.clone().or_else(|| part.columns.clone()),
             manual_gradients: vec![],
             model: description.model.clone(),

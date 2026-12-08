@@ -149,6 +149,31 @@ def _gather_locked(
     results.CoreRequest,
     ContextReport,
 ]:
+    return unpack(
+        gather_run(
+            materializer,
+            query,
+            indices,
+            num_context_samples,
+            options,
+            candidates,
+            context_indices,
+        )
+    )
+
+
+def gather_run(
+    materializer: Any,
+    query: Any,
+    indices: Sequence[Any],
+    num_context_samples: int | None,
+    options: dict[str, Any],
+    candidates: Sequence[Any] | None,
+    context_indices: Sequence[Any] | None,
+    *,
+    candidate_prediction: dict[str, Any] | None = None,
+    model_endpoints: Any = None,
+) -> Any:
     from sdm_client import decompose
 
     anchor = options.get('anchor_time')
@@ -162,6 +187,8 @@ def _gather_locked(
         'options': sorted(set(options) - TAKEN),
         'most_parts': max(0, min(int(decompose.MOST_PARTS), 2**32 - 1)),
     }
+    if candidate_prediction is not None:
+        call['candidate_prediction'] = candidate_prediction
     attachments = {
         1: _graph(materializer),
         2: codec.attachment(call),
@@ -197,5 +224,6 @@ def _gather_locked(
         finished = run(
             operation,
             attachments,
+            model_endpoints=model_endpoints,
         )
-    return unpack(finished)
+    return finished

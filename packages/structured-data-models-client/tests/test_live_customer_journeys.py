@@ -184,3 +184,40 @@ def test_purchase_category_ranking_returns_scored_candidates(tmp_path, client):
         scores = [entry['score'] for entry in item.rankings]
         assert scores == sorted(scores, reverse=True)
         assert all(0 <= score <= 1 for score in scores)
+
+
+@pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
+def test_streamed_multilabel_uses_hosted_binary_probabilities(
+    source, tmp_path, client
+):
+    from customer_journeys import ANCHOR
+    from test_event_rankings import shop
+
+    candidates = [1, '01', 'missing']
+    with described(source, shop(), tmp_path) as schema:
+        result = client.predict_candidates(
+            PredictiveQuery(
+                'PREDICT LIST_DISTINCT(Products.CategoryKey WHERE Sales.Channel="web", 0, 30, days) '
+                'FOR EACH Customers.CustomerKey',
+                schema,
+            ),
+            indices=[2, 1],
+            candidates=candidates,
+            threshold=0.5,
+            model=KumoRelational(),
+            anchor_time=PREDICT_AT,
+            context_anchor_time=ANCHOR,
+            num_context_samples=24,
+        )
+    assert [item.id for item in result.items] == [2, 1]
+    assert result.unscored_candidates == ('missing',)
+    assert result.metadata['model_calls'] == 2
+    for item in result.items:
+        scores = {entry['candidate']: entry['score'] for entry in item.rankings}
+        assert set(scores) == {1, '01'}
+        assert all(0 <= score <= 1 for score in scores.values())
+        assert item.prediction == [
+            candidate
+            for candidate in candidates[:2]
+            if scores[candidate] >= 0.5
+        ]

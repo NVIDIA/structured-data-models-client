@@ -75,6 +75,8 @@ pub struct MaterializeFrames {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FrameCall {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_prediction: Option<crate::ops::CandidatePrediction>,
     pub query: crate::question::Question,
     pub candidates: Option<Vec<GivenCandidate>>,
     pub anchor_time: Option<Scalar>,

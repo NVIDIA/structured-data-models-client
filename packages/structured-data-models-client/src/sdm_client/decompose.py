@@ -175,6 +175,8 @@ def said_as_parts_are(
         details.pop(name, None)
     if candidates is not None and isinstance(details.get('candidate'), int):
         details['candidate'] = candidates[details['candidate']]
+    if candidates is not None and isinstance(details.get('candidates'), list):
+        details['candidates'] = [candidates[at] for at in details['candidates']]
     return error
 
 

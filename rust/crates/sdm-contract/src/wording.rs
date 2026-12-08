@@ -844,12 +844,22 @@ pub fn template(sentence: Sentence) -> Template {
         S::StaticRangeMissingAmounts => said(
             r#"Excluded {count} periods from {table} because matching events have missing amounts. Their outcomes remain unknown rather than being reported as zero."#,
         ),
+        S::CandidatePredictionInvalid => said("{reason}"),
+        S::CandidatePredictionTimeout => said(
+            "Candidate prediction exceeded its time budget after {calls} model calls. No complete prediction was returned.",
+        ),
+        S::CandidateScoresInvalid => said(
+            "Candidate prediction received incomplete, inconsistent or invalid probability scores. No complete prediction was returned.",
+        ),
         S::CandidatesLimit => said(
             r#"This ranking has {count} distinct candidates, exceeding the limit of {limit}. Supply at most {limit} distinct candidates. No candidate requests were built or model calls made."#,
         ),
         S::ForecastCalls => {
             said(r#"This forecast needs {steps:,} model calls, one for each step."#)
         }
+        S::CandidatePredictionCalls => said(
+            "Candidate prediction may make up to {calls:,} model calls, one per scorable candidate.",
+        ),
         S::RankingCalls => {
             said(r#"This ranking needs {calls:,} model calls, one for each scored candidate."#)
         }

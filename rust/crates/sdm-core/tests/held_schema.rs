@@ -239,6 +239,7 @@ fn run_of(operation: Operation, attachments: Attachments) -> Result<Run, CoreErr
 
 fn materialize(held: &HeldSchema) -> Run {
     let operation = Operation::Materialize(Materialize {
+        candidate_prediction: None,
         context_indices: None,
         provider: host(),
         schema: AttachmentId(1),

@@ -34,13 +34,23 @@ these packages. The three Python distributions share one version.
   some diagnostic codes change as detailed below. In particular, integer
   overflow and order-dependent float sums are corrected; labels are not
   promised to match 2.0.0 bit for bit.
-- Native host/core contract versions 76–99 are internal matching-build
+- Native host/core contract versions 76–100 are internal matching-build
   versions, not model HTTP API versions. The generated `sdm_api` model types
   are unchanged. Saved request state now retains temporal/composite identity
   metadata locally; matching Python/Java bindings and native builds are
   required. This internal version change alone is not a public API removal.
 
 ### Changed
+
+- `SDMClient.predict_candidates` and Java `SdmClient.predictCandidates` stream
+  one candidate payload at a time. The default is 200 distinct candidates,
+  explicitly adjustable up to 5,000, with a time budget and a one-million-score
+  bound. Unranked temporal `LIST_DISTINCT` accepts an explicit selection
+  threshold on this API. Independent binary scores select zero or more labels
+  while unscorable values remain unknown. Ordinary materialization, PQL
+  validation and sampling defaults are unchanged. See
+  [candidate prediction](docs/reference/candidate-prediction.md) for call cost
+  and limits.
 
 - Static range labels calculate each promotion's sales total using explicit
   product keys, period bounds, timezone, overlap policy and confirmed history.

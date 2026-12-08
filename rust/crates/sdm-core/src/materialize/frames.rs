@@ -635,6 +635,7 @@ pub(crate) async fn materialize(
         None => None,
     };
     let inputs = Inputs {
+        candidate_prediction: call.candidate_prediction,
         description: owner.0.description.clone(),
         query: call.query,
         indices: Some(indices),

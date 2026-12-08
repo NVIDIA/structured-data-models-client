@@ -1331,10 +1331,24 @@ pub enum TypedKind {
     Time,
 }
 
+/// Explicit bounded inference over supplied candidate values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CandidatePrediction {
+    pub model: String,
+    pub request_id: String,
+    pub max_candidates: u32,
+    pub time_limit_ms: u64,
+    pub threshold: Option<Scalar>,
+    pub model_endpoint: Option<ModelEndpoint>,
+}
+
 /// Build a request for a query over a described source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Materialize {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_prediction: Option<CandidatePrediction>,
     pub provider: ProviderChoice,
     /// A bytes attachment of a [`HeldSchema`] as JSON: the schema to
     /// sample, as the host holds it (contract v28).

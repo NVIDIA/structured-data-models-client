@@ -232,6 +232,7 @@ fn materialize_start(
     seed: Option<Seed>,
 ) -> (Operation, Attachments) {
     let operation = Operation::Materialize(Materialize {
+        candidate_prediction: None,
         context_indices: None,
         provider,
         schema: AttachmentId(1),

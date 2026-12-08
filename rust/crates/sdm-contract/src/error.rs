@@ -990,6 +990,9 @@ sentences! {
     RankingColumn = "ranking_column", E::InvalidRequest, rule "ranking_column";
     CandidatesMissing = "candidates_missing", E::InvalidRequest, rule "candidates_missing";
     CandidatesEmpty = "candidates_empty", E::InvalidRequest, rule "candidates_empty";
+    CandidatePredictionInvalid = "candidate_prediction_invalid", E::InvalidRequest;
+    CandidatePredictionTimeout = "candidate_prediction_timeout", E::InvalidRequest;
+    CandidateScoresInvalid = "candidate_scores_invalid", E::InvalidResponse;
     CandidatesLimit = "candidates_limit", E::InvalidRequest, rule "candidates_limit";
     TooManySteps = "too_many_steps", E::InvalidRequest, rule "too_many_parts";
     RankingOutputsNone = "ranking_outputs_none", E::InvalidRequest, rule "ranking_outputs";
@@ -1174,6 +1177,7 @@ sentences! {
     IndicesOutsideList = "indices_outside_list", W::FilterChoseExamples;
     AnchorTooLateSeveral = "anchor_too_late_several", E::InvalidRequest;
     ForecastCalls = "forecast_calls", W::ForecastCalls;
+    CandidatePredictionCalls = "candidate_prediction_calls", W::RankingCalls;
     RankingCalls = "ranking_calls", W::RankingCalls;
     ForecastTopK = "forecast_top_k", E::InvalidRequest, rule "forecast_top_k";
     NotYetMaterialize = "not_yet_materialize", E::UnsupportedRequest;

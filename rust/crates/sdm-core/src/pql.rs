@@ -224,6 +224,55 @@ pub fn normalized(query: &str) -> Option<String> {
     })
 }
 
+pub(crate) fn candidate_query(
+    text: &str,
+    threshold: bool,
+    facts: &HostFacts,
+    zones: &dyn Zones,
+) -> Result<String, CoreError> {
+    on_adapter_stack(|| {
+        let parsed = parser::parse(
+            text,
+            parser::Mode::Inference,
+            parser::dates::Reader {
+                year: local_year(facts, zones).ok(),
+                pads_year: facts.platform.strftime_pads_year,
+            },
+        );
+        let query = parsed
+            .outcome
+            .map_err(|_| {
+                crate::ranking::invalid_prediction(
+                    "Candidate prediction requires a valid temporal LIST_DISTINCT query.",
+                )
+            })?
+            .query;
+        if query.explain
+            || query.evaluate
+            || query.whatif_ast.is_some()
+            || ast::aggr(&query.target_ast) != Some(t::AggregationType::ListDistinct)
+        {
+            return Err(crate::ranking::invalid_prediction(
+                "Candidate prediction requires temporal LIST_DISTINCT without EXPLAIN, EVALUATE or ASSUMING.",
+            ));
+        }
+        if query.problem_type == Some(t::ProblemType::Rank) {
+            if threshold {
+                return Err(crate::ranking::invalid_prediction(
+                    "Use RANK TOP k without threshold, or unranked LIST_DISTINCT with threshold.",
+                ));
+            }
+            return Ok(text.to_owned());
+        }
+        if !threshold || query.problem_type.is_some() || query.top_k.is_some() {
+            return Err(crate::ranking::invalid_prediction(
+                "Unranked LIST_DISTINCT requires an explicit threshold between 0 and 1.",
+            ));
+        }
+        Ok(query.as_ranking(5000))
+    })
+}
+
 /// The stack a validation runs on, as deep as the deepest query the parser
 /// takes needs in a debug build; reserved, not committed, so only what a
 /// query touches is used.

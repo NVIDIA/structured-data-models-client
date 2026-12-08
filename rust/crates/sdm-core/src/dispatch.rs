@@ -799,6 +799,7 @@ pub(crate) fn materialize(
             // this provider and schema.
             let inputs =
                 move |description, source: String, pending, types| crate::materialize::Inputs {
+                    candidate_prediction: request.candidate_prediction,
                     frames: None,
                     memo: memo.filter(|memo| memo.source == source),
                     source,

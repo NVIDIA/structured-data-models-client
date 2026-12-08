@@ -24,6 +24,9 @@
 //! no candidate is left), asks each question left as the client asks a
 //! classification, and puts the answers back together as one ranking.
 
+mod prediction;
+pub(crate) use prediction::{check_prediction, invalid_prediction};
+
 use sdm_contract::ops::{
     Materialized, OperationResult, QueryFacts, Ranking, RankingPart, RequestState, SamplerMemo,
 };
@@ -122,15 +125,18 @@ pub(crate) async fn materialize(
     }
     // One full materialization and model call per distinct candidate. Refuse
     // before constructing any candidate question or reading its source data.
-    const CANDIDATE_LIMIT: usize = 200;
-    if kept.len() > CANDIDATE_LIMIT {
+    let candidate_limit = inputs
+        .candidate_prediction
+        .as_ref()
+        .map_or(200, |p| p.max_candidates as usize);
+    if kept.len() > candidate_limit {
         return Err(refused(
             Sentence::CandidatesLimit,
             "the number of distinct ranking candidates exceeds the supported limit",
             "candidates",
         )
         .with_field("count", count(kept.len()))
-        .with_field("limit", count(CANDIDATE_LIMIT)));
+        .with_field("limit", count(candidate_limit)));
     }
     // How the column ranked travels (`_how_the_column_travels`), which
     // decides how each candidate is written.
@@ -182,6 +188,9 @@ pub(crate) async fn materialize(
         source: inputs.source.clone(),
         ..SamplerMemo::default()
     });
+    if inputs.candidate_prediction.is_some() {
+        return prediction::run(asker, inputs, questions, values, after_intersection, top_k).await;
+    }
     let mut gathered = Vec::with_capacity(questions.len());
     for (position, named, question) in questions {
         let mut asked = inputs.clone();

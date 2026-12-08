@@ -4212,12 +4212,14 @@
           "packages/structured-data-models-client/tests/test_result_merge_core.py::test_error_order_and_single_identity_do_not_invoke_custom_comparison",
           "packages/structured-data-models-client/tests/test_result_merge_core.py::test_missing_temporal_and_recursive_container_observations",
           "packages/structured-data-models-client/tests/test_result_merge_core.py::test_aware_datetimes_compare_by_instant_across_dst_folds",
-          "packages/structured-data-models-client/tests/test_result_merge_core.py::test_aware_datetime_conversion_does_not_overflow_at_year_boundary"
+          "packages/structured-data-models-client/tests/test_result_merge_core.py::test_aware_datetime_conversion_does_not_overflow_at_year_boundary",
+          "packages/structured-data-models-client/tests/test_candidate_prediction.py::test_merged_candidate_metadata_counts_all_calls_and_incomplete_parts"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/ResultInspectionTest.java#endpointDiscoveryUsesTheServerAndEnforcesClosedState",
           "java/src/test/java/com/nvidia/sdm/ResultInspectionTest.java#directResultsMergeWithoutAnotherPredictionAndRejectDifferentOutputs",
-          "java/src/test/java/com/nvidia/sdm/ResultInspectionTest.java#rankingPartsRemainUsableAndUnscoredCandidatesSurviveMerge"
+          "java/src/test/java/com/nvidia/sdm/ResultInspectionTest.java#rankingPartsRemainUsableAndUnscoredCandidatesSurviveMerge",
+          "java/src/test/java/com/nvidia/sdm/CandidatePredictionTest.java#rankingsAndExplicitLabelsUseTheSameBinaryModel"
         ]
       },
       "gate": "local",
@@ -5093,10 +5095,12 @@
       "gate": "local",
       "apis": {
         "python": [
-          "PredictiveQuery.materialize"
+          "PredictiveQuery.materialize",
+          "SDMClient.predict_candidates"
         ],
         "java": [
-          "RelationalMaterializer"
+          "RelationalMaterializer",
+          "SdmClient.predictCandidates"
         ]
       },
       "tests": {
@@ -5113,7 +5117,8 @@
           "packages/structured-data-models-client/tests/test_chain_aggregation_integrity.py",
           "packages/structured-data-models-client/tests/test_an_unbounded_past_window_filters_the_entities.py",
           "packages/structured-data-models-client/tests/test_exact_label_sums.py::test_filtered_sums_discard_extra_source_rows_before_adding",
-          "packages/structured-data-models-client/tests/test_undated_model_inputs.py"
+          "packages/structured-data-models-client/tests/test_undated_model_inputs.py",
+          "packages/structured-data-models-client/tests/test_candidate_prediction.py"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/RelationalTest.java#candidateNumbersKeepTheirExactValuesAcrossTheBoundary",
@@ -5130,7 +5135,8 @@
           "java/src/test/java/com/nvidia/sdm/RelationalTest.java#laterSessionFailureRetainsAlreadyAnsweredRows",
           "java/src/test/java/com/nvidia/sdm/RelationalTest.java#failedDeleteCanRetryAndClientCloseAttemptsEverySession",
           "java/src/test/java/com/nvidia/sdm/CompleteContextWindowsTest.java",
-          "java/src/test/java/com/nvidia/sdm/RelatedValueLookupsTest.java"
+          "java/src/test/java/com/nvidia/sdm/RelatedValueLookupsTest.java",
+          "java/src/test/java/com/nvidia/sdm/CandidatePredictionTest.java"
         ]
       },
       "ownership": {
@@ -5138,7 +5144,10 @@
           "rust/crates/sdm-core/src/materialize.rs",
           "rust/crates/sdm-core/src/materialize/lookups.rs",
           "rust/crates/sdm-core/src/subgraph.rs",
-          "rust/crates/sdm-engine/src/frames.rs"
+          "rust/crates/sdm-engine/src/frames.rs",
+          "rust/crates/sdm-core/src/ranking/prediction.rs",
+          "rust/crates/sdm-request/src/ranking.rs",
+          "rust/crates/sdm-request/src/items.rs"
         ],
         "operations": [
           "materialize",
@@ -6329,7 +6338,7 @@
       }
     }
   ],
-  "public_api_snapshot_sha256": "722d460124c999b0b152b4d86b5f9affd64a81ed93b73e41527589d46d7b2347",
+  "public_api_snapshot_sha256": "a6ba79d8064abc5cef3f17513385fa6451fdab74f66410eede54f61188ffab30",
   "api_inventory": {
     "python": {
       "sdm_api.Endpoint": {
@@ -9886,6 +9895,15 @@
             "behavior": "Explicit product/date policies produce independent totals20 and0, omit incomplete outcomes, preserve IDs and prevent future events from entering static model inputs."
           }
         ]
+      },
+      "sdm_client.SDMClient.predict_candidates": {
+        "capability": "relational-materialization",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_candidate_prediction.py::test_streamed_candidates_preserve_payloads_and_answers",
+            "behavior": "Streamed inference preserves ordinary payloads, answers and sampler state across frames, SQL and partial non-SQL Sources."
+          }
+        ]
       }
     },
     "java": {
@@ -12508,6 +12526,24 @@
             "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
           }
         ]
+      },
+      "com.nvidia.sdm.SdmClient#public com.nvidia.sdm.PredictionResult predictCandidates(com.nvidia.sdm.PredictiveQuery, com.nvidia.sdm.Schema, com.nvidia.sdm.MaterializeOptions);": {
+        "capability": "relational-materialization",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/CandidatePredictionTest.java#rankingsAndExplicitLabelsUseTheSameBinaryModel",
+            "behavior": "The default bounded ranking returns scored original candidates and reports unknown candidates."
+          }
+        ]
+      },
+      "com.nvidia.sdm.SdmClient#public com.nvidia.sdm.PredictionResult predictCandidates(com.nvidia.sdm.PredictiveQuery, com.nvidia.sdm.Schema, com.nvidia.sdm.MaterializeOptions, int, java.time.Duration, java.lang.Double);": {
+        "capability": "relational-materialization",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/CandidatePredictionTest.java#partialAndScanOnlySourcesUseFilteredLabelsAndRefuseBudgetsBeforeReads",
+            "behavior": "Explicit budgets refuse before source reads and threshold selection preserves labels on partial and scan-only Sources."
+          }
+        ]
       }
     }
   },
@@ -13500,6 +13536,31 @@
       "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
       "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Overlap#public static final com.nvidia.sdm.StaticRangeTarget$Overlap REJECT;",
       "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/python/sdm_client.SDMClient.predict_candidates",
+      "reason": "Add explicit bounded candidate inference using existing binary sampling, typed candidate scores and threshold selection without changing materialize defaults."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.SdmClient#public com.nvidia.sdm.PredictionResult predictCandidates(com.nvidia.sdm.PredictiveQuery, com.nvidia.sdm.Schema, com.nvidia.sdm.MaterializeOptions);",
+      "reason": "Add explicit bounded candidate inference using existing binary sampling, typed candidate scores and threshold selection without changing materialize defaults."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.SdmClient#public com.nvidia.sdm.PredictionResult predictCandidates(com.nvidia.sdm.PredictiveQuery, com.nvidia.sdm.Schema, com.nvidia.sdm.MaterializeOptions, int, java.time.Duration, java.lang.Double);",
+      "reason": "Add explicit bounded candidate inference using existing binary sampling, typed candidate scores and threshold selection without changing materialize defaults."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "live_api_tests",
+      "reason": "Require hosted checks of explicit candidate scoring and independent threshold selection over frames, SQL and a partial non-SQL Source."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_contracts/results-merge",
+      "reason": "Candidate-scoring merges sum reported work across runs, propagate incomplete results, and preserve unrelated endpoint metadata."
     }
   ],
   "capabilities": [
@@ -15583,6 +15644,12 @@
       "test": "java/src/test/java/com/nvidia/sdm/GradientExplanationsTest.java#realModelEndpointGradients",
       "evidence_level": "live-required",
       "note": "Opt-in actual pretrained CPU models: Tabular/Relational classification and regression. Python uses the optional local runtime; Java calls that runtime over HTTP. No blanket warehouse or deployed-endpoint gradient claim."
+    },
+    {
+      "api_contract": "relational-materialization",
+      "test": "packages/structured-data-models-client/tests/test_live_customer_journeys.py::test_streamed_multilabel_uses_hosted_binary_probabilities",
+      "evidence_level": "live-required",
+      "note": "Hosted binary predictions over finite supplied categories through frames, DuckDB and a representative partial non-SQL Source. No claim of real Pyramid access or native open-ended multi-label output."
     }
   ]
 }

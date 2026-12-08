@@ -1436,6 +1436,7 @@ pub fn merge(parts: Vec<Part>) -> Result<Part, CoreError> {
     let descriptors = parts
         .iter()
         .map(|part| sdm_contract::result::MergeDescriptor {
+            candidate_summary: crate::result::candidate_summary(&part.metadata),
             manual_gradients: vec![],
             columns: part.columns.clone(),
             model: part.model.clone(),
@@ -1464,6 +1465,22 @@ pub fn merge_planned(
     first.columns = plan.columns.clone();
     if plan.single {
         return Ok(first);
+    }
+    if let Some(summary) = &plan.candidate_summary {
+        first
+            .metadata
+            .set("sdm_candidate_prediction", Value::int(1));
+        let count =
+            |value: Option<u64>| value.map_or(Value::Null, |v| Value::Number(v.to_string()));
+        first
+            .metadata
+            .set("candidate_count", count(summary.candidate_count));
+        first
+            .metadata
+            .set("model_calls", count(summary.model_calls));
+        first
+            .metadata
+            .set("complete", Value::Bool(summary.complete));
     }
     first.metadata.set(
         "batches",

@@ -128,3 +128,11 @@ and lets the narrower build reject unsupported requests.
 A ranking with this prefix is refused at materialization before source gathering.
 An explanation requested later through `predict(outputs=...)` is checked at prediction admission.
 The optional Python model runtime checks its supported outputs before loading weights.
+
+## Candidate prediction
+
+Ordinary ranking materialization accepts 200 distinct candidates.
+[Candidate prediction](candidate-prediction.md) streams one payload at a time
+and accepts an explicit limit up to 5,000. Each scorable candidate still costs
+one model call. Time and result-size budgets apply, and unscored values remain
+unknown. An explicit threshold enables selection of multiple supplied labels.

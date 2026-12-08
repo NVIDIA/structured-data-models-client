@@ -180,6 +180,7 @@ struct Shared {
     /// The time since the run started as the host last told it
     /// ([`Run::tell_elapsed`]); the core reads no clock of its own.
     elapsed: std::time::Duration,
+    elapsed_ns: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
     /// The memory the host's process may still take, as the host read it
     /// when the run started ([`Run::held_to`]); none where it cannot tell.
     memory: Option<sdm_contract::facts::MemoryFact>,
@@ -1035,10 +1036,20 @@ impl Asker {
         attach(&mut shared, attachment)
     }
 
-    /// The time since the run started, as the host last told it with a
-    /// reply ([`Run::tell_elapsed`]); none told is none taken.
+    /// The time since the run started, as the host last told it with a reply.
     pub fn elapsed(&self) -> std::time::Duration {
         lock(&self.shared).elapsed
+    }
+
+    /// Elapsed time supplied by the host, including work between replies.
+    pub fn current_elapsed(&self) -> std::time::Duration {
+        let (elapsed, read) = {
+            let shared = lock(&self.shared);
+            (shared.elapsed, shared.elapsed_ns.clone())
+        };
+        read.map_or(elapsed, |read| {
+            elapsed.max(std::time::Duration::from_nanos(read()))
+        })
     }
 
     /// The memory the host's process may still take, as the host read it
@@ -1960,6 +1971,12 @@ impl Run {
             .max(std::time::Duration::from_nanos(elapsed_ns));
     }
 
+    /// Supply elapsed time without making the core own a platform clock.
+    pub fn with_elapsed(self, read: Arc<dyn Fn() -> u64 + Send + Sync>) -> Run {
+        lock(&self.shared).elapsed_ns = Some(read);
+        self
+    }
+
     pub fn submit_fetch(&mut self, id: ReplyId, result: FetchResult) -> Result<(), CoreError> {
         if let Some(err) = self.terminal() {
             return Err(err);
@@ -2190,6 +2207,28 @@ mod tests {
             tables: vec![],
             part: DescribePart::Tables,
         }
+    }
+
+    #[test]
+    fn candidate_clock_advances_without_replies_or_changing_sampling_time() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let now = Arc::new(AtomicU64::new(10));
+        let read = now.clone();
+        let mut run = Run::new(move |asker| async move {
+            assert_eq!(asker.current_elapsed().as_nanos(), 10);
+            now.store(50, Ordering::Relaxed);
+            assert_eq!(asker.current_elapsed().as_nanos(), 50);
+            assert_eq!(asker.elapsed().as_nanos(), 0);
+            Ok(sdm_contract::ops::OperationResult::ValidateQuery(
+                sdm_contract::ops::QueryValidation {
+                    accepted: true,
+                    diagnostics: vec![],
+                    query: None,
+                },
+            ))
+        })
+        .with_elapsed(Arc::new(move || read.load(Ordering::Relaxed)));
+        assert!(matches!(run.next().unwrap(), Step::Done { .. }));
     }
 
     #[test]

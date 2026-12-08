@@ -599,7 +599,13 @@ pub fn rank(answers: &[(u32, String, Part)], top_k: Option<u32>) -> Result<Vec<R
             rows[row].ranked.push((*candidate, named.clone(), score));
         }
     }
-    for row in &mut rows {
+    sort(&mut rows, top_k);
+    Ok(rows)
+}
+
+/// Sort independent scores stably and optionally retain only the best candidates.
+pub fn sort(rows: &mut [Row], top_k: Option<u32>) {
+    for row in rows {
         // Stable, best first, as Python's sort with `reverse=True` keeps
         // equal scores in the order asked; a NaN last (PD-1).
         row.ranked
@@ -613,7 +619,6 @@ pub fn rank(answers: &[(u32, String, Part)], top_k: Option<u32>) -> Result<Vec<R
             row.ranked.truncate(k as usize);
         }
     }
-    Ok(rows)
 }
 
 /// A ranking's result: one row per entity asked about, ordered by
@@ -673,6 +678,51 @@ pub fn table(rows: &[Row], text_ids: bool) -> Result<RecordBatch, CoreError> {
         columns,
     )
     .map_err(|_| internal())
+}
+
+/// Keep all scores while selecting labels by an explicit independent threshold.
+pub fn selected_table(
+    rows: &[Row],
+    text_ids: bool,
+    threshold: Option<f64>,
+) -> Result<RecordBatch, CoreError> {
+    let table = table(rows, text_ids)?;
+    let Some(threshold) = threshold else {
+        return Ok(table);
+    };
+    let mut order: Vec<_> = rows.iter().collect();
+    order.sort_by_key(|row| row.row_index);
+    let selected = arrow_array::StringArray::from(
+        order
+            .iter()
+            .map(|row| {
+                let mut positions: Vec<_> = row
+                    .ranked
+                    .iter()
+                    .filter(|(_, _, score)| *score >= threshold)
+                    .map(|(position, _, _)| *position)
+                    .collect();
+                positions.sort_unstable();
+                serde_json::to_string(&positions).map_err(|_| {
+                    CoreError::new(Sentence::Internal, "label selection cannot serialize")
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+    );
+    let mut fields = table
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.as_ref().clone())
+        .collect::<Vec<_>>();
+    fields.push(Field::new("prediction_as_answered", DataType::Utf8, false));
+    let mut columns = table.columns().to_vec();
+    columns.push(Arc::new(selected));
+    RecordBatch::try_new(
+        Arc::new(Schema::new(fields).with_metadata(table.schema().metadata().clone())),
+        columns,
+    )
+    .map_err(|_| CoreError::new(Sentence::Internal, "label selection does not lay out"))
 }
 
 #[cfg(test)]

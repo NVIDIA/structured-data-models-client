@@ -341,6 +341,31 @@ def gather(
     candidates: Sequence[Any] | None = None,
     context_indices: Sequence[Any] | None = None,
 ) -> tuple[tuple[dict[str, Any], ...], QueryFacts, CoreRequest, ContextReport]:
+    return unpack(
+        gather_run(
+            materializer,
+            query,
+            indices,
+            num_context_samples,
+            options,
+            candidates,
+            context_indices,
+        )
+    )
+
+
+def gather_run(
+    materializer: RelationalMaterializer,
+    query: CoreQuery,
+    indices: Sequence[Any],
+    num_context_samples: int | None,
+    options: dict[str, Any],
+    candidates: Sequence[Any] | None = None,
+    context_indices: Sequence[Any] | None = None,
+    *,
+    candidate_prediction: dict[str, Any] | None = None,
+    model_endpoints: Any = None,
+) -> Any:
     r"""The payloads of the request, gathered on the core; what the core
     resolved of the query; and what the request keeps for predict on the
     core (class:`~sdm_client._rust.results.CoreRequest`), with the parts of
@@ -398,6 +423,8 @@ def gather(
         # ( fix 21); only the core knows which a query is.
         'most_parts': max(0, min(int(decompose.MOST_PARTS), 2**32 - 1)),
     }
+    if candidate_prediction is not None:
+        operation['candidate_prediction'] = candidate_prediction
     attachments = {
         1: codec.attachment(held_schema(schema)),
         2: codec.attachment(query.question()),
@@ -441,8 +468,9 @@ def gather(
             attachments,
             provider=provider,
             state=materializer._core_sampler_state,
+            model_endpoints=model_endpoints,
         )
-    return unpack(finished)
+    return finished
 
 
 def unpack(

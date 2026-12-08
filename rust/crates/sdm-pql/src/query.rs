@@ -34,6 +34,13 @@ pub struct ParsedQuery {
 }
 
 impl ParsedQuery {
+    /// Render the parsed target as a bounded ranking without changing its clauses.
+    pub fn as_ranking(mut self, top_k: u32) -> String {
+        self.problem_type = Some(ProblemType::Rank);
+        self.top_k = Some(PyInt::from_i64(i64::from(top_k)));
+        self.to_string_with(false, false)
+    }
+
     /// The entity column, its table and column apart.
     pub fn entity_column(&self) -> ColumnKey {
         ast::column_name(&self.entity_column_obj()).unwrap_or_else(|| ColumnKey::new("", ""))

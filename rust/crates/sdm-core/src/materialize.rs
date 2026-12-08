@@ -178,6 +178,7 @@ pub use sdm_contract::ops::REQUEST_STATE_VERSION;
 /// What a `materialize` start gives its body.
 #[derive(Clone)]
 pub(crate) struct Inputs {
+    pub candidate_prediction: Option<sdm_contract::ops::CandidatePrediction>,
     pub frames: Option<frames::FrameGraph>,
     pub description: SourceDescription,
     pub query: Question,
@@ -3717,7 +3718,16 @@ fn typed_indices(
     Ok(typed)
 }
 
-pub(crate) async fn run(asker: Asker, inputs: Inputs) -> Result<OperationResult, CoreError> {
+pub(crate) async fn run(asker: Asker, mut inputs: Inputs) -> Result<OperationResult, CoreError> {
+    if let Some(scoring) = &inputs.candidate_prediction {
+        crate::ranking::check_prediction(scoring, &inputs)?;
+        inputs.query.text = crate::pql::candidate_query(
+            &inputs.query.text,
+            scoring.threshold.is_some(),
+            &inputs.facts,
+            &*inputs.zones,
+        )?;
+    }
     let (steps, ranked, facts, links) = resolved(&inputs);
     // A ranking, asked as one binary question per candidate.
     if let Some(plan) = ranked {

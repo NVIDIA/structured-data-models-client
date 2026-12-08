@@ -264,6 +264,25 @@ public final class PredictiveQuery {
             finished.arrow(((Number) result.get("predict")).intValue()), request, text);
       }
     }
+    try (Host.Finished finished = gatherSource(schema, options, null, null)) {
+      Results.Gathered gathered =
+          (Results.Gathered) Results.expect(finished.result(), "materialize");
+      if (gathered.query() == null) {
+        throw new StructuredDataException(
+            "the core gathered a query and said nothing of it", "INTERNAL_ERROR", Map.of(), null);
+      }
+      @SuppressWarnings("unchecked") Map<String, Object> state = (Map<String, Object>) finished.result().get("state");
+      com.nvidia.sdm.internal.MaterializedRequest retained =
+          new com.nvidia.sdm.internal.MaterializedRequest(state, finished);
+      return new Request(schema, retained, text, gathered.query(),
+              inferenceAsked(options.options().get("inference_config")))
+          .withQueryOptions(this)
+          .withContextReport(ContextReport.reported(finished.result().get("context")));
+    }
+  }
+
+  Host.Finished gatherSource(Schema schema, MaterializeOptions options,
+      Map<String, Object> scoring, Host.Model model) {
     SourceRun chosen = SourceRun.of(schema.source());
     Object anchor = options.anchorTime();
     Map<String, Object> operation = new LinkedHashMap<>();
@@ -294,22 +313,17 @@ public final class PredictiveQuery {
     Map<String, Function<Map<String, Object>, Object>> held =
         new LinkedHashMap<>(chosen.held());
     held.put("query", fields -> text);
-    try (Host.Finished finished =
-        Host.run(operation, attachments, new Host.Call(chosen.provider(), null, held))) {
-      Results.Gathered gathered =
-          (Results.Gathered) Results.expect(finished.result(), "materialize");
-      if (gathered.query() == null) {
-        throw new StructuredDataException(
-            "the core gathered a query and said nothing of it", "INTERNAL_ERROR", Map.of(), null);
-      }
-      @SuppressWarnings("unchecked") Map<String, Object> state = (Map<String, Object>) finished.result().get("state");
-      com.nvidia.sdm.internal.MaterializedRequest retained =
-          new com.nvidia.sdm.internal.MaterializedRequest(state, finished);
-      return new Request(schema, retained, text, gathered.query(),
-              inferenceAsked(options.options().get("inference_config")))
-          .withQueryOptions(this)
-          .withContextReport(ContextReport.reported(finished.result().get("context")));
-    }
+    if (scoring != null) operation.put("candidate_prediction", scoring);
+    candidateValues(held, options.candidates());
+    return Host.run(operation, attachments, new Host.Call(chosen.provider(), model, held));
+  }
+
+  static void candidateValues(Map<String, Function<Map<String, Object>, Object>> held, List<Object> candidates) {
+    if (candidates == null) return;
+    held.put("candidate", fields -> candidates.get(((Number) fields.get("candidate")).intValue()));
+    held.put("part_candidate", fields -> candidates.get(((Number) fields.get("ranking_candidate")).intValue()));
+    held.put("candidates", fields -> ((List<?>) fields.get("candidates")).stream()
+        .map(at -> candidates.get(((Number) at).intValue())).toList());
   }
 
   /** Reuse an in-memory graph and its continuing sampler across queries. */

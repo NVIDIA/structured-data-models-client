@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/99",
+  "$id": "sdm-contract/100",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -1019,6 +1019,17 @@
     "MergeDescriptor": {
       "type": "object",
       "properties": {
+        "candidate_summary": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CandidateSummary"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "columns": {
           "type": [
             "string",
@@ -1078,6 +1089,35 @@
         "names_rows",
         "names_step",
         "candidates"
+      ]
+    },
+    "CandidateSummary": {
+      "description": "Counts sum across runs, including repeated candidate sets for different entities.\nMissing counts mean that some merged parts did not report candidate work.",
+      "type": "object",
+      "properties": {
+        "candidate_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "model_calls": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "complete": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "complete"
       ]
     },
     "MergeCandidate": {
@@ -1364,6 +1404,16 @@
     "ResultMergePlan": {
       "type": "object",
       "properties": {
+        "candidate_summary": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CandidateSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "columns": {
           "type": [
             "string",
@@ -8646,6 +8696,16 @@
     "FrameCall": {
       "type": "object",
       "properties": {
+        "candidate_prediction": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CandidatePrediction"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "query": {
           "$ref": "#/$defs/Question"
         },
@@ -8705,6 +8765,55 @@
       "additionalProperties": false,
       "required": [
         "query"
+      ]
+    },
+    "CandidatePrediction": {
+      "description": "Explicit bounded inference over supplied candidate values.",
+      "type": "object",
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "max_candidates": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "time_limit_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "threshold": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Scalar"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "model_endpoint": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelEndpoint"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "model",
+        "request_id",
+        "max_candidates",
+        "time_limit_ms"
       ]
     },
     "GivenCandidate": {
@@ -15414,6 +15523,16 @@
           "description": "Build a request for a query over a described source.",
           "type": "object",
           "properties": {
+            "candidate_prediction": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CandidatePrediction"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "provider": {
               "$ref": "#/$defs/ProviderChoice"
             },
@@ -17193,6 +17312,9 @@
         "ranking_column",
         "candidates_missing",
         "candidates_empty",
+        "candidate_prediction_invalid",
+        "candidate_prediction_timeout",
+        "candidate_scores_invalid",
         "candidates_limit",
         "too_many_steps",
         "ranking_outputs_none",
@@ -17377,6 +17499,7 @@
         "indices_outside_list",
         "anchor_too_late_several",
         "forecast_calls",
+        "candidate_prediction_calls",
         "ranking_calls",
         "forecast_top_k",
         "not_yet_materialize",

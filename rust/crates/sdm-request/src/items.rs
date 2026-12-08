@@ -193,10 +193,28 @@ pub fn project(
     if ranking {
         if outputs.iter().any(|s| s == "prediction") {
             let mut values = ListBuilder::new(Int64Builder::new());
-            for row in positions {
-                let row = row
+            for (answer, row) in part.rows.iter().zip(positions) {
+                let all = row
                     .as_ref()
                     .ok_or_else(|| invalid("ranking lacks candidate positions"))?;
+                let selected;
+                let row = if let Answer::Written(Value::Array(positions)) = &answer.prediction {
+                    selected = positions
+                        .iter()
+                        .map(|v| match v {
+                            Value::Number(n) => n
+                                .parse::<i64>()
+                                .map_err(|_| invalid("invalid selected candidate")),
+                            _ => Err(invalid("invalid selected candidate")),
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    if selected.iter().any(|p| !all.contains(p)) {
+                        return Err(invalid("selected candidate has no score"));
+                    }
+                    &selected
+                } else {
+                    all
+                };
                 for position in row {
                     if *position < 0 {
                         return Err(invalid("negative original candidate position"));

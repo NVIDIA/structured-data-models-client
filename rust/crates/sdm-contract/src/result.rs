@@ -45,6 +45,8 @@ pub struct PlanResultMerge {
 #[serde(deny_unknown_fields)]
 pub struct MergeDescriptor {
     #[serde(default)]
+    pub candidate_summary: Option<CandidateSummary>,
+    #[serde(default)]
     pub columns: Option<String>,
     pub model: String,
     pub request_id: String,
@@ -120,6 +122,7 @@ pub enum MergeTimeUnit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ResultMergePlan {
+    pub candidate_summary: Option<CandidateSummary>,
     pub columns: Option<String>,
     pub single: bool,
     pub batches: usize,
@@ -129,6 +132,16 @@ pub struct ResultMergePlan {
     pub gradients: Option<GradientCollection>,
     pub names_rows: bool,
     pub names_step: bool,
+}
+
+/// Counts sum across runs, including repeated candidate sets for different entities.
+/// Missing counts mean that some merged parts did not report candidate work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateSummary {
+    pub candidate_count: Option<u64>,
+    pub model_calls: Option<u64>,
+    pub complete: bool,
 }
 
 /// Read semantic items from the normalized Arrow result, without another model call.
