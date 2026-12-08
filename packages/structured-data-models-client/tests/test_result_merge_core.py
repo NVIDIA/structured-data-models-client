@@ -40,7 +40,16 @@ def test_merge_preserves_owners_without_row_or_metadata_serialization(
 
     owner = object()
     item = PredictionItem(row_index=0, prediction=1.5)
-    first = part(items=[item], metadata={'native': owner}, explanation={})
+    first = part(
+        items=[item],
+        metadata={
+            'native': owner,
+            'complete': True,
+            'model_calls': 'trace-id',
+            'candidate_count': owner,
+        },
+        explanation={},
+    )
     second = part(request_id='two', explanation={'native': owner})
     first._names_its_rows = False
     second._names_its_step = True
@@ -55,6 +64,9 @@ def test_merge_preserves_owners_without_row_or_metadata_serialization(
     result = PredictionResult.merge([first, second])
     assert result.items[0] is item
     assert result.metadata['native'] is owner
+    assert result.metadata['complete'] is True
+    assert result.metadata['model_calls'] == 'trace-id'
+    assert result.metadata['candidate_count'] is owner
     assert result.explanation is second.explanation
     assert result.metadata['batch_request_ids'] == ['one', 'two']
     assert result.metadata['batches'] == 2

@@ -4,6 +4,7 @@
 
 //! Pure materialized-frame session policy; no transport or native owners.
 use crate::tabular::session as keys;
+use sdm_contract::names::{ANCHOR_TIME, INSTANCE_ID, INSTANCE_TABLE, is_entity_reference};
 use sdm_contract::{CoreError, Detail, Sentence, session::SessionKeys};
 use sdm_wire::json::Value;
 
@@ -21,7 +22,7 @@ pub fn subset(value: &Value, names: &[&str]) -> Value {
 fn table<'a>(payload: &'a Value, half: &str) -> Result<&'a Value, CoreError> {
     payload
         .get(half)
-        .and_then(|v| v.get("instance_table"))
+        .and_then(|v| v.get(INSTANCE_TABLE))
         .ok_or_else(|| invalid("session request has no instance table"))
 }
 fn columns(value: &Value) -> Result<Vec<String>, CoreError> {
@@ -42,14 +43,14 @@ pub fn row_keys(payload: &Value, half: &str, windowed: bool) -> Result<SessionKe
     let columns = columns(table)?;
     let mut primary = columns
         .iter()
-        .find(|c| c.starts_with("__kumo_entity_ref"))
+        .find(|c| is_entity_reference(c))
         .cloned()
         .into_iter()
         .collect::<Vec<_>>();
     if primary.is_empty() {
         match payload
             .get("schema")
-            .and_then(|s| s.get("instance_table"))
+            .and_then(|s| s.get(INSTANCE_TABLE))
             .and_then(|t| t.get("primary_key"))
         {
             Some(Value::Text(name)) => primary.push(name.clone()),
@@ -64,7 +65,7 @@ pub fn row_keys(payload: &Value, half: &str, windowed: bool) -> Result<SessionKe
             .get("task")
             .and_then(|t| t.get("anchor_time_column"))
             .and_then(Value::as_text)
-            .unwrap_or("__kumo_anchor_time");
+            .unwrap_or(ANCHOR_TIME);
         if columns.iter().any(|c| c == anchor) {
             primary.push(anchor.into());
         }
@@ -83,7 +84,7 @@ pub fn holdout(payload: &Value, holdout: &SessionKeys) -> Result<(Value, usize, 
         .cloned()
         .ok_or_else(|| invalid("context absent"))?;
     let kept = keys::select_encoded_rows(original.clone(), &selection.retained_rows)?;
-    if let Some(at) = names.iter().position(|c| c == "instance_id") {
+    if let Some(at) = names.iter().position(|c| c == INSTANCE_ID) {
         let Some(Value::Array(rows)) = original.get("rows") else {
             return Err(invalid("context rows absent"));
         };
@@ -105,7 +106,7 @@ pub fn holdout(payload: &Value, holdout: &SessionKeys) -> Result<(Value, usize, 
             let mut related = Vec::new();
             for (name, table) in tables {
                 let names = columns(table)?;
-                let Some(at) = names.iter().position(|c| c == "instance_id") else {
+                let Some(at) = names.iter().position(|c| c == INSTANCE_ID) else {
                     related.push((name.clone(), table.clone()));
                     continue;
                 };
@@ -132,7 +133,7 @@ pub fn holdout(payload: &Value, holdout: &SessionKeys) -> Result<(Value, usize, 
             context.set("related_tables", Value::Object(related));
         }
     }
-    context.set("instance_table", kept);
+    context.set(INSTANCE_TABLE, kept);
     let mut payload = payload.clone();
     payload.set("context", context);
     Ok((payload, selection.removed_rows, selection.named_keys))

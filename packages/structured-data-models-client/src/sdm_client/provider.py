@@ -12,9 +12,11 @@ wherever a source is taken:
 
 >>> schema = Schema.from_source(MySource(), primary_keys=...)
 
-The core checks every row a source returns against the query's own
-rules, so a source may return more rows than a value filter holds for,
-but never fewer. A filter kind the source does not declare
+The core checks rows from scans and samples against the query's own
+rules, so these reads may return more rows than a value filter holds for,
+but never fewer. Aggregate answers and masked/grouped relations must apply
+their complete filters and windows exactly; these cannot be repaired from
+rows locally. A filter kind the source does not declare
 (``Capabilities.filters``) is never sent to it; the core applies it to the
 rows read. The seeds of a :class:`Neighbors` or :class:`Lookup` holding
 more keys than ``Capabilities.max_keys_per_request`` reach the source
@@ -44,8 +46,9 @@ from __future__ import annotations
 
 import abc
 import enum
+import threading
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import FrozenInstanceError, dataclass
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
@@ -53,6 +56,22 @@ if TYPE_CHECKING:
 
 __all__ = [
     'BATCH_COLUMN',
+    'PATH_GROUP',
+    'PATH_COUNT',
+    'PATH_HIGH',
+    'PATH_LOW',
+    'PATH_VALUE',
+    'Grouped',
+    'GroupedSide',
+    'Masked',
+    'DerivedTimeColumn',
+    'DerivedTimeStep',
+    'TimeReading',
+    'PathTotals',
+    'PathRead',
+    'PathHop',
+    'PathTotal',
+    'PathAggregation',
     'MATCHES_COLUMN',
     'SEED_BATCH',
     'SEED_KEY',
@@ -123,6 +142,13 @@ MATCHES_COLUMN = '__kumo_matches__'
 SEED_KEY = 'key'
 #: The column of a seed key set holding each seed's batch position.
 SEED_BATCH = 'batch'
+
+#: PathTotals answer columns: group, count, exact sum parts, and extrema.
+PATH_GROUP = '__sdm_group'
+PATH_COUNT = '__sdm_count'
+PATH_HIGH = '__sdm_high'
+PATH_LOW = '__sdm_low'
+PATH_VALUE = '__sdm_value'
 
 
 # --- enumerations ---------------------------------------------------------
@@ -262,8 +288,9 @@ class ArrowStream(Protocol):
 
 @dataclass(frozen=True)
 class Fallback:
-    r"""The most rows and bytes the core reads to answer a request in
-    memory."""
+    r"""The most rows the core reads of one table, and the most bytes it
+    holds, to answer a request in memory: ``max_rows`` holds each scan on
+    its own, ``max_bytes`` everything one request holds at once."""
 
     max_rows: int
     max_bytes: int
@@ -320,10 +347,17 @@ class Capabilities:
         filters: The value filters the source applies to a sample or
             scan; the core sends it no other kind, and checks every row it
             keeps itself, so a source may return more rows than a value
-            filter holds for but never fewer.
+            filter holds for but never fewer. A scan's key filter
+            (:class:`KeyIn`) is sent only to a source declaring ``IN``, and
+            its time range (:class:`TimeRange`) only to one declaring
+            ``COMPARE``.
         fallback_text_order: How the source compares text, where the core's
-            in-memory fallback compares text for it; ``None``, and such a
-            comparison is refused by name.
+            in-memory fallback compares text for it. The fallback compares
+            text by its bytes; a source that answers a request comparing
+            text itself (any optional request but ``preview``,
+            ``count_rows`` and ``time_bounds``) declares the same order,
+            or the fallback refuses such a comparison by name. A source
+            answering none compares no text, and need not declare it.
         text_times: How the core reads a time the source stores as text;
             ``None``, and it refuses to.
         index_advice: Which indexes serve the sampler's reads; ``None``,
@@ -348,6 +382,15 @@ class Capabilities:
         semantic_model: The semantic model the source is read through.
         derived_relations: Whether the source reads a derived
             :class:`Relation`.
+        grouped_relations: Whether the source reads typed grouped and masked
+            relations exactly, including member filters and cutoffs. Unlike
+            scan filters, these filters must not return extra members.
+        derived_times: Whether the source reads typed derived time columns,
+            following every link and preserving missing values.
+        join_paths: Whether the source answers :class:`PathTotals` exactly,
+            including all joins and each seed's date window. These aggregate
+            answers cannot be corrected from rows locally. False uses the
+            existing bounded step-by-step reads.
         sample_by_row_count: Whether the source sizes a sample by the
             table's rows, which the core counts first and names on each
             :class:`SampleEntities`.
@@ -362,8 +405,11 @@ class Capabilities:
         key_enforcement: Whether the catalog answers which tables enforce
             their keys (:attr:`DescribePart.KEY_ENFORCEMENT`).
         compares_stored_times: Whether the source compares a window's
-            bounds with the stored text of the window's column, which the
-            core reads once and names on each bound's seed column.
+            bounds with the stored text of the window's column. The core
+            parses text clocks before filtering or ordering their rows,
+            using bounded scans when the stored text cannot safely serve
+            as a timestamp. This can read more rows than a source-side
+            time window; the original feature and key values are retained.
         nan_is_missing: Whether a NaN the source answers is read as
             missing, and ``-0.0`` as ``0.0``.
         opaque_vendor: The vendor whose opaque Arrow extension types
@@ -397,6 +443,9 @@ class Capabilities:
     compares_stored_times: bool = False
     nan_is_missing: bool = False
     opaque_vendor: str | None = None
+    grouped_relations: bool = False
+    derived_times: bool = False
+    join_paths: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -443,6 +492,9 @@ class Capabilities:
             'column_types_are_affinities',
             'reread_tables_every_run',
             'derived_relations',
+            'grouped_relations',
+            'derived_times',
+            'join_paths',
             'sample_by_row_count',
             'sample_by_key_type',
             'neighbor_lookback',
@@ -557,12 +609,18 @@ class Relation:
             the table's own.
         filter: The condition every row holds; ``None`` for every row.
         found: Whether ``columns`` are the ones the catalog found.
+        group: A typed grouped relation; requires ``grouped_relations``.
+        mask: A typed exact column mask; requires ``grouped_relations``.
+        derived_time: A typed appended clock; requires ``derived_times``.
     """
 
     parts: tuple[str, ...]
     columns: tuple[RelationColumn, ...] = ()
     filter: str | None = None
     found: bool = False
+    group: Grouped | None = None
+    mask: Masked | None = None
+    derived_time: DerivedTimeColumn | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'parts', tuple(self.parts))
@@ -576,20 +634,133 @@ class Relation:
         return self.parts[-1]
 
 
-@dataclass(frozen=True, eq=False)
+class TimeReading(str, enum.Enum):
+    """Read a derived clock as a time/date or a whole YYYYMMDD date."""
+
+    TIME = 'time'
+    YYYYMMDD = 'yyyymmdd'
+
+
+@dataclass(frozen=True)
+class DerivedTimeStep:
+    """Follow ``link`` to ``table.key``; missing links produce null times."""
+
+    link: str
+    table: Relation
+    key: str
+
+
+@dataclass(frozen=True)
+class DerivedTimeColumn:
+    """Append ``column`` from ``read`` after following ``steps`` in order."""
+
+    column: str
+    steps: tuple[DerivedTimeStep, ...]
+    read: str
+    reading: TimeReading
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'steps', tuple(self.steps))
+        object.__setattr__(self, 'reading', TimeReading(self.reading))
+
+
+@dataclass(frozen=True)
+class GroupedSide:
+    """Values in ``columns[0]``, then the member time column where given."""
+
+    table: Relation
+    columns: tuple[str, ...]
+    members: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'columns', tuple(self.columns))
+
+
+@dataclass(frozen=True)
+class Grouped:
+    """Distinct non-null values across sides, member counts, and first time.
+
+    ``columns`` names the value, count, and optional earliest time columns.
+    Count only member rows at or before ``cutoff`` (zone-less nanoseconds),
+    or ``stored`` for sources comparing stored text clocks. Text uses UTF-8
+    byte order when ``binary_order``; ``floats`` normalizes -0.0 to 0.0.
+    """
+
+    columns: tuple[str, ...]
+    sides: tuple[GroupedSide, ...]
+    cutoff: int | None = None
+    stored: Value | None = None
+    binary_order: bool = False
+    floats: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'columns', tuple(self.columns))
+        object.__setattr__(self, 'sides', tuple(self.sides))
+
+
+@dataclass(frozen=True)
+class Masked:
+    """Read ``column`` as null where ``filter`` does not hold exactly.
+
+    ``columns`` names every column of the relation, in order.
+    """
+
+    column: str
+    columns: tuple[str, ...]
+    filter: Filter
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'columns', tuple(self.columns))
+
+
 class KeySet:
     r"""A set of keys the core sent: its columns, and its rows as a
-    pyarrow stream, which can be read once.
+    pyarrow stream, which a source may read as often as it needs.
+
+    Each read of ``reader`` is a new stream of every row, from the first,
+    so a source may read the key set again, and hold several streams of it
+    at once, read in any order. The key set reads the ``reader`` it is
+    built from whole, once, when it is first read.
 
     Attributes:
         schema: The key set's columns, as the core declares them, each with
             what the core notes of it in its field metadata (such as the
             joined key's declared type), which a source may ignore.
-        reader: The key set's rows.
     """
 
+    __slots__ = ('_given', '_lock', '_rows', 'schema')
+
     schema: pa.Schema
-    reader: pa.RecordBatchReader
+    _given: pa.RecordBatchReader | None
+    _rows: pa.Table | None
+    _lock: threading.Lock
+
+    def __init__(self, schema: pa.Schema, reader: pa.RecordBatchReader) -> None:
+        object.__setattr__(self, 'schema', schema)
+        object.__setattr__(self, '_given', reader)
+        object.__setattr__(self, '_rows', None)
+        object.__setattr__(self, '_lock', threading.Lock())
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise FrozenInstanceError(f'cannot assign to field {name!r}')
+
+    def __delattr__(self, name: str) -> None:
+        raise FrozenInstanceError(f'cannot delete field {name!r}')
+
+    def __repr__(self) -> str:
+        return f'KeySet(schema={self.schema!r})'
+
+    @property
+    def reader(self) -> pa.RecordBatchReader:
+        r"""A new stream of the key set's rows, from the first."""
+        with self._lock:
+            rows = self._rows
+            if rows is None:
+                assert self._given is not None
+                rows = self._given.read_all()
+                object.__setattr__(self, '_rows', rows)
+                object.__setattr__(self, '_given', None)
+        return rows.to_reader()
 
     @property
     def columns(self) -> tuple[str, ...]:
@@ -924,6 +1095,73 @@ class Lookup(_Request):
     name = 'lookup'
 
 
+class PathAggregation(str, enum.Enum):
+    """An exact integer aggregation computed by a PathTotals request."""
+
+    COUNT = 'count'
+    SUM = 'sum'
+    MIN = 'min'
+    MAX = 'max'
+
+
+@dataclass(frozen=True)
+class PathHop:
+    """Join held keys to ``table.key`` and retain distinct non-null ``column``."""
+
+    table: Relation
+    key: str
+    column: str
+
+
+@dataclass(frozen=True)
+class PathRead:
+    """Follow each entity's distinct keys through hops, then read its window.
+
+    The first ``climb`` hops identify the group. An entity whose climb
+    breaks has a null group. A unique climb key identifies a shared group;
+    otherwise group by entity. Repeated join keys never multiply facts.
+    Seeds hold ``key``, ``batch``, and the window's named bound columns.
+    """
+
+    seeds: KeySet
+    hops: tuple[PathHop, ...]
+    climb: int
+    table: Relation
+    key: str
+    window: Window
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'hops', tuple(self.hops))
+
+
+@dataclass(frozen=True)
+class PathTotal:
+    """Count non-null ``column`` values (rows if None), plus sum or extrema."""
+
+    aggregation: PathAggregation
+    column: str | None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, 'aggregation', PathAggregation(self.aggregation)
+        )
+
+
+@dataclass(frozen=True)
+class PathTotals(_Request):
+    """One exact aggregate row per seed, with int64 answer columns.
+
+    Return BATCH_COLUMN, PATH_GROUP (null for a broken climb), PATH_COUNT,
+    PATH_HIGH, PATH_LOW, PATH_VALUE. The exact sum is high * 2**32 + low;
+    value is the minimum/maximum, null for an empty window. Counts and sum
+    parts are zero for empty windows. No extra rows may contribute.
+    """
+
+    path: PathRead
+    total: PathTotal
+    name = 'path_totals'
+
+
 DataRequest = (
     Describe
     | Scan
@@ -936,6 +1174,7 @@ DataRequest = (
     | SampleEntities
     | Neighbors
     | Lookup
+    | PathTotals
 )
 
 

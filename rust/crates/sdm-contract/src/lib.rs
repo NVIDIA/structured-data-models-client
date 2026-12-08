@@ -27,9 +27,13 @@ pub mod error;
 pub mod examples;
 pub mod facts;
 pub mod frames;
+pub mod graph;
 pub mod labels;
+pub mod names;
 pub mod ops;
+pub mod plan;
 pub mod pql;
+pub mod question;
 pub mod rebind;
 pub mod result;
 pub mod run;
@@ -38,6 +42,7 @@ pub mod scalar;
 pub mod schema_check;
 pub mod session;
 pub mod sql_column;
+pub mod static_range;
 pub mod tabular;
 pub mod tabular_arrow;
 #[cfg(feature = "test-ops")]
@@ -51,13 +56,13 @@ pub use error::{
     WarningCode,
 };
 pub use facts::HostFacts;
-pub use pql::{VALIDATED_QUERY_VERSION, ValidatedQuery, validated_query_schema_json};
+pub use pql::{CheckedQuery, VALIDATED_QUERY_VERSION, validated_query_schema_json};
 pub use run::{ControlMessage, Step};
 pub use scalar::Scalar;
 pub use types::{ColumnType, Field, Unit};
 
 /// The contract version this build speaks.
-pub const CONTRACT_VERSION: u32 = 76;
+pub const CONTRACT_VERSION: u32 = 100;
 
 /// The JSON Schema of [`ControlMessage`], as committed: pretty-printed, with
 /// a trailing newline. Its `$defs` hold [`ops::Attachments`] too, the JSON

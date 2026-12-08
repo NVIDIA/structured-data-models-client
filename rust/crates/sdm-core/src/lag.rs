@@ -185,7 +185,7 @@ impl Lag {
                             LagValues::Empty(values.len())
                         }
                     }
-                    Labels::Int(_) | Labels::Text(_) => {
+                    Labels::Int(_) | Labels::Text(_) | Labels::Float64(_) => {
                         return Err(CoreError::new(
                             Sentence::Internal,
                             "a lagged target is neither a number nor a condition",
@@ -193,7 +193,7 @@ impl Lag {
                     }
                 };
                 Ok(LagColumn {
-                    name: format!("__kumo_arl{k}__"),
+                    name: sdm_contract::names::lag(k),
                     values,
                 })
             })

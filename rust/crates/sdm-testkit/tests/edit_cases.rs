@@ -37,7 +37,8 @@ fn schema_edits_have_their_declared_outcomes() {
             "{}",
             item.case.id
         );
-        if outcome == "success" {
+        // A case that ends at the schema reads nothing to check here.
+        if outcome == "success" && !matches!(item.case.until, case::Until::FromSource) {
             let schema = &ran.inputs.last().unwrap()["schema"];
             let tables = schema["tables"].as_array().unwrap();
             let orders = tables

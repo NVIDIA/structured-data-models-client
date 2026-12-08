@@ -12,7 +12,13 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from sdm_client import KumoRelational, RelationalTask, Schema, SDMClient
+from sdm_client import (
+    KumoRelational,
+    RelationalTask,
+    Request,
+    Schema,
+    SDMClient,
+)
 from sdm_client.errors import StructuredDataError
 
 FIXTURE = json.loads(
@@ -23,7 +29,7 @@ FIXTURE = json.loads(
 )
 
 
-def request(*, rows=1):
+def request(*, rows=1, first_target=None):
     def frame(data):
         return pd.DataFrame(data['rows'], columns=data['columns'])
 
@@ -32,9 +38,12 @@ def request(*, rows=1):
         primary_keys={'users': 'id'},
     )
     schema['users']['value'].stype = 'numerical'
+    context = frame(FIXTURE['context'])
+    if first_target is not None:
+        context.loc[0, 'TARGET'] = first_target
     return schema.materialize_examples(
         RelationalTask('regression', 'users'),
-        frame(FIXTURE['context']),
+        context,
         frame(FIXTURE['predict']),
         rows_per_call=rows,
     )
@@ -248,27 +257,19 @@ def test_a_failed_cleanup_does_not_hide_the_call_that_failed():
 
 
 def test_distinct_materialized_contexts_remain_stateless():
-    from sdm_client import PredictiveQuery
-
-    schema = Schema.from_data(
-        {
-            'users': pd.DataFrame(
-                {'id': range(12), 'value': [float(i) for i in range(12)]}
-            )
-        },
-        primary_keys={'users': 'id'},
+    original = request()
+    alternate = request(first_target=42.0)
+    payloads = list(original.payloads)
+    payloads[1] = alternate.payloads[1]
+    gathered = Request.materialized(
+        payloads=tuple(payloads),
+        schema=original.schema,
+        query=original.query,
+        indices=[],
     )
-    schema['users']['value'].stype = 'numerical'
-    gathered = PredictiveQuery(
-        'PREDICT users.value FOR EACH users.id', schema
-    ).materialize(
-        model=KumoRelational(),
-        indices=[6, 7, 8],
-        rows_per_call=1,
-        num_context_samples=12,
-        random_seed=7,
-    )
-    assert gathered.payloads[0]['context'] != gathered.payloads[1]['context']
+    contexts = [payload['context'] for payload in payloads]
+    assert contexts[0] != contexts[1]
+    assert contexts[0] == contexts[2]
     endpoint = Endpoint()
     try:
         with SDMClient(url=endpoint.url) as client:
@@ -280,6 +281,10 @@ def test_distinct_materialized_contexts_remain_stateless():
             )
         assert endpoint.created == 0
         assert endpoint.scored == 3
+        assert [(method, path) for method, path, _ in endpoint.calls] == [
+            ('POST', '/v1/predictions')
+        ] * 3
+        assert [body['context'] for _, _, body in endpoint.calls] == contexts
     finally:
         endpoint.close()
 

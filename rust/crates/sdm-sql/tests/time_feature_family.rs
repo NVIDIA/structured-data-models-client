@@ -17,8 +17,8 @@ const PINS: &[(&str, &str)] = &[
         r#"{"columns": [{"column": "happened", "table": {"source": ["orders"]}}], "request": "time_bounds"}"#,
         r#"SELECT
   0 as table_index,
-  MIN(CAST("happened" AS TIMESTAMP)) as min_date,
-  MAX(CAST("happened" AS TIMESTAMP)) as max_date
+  MIN(CASE WHEN typeof("happened") = 'TIMESTAMP WITH TIME ZONE' THEN CAST("happened" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST("happened" AS TIMESTAMP) END) as min_date,
+  MAX(CASE WHEN typeof("happened") = 'TIMESTAMP WITH TIME ZONE' THEN CAST("happened" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST("happened" AS TIMESTAMP) END) as max_date
 FROM "orders""#,
     ),
     (
@@ -52,12 +52,12 @@ QUALIFY ROW_NUMBER() OVER (
 FROM "__sdm_seeds__" s
 JOIN "orders" t
   ON t."user_id" = s."key"
- AND CAST(t."happened" AS TIMESTAMP) <= s."time"
+ AND CASE WHEN typeof(t."happened") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(t."happened" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(t."happened" AS TIMESTAMP_NS) END <= s."time"
 QUALIFY ROW_NUMBER() OVER (
   PARTITION BY s."batch"
-  ORDER BY CAST(t."happened" AS TIMESTAMP) DESC NULLS LAST, t."order_id" ASC NULLS LAST
+  ORDER BY CASE WHEN typeof(t."happened") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(t."happened" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(t."happened" AS TIMESTAMP_NS) END DESC NULLS LAST, t."order_id" ASC NULLS LAST
 ) <= 32
-ORDER BY s."batch", CAST(t."happened" AS TIMESTAMP) DESC NULLS LAST, t."order_id" ASC NULLS LAST"#,
+ORDER BY s."batch", CASE WHEN typeof(t."happened") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(t."happened" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(t."happened" AS TIMESTAMP_NS) END DESC NULLS LAST, t."order_id" ASC NULLS LAST"#,
     ),
     (
         r#"{"columns": ["price", "happened"], "key": ["user_id"], "order": null, "per_seed": null, "request": "neighbors", "seeds": {"attachment": 1, "columns": [{"name": "key", "nullable": true, "type": {"type": "int64"}}, {"name": "batch", "nullable": false, "type": {"type": "int64"}}, {"name": "end", "nullable": false, "type": {"type": "timestamp", "unit": "ns", "zone": null}}, {"name": "start", "nullable": false, "type": {"type": "timestamp", "unit": "ns", "zone": null}}]}, "table": {"source": ["orders"]}, "window": {"column": "happened", "lower": {"inclusive": false, "seed_column": "start"}, "upper": {"inclusive": true, "seed_column": "end"}}}"#,
@@ -65,8 +65,8 @@ ORDER BY s."batch", CAST(t."happened" AS TIMESTAMP) DESC NULLS LAST, t."order_id
 FROM "__sdm_seeds__" s
 JOIN "orders" t
   ON t."user_id" = s."key"
- AND CAST(t."happened" AS TIMESTAMP) <= s."end"
- AND CAST(t."happened" AS TIMESTAMP) > s."start""#,
+ AND CASE WHEN typeof(t."happened") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(t."happened" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(t."happened" AS TIMESTAMP_NS) END <= s."end"
+ AND CASE WHEN typeof(t."happened") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(t."happened" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(t."happened" AS TIMESTAMP_NS) END > s."start""#,
     ),
 ];
 

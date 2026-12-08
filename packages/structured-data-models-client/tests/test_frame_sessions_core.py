@@ -220,10 +220,13 @@ def test_fit_explanation_validates_context_then_score_validates_rows(client):
 
 def test_holding_back_all_context_is_refused_before_upload(client):
     client, endpoint = client
-    with pytest.raises(StructuredDataError, match='no context|empty'):
+    with pytest.raises(
+        StructuredDataError, match='no usable context rows'
+    ) as exc:
         client.fit(
             gather(query(), [1]), model=KumoRelational(), holdout=range(20)
         )
+    assert exc.value.details['context_rows'] == 0
     assert not endpoint.created
 
 

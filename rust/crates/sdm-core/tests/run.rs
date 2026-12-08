@@ -49,6 +49,9 @@ where
             samples_by_key_dtype: false,
             reads_nan_as_missing: false,
             derived_relations: false,
+            grouped_relations: false,
+            derived_times: false,
+            join_paths: false,
             neighbor_lookback: false,
             keys_optional: false,
             key_enforcement: false,
@@ -129,6 +132,7 @@ fn done(seen: Vec<String>) -> OperationResult {
                 message: String::new(),
                 severity: sdm_contract::ops::Severity::Warning,
                 span: None,
+                remedy: None,
             })
             .collect(),
         query: None,

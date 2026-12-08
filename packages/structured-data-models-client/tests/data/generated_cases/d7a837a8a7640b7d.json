@@ -1,0 +1,143 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "code": "INVALID_REQUEST",
+  "one_of": [],
+  "refusal": "required-links",
+  "says": [
+   "required links",
+   "requested target windows",
+   "Repair missing parents or bridge entries"
+  ]
+ },
+ "indices": [
+  {
+   "type": "int",
+   "value": 1
+  },
+  {
+   "type": "int",
+   "value": 2
+  },
+  {
+   "type": "int",
+   "value": 3
+  },
+  {
+   "type": "int",
+   "value": 4
+  },
+  {
+   "type": "int",
+   "value": 5
+  }
+ ],
+ "keys": {
+  "brands": [
+   "brands_id"
+  ],
+  "facts": [
+   "fid"
+  ],
+  "listings": [
+   "listings_id"
+  ],
+  "p1": [
+   "p1_id"
+  ],
+  "p2": [
+   "p2_id"
+  ]
+ },
+ "links": [
+  [
+   "p1",
+   "p2_id",
+   "p2",
+   "p2_id"
+  ],
+  [
+   "facts",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "listings",
+   "p2_id",
+   "p2",
+   "p2_id"
+  ],
+  [
+   "listings",
+   "brands_id",
+   "brands",
+   "brands_id"
+  ]
+ ],
+ "name": "d2_two-turn_plain_int_entity-key_time-timestamp-sum-float-numerical-nulls-0..30-frames-s0",
+ "query": "PREDICT SUM(facts.value, 0, 30, days) FOR EACH brands.brands_id",
+ "settings": {
+  "depth": "2",
+  "diamond": "False",
+  "dtype": "float",
+  "entity": "key",
+  "filter": "none",
+  "first": "plain",
+  "hub": "False",
+  "key": "int",
+  "nulls": "True",
+  "orphan": "False",
+  "reach": "two-turn",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "frames",
+  "star": "0",
+  "stype": "numerical",
+  "target": "SUM",
+  "time": "timestamp",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "brands": [
+   0,
+   1192
+  ],
+  "facts": [
+   1192,
+   5136
+  ],
+  "listings": [
+   6328,
+   1944
+  ],
+  "p1": [
+   8272,
+   1544
+  ],
+  "p2": [
+   9816,
+   1240
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "numerical"
+  ]
+ ],
+ "tables": [
+  "brands",
+  "facts",
+  "listings",
+  "p1",
+  "p2"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}

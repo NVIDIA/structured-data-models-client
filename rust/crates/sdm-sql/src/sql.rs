@@ -28,10 +28,10 @@ use crate::plan::{
 use arrow_array::RecordBatch;
 use sdm_contract::catalog::CatalogAnswer;
 use sdm_contract::data::{
-    BATCH_COLUMN, DataRequest, DescribePart, ExpectedSchema, FailureFacts, Filter, KeySet,
-    OptionalRequest, ProviderCapabilities, ProviderError, Relation, SEED_BATCH, TableColumn,
-    TableKey, TieBreak, TieTerm, Window, refuse_derived, refuse_relation, refused,
-    seed_key_columns,
+    BATCH_COLUMN, DataRequest, DerivedTimeColumn, DescribePart, ExpectedSchema, FailureFacts,
+    Filter, Grouped, KeySet, Masked, OptionalRequest, ProviderCapabilities, ProviderError,
+    Relation, RelationColumn, SEED_BATCH, TableColumn, TableKey, TieBreak, TieTerm, TimeReading,
+    Window, refuse_derived, refuse_relation, refused, seed_key_columns,
 };
 
 use sdm_contract::ops::Dtype;
@@ -213,6 +213,29 @@ pub(crate) trait SqlDialect: Sync {
         Err(sdm_contract::data::views_unread())
     }
 
+    /// A subquery as a `FROM` names it where nothing aliases it: as it is,
+    /// unless the dialect needs an alias for it.
+    fn subquery(&self, _request: &DataRequest, text: String) -> String {
+        text
+    }
+
+    /// A value column, `column` (rendered), as a draw of values orders it:
+    /// by its bytes where `text`, as the engine's row format orders text.
+    fn binary_order(&self, column: &str, _text: bool) -> String {
+        column.to_owned()
+    }
+
+    /// The latest time a grouped relation's size counts, `nanos`, as a
+    /// literal its time column compares with; `stored`, one value of that
+    /// column as the source stores it, for a source comparing stored text.
+    fn cutoff_literal(&self, nanos: i64, _stored: Option<&str>) -> Option<String> {
+        self.time_literal(&Scalar::Timestamp {
+            unit: sdm_contract::Unit::Ns,
+            zone: None,
+            value: nanos,
+        })
+    }
+
     /// Provider-specific projection constraints, before rendering any SQL.
     fn validate_projection(&self, _relation: &Relation) -> Result<(), CoreError> {
         Ok(())
@@ -309,6 +332,43 @@ pub(crate) trait SqlDialect: Sync {
         value.to_owned()
     }
 
+    /// A time-bounds value, in the representation declared by the dialect's
+    /// expected schema. It can differ from exact window and ordering comparisons.
+    fn time_bounds_value(&self, value: &str) -> String {
+        self.as_time(value)
+    }
+
+    // --- derived times (`Relation::derived_time`) -------------------------------
+
+    /// `a` divided by `b`, both whole numbers of no sign, as a whole number.
+    fn whole_div(&self, a: &str, b: &str) -> String {
+        format!("({a} / {b})")
+    }
+
+    /// The date of year `year`, month `month` (both integers naming
+    /// one), day 1.
+    fn first_of_month(&self, year: &str, month: &str) -> String {
+        format!("make_date({year}, {month}, 1)")
+    }
+
+    /// `date` plus `days`, an integer, a date.
+    fn plus_days(&self, date: &str, days: &str) -> String {
+        format!("({date} + {days})")
+    }
+
+    /// How many days `date`'s month has.
+    fn month_days(&self, date: &str) -> String {
+        format!("EXTRACT(DAY FROM ({date} + INTERVAL '1 month' - INTERVAL '1 day'))")
+    }
+
+    /// `value`, a whole number written `YYYYMMDD` within 10101 and
+    /// 99991231, as the date it names, null where it names none, where the
+    /// dialect writes it more cheaply than [`yyyymmdd_date`] does; none, the
+    /// default, reads it so.
+    fn named_date(&self, _value: &str) -> Option<String> {
+        None
+    }
+
     // --- statement shapes that differ -------------------------------------------
 
     /// The row count of `table` (rendered) where `filtered` holds (the
@@ -371,6 +431,12 @@ pub(crate) trait SqlDialect: Sync {
 
     /// The seeded sample's statements, the sample last.
     fn sample(&self, sample: &Sample<'_>) -> Vec<String>;
+
+    /// Whether an accepted negative LIMIT leaves the row count unbounded.
+    /// Its validity is still checked by the database executing the read.
+    fn negative_neighbors_unbounded(&self) -> bool {
+        false
+    }
 
     /// A neighbor read keeping the first `limit` rows of each seed in the
     /// order of `terms`, the result in `(batch, order)`.
@@ -520,6 +586,39 @@ pub(crate) trait SqlDialect: Sync {
     fn key_budget(&self) -> Option<usize> {
         None
     }
+
+    // --- a join path in one statement ([`crate::path`]) --------------------
+
+    /// The seeds' key under `alias`, as a join path compares it with a
+    /// table's column: the seed column itself, unless the dialect casts it
+    /// as its key reads do ([`SqlDialect::key_equals`]).
+    fn path_seed_key(&self, _read: &SeedRead<'_>, alias: &str) -> String {
+        format!("{alias}.{}", self.identifier(sdm_contract::data::SEED_KEY))
+    }
+
+    /// The seeds' batch under `alias`.
+    fn path_seed_batch(&self, _read: &SeedRead<'_>, alias: &str) -> String {
+        format!("{alias}.{}", self.identifier(SEED_BATCH))
+    }
+
+    /// The window bound in the seeds' column `seed_column`, the seeds read
+    /// as `s`, as the window's column is compared with it.
+    fn path_seed_bound(&self, read: &SeedRead<'_>, seed_column: &str) -> String {
+        self.window_bound(read.seeds, seed_column)
+    }
+
+    /// The window's column of the table read as `alias` (with its dot), as
+    /// the dialect compares it with a bound.
+    fn path_time(&self, read: &SeedRead<'_>, alias: &str) -> String {
+        let column = read.window.map(|w| w.column.as_str()).unwrap_or_default();
+        self.as_time(&format!("{alias}{}", self.identifier(column)))
+    }
+
+    /// The quotient of the integer `dividend` by the integer `divisor`,
+    /// which divides it exactly, as an integer.
+    fn exact_quotient(&self, dividend: &str, divisor: &str) -> String {
+        format!("({dividend}) / {divisor}")
+    }
 }
 
 /// A schema and its batches.
@@ -545,6 +644,40 @@ pub(crate) fn from(
     field: &str,
     relation: &Relation,
 ) -> Result<String, CoreError> {
+    // The core's own relations: a grouping of rows by value, and a column
+    // read only where a member filter holds (`per-value-entities.md`).
+    if relation.is_the_cores() && !dialect.capabilities().grouped_relations {
+        return Err(CoreError::new(
+            Sentence::Internal,
+            "a grouped or masked relation reached a dialect that reads none",
+        )
+        .with_field("request", Detail::text(request.name()))
+        .with_field("field", Detail::text(field)));
+    }
+    if let Some(time) = &relation.derived_time {
+        if !dialect.capabilities().derived_times {
+            return Err(CoreError::new(
+                Sentence::Internal,
+                "a derived time reached a dialect that reads none",
+            )
+            .with_field("request", Detail::text(request.name()))
+            .with_field("field", Detail::text(field)));
+        }
+        let text = with_derived_time(dialect, request, field, relation, time)?;
+        return Ok(dialect.subquery(request, text));
+    }
+    if let Some(group) = &relation.group {
+        let text = grouped(dialect, request, group)?;
+        return Ok(dialect.subquery(request, text));
+    }
+    if let Some(mask) = &relation.mask {
+        return from(
+            dialect,
+            request,
+            field,
+            &masked(dialect, request, relation, mask)?,
+        );
+    }
     if let Some(refusal) = refuse_relation(request, field, relation, dialect.most_parts()) {
         return Err(refusal);
     }
@@ -576,6 +709,305 @@ pub(crate) fn from(
         .with_field("request", Detail::text(request.name()))
         .with_field("field", Detail::text(field))
     })
+}
+
+/// `relation`'s rows with its derived time, `time`, after its own columns:
+/// each link up joined, left, to its table's rows grouped by key, so no
+/// row is read twice where a key repeats, and the value read as `time`
+/// says.
+fn with_derived_time(
+    d: &dyn SqlDialect,
+    request: &DataRequest,
+    field: &str,
+    relation: &Relation,
+    time: &DerivedTimeColumn,
+) -> Result<String, CoreError> {
+    // Aliases local to this statement, never a column the core reads or a
+    // name a caller is shown.
+    let alias = |at: usize| d.identifier(&format!("__kumo_d{at}"));
+    let key = d.identifier("__kumo_k");
+    let value = d.identifier("__kumo_v");
+    let base = Relation {
+        derived_time: None,
+        ..relation.clone()
+    };
+    let mut joined = format!(
+        "FROM {}",
+        aliased(&from(d, request, field, &base)?, &alias(0))
+    );
+    let mut read = format!("{}.{}", alias(0), d.identifier(&time.read));
+    for (at, step) in time.steps.iter().enumerate() {
+        let next = time
+            .steps
+            .get(at + 1)
+            .map_or(time.read.as_str(), |s| s.link.as_str());
+        let link = if at == 0 {
+            d.identifier(&step.link)
+        } else {
+            value.clone()
+        };
+        let table = from(d, request, field, &step.table)?;
+        joined.push_str(&format!(
+            "\nLEFT JOIN (SELECT {} AS {key}, MIN({}) AS {value} FROM {} GROUP BY {}) AS {} \
+             ON {}.{key} = {}.{link}",
+            d.identifier(&step.key),
+            d.identifier(next),
+            aliased(&table, &d.identifier("__kumo_p")),
+            d.identifier(&step.key),
+            alias(at + 1),
+            alias(at + 1),
+            alias(at),
+        ));
+        read = format!("{}.{value}", alias(at + 1));
+    }
+    let time_value = match time.reading {
+        TimeReading::Time => read,
+        TimeReading::Yyyymmdd => yyyymmdd_date(d, &read),
+    };
+    Ok(format!(
+        "(SELECT {}.*, {time_value} AS {}\n{joined})",
+        alias(0),
+        d.identifier(&time.column)
+    ))
+}
+
+/// `text`, a rendered `FROM` item, under `alias`: a subquery the dialect
+/// already aliased read through one more.
+fn aliased(text: &str, alias: &str) -> String {
+    if text.starts_with('(') && !text.ends_with(')') {
+        format!("(SELECT * FROM {text}) AS {alias}")
+    } else {
+        format!("{text} AS {alias}")
+    }
+}
+
+/// `value`, a rendered whole number written `YYYYMMDD`, as the date it
+/// names, null where it names none (`TimeReading::Yyyymmdd`). Every part
+/// is computed from the number held within the dates such numbers name,
+/// so no part fails on any value, whichever parts the database computes
+/// first; the condition then keeps only a number naming a date.
+pub(crate) fn yyyymmdd_date(d: &dyn SqlDialect, value: &str) -> String {
+    if let Some(date) = d.named_date(value) {
+        return format!("(CASE WHEN {value} BETWEEN 10101 AND 99991231 THEN {date} END)");
+    }
+    let held = format!("CAST(LEAST(GREATEST({value}, 10101), 99991231) AS BIGINT)");
+    let year = d.whole_div(&held, "10000");
+    let month = format!("({} % 100)", d.whole_div(&held, "100"));
+    let day = format!("({held} % 100)");
+    let first = d.first_of_month(
+        &format!("CAST({year} AS INTEGER)"),
+        &format!("CAST(LEAST(GREATEST({month}, 1), 12) AS INTEGER)"),
+    );
+    let date = d.plus_days(
+        &first,
+        &format!("CAST(LEAST(GREATEST({day}, 1), 31) - 1 AS INTEGER)"),
+    );
+    format!(
+        "(CASE WHEN {value} BETWEEN 10101 AND 99991231 AND {month} BETWEEN 1 AND 12 \
+         AND {day} BETWEEN 1 AND {} THEN {date} END)",
+        d.month_days(&first)
+    )
+}
+
+/// The internal error of a grouped or masked relation the rendering cannot
+/// write.
+fn unwritten(request: &DataRequest, message: &str) -> CoreError {
+    CoreError::new(Sentence::Internal, message.to_owned())
+        .with_field("request", Detail::text(request.name()))
+}
+
+/// `relation` with its masked column read as `CASE WHEN <filter> THEN
+/// column END`: a derived relation of its columns, every other read as it
+/// stands.
+fn masked(
+    d: &dyn SqlDialect,
+    request: &DataRequest,
+    relation: &Relation,
+    mask: &Masked,
+) -> Result<Relation, CoreError> {
+    let mut plain = relation.plain();
+    let names: Vec<String> = if plain.columns.is_empty() {
+        mask.columns.clone()
+    } else if plain
+        .columns
+        .iter()
+        .all(|c| c.column.as_deref() == Some(c.name.as_str()))
+    {
+        plain.columns.iter().map(|c| c.name.clone()).collect()
+    } else {
+        return Err(unwritten(request, "a masked relation computes its columns"));
+    };
+    let condition = value_condition(d, request, &mask.filter.0)
+        .ok_or_else(|| unwritten(request, "a member filter the dialect cannot write"))?;
+    plain.found = false;
+    plain.columns = names
+        .into_iter()
+        .map(|name| {
+            if name == mask.column {
+                RelationColumn {
+                    expression: Some(format!(
+                        "CASE WHEN {condition} THEN {} END",
+                        d.identifier(&name)
+                    )),
+                    column: None,
+                    name,
+                }
+            } else {
+                RelationColumn {
+                    column: Some(name.clone()),
+                    expression: None,
+                    name,
+                }
+            }
+        })
+        .collect();
+    Ok(plain)
+}
+
+/// The rows of a grouped relation as one `GROUP BY` subquery: each side's
+/// non-null values, `UNION ALL`, grouped by value; the size counting the
+/// member side's rows, up to the cutoff where given, and the earliest of
+/// their times where asked.
+pub(crate) fn grouped(
+    d: &dyn SqlDialect,
+    request: &DataRequest,
+    group: &Grouped,
+) -> Result<String, CoreError> {
+    let [key, rows, rest @ ..] = group.columns.as_slice() else {
+        return Err(unwritten(
+            request,
+            "a grouped relation names no key and size",
+        ));
+    };
+    let first = rest.first();
+    let timed = group.sides.iter().any(|side| side.columns.len() > 1);
+    // Aliases local to this statement, never a column the core reads or a
+    // name a caller is shown.
+    let k = d.identifier("__kumo_k");
+    let m = d.identifier("__kumo_m");
+    let t = d.identifier("__kumo_t");
+    let mut sides = Vec::with_capacity(group.sides.len());
+    for (at, side) in group.sides.iter().enumerate() {
+        let Some(value) = side.columns.first() else {
+            return Err(unwritten(
+                request,
+                "a grouped relation's side names no column",
+            ));
+        };
+        // A side read as a subquery is aliased, as every dialect takes it.
+        let mut table = from(d, request, "table", &side.table)?;
+        if table.ends_with(')') {
+            table = format!("{table} AS {}", d.identifier(&format!("__kumo_s{at}")));
+        }
+        let column = d.identifier(value);
+        let read = if group.floats {
+            format!("({column} + 0.0)")
+        } else {
+            column.clone()
+        };
+        let mut read = vec![
+            format!("{read} AS {k}"),
+            format!("{} AS {m}", u8::from(side.members)),
+        ];
+        if timed {
+            read.push(match side.columns.get(1) {
+                Some(time) => format!("{} AS {t}", d.identifier(time)),
+                None => format!("NULL AS {t}"),
+            });
+        }
+        sides.push(format!(
+            "SELECT {} FROM {table} WHERE {column} IS NOT NULL",
+            read.join(", ")
+        ));
+    }
+    let counted = match group.cutoff {
+        Some(cutoff) if timed => {
+            let stored = group.stored.as_ref().and_then(|s| match &s.0 {
+                Scalar::Utf8(text) => Some(text.as_str()),
+                _ => None,
+            });
+            let at = d
+                .cutoff_literal(cutoff, stored)
+                .ok_or_else(|| unwritten(request, "a grouped relation's cutoff is unwritten"))?;
+            format!("{m} = 1 AND {} <= {at}", d.as_time(&t))
+        }
+        _ => format!("{m} = 1"),
+    };
+    let mut selects = vec![
+        format!("{k} AS {}", d.identifier(key)),
+        format!(
+            "CAST(SUM(CASE WHEN {counted} THEN 1 ELSE 0 END) AS BIGINT) AS {}",
+            d.identifier(rows)
+        ),
+    ];
+    if let (Some(first), true) = (first, timed) {
+        selects.push(format!("MIN({t}) AS {}", d.identifier(first)));
+    }
+    Ok(format!(
+        "(SELECT {}\nFROM ({}) {}\nGROUP BY {k})",
+        selects.join(", "),
+        sides.join("\nUNION ALL\n"),
+        d.identifier("__kumo_u")
+    ))
+}
+
+/// The seeded hash of `reference`, an integer expression, under the
+/// coefficients of `seed` (register RS-2, the reference's `_seeded_hash`):
+/// a cubic polynomial modulo 2**31 - 1, written as the reference writes it.
+///
+/// `reference` is widened to 64 bits first: every step stays below 2**62,
+/// but a 32-bit input (Databricks' `ROW_NUMBER()`) overflows at its first
+/// `+ p`, and a database checking overflow refuses the query. The width is
+/// the hash's to fix, not each caller's.
+pub(crate) fn seeded_hash(seed: u128, reference: &str) -> String {
+    use crate::mt19937::{HASH_PRIME, coefficients};
+    let p = HASH_PRIME;
+    let [c0, c1, c2, c3] = coefficients(seed);
+    let x = format!("((CAST({reference} AS BIGINT) % {p} + {p}) % {p})");
+    format!("(((({c3} * {x} + {c2}) % {p}) * {x} + {c1}) % {p} * {x} + {c0}) % {p}")
+}
+
+/// A seeded draw of at most `n` values of a grouped relation meeting the
+/// filters (`filtered`, its `WHERE` clause): each value's rank, from 1, in
+/// the values' order, ordered by RS-2's seeded hash of the rank, then the
+/// rank; the first `n` kept, in the values' order. The engine draws a
+/// table of values it holds in memory alike.
+fn drawn_values(
+    d: &dyn SqlDialect,
+    request: &DataRequest,
+    group: &Grouped,
+    seed: i128,
+    n: u64,
+    projected: &str,
+    filtered: &str,
+) -> Result<String, CoreError> {
+    let rows = grouped(d, request, group)?;
+    let rank = d.identifier("__kumo_rank");
+    let key = group
+        .columns
+        .first()
+        .ok_or_else(|| unwritten(request, "a grouped relation names no key"))?;
+    let order = d.binary_order(&d.identifier(key), group.binary_order);
+    let seed = u128::try_from(seed).map_err(|_| unwritten(request, "a negative seed"))?;
+    let hash = seeded_hash(seed, &rank);
+    let (q, r, a) = (
+        d.identifier("__kumo_q"),
+        d.identifier("__kumo_r"),
+        d.identifier("__kumo_a"),
+    );
+    Ok(format!(
+        "SELECT {projected}
+FROM (
+  SELECT *
+  FROM (
+    SELECT {q}.*, ROW_NUMBER() OVER (ORDER BY {order}) AS {rank}
+    FROM {rows} {q}{filtered}
+  ) {r}
+  ORDER BY {hash}, {rank}
+  LIMIT {n}
+) {a}
+ORDER BY {rank}"
+    ))
 }
 
 /// The one table a part of the catalog read one table at a time names, or
@@ -645,6 +1077,12 @@ pub(crate) struct SeedRead<'a> {
     pub request: &'a DataRequest,
     /// The table read, rendered.
     pub table: String,
+    /// The table read, as the request names it.
+    pub relation: &'a Relation,
+    /// The relation whose key column the seeds' key is typed by: the
+    /// table read, but for a join path's, the first table its seeds' keys
+    /// meet.
+    pub key_relation: &'a Relation,
     /// The name the key set is read by ([`SqlDialect::seeds_for`]).
     pub seeds_name: String,
     pub key: &'a [String],
@@ -869,10 +1307,36 @@ pub(crate) fn plan_projected(
             key_dtype,
             rows,
         } => {
-            let rendered = from(d, request, "table", table)?;
             if columns.is_empty() {
                 return Err(refused(request, "columns", "a sample names no columns"));
             }
+            if let Some(group) = &table.group {
+                if !d.capabilities().grouped_relations {
+                    return Err(unwritten(
+                        request,
+                        "a grouped relation reached a dialect that reads none",
+                    ));
+                }
+                let seed = d.sample_seed(request, seed)?;
+                return Ok(SqlPlan {
+                    result_conversions: conversions.to_vec(),
+                    statements: vec![SqlStatement {
+                        dialect: Dialect::new(d.name()),
+                        text: drawn_values(
+                            d,
+                            request,
+                            group,
+                            seed,
+                            *n,
+                            &transferred_columns(d, columns, conversions),
+                            &conditions(d, request, filters, "\n    ")?,
+                        )?,
+                        params: vec![],
+                    }],
+                    expect: d.expected(request),
+                });
+            }
+            let rendered = from(d, request, "table", table)?;
             if key.is_empty() || key.iter().any(|k| !columns.contains(k)) {
                 return Err(refused(
                     request,
@@ -948,6 +1412,11 @@ pub(crate) fn plan_projected(
             params.push(key_set(&read));
             no_columns(request, columns)?;
             format!("{prelude}{}", d.lookup(&read))
+        }
+        DataRequest::PathTotals { path, .. } => {
+            let (text, keys) = crate::path::statement(d, request, path, offset, conversions)?;
+            params.push(keys);
+            text
         }
         DataRequest::Scan {
             table,
@@ -1052,8 +1521,11 @@ fn identifiers(d: &dyn SqlDialect, names: &[String]) -> String {
 
 /// The `WHERE` clause of `filters`, opened by `lead` (a space or a line
 /// break), or nothing for none: each not-null filter as the reference's
-/// sampler writes one, and each value filter ([`value_condition`]), joined
-/// by `AND`; a key or time filter is not taken.
+/// sampler writes one, each time range and each value filter
+/// ([`value_condition`]), joined by `AND`. A key filter, which only the
+/// core's in-memory fallback sends with a scan, binds no key set here: it
+/// is left out, and the fallback keeps only the rows whose key a seed
+/// holds.
 pub(crate) fn conditions(
     d: &dyn SqlDialect,
     request: &DataRequest,
@@ -1066,13 +1538,7 @@ pub(crate) fn conditions(
             Filter::NotNull { column } => {
                 conditions.push(format!("{} IS NOT NULL", d.identifier(column)));
             }
-            Filter::KeyIn { .. } | Filter::TimeRange { .. } => {
-                return Err(not_taken(
-                    request,
-                    "filters",
-                    "this rendering takes not-null and value filters only",
-                ));
-            }
+            Filter::KeyIn { .. } => {}
             _ => {
                 if let Some(condition) = value_condition(d, request, filter) {
                     conditions.push(condition);
@@ -1172,8 +1638,7 @@ pub(crate) fn value_condition(
                 within.join("\n    AND "),
             ))
         }
-        // A time range, written only inside `has_rows`: each bound the
-        // dialect writes a literal of ([`SqlDialect::time_literal`]); one it
+        // A time range: each bound the dialect writes a literal of ([`SqlDialect::time_literal`]); one it
         // does not is left out, widening the range.
         Filter::TimeRange {
             column,
@@ -1319,7 +1784,7 @@ fn key_counts(
 }
 
 /// One `SELECT` per time column, in order, labelled by its position: the
-/// smallest and largest values, cast as the dialect compares a time.
+/// smallest and largest values, cast to the dialect's time-bounds representation.
 fn time_bounds(
     d: &dyn SqlDialect,
     request: &DataRequest,
@@ -1328,7 +1793,7 @@ fn time_bounds(
     let mut selects = Vec::with_capacity(columns.len());
     for (position, at) in columns.iter().enumerate() {
         let table = from(d, request, "columns", &at.table)?;
-        let time = d.as_time(&d.identifier(&at.column));
+        let time = d.time_bounds_value(&d.identifier(&at.column));
         selects.push(d.time_bounds_select(position, &time, &table));
     }
     Ok(selects.join("\nUNION ALL\n"))
@@ -1353,6 +1818,8 @@ fn seed_read<'a>(
         dialect: d,
         request,
         table: from(d, request, "table", table)?,
+        relation: table,
+        key_relation: table,
         seeds_name,
         key,
         columns,
@@ -1364,7 +1831,7 @@ fn seed_read<'a>(
 }
 
 /// The key set a read binds, under the name it reads it by.
-fn key_set(read: &SeedRead<'_>) -> SqlParam {
+pub(crate) fn key_set(read: &SeedRead<'_>) -> SqlParam {
     SqlParam::KeySet {
         keys: read.seeds.clone(),
         relation: read.seeds_name.clone(),

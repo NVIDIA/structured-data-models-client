@@ -22,6 +22,9 @@ pub struct TableDefinition {
     pub pkey: Option<String>,
     pub time_col: Option<String>,
     pub end_time_col: Option<String>,
+    /// Where the table is a table of values, the column whose values it
+    /// holds; none for a table of the schema's own.
+    pub values_of: Option<ColumnKey>,
 }
 
 /// A column within a schema, and a column a query names: its table and its
@@ -54,10 +57,20 @@ impl std::fmt::Display for ColumnKey {
     }
 }
 
-/// Columns linked together, such as a primary key and its foreign keys.
+/// Columns linked together, such as a primary key and its foreign keys:
+/// the validator's working view of [`SchemaDefinition::links`], read
+/// through [`SchemaDefinition::col_groups`] and never stored.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ColumnKeyGroup {
+pub(crate) struct ColumnKeyGroup {
     pub columns: Vec<ColumnKey>,
+}
+
+/// One foreign key followed from a child table up to its parent: `from`, a
+/// column of the child, holds values of the parent's primary key `to`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Link {
+    pub from: ColumnKey,
+    pub to: ColumnKey,
 }
 
 /// An edge between two tables.
@@ -68,20 +81,69 @@ pub struct Relationship {
     pub dst_table: String,
 }
 
-/// A schema: its tables, in the order given, and the groups linking them.
+/// A column the schema left out of its table, whose values have no single
+/// value a row (a list, binary or a duration), by its data type's name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeftOut {
+    pub table: String,
+    pub column: String,
+    pub dtype: String,
+}
+
+/// A schema: its tables, in the order given, the links between them, and
+/// the columns it left out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaDefinition {
     pub tables: Vec<(String, TableDefinition)>,
-    pub col_groups: Vec<ColumnKeyGroup>,
+    /// Each link from a column to the column it holds values of, in the
+    /// schema's order: a foreign key to the key it refers to, or a column
+    /// to the key of a table of its values.
+    pub links: Vec<Link>,
+    pub left_out: Vec<LeftOut>,
 }
 
 impl SchemaDefinition {
+    /// Why `table` holds no column `column`, as a refusal says it: the
+    /// schema left it out, and why, with what to do instead; or it is not
+    /// there at all.
+    pub fn absent_column(&self, table: &str, column: &str) -> String {
+        let Some(left) = self
+            .left_out
+            .iter()
+            .find(|l| l.table == table && l.column == column)
+        else {
+            return format!(
+                "Column '{column}' does not exist in table '{table}'. Please be mindful of case \
+                 sensitivity and ensure that the name is spelled correctly."
+            );
+        };
+        if left.dtype.ends_with("list") {
+            format!(
+                "Column '{column}' of table '{table}' holds a list in each row, so the schema \
+                 left it out: a query names columns of one value a row. To use its elements, \
+                 put them in a table of their own, one row per element with a column linking \
+                 to '{table}', and name that table's column."
+            )
+        } else {
+            format!(
+                "Column '{column}' of table '{table}' holds {} values, which have no form a \
+                 query reads, so the schema left it out.",
+                left.dtype
+            )
+        }
+    }
+
     pub fn table(&self, name: &str) -> Option<&TableDefinition> {
         self.tables.iter().find(|(n, _)| n == name).map(|(_, t)| t)
     }
 
     pub fn has_table(&self, name: &str) -> bool {
         self.table(name).is_some()
+    }
+
+    /// Whether `name` is a table of values the schema holds.
+    pub fn is_value_table(&self, name: &str) -> bool {
+        self.table(name).is_some_and(|t| t.values_of.is_some())
     }
 
     /// The table, which the caller has already found in the schema.
@@ -91,14 +153,34 @@ impl SchemaDefinition {
             pkey: None,
             time_col: None,
             end_time_col: None,
+            values_of: None,
         })
     }
 
-    /// Every column of every group, in order.
+    /// Every column at either end of a link.
     pub fn all_keys(&self) -> Vec<&ColumnKey> {
-        self.col_groups
-            .iter()
-            .flat_map(|g| g.columns.iter())
-            .collect()
+        self.links.iter().flat_map(|l| [&l.from, &l.to]).collect()
+    }
+
+    /// The links as groups of linked columns, in order: each link its two
+    /// ends, but the links into one table of values' key, which make one
+    /// group of every column holding its values, the key last.
+    pub(crate) fn col_groups(&self) -> Vec<ColumnKeyGroup> {
+        let mut groups: Vec<ColumnKeyGroup> = Vec::new();
+        for link in &self.links {
+            if self.is_value_table(&link.to.table_name)
+                && let Some(group) = groups
+                    .iter_mut()
+                    .find(|g| g.columns.last() == Some(&link.to))
+            {
+                let at = group.columns.len() - 1;
+                group.columns.insert(at, link.from.clone());
+                continue;
+            }
+            groups.push(ColumnKeyGroup {
+                columns: vec![link.from.clone(), link.to.clone()],
+            });
+        }
+        groups
     }
 }

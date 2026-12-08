@@ -142,6 +142,8 @@ enum State {
 /// What the body and the run share.
 #[derive(Default)]
 struct Shared {
+    /// Per-run zone lookup supplied by the host at dispatch.
+    zones: Option<Arc<dyn crate::Zones>>,
     /// The last ids given; ids start at 1 in each run.
     next_reply: u32,
     next_attachment: u32,
@@ -178,6 +180,25 @@ struct Shared {
     /// The time since the run started as the host last told it
     /// ([`Run::tell_elapsed`]); the core reads no clock of its own.
     elapsed: std::time::Duration,
+    elapsed_ns: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
+    /// The memory the host's process may still take, as the host read it
+    /// when the run started ([`Run::held_to`]); none where it cannot tell.
+    memory: Option<sdm_contract::facts::MemoryFact>,
+    /// The relations the run holds in memory, by the relation a request
+    /// names them by ([`Asker::hold`]): every request naming one is
+    /// answered from its rows, never by the host.
+    held: BTreeMap<Relation, RecordBatch>,
+    /// The tables whose time the run derives, by the relation a request
+    /// names them by ([`Asker::derive_time`]).
+    derived: BTreeMap<Relation, Arc<crate::materialize::derived::DerivedTime>>,
+    /// The hidden columns the run's schema folds keys of several columns
+    /// into ([`Asker::fold`]), which every request is read through.
+    folds: Option<Arc<crate::folding::Folds>>,
+    /// One duplicate example found while streaming a schema key count.
+    /// Consumed by its immediately following repeated-key check.
+    repeated_keys: BTreeMap<(Relation, Vec<String>), ArrowData>,
+    schema_keys: BTreeMap<Relation, Vec<String>>,
+    counted_keys: BTreeMap<(Relation, Vec<String>), crate::fallback::KeySummary>,
 }
 
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -193,9 +214,57 @@ pub struct Asker {
     shared: Arc<Mutex<Shared>>,
     /// The run's data access, for an operation that names a provider.
     data: Option<DataAccess>,
+    /// Memory retained by callers while this scope reads more rows.
+    /// Clone-local so a recursive read cannot spend its parent's allowance
+    /// again, and dropping it restores the parent's unchanged allowance.
+    retained_memory: u64,
+}
+
+impl crate::Zones for Asker {
+    fn zone(&self, name: &str) -> Result<jiff::tz::TimeZone, crate::UnknownZone> {
+        let zones = lock(&self.shared).zones.clone().ok_or(crate::UnknownZone)?;
+        zones.zone(name)
+    }
 }
 
 impl Asker {
+    pub(crate) fn schema_key(&self, table: Relation, key: Vec<String>) {
+        lock(&self.shared).schema_keys.insert(table, key);
+    }
+
+    pub(crate) fn take_schema_key(&self, table: &Relation) -> Option<Vec<String>> {
+        lock(&self.shared).schema_keys.remove(table)
+    }
+
+    pub(crate) fn remember_counted(
+        &self,
+        table: Relation,
+        key: Vec<String>,
+        summary: crate::fallback::KeySummary,
+    ) {
+        lock(&self.shared)
+            .counted_keys
+            .insert((table, key), summary);
+    }
+
+    pub(crate) fn take_counted(
+        &self,
+        table: &Relation,
+        key: &[String],
+    ) -> Option<crate::fallback::KeySummary> {
+        lock(&self.shared)
+            .counted_keys
+            .remove(&(table.clone(), key.to_vec()))
+    }
+    pub(crate) fn remember_repeated(&self, table: Relation, key: Vec<String>, rows: ArrowData) {
+        lock(&self.shared).repeated_keys.insert((table, key), rows);
+    }
+
+    pub(crate) fn take_repeated(&self, table: &Relation, key: &[String]) -> Option<ArrowData> {
+        lock(&self.shared)
+            .repeated_keys
+            .remove(&(table.clone(), key.to_vec()))
+    }
     /// The run's data access, for an operation that names a provider.
     pub(crate) fn data(&self) -> Option<&DataAccess> {
         self.data.as_ref()
@@ -250,27 +319,40 @@ impl Asker {
         let shared = lock(&self.shared);
         let catalog = matches!(request, DataRequest::Describe { .. });
         for relation in request.relations_mut() {
-            let named = relation.clone();
-            if let Some(pinned) = shared.pinned.get(&named) {
-                relation.source = pinned.source.clone();
-            }
-            // A catalog read names the table itself.
-            if catalog {
-                continue;
-            }
-            if let Some(columns) = shared.guarded.get(&named) {
-                relation.found = true;
-                relation.columns = columns
-                    .iter()
-                    .map(|name| RelationColumn {
-                        name: name.clone(),
-                        column: Some(name.clone()),
-                        expression: None,
-                    })
-                    .collect();
+            Self::guard_one(&shared, relation, catalog);
+            // A grouped relation's sides are tables of the source.
+            for side in relation.nested_mut() {
+                Self::guard_one(&shared, side, catalog);
             }
         }
         request
+    }
+
+    /// `relation` read where the run pinned it, and as the columns the
+    /// catalog read for it, by the relation as the source names it.
+    fn guard_one(shared: &Shared, relation: &mut Relation, catalog: bool) {
+        if relation.group.is_some() {
+            return;
+        }
+        let named = relation.plain();
+        if let Some(pinned) = shared.pinned.get(&named) {
+            relation.source = pinned.source.clone();
+        }
+        // A catalog read names the table itself.
+        if catalog {
+            return;
+        }
+        if let Some(columns) = shared.guarded.get(&named) {
+            relation.found = true;
+            relation.columns = columns
+                .iter()
+                .map(|name| RelationColumn {
+                    name: name.clone(),
+                    column: Some(name.clone()),
+                    expression: None,
+                })
+                .collect();
+        }
     }
 
     /// The schema as the source holds it at this run, once the run has read
@@ -312,18 +394,208 @@ impl Asker {
     ///; a request the plan refuses, or an operation that names no
     /// provider, is the error.
     pub fn fetch(&self, request: DataRequest) -> Result<Ask, CoreError> {
+        self.fetch_budgeted(request, None)
+    }
+
+    fn fetch_budgeted(
+        &self,
+        request: DataRequest,
+        budget: Option<Box<Budget>>,
+    ) -> Result<Ask, CoreError> {
+        if let Some(ask) = self.derived_time(&request, budget.as_deref())? {
+            return Ok(Ask { budget, ..ask });
+        }
+        // A request naming a hidden column of a key of several columns is
+        // asked with the key's columns, and its answer folded back
+        // (`composite-keys.md`); a relation the run holds holds the hidden
+        // columns itself.
+        let folds = lock(&self.shared).folds.clone();
+        if let Some(folds) = folds
+            && !self.holds_any(&request)
+            && let Some((asked, unfold)) = crate::folding::rewrite(self, &folds, &request)?
+        {
+            // Hold raw pages to the limit before collecting or folding them.
+            let inner = Ask {
+                budget: budget.clone(),
+                ..self.fetch_unfolded(asked)?
+            };
+            return Ok(match unfold {
+                None => inner,
+                Some(unfold) if budget.is_some() => {
+                    self.map_pages(inner, *budget.expect("matched a budget"), move |data, _| {
+                        let reply = unfold.apply(Reply::Fetch(FetchResult::Data(data)));
+                        Box::pin(async move { (reply, false) })
+                    })
+                }
+                Some(unfold) => Ask {
+                    shared: Arc::clone(&self.shared),
+                    state: AskState::Fallback(Box::pin(async move { unfold.apply(inner.await) })),
+                    budget,
+                    raw: false,
+                },
+            });
+        }
+        Ok(Ask {
+            budget,
+            ..self.fetch_unfolded(request)?
+        })
+    }
+
+    /// Reads the table `relation` names with the hidden time column `time`
+    /// derives for the rest of the run (`materialize::derived`).
+    pub(crate) fn derive_time(
+        &self,
+        relation: Relation,
+        time: Arc<crate::materialize::derived::DerivedTime>,
+    ) {
+        lock(&self.shared).derived.insert(relation, time);
+    }
+
+    /// Whether the run derives the time of the table `relation` names
+    /// ([`Asker::derive_time`]).
+    pub(crate) fn derives(&self, relation: &Relation) -> bool {
+        lock(&self.shared).derived.contains_key(relation)
+    }
+
+    /// The time the run derives of the table `relation` names, where it
+    /// derives one ([`Asker::derive_time`]).
+    pub(crate) fn derived(
+        &self,
+        relation: &Relation,
+    ) -> Option<Arc<crate::materialize::derived::DerivedTime>> {
+        lock(&self.shared).derived.get(relation).cloned()
+    }
+
+    /// The answer to `request` where it names a table whose time the run
+    /// derives and the source cannot answer it as asked: a `scan` or a
+    /// `lookup` naming the time asked without it and the time computed on
+    /// the rows returned; a `neighbors` naming the time, and any other
+    /// request, by the in-memory fallback, which reads the table by such
+    /// scans. None where the source answers it as asked.
+    fn derived_time(
+        &self,
+        request: &DataRequest,
+        budget: Option<&Budget>,
+    ) -> Result<Option<Ask>, CoreError> {
+        // A later forecast step or ranking candidate may inspect this table
+        // again. Derived clocks change its rows, never its source catalog.
+        if matches!(request, DataRequest::Describe { .. }) {
+            return Ok(None);
+        }
+        let shared = lock(&self.shared);
+        if shared.derived.is_empty()
+            || !request
+                .relations()
+                .iter()
+                .any(|(_, relation)| shared.derived.contains_key(*relation))
+        {
+            return Ok(None);
+        }
+        let own = match request {
+            DataRequest::Scan { table, .. }
+            | DataRequest::Lookup { table, .. }
+            | DataRequest::Neighbors { table, .. } => shared.derived.get(table).cloned(),
+            _ => None,
+        };
+        drop(shared);
+        let answer = |answer: std::pin::Pin<Box<dyn Future<Output = Reply> + Send>>| Ask {
+            shared: Arc::clone(&self.shared),
+            state: AskState::Fallback(answer),
+            budget: None,
+            raw: false,
+        };
+        match (request, own) {
+            (
+                DataRequest::Scan {
+                    columns, filters, ..
+                },
+                Some(time),
+            ) => {
+                let hidden = time.column();
+                let named = columns.iter().any(|c| c == hidden)
+                    || filters.iter().any(|f| f.columns().contains(&hidden));
+                if named {
+                    crate::materialize::derived::scan(
+                        self.clone(),
+                        time,
+                        request.clone(),
+                        budget.cloned(),
+                    )
+                    .map(Some)
+                } else {
+                    Ok(None)
+                }
+            }
+            // A scan of another table naming this one in a nested filter
+            // is the source's, as the core sends no such filter on a time
+            // it derives.
+            (DataRequest::Scan { .. }, None) => Ok(None),
+            (DataRequest::Lookup { columns, .. }, Some(time)) => {
+                Ok(columns.iter().any(|c| c == time.column()).then(|| {
+                    answer(Box::pin(crate::materialize::derived::lookup(
+                        self.clone(),
+                        time,
+                        request.clone(),
+                    )))
+                }))
+            }
+            (
+                DataRequest::Neighbors {
+                    columns,
+                    window,
+                    order,
+                    ..
+                },
+                Some(time),
+            ) if !columns.iter().any(|c| c == time.column())
+                && window.as_ref().is_none_or(|w| w.column != time.column())
+                && order
+                    .as_ref()
+                    .is_none_or(|o| o.0.iter().all(|t| t.column != time.column())) =>
+            {
+                Ok(None)
+            }
+            _ => self.fallback(request).map(Some),
+        }
+    }
+
+    /// Whether `request` reads a relation the run holds ([`Asker::hold`]).
+    fn holds_any(&self, request: &DataRequest) -> bool {
+        let shared = lock(&self.shared);
+        !shared.held.is_empty()
+            && request
+                .relations()
+                .iter()
+                .any(|(_, relation)| shared.held.contains_key(*relation))
+    }
+
+    /// Reads every later request through `folds`, the hidden columns of the
+    /// run's schema (`composite-keys.md`).
+    pub(crate) fn fold(&self, folds: crate::folding::Folds) {
+        lock(&self.shared).folds = (!folds.is_empty()).then(|| Arc::new(folds));
+    }
+
+    /// The Arrow data attached as `id`, taken from the run.
+    pub(crate) fn taken(&self, id: AttachmentId) -> Result<ArrowData, CoreError> {
+        self.take_attached(id)
+    }
+
+    fn fetch_unfolded(&self, request: DataRequest) -> Result<Ask, CoreError> {
         let Some(data) = &self.data else {
             return Err(internal(
                 "the operation asked for data and names no provider",
             ));
         };
+        if let Some(ask) = self.in_memory(&request)? {
+            return Ok(ask);
+        }
         let request = self.guarded(request);
         let limits = match data.route(&request)? {
             Route::Plan(plan) => {
                 let plans = self.bind(data, &request, plan)?;
                 return Ok(self.ask_bound(plans));
             }
-            Route::Fallback(limits) => limits,
+            Route::Fallback(limits) => self.remaining_limits(limits),
         };
         // The in-memory fallback: the request is never the host's;
         // its seeds, attached for the host, come back to the core.
@@ -346,15 +618,187 @@ impl Asker {
         })
     }
 
+    /// Holds `rows` as the relation `relation` for the rest of the run:
+    /// a table the run made itself, such as a table of a column's values,
+    /// or a table it reads through a filter of its own
+    /// (`per-value-entities.md`, the `Scan` fallback). Every request naming
+    /// it is answered from these rows, a `scan` directly and any other by
+    /// the in-memory fallback over them, whatever the provider declares.
+    pub(crate) fn hold(&self, relation: Relation, rows: RecordBatch) {
+        lock(&self.shared).held.insert(relation, rows);
+    }
+
+    /// Whether the run holds `relation` in memory ([`Asker::hold`]).
+    /// Whether the run's schema folds a key of several columns of any of
+    /// `relations` into a hidden column (`composite-keys.md`).
+    pub(crate) fn folds_any<'r>(&self, mut relations: impl Iterator<Item = &'r Relation>) -> bool {
+        let folds = lock(&self.shared).folds.clone();
+        folds.is_some_and(|folds| relations.any(|relation| folds.folds(relation)))
+    }
+
+    pub(crate) fn holds(&self, relation: &Relation) -> bool {
+        lock(&self.shared).held.contains_key(relation)
+    }
+
+    /// The answer to `request` from the relations the run holds, where it
+    /// names one: a `scan`'s rows, projected and cut to its limit; any
+    /// other request by the in-memory fallback over them, which reads
+    /// them by scans answered here.
+    fn in_memory(&self, request: &DataRequest) -> Result<Option<Ask>, CoreError> {
+        let shared = lock(&self.shared);
+        if shared.held.is_empty()
+            || !request
+                .relations()
+                .iter()
+                .any(|(_, relation)| shared.held.contains_key(*relation))
+        {
+            return Ok(None);
+        }
+        if let DataRequest::Scan {
+            table,
+            columns,
+            filters,
+            limit,
+        } = request
+        {
+            let rows = shared
+                .held
+                .get(table)
+                .ok_or_else(|| internal("a scan names a held relation beside another"))?;
+            let mut rows = rows.clone();
+            if !filters.is_empty() {
+                let mask = crate::value_filter::may_hold(&rows, filters)?;
+                rows = arrow_select::filter::filter_record_batch(&rows, &mask.into())
+                    .map_err(|_| internal("a held relation's filters do not apply"))?;
+            }
+            if let Some(limit) = limit {
+                let most = usize::try_from(*limit).unwrap_or(usize::MAX);
+                rows = rows.slice(0, rows.num_rows().min(most));
+            }
+            let indices: Vec<usize> = columns
+                .iter()
+                .map(|name| {
+                    rows.schema()
+                        .index_of(name)
+                        .map_err(|_| internal("a scan of a held relation names a column it lacks"))
+                })
+                .collect::<Result<_, _>>()?;
+            let rows = rows
+                .project(&indices)
+                .map_err(|_| internal("a held relation's columns do not project"))?;
+            let data = ArrowData::new(rows.schema(), vec![rows]);
+            return Ok(Some(Ask {
+                shared: Arc::clone(&self.shared),
+                state: AskState::Fallback(Box::pin(std::future::ready(Reply::Fetch(
+                    FetchResult::Data(data),
+                )))),
+                budget: None,
+                raw: false,
+            }));
+        }
+        drop(shared);
+        self.fallback(request).map(Some)
+    }
+
+    /// `request` answered by the in-memory fallback, whatever the provider
+    /// declares.
+    fn fallback(&self, request: &DataRequest) -> Result<Ask, CoreError> {
+        let seeds = match request {
+            DataRequest::Neighbors { seeds, .. } | DataRequest::Lookup { seeds, .. } => {
+                Some(self.take_attached(seeds.attachment)?)
+            }
+            _ => None,
+        };
+        let limits = self.fallback_limits()?;
+        Ok(Ask {
+            shared: Arc::clone(&self.shared),
+            state: AskState::Fallback(Box::pin(crate::fallback::answer(
+                self.clone(),
+                request.clone(),
+                limits,
+                seeds,
+            ))),
+            budget: None,
+            raw: false,
+        })
+    }
+
+    /// Limits also apply to source reads used to derive an in-memory clock.
+    pub(crate) fn fallback_limits(&self) -> Result<sdm_contract::data::FallbackLimits, CoreError> {
+        let memory = lock(&self.shared).memory;
+        let limits = self
+            .capabilities()?
+            .fallback
+            .unwrap_or(sdm_contract::data::FallbackLimits {
+                max_rows: u64::MAX,
+                max_bytes: memory.map_or(u64::MAX, |memory| memory.available),
+            });
+        Ok(self.remaining_limits(limits))
+    }
+
+    fn remaining_limits(
+        &self,
+        mut limits: sdm_contract::data::FallbackLimits,
+    ) -> sdm_contract::data::FallbackLimits {
+        let shared = lock(&self.shared);
+        let cached = shared
+            .repeated_keys
+            .values()
+            .chain(
+                shared
+                    .counted_keys
+                    .values()
+                    .filter_map(|summary| summary.example.as_ref()),
+            )
+            .flat_map(|data| &data.batches)
+            .fold(0u64, |bytes, batch| {
+                bytes.saturating_add(crate::memory::batch_bytes(batch).unwrap_or(u64::MAX))
+            });
+        drop(shared);
+        limits.max_bytes = limits.max_bytes.saturating_sub(cached);
+        if self.retained_memory != 0 {
+            limits.max_bytes = limits.max_bytes.saturating_sub(self.retained_memory);
+            if let Some(memory) = self.memory() {
+                limits.max_bytes = limits.max_bytes.min(memory.available);
+            }
+        }
+        limits
+    }
+
     /// [`Asker::fetch`], the answer held to `budget` as each page arrives.
     pub(crate) fn fetch_within(
         &self,
         request: DataRequest,
         budget: Budget,
     ) -> Result<Ask, CoreError> {
-        let mut ask = self.fetch(request)?;
-        ask.budget = Some(Box::new(budget));
-        Ok(ask)
+        self.fetch_budgeted(request, Some(Box::new(budget)))
+    }
+
+    /// Transform admitted pages asynchronously while preserving the single
+    /// fetch protocol. `true` stops after the transformed page (for a scan's
+    /// accepted-row limit); raw rows remain cumulative across input pages.
+    pub(crate) fn map_pages(
+        &self,
+        inner: Ask,
+        budget: Budget,
+        map: impl Fn(ArrowData, Budget) -> Pin<Box<dyn Future<Output = (Reply, bool)> + Send>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Ask {
+        Ask {
+            shared: Arc::clone(&self.shared),
+            state: AskState::Mapped(Box::new(Mapped {
+                input: Some(Box::new(inner)),
+                map: Arc::new(map),
+                active: None,
+                pages: None,
+                budget: budget.clone(),
+                rows: 0,
+            })),
+            budget: Some(Box::new(budget)),
+            raw: false,
+        }
     }
 
     /// `plan` bound as the run's provider binds it (`DataAccess::bind`):
@@ -552,7 +996,11 @@ impl Asker {
             .collect();
         Ask {
             shared: Arc::clone(&self.shared),
-            state: AskState::Chunks(Box::new(Chunked { parts, expect })),
+            state: AskState::Chunks(Box::new(Chunked {
+                parts,
+                expect,
+                schema: None,
+            })),
             budget: None,
             raw: false,
         }
@@ -588,15 +1036,53 @@ impl Asker {
         attach(&mut shared, attachment)
     }
 
-    /// The time since the run started, as the host last told it with a
-    /// reply ([`Run::tell_elapsed`]); none told is none taken.
+    /// The time since the run started, as the host last told it with a reply.
     pub fn elapsed(&self) -> std::time::Duration {
         lock(&self.shared).elapsed
     }
 
+    /// Elapsed time supplied by the host, including work between replies.
+    pub fn current_elapsed(&self) -> std::time::Duration {
+        let (elapsed, read) = {
+            let shared = lock(&self.shared);
+            (shared.elapsed, shared.elapsed_ns.clone())
+        };
+        read.map_or(elapsed, |read| {
+            elapsed.max(std::time::Duration::from_nanos(read()))
+        })
+    }
+
+    /// The memory the host's process may still take, as the host read it
+    /// when the run started; none where it cannot tell.
+    pub fn memory(&self) -> Option<sdm_contract::facts::MemoryFact> {
+        lock(&self.shared).memory.map(|mut memory| {
+            memory.available = memory.available.saturating_sub(self.retained_memory);
+            memory
+        })
+    }
+
+    /// A child scope whose reads share the allowance with `bytes` its
+    /// caller keeps alive. Descendants inherit all prior reservations.
+    pub(crate) fn with_retained_memory(&self, bytes: u64) -> Self {
+        let mut child = self.clone();
+        child.retained_memory = child.retained_memory.saturating_add(bytes);
+        child
+    }
+
+    /// Whether a recursive caller is keeping rows alive during this read.
+    pub(crate) fn has_retained_memory(&self) -> bool {
+        self.retained_memory != 0
+    }
+
     /// Gives a warning, after every warning given before it.
+    /// Gives `warning`, once a run: a call made of parts, such as a
+    /// ranking's question per candidate, says each thing it notices once,
+    /// not once a part.
     pub fn warn(&self, warning: CoreWarning) {
-        lock(&self.shared).warnings.push(warning);
+        let mut shared = lock(&self.shared);
+        if !shared.warnings.contains(&warning) {
+            shared.warnings.push(warning);
+        }
     }
 
     /// Keeps `memo` as what the run leaves the host, in place of any kept
@@ -673,9 +1159,15 @@ pub struct Ask {
 /// scan it asks: checked as each page arrives, so past either the
 /// run ends with that limit's error, at once, and no later page is asked
 /// for or its failure awaited.
+#[derive(Clone)]
 pub(crate) struct Budget {
     pub(crate) rows: u64,
     pub(crate) bytes: u64,
+    /// What the answer holds, in bytes, counted as its Arrow data's bytes
+    /// times `copies`, and `per_row` for each row: the memory its reader
+    /// goes on to hold for it. 1 and 0 hold the Arrow data alone.
+    pub(crate) copies: u64,
+    pub(crate) per_row: u64,
     pub(crate) past_rows: CoreError,
     pub(crate) past_bytes: CoreError,
 }
@@ -691,7 +1183,12 @@ impl Budget {
             crate::memory::batch_bytes(batch).map(|size| bytes.saturating_add(size))
         });
         match bytes {
-            Ok(bytes) => (bytes > self.bytes).then(|| self.past_bytes.clone()),
+            Ok(bytes) => {
+                let held = bytes
+                    .saturating_mul(self.copies)
+                    .saturating_add((rows as u64).saturating_mul(self.per_row));
+                (held > self.bytes).then(|| self.past_bytes.clone())
+            }
             Err(error) => Some(error),
         }
     }
@@ -721,10 +1218,17 @@ struct PlannedFetch {
 struct Chunked {
     parts: Vec<Part>,
     expect: ExpectedSchema,
+    schema: Option<ArrowData>,
 }
 
 enum AskState {
     New(Asked),
+    NextPage {
+        fetch: Box<(DataRequest, FetchPlan)>,
+        continuation: String,
+        schema: ArrowData,
+    },
+    Mapped(Box<Mapped>),
 
     /// Asked as several fetches in one step, each a chunk of the request's
     /// key set, whose answers, joined in order, are the request's
@@ -742,6 +1246,20 @@ enum AskState {
         pages: Option<ArrowData>,
     },
     Answered,
+}
+
+type PageMap = Arc<
+    dyn Fn(ArrowData, Budget) -> Pin<Box<dyn Future<Output = (Reply, bool)> + Send>> + Send + Sync,
+>;
+type Mapping = Pin<Box<dyn Future<Output = (Box<Ask>, Reply, bool, u64)> + Send>>;
+
+struct Mapped {
+    input: Option<Box<Ask>>,
+    map: PageMap,
+    active: Option<Mapping>,
+    pages: Option<ArrowData>,
+    budget: Budget,
+    rows: u64,
 }
 
 /// The run's next reply id, or `None` once they are used up, which ends the
@@ -793,12 +1311,46 @@ fn poll_parts(
     context: &mut Context<'_>,
 ) -> Poll<Reply> {
     let mut pending = false;
+    let mut remaining = budget.clone();
     for part in parts.iter_mut() {
         if let Part::Asking(ask) = part {
+            // A budgeted request reads chunks in order. A later child
+            // cannot collect a whole answer outside the parent's allowance.
+            if remaining.is_some() {
+                ask.budget = remaining.clone();
+            }
             match Pin::new(ask.as_mut()).poll(context) {
                 Poll::Ready(reply) => *part = Part::Answered(reply),
+                Poll::Pending if budget.is_some() => return Poll::Pending,
                 Poll::Pending => pending = true,
             }
+        }
+        if budget.is_some()
+            && let Part::Answered(reply) = part
+            && !matches!(reply, Reply::Fetch(FetchResult::Data(_)))
+        {
+            return Poll::Ready(reply.clone());
+        }
+        if let (Some(remaining), Part::Answered(Reply::Fetch(FetchResult::Data(data)))) =
+            (&mut remaining, part)
+        {
+            if let Some(error) = remaining.exceeded(data) {
+                return Poll::Ready(Reply::Fetch(FetchResult::Refused(error)));
+            }
+            let rows: u64 = data
+                .batches
+                .iter()
+                .map(|batch| batch.num_rows() as u64)
+                .sum();
+            remaining.rows = remaining.rows.saturating_sub(rows);
+            let mut bytes = rows.saturating_mul(remaining.per_row);
+            for batch in &data.batches {
+                match crate::memory::batch_bytes(batch) {
+                    Ok(size) => bytes = bytes.saturating_add(size.saturating_mul(remaining.copies)),
+                    Err(error) => return Poll::Ready(Reply::Fetch(FetchResult::Refused(error))),
+                }
+            }
+            remaining.bytes = remaining.bytes.saturating_sub(bytes);
         }
     }
     if pending {
@@ -844,19 +1396,100 @@ impl Future for Ask {
     type Output = Reply;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Reply> {
-        let this = self.get_mut();
+        self.get_mut().poll_reply(context, false)
+    }
+}
+
+impl Ask {
+    /// Consume one admitted page without retaining prior pages. The caller
+    /// carries its cumulative row count and retained-state allowance forward
+    /// in `budget`. Ordinary fetches keep their existing whole-answer API.
+    pub(crate) async fn next_page(&mut self, budget: Budget) -> Option<Reply> {
+        if matches!(self.state, AskState::Answered) {
+            return None;
+        }
+        self.budget = Some(Box::new(budget));
+        Some(std::future::poll_fn(|context| self.poll_reply(context, true)).await)
+    }
+
+    fn poll_reply(&mut self, context: &mut Context<'_>, streamed: bool) -> Poll<Reply> {
+        let this = self;
+        if let AskState::Mapped(mapped) = &mut this.state {
+            return match mapped.poll(&this.budget, context, streamed) {
+                Poll::Ready((reply, done)) => {
+                    if done {
+                        this.state = AskState::Answered;
+                    }
+                    Poll::Ready(reply)
+                }
+                Poll::Pending => Poll::Pending,
+            };
+        }
 
         // The fallback's own asks, and a chunked request's fetches, lock the
         // run's state as they are polled.
         if let AskState::Fallback(answer) = &mut this.state {
-            return answer.as_mut().poll(context);
+            let result = answer.as_mut().poll(context).map(|reply| {
+                if let Reply::Fetch(FetchResult::Data(data)) = &reply
+                    && let Some(error) = past(&this.budget, data)
+                {
+                    return Reply::Fetch(FetchResult::Refused(error));
+                }
+                reply
+            });
+            if streamed && result.is_ready() {
+                this.state = AskState::Answered;
+            }
+            return result;
         }
         if let AskState::Chunks(chunked) = &mut this.state {
-            let Chunked { parts, expect } = chunked.as_mut();
-            return poll_parts(parts, expect, &this.shared, &this.budget, context);
+            if streamed {
+                return match chunked.poll_page(&this.budget, context) {
+                    Poll::Ready((reply, done)) => {
+                        if done {
+                            this.state = AskState::Answered;
+                        }
+                        Poll::Ready(reply)
+                    }
+                    Poll::Pending => Poll::Pending,
+                };
+            }
+            let Chunked { parts, expect, .. } = chunked.as_mut();
+            let result = poll_parts(parts, expect, &this.shared, &this.budget, context);
+            if streamed && result.is_ready() {
+                this.state = AskState::Answered;
+            }
+            return result;
         }
         let mut shared = lock(&this.shared);
         match mem::replace(&mut this.state, AskState::Answered) {
+            AskState::NextPage {
+                fetch,
+                continuation,
+                schema,
+            } => {
+                let Some(id) = next_reply(&mut shared) else {
+                    return Poll::Pending;
+                };
+                if this.raw {
+                    shared.raw.insert(id);
+                }
+                let (request, plan) = (*fetch).clone();
+                let purpose = shared.purpose;
+                shared.fetches.push(FetchStep {
+                    id,
+                    request,
+                    plan,
+                    continuation: Some(continuation),
+                    purpose,
+                });
+                this.state = AskState::Asked {
+                    id,
+                    fetch: Some(fetch),
+                    pages: Some(schema),
+                };
+                Poll::Pending
+            }
             AskState::New(asked) => {
                 // Out of ids, the request is never asked; the run finishes
                 // with the error at its next step.
@@ -928,6 +1561,18 @@ impl Future for Ask {
                             .get_or_insert_with(|| internal("a page answered no fetch"));
                         return Poll::Pending;
                     };
+                    if streamed {
+                        this.state = AskState::NextPage {
+                            fetch: asked,
+                            continuation,
+                            schema: ArrowData {
+                                schema: Arc::clone(&pages.schema),
+                                received: Arc::clone(&pages.received),
+                                batches: Vec::new(),
+                            },
+                        };
+                        return Poll::Ready(Reply::Fetch(FetchResult::Data(pages)));
+                    }
                     let Some(next) = next_reply(&mut shared) else {
                         return Poll::Pending;
                     };
@@ -964,10 +1609,148 @@ impl Future for Ask {
                 },
                 Some(reply) => Poll::Ready(reply),
             },
-            AskState::Fallback(_) | AskState::Chunks(_) => {
+            AskState::Fallback(_) | AskState::Chunks(_) | AskState::Mapped(_) => {
                 unreachable!("polled above")
             }
             AskState::Answered => panic!("a request's reply was awaited after it was taken"),
+        }
+    }
+}
+
+impl Chunked {
+    fn poll_page(
+        &mut self,
+        budget: &Option<Box<Budget>>,
+        context: &mut Context<'_>,
+    ) -> Poll<(Reply, bool)> {
+        for part in &mut self.parts {
+            let Part::Asking(ask) = part else {
+                continue;
+            };
+            ask.budget = budget.clone();
+            let Poll::Ready(reply) = ask.poll_reply(context, true) else {
+                return Poll::Pending;
+            };
+            let Reply::Fetch(FetchResult::Data(data)) = reply else {
+                return Poll::Ready((reply, true));
+            };
+            if let Err(error) = check_expected(&self.expect, &data) {
+                return Poll::Ready((Reply::Fetch(FetchResult::Refused(error)), true));
+            }
+            let data = match add_page(self.schema.take(), data) {
+                Ok(data) => data,
+                Err(error) => {
+                    return Poll::Ready((Reply::Fetch(FetchResult::Refused(error)), true));
+                }
+            };
+            let schema = ArrowData {
+                schema: Arc::clone(&data.schema),
+                received: Arc::clone(&data.received),
+                batches: Vec::new(),
+            };
+            self.schema = Some(schema.clone());
+            if matches!(ask.state, AskState::Answered) {
+                *part = Part::Answered(Reply::Fetch(FetchResult::Data(schema)));
+            }
+            let done = self
+                .parts
+                .iter()
+                .all(|part| matches!(part, Part::Answered(_)));
+            return Poll::Ready((Reply::Fetch(FetchResult::Data(data)), done));
+        }
+        Poll::Ready((
+            Reply::Fetch(FetchResult::Refused(internal(
+                "a request bound into no fetch",
+            ))),
+            true,
+        ))
+    }
+}
+
+impl Mapped {
+    fn poll(
+        &mut self,
+        outer: &Option<Box<Budget>>,
+        context: &mut Context<'_>,
+        streamed: bool,
+    ) -> Poll<(Reply, bool)> {
+        loop {
+            if self.active.is_none() {
+                let mut input = self
+                    .input
+                    .take()
+                    .expect("a mapped request retains its input");
+                let mut budget = self.budget.clone();
+                budget.rows = budget.rows.saturating_sub(self.rows);
+                if let Some(outer) = outer {
+                    budget.bytes = budget.bytes.min(outer.bytes);
+                }
+                if !streamed && let Some(pages) = &self.pages {
+                    for batch in &pages.batches {
+                        match crate::memory::batch_bytes(batch) {
+                            Ok(bytes) => budget.bytes = budget.bytes.saturating_sub(bytes),
+                            Err(error) => {
+                                return Poll::Ready((
+                                    Reply::Fetch(FetchResult::Refused(error)),
+                                    true,
+                                ));
+                            }
+                        }
+                    }
+                }
+                let map = Arc::clone(&self.map);
+                self.active = Some(Box::pin(async move {
+                    let reply = input
+                        .next_page(budget.clone())
+                        .await
+                        .expect("a mapped input has another page");
+                    let done = matches!(input.state, AskState::Answered);
+                    match reply {
+                        Reply::Fetch(FetchResult::Data(data)) => {
+                            let rows = data
+                                .batches
+                                .iter()
+                                .map(|batch| batch.num_rows() as u64)
+                                .sum();
+                            let (reply, stop) = map(data, budget).await;
+                            (input, reply, done || stop, rows)
+                        }
+                        other => (input, other, true, 0),
+                    }
+                }));
+            }
+            let Poll::Ready((input, reply, done, rows)) =
+                self.active.as_mut().unwrap().as_mut().poll(context)
+            else {
+                return Poll::Pending;
+            };
+            self.active = None;
+            self.input = Some(input);
+            self.rows = self.rows.saturating_add(rows);
+            let Reply::Fetch(FetchResult::Data(data)) = reply else {
+                return Poll::Ready((reply, true));
+            };
+            let joined = match add_page(self.pages.take(), data) {
+                Ok(data) => data,
+                Err(error) => {
+                    return Poll::Ready((Reply::Fetch(FetchResult::Refused(error)), true));
+                }
+            };
+            if let Some(error) = past(outer, &joined) {
+                return Poll::Ready((Reply::Fetch(FetchResult::Refused(error)), true));
+            }
+            if streamed {
+                self.pages = Some(ArrowData {
+                    schema: Arc::clone(&joined.schema),
+                    received: Arc::clone(&joined.received),
+                    batches: Vec::new(),
+                });
+                return Poll::Ready((Reply::Fetch(FetchResult::Data(joined)), done));
+            }
+            if done {
+                return Poll::Ready((Reply::Fetch(FetchResult::Data(joined)), true));
+            }
+            self.pages = Some(joined);
         }
     }
 }
@@ -1020,6 +1803,7 @@ impl Run {
         let body = make(Asker {
             shared: Arc::clone(&shared),
             data,
+            retained_memory: 0,
         });
         Self {
             state: State::Ready,
@@ -1109,7 +1893,9 @@ impl Run {
             }
             Poll::Ready(Err(err)) => {
                 self.state = State::Finished;
-                Err(err)
+                // No message shows a hidden column of a key of several
+                // columns (`composite-keys.md`, point 10).
+                Err(sdm_contract::names::shown_error(err))
             }
             Poll::Pending => {
                 let mut shared = lock(&self.shared);
@@ -1153,6 +1939,12 @@ impl Run {
         }
     }
 
+    /// Use the host resolver for named timestamp formats in this run.
+    pub(crate) fn with_zones(self, zones: Arc<dyn crate::Zones>) -> Run {
+        lock(&self.shared).zones = Some(zones);
+        self
+    }
+
     /// The host's answer to fetch `id`. Data must match the schema the
     /// request expects back, stored with the request (check
     /// (b)): the same columns in the same order, by name, each of the
@@ -1162,6 +1954,13 @@ impl Run {
     /// does; nothing is dropped, relabelled or filled. Each page of a paged
     /// answer is held to it as it arrives, as a whole answer is. A
     /// discovery request takes the schema the data declares.
+    /// The run, its reads held to `memory`, the memory the host read its
+    /// process may still take when the run started (`HostFacts::memory`).
+    pub fn held_to(self, memory: Option<sdm_contract::facts::MemoryFact>) -> Run {
+        lock(&self.shared).memory = memory;
+        self
+    }
+
     /// The time since the run started, in nanoseconds by the host's
     /// monotonic clock, as the host reads it with a reply: the core reads
     /// no clock. A time earlier than one told before leaves it as it was.
@@ -1170,6 +1969,12 @@ impl Run {
         shared.elapsed = shared
             .elapsed
             .max(std::time::Duration::from_nanos(elapsed_ns));
+    }
+
+    /// Supply elapsed time without making the core own a platform clock.
+    pub fn with_elapsed(self, read: Arc<dyn Fn() -> u64 + Send + Sync>) -> Run {
+        lock(&self.shared).elapsed_ns = Some(read);
+        self
     }
 
     pub fn submit_fetch(&mut self, id: ReplyId, result: FetchResult) -> Result<(), CoreError> {
@@ -1270,6 +2075,9 @@ impl Run {
     /// them after every call, whether it succeeded or not.
     pub fn take_warnings(&mut self) -> Vec<CoreWarning> {
         mem::take(&mut lock(&self.shared).warnings)
+            .into_iter()
+            .map(sdm_contract::names::shown_warning)
+            .collect()
     }
 
     /// Takes an attachment a step names (a key set, a model call's body).
@@ -1399,6 +2207,86 @@ mod tests {
             tables: vec![],
             part: DescribePart::Tables,
         }
+    }
+
+    #[test]
+    fn candidate_clock_advances_without_replies_or_changing_sampling_time() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let now = Arc::new(AtomicU64::new(10));
+        let read = now.clone();
+        let mut run = Run::new(move |asker| async move {
+            assert_eq!(asker.current_elapsed().as_nanos(), 10);
+            now.store(50, Ordering::Relaxed);
+            assert_eq!(asker.current_elapsed().as_nanos(), 50);
+            assert_eq!(asker.elapsed().as_nanos(), 0);
+            Ok(sdm_contract::ops::OperationResult::ValidateQuery(
+                sdm_contract::ops::QueryValidation {
+                    accepted: true,
+                    diagnostics: vec![],
+                    query: None,
+                },
+            ))
+        })
+        .with_elapsed(Arc::new(move || read.load(Ordering::Relaxed)));
+        assert!(matches!(run.next().unwrap(), Step::Done { .. }));
+    }
+
+    #[test]
+    fn retained_memory_is_inherited_without_changing_the_parent_scope() {
+        use sdm_contract::facts::{MemoryFact, MemoryReading};
+        let mut run = Run::new(|asker| async move {
+            let child = asker.with_retained_memory(300);
+            let grandchild = child.with_retained_memory(500);
+            assert_eq!(asker.memory().unwrap().available, 1000);
+            assert_eq!(child.memory().unwrap().available, 700);
+            assert_eq!(grandchild.memory().unwrap().available, 200);
+            assert_eq!(grandchild.clone().memory().unwrap().available, 200);
+            assert_eq!(
+                grandchild
+                    .with_retained_memory(u64::MAX)
+                    .memory()
+                    .unwrap()
+                    .available,
+                0
+            );
+            Ok(sdm_contract::ops::OperationResult::ValidateQuery(
+                sdm_contract::ops::QueryValidation {
+                    accepted: true,
+                    diagnostics: vec![],
+                    query: None,
+                },
+            ))
+        })
+        .held_to(Some(MemoryFact {
+            available: 1000,
+            read_from: MemoryReading::Cgroup,
+        }));
+        assert!(matches!(run.next().unwrap(), Step::Done { .. }));
+    }
+
+    #[test]
+    fn a_runs_error_and_warning_name_tables_of_values_as_the_callers_columns() {
+        // Registered in the CHANGELOG: run errors and warnings name a table
+        // of values as the column whose values it holds, as the query's
+        // diagnostics already did.
+        let values = sdm_contract::names::value_table("customers", "city");
+        let mut run = Run::new(move |asker| async move {
+            asker.warn(sdm_contract::CoreWarning::new(
+                sdm_contract::Sentence::SessionCleanup,
+                format!("a warning about {values}"),
+            ));
+            Err(sdm_contract::CoreError::new(
+                sdm_contract::Sentence::SchemaLinkUnread,
+                format!("an error about {values}"),
+            ))
+        });
+        let err = run.next().unwrap_err();
+        assert_eq!(err.message, "an error about values of customers.city");
+        let warnings = run.take_warnings();
+        assert_eq!(
+            warnings[0].message,
+            "a warning about values of customers.city"
+        );
     }
 
     #[test]

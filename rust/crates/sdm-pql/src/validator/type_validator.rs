@@ -43,7 +43,6 @@ pub fn validate_int64(value: &PyInt) -> ValidationResponse {
 pub struct TypeValidator<'a> {
     pub schema: &'a SchemaDefinition,
     pub allow_array_targets: bool,
-    pub allow_timestamp_arrays: bool,
 }
 
 fn loc_start(node: &NodeRef) -> String {
@@ -190,6 +189,19 @@ impl TypeValidator<'_> {
         self.infer_stype(node);
     }
 
+    /// One condition outside a query, typed and checked as a query's are:
+    /// the member part of a filter on a table of values
+    /// (`super::values`), which the rewritten query no longer holds.
+    pub fn check(&self, node: &NodeRef) -> ValidationResponse {
+        self.infer_dtypes_of(node);
+        self.infer_stypes_of(node);
+        let response = self.validate_dtypes_of(node);
+        if !response.ok() {
+            return response;
+        }
+        response.merge(self.validate_stypes_of(node))
+    }
+
     /// Every node's data type, the entity IDs' included.
     pub fn infer_dtypes(&self, query: &ParsedQuery) {
         self.infer_dtypes_of(&query.entity_ast);
@@ -258,18 +270,6 @@ impl TypeValidator<'_> {
                 span(node),
             ));
         }
-        if self.allow_array_targets && !self.allow_timestamp_arrays && target_dtype.is_timestamp() {
-            response.errors.push(ValidationError::new(
-                "Unsupported type",
-                format!(
-                    "{}: Aggregation {aggr} on columns of type timestamp is not supported on \
-                     Snowflake.",
-                    loc_start(node)
-                ),
-                codes::TYPE_AGGREGATION_ON_TIMESTAMP_UNSUPPORTED,
-                span(node),
-            ));
-        }
         response
     }
 
@@ -324,13 +324,14 @@ impl TypeValidator<'_> {
         let target = target_of(node);
         let target_dtype = dt(&target);
         let target_text = ast::to_string(&target);
+        let equality = matches!(op, Op::Rel(RelOp::Eq | RelOp::Neq));
         if Self::mismatch(target_dtype, &typed_val, true) {
-            let quote_helper = if target_dtype.is_string() {
+            let quote_helper = if target_dtype.is_string() && equality {
                 " Did you forget to add quotes?"
             } else {
                 ""
             };
-            response.errors.push(ValidationError::new(
+            let error = ValidationError::new(
                 "Type Mismatch",
                 format!(
                     "{}: Expression {target_text} has type {target_dtype} but constant {} has \
@@ -341,9 +342,31 @@ impl TypeValidator<'_> {
                 ),
                 codes::TYPE_CONSTANT_MISMATCH,
                 span(node),
-            ));
+            );
+            let correction = match &typed_val {
+                Literal::Str(text) if target_dtype.is_numerical() => match PyInt::parse(text) {
+                    Ok(value) => {
+                        (!value.lt(i64::MIN) && !value.gt(i64::MAX)).then(|| value.to_string())
+                    }
+                    Err(_) => crate::literal::read_float(text)
+                        .ok()
+                        .filter(|value| value.is_finite())
+                        .map(|value| format!("{value:?}")),
+                },
+                Literal::Int(_) | Literal::Float(_) | Literal::Bool(_)
+                    if target_dtype.is_string() && equality =>
+                {
+                    Some(format!("'{typed_val}'"))
+                }
+                _ => None,
+            };
+            response.errors.push(match correction {
+                Some(value) => {
+                    error.with_remedy(format!("Use {target_text} {} {value}.", op.value()))
+                }
+                None => error,
+            });
         }
-        let equality = matches!(op, Op::Rel(RelOp::Eq | RelOp::Neq));
         if typed_val == Literal::Null && !equality {
             response.errors.push(ValidationError::new(
                 "Type Mismatch",
@@ -520,7 +543,7 @@ impl TypeValidator<'_> {
         use AggregationType as A;
         if !matches!(
             aggr,
-            A::ListDistinct | A::Last | A::First | A::Count | A::Min | A::Max
+            A::ListDistinct | A::Last | A::First | A::Count | A::CountDistinct | A::Min | A::Max
         ) && (target_stype == Stype::Id || target_is_key)
         {
             response.errors.push(ValidationError::new(
@@ -537,7 +560,7 @@ impl TypeValidator<'_> {
         if matches!(aggr, A::Min | A::Max)
             && !matches!(
                 target_stype,
-                Stype::Numerical | Stype::Text | Stype::Timestamp
+                Stype::Numerical | Stype::Text | Stype::Timestamp | Stype::Categorical | Stype::Id
             )
         {
             response.warnings.push(ValidationWarning::new(
@@ -662,7 +685,19 @@ impl TypeValidator<'_> {
             response = response.merge(self.validate_dtypes_of(whatif));
         }
         if let Some(ids) = &query.rfm_entity_ids {
-            response = response.merge(self.validate_dtypes_of(ids));
+            // An operator the entity IDs cannot take says what to write.
+            let mut checked = self.validate_dtypes_of(ids);
+            if let Some(instead) = super::model::entity_ids_written(ids) {
+                for error in &mut checked.errors {
+                    if matches!(
+                        error.code,
+                        codes::TYPE_OPERATOR_ON_ARRAY | codes::TYPE_OPERATOR_NEEDS_ARRAY
+                    ) {
+                        error.message.push_str(&instead);
+                    }
+                }
+            }
+            response = response.merge(checked);
         }
         response
     }

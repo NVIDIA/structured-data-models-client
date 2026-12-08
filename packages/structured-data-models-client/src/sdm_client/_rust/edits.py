@@ -45,26 +45,27 @@ from sdm_client._rust.codec import spelled as _spelled
 
 
 def _schema_holding(table: Any) -> tuple[Any, str] | None:
-    r"""The core-built schema holding ``table``, and the name it holds it
-    under; ``None`` for a table no core-built schema holds."""
+    r"""The schema holding ``table``, and the name it holds it under: a
+    schema of ``table`` alone where none holds it, and ``None`` for a table
+    still being built, which holds no columns yet."""
     from sdm_client.schema import Schema, Table, _edits_on_the_core
 
     schema = getattr(table, '_schema', None)
-    if schema is None and hasattr(table, 'columns'):
-        # A temporary view owns no object. The table keeps its identity and owner.
-        schema = Schema.__new__(Schema)
-        object.__setattr__(schema, '_tables', {table.name: table})
-        object.__setattr__(schema, 'relationships', [])
-        object.__setattr__(schema, '_transient_edit', True)
-        if isinstance(table, Table):
-            object.__setattr__(schema, '_core_origin', 'frames')
-        return schema, table.name
-    if not _edits_on_the_core(schema):
+    if _edits_on_the_core(schema):
+        for name, held in vars(schema).get('_tables', {}).items():
+            if held is table:
+                return schema, name
+    if not hasattr(table, 'columns'):
         return None
-    for name, held in vars(schema).get('_tables', {}).items():
-        if held is table:
-            return schema, name
-    return None
+    # A table no schema holds is edited on its own. A temporary view owns no
+    # object: the table keeps its identity and owner.
+    schema = Schema.__new__(Schema)
+    object.__setattr__(schema, '_tables', {table.name: table})
+    object.__setattr__(schema, 'relationships', [])
+    object.__setattr__(schema, '_transient_edit', True)
+    if isinstance(table, Table):
+        object.__setattr__(schema, '_core_origin', 'frames')
+    return schema, table.name
 
 
 def check_column(column: Any, stype: Any, *, validate_stype: bool) -> None:
@@ -80,6 +81,11 @@ def check_column(column: Any, stype: Any, *, validate_stype: bool) -> None:
                     'dtype': getattr(column, 'dtype', None),
                     'stype': _text(stype),
                     'validate_stype': validate_stype,
+                    **(
+                        {'timestamp_format': column.timestamp_format}
+                        if column.timestamp_format
+                        else {}
+                    ),
                 }
             )
         },
@@ -91,29 +97,19 @@ def check_schema(schema: Any) -> None:
 
 
 def _link(link: Any) -> Any:
+    from sdm_client._rust.codec import given_link
     from sdm_client.schema import Relationship
 
     if not isinstance(link, Relationship):
         return _spelled(link, include_type=True)
-    names = (
-        link.source_table,
-        link.source_column,
-        link.target_table,
-        link.target_column,
-    )
-    if not all(isinstance(name, str) for name in names):
-        return _spelled(link)
-    return _given(
-        [
-            {'table': str.__str__(names[0]), 'column': str.__str__(names[1])},
-            {'table': str.__str__(names[2]), 'column': str.__str__(names[3])},
-        ]
-    )
+    # A Relationship is written, or refused saying how to write one, in one
+    # place for every path (`codec.given_link`).
+    return _given(given_link(link))
 
 
 def _frame_key_counts(schema: Any, edit: dict[str, Any]) -> dict[str, Any]:
     """Observe current native values; Rust validates the edit and chooses policy."""
-    from sdm_client.schema import _key_quality
+    from sdm_client._rust.frame_schema import key_count
 
     if edit['edit'] != 'primary_key':
         return {}
@@ -127,18 +123,7 @@ def _frame_key_counts(schema: Any, edit: dict[str, Any]) -> dict[str, Any]:
     frame = table.data
     if any(not isinstance(name, str) or name not in frame for name in names):
         return {}
-    quality = _key_quality(frame, names)
-    return {
-        edit['table']: {
-            'rows': len(frame),
-            'missing': quality.nulls,
-            'missing_columns': [
-                name for name in names if bool(frame[name].isna().any())
-            ],
-            'distinct': len(frame) - quality.nulls - quality.duplicates,
-            'example': None,
-        }
-    }
+    return {edit['table']: key_count(frame, names)}
 
 
 def _made(schema: Any, edit: dict[str, Any]) -> dict[str, Any]:
@@ -321,15 +306,13 @@ def leave_out(table: Any, column_name: Any) -> bool:
     return True
 
 
-def relationships(schema: Any, links: Any, into: Any = None) -> bool:
+def relationships(schema: Any, links: Any, into: Any = None) -> None:
     r"""``schema.relationships = links``, or its list edited to ``links``
-    (``into``, the list), made on the core when ``schema`` is core-built;
-    whether it was. Each relationship the answer holds is the caller's own
-    object where the caller gave one equal to it."""
-    from sdm_client.schema import Relationship, _edits_on_the_core, _Links
+    (``into``, the list), made on the core. Each relationship the answer
+    holds is the caller's own object where the caller gave one equal to
+    it."""
+    from sdm_client.schema import Relationship, _Links
 
-    if not _edits_on_the_core(schema):
-        return False
     given = list(links)
     answer = _made(
         schema,
@@ -349,4 +332,3 @@ def relationships(schema: Any, links: Any, into: Any = None) -> bool:
     else:
         list.clear(into)
         list.extend(into, settled)
-    return True

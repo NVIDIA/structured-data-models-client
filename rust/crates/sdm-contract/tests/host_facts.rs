@@ -28,6 +28,7 @@ fn facts(range: Option<InstantRange>) -> HostFacts {
             strftime_pads_year: true,
         },
         date_literal_range: range,
+        memory: None,
     }
 }
 

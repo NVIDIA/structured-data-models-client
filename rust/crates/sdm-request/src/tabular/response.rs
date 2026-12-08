@@ -8,6 +8,7 @@ use super::{entity_scalar, entity_text, invalid};
 use crate::predict::{self, AnswerType, Entity, Part};
 use indexmap::{IndexMap, IndexSet};
 use sdm_contract::direct::*;
+use sdm_contract::names::INSTANCE_TABLE;
 use sdm_contract::{CoreError, Detail, Scalar, Sentence};
 use sdm_wire::json::Value;
 use sdm_wire::response::PredictionResponse;
@@ -63,12 +64,12 @@ pub fn decode(
 ) -> Result<(ResponseScope, Vec<DecodedDirectRow>), CoreError> {
     let scored = payload
         .get("predict")
-        .and_then(|p| p.get("instance_table"))
+        .and_then(|p| p.get(INSTANCE_TABLE))
         .ok_or_else(|| protocol("direct response has no scoring table"))?;
     let Some(Value::Array(rows)) = scored.get("rows") else {
         return Err(protocol("direct scoring rows are not an array"));
     };
-    let instance = payload.get("schema").and_then(|s| s.get("instance_table"));
+    let instance = payload.get("schema").and_then(|s| s.get(INSTANCE_TABLE));
     let key = match instance.and_then(|s| s.get("primary_key")) {
         Some(Value::Array(keys)) if keys.len() == 1 => keys[0].as_text(),
         _ => None,

@@ -281,4 +281,9 @@ def _literal(value: Any) -> str:
         return f"TIMESTAMP '{value.strftime('%Y-%m-%d %H:%M:%S.%f')}'"
     if isinstance(value, datetime.date):
         return f"DATE '{value.isoformat()}'"
-    return "'" + str(value).replace("'", "''") + "'"
+    # A NUL can't sit inside a quoted string on every DuckDB this test
+    # source runs on (1.5 refuses it), so each is written as `chr(0)`.
+    parts = (
+        "'" + part.replace("'", "''") + "'" for part in str(value).split('\x00')
+    )
+    return ' || chr(0) || '.join(parts)

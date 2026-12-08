@@ -154,10 +154,14 @@ fn classification(id: &str) {
             );
         }
     }
-    assert_eq!(
-        got["metadata"]["num_context_examples"],
-        if binary { 112 } else { 8 }
-    );
+    // The request counts the context rows it sends, after the rows being
+    // scored are taken out (`context-all-scored.md`).
+    let sent = got["context"]["instance_table"]["rows"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(got["metadata"]["num_context_examples"], json!(sent));
+    assert_eq!(sent, if binary { 112 } else { 6 });
     assert_eq!(got["metadata"]["num_prediction_examples"], 2);
 }
 

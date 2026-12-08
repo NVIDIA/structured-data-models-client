@@ -39,6 +39,7 @@ fn schema() -> HeldSchema {
                     name: "user_id".into(),
                     dtype: Some("int64".into()),
                     stype: Stype::Id,
+                    timestamp_format: None,
                     stype_before_key: Some(Stype::Numerical),
                     source: Some(facts(Dtype::Int, ColumnType::Int64)),
                 },
@@ -46,6 +47,7 @@ fn schema() -> HeldSchema {
                     name: "seen".into(),
                     dtype: Some("timestamp[us]".into()),
                     stype: Stype::Timestamp,
+                    timestamp_format: None,
                     stype_before_key: None,
                     source: None,
                 },
@@ -259,4 +261,23 @@ fn frame_float_width_preserves_original_source_facts_and_unfacted_columns() {
         );
         assert_eq!(answer.tables[0].columns[0].source, original_source);
     }
+}
+
+#[test]
+fn explicit_boolean_integer_flags_keep_their_reading_and_original_storage() {
+    let mut given = schema();
+    given.tables[0].columns[0].dtype = Some("bool".into());
+    let read = held::read(given, &BTreeMap::new(), true).unwrap();
+    let source = read.by_the_source();
+    assert_eq!(source.tables[0].columns[0].dtype, Dtype::Bool);
+    assert_eq!(source.tables[0].columns[0].received, ColumnType::Int64);
+    assert!(held::type_matches("bool", Dtype::Int));
+    assert!(!held::type_matches("bool", Dtype::Float));
+    assert!(!held::type_matches("bool", Dtype::String));
+    let saved = read.hold(&read.description);
+    assert_eq!(
+        saved.tables[0].columns[0].source.as_ref().unwrap().dtype,
+        Dtype::Int
+    );
+    assert_eq!(saved.tables[0].columns[0].dtype.as_deref(), Some("bool"));
 }

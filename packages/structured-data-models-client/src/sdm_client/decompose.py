@@ -41,9 +41,8 @@ from sdm_client.wire.dtypes import _decimal_dtype
 if TYPE_CHECKING:
     pass
 
-#: More parts than this and the fan-out is the cost of the call, not a detail
-#: of it. A caller who means it can raise it; nobody discovers it by accident.
-MOST_PARTS = 200
+#: Forecasts need one model call per step. Callers may lower the PQL limit.
+MOST_PARTS = 10_000
 
 RANKING = 'ranking'
 FORECAST = 'forecast'
@@ -176,6 +175,8 @@ def said_as_parts_are(
         details.pop(name, None)
     if candidates is not None and isinstance(details.get('candidate'), int):
         details['candidate'] = candidates[details['candidate']]
+    if candidates is not None and isinstance(details.get('candidates'), list):
+        details['candidates'] = [candidates[at] for at in details['candidates']]
     return error
 
 

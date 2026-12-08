@@ -27,13 +27,14 @@ import java.time.LocalTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Base64;
-import java.util.IdentityHashMap;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.function.Function;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.ipc.ArrowReader;
@@ -75,7 +76,13 @@ public final class HostProviders {
     }
     Map<String, Object> choice = new LinkedHashMap<>();
     choice.put("provider", "host");
-    choice.put("capabilities", capabilities(declared));
+    Map<String, Object> wire = capabilities(declared);
+    // Preserve the built-in kit's engine capability selection. Custom sources declare
+    // the same typed operations through their public capabilities.
+    if (source instanceof KitRun kit) {
+      wire.putAll(kit.coresCapabilities());
+    }
+    choice.put("capabilities", wire);
     return new Providers.Chosen(choice, new Adapter(source));
   }
 
@@ -99,6 +106,9 @@ public final class HostProviders {
     }
   }
 
+  /** The core's own requests, which only the built-in SQL kit answers. */
+  private static final Set<String> CORES_REQUESTS = Set.of("path_totals");
+
   /** The run loop's provider over a source: each fetch read into a request and asked of it. */
   static final class Adapter implements Host.Provider {
     private final Source source;
@@ -115,8 +125,12 @@ public final class HostProviders {
       Map<String, Object> plan = (Map<String, Object>) step.get("plan");
       Optional<Schema> expected = expected((Map<String, Object>) plan.get("expect"));
       Map<String, Object> wire = (Map<String, Object>) step.get("request");
-      DataRequest request = Requests.read(wire, id -> keySet(keys, id));
       try {
+        // Keep the built-in kit's direct wire path without converting through public request types.
+        if (source instanceof KitRun kit && namesTheCores(wire)) {
+          return kit.answerWire(wire, keys, allocator);
+        }
+        DataRequest request = Requests.read(wire, id -> keySet(keys, id));
         return source.answer(request, expected, allocator);
       } catch (NativeError refused) {
         // The core's own error, raised by the source: its refusal by name.
@@ -128,6 +142,30 @@ public final class HostProviders {
     @Override
     public Map<String, Object> failure(Exception failure) {
       return HostProviders.failure(source.failure(failure));
+    }
+
+    /**
+     * Whether a request uses an optimized relation or path form handled by the built-in kit's
+     * wire fast path and the public typed adapter.
+     */
+    @SuppressWarnings("unchecked")
+    private static boolean namesTheCores(Object wire) {
+      // An immutable set refuses to be asked for null: a nested map names no request.
+      if (wire instanceof Map<?, ?> map
+          && map.get("request") instanceof String kind
+          && CORES_REQUESTS.contains(kind)) {
+        return true;
+      }
+      if (wire instanceof Map<?, ?> map) {
+        if (map.containsKey("group") || map.containsKey("mask") || map.containsKey("derived_time")) {
+          return true;
+        }
+        return map.values().stream().anyMatch(Adapter::namesTheCores);
+      }
+      if (wire instanceof List<?> list) {
+        return list.stream().anyMatch(Adapter::namesTheCores);
+      }
+      return false;
     }
 
     private static ArrowReader keySet(Map<Integer, ArrowReader> keys, int id) {
@@ -173,6 +211,9 @@ public final class HostProviders {
             .orElse(null));
     optional.put(
         "fallback_text_order", declared.fallbackTextOrder().map(HostProviders::named).orElse(null));
+    optional.put("grouped_relations", declared.groupedRelations());
+    optional.put("derived_times", declared.derivedTimes());
+    optional.put("join_paths", declared.joinPaths());
     optional.put("derived_relations", declared.derivedRelations());
     optional.put("sample_rows", declared.sampleByRowCount());
     optional.put("neighbor_lookback", declared.neighborLookback());
@@ -251,6 +292,9 @@ public final class HostProviders {
           new Capabilities.SemanticModel(
               (String) view.get("name"), Boolean.TRUE.equals(view.get("trust_expressions"))));
     }
+    builder.groupedRelations(Boolean.TRUE.equals(wire.get("grouped_relations")));
+    builder.derivedTimes(Boolean.TRUE.equals(wire.get("derived_times")));
+    builder.joinPaths(Boolean.TRUE.equals(wire.get("join_paths")));
     builder.derivedRelations(Boolean.TRUE.equals(wire.get("derived_relations")));
     builder.sampleByRowCount(Boolean.TRUE.equals(wire.get("sample_rows")));
     builder.sampleByKeyType(Boolean.TRUE.equals(wire.get("samples_by_key_dtype")));
@@ -343,23 +387,30 @@ public final class HostProviders {
   public static final class Requests {
     private Requests() {}
 
-    /** The request {@code wire} is, each key set it names the reader {@code keys} gives by id. */
+    /**
+     * The request {@code wire} is, each key set it names read from the reader {@code given} gives
+     * by id.
+     */
     @SuppressWarnings("unchecked")
-    public static DataRequest read(Map<String, Object> wire, Function<Integer, ArrowReader> keys) {
+    public static DataRequest read(Map<String, Object> wire, Function<Integer, ArrowReader> given) {
+      // Each attachment read once, every key set naming it reading the same rows.
+      Map<Integer, ArrowReader> held = new HashMap<>();
+      Function<Integer, ArrowReader> keys =
+          id -> held.computeIfAbsent(id, at -> ArrowData.rereadable(given.apply(at)));
       String kind = (String) wire.get("request");
       return switch (kind) {
         case "describe" -> new DataRequest.Describe(
-            relations((List<Object>) wire.get("tables")),
+            relations((List<Object>) wire.get("tables"), keys),
             member(DataRequest.DescribePart.class, (String) wire.get("part")));
         case "scan" -> new DataRequest.Scan(
-            relation(wire.get("table")),
+            relation(wire.get("table"), keys),
             strings(wire.get("columns")),
             filters(wire.get("filters"), keys),
             optionalLong(wire.get("limit")));
         case "preview" -> new DataRequest.Preview(
-            relation(wire.get("table")), strings(wire.get("columns")), longValue(wire.get("limit")));
+            relation(wire.get("table"), keys), strings(wire.get("columns")), longValue(wire.get("limit")));
         case "count_rows" -> new DataRequest.CountRows(
-            relation(wire.get("table")), filters(wire.get("filters"), keys));
+            relation(wire.get("table"), keys), filters(wire.get("filters"), keys));
         case "key_counts" -> {
           List<DataRequest.TableKey> list = new ArrayList<>();
           int position = 0;
@@ -367,7 +418,7 @@ public final class HostProviders {
             Map<String, Object> key = (Map<String, Object>) item;
             list.add(
                 new DataRequest.TableKey(
-                    relation(key.get("table")),
+                    relation(key.get("table"), keys),
                     strings(key.get("columns")),
                     key.get("label") == null ? position : longValue(key.get("label")),
                     Boolean.TRUE.equals(key.get("unique"))));
@@ -381,16 +432,16 @@ public final class HostProviders {
             Map<String, Object> column = (Map<String, Object>) item;
             list.add(
                 new DataRequest.TableColumn(
-                    relation(column.get("table")), (String) column.get("column")));
+                    relation(column.get("table"), keys), (String) column.get("column")));
           }
           yield new DataRequest.TimeBounds(list);
         }
         case "column_ranges" -> new DataRequest.ColumnRanges(
-            relation(wire.get("table")), strings(wire.get("columns")));
+            relation(wire.get("table"), keys), strings(wire.get("columns")));
         case "repeated_key" -> new DataRequest.RepeatedKey(
-            relation(wire.get("table")), strings(wire.get("key")));
+            relation(wire.get("table"), keys), strings(wire.get("key")));
         case "sample_entities" -> new DataRequest.SampleEntities(
-            relation(wire.get("table")),
+            relation(wire.get("table"), keys),
             strings(wire.get("key")),
             longValue(wire.get("n")),
             Values.read((Map<String, Object>) wire.get("seed")),
@@ -399,7 +450,7 @@ public final class HostProviders {
             optionalLong(wire.get("rows")),
             Optional.ofNullable((String) wire.get("key_dtype")));
         case "neighbors" -> new DataRequest.Neighbors(
-            relation(wire.get("table")),
+            relation(wire.get("table"), keys),
             strings(wire.get("key")),
             strings(wire.get("columns")),
             keySet(wire.get("seeds"), keys),
@@ -407,10 +458,22 @@ public final class HostProviders {
             Optional.ofNullable(wire.get("per_seed")).map(Requests::limit),
             order(wire.get("order")));
         case "lookup" -> new DataRequest.Lookup(
-            relation(wire.get("table")),
+            relation(wire.get("table"), keys),
             strings(wire.get("key")),
             strings(wire.get("columns")),
             keySet(wire.get("seeds"), keys));
+        case "path_totals" -> {
+          var path = (Map<String,Object>) wire.get("path");
+          var total = (Map<String,Object>) wire.get("total");
+          var hops = new ArrayList<DataRequest.PathHop>();
+          for (Object item : (List<?>) path.get("hops")) {
+            var hop = (Map<String,Object>) item;
+            hops.add(new DataRequest.PathHop(relation(hop.get("table"), keys), (String) hop.get("key"), (String) hop.get("column")));
+          }
+          yield new DataRequest.PathTotals(new DataRequest.PathRead(keySet(path.get("seeds"), keys), hops,
+              longValue(path.get("climb")), relation(path.get("table"), keys), (String) path.get("key"), window((Map<String,Object>) path.get("window"))),
+              new DataRequest.PathTotal(member(DataRequest.PathAggregation.class, (String) total.get("aggregation")), Optional.ofNullable((String) total.get("column"))));
+        }
         default -> throw Messages.internal("the core sent a data request this host does not know");
       };
     }
@@ -426,26 +489,26 @@ public final class HostProviders {
       Map<String, Object> wire = new LinkedHashMap<>();
       wire.put("request", request.name());
       if (request instanceof DataRequest.Describe r) {
-        wire.put("tables", r.tables().stream().map(Requests::write).toList());
+        wire.put("tables", r.tables().stream().map(t -> write(t, sets)).toList());
         wire.put("part", named(r.part()));
       } else if (request instanceof DataRequest.Scan r) {
-        wire.put("table", write(r.table()));
+        wire.put("table", write(r.table(), sets));
         wire.put("columns", r.columns());
         wire.put("filters", writeFilters(r.filters(), sets));
         wire.put("limit", r.limit().isPresent() ? r.limit().getAsLong() : null);
       } else if (request instanceof DataRequest.Preview r) {
-        wire.put("table", write(r.table()));
+        wire.put("table", write(r.table(), sets));
         wire.put("columns", r.columns());
         wire.put("limit", r.limit());
       } else if (request instanceof DataRequest.CountRows r) {
-        wire.put("table", write(r.table()));
+        wire.put("table", write(r.table(), sets));
         wire.put("filters", writeFilters(r.filters(), sets));
       } else if (request instanceof DataRequest.KeyCounts r) {
         List<Object> list = new ArrayList<>();
         for (int at = 0; at < r.keys().size(); at++) {
           DataRequest.TableKey key = r.keys().get(at);
           Map<String, Object> written = new LinkedHashMap<>();
-          written.put("table", write(key.table()));
+          written.put("table", write(key.table(), sets));
           written.put("columns", key.columns());
           // A key's label is its position unless the request names another.
           if (key.label() != at) {
@@ -461,19 +524,19 @@ public final class HostProviders {
         List<Object> list = new ArrayList<>();
         for (DataRequest.TableColumn column : r.columns()) {
           Map<String, Object> written = new LinkedHashMap<>();
-          written.put("table", write(column.table()));
+          written.put("table", write(column.table(), sets));
           written.put("column", column.column());
           list.add(written);
         }
         wire.put("columns", list);
       } else if (request instanceof DataRequest.ColumnRanges r) {
-        wire.put("table", write(r.table()));
+        wire.put("table", write(r.table(), sets));
         wire.put("columns", r.columns());
       } else if (request instanceof DataRequest.RepeatedKey r) {
-        wire.put("table", write(r.table()));
+        wire.put("table", write(r.table(), sets));
         wire.put("key", r.key());
       } else if (request instanceof DataRequest.SampleEntities r) {
-        wire.put("table", write(r.table()));
+        wire.put("table", write(r.table(), sets));
         wire.put("key", r.key());
         wire.put("n", r.n());
         wire.put("seed", Values.write(r.seed()));
@@ -482,7 +545,7 @@ public final class HostProviders {
         r.keyDtype().ifPresent(dtype -> wire.put("key_dtype", dtype));
         r.rows().ifPresent(rows -> wire.put("rows", rows));
       } else if (request instanceof DataRequest.Neighbors r) {
-        wire.put("table", write(r.table()));
+        wire.put("table", write(r.table(), sets));
         wire.put("key", r.key());
         wire.put("columns", r.columns());
         wire.put("seeds", sets.write(r.seeds()));
@@ -491,10 +554,20 @@ public final class HostProviders {
         wire.put(
             "order", r.order().isEmpty() ? null : r.order().stream().map(Requests::write).toList());
       } else if (request instanceof DataRequest.Lookup r) {
-        wire.put("table", write(r.table()));
+        wire.put("table", write(r.table(), sets));
         wire.put("key", r.key());
         wire.put("columns", r.columns());
         wire.put("seeds", sets.write(r.seeds()));
+      } else if (request instanceof DataRequest.PathTotals r) {
+        var path = r.path();
+        var p = new LinkedHashMap<String,Object>();
+        p.put("seeds", sets.write(path.seeds()));
+        p.put("hops", path.hops().stream().map(h -> Map.of("table", write(h.table(), sets), "key", h.key(), "column", h.column())).toList());
+        p.put("climb", path.climb()); p.put("table", write(path.table(), sets)); p.put("key", path.key()); p.put("window", write(path.window()));
+        wire.put("path", p);
+        var total = new LinkedHashMap<String,Object>();
+        total.put("aggregation", named(r.total().aggregation())); total.put("column", r.total().column().orElse(null));
+        wire.put("total", total);
       }
       return wire;
     }
@@ -502,18 +575,19 @@ public final class HostProviders {
     /** The key sets a written request names, each by the id it is given in order, once each. */
     private static final class KeySets {
       private final Map<Integer, ArrowReader> given;
-      private final Map<ArrowReader, Integer> ids = new IdentityHashMap<>();
+      // A key set equals another of the same columns and rows, the same attachment read twice.
+      private final Map<KeySet, Integer> ids = new HashMap<>();
 
       KeySets(Map<Integer, ArrowReader> given) {
         this.given = given;
       }
 
       Map<String, Object> write(KeySet keys) {
-        Integer at = ids.get(keys.reader());
+        Integer at = ids.get(keys);
         if (at == null) {
           at = ids.size() + 1;
-          ids.put(keys.reader(), at);
-          given.put(at, keys.reader());
+          ids.put(keys, at);
+          given.put(at, keys.openReader());
         }
         Map<String, Object> wire = new LinkedHashMap<>();
         wire.put("attachment", (long) at);
@@ -525,7 +599,7 @@ public final class HostProviders {
     // --- read ------------------------------------------------------------------------------
 
     @SuppressWarnings("unchecked")
-    private static Relation relation(Object wire) {
+    private static Relation relation(Object wire, Function<Integer, ArrowReader> keys) {
       Map<String, Object> relation = (Map<String, Object>) wire;
       List<DataRequest.RelationColumn> columns = new ArrayList<>();
       if (relation.get("columns") instanceof List<?> given) {
@@ -542,14 +616,43 @@ public final class HostProviders {
           strings(relation.get("source")),
           columns,
           Optional.ofNullable((String) relation.get("filter")),
-          Boolean.TRUE.equals(relation.get("found")));
+          Boolean.TRUE.equals(relation.get("found")),
+          Optional.ofNullable(relation.get("group")).map(g -> grouped((Map<String,Object>) g, keys)),
+          Optional.ofNullable(relation.get("mask")).map(m -> {
+            Map<String,Object> mask = (Map<String,Object>) m;
+            return new DataRequest.Masked((String) mask.get("column"), strings(mask.get("columns")),
+                filter((Map<String,Object>) mask.get("filter"), keys));
+          }),
+          Optional.ofNullable(relation.get("derived_time")).map(d -> derivedTime((Map<String,Object>) d, keys)));
     }
 
-    private static List<Relation> relations(List<Object> wire) {
+    @SuppressWarnings("unchecked")
+    private static DataRequest.Grouped grouped(Map<String,Object> wire, Function<Integer,ArrowReader> keys) {
+      var sides = new ArrayList<DataRequest.GroupedSide>();
+      for (Object item : (List<?>) wire.get("sides")) {
+        var side = (Map<String,Object>) item;
+        sides.add(new DataRequest.GroupedSide(relation(side.get("table"), keys), strings(side.get("columns")), Boolean.TRUE.equals(side.get("members"))));
+      }
+      return new DataRequest.Grouped(strings(wire.get("columns")), sides, optionalLong(wire.get("cutoff")),
+          Optional.ofNullable((Map<String,Object>) wire.get("stored")).map(Values::read),
+          Boolean.TRUE.equals(wire.get("binary_order")), Boolean.TRUE.equals(wire.get("floats")));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static DataRequest.DerivedTimeColumn derivedTime(Map<String,Object> wire, Function<Integer,ArrowReader> keys) {
+      var steps = new ArrayList<DataRequest.DerivedTimeStep>();
+      for (Object item : (List<?>) wire.getOrDefault("steps", List.of())) {
+        var step = (Map<String,Object>) item;
+        steps.add(new DataRequest.DerivedTimeStep((String) step.get("link"), relation(step.get("table"), keys), (String) step.get("key")));
+      }
+      return new DataRequest.DerivedTimeColumn((String) wire.get("column"), steps, (String) wire.get("read"), member(DataRequest.TimeReading.class, (String) wire.get("reading")));
+    }
+
+    private static List<Relation> relations(List<Object> wire, Function<Integer, ArrowReader> keys) {
       List<Relation> list = new ArrayList<>();
       if (wire != null) {
         for (Object item : wire) {
-          list.add(relation(item));
+          list.add(relation(item, keys));
         }
       }
       return list;
@@ -605,7 +708,7 @@ public final class HostProviders {
         case "all_of" -> new DataRequest.AllOf(filters(filter.get("filters"), keys));
         case "has_rows" -> new DataRequest.HasRows(
             (String) filter.get("column"),
-            relation(filter.get("table")),
+            relation(filter.get("table"), keys),
             (String) filter.get("key"),
             filters(filter.get("filters"), keys),
             longValue(filter.get("at_least")));
@@ -689,7 +792,7 @@ public final class HostProviders {
 
     // --- write -----------------------------------------------------------------------------
 
-    private static Map<String, Object> write(Relation relation) {
+    private static Map<String, Object> write(Relation relation, KeySets sets) {
       Map<String, Object> wire = new LinkedHashMap<>();
       wire.put("source", relation.parts());
       if (!relation.columns().isEmpty()) {
@@ -707,6 +810,28 @@ public final class HostProviders {
       if (relation.found()) {
         wire.put("found", true);
       }
+      relation.group().ifPresent(g -> {
+        var group = new LinkedHashMap<String,Object>();
+        group.put("columns", g.columns());
+        group.put("sides", g.sides().stream().map(side -> {
+          var out = new LinkedHashMap<String,Object>();
+          out.put("table", write(side.table(), sets)); out.put("columns", side.columns());
+          if (side.members()) out.put("members", true);
+          return out;
+        }).toList());
+        g.cutoff().ifPresent(c -> group.put("cutoff", c));
+        g.stored().ifPresent(v -> group.put("stored", Values.write(v)));
+        if (g.binaryOrder()) group.put("binary_order", true);
+        if (g.floats()) group.put("floats", true);
+        wire.put("group", group);
+      });
+      relation.mask().ifPresent(m -> wire.put("mask", Map.of("column", m.column(), "columns", m.columns(), "filter", writeFilter(m.filter(), sets))));
+      relation.derivedTime().ifPresent(d -> {
+        var time = new LinkedHashMap<String,Object>();
+        time.put("column", d.column()); time.put("read", d.read()); time.put("reading", named(d.reading()));
+        if (!d.steps().isEmpty()) time.put("steps", d.steps().stream().map(t -> Map.of("link", t.link(), "table", write(t.table(), sets), "key", t.key())).toList());
+        wire.put("derived_time", time);
+      });
       return wire;
     }
 
@@ -753,7 +878,7 @@ public final class HostProviders {
       } else if (filter instanceof DataRequest.HasRows f) {
         wire.put("filter", "has_rows");
         wire.put("column", f.column());
-        wire.put("table", write(f.table()));
+        wire.put("table", write(f.table(), sets));
         wire.put("key", f.key());
         wire.put("filters", writeFilters(f.filters(), sets));
         wire.put("at_least", f.atLeast());

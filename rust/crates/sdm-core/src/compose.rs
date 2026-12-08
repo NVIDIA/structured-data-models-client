@@ -28,6 +28,7 @@ use sdm_contract::data::{
 };
 use sdm_contract::view::{ViewTextAnswer, ViewTextAsk};
 use sdm_contract::{CoreError, Detail, Scalar, Sentence};
+use sdm_engine::time::text::Reader;
 
 /// What a binding starts its runs with.
 #[derive(Clone)]
@@ -55,6 +56,9 @@ impl Default for CompositionRoot {
 pub struct DataAccess {
     layer: Arc<dyn DataLayer>,
     capabilities: ProviderCapabilities,
+    /// The run's reader of text times, for the in-memory fallback to read
+    /// a time the source holds as text as every other read of it does.
+    text_reader: Option<Reader>,
 }
 
 impl CompositionRoot {
@@ -73,11 +77,29 @@ impl CompositionRoot {
         Ok(DataAccess {
             layer: Arc::clone(&self.data),
             capabilities: provider.capabilities.clone(),
+            text_reader: None,
         })
     }
 }
 
 impl DataAccess {
+    /// The source's meaning of an accepted negative neighbor bound.
+    pub(crate) fn negative_neighbors_unbounded(&self) -> bool {
+        self.layer.negative_neighbors_unbounded(&self.capabilities)
+    }
+
+    /// The run's data access reading text times by the run's `reader`
+    /// (`describe::text_reader`), as its own reads of them do.
+    pub fn reading_text_by(mut self, reader: Reader) -> DataAccess {
+        self.text_reader = Some(reader);
+        self
+    }
+
+    /// The run's reader of text times, where the operation gave one.
+    pub fn text_reader(&self) -> Option<Reader> {
+        self.text_reader
+    }
+
     /// Whether the run's provider must be asked its namespace before any
     /// table ([`ProviderCapabilities::namespace_first`]), until the source
     /// says it ([`DataAccess::settled`]).
@@ -227,6 +249,15 @@ impl DataAccess {
     /// request; a request the provider declared is never the fallback's.
     pub fn route(&self, request: &DataRequest) -> Result<Route, CoreError> {
         request.check()?;
+        // The core's grouped and masked relations only of a provider that
+        // reads them: never a host's source, which would read the table.
+        if !self.capabilities.grouped_relations
+            && request.relations().iter().any(|(_, r)| r.is_the_cores())
+        {
+            return Err(crate::run::internal(
+                "a grouped or masked relation was asked of a provider that reads none",
+            ));
+        }
         // A derived relation only of a provider declaring it reads one,
         // whichever way the request is answered (contract v28).
         for (field, relation) in request.relations() {

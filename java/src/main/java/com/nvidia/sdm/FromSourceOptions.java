@@ -31,10 +31,13 @@ public final class FromSourceOptions {
   private final Map<String, String> tables;
   private final Map<String, List<String>> primaryKeys;
   private final Map<String, String> timeColumns;
+  private final Map<String, Map<String, String>> timestampFormats;
   private final List<Relationship> relationships;
   private final boolean checkKeys;
 
   private FromSourceOptions(Builder builder) {
+    this.timestampFormats = new LinkedHashMap<>();
+    builder.timestampFormats.forEach((table, formats) -> timestampFormats.put(table, Map.copyOf(formats)));
     this.tables = new LinkedHashMap<>(builder.tables);
     this.primaryKeys = new LinkedHashMap<>(builder.primaryKeys);
     this.timeColumns = new LinkedHashMap<>(builder.timeColumns);
@@ -66,6 +69,7 @@ public final class FromSourceOptions {
     Map<String, Object> times = new LinkedHashMap<>();
     timeColumns.forEach((table, column) -> times.put(table, given(column)));
     Map<String, Object> spec = new LinkedHashMap<>();
+    if (!timestampFormats.isEmpty()) spec.put("timestamp_formats", timestampFormats);
     spec.put("tables", named);
     spec.put("primary_keys", keys);
     spec.put("time_columns", times);
@@ -82,6 +86,15 @@ public final class FromSourceOptions {
     return given;
   }
 
+  Schema applyFormats(Schema schema) {
+    for (var table : timestampFormats.entrySet()) {
+      for (var column : table.getValue().entrySet()) {
+        schema = schema.withTimestampFormat(table.getKey(), column.getKey(), column.getValue());
+      }
+    }
+    return schema;
+  }
+
   boolean checkKeys() {
     return checkKeys;
   }
@@ -91,6 +104,7 @@ public final class FromSourceOptions {
     private final Map<String, String> tables = new LinkedHashMap<>();
     private final Map<String, List<String>> primaryKeys = new LinkedHashMap<>();
     private final Map<String, String> timeColumns = new LinkedHashMap<>();
+    private final Map<String, Map<String, String>> timestampFormats = new LinkedHashMap<>();
     private List<Relationship> relationships;
     private boolean checkKeys = true;
 
@@ -116,6 +130,13 @@ public final class FromSourceOptions {
     /** Declares {@code table}'s time column. */
     public Builder timeColumn(String table, String column) {
       timeColumns.put(Objects.requireNonNull(table, "table"), Objects.requireNonNull(column, "column"));
+      return this;
+    }
+
+    /** Reads a time column with the specified date pattern or Unix epoch unit. */
+    public Builder timestampFormat(String table, String column, String format) {
+      timestampFormats.computeIfAbsent(Objects.requireNonNull(table), ignored -> new LinkedHashMap<>())
+          .put(Objects.requireNonNull(column), Objects.requireNonNull(format));
       return this;
     }
 

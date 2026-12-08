@@ -44,6 +44,7 @@ pub fn facts() -> HostFacts {
             strftime_pads_year: false,
         },
         date_literal_range: None,
+        memory: None,
     }
 }
 
@@ -130,6 +131,8 @@ pub fn messages() -> Vec<ControlMessage> {
             edit: AttachmentId(3),
         })),
         start(Operation::Materialize(Materialize {
+            candidate_prediction: None,
+            context_indices: None,
             provider: host(),
             schema: AttachmentId(1),
             query: AttachmentId(2),
@@ -413,6 +416,7 @@ pub fn messages() -> Vec<ControlMessage> {
                         end_row: 1,
                         end_col: 17,
                     }),
+                    remedy: None,
                 }],
                 query: None,
             }),
@@ -500,6 +504,9 @@ pub fn host() -> ProviderChoice {
         samples_by_key_dtype: false,
         reads_nan_as_missing: false,
         derived_relations: false,
+        grouped_relations: false,
+        derived_times: false,
+        join_paths: false,
         neighbor_lookback: false,
         keys_optional: false,
         key_enforcement: false,

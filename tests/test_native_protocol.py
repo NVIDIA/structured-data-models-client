@@ -172,11 +172,17 @@ def test_relation_sources_are_explicit_parts_and_derived_fields_are_optional() -
     assert relation['type'] == 'object'
     assert relation['required'] == ['source']
     assert relation['additionalProperties'] is False
+    # `group` and `mask` are the core's own relations of a column's values
+    # (`per-value-entities.md`), and `derived_time` its derived time,
+    # optional like the derived fields.
     assert set(relation['properties']) == {
         'source',
         'columns',
         'filter',
         'found',
+        'group',
+        'mask',
+        'derived_time',
     }
     assert relation['properties']['source'] == {
         'type': 'array',

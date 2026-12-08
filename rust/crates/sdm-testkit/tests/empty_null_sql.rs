@@ -108,11 +108,12 @@ fn ran(seen: &Observed, stage: &str) -> Vec<String> {
 }
 
 /// Nulls and empty facts leave every windowed read whole: the label window's
-/// two cast bounds, and the neighbors' cast bound, nulls-last newest-first
-/// order and per-seed cap; an all-null feature is still read by the lookup.
+/// two UTC-normalized bounds, and the neighbors' UTC-normalized bound,
+/// nulls-last newest-first order and per-seed cap; an all-null feature is
+/// still read by the lookup.
 #[test]
 fn null_and_empty_reads_keep_their_window_order_and_projection() {
-    let cast = r#"CAST(t."ts" AS TIMESTAMP)"#;
+    let cast = r#"CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(t."ts" AS TIMESTAMP_NS) END"#;
     let mut checked = 0;
     for (case, seen) in observed() {
         if seen.answer.outcome().0 != "success" {

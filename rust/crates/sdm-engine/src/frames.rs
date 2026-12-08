@@ -24,10 +24,11 @@ use sdm_contract::data::{BATCH_COLUMN, MATCHES_COLUMN};
 use sdm_contract::{CoreError, Detail, Scalar, Sentence};
 
 use crate::frame_identity::IdentityColumn;
-use crate::graph::{Edge, Graph, NativeGraph};
+use crate::graph::{Graph, NativeGraph};
 use crate::keys::{self, Key};
 use crate::random::Mt19937;
 use crate::time::Instant;
+use sdm_contract::graph::GraphLink;
 
 const NANOS_PER_SECOND: i64 = 1_000_000_000;
 
@@ -102,6 +103,7 @@ struct Table {
     rows: RecordBatch,
     valid: Vec<usize>,
     index: BTreeMap<Key, usize>,
+    missing_time: BTreeSet<Key>,
     /// Original instants in nanoseconds; cuts use their floor seconds.
     time: Option<Vec<Option<i64>>>,
     bounds: Option<(Option<i64>, Option<i64>)>,
@@ -110,7 +112,7 @@ struct Table {
 }
 
 struct Adjacency {
-    edge: Edge,
+    edge: GraphLink,
     reversed: bool,
     groups: Vec<Vec<usize>>,
 }
@@ -202,7 +204,7 @@ pub struct WalkedTable {
 }
 
 pub struct WalkedLink {
-    pub edge: Edge,
+    pub edge: GraphLink,
     pub pairs: Vec<(usize, usize)>,
 }
 
@@ -223,7 +225,7 @@ pub struct TemporalWindow {
 /// One directed relationship's selection rule at each hop.
 #[derive(Debug, Clone)]
 pub struct FrameHop {
-    pub edge: Edge,
+    pub edge: GraphLink,
     pub reversed: bool,
     pub steps: Vec<FrameNeighbor>,
 }
@@ -257,6 +259,16 @@ impl Snapshot {
             .map_err(|_| invalid("unknown column"))?
             .data_type()
             .clone())
+    }
+
+    /// Shared column storage before invalid rows are removed from sampling.
+    pub fn column(&self, table: &str, column: &str) -> Result<ArrayRef, CoreError> {
+        let rows = &self
+            .tables
+            .get(table)
+            .ok_or_else(|| invalid("unknown table"))?
+            .rows;
+        named(rows, column).cloned()
     }
 
     pub fn new(graph: &Graph, input: BTreeMap<String, RecordBatch>) -> Result<Self, CoreError> {
@@ -311,7 +323,7 @@ impl Snapshot {
             || graph
                 .edges
                 .iter()
-                .any(|edge| !names.contains(&edge.src) || !names.contains(&edge.dst))
+                .any(|edge| !names.contains(&edge.child) || !names.contains(&edge.parent))
         {
             return Err(invalid(
                 "frame graph has duplicate tables or unresolved relationships",
@@ -395,6 +407,7 @@ impl Snapshot {
             let mut null_keys = 0;
             let mut duplicate_keys = 0;
             let mut null_times = 0;
+            let mut missing_time = BTreeSet::new();
             let mut has_time = |row: usize| {
                 if time.as_ref().is_some_and(|values| values[row].is_none()) {
                     null_times += 1;
@@ -424,6 +437,7 @@ impl Snapshot {
                         duplicate_keys += 1;
                         None
                     } else if !has_time(row) {
+                        missing_time.insert(key);
                         None
                     } else {
                         index.insert(key, row);
@@ -438,6 +452,23 @@ impl Snapshot {
                     "a frame has no valid primary-key rows",
                 )
                 .with_field("table", Detail::text(&table.name))
+                .with_field(
+                    "input_rows",
+                    Detail::Scalar(Scalar::UInt64(rows.num_rows() as u64)),
+                )
+                .with_field("output_rows", Detail::Scalar(Scalar::UInt64(0)))
+                .with_field(
+                    "null_primary_key_rows",
+                    Detail::Scalar(Scalar::UInt64(null_keys as u64)),
+                )
+                .with_field(
+                    "duplicate_primary_key_rows",
+                    Detail::Scalar(Scalar::UInt64(duplicate_keys as u64)),
+                )
+                .with_field(
+                    "null_time_rows",
+                    Detail::Scalar(Scalar::UInt64(null_times as u64)),
+                )
                 .with_field(
                     "requirements",
                     Detail::text(if time.is_some() {
@@ -464,6 +495,7 @@ impl Snapshot {
                     rows,
                     valid,
                     index,
+                    missing_time,
                     time,
                     bounds,
                     key_encoding,
@@ -482,11 +514,11 @@ impl Snapshot {
         }
         let mut adjacency = Vec::new();
         for edge in &graph.edges {
-            let src = &tables[&edge.src];
-            let dst = &tables[&edge.dst];
+            let src = &tables[&edge.child];
+            let dst = &tables[&edge.parent];
             let keys = encoded_keys(
-                named(&src.rows, &edge.fkey)?,
-                src.strings.get(&edge.fkey).copied(),
+                named(&src.rows, edge.column()?)?,
+                src.strings.get(edge.column()?).copied(),
             )?;
             let mut forward = vec![Vec::new(); dst.rows.num_rows()];
             let mut reverse = vec![Vec::new(); src.rows.num_rows()];
@@ -643,6 +675,27 @@ impl Snapshot {
             .ok_or_else(|| invalid("an untimed frame was bounded in time"))
     }
 
+    /// Every admitted row of `table`, every column: what a table of a
+    /// column's values is grouped from, and what a snapshot of the graph
+    /// that table is added to is prepared from again.
+    pub fn admitted(&self, table: &str) -> Result<RecordBatch, CoreError> {
+        let table = self
+            .tables
+            .get(table)
+            .ok_or_else(|| invalid("unknown frame table"))?;
+        let columns: Vec<String> = table
+            .rows
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
+        let rows = take(&table.rows, &table.valid, &columns)?;
+        // The admitted rows keep their columns' own nullability.
+        RecordBatch::try_new(table.rows.schema(), rows.columns().to_vec())
+            .map_err(|_| invalid("admitted frame rows do not keep their schema"))
+    }
+
     /// Entity sampling uses the sanitized primary-key map, before RS-1.
     pub fn entities(
         &self,
@@ -705,7 +758,7 @@ impl Snapshot {
     /// example ownership. No stream is read and no neighborhood is resampled.
     pub fn selected_link_pairs(
         &self,
-        edge: &Edge,
+        edge: &GraphLink,
         source_rows: &[usize],
         source_batch: &[usize],
         target_rows: &[usize],
@@ -718,11 +771,11 @@ impl Snapshot {
         }
         let source = self
             .tables
-            .get(&edge.src)
+            .get(&edge.child)
             .ok_or_else(|| invalid("selected relationship source is absent"))?;
         let target = self
             .tables
-            .get(&edge.dst)
+            .get(&edge.parent)
             .ok_or_else(|| invalid("selected relationship target is absent"))?;
         if source_rows
             .iter()
@@ -746,10 +799,10 @@ impl Snapshot {
                 "selected relationship repeats a source position within one example",
             ));
         }
-        let selected = take(&source.rows, source_rows, std::slice::from_ref(&edge.fkey))?;
+        let selected = take(&source.rows, source_rows, edge.child_columns.as_slice())?;
         let keys = encoded_keys(
-            named(&selected, &edge.fkey)?,
-            source.strings.get(&edge.fkey).copied(),
+            named(&selected, edge.column()?)?,
+            source.strings.get(edge.column()?).copied(),
         )?;
         Ok(source_rows
             .iter()
@@ -818,6 +871,23 @@ impl Snapshot {
         table: &str,
         columns: &[(&ArrayRef, Option<StringEncoding>)],
     ) -> Result<Vec<usize>, CoreError> {
+        let mut missing = crate::keys::MissingEntities::default();
+        let rows = self.resolve_rows(table, columns, |column, at, time| {
+            missing.record(column, at, time);
+            Ok(())
+        })?;
+        match missing.error(table, "indices", || self.dropped_summary()) {
+            Some(error) => Err(error),
+            None => Ok(rows),
+        }
+    }
+
+    fn resolve_rows(
+        &self,
+        table: &str,
+        columns: &[(&ArrayRef, Option<StringEncoding>)],
+        mut absent: impl FnMut(&ArrayRef, usize, bool) -> Result<(), CoreError>,
+    ) -> Result<Vec<usize>, CoreError> {
         let named_table = self
             .tables
             .get(table)
@@ -830,30 +900,49 @@ impl Snapshot {
                 .then_some(StringEncoding::Utf8)
             });
             let wanted = encoded_keys(column, encoding)?;
-            found.extend(wanted.iter().map(|key| {
-                key.as_ref()
+            for (at, key) in wanted.iter().enumerate() {
+                let row = key
+                    .as_ref()
                     .and_then(|key| named_table.index.get(key))
-                    .copied()
-            }));
+                    .copied();
+                if let Some(row) = row {
+                    found.push(row);
+                } else {
+                    absent(
+                        column,
+                        at,
+                        key.as_ref()
+                            .is_some_and(|k| named_table.missing_time.contains(k)),
+                    )?;
+                }
+            }
         }
-        let missing = found.iter().filter(|row| row.is_none()).count();
-        if missing > 0 {
-            return Err(CoreError::new(
-                Sentence::FrameTaskReferences,
-                "task entity references are unresolved after graph sanitization",
-            )
-            .with_field("table", Detail::text(table))
-            .with_field("rows", Detail::Scalar(Scalar::UInt64(missing as u64)))
-            .with_field(
-                "detail",
-                Detail::text(
-                    self.dropped_summary()
-                        .map(|summary| format!(" {summary}"))
-                        .unwrap_or_default(),
-                ),
-            ));
+        Ok(found)
+    }
+
+    pub fn requested_rows(
+        &self,
+        table: &str,
+        keys: &ArrayRef,
+        mut absent: impl FnMut(usize, bool) -> Result<(), CoreError>,
+    ) -> Result<Vec<usize>, CoreError> {
+        self.resolve_rows(table, &[(keys, None)], |_, at, time| absent(at, time))
+    }
+
+    /// Resolve task IDs while the caller still holds their original, pre-cast
+    /// identities. A batch with missing rows cannot be used for scoring.
+    pub fn lookup_requested(
+        &self,
+        table: &str,
+        keys: &ArrayRef,
+        columns: &[String],
+        absent: impl FnMut(usize, bool) -> Result<(), CoreError>,
+    ) -> Result<Option<RecordBatch>, CoreError> {
+        let rows = self.requested_rows(table, keys, absent)?;
+        if rows.len() != keys.len() {
+            return Ok(None);
         }
-        Ok(found.into_iter().flatten().collect())
+        self.lookup_rows(table, &rows, columns).map(Some)
     }
 
     /// The existing materializer's example lookup shape, without a provider.
@@ -864,7 +953,16 @@ impl Snapshot {
         columns: &[String],
     ) -> Result<RecordBatch, CoreError> {
         let rows = self.entity_rows(table, keys)?;
-        let selected = take(&self.tables[table].rows, &rows, columns)?;
+        self.lookup_rows(table, &rows, columns)
+    }
+
+    fn lookup_rows(
+        &self,
+        table: &str,
+        rows: &[usize],
+        columns: &[String],
+    ) -> Result<RecordBatch, CoreError> {
+        let selected = take(&self.tables[table].rows, rows, columns)?;
         let mut fields = selected
             .schema()
             .fields()
@@ -888,7 +986,7 @@ impl Snapshot {
     /// order and a native mapper keyed by (example, original source row).
     pub fn temporal_rows(
         &self,
-        edge: &Edge,
+        edge: &GraphLink,
         keys: &ArrayRef,
         windows: &[TemporalWindow],
         columns: &[String],
@@ -901,19 +999,19 @@ impl Snapshot {
             .iter()
             .find(|adjacency| !adjacency.reversed && adjacency.edge == *edge)
             .ok_or_else(|| invalid("frame label read names an absent relationship"))?;
-        let source = &self.tables[&edge.src];
+        let source = &self.tables[&edge.child];
         let time = source
             .time
             .as_ref()
             .ok_or_else(|| invalid("frame label read requires a temporal source"))?;
         let entity = self
             .tables
-            .get(&edge.dst)
+            .get(&edge.parent)
             .ok_or_else(|| invalid("frame label entity is absent"))?;
-        let entities = self.entity_rows_encoded(&edge.dst, &[(keys, entity.key_encoding)])?;
+        let entities = self.entity_rows_encoded(&edge.parent, &[(keys, entity.key_encoding)])?;
         let mut selected = Vec::new();
         let mut seen = BTreeSet::new();
-        if edge.src == edge.dst {
+        if edge.child == edge.parent {
             // The native mapper starts with all entity seeds, even for a
             // self relationship, before appending reached temporal nodes.
             for (batch, &row) in entities.iter().enumerate() {
@@ -933,15 +1031,188 @@ impl Snapshot {
             });
             let end = begin + group[begin..].partition_point(|&row| second(row) <= window.upper);
             for &row in &group[begin..end] {
-                if edge.src != edge.dst || seen.insert((batch, row)) {
+                if edge.child != edge.parent || seen.insert((batch, row)) {
                     selected.push((batch, row));
                 }
             }
         }
         let source_rows = selected.iter().map(|&(_, row)| row).collect::<Vec<_>>();
         Ok(WalkedTable {
-            name: edge.src.clone(),
+            name: edge.child.clone(),
             rows: take(&source.rows, &source_rows, columns)?,
+            batch: selected.iter().map(|&(batch, _)| batch).collect(),
+            source_rows,
+        })
+    }
+
+    /// The rows of `table` keyed by each of `keys`, `columns` of them, each
+    /// with the position of its key: one step down a route walked from the
+    /// entity's side, which reads the parent a child's foreign key names.
+    /// A key naming no row, and a null, reach nothing.
+    pub fn keyed_rows(
+        &self,
+        table: &str,
+        keys: &ArrayRef,
+        columns: &[String],
+    ) -> Result<WalkedTable, CoreError> {
+        let held = self
+            .tables
+            .get(table)
+            .ok_or_else(|| invalid("frame keyed read names an absent table"))?;
+        let wanted = encoded_keys(keys, held.key_encoding)?;
+        let selected: Vec<(usize, usize)> = wanted
+            .iter()
+            .enumerate()
+            .filter_map(|(batch, key)| {
+                key.as_ref()
+                    .and_then(|key| held.index.get(key))
+                    .map(|&row| (batch, row))
+            })
+            .collect();
+        let source_rows = selected.iter().map(|&(_, row)| row).collect::<Vec<_>>();
+        Ok(WalkedTable {
+            name: table.to_owned(),
+            rows: take(&held.rows, &source_rows, columns)?,
+            batch: selected.iter().map(|&(batch, _)| batch).collect(),
+            source_rows,
+        })
+    }
+
+    /// The rows of `table` keyed by each of `keys` whose time falls in
+    /// that key's window, `columns` of them, each with the position of its
+    /// key: the aggregated table read by its own key, where a route leaves
+    /// it down a link pointing at it (through a bridge table). A key
+    /// naming no row, a null, and a row with no time reach nothing.
+    pub fn temporal_keyed_rows(
+        &self,
+        table: &str,
+        keys: &ArrayRef,
+        windows: &[TemporalWindow],
+        columns: &[String],
+    ) -> Result<WalkedTable, CoreError> {
+        if windows.len() != keys.len() {
+            return Err(invalid("frame label windows do not align with entity keys"));
+        }
+        let held = self
+            .tables
+            .get(table)
+            .ok_or_else(|| invalid("frame keyed read names an absent table"))?;
+        let time = held
+            .time
+            .as_ref()
+            .ok_or_else(|| invalid("frame label read requires a temporal source"))?;
+        let wanted = encoded_keys(keys, held.key_encoding)?;
+        let mut selected = Vec::new();
+        for (batch, (key, window)) in wanted.iter().zip(windows).enumerate() {
+            let Some(&row) = key.as_ref().and_then(|key| held.index.get(key)) else {
+                continue;
+            };
+            let Some(at) = time[row] else {
+                continue;
+            };
+            let second = i128::from(at.div_euclid(NANOS_PER_SECOND));
+            if window.lower.is_none_or(|lower| second > lower) && second <= window.upper {
+                selected.push((batch, row));
+            }
+        }
+        let source_rows = selected.iter().map(|&(_, row)| row).collect::<Vec<_>>();
+        Ok(WalkedTable {
+            name: table.to_owned(),
+            rows: take(&held.rows, &source_rows, columns)?,
+            batch: selected.iter().map(|&(batch, _)| batch).collect(),
+            source_rows,
+        })
+    }
+
+    /// How many of `table`'s admitted rows there are, and how many of them
+    /// hold a value of `column`: a key column's coverage, as a source's
+    /// key count gives it.
+    pub fn non_null(&self, table: &str, column: &str) -> Result<(usize, usize), CoreError> {
+        let held = self
+            .tables
+            .get(table)
+            .ok_or_else(|| invalid("unknown frame table"))?;
+        let values = named(&held.rows, column)?;
+        let present = held
+            .valid
+            .iter()
+            .filter(|&&row| values.is_valid(row))
+            .count();
+        Ok((held.valid.len(), present))
+    }
+
+    /// One step along a chain of links, with no window and no time: every
+    /// row of `edge.child` whose foreign key names a row of `edge.parent` keyed
+    /// by one of `keys`, each with the position of its key. A key that
+    /// names no row reaches nothing.
+    pub fn linked_rows(
+        &self,
+        edge: &GraphLink,
+        keys: &ArrayRef,
+        columns: &[String],
+    ) -> Result<WalkedTable, CoreError> {
+        let adjacency = self
+            .adjacency
+            .iter()
+            .find(|adjacency| !adjacency.reversed && adjacency.edge == *edge)
+            .ok_or_else(|| invalid("frame link read names an absent relationship"))?;
+        let source = &self.tables[&edge.child];
+        let parent = self
+            .tables
+            .get(&edge.parent)
+            .ok_or_else(|| invalid("frame link parent is absent"))?;
+        let wanted = encoded_keys(keys, parent.key_encoding)?;
+        let mut selected = Vec::new();
+        for (batch, key) in wanted.iter().enumerate() {
+            let Some(&row) = key.as_ref().and_then(|key| parent.index.get(key)) else {
+                continue;
+            };
+            selected.extend(adjacency.groups[row].iter().map(|&child| (batch, child)));
+        }
+        let source_rows = selected.iter().map(|&(_, row)| row).collect::<Vec<_>>();
+        Ok(WalkedTable {
+            name: edge.child.clone(),
+            rows: take(&source.rows, &source_rows, columns)?,
+            batch: selected.iter().map(|&(batch, _)| batch).collect(),
+            source_rows,
+        })
+    }
+
+    /// One step up a link, with no window and no time: for each of `keys`,
+    /// a key of `edge.child`, the row of `edge.parent` its foreign key names,
+    /// with the position of its key. A key naming no row, a null foreign
+    /// key, and one naming no row of `edge.parent` reach nothing.
+    pub fn parent_rows(
+        &self,
+        edge: &GraphLink,
+        keys: &ArrayRef,
+        columns: &[String],
+    ) -> Result<WalkedTable, CoreError> {
+        let adjacency = self
+            .adjacency
+            .iter()
+            .find(|adjacency| adjacency.reversed && adjacency.edge == *edge)
+            .ok_or_else(|| invalid("frame link read names an absent relationship"))?;
+        let child = self
+            .tables
+            .get(&edge.child)
+            .ok_or_else(|| invalid("frame link child is absent"))?;
+        let parent = self
+            .tables
+            .get(&edge.parent)
+            .ok_or_else(|| invalid("frame link parent is absent"))?;
+        let wanted = encoded_keys(keys, child.key_encoding)?;
+        let mut selected = Vec::new();
+        for (batch, key) in wanted.iter().enumerate() {
+            let Some(&row) = key.as_ref().and_then(|key| child.index.get(key)) else {
+                continue;
+            };
+            selected.extend(adjacency.groups[row].iter().map(|&up| (batch, up)));
+        }
+        let source_rows = selected.iter().map(|&(_, row)| row).collect::<Vec<_>>();
+        Ok(WalkedTable {
+            name: edge.parent.clone(),
+            rows: take(&parent.rows, &source_rows, columns)?,
             batch: selected.iter().map(|&(batch, _)| batch).collect(),
             source_rows,
         })
@@ -1026,9 +1297,9 @@ impl Snapshot {
                 return Err(invalid("frame hop repeats a directed relationship"));
             }
             let target = if hop.reversed {
-                &hop.edge.dst
+                &hop.edge.parent
             } else {
-                &hop.edge.src
+                &hop.edge.child
             };
             for step in &hop.steps {
                 if let FrameNeighbor::Window(window) = step
@@ -1072,9 +1343,9 @@ impl Snapshot {
                     continue;
                 }
                 let (from, to) = if adj.reversed {
-                    (&adj.edge.src, &adj.edge.dst)
+                    (&adj.edge.child, &adj.edge.parent)
                 } else {
-                    (&adj.edge.dst, &adj.edge.src)
+                    (&adj.edge.parent, &adj.edge.child)
                 };
                 let (begin, end) = slices[from];
                 for at in begin..end {
@@ -1105,18 +1376,16 @@ impl Snapshot {
                         }
                         FrameNeighbor::Count(count) => {
                             if let Some(times) = &self.tables[to].time {
-                                let anchor = anchors[batch].div_euclid(NANOS_PER_SECOND);
+                                let anchor = anchors[batch];
                                 let end = group.partition_point(|&row| {
                                     times[row].is_some_and(|time| {
-                                        time.div_euclid(NANOS_PER_SECOND) <= anchor
+                                        time.div_euclid(NANOS_PER_SECOND)
+                                            <= anchor.div_euclid(NANOS_PER_SECOND)
                                     })
                                 });
-                                let begin = if count < 0 {
-                                    0
-                                } else {
-                                    end.saturating_sub(count as usize)
-                                };
-                                (begin..end).collect()
+                                latest_eligible(end, count, |position| {
+                                    times[group[position]].is_some_and(|time| time <= anchor)
+                                })
                             } else if count < 0 {
                                 (0..group.len()).collect()
                             } else {
@@ -1178,5 +1447,36 @@ impl Snapshot {
             tables: output,
             links,
         })
+    }
+}
+
+fn latest_eligible(end: usize, count: i64, mut eligible: impl FnMut(usize) -> bool) -> Vec<usize> {
+    let limit = if count < 0 {
+        usize::MAX
+    } else {
+        count as usize
+    };
+    let mut selected: Vec<usize> = (0..end)
+        .rev()
+        .filter(|&position| eligible(position))
+        .take(limit)
+        .collect();
+    selected.reverse();
+    selected
+}
+
+#[cfg(test)]
+mod performance_tests {
+    use super::latest_eligible;
+
+    #[test]
+    fn bounded_neighbors_stop_after_the_requested_eligible_rows() {
+        let mut inspected = 0;
+        let selected = latest_eligible(1_000_000, 2, |position| {
+            inspected += 1;
+            position % 2 == 0
+        });
+        assert_eq!(selected, [999_996, 999_998]);
+        assert_eq!(inspected, 4);
     }
 }

@@ -9,12 +9,13 @@ use arrow_array::{
 };
 use arrow_buffer::{OffsetBuffer, ScalarBuffer};
 use arrow_schema::Field as ArrowField;
+use sdm_contract::question::Question;
 
 /// Only label inputs: no model options, request state, neighbors or scoring rows.
 pub(crate) struct Inputs {
     pub frames: Option<frames::FrameGraph>,
     pub description: SourceDescription,
-    pub query: String,
+    pub query: Question,
     pub pending: Option<sdm_contract::ops::HeldSchema>,
     pub types: sdm_schema::assemble::HostTypes,
     pub facts: HostFacts,
@@ -44,7 +45,9 @@ pub(crate) fn source(
         crate::attached::take_json(&mut attachments, request.schema)?;
     let call: sdm_contract::labels::LabelsCall =
         crate::attached::take_json(&mut attachments, request.input)?;
-    let access = root.data_access(&request.provider)?;
+    let access = root
+        .data_access(&request.provider)?
+        .reading_text_by(crate::describe::text_reader(&facts)?);
     Ok(crate::run::Run::with_data(
         access,
         move |asker| async move {
@@ -125,7 +128,7 @@ pub(crate) async fn extract(
         .checked_mul(options.max_iterations)
         .and_then(|v| usize::try_from(v).ok())
         .ok_or_else(|| invalid_option("size", "size times max_iterations exceeds this platform"))?;
-    let frames = inputs.frames.clone();
+    let mut frames = inputs.frames.clone();
     let mut memo = Memo {
         asker,
         memo: SamplerMemo {
@@ -141,10 +144,47 @@ pub(crate) async fn extract(
         sdm_schema::assemble::mark_keys(&mut inputs.description);
     }
     kept_checks(&inputs.description)?;
-    if frames.is_none() {
-        refuse_composite_keys(&inputs.description)?;
+    super::date_keys::validate(asker, &inputs.description, frames.as_ref()).await?;
+    super::composite::warn_unlinked(asker, &inputs.description, frames.as_ref()).await?;
+    super::relationships::validate(asker, &inputs.description, frames.as_ref()).await?;
+    // Each target window's clock, the time of the table it counts
+    // (`window-clock.md`).
+    if let Some(timed) = super::clock::timed(
+        &inputs.description,
+        &inputs.query,
+        &inputs.facts,
+        &*inputs.zones,
+    )? {
+        match &frames {
+            None => inputs.description = timed,
+            Some(graph) => {
+                let times = Times::for_frames(crate::describe::text_reader(&inputs.facts)?);
+                let (graph, description) = graph.timed(asker, &times, &timed)?;
+                frames = Some(graph);
+                inputs.description = description;
+            }
+        }
     }
-    let graph = match &frames {
+    // Each key of several columns folded into one hidden column, which
+    // every read of a source folds alike (`composite-keys.md`). A frame
+    // graph's description was folded as the graph was prepared.
+    if frames.is_none() {
+        super::derived::validate_paths(asker, &inputs.description).await?;
+        let folded = sdm_schema::fold::operational(&inputs.description);
+        asker.fold(crate::folding::Folds::new(
+            &folded.folds,
+            &folded.description,
+        ));
+        inputs.description = folded.description;
+    }
+    let derived_times = if frames.is_none() {
+        let (operational, derived) = super::derived::operational(asker, &inputs.description)?;
+        inputs.description = operational;
+        derived
+    } else {
+        Vec::new()
+    };
+    let mut graph = match &frames {
         Some(frame) => frame.graph(),
         None => Graph::new(&inputs.description)?,
     };
@@ -153,7 +193,7 @@ pub(crate) async fn extract(
         model: None,
         capabilities: Default::default(),
     });
-    let schema = query_schema(&inputs.description);
+    let schema = sdm_schema::graph::from_description(&inputs.description)?;
     let validation = crate::pql::resolve(
         &inputs.query,
         &schema,
@@ -167,7 +207,7 @@ pub(crate) async fn extract(
     let validated = validation
         .query
         .as_ref()
-        .ok_or_else(|| unresolved(&inputs.query, &validation.diagnostics))?;
+        .ok_or_else(|| unresolved(&inputs.query.text, &validation.diagnostics))?;
     if validation.ranking.is_some() {
         return Err(not_yet("ranking_labels"));
     }
@@ -180,7 +220,20 @@ pub(crate) async fn extract(
         target_query.problem_type = None;
         target_query.num_forecasts = 1;
     }
-    let asked = asked(&target_query)?;
+    let mut plan = validation
+        .plan
+        .clone()
+        .ok_or_else(|| internal("an accepted query has no plan"))?;
+    let value_tables = values::tables(&plan.tables, validated.value_entity.as_ref());
+    let pushdown = frames.is_none() && asker.capabilities()?.grouped_relations;
+    let grouped = values::add(&mut graph, &value_tables, pushdown)?;
+    let mut asked = asked(&target_query, &plan)?;
+    for warning in std::mem::take(&mut plan.link_warnings) {
+        asker.warn(warning);
+    }
+    let shared_warnings =
+        super::routes::choose(asker, frames.as_ref(), &graph, &mut asked, &mut plan).await?;
+    super::lookups::validate(asker, inputs.frames.as_ref(), &graph, &plan).await?;
     let entity = graph
         .table(&asked.entity_table)
         .ok_or_else(|| internal("labels entity absent"))?;
@@ -189,8 +242,6 @@ pub(crate) async fn extract(
         .as_deref()
         .filter(|key| *key == asked.entity_column)
         .ok_or_else(|| not_yet("entity_key"))?;
-    let key_type = column_type(&graph, frames.as_ref(), &entity.name, key)?;
-    let output_type = target_type(&asked, &graph, frames.as_ref())?;
     let seed = match inputs.seed {
         Some(seed) => seed,
         None if inputs.unseeded => {
@@ -216,13 +267,79 @@ pub(crate) async fn extract(
             "entity anchors require a time column",
         ));
     }
+    let composite = if validation.composite_parts.is_empty() {
+        None
+    } else {
+        super::composite::validate(asker, entity, frames.as_ref(), &validation.composite_parts)
+            .await?;
+        Some(super::identity::composite_type(
+            entity,
+            frames.as_ref(),
+            &validation.composite_parts,
+        )?)
+    };
     if size == 0 {
+        let key_type = match value_tables
+            .iter()
+            .find(|table| table.name == entity.name)
+            .and_then(|table| table.columns.last())
+        {
+            Some(column) => {
+                match column_type(&graph, frames.as_ref(), &column.table, &column.column)? {
+                    DataType::List(field) | DataType::LargeList(field) => field.data_type().clone(),
+                    dtype => dtype,
+                }
+            }
+            None => column_type(&graph, frames.as_ref(), &entity.name, key)?,
+        };
+        let output_type = target_type(&asked, &plan, &graph, frames.as_ref())?;
         return result(
-            arrow_array::new_empty_array(&key_type),
+            arrow_array::new_empty_array(&composite.as_ref().map_or(key_type, |t| t.to_arrow())),
             vec![],
             arrow_array::new_empty_array(&output_type),
         );
     }
+    let mut times = Times::new(
+        crate::describe::text_reader(&inputs.facts)?,
+        if frames.is_some() {
+            Some(TextTimes::ValueByValue)
+        } else {
+            asker.capabilities()?.text_times
+        },
+        &memo.memo,
+    );
+    times.frames = frames.clone();
+    times.text_utc |= frames.is_some();
+    super::derived::register(asker, &graph, &times, &derived_times)?;
+    super::derived::warn_unread(asker, &graph, frames.is_none()).await?;
+    // The link the entity names, read through its member filter.
+    if let Some(named) = &validated.link
+        && let Some(masked) =
+            super::values::mask_link(asker, frames.as_ref(), &graph, &times, named, false).await?
+    {
+        frames = Some(masked);
+        times.frames = frames.clone();
+    }
+    if !value_tables.is_empty() {
+        let built = values::build(
+            asker,
+            frames.as_ref(),
+            &graph,
+            &times,
+            &value_tables,
+            &grouped,
+        )
+        .await?;
+        if built.frames.is_some() {
+            frames.clone_from(&built.frames);
+            times.frames = frames.clone();
+        }
+        for table in &built.built {
+            table.warn(asker, &graph);
+        }
+    }
+    let key_type = column_type(&graph, frames.as_ref(), &entity.name, key)?;
+    let output_type = target_type(&asked, &plan, &graph, frames.as_ref())?;
     if frames.is_none() {
         sampling_capabilities(asker)?;
         if asker.capabilities()?.sample_rows {
@@ -236,21 +353,10 @@ pub(crate) async fn extract(
             .await?;
         }
     }
-    let mut times = Times::new(
-        crate::describe::text_reader(&inputs.facts)?,
-        if frames.is_some() {
-            Some(TextTimes::ValueByValue)
-        } else {
-            asker.capabilities()?.text_times
-        },
-        &memo.memo,
-    );
-    times.frames = frames.clone();
-    times.text_utc |= frames.is_some();
     let mut windows = Vec::new();
     asked.target.windowed(&mut windows);
-    let target_fetches = fetches(&graph, &asked.entity_table, &windows)?;
-    let all_fetches = fetches(&graph, &asked.entity_table, &asked.every_windowed())?;
+    let target_fetches = fetches(&graph, &asked.entity_table, &windows, &plan)?;
+    let all_fetches = fetches(&graph, &asked.entity_table, &asked.every_windowed(), &plan)?;
     let bounded: Vec<&Table> = if target_fetches.is_empty() {
         graph
             .tables
@@ -326,6 +432,10 @@ pub(crate) async fn extract(
     for shape in &asked.choosing {
         shape.entity_columns(&mut columns);
     }
+    // The columns of other tables the target and the entity filter read on
+    // the entity's row, each read along its reference's path for the rows
+    // drawn, from the entity's column the path starts from.
+    let entity_reads = super::extensions(&graph, &plan, &mut columns)?;
     let columns = entity.ordered(&columns);
     let explicit = if validation.steps.is_some() {
         selected_ids
@@ -380,6 +490,7 @@ pub(crate) async fn extract(
             )?,
         )?
     };
+    let sampled = super::extended(asker, &times, &entity_reads, sampled).await?;
     if sampled.num_rows() == 0 {
         return Err(invalid_option("query", "no eligible entity exists"));
     }
@@ -389,6 +500,19 @@ pub(crate) async fn extract(
         .filter(|i| keys[*i].is_some() && seen.insert(keys[*i].clone()))
         .collect();
     let entity_key = take(named(&sampled, key)?, &kept)?;
+    // A key folded from one column (`date-keys.md`) is given back as that
+    // column's own values.
+    let shown_key = if let Some(dtype) = &composite {
+        sdm_request::temporal_ids::tuple_column(&entity_key, dtype)?
+    } else {
+        match crate::folding::folded_from(key, entity.columns.iter().map(|c| c.name.as_str())) {
+            Some(column) => {
+                let held = column_type(&graph, frames.as_ref(), &entity.name, &column)?;
+                crate::folding::unfolded_column(&entity_key, &held)?
+            }
+            None => entity_key.clone(),
+        }
+    };
     let entity_time = entity
         .time_column
         .as_ref()
@@ -452,8 +576,23 @@ pub(crate) async fn extract(
     }
     examples.index.truncate(trials);
     examples.anchors.truncate(trials);
+    super::target_integrity::validate(
+        asker,
+        &times,
+        &inputs.description,
+        &graph,
+        &asked.target,
+        &examples.anchors,
+        &mut super::target_integrity::Checked::default(),
+    )
+    .await?;
     let entity_rows: Vec<usize> = examples.index.iter().map(|i| kept[*i]).collect();
+    let nested_unreached = NestedUnreached::default();
     let labelling = Labelling {
+        graph: &graph,
+        plan: &plan,
+        nested_unreached: Some(&nested_unreached),
+        nested_unreached_reserved: 0,
         asker,
         times: &times,
         sampled: &sampled,
@@ -461,7 +600,11 @@ pub(crate) async fn extract(
         entity_key: &entity_key,
         examples: &examples,
     };
-    let fetched = labelling.read(&all_fetches).await?;
+    let fetched = labelling
+        .read(&all_fetches, &asked.every_windowed())
+        .await?;
+    let unreached = super::routes::unreached(&fetched, &examples, &entity_key)?;
+    super::routes::warn_shared(asker, shared_warnings, &nested_unreached, &unreached);
     let labelled = label_examples(
         &asked,
         &labelling,
@@ -476,7 +619,7 @@ pub(crate) async fn extract(
     let key_positions: Vec<usize> = positions.iter().map(|i| examples.index[*i]).collect();
     let target = target_array(labelled.labels.truncated(positions.len()), &output_type)?;
     result(
-        take(&entity_key, &key_positions)?,
+        take(&shown_key, &key_positions)?,
         positions.iter().map(|i| examples.anchors[*i]).collect(),
         target,
     )
@@ -537,6 +680,7 @@ fn column_type(
 
 fn target_type(
     asked: &Asked,
+    plan: &Plan,
     graph: &Graph,
     frames: Option<&frames::FrameGraph>,
 ) -> Result<DataType, CoreError> {
@@ -551,15 +695,17 @@ fn target_type(
         }
         Shape::Condition { .. } | Shape::Both { .. } | Shape::Not(_) => DataType::Boolean,
         Shape::Column(column) => {
-            let dtype = column_type(graph, frames, &asked.entity_table, column)?;
+            // A static target read along a reference is the column of the
+            // table it reaches ([`super::held_by`]).
+            let (table, column) = super::held_by(plan, &asked.entity_table, column)?;
+            let dtype = column_type(graph, frames, &table, &column)?;
             // Ask the actual target conversion about an empty column. This also
             // refuses unsupported target storage without sampling any rows.
-            let target =
-                labels::Target::Column(static_column(&arrow_array::new_empty_array(&dtype), &[])?);
+            let array = arrow_array::new_empty_array(&dtype);
             let labelled = if asked.task == Task::Multiclass {
-                labels::label_classes(&target)?
+                class_column(&array, &[])?
             } else {
-                labels::label(&target)?
+                labels::label(&labels::Target::Column(static_column(&array, &[])?))?
             };
             target_array(PreparedLabels::Scalar(labelled.labels), &DataType::Null)?
                 .data_type()
@@ -572,6 +718,7 @@ fn target_type(
 fn target_array(labels: PreparedLabels, dtype: &DataType) -> Result<ArrayRef, CoreError> {
     let array: ArrayRef = match labels {
         PreparedLabels::Scalar(labels::Labels::Float(v)) => Arc::new(Float32Array::from(v)),
+        PreparedLabels::Scalar(labels::Labels::Float64(v)) => Arc::new(Float64Array::from(v)),
         PreparedLabels::Scalar(labels::Labels::Int(v)) => Arc::new(Int64Array::from(v)),
         PreparedLabels::Scalar(labels::Labels::Bool(v)) => Arc::new(BooleanArray::from(v)),
         PreparedLabels::Scalar(labels::Labels::Text(v)) => Arc::new(StringArray::from(v)),

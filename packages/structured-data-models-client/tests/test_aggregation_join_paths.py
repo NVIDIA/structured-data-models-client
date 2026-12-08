@@ -10,10 +10,12 @@ last. The refusal said "there is no foreign key from bureau to application" at a
 moment when there was exactly one, and reversing the declaration order swapped
 which child worked: same tables, same rows, same query.
 
-A table two hops away cannot be aggregated either, and that one is a real limit
-rather than a defect: an aggregation joins on a single key and the language has
-no form for a path. But the refusal was the same "there is no foreign key"
-sentence, which sends the caller to add a key that already exists one hop away.
+A table two hops away was refused with the same "there is no foreign key"
+sentence, which sent the caller to add a key that already exists one hop away.
+It is now aggregated along a route of child-to-parent links, chosen by fewest
+links, then coverage, then plain link names, then link names in order. Parallel
+links between the same tables require a query choice; unrelated routes retain
+their automatic choice and warning.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ import warnings
 
 import pandas as pd
 import pytest
+from generated_sources import own_clock
 
 from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
 from sdm_client.errors import StructuredDataError
@@ -88,7 +91,8 @@ def build(tables, links) -> Schema:
 
 
 def materialize(query: str, tables, links):
-    return PredictiveQuery(query, build(tables, links)).materialize(
+    built = build(tables, links)
+    return PredictiveQuery(query, built, **own_clock(query, built)).materialize(
         indices=[1, 2], model=KumoRelational()
     )
 
@@ -123,9 +127,7 @@ def test_three_children_all_work(child):
     assert request.predict_rows == 2
 
 
-def test_two_keys_from_one_table_are_still_ambiguous():
-    """The check this must not lose: a table holding two foreign keys into the
-    same parent has no unique join, and guessing would change the question."""
+def test_two_keys_from_one_table_require_a_choice():
     users = pd.DataFrame(
         {'user_id': range(120), 'seg': [i % 3 for i in range(120)]}
     )
@@ -149,21 +151,13 @@ def test_two_keys_from_one_table_are_still_ambiguous():
             primary_keys={'users': 'user_id', 'messages': 'm_id'},
             time_columns={'messages': 'when'},
         )
-    with pytest.raises(StructuredDataError) as raised:
-        PredictiveQuery(
-            'PREDICT SUM(messages.amt, 0, 30, days) FOR EACH users.user_id',
-            schema,
-        ).materialize(indices=[1, 2], model=KumoRelational())
-    message = str(raised.value)
-    assert 'is not unique' in message, message
-    assert 'messages.sender_id' in message
-    assert 'messages.recipient_id' in message
+    assert_each_key_can_be_selected(schema)
 
 
 def test_two_keys_in_separate_groups_are_both_seen():
     """They arrive as two column groups, one per relationship, so the keys
     have to be accumulated across groups: taking the last group's answer sees
-    one key and calls the join unique when it is not."""
+    one key and silently hides the other choice."""
     users = pd.DataFrame(
         {'user_id': range(120), 'seg': [i % 3 for i in range(120)]}
     )
@@ -188,14 +182,36 @@ def test_two_keys_in_separate_groups_are_both_seen():
             time_columns={'messages': 'when'},
         )
     assert len(schema.relationships) == 2
-    with pytest.raises(StructuredDataError) as raised:
-        PredictiveQuery(
-            'PREDICT SUM(messages.amt, 0, 30, days) FOR EACH users.user_id',
-            schema,
-        ).materialize(indices=[1, 2], model=KumoRelational())
-    assert 'is not unique' in str(raised.value)
-    assert 'messages.sender_id' in str(raised.value)
-    assert 'messages.recipient_id' in str(raised.value)
+    assert_each_key_can_be_selected(schema)
+
+
+def assert_each_key_can_be_selected(schema: Schema) -> None:
+    text = 'PREDICT SUM(messages.amt, 0, 30, days) FOR EACH users.user_id'
+    with pytest.raises(StructuredDataError) as caught:
+        PredictiveQuery(text, schema).materialize(
+            indices=[1, 2], model=KumoRelational()
+        )
+    for column in ('sender_id', 'recipient_id'):
+        assert f"via=['messages.{column}']" in str(caught.value)
+        query = PredictiveQuery(text, schema, via=[f'messages.{column}'])
+        labels = (
+            query.labels(120, anchor_time=DAYS[0]).set_index('ENTITY').TARGET
+        )
+        # At the first day, messages 1 through 30 are in the answer window.
+        expected = dict.fromkeys(range(120), 0.0)
+        expected.update(
+            {
+                i if column == 'sender_id' else i * 7 % 120: float(i)
+                for i in range(1, 31)
+            }
+        )
+        assert labels.to_dict() == expected
+        assert (
+            query.materialize(
+                indices=[1, 2], model=KumoRelational()
+            ).predict_rows
+            == 2
+        )
 
 
 def test_one_key_from_one_table_is_not_ambiguous():
@@ -233,24 +249,21 @@ def test_each_single_hop_of_a_chain_works():
     )
 
 
-def test_two_hops_are_refused_by_naming_the_route():
-    """An aggregation joins on one key, so this cannot be expressed. Saying
-    "there is no foreign key from C to A" was false and sent the caller to add
-    one that already exists a hop away."""
-    with pytest.raises(StructuredDataError) as raised:
+def test_two_hops_are_aggregated_along_the_route():
+    """Refused through 2.0 as "an aggregation joins on one key"; the one
+    route C -> B -> A is now followed."""
+    assert (
         materialize(
             'PREDICT SUM(C.c_amt, 0, 30, days) FOR EACH A.a_id',
             ['A', 'B', 'C'],
             CHAIN,
-        )
-    message = str(raised.value)
-    assert 'C reaches A through C -> B -> A' in message
-    assert 'there is no foreign key' not in message.lower()
-    assert 'Aggregate C for each B instead' in message
+        ).predict_rows
+        == 2
+    )
 
 
-def test_the_remedy_the_refusal_names_actually_works():
-    """The one thing that makes naming the route worth doing."""
+def test_one_hop_from_the_route_still_works():
+    """Aggregating C for each B, the remedy 2.0 named, keeps working."""
     assert (
         materialize(
             'PREDICT SUM(C.c_amt, 0, 30, days) FOR EACH B.b_id',
@@ -283,38 +296,69 @@ def test_a_table_with_no_route_keeps_the_original_message():
             'PREDICT SUM(Z.z_amt, 0, 30, days) FOR EACH A.a_id', schema
         ).materialize(indices=[1, 2], model=KumoRelational())
     message = str(raised.value)
-    assert 'There is no foreign key from table Z to table A' in message
+    assert "No configured relationship path connects 'Z' and 'A'." in message
     assert 'reaches' not in message
 
 
 # --- a route that cannot be travelled is not offered ------------------------
 
 
-def test_aggregating_a_parent_for_each_child_keeps_the_plain_message():
-    """`A -> B` is the reverse of `B -> A`. An undirected walk finds it and
-    advises aggregating A for each B, which is the query that was just
-    refused."""
-    A = frames()['A'].assign(a_when=DAYS[:200])
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore')
+def down_labels(query: str, tables: dict[str, pd.DataFrame], links) -> tuple:
+    """The context labels of `query`, and its warnings."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
         schema = Schema.from_data(
-            {'A': A, 'B': frames()['B']},
-            relationships=[ONE],
-            primary_keys={'A': 'a_id', 'B': 'b_id'},
-            time_columns={'A': 'a_when', 'B': 'b_when'},
+            tables,
+            relationships=links,
+            primary_keys={k: v for k, v in KEYS.items() if k in tables},
+            time_columns={
+                'A': 'a_when',
+                **{k: v for k, v in TIMES.items() if k in tables},
+            },
         )
-    with pytest.raises(StructuredDataError) as raised:
-        PredictiveQuery(
-            'PREDICT SUM(A.a_val, 0, 30, days) FOR EACH B.b_id', schema
+        request = PredictiveQuery(
+            query, schema, **own_clock(query, schema)
         ).materialize(indices=[1, 2], model=KumoRelational())
-    message = str(raised.value)
-    assert 'reaches' not in message
-    assert 'There is no foreign key from table A to table B' in message
+    table = request.payloads[0]['context']['instance_table']
+    rows = pd.DataFrame(table['rows'], columns=table['columns'])
+    return rows, [str(w.message) for w in caught]
 
 
-def test_two_children_of_one_parent_are_not_routed_through_it():
-    """`C -> A <- D` joins each child to the parent and to nothing else, so
-    `C reaches D through C -> A -> D` is a join that does not exist."""
+def test_aggregating_a_parent_for_each_child_reads_its_one_parent_row():
+    """`SUM(A.a_val) FOR EACH B.b_id`, B a child of A: each B row's label is
+    its own A row's value where that row's time falls in the window, 0
+    otherwise; the route goes down a link, so it is said
+    (`routes-in-any-direction.md`)."""
+    A = frames()['A'].assign(a_when=DAYS[:200])
+    rows, said = down_labels(
+        'PREDICT SUM(A.a_val, 0, 30, days) FOR EACH B.b_id',
+        {'A': A, 'B': frames()['B']},
+        [ONE],
+    )
+    assert [text for text in said if 'ROUTE_CHOSEN' in text], said
+    B = frames()['B'].set_index('b_id')
+    parents = A.set_index('a_id')
+    assert len(rows)
+    for entity, anchor, label in zip(
+        rows['__kumo_entity_ref_0'],
+        rows['__kumo_anchor_time'],
+        rows['TARGET'],
+        strict=True,
+    ):
+        at = pd.Timestamp(anchor)
+        at = at.tz_localize(None) if at.tzinfo else at
+        parent = parents.loc[B.loc[int(entity), 'a_id']]
+        inside = at < parent['a_when'] <= at + pd.Timedelta(days=30)
+        assert float(label) == (float(parent['a_val']) if inside else 0.0), (
+            entity,
+            at,
+        )
+
+
+def test_two_children_of_one_parent_meet_at_it():
+    """`B -> A <- D`: no route goes only upward from B to D, so each D row
+    counts the B rows of its A row, and a warning names A as the shared
+    parent."""
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         schema = Schema.from_data(
@@ -323,71 +367,63 @@ def test_two_children_of_one_parent_are_not_routed_through_it():
             primary_keys={'A': 'a_id', 'B': 'b_id', 'D': 'd_id'},
             time_columns={'B': 'b_when', 'D': 'd_when'},
         )
-    with pytest.raises(StructuredDataError) as raised:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
         PredictiveQuery(
             'PREDICT SUM(B.b_amt, 0, 30, days) FOR EACH D.d_id', schema
         ).materialize(indices=[1, 2], model=KumoRelational())
-    message = str(raised.value)
-    assert 'reaches' not in message
-    assert 'There is no foreign key from table B to table D' in message
+    said = [str(w.message) for w in caught]
+    routes = [text for text in said if text.startswith('[ROUTE_CHOSEN]')]
+    assert len(routes) == 1, said
+    assert "shared parent table 'A'" in routes[0], routes[0]
 
 
-def test_the_route_is_only_offered_upward():
-    """Directly, on the helper, over the three shapes at once."""
+def test_a_grandparent_is_read_down_two_links():
+    """`SUM(A.a_val) FOR EACH C.c_id`, C a child of B and B of A: each C row
+    reads its grandparent's own row. Children of a parent are still
+    aggregated up as before."""
     tables = {name: frames()[name] for name in ('A', 'B', 'C', 'D')}
     tables['A'] = tables['A'].assign(a_when=DAYS[: len(tables['A'])])
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore')
-        schema = Schema.from_data(
-            tables,
-            relationships=[ONE, TWO, Relationship('C', 'b_id', 'B', 'b_id')],
-            primary_keys={'A': 'a_id', 'B': 'b_id', 'C': 'c_id', 'D': 'd_id'},
-            time_columns={
-                'A': 'a_when',
-                'B': 'b_when',
-                'C': 'c_when',
-                'D': 'd_when',
-            },
-        )
-
-    for child, parent, value, key, route in [
-        ('C', 'A', 'c_amt', 'a_id', 'C -> B -> A'),
-        ('A', 'C', 'a_val', 'c_id', None),
-        ('A', 'B', 'a_val', 'b_id', None),
-        ('C', 'D', 'c_amt', 'd_id', None),
-        ('D', 'C', 'd_amt', 'c_id', None),
-    ]:
-        with pytest.raises(StructuredDataError) as raised:
-            PredictiveQuery(
-                f'PREDICT SUM({child}.{value}, 0, 30, days) '
-                f'FOR EACH {parent}.{key}',
-                schema,
-            ).materialize(indices=[1, 2], model=KumoRelational())
-        message = str(raised.value)
-        if route:
-            assert route in message
-        else:
-            assert (
-                f'There is no foreign key from table {child} to table {parent}'
-                in message
-            )
-            assert 'reaches' not in message
-    assert (
-        PredictiveQuery(
-            'PREDICT SUM(B.b_amt, 0, 30, days) FOR EACH A.a_id',
-            schema,
-        )
-        .materialize(indices=[1, 2], model=KumoRelational())
-        .predict_rows
-        == 2
+    links = [ONE, TWO, Relationship('C', 'b_id', 'B', 'b_id')]
+    rows, said = down_labels(
+        'PREDICT SUM(A.a_val, 0, 30, days) FOR EACH C.c_id', tables, links
     )
+    assert [text for text in said if 'ROUTE_CHOSEN' in text], said
+    B = tables['B'].set_index('b_id')
+    C = tables['C'].set_index('c_id')
+    parents = tables['A'].set_index('a_id')
+    assert len(rows)
+    for entity, anchor, label in zip(
+        rows['__kumo_entity_ref_0'],
+        rows['__kumo_anchor_time'],
+        rows['TARGET'],
+        strict=True,
+    ):
+        at = pd.Timestamp(anchor)
+        at = at.tz_localize(None) if at.tzinfo else at
+        parent = parents.loc[B.loc[C.loc[int(entity), 'b_id'], 'a_id']]
+        inside = at < parent['a_when'] <= at + pd.Timedelta(days=30)
+        assert float(label) == (float(parent['a_val']) if inside else 0.0), (
+            entity,
+            at,
+        )
+    schema = build(['A', 'B', 'C', 'D'], links)
+    for text in [
+        'PREDICT SUM(B.b_amt, 0, 30, days) FOR EACH A.a_id',
+        'PREDICT SUM(C.c_amt, 0, 30, days) FOR EACH A.a_id',
+    ]:
+        assert (
+            PredictiveQuery(text, schema, **own_clock(text, schema))
+            .materialize(indices=[1, 2], model=KumoRelational())
+            .predict_rows
+            == 2
+        )
 
 
-def test_a_one_to_one_link_names_no_direction():
-    """An extension table shares its parent's key, so the group holds two
-    primary keys and neither table is the parent. Picking one would make the
-    direction depend on set order, which is the same coin-flip that made a
-    child's aggregation depend on declaration order."""
+def test_a_one_to_one_link_follows_the_declared_direction():
+    """An extension table shares its parent's key, so both ends of the link
+    are keys; the declared link, `profiles.user_id -> users.user_id`, says
+    which extends which, and both tables are entities (owner, 1 Dec)."""
     users = pd.DataFrame(
         {'user_id': range(100), 'seg': [i % 3 for i in range(100)]}
     )
@@ -417,49 +453,19 @@ def test_a_one_to_one_link_names_no_direction():
             },
             time_columns={'events': 'when'},
         )
-    # Query validation can describe this schema, but materialization refuses
-    # a primary key used as a foreign key instead of inventing a direction.
-    for text in [
-        'PREDICT SUM(events.amt, 0, 30, days) FOR EACH profiles.user_id',
-        'PREDICT SUM(events.amt, 0, 30, days) FOR EACH users.user_id',
-    ]:
-        with pytest.raises(StructuredDataError) as raised:
-            PredictiveQuery(text, schema).materialize(
-                indices=[1, 2],
-                model=KumoRelational(),
-            )
-        message = str(raised.value)
-        assert raised.value.code == 'INVALID_REQUEST'
-        if 'profiles.user_id' in text:
-            assert (
-                'There is no foreign key from table events to table profiles'
-                in message
-            )
-        else:
-            assert (
-                "Cannot treat the primary key of table 'profiles' as a foreign key"
-                in message
-            )
-        assert 'reaches' not in message
-    # Following the materialization remedy makes the ordinary join usable.
-    schema.relationships = [
-        Relationship('events', 'user_id', 'users', 'user_id')
-    ]
-    assert (
-        PredictiveQuery(
+        for text in [
+            'PREDICT SUM(events.amt, 0, 30, days) FOR EACH profiles.user_id',
             'PREDICT SUM(events.amt, 0, 30, days) FOR EACH users.user_id',
-            schema,
-        )
-        .materialize(indices=[1, 2], model=KumoRelational())
-        .predict_rows
-        == 2
-    )
+        ]:
+            request = PredictiveQuery(text, schema).materialize(
+                indices=[1, 2], model=KumoRelational()
+            )
+            assert request.predict_rows == 2
 
 
-def test_a_column_two_hops_away_gets_a_column_repair():
-    """The same distance and a different question. Reading a column is not
-    aggregating rows, so "an aggregation joins on one key" describes neither
-    what was asked nor what to do instead."""
+def test_a_column_two_hops_up_is_read_along_the_route():
+    """Reading a column is not aggregating rows: a column of a table two
+    links up is read on each entity's row along them, one value each."""
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         schema = Schema.from_data(
@@ -468,12 +474,14 @@ def test_a_column_two_hops_away_gets_a_column_repair():
             primary_keys={'A': 'a_id', 'B': 'b_id', 'C': 'c_id'},
             time_columns={'B': 'b_when', 'C': 'c_when'},
         )
-    with pytest.raises(StructuredDataError) as raised:
-        PredictiveQuery('PREDICT A.a_val FOR EACH C.c_id', schema).materialize(
-            indices=[1, 2], model=KumoRelational()
-        )
-    message = str(raised.value)
-    assert 'C reaches through C -> B -> A' in message
-    assert 'an aggregation joins on one key' not in message
-    assert 'Aggregate C for each B' not in message
-    assert 'Ask for a column of B instead' in message
+        request = PredictiveQuery(
+            'PREDICT A.a_val FOR EACH C.c_id', schema
+        ).materialize(indices=[1, 2], model=KumoRelational())
+    table = request.payloads[0]['context']['instance_table']
+    rows = pd.DataFrame(table['rows'], columns=table['columns'])
+    assert len(rows)
+    # C's row i links B's row i % 400, which links A's row i % 200.
+    for entity, label in zip(
+        rows['__kumo_entity_ref_0'], rows['TARGET'], strict=True
+    ):
+        assert float(label) == float(int(entity) % 5), (entity, label)

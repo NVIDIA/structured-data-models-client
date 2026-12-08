@@ -1,0 +1,209 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""`FOR t.c IN (...)` beside `indices` (D6, owner, 3 Dec).
+
+Both name the entities to score. The list is a filter, as `WHERE` is: the
+entities scored are the indices it names, and the indices it drops are
+said. It was overridden by `indices` without a word.
+"""
+
+from __future__ import annotations
+
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+
+import pandas as pd
+import pytest
+from shop_on_three_sources import SOURCES, asked
+
+from sdm_client import KumoRelational, SDMClient
+
+COUNT = 'PREDICT COUNT(orders.*, 0, 30, days) FOR {} '
+
+
+@pytest.mark.parametrize('source', [*SOURCES, 'partner'])
+def test_the_indices_the_list_names_are_scored_and_the_rest_said(
+    source: str, tmp_path: Path
+) -> None:
+    got = asked(
+        COUNT.format('users.user_id IN (1, 2)'),
+        source,
+        tmp_path,
+        indices=[2, 3],
+    )
+
+    assert got.scored() == [2]
+    said = [s for s in got.said if 'FOR users.user_id IN' in s]
+    assert len(said) == 1, got.said
+    assert '1 of the 2 entities in indices' in said[0]
+    assert 'among them 3' in said[0]
+
+
+def test_one_entity_named_with_equals_is_a_list_of_one(tmp_path: Path) -> None:
+    got = asked(
+        COUNT.format('users.user_id = 2'), 'frames', tmp_path, indices=[2, 5]
+    )
+
+    assert got.scored() == [2]
+
+
+@pytest.mark.parametrize('source', ['duckdb', 'partner'])
+def test_indices_the_list_names_none_of_are_refused(
+    source: str, tmp_path: Path
+) -> None:
+    got = asked(
+        COUNT.format('users.user_id IN (1, 2)'),
+        source,
+        tmp_path,
+        indices=[7, 8],
+    )
+
+    assert got.error is not None
+    assert got.error.code == 'INVALID_REQUEST'
+    text = str(got.error)
+    assert 'none of the 2 entities in indices' in text
+    assert 'FOR users.user_id IN (1, 2)' in text
+
+
+@pytest.mark.parametrize('source', ['duckdb', 'partner'])
+def test_indices_all_in_the_list_say_nothing(
+    source: str, tmp_path: Path
+) -> None:
+    got = asked(
+        COUNT.format('users.user_id IN (1, 2, 3)'),
+        source,
+        tmp_path,
+        indices=[1, 2],
+    )
+
+    assert got.scored() == [1, 2]
+    assert not [s for s in got.said if 'FOR users.user_id IN' in s]
+
+
+@pytest.mark.parametrize('source', ['duckdb', 'partner'])
+def test_a_long_list_preserves_index_order_duplicates_and_batches(
+    source, tmp_path
+):
+    written = ', '.join(str(i) for i in range(1, 1002))
+    got = asked(
+        COUNT.format(f'users.user_id IN ({written})'),
+        source,
+        tmp_path,
+        indices=[3, 2, 0, 2, 1],
+        rows_per_call=2,
+    )
+    assert got.error is None, got.error
+    batches = []
+    for payload in got.request.payloads:
+        table = payload['predict']['instance_table']
+        at = table['columns'].index('__kumo_entity_ref_0')
+        batches.append([row[at] for row in table['rows']])
+    assert batches == [[3, 2], [2, 1]]
+
+
+@pytest.mark.parametrize('source', ['duckdb', 'partner'])
+@pytest.mark.parametrize(
+    'keys, clause, dtype',
+    [
+        (
+            [2**53, 2**53 + 1, 2**53 + 2],
+            '9007199254740993, 9007199254740995',
+            None,
+        ),
+        pytest.param(
+            [2**53, 2**53 + 1, 2**53 + 2],
+            '9007199254740993.0, 9007199254740994.25',
+            None,
+            id='decimal-literals-on-integer-key',
+        ),
+        pytest.param(
+            [
+                Decimal('9007199254740992.00'),
+                Decimal('9007199254740993.25'),
+                Decimal('9007199254740994.00'),
+            ],
+            '9007199254740993.25, 9007199254740994.001',
+            None,
+            id='decimal-literals-on-decimal-key',
+        ),
+        pytest.param(
+            [1.0, 1.0000001192092896, 1.25],
+            '1.000000059604644775390625000001, 2.0',
+            'float32',
+            id='decimal-literals-on-float32-key',
+        ),
+        (['001', '1', '01'], "'1', '000'", None),
+        (
+            list(pd.date_range('2024-01-01', periods=3).date),
+            "'2024-01-02', '2024-01-04'",
+            None,
+        ),
+    ],
+)
+def test_intersection_uses_the_exact_key_type(
+    source, keys, clause, dtype, tmp_path, requests_mock
+):
+    got = asked(
+        f'PREDICT users.age FOR users.user_id IN ({clause})',
+        source,
+        tmp_path,
+        data={
+            'users': pd.DataFrame(
+                {
+                    'user_id': pd.Series(keys, dtype=dtype),
+                    'age': [17.0, 21.0, 27.0],
+                }
+            )
+        },
+        keys={'users': 'user_id'},
+        links=[],
+        times={'users': 'user_id'} if isinstance(keys[0], date) else {},
+        indices=keys,
+    )
+    assert got.error is None, got.error
+    assert got.request.predict_rows == 1
+
+    def response(posted, _context):
+        [row] = posted.json()['predict']['instance_table']['rows']
+        return {
+            'id': 'selection-response',
+            'model': 'kumo-relational',
+            'metadata': {},
+            'predictions': [
+                {'id': str(row[0]), 'row_index': 0, 'prediction': 20.0}
+            ],
+        }
+
+    requests_mock.post('http://localhost/v1/predictions', json=response)
+    with SDMClient('http://localhost', max_retries=0) as client:
+        result = client.predict(got.request, model=KumoRelational())
+    [item] = result.items
+    expected_id = str(keys[1]) if isinstance(keys[1], Decimal) else keys[1]
+    assert item.id == expected_id
+    assert type(item.id) is type(expected_id)
+    if isinstance(keys[0], date):
+        assert any(
+            'FOR users.user_id IN' in warning and '2024-01-01' in warning
+            for warning in got.said
+        ), got.said
+
+
+@pytest.mark.parametrize('source', ['duckdb', 'partner'])
+def test_forecast_row_limit_counts_only_matching_indices(source, tmp_path):
+    got = asked(
+        'PREDICT COUNT(orders.*, 0, 1, days) FORECAST 2 TIMEFRAMES '
+        'FOR users.user_id IN (1, 2)',
+        source,
+        tmp_path,
+        indices=[2, 3],
+        rows_per_call=1,
+    )
+    assert got.error is None, got.error
+    assert [part.payloads[0]['task']['kind'] for part in got.request.parts] == [
+        'regression',
+        'regression',
+    ]
+    assert all(part.predict_rows == 1 for part in got.request.parts)

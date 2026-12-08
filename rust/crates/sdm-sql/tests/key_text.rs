@@ -566,6 +566,89 @@ fn a_postgres_seed_time_is_written_as_the_old_client_writes_it() {
 }
 
 #[test]
+fn postgres_window_bounds_round_outward_by_comparison_and_keep_timestamp_keys_exact() {
+    let value = 1_717_199_999_999_999_999_i64;
+    for (declared, reverse, nanos, expected) in [
+        (
+            Some("timestamp without time zone"),
+            false,
+            value,
+            "2024-05-31T23:59:59.999999",
+        ),
+        (
+            Some("timestamp with time zone"),
+            true,
+            value,
+            "2024-06-01T00:00:00",
+        ),
+        (
+            Some("timestamp(3) without time zone"),
+            false,
+            value,
+            "2024-05-31T23:59:59.999000",
+        ),
+        (
+            Some("timestamp(0) with time zone"),
+            true,
+            value,
+            "2024-06-01T00:00:00",
+        ),
+        (Some("date"), false, value, "2024-05-31T00:00:00"),
+        (Some("date"), true, value, "2024-06-01T00:00:00"),
+        (Some("timestamp"), false, -1, "1969-12-31T23:59:59.999999"),
+        (Some("timestamp"), true, -1, "1970-01-01T00:00:00"),
+        (Some("text"), false, value, "2024-05-31T23:59:59.999999999"),
+        (None, false, value, "2024-05-31T23:59:59.999999999"),
+    ] {
+        let mut request = neighbors(r#""orders""#);
+        let DataRequest::Neighbors { seeds, window, .. } = &mut request else {
+            unreachable!()
+        };
+        seeds.columns[0].column_type = sdm_contract::ColumnType::Timestamp {
+            unit: sdm_contract::Unit::Ns,
+            zone: None,
+        };
+        let window = window.as_mut().unwrap();
+        window.source_type = declared.map(str::to_owned);
+        window.lower.as_mut().unwrap().inclusive = reverse;
+        window.upper.as_mut().unwrap().inclusive = !reverse;
+        let time = DataType::Timestamp(TimeUnit::Nanosecond, None);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", time.clone(), true),
+            Field::new("batch", DataType::Int64, false),
+            Field::new("end", time.clone(), false),
+            Field::new("start", time, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(TimestampNanosecondArray::from(vec![value])),
+                Arc::new(Int64Array::from(vec![0])),
+                Arc::new(TimestampNanosecondArray::from(vec![nanos])),
+                Arc::new(TimestampNanosecondArray::from(vec![nanos])),
+            ],
+        )
+        .unwrap();
+        let (_, bound) = bind_on(
+            "postgres",
+            &request,
+            KeyData {
+                schema,
+                batches: vec![batch],
+            },
+        );
+        let text = texts(&bound);
+        assert_eq!(
+            text,
+            [format!(
+                r#"[{{"id":"2024-05-31 23:59:59.999999999","e":"{expected}","s":"{expected}"}}]"#
+            )],
+            "{declared:?} reversed={reverse}"
+        );
+    }
+}
+
+#[test]
 fn a_postgres_key_set_past_the_budget_is_split_as_the_old_client_splits_it() {
     let request = lookup(r#"{"type":"int64"}"#, r#""users""#);
     let keys = many_keys(300_000);
@@ -811,4 +894,151 @@ fn a_request_binding_no_key_set_is_its_plan() {
         )
         .unwrap();
     assert_eq!(bound, BoundRequest::whole(plan, &request));
+}
+
+// --- keys of several columns -------------------------------------------------------
+
+/// A lookup of `offers` keyed by an integer, a decimal with a fraction, a
+/// date and a zone-less timestamp, against seeds of each part's own type.
+fn several_parts(parts: &str) -> (DataRequest, KeyData) {
+    let request = serde_json::from_str(&format!(
+        r#"{{"columns":["offer_id"],"key":["offer_id","price","day","at"],"request":"lookup","seeds":{{"attachment":2,"columns":[{{"name":"key_1","nullable":true,"type":{{"type":"int64"}}}},{{"name":"key_2","nullable":true,"type":{{"type":"decimal128","precision":10,"scale":2}}}},{{"name":"key_3","nullable":true,"type":{{"type":"date32"}}}},{{"name":"key_4","nullable":true,"type":{{"type":"timestamp","unit":"us","zone":null}}}},{{"name":"batch","nullable":false,"type":{{"type":"int64"}}}}]}},"table":{{"source":[{parts}]}}}}"#
+    ))
+    .unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("key_1", DataType::Int64, true),
+        Field::new("key_2", DataType::Decimal128(10, 2), true),
+        Field::new("key_3", DataType::Date32, true),
+        Field::new(
+            "key_4",
+            DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
+            true,
+        ),
+        Field::new("batch", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![7, 8])),
+            Arc::new(
+                arrow_array::Decimal128Array::from(vec![12345, -5])
+                    .with_precision_and_scale(10, 2)
+                    .unwrap(),
+            ),
+            Arc::new(arrow_array::Date32Array::from(vec![19_783, 0])),
+            Arc::new(arrow_array::TimestampMicrosecondArray::from(vec![
+                1_709_251_200_123_456,
+                0,
+            ])),
+            Arc::new(Int64Array::from(vec![0, 1])),
+        ],
+    )
+    .unwrap();
+    (
+        request,
+        KeyData {
+            schema,
+            batches: vec![batch],
+        },
+    )
+}
+
+#[test]
+fn each_part_of_a_key_of_several_columns_is_bound_exactly_on_databricks() {
+    let (request, keys) = several_parts(DATABRICKS_USERS);
+    let (_, bound) = bind_on("databricks", &request, keys);
+    assert_eq!(
+        texts(&bound),
+        [
+            r#"[{"key_1":7,"key_2":"123.45","key_3":"2024-03-01","key_4":"2024-03-01 00:00:00.123456"},{"key_1":8,"key_2":"-0.05","key_3":"1970-01-01","key_4":"1970-01-01 00:00:00"}]"#
+        ]
+    );
+}
+
+/// Snowflake's largest bound text, a `VARCHAR`'s documented maximum.
+const SNOWFLAKE_BUDGET: usize = 16_777_216;
+
+#[test]
+fn a_snowflake_key_set_past_its_largest_text_is_split_into_statements_that_each_fit() {
+    let request = lookup(r#"{"type":"int64"}"#, r#""DB","SHOP","USERS""#);
+    // Seven digits and ", " each: about 18.9 MB in one text.
+    let keys = Int64Array::from_iter_values((0..2_100_000).map(|i| 1_000_000 + i));
+    let rows: Vec<String> = keys.values().iter().map(i64::to_string).collect();
+    let (plan, bound) = bind_on("snowflake", &request, seeds(Arc::new(keys)));
+    let sent = texts(&bound);
+    assert_eq!(sent.len(), 2);
+    assert!(sent.iter().all(|t| t.len() <= SNOWFLAKE_BUDGET));
+    // Every key once, in order.
+    let back: Vec<String> = sent
+        .iter()
+        .flat_map(|t| {
+            t.trim_start_matches('[')
+                .trim_end_matches(']')
+                .split(", ")
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(back, rows);
+    // The second statement's batches continue from the first's.
+    let first = sent[0].matches(", ").count() + 1;
+    let original = &statements(&plan).last().unwrap().text;
+    let later = &statements(&bound.fetches[1].plan).last().unwrap().text;
+    assert_eq!(
+        later.replacen(&format!("f.index + {first}"), "f.index", 1),
+        *original
+    );
+}
+
+#[test]
+fn each_part_of_a_key_of_several_columns_is_bound_exactly_on_snowflake() {
+    let (request, keys) = several_parts(r#""DB","SHOP","OFFERS""#);
+    let (plan, bound) = bind_on("snowflake", &request, keys);
+    assert_eq!(
+        texts(&bound),
+        [
+            r#"[[7, "123.45", "2024-03-01", "2024-03-01 00:00:00.123456"], [8, "-0.05", "1970-01-01", "1970-01-01 00:00:00"]]"#
+        ]
+    );
+    let text = &statements(&plan).last().unwrap().text;
+    assert!(
+        text.starts_with(
+            "WITH TMP as (\n  SELECT\n    f.index as __KUMO_BATCH__,\n    f.value[0]::NUMBER as __KUMO_ID_1__,\n    f.value[1]::VARCHAR::NUMBER(10, 2) as __KUMO_ID_2__,\n    f.value[2]::VARCHAR::DATE as __KUMO_ID_3__,\n    f.value[3]::VARCHAR::TIMESTAMP_NTZ as __KUMO_ID_4__\n  FROM TABLE(FLATTEN(INPUT => PARSE_JSON(?))) f\n)\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "ON \"offer_id\" = TMP.__KUMO_ID_1__\n AND \"price\" = TMP.__KUMO_ID_2__\n AND \"day\" = TMP.__KUMO_ID_3__\n AND \"at\" = TMP.__KUMO_ID_4__"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_postgres_text_seed_of_a_table_of_values_takes_its_type_from_the_table_holding_the_values() {
+    // `FOR EACH users.city`: the lookup reads the core's grouping of the
+    // city's values, a subquery, which names no row type; the seed takes
+    // the type `users.city` declares, from a row of `users`.
+    let request: DataRequest = serde_json::from_str(
+        r#"{"columns":["city","__kumo_rows"],"key":["city"],"request":"lookup","seeds":{"attachment":2,"columns":[{"name":"key","nullable":true,"type":{"type":"utf8"}},{"name":"batch","nullable":false,"type":{"type":"int64"}}]},"table":{"source":["__kumo_values_city"],"group":{"columns":["city","__kumo_rows"],"sides":[{"table":{"source":["users"]},"columns":["home_city"],"members":true}],"binary_order":true}}}"#,
+    )
+    .unwrap();
+    let (plan, _) = bind_on(
+        "postgres",
+        &request,
+        seeds(Arc::new(StringArray::from(vec!["Paris", "Lyon"]))),
+    );
+    let sql = &statements(&plan).last().unwrap().text;
+    assert!(
+        sql.contains(
+            r#"CROSS JOIN (SELECT ROW(t.*)::"public"."users" AS base FROM "public"."users" AS t LIMIT 1) AS b"#
+        ),
+        "{sql}"
+    );
+    assert!(
+        sql.contains(r#"jsonb_build_object('home_city', r.value)) AS k"#),
+        "{sql}"
+    );
+    assert!(sql.contains(r#"k."home_city" AS "key""#), "{sql}");
 }

@@ -165,6 +165,16 @@ def merge(cls: Any, parts: Any, *, columns: Any = None) -> Any:
 
     descriptors = [
         {
+            'candidate_summary': {
+                name: part.metadata.get(name)
+                for name in ('candidate_count', 'model_calls', 'complete')
+            }
+            if isinstance(part.metadata.get('complete'), bool)
+            and type(part.metadata.get('sdm_candidate_prediction')) is int
+            and part.metadata['sdm_candidate_prediction'] == 1
+            and 'candidate_count' in part.metadata
+            and 'model_calls' in part.metadata
+            else None,
             'columns': json.dumps(
                 {
                     'status': 'ready',
@@ -205,6 +215,9 @@ def merge(cls: Any, parts: Any, *, columns: Any = None) -> Any:
     metadata.update(
         batches=plan['batches'], batch_request_ids=plan['batch_request_ids']
     )
+    if plan['candidate_summary'] is not None:
+        metadata['sdm_candidate_prediction'] = 1
+        metadata.update(plan['candidate_summary'])
     candidates = [value for part in parts for value in part.unscored_candidates]
     explanation = plan['explanation_part']
     result = cls(

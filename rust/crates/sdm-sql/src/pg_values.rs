@@ -662,6 +662,10 @@ pub(crate) fn key_rows(
     let fields = key_text::fields(others.iter().copied(), request);
     let at = |name: &str| names.iter().position(|n| *n == name);
     let key_at: Vec<usize> = keys.iter().filter_map(|k| at(k)).collect();
+    let bounds: Vec<_> = names
+        .iter()
+        .map(|name| bound_rounding(request, name))
+        .collect();
     let field_at: Vec<(usize, String)> = fields
         .iter()
         .filter_map(|(column, field)| Some((at(column)?, json::string(field, true))))
@@ -674,7 +678,7 @@ pub(crate) fn key_rows(
                 if key_at.contains(&at) {
                     key_json(column, row, names[at], float_text)
                 } else {
-                    key_cell(column, row, names[at]).map(|text| {
+                    bound_cell(column, row, names[at], bounds[at]).map(|text| {
                         text.map_or_else(|| "null".to_owned(), |t| json::string(&t, true))
                     })
                 }
@@ -702,6 +706,109 @@ pub(crate) fn key_rows(
         }
     }
     Ok(rows)
+}
+
+/// Preserve a window comparison when Postgres reads its bound in the
+/// source column's precision. Native casts round to nearest, which can
+/// admit a future row before LIMIT or exclude the first answer row.
+/// Keys and stored text dates keep their exact existing representation.
+fn bound_rounding(request: &sdm_contract::data::DataRequest, column: &str) -> Option<(i128, bool)> {
+    use sdm_contract::data::DataRequest;
+    let (window, relation) = match request {
+        DataRequest::Neighbors {
+            window: Some(window),
+            table,
+            ..
+        } => (window, table),
+        DataRequest::PathTotals { path, .. } => (&path.window, &path.table),
+        _ => return None,
+    };
+    let ceil = if let Some(upper) = &window.upper
+        && upper.seed_column == column
+    {
+        !upper.inclusive
+    } else if let Some(lower) = &window.lower
+        && lower.seed_column == column
+    {
+        lower.inclusive
+    } else {
+        return None;
+    };
+    let derived = relation
+        .derived_time
+        .as_ref()
+        .is_some_and(|t| t.column == window.column);
+    let kind = window
+        .source_type
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let quantum = if derived {
+        // A derived bound is explicitly cast to timestamp by seed_cte.
+        1_000
+    } else if kind == "date" {
+        86_400_000_000_000
+    } else if kind.starts_with("timestamp") {
+        let precision = if let Some((_, tail)) = kind.split_once('(') {
+            tail.split_once(')')?.0.trim().parse::<u32>().ok()?
+        } else {
+            6
+        };
+        if precision > 6 {
+            return None;
+        }
+        10_i128.pow(9 - precision)
+    } else {
+        return None;
+    };
+    Some((quantum, ceil))
+}
+
+fn bound_cell(
+    array: &dyn Array,
+    row: usize,
+    column: &str,
+    rounding: Option<(i128, bool)>,
+) -> Result<Option<String>, CoreError> {
+    if let Some((quantum, ceil)) = rounding
+        && let DataType::Timestamp(unit, _) = array.data_type()
+    {
+        if array.is_null(row) {
+            return Ok(None);
+        }
+        let (nanos, _) = timestamp_parts(array, row, unit);
+        let floor = nanos.div_euclid(quantum) * quantum;
+        let rounded = if ceil && floor != nanos {
+            floor + quantum
+        } else {
+            floor
+        };
+        return Ok(Some(isoformat(rounded)));
+    }
+    key_cell(array, row, column)
+}
+
+fn timestamp_parts(array: &dyn Array, row: usize, unit: &TimeUnit) -> (i128, u32) {
+    let (ticks, digits) = match unit {
+        TimeUnit::Second => (
+            i128::from(array.as_primitive::<TimestampSecondType>().value(row)),
+            0,
+        ),
+        TimeUnit::Millisecond => (
+            i128::from(array.as_primitive::<TimestampMillisecondType>().value(row)),
+            3,
+        ),
+        TimeUnit::Microsecond => (
+            i128::from(array.as_primitive::<TimestampMicrosecondType>().value(row)),
+            6,
+        ),
+        TimeUnit::Nanosecond => (
+            i128::from(array.as_primitive::<TimestampNanosecondType>().value(row)),
+            9,
+        ),
+    };
+    (ticks * 10_i128.pow(9 - digits), digits)
 }
 
 /// One key of a key set as the old client's JSON writes it
@@ -876,25 +983,7 @@ fn key_cell(array: &dyn Array, row: usize, column: &str) -> Result<Option<String
         DataType::Binary => hex(array.as_binary::<i32>().value(row)),
         DataType::LargeBinary => hex(array.as_binary::<i64>().value(row)),
         DataType::Timestamp(unit, zone) => {
-            let (ticks, digits) = match unit {
-                TimeUnit::Second => (
-                    i128::from(array.as_primitive::<TimestampSecondType>().value(row)),
-                    0,
-                ),
-                TimeUnit::Millisecond => (
-                    i128::from(array.as_primitive::<TimestampMillisecondType>().value(row)),
-                    3,
-                ),
-                TimeUnit::Microsecond => (
-                    i128::from(array.as_primitive::<TimestampMicrosecondType>().value(row)),
-                    6,
-                ),
-                TimeUnit::Nanosecond => (
-                    i128::from(array.as_primitive::<TimestampNanosecondType>().value(row)),
-                    9,
-                ),
-            };
-            let nanos = ticks * 10_i128.pow(9 - digits);
+            let (nanos, digits) = timestamp_parts(array, row, unit);
             if zone.is_none() {
                 isoformat(nanos)
             } else {

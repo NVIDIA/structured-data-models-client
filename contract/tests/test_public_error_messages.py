@@ -14,6 +14,7 @@ import functools
 import importlib.util
 import os
 import sys
+import warnings
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -57,7 +58,6 @@ NAMED: dict[str, list[str]] = {
     'wording.key-missing-table': ["'nope'", "['orders', 'users']"],
     'wording.key-none': ["'users'", 'empty primary key'],
     'wording.key-number': ['primary key', '5'],
-    'wording.time-key': ["'user_id'", "'users'", 'primary key'],
     'wording.time-missing-column': [
         "'orders'",
         "'nope'",
@@ -70,12 +70,10 @@ NAMED: dict[str, list[str]] = {
     ],
     # G15, at the schema's edits.
     'edit.key-missing-column': ["'users'", "'nope'"],
-    'edit.key-time-column': ["'ts'", 'primary key'],
+    'edit.time-column-not-a-time': ["'price'", "'timestamp'"],
     'edit.leave-out-the-key': ['orders.order_id', 'primary key'],
-    'edit.link-not-the-key': ['orders.user_id', 'users.age', "'user_id'"],
     'edit.meaning-not-carried': ["'country'", "'numerical'"],
     'edit.meaning-unknown': ["'banana'", 'semantic type'],
-    'edit.time-column-not-a-time': ["'age'", "'timestamp'"],
     # The generic refusals at materialize and predict.
     'date.day-first-then-packed': ['99999-01-01'],
     'empty.indices': ['indices'],
@@ -87,8 +85,13 @@ NAMED: dict[str, list[str]] = {
         'outside the range int64 represents',
         'send the column as strings',
     ],
-    'rank.entities-by-candidates.at': ["'users'", '499', 'candidate 0'],
-    'rule.composite-key-given': ['orders'],
+    'rank.entities-by-candidates.at': [
+        "'users'",
+        '[8, 9, 10, 11, 12]',
+        '487 more',
+        'candidate 0',
+        'indices',
+    ],
     'sample.anchor-entity.context-time': ["'entity'", 'context'],
     'sample.anchor-entity.no-time-column': ["'users'", 'time column'],
     'sample.anchor-entity.temporal': ["'entity'", 'static'],
@@ -116,7 +119,6 @@ NAMED: dict[str, list[str]] = {
     'sample.num-neighbors.number': ['num_neighbors', 'sequence'],
     'sample.seed.negative': ['random_seed', '-1'],
     'wording.rank-text-candidate': ['buys.item_id', "'1'"],
-    'wording.float32-classification': ['non-finite', 'inf'],
     'wording.float32-regression': ['non-finite', 'inf'],
     # A binary target with one class in its sample ( round 3).
     'wording.binary-one-class': [
@@ -156,10 +158,7 @@ WARNED: dict[str, tuple[str, ...]] = {
     ),
     'anchor-after-data': ('wording.anchor-after-data',),
     'missing-indices': ('wording.anchor-after-data', 'shape.star.customers'),
-    'runtime-warning': (
-        'wording.float32-classification',
-        'wording.float32-regression',
-    ),
+    'runtime-warning': ('wording.float32-regression',),
 }
 #: What FX-4's warning shows for each probe's whole-table MIN, as the
 #: reference shows it.
@@ -266,6 +265,46 @@ def _words(message: str | None) -> str:
     return recorder().CODE_PREFIX.sub('', message or '')
 
 
+@pytest.mark.parametrize('case_key', keys_of('wording.float32-classification'))
+def test_finite_category_values_above_float32_remain_exact(
+    case_key: str,
+) -> None:
+    from sdm_client import PredictiveQuery, Schema
+
+    if _skipped(case_key):
+        pytest.skip('Postgres test DSN is not configured')
+    case, _ = cases()['wording.float32-classification']
+    database = case_key.partition('@')[2] or 'duckdb'
+    run = runner()
+    connection, cleanup, _ = run._open(case, run.load_bases(), database)
+    try:
+        with warnings.catch_warnings(record=True) as shown:
+            warnings.simplefilter('always')
+            schema = Schema.from_source(run._source(database, connection))
+            request = PredictiveQuery(case['input']['pql'], schema).materialize(
+                **run._materialize_arguments(case['input']['materialize'])
+            )
+        for payload in request.payloads:
+            target = payload['task']['target']
+            assert target['dtype'] == 'float64'
+            assert {float(value) for value in target['classes']} == {
+                1e39,
+                1.0,
+                2.0,
+            }
+            context = payload['context']['instance_table']
+            labels = [
+                row[context['columns'].index('TARGET')]
+                for row in context['rows']
+            ]
+            assert set(labels) == {1e39, 1.0, 2.0}
+        assert not any(
+            issubclass(item.category, RuntimeWarning) for item in shown
+        )
+    finally:
+        cleanup()
+
+
 @pytest.mark.parametrize('case_key', NAMED_KEYS)
 def test_public_refusal_names_the_invalid_input(case_key: str) -> None:
     """Errors identify the supplied table, column or value, not just an error code."""
@@ -291,7 +330,14 @@ def test_public_refusal_names_the_invalid_input(case_key: str) -> None:
             'StructuredDataError',
             'INVALID_REQUEST',
         )
-        required_words = ['users.d', 'type string', 'constant', 'quotes']
+        required_words = ['users.d', 'type string', 'constant']
+        if case_id in {
+            'decimal.compare-past-precision',
+            'decimal.compare-past-precision-gt',
+        }:
+            assert 'quotes' not in _words(got['message'])
+        else:
+            required_words.append('quotes')
     elif case_key in {
         'key.uint64-above-int64-max@sqlite',
         'key.uint64-above-int64-max@postgres',
@@ -306,6 +352,8 @@ def test_public_refusal_names_the_invalid_input(case_key: str) -> None:
     )
     missing = [word for word in required_words if word not in said]
     assert not missing, f'{case_key}: missing {missing}: {said!r:.300}'
+    if case_id == 'rank.entities-by-candidates.at':
+        assert got['details']['keys'] == list(range(8, 500))
 
 
 def _labelled(label: str, shown: list[list[str]]) -> list[list[str]]:
@@ -401,9 +449,11 @@ def test_infinite_timestamp_bounds_have_actionable_warning(name: str) -> None:
 
 
 def test_diagnostic_cases_and_connector_selectors_are_complete() -> None:
-    assert set(NAMED) | {
-        case for cases in WARNED.values() for case in cases
-    } == set(recorder().CASE_IDS)
+    assert (
+        set(NAMED)
+        | {case for cases in WARNED.values() for case in cases}
+        | {'wording.float32-classification'}
+    ) == set(recorder().CASE_IDS)
     assert set(NAMED_KEYS) == {key for case in NAMED for key in keys_of(case)}
     assert set(LABELS) == set(WARNED)
     assert all(case in cases() for case in recorder().CASE_IDS)

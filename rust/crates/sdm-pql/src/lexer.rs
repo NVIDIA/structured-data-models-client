@@ -18,6 +18,7 @@ pub enum Kind {
     Comma,
     Bool,
     FqnColumn,
+    TupleStart,
     WildcardColumn,
     Predict,
     Classify,
@@ -55,6 +56,7 @@ impl Kind {
             Kind::Close => "')'",
             Kind::Comma => "','",
             Kind::Bool => "a boolean",
+            Kind::TupleStart => "a tuple entity",
             Kind::FqnColumn => "a column",
             Kind::WildcardColumn => "a table's wildcard column",
             Kind::Predict => "PREDICT",
@@ -421,6 +423,14 @@ impl At<'_> {
             (Kind::Close, usize::from(self.get(0) == Some(')'))),
             (Kind::Comma, usize::from(self.get(0) == Some(','))),
             (Kind::Bool, self.longest_word(BOOLS)),
+            (Kind::TupleStart, {
+                let n = self.name(0);
+                if n != 0 && self.get(n) == Some('.') && self.get(n + 1) == Some('(') {
+                    n + 2
+                } else {
+                    0
+                }
+            }),
             (Kind::FqnColumn, fqn),
             (Kind::WildcardColumn, wildcard),
         ];

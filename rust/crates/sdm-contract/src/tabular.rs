@@ -43,6 +43,8 @@ pub struct ExpandedTabularKeys {
 pub struct FilterTabularRows {
     pub known: Vec<bool>,
     pub excluded: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed: Option<Vec<usize>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

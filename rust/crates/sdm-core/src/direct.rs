@@ -521,7 +521,10 @@ fn consistent(held: &HeldSchema) -> Result<sdm_schema::held::Read, CoreError> {
     let read = schema(held)?;
     for table in &read.description.tables {
         for column in &table.columns {
-            if !crate::edit::supports(column.stype, column.dtype) {
+            if !crate::edit::supports(column.stype, column.dtype)
+                && !(column.stype == sdm_contract::ops::Stype::Timestamp
+                    && column.timestamp_format.is_some())
+            {
                 return Err(CoreError::new(
                     Sentence::MeaningNotCarried,
                     "the schema's meaning contradicts its storage",
@@ -1069,6 +1072,13 @@ pub(crate) fn assemble_frame_schema(
         }
     }
     for warning in assembled.warnings {
+        asker.warn(warning);
+    }
+    for warning in sdm_schema::frame_advice::advice(
+        &assembled.description,
+        &input.observed,
+        input.relationships.is_some(),
+    ) {
         asker.warn(warning);
     }
     let held = read.hold(&assembled.description);

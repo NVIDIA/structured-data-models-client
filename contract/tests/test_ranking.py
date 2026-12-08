@@ -19,6 +19,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections import Counter
+from contextlib import closing
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -44,7 +46,8 @@ CASES = {
     'rank.candidates-empty': 'no candidate to rank, refused',
     'rank.candidates-not-a-ranking': 'candidates beside a query that '
     'ranks nothing, refused',
-    'rank.most-parts': 'more candidates than MOST_PARTS, refused',
+    'rank.most-parts': '201 distinct candidates refused before candidate reads; '
+    'the separate ranking limit is 200',
     'rank.batched': 'the batched-ranking refusal (more entities than '
     'one call scores)',
     'rank.unscored-candidate': 'a candidate whose context '
@@ -56,7 +59,7 @@ CASES = {
     'rank.entities-by-candidates.at': 'the same at exactly 100,000 '
     '(500 by 200), not refused by that ceiling',
     'forecast.top-k': "the forecast's top_k refusal in the core",
-    'forecast.most-parts': "the forecast's MOST_PARTS refusal in the core",
+    'forecast.most-parts': "the forecast's PQL horizon refusal",
 }
 CASE_IDS = tuple(CASES)
 #: The cases this client departs from the reference on, on purpose: it sets
@@ -167,7 +170,9 @@ def test_the_cases_are_the_design_rows() -> None:
     ]
     assert any(top != [0, 1] for top in by_rule), by_rule
     assert spec_of('forecast.top-k')['top_k'] == 2
-    assert 'FORECAST 201 ' in cases()['forecast.most-parts'][0]['input']['pql']
+    assert (
+        'FORECAST 10001 ' in cases()['forecast.most-parts'][0]['input']['pql']
+    )
     # The candidates 9 and 8 name no item, so no user buys them: a context
     # of one class; 0, 1 and 2 are bought.
     connection = _built(cases()['rank.top-k'][0])
@@ -225,14 +230,14 @@ REFUSED_FOR = {
     'rank.no-candidates': 'they have to be named',
     'rank.candidates-empty': 'candidates is empty',
     'rank.candidates-not-a-ranking': 'does not rank anything',
-    'rank.most-parts': '201 candidates means 201 calls',
+    'rank.most-parts': '201 distinct candidates, exceeding the limit of 200',
     'rank.batched': 'A part is not batched',
     # Gathered with no entity ceiling, and refused only for the entities
     # from 8, which name no user.
     'rank.entities-by-candidates.over': 'The primary keys [8, 9,',
     'rank.entities-by-candidates.at': 'The primary keys [8, 9,',
     'forecast.top-k': 'a forecast ranks nothing',
-    'forecast.most-parts': '201 forecast steps means 201 calls',
+    'forecast.most-parts': 'FORECAST 10001 TIMEFRAMES exceeds the maximum of 10000',
 }
 
 
@@ -248,6 +253,7 @@ def test_each_case_is_refused_for_the_argument_it_names() -> None:
         case_id
         for case_id, (case, _) in cases().items()
         if case['expect']['stage'] == 'materialize'
+        and case['expect']['outcome'] == 'refusal'
     }
     assert set(recorded) == at_materialize == set(REFUSED_FOR)
     assert recorded.keys() == recorder().CONTROLS.keys()
@@ -368,7 +374,7 @@ def test_current_client_decomposes_rankings_and_refuses_invalid_arguments(
                 body['task']['target']['column_name']
                 not in body['predict']['instance_table']['columns']
             )
-        if expect['outcome'] == 'success':
+        if expect['outcome'] == 'success' and expect['stage'] == 'predict':
             # One call per candidate, each candidate's membership in the
             # window the label, over the context the anchors gather.
             shop().assert_sent(case, runner().load_bases(), sent)
@@ -388,6 +394,10 @@ def test_current_client_decomposes_rankings_and_refuses_invalid_arguments(
             for each in line['core']['inputs']
             if each.get('op') == 'materialize'
         ]
+        if case['id'] == 'forecast.most-parts':
+            assert 'validate_query' in ran
+            assert not asked
+            return
         assert len(asked) == 1, (
             f'{case_key}: the core was asked {len(asked)} materialize '
             'operations, where it is asked the question once and splits it'
@@ -475,11 +485,23 @@ def _assert_remaining_candidate_scores(
 
 
 def test_unscored_and_duplicate_candidates_do_not_make_extra_calls() -> None:
-    result = _observe_authored_ranking('candidates.unscored-one')
+    with closing(runner()._Boundary()) as boundary:
+        result = _observe_authored_ranking('candidates.unscored-one')
     assert result['outcome'] == 'result'
     assert result['unscored'] == {'list': [{'int': '9'}]}
     assert len(result['calls']) == 2
-    assert result['notices'] == ['SDMWarning']
+    # Materializing warns that no context example reaches candidate 9
+    # (CANDIDATES_WITHOUT_POSITIVES); predict, that it is left unscored
+    # (CANDIDATES_UNSCORED), plus unknown coverage for three candidates
+    # and the count of model calls before prediction starts.
+    assert result['notices'] == ['SDMWarning'] * 6
+    assert Counter(w['code'] for w in boundary.capture.warnings) == {
+        'MISSING_INDICES': 3,
+        'DATA_COVERAGE_UNKNOWN': 3,
+        'CANDIDATES_WITHOUT_POSITIVES': 1,
+        'CANDIDATES_UNSCORED': 1,
+        'RANKING_CALLS': 1,
+    }
     _assert_remaining_candidate_scores(result, [0, 1])
     for item in result['items']:
         assert {'int': '9'} not in item['prediction']['list']

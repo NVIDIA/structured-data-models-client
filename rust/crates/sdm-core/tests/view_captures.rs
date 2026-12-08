@@ -45,6 +45,7 @@ fn facts() -> HostFacts {
             strftime_pads_year: false,
         },
         date_literal_range: None,
+        memory: None,
     }
 }
 
@@ -371,6 +372,7 @@ fn through_kit(
 /// In particular, each explicit override is a tagged `Given` value.
 fn source_spec() -> SourceSpec {
     SourceSpec {
+        timestamp_formats: Default::default(),
         tables: Vec::new(),
         primary_keys: BTreeMap::new(),
         time_columns: BTreeMap::new(),
@@ -1041,6 +1043,7 @@ fn held(description: &SourceDescription) -> sdm_contract::ops::HeldSchema {
                         name: c.name.clone(),
                         dtype: Some(c.dtype.wire_name().into()),
                         stype: c.stype,
+                        timestamp_format: c.timestamp_format.clone(),
                         stype_before_key: c.stype_before_key,
                         source: Some(SourceFacts {
                             relation: table.source.clone(),
@@ -1116,6 +1119,8 @@ fn materialize_query(
             contract: CONTRACT_VERSION,
             facts: facts(),
             operation: Operation::Materialize(Materialize {
+                candidate_prediction: None,
+                context_indices: None,
                 provider,
                 schema: AttachmentId(1),
                 query: AttachmentId(2),
@@ -1331,6 +1336,7 @@ fn logical_table_aliases_and_swapped_names_survive_describe_and_materialize() {
     let recorded = case(&document, "view.metric.from-source");
     for (buyers, transactions) in [("buyers", "transactions"), ("orders", "users")] {
         let spec = SourceSpec {
+            timestamp_formats: Default::default(),
             tables: vec![
                 NamedTable {
                     name: buyers.into(),

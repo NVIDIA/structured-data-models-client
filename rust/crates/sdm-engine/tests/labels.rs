@@ -394,13 +394,13 @@ fn float_arithmetic_retains_compensation_infinity_and_zero_contracts() {
 }
 
 #[test]
-fn integer_sum_wrap_and_mean_precision_are_distinct() {
-    // Integer sums retain signed-int64 arithmetic, while means accumulate
-    // in float64 and only then project to the float32 label column.
+fn integer_sums_and_means_are_exact_and_never_wrap() {
+    // An integer sum is exact past int64 (no wrap), and a mean is the
+    // exact sum over the count; each is rounded once to float32.
     let values = || Values::Int(vec![Some(i64::MAX), Some(1)]);
     assert_eq!(
         aggregate_one(Aggregation::Sum, values(), 2).to_bits(),
-        (-9_223_372_036_854_775_808.0_f32).to_bits()
+        9_223_372_036_854_775_808.0_f32.to_bits()
     );
     assert_eq!(
         aggregate_one(Aggregation::Avg, values(), 2).to_bits(),

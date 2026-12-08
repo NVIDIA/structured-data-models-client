@@ -49,12 +49,17 @@ def schema():
         yield Schema.from_source(DuckDBSource(connection))
 
 
-def _forecast(schema, steps):
+def _forecast(schema, steps, **options):
     return PredictiveQuery(
-        f'PREDICT SUM(orders.price, 0, 7, days) FORECAST {steps} '
+        f'PREDICT SUM(orders.price, 0, 1, hours) FORECAST {steps} '
         'TIMEFRAMES FOR EACH users.user_id',
         schema,
-    ).materialize(indices=[0, 1], anchor_time=pd.Timestamp('2024-03-01'))
+    ).materialize(
+        indices=[0, 1],
+        anchor_time=pd.Timestamp('2024-03-01'),
+        num_context_samples=3,
+        **options,
+    )
 
 
 def _predict(request):
@@ -66,7 +71,12 @@ def _predict(request):
 
 
 def test_forecast_calls_have_distinct_request_ids(schema):
-    bodies = _predict(_forecast(schema, 3))
+    with pytest.warns(
+        UserWarning, match=r'\[FORECAST_CALLS\].*3 model calls'
+    ) as said:
+        request = _forecast(schema, 3)
+    assert sum('[FORECAST_CALLS]' in str(w.message) for w in said) == 1
+    bodies = _predict(request)
     ids = [body['metadata']['request_id'] for body in bodies]
     assert len(ids) == 3
     assert all(isinstance(value, str) and value for value in ids)
@@ -78,15 +88,35 @@ def test_caller_can_lower_and_raise_forecast_limit(schema, monkeypatch):
     with pytest.raises(StructuredDataError) as refused:
         _forecast(schema, 3)
     assert refused.value.code == 'INVALID_REQUEST'
+    assert '3 forecast steps means 3 calls' in str(refused.value)
+    assert refused.value.details['limit'] == 2
     monkeypatch.setattr(decompose, 'MOST_PARTS', 3)
     assert len(_predict(_forecast(schema, 3))) == 3
 
 
-@pytest.mark.parametrize('steps', [201, 1_000_000_000])
+@pytest.mark.parametrize('steps', [200, 201])
+def test_default_forecast_admits_steps_beyond_the_old_limit(schema, steps):
+    with pytest.warns(UserWarning) as said:
+        assert len(_forecast(schema, steps).parts) == steps
+    [notice] = [
+        str(w.message) for w in said if '[FORECAST_CALLS]' in str(w.message)
+    ]
+    assert f'{steps} model calls' in notice
+
+
+def test_maximum_forecast_passes_step_limit_before_batch_guard(schema):
+    with pytest.raises(StructuredDataError) as refused:
+        _forecast(schema, 10_000, rows_per_call=1)
+    assert refused.value.code == 'UNSUPPORTED_REQUEST'
+    assert refused.value.details['parts'] == 10_000
+
+
+@pytest.mark.parametrize('steps', [10_001, 1_000_000_000])
 def test_excessive_forecast_is_refused_before_materialization(schema, steps):
     with pytest.raises(StructuredDataError) as refused:
-        _forecast(schema, steps)
+        _forecast(schema, steps, rows_per_call=1)
     assert refused.value.code == 'INVALID_REQUEST'
+    assert 'maximum of 10000' in str(refused.value)
 
 
 def test_lag_types_are_declared_on_each_call(schema):

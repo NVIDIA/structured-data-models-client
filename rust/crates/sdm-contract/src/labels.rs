@@ -31,7 +31,7 @@ pub struct LabelsSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LabelsCall {
-    pub query: String,
+    pub query: crate::question::Question,
     pub size: u64,
     pub max_iterations: u64,
     pub anchor_time: Option<Scalar>,

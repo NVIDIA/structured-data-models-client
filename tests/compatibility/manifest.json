@@ -3884,14 +3884,18 @@
           "Schema.relationships",
           "Table.primary_key",
           "Table.time_column",
-          "Column.stype"
+          "Column.stype",
+          "Column.timestamp_format"
         ],
         "java": [
           "Schema.checkConsistent",
           "Schema.withRelationships",
           "Schema.withPrimaryKey",
           "Schema.withTimeColumn",
-          "Schema.withStype"
+          "Schema.withStype",
+          "Column.timestampFormat",
+          "FromSourceOptions.Builder.timestampFormat",
+          "Schema.withTimestampFormat"
         ]
       },
       "tests": {
@@ -3910,10 +3914,12 @@
           "packages/structured-data-models-client/tests/test_frame_edits_core.py::test_frame_near_unique_key_keeps_observed_duplicate_count",
           "packages/structured-data-models-client/tests/test_frame_edits_core.py::test_frame_copy_and_pickle_preserve_origin_and_edit_isolation",
           "packages/structured-data-models-client/tests/test_frame_edits_core.py::test_adopted_frame_tables_retain_origin_and_relationship_rules",
-          "packages/structured-data-models-client/tests/test_frame_edits_core.py::test_frame_time_edit_preserves_key_exclusion_and_origin",
+          "packages/structured-data-models-client/tests/test_frame_edits_core.py::test_frame_time_edit_of_the_key_keeps_the_key_and_origin",
           "packages/structured-data-models-client/tests/test_frame_edits_core.py::test_manual_and_core_frame_table_adoption_use_shared_edits",
           "packages/structured-data-models-client/tests/test_standalone_schema_core.py::test_standalone_table_constructors_preserve_end_time_role",
-          "packages/structured-data-models-client/tests/test_data_providers.py::test_a_lookup_asked_in_parts_is_answered_as_one"
+          "packages/structured-data-models-client/tests/test_data_providers.py::test_a_lookup_asked_in_parts_is_answered_as_one",
+          "packages/structured-data-models-client/tests/test_timestamp_formats.py::test_column_timestamp_format_can_be_set_and_cleared",
+          "packages/structured-data-models-client/tests/test_timestamp_formats.py::test_clearing_epoch_format_restores_integer_calendar_default"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/SchemaTest.java#theShopIsDescribedAsTheReferenceDescribesIt",
@@ -3925,18 +3931,22 @@
           "java/src/test/java/com/nvidia/sdm/DirectOptionsTest.java#temporalTaskOptionIsRefusedBeforeNetworkAndFalseIsNotTemporal",
           "java/src/test/java/com/nvidia/sdm/DirectOptionsTest.java#nativeInferenceChecksRejectLossyIntegersBeforeSending",
           "java/src/test/java/com/nvidia/sdm/DirectOptionsTest.java#explicitTaskOverridesPqlInferenceForBothScoringPaths",
-          "java/src/test/java/com/nvidia/sdm/DirectOptionsTest.java#frameKeyEditsCheckActualRowsAndPreserveOriginalSchema"
+          "java/src/test/java/com/nvidia/sdm/DirectOptionsTest.java#frameKeyEditsCheckActualRowsAndPreserveOriginalSchema",
+          "java/src/test/java/com/nvidia/sdm/TimestampFormatsTest.java"
         ]
       },
       "gate": "local",
       "ownership": {
         "paths": [
-          "rust/crates/sdm-core/src/edit.rs"
+          "rust/crates/sdm-core/src/edit.rs",
+          "rust/crates/sdm-engine/src/time/text.rs"
         ],
         "operations": [
           "edit_schema",
           "check_column",
-          "assemble_frame_schema"
+          "assemble_frame_schema",
+          "prepare_frame_graph",
+          "describe_source"
         ]
       },
       "scope": {
@@ -3990,7 +4000,8 @@
           "Request",
           "MaterializeOptions",
           "SdmClient.predict",
-          "SdmClient.fit"
+          "SdmClient.fit",
+          "MaterializeOptions.Builder.contextIndices"
         ]
       },
       "tests": {
@@ -4026,7 +4037,18 @@
           "packages/structured-data-models-client/tests/test_tabular_input_families.py::test_native_float_refusal_keeps_specific_diagnostic",
           "packages/structured-data-models-client/tests/test_tabular_input_families.py::test_native_integer_range_after_earlier_column_mutation",
           "packages/structured-data-models-client/tests/test_tabular_input_families.py::test_native_conversion_order_and_nested_options",
-          "packages/structured-data-models-client/tests/test_hosted_predictions_url.py::test_the_client_hands_its_options_to_its_transport"
+          "packages/structured-data-models-client/tests/test_hosted_predictions_url.py::test_the_client_hands_its_options_to_its_transport",
+          "packages/structured-data-models-client/tests/test_context_indices.py::test_no_usable_selected_context_is_explained",
+          "packages/structured-data-models-client/tests/test_context_indices.py::test_omitting_context_selection_keeps_the_existing_default",
+          "packages/structured-data-models-client/tests/test_context_indices.py::test_context_selection_keeps_single_table_tabular_dispatch",
+          "packages/structured-data-models-client/tests/test_context_indices.py::test_small_allowlist_is_not_lost_in_a_large_table_sample",
+          "packages/structured-data-models-client/tests/test_context_indices.py::test_explicit_population_is_selected_after_excluding_scored_rows",
+          "packages/structured-data-models-client/tests/test_context_indices.py::test_explicit_context_still_obeys_sample_cap",
+          "packages/structured-data-models-client/tests/test_context_indices.py::test_tabular_supplied_rows_use_the_explicit_context_selection",
+          "packages/structured-data-models-client/tests/test_context_indices.py::test_tabular_empty_selection_is_refused",
+          "packages/structured-data-models-client/tests/test_context_indices.py::test_complete_tuple_context_keys_keep_both_identity_parts",
+          "packages/structured-data-models-client/tests/test_context_indices.py::test_timestamp_context_ids_use_the_same_precision_as_scoring",
+          "packages/structured-data-models-client/tests/test_context_indices.py::test_selected_temporal_context_keeps_scored_entities_past_windows"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/DirectOptionsTest.java#directSchemaAndOptionsAreOwnedAndInferenceTravelsOnPredictAndScore",
@@ -4047,18 +4069,28 @@
           "java/src/test/java/com/nvidia/sdm/TabularTest.java#emptyScoringDoesNotContactModelAndInvalidTasksFailAtConstruction",
           "java/src/test/java/com/nvidia/sdm/TabularTest.java#dictionaryInputPreservesValuesAndCallerOwnership",
           "java/src/test/java/com/nvidia/sdm/TabularTest.java#inferenceAdmissionIsSharedAcrossPredictionAndSessions",
-          "java/src/test/java/com/nvidia/sdm/internal/HostedPredictionsTest.java#anExactUrlIsPostedToAsItIsWithABearerToken"
+          "java/src/test/java/com/nvidia/sdm/internal/HostedPredictionsTest.java#anExactUrlIsPostedToAsItIsWithABearerToken",
+          "java/src/test/java/com/nvidia/sdm/ContextIndicesTest.java#selectedContextExcludesScoredAndUnlabelledCustomers",
+          "java/src/test/java/com/nvidia/sdm/ContextIndicesTest.java#singleTableSelectionKeepsTabularDispatch"
         ]
       },
       "gate": "local",
       "ownership": {
         "paths": [
-          "rust/crates/sdm-core/src/direct.rs"
+          "rust/crates/sdm-core/src/direct.rs",
+          "rust/crates/sdm-core/src/materialize.rs",
+          "rust/crates/sdm-core/src/materialize/composite.rs",
+          "rust/crates/sdm-core/src/tabular_selection.rs",
+          "rust/crates/sdm-core/src/tabular_arrow.rs"
         ],
         "operations": [
           "prepare_direct",
           "check_direct_shape",
-          "check_direct_option"
+          "check_direct_option",
+          "materialize",
+          "materialize_frames",
+          "filter_tabular_rows",
+          "tabular_arrow"
         ]
       },
       "scope": {
@@ -4180,12 +4212,14 @@
           "packages/structured-data-models-client/tests/test_result_merge_core.py::test_error_order_and_single_identity_do_not_invoke_custom_comparison",
           "packages/structured-data-models-client/tests/test_result_merge_core.py::test_missing_temporal_and_recursive_container_observations",
           "packages/structured-data-models-client/tests/test_result_merge_core.py::test_aware_datetimes_compare_by_instant_across_dst_folds",
-          "packages/structured-data-models-client/tests/test_result_merge_core.py::test_aware_datetime_conversion_does_not_overflow_at_year_boundary"
+          "packages/structured-data-models-client/tests/test_result_merge_core.py::test_aware_datetime_conversion_does_not_overflow_at_year_boundary",
+          "packages/structured-data-models-client/tests/test_candidate_prediction.py::test_merged_candidate_metadata_counts_all_calls_and_incomplete_parts"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/ResultInspectionTest.java#endpointDiscoveryUsesTheServerAndEnforcesClosedState",
           "java/src/test/java/com/nvidia/sdm/ResultInspectionTest.java#directResultsMergeWithoutAnotherPredictionAndRejectDifferentOutputs",
-          "java/src/test/java/com/nvidia/sdm/ResultInspectionTest.java#rankingPartsRemainUsableAndUnscoredCandidatesSurviveMerge"
+          "java/src/test/java/com/nvidia/sdm/ResultInspectionTest.java#rankingPartsRemainUsableAndUnscoredCandidatesSurviveMerge",
+          "java/src/test/java/com/nvidia/sdm/CandidatePredictionTest.java#rankingsAndExplicitLabelsUseTheSameBinaryModel"
         ]
       },
       "gate": "local",
@@ -4452,7 +4486,8 @@
           "provider.DataRequest"
         ],
         "java": [
-          "Source"
+          "Source",
+          "provider.DataRequest.KeySet.openReader"
         ]
       },
       "tests": {
@@ -4467,7 +4502,11 @@
           "java/src/test/java/com/nvidia/sdm/internal/HostProviderVectorsTest.java#eachCapabilitiesReadAndWrittenAgainAreTheOnesSent",
           "java/src/test/java/com/nvidia/sdm/internal/HostProviderVectorsTest.java#eachFailureReadAndWrittenAgainTellsTheSame",
           "java/src/test/java/com/nvidia/sdm/internal/HostProviderVectorsTest.java#aValueKeepsItsExactType",
-          "java/src/test/java/com/nvidia/sdm/BuiltInSourceAnswerTest.java#aBuiltInSourceAnswersDirectlyWhatARunReceives"
+          "java/src/test/java/com/nvidia/sdm/BuiltInSourceAnswerTest.java#aBuiltInSourceAnswersDirectlyWhatARunReceives",
+          "java/src/test/java/com/nvidia/sdm/SourceStreamingTest.java",
+          "java/src/test/java/com/nvidia/sdm/internal/ArrowPageTest.java",
+          "java/src/test/java/com/nvidia/sdm/OptimizedSourceTest.java",
+          "java/src/test/java/com/nvidia/sdm/KeySetRereadTest.java"
         ],
         "python": [
           "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_is_read_as_the_shared_vectors_say",
@@ -4481,7 +4520,11 @@
           "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
           "packages/structured-data-models-client/tests/test_data_providers.py::test_each_capabilities_read_and_written_again_are_the_ones_sent",
           "packages/structured-data-models-client/tests/test_data_providers.py::test_each_failure_read_and_written_again_tells_the_same",
-          "packages/structured-data-models-client/tests/test_data_providers.py::test_a_value_keeps_its_exact_type"
+          "packages/structured-data-models-client/tests/test_data_providers.py::test_a_value_keeps_its_exact_type",
+          "packages/structured-data-models-client/tests/test_source_streaming.py",
+          "packages/structured-data-models-client/tests/test_derived_time_streaming.py",
+          "packages/structured-data-models-client/tests/test_source_optimized.py",
+          "packages/structured-data-models-client/tests/test_source_boolean_flags.py"
         ]
       },
       "gate": "local",
@@ -4491,7 +4534,10 @@
           "packages/structured-data-models-client/src/sdm_client/_rust/host_providers.py",
           "rust/crates/sdm-data/src/parts.rs",
           "packages/structured-data-models-client/src/sdm_client/_rust/sql_kit.py",
-          "java/src/main/java/com/nvidia/sdm/internal/KitRun.java"
+          "java/src/main/java/com/nvidia/sdm/internal/KitRun.java",
+          "java/src/main/java/com/nvidia/sdm/internal/Host.java",
+          "java/src/main/java/com/nvidia/sdm/internal/ArrowPage.java",
+          "packages/structured-data-models-client/src/sdm_client/_rust/run.py"
         ],
         "operations": [],
         "host_only_reason": "A caller's own provider answers the core's data requests in Java or Python; the operations are the ones every source answers."
@@ -5049,10 +5095,12 @@
       "gate": "local",
       "apis": {
         "python": [
-          "PredictiveQuery.materialize"
+          "PredictiveQuery.materialize",
+          "SDMClient.predict_candidates"
         ],
         "java": [
-          "RelationalMaterializer"
+          "RelationalMaterializer",
+          "SdmClient.predictCandidates"
         ]
       },
       "tests": {
@@ -5061,7 +5109,16 @@
           "packages/structured-data-models-client/tests/test_frame_materialize_core.py::test_materializer_snapshot_does_not_alias_input_buffers",
           "packages/structured-data-models-client/tests/test_frame_materialize_core.py::test_temporal_frame_materialization",
           "packages/structured-data-models-client/tests/test_frame_materialize_core.py::test_link_prediction_frame_materialization",
-          "packages/structured-data-models-client/tests/test_frame_materialize_core.py::test_composite_neighbor_identity_is_materialized"
+          "packages/structured-data-models-client/tests/test_frame_materialize_core.py::test_composite_neighbor_identity_is_materialized",
+          "packages/structured-data-models-client/tests/test_complete_context_windows.py",
+          "packages/structured-data-models-client/tests/test_related_value_lookups.py",
+          "packages/structured-data-models-client/tests/test_nullable_integer_ids.py",
+          "packages/structured-data-models-client/tests/test_nested_count_filters.py",
+          "packages/structured-data-models-client/tests/test_chain_aggregation_integrity.py",
+          "packages/structured-data-models-client/tests/test_an_unbounded_past_window_filters_the_entities.py",
+          "packages/structured-data-models-client/tests/test_exact_label_sums.py::test_filtered_sums_discard_extra_source_rows_before_adding",
+          "packages/structured-data-models-client/tests/test_undated_model_inputs.py",
+          "packages/structured-data-models-client/tests/test_candidate_prediction.py"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/RelationalTest.java#candidateNumbersKeepTheirExactValuesAcrossTheBoundary",
@@ -5076,12 +5133,21 @@
           "java/src/test/java/com/nvidia/sdm/RelationalTest.java#equivalentQuoteStylesKeepTheSameSessionQuestion",
           "java/src/test/java/com/nvidia/sdm/RelationalTest.java#ordinaryNumericCandidateTypesKeepExactIntegralValues",
           "java/src/test/java/com/nvidia/sdm/RelationalTest.java#laterSessionFailureRetainsAlreadyAnsweredRows",
-          "java/src/test/java/com/nvidia/sdm/RelationalTest.java#failedDeleteCanRetryAndClientCloseAttemptsEverySession"
+          "java/src/test/java/com/nvidia/sdm/RelationalTest.java#failedDeleteCanRetryAndClientCloseAttemptsEverySession",
+          "java/src/test/java/com/nvidia/sdm/CompleteContextWindowsTest.java",
+          "java/src/test/java/com/nvidia/sdm/RelatedValueLookupsTest.java",
+          "java/src/test/java/com/nvidia/sdm/CandidatePredictionTest.java"
         ]
       },
       "ownership": {
         "paths": [
-          "rust/crates/sdm-core/src/materialize.rs"
+          "rust/crates/sdm-core/src/materialize.rs",
+          "rust/crates/sdm-core/src/materialize/lookups.rs",
+          "rust/crates/sdm-core/src/subgraph.rs",
+          "rust/crates/sdm-engine/src/frames.rs",
+          "rust/crates/sdm-core/src/ranking/prediction.rs",
+          "rust/crates/sdm-request/src/ranking.rs",
+          "rust/crates/sdm-request/src/items.rs"
         ],
         "operations": [
           "materialize",
@@ -5330,19 +5396,27 @@
           "packages/structured-data-models-client/tests/test_frame_materialize_core.py::test_sanitization_report_is_durable_and_includes_clean_tables",
           "packages/structured-data-models-client/tests/test_frame_materialize_core.py::test_sanitization_exclusive_drop_precedence_and_no_key_table",
           "packages/structured-data-models-client/tests/test_frame_sessions_core.py::test_sanitization_report_survives_prediction_and_close",
-          "packages/structured-data-models-client/tests/test_frame_materialize_core.py::test_decomposed_requests_retain_sanitization_report"
+          "packages/structured-data-models-client/tests/test_frame_materialize_core.py::test_decomposed_requests_retain_sanitization_report",
+          "packages/structured-data-models-client/tests/test_missing_score_ids.py::test_unavailable_table_names_are_immutable_and_legacy_construction_still_works",
+          "packages/structured-data-models-client/tests/test_missing_score_ids.py::test_sampled_sources_name_tables_without_whole_table_counts"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/RelationalTest.java#sanitizationReportSurvivesRequestPersistence",
           "java/src/test/java/com/nvidia/sdm/RelationalTest.java#sanitizationCountsDuplicateBeforeNullTime",
           "java/src/test/java/com/nvidia/sdm/RelationalTest.java#failedDeleteCanRetryAndClientCloseAttemptsEverySession",
-          "java/src/test/java/com/nvidia/sdm/RelationalTest.java#decomposedRequestsRetainSanitizationReport"
+          "java/src/test/java/com/nvidia/sdm/RelationalTest.java#decomposedRequestsRetainSanitizationReport",
+          "java/src/test/java/com/nvidia/sdm/ARefusalNamesTheCallersValuesTest.java#unavailableTableNamesAreImmutableAndLegacyReportsRestore",
+          "java/src/test/java/com/nvidia/sdm/ARefusalNamesTheCallersValuesTest.java#sourcePreparationReportsNameTheUncheckedTables"
         ]
       },
       "gate": "local",
       "ownership": {
         "paths": [
-          "rust/crates/sdm-core/src/direct.rs"
+          "rust/crates/sdm-core/src/direct.rs",
+          "packages/structured-data-models-client/src/sdm_client/sanitization.py",
+          "packages/structured-data-models-client/src/sdm_client/materializers/relational.py",
+          "java/src/main/java/com/nvidia/sdm/SanitizationReport.java",
+          "java/src/main/java/com/nvidia/sdm/Request.java"
         ],
         "operations": [
           "prepare_direct"
@@ -5532,7 +5606,8 @@
           "Schema.without_table",
           "Schema.with_relationship",
           "Schema.without_relationship",
-          "Schema.link_origins"
+          "Schema.link_origins",
+          "Schema.with_unique_relationship"
         ],
         "java": [
           "Schema.inferMetadata",
@@ -5540,25 +5615,35 @@
           "Schema.withoutTable",
           "Schema.withRelationship",
           "Schema.withoutRelationship",
-          "Schema.linkOrigins"
+          "Schema.linkOrigins",
+          "Schema.withUniqueRelationship"
         ]
       },
       "tests": {
         "python": [
-          "packages/structured-data-models-client/tests/test_schema_refinement.py"
+          "packages/structured-data-models-client/tests/test_schema_refinement.py",
+          "packages/structured-data-models-client/tests/test_unique_relationships.py"
         ],
         "java": [
-          "java/src/test/java/com/nvidia/sdm/SchemaRefinementTest.java"
+          "java/src/test/java/com/nvidia/sdm/SchemaRefinementTest.java",
+          "java/src/test/java/com/nvidia/sdm/UniqueRelationshipTest.java"
         ]
       },
       "gate": "local",
       "note": "Shared fixtures verify detached edits, recorded link origin, explicit choices and persistence; provider materialization checks the unchanged sampler boundary.",
       "ownership": {
         "paths": [
-          "rust/crates/sdm-core/src/edit.rs"
+          "rust/crates/sdm-core/src/edit.rs",
+          "rust/crates/sdm-schema/src/edit.rs",
+          "rust/crates/sdm-core/src/materialize/relationships.rs"
         ],
         "operations": [
-          "edit_schema"
+          "edit_schema",
+          "materialize",
+          "materialize_frames",
+          "labels_source",
+          "labels_frames",
+          "materialize_examples"
         ]
       },
       "scope": {
@@ -5591,17 +5676,32 @@
       },
       "tests": {
         "python": [
-          "packages/structured-data-models-client/tests/test_labels.py"
+          "packages/structured-data-models-client/tests/test_labels.py",
+          "packages/structured-data-models-client/tests/test_related_value_lookups.py",
+          "packages/structured-data-models-client/tests/test_nullable_integer_ids.py",
+          "packages/structured-data-models-client/tests/test_nested_count_filters.py",
+          "packages/structured-data-models-client/tests/test_chain_aggregation_integrity.py",
+          "packages/structured-data-models-client/tests/test_an_unbounded_past_window_filters_the_entities.py",
+          "packages/structured-data-models-client/tests/test_missing_channel_filters.py",
+          "packages/structured-data-models-client/tests/test_exact_label_sums.py::test_filtered_sums_discard_extra_source_rows_before_adding",
+          "packages/structured-data-models-client/tests/test_target_path_completeness.py"
         ],
         "java": [
-          "java/src/test/java/com/nvidia/sdm/LabelsTest.java"
+          "java/src/test/java/com/nvidia/sdm/LabelsTest.java",
+          "java/src/test/java/com/nvidia/sdm/RelatedValueLookupsTest.java",
+          "java/src/test/java/com/nvidia/sdm/NestedCountFiltersTest.java",
+          "java/src/test/java/com/nvidia/sdm/LabelArithmeticTest.java",
+          "java/src/test/java/com/nvidia/sdm/TargetPathCompletenessTest.java"
         ]
       },
       "gate": "local",
       "note": "Shared independent scalar/temporal/link/forecast labels across memory and SQLite/DuckDB; no model call; live warehouse read-only proof is separate.",
       "ownership": {
         "paths": [
-          "rust/crates/sdm-core/src/materialize.rs"
+          "rust/crates/sdm-core/src/materialize.rs",
+          "rust/crates/sdm-core/src/materialize/lookups.rs",
+          "rust/crates/sdm-core/src/materialize/path.rs",
+          "rust/crates/sdm-engine/src/labels.rs"
         ],
         "operations": [
           "labels_frames",
@@ -6087,9 +6187,158 @@
           "reason": "Exact class-label identity and presentation are tested here; this does not expand general model dtype admission."
         }
       }
+    },
+    {
+      "id": "window-clock",
+      "apis": {
+        "python": [
+          "PredictiveQuery"
+        ],
+        "java": [
+          "PredictiveQuery.windowOn"
+        ]
+      },
+      "tests": {
+        "python": [
+          "packages/structured-data-models-client/tests/test_window_on.py::test_window_on_picks_the_order_date",
+          "packages/structured-data-models-client/tests/test_window_on.py::test_two_clocks_on_the_path_are_refused_naming_both",
+          "packages/structured-data-models-client/tests/test_ambiguous_links.py::test_naming_a_link_predicts_for_the_table_it_points_at"
+        ],
+        "java": [
+          "java/src/test/java/com/nvidia/sdm/WindowOnTest.java#twoClocksAreRefusedUntilWindowOnPicksOne"
+        ]
+      },
+      "gate": "local",
+      "ownership": {
+        "paths": [
+          "rust/crates/sdm-plan/src/clock.rs",
+          "rust/crates/sdm-core/src/materialize/clock.rs"
+        ],
+        "operations": [
+          "validate_query",
+          "materialize",
+          "materialize_frames",
+          "labels_source",
+          "labels_frames"
+        ]
+      },
+      "scope": {
+        "scenarios": {
+          "refs": [],
+          "reason": "Which table a window counts by is a query option; its focused tests check labels against pandas on every source."
+        },
+        "input_paths": {
+          "refs": [],
+          "reason": "window_on travels with the query text on every input route; its focused tests cover the routes."
+        },
+        "type_contracts": {
+          "refs": [],
+          "reason": "This group does not define dtype or semantic-type admission."
+        }
+      }
+    },
+    {
+      "id": "path-choice",
+      "apis": {
+        "python": [
+          "PredictiveQuery"
+        ],
+        "java": [
+          "PredictiveQuery.via"
+        ]
+      },
+      "tests": {
+        "python": [
+          "packages/structured-data-models-client/tests/test_ambiguous_links.py::test_naming_a_link_predicts_for_the_table_it_points_at",
+          "packages/structured-data-models-client/tests/test_parallel_link_choice.py",
+          "packages/structured-data-models-client/tests/test_path_choice.py"
+        ],
+        "java": [
+          "java/src/test/java/com/nvidia/sdm/PathChoiceTest.java#via_picks_the_other_path",
+          "java/src/test/java/com/nvidia/sdm/PathChoiceTest.java#parallel_links_require_a_choice",
+          "java/src/test/java/com/nvidia/sdm/PathChoiceTest.java#via_picks_the_bill_to_path"
+        ]
+      },
+      "gate": "local",
+      "ownership": {
+        "paths": [
+          "rust/crates/sdm-plan/src/choose.rs",
+          "rust/crates/sdm-plan/src/ambiguity.rs",
+          "rust/crates/sdm-plan/src/lib.rs",
+          "rust/crates/sdm-plan/src/search.rs"
+        ],
+        "operations": [
+          "validate_query",
+          "materialize",
+          "materialize_frames",
+          "labels_source",
+          "labels_frames"
+        ]
+      },
+      "scope": {
+        "scenarios": {
+          "refs": [],
+          "reason": "Which path a query follows is a query option; its focused tests check the path picked and the refusal."
+        },
+        "input_paths": {
+          "refs": [],
+          "reason": "via travels with the query text on every input route; its focused tests cover the routes."
+        },
+        "type_contracts": {
+          "refs": [],
+          "reason": "This group does not define dtype or semantic-type admission."
+        }
+      }
+    },
+    {
+      "id": "static-range-labels",
+      "apis": {
+        "python": [
+          "StaticRangeTarget",
+          "Schema.static_range_labels"
+        ],
+        "java": [
+          "StaticRangeTarget",
+          "Schema.staticRangeLabels"
+        ]
+      },
+      "tests": {
+        "python": [
+          "packages/structured-data-models-client/tests/test_static_range_labels.py"
+        ],
+        "java": [
+          "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java"
+        ]
+      },
+      "gate": "local",
+      "note": "Explicit static outcomes reuse exact SUM and supplied examples. Calendar/instant bounds, overlap, complete coverage, missing amounts, read limits and feature cutoffs are independent assertions. SQL and representative custom Sources are covered; real Pyramid is unavailable.",
+      "ownership": {
+        "paths": [
+          "rust/crates/sdm-core/src/materialize/static_range.rs",
+          "rust/crates/sdm-engine/src/labels.rs"
+        ],
+        "operations": [
+          "static_range_labels",
+          "materialize_examples"
+        ]
+      },
+      "scope": {
+        "scenarios": {
+          "refs": [],
+          "reason": "Focused range calculations produce labels without a model; supplied-example tests check the subsequent static regression payload."
+        },
+        "input_paths": {
+          "refs": [],
+          "reason": "This operation reads an existing admitted Schema and is not a new input route."
+        },
+        "type_contracts": {
+          "refs": [],
+          "reason": "Focused tests check exact keys and supported amount/date representations, without claiming a new general type-admission rule."
+        }
+      }
     }
   ],
-  "public_api_snapshot_sha256": "8ee637593930eff8cbe44cb1f706658a6b726af06f8a7fbe87edae3d3c21581b",
+  "public_api_snapshot_sha256": "a6ba79d8064abc5cef3f17513385fa6451fdab74f66410eede54f61188ffab30",
   "api_inventory": {
     "python": {
       "sdm_api.Endpoint": {
@@ -6162,13 +6411,28 @@
         "capability": "wire-vocabulary"
       },
       "sdm_client.Column": {
-        "capability": "schema-edits"
+        "capability": "schema-edits",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_timestamp_formats.py::test_column_timestamp_format_can_be_set_and_cleared",
+            "behavior": "The public column constructor accepts an explicit date pattern or epoch unit and retains the old default when omitted."
+          }
+        ]
       },
       "sdm_client.Column.check_consistent": {
         "capability": "schema-edits"
       },
       "sdm_client.Column.stype_declared": {
         "capability": "schema-edits"
+      },
+      "sdm_client.Column.timestamp_format": {
+        "capability": "schema-edits",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_timestamp_formats.py::test_clearing_epoch_format_restores_integer_calendar_default",
+            "behavior": "Assigning None to an epoch format restores the integer YYYYMMDD clock for later labels."
+          }
+        ]
       },
       "sdm_client.Column.untyped": {
         "capability": "schema-edits"
@@ -6903,7 +7167,17 @@
         "capability": "results-merge"
       },
       "sdm_client.PredictiveQuery": {
-        "capability": "direct-dtypes-options"
+        "capability": "window-clock",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_window_on.py::test_window_on_picks_the_order_date",
+            "behavior": "window_on names the table whose time the target window counts by, and labels match a pandas computation on every source."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_ambiguous_links.py::test_naming_a_link_predicts_for_the_table_it_points_at",
+            "behavior": "via names the link columns the query paths must use."
+          }
+        ]
       },
       "sdm_client.PredictiveQuery.labels": {
         "capability": "labels-only",
@@ -6915,7 +7189,53 @@
         ]
       },
       "sdm_client.PredictiveQuery.materialize": {
-        "capability": "direct-dtypes-options"
+        "capability": "direct-dtypes-options",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_context_indices.py::test_no_usable_selected_context_is_explained",
+            "behavior": "Empty, all-scored and all-unlabelled context selections produce a structured context_rows=0 or no_label error."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_context_indices.py::test_omitting_context_selection_keeps_the_existing_default",
+            "behavior": "Passing context_indices=None produces the same payloads as omitting it."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_context_indices.py::test_context_selection_keeps_single_table_tabular_dispatch",
+            "behavior": "An unrelated single table stays on the default or explicit Tabular path while selecting the exact eligible context and preserving scoring IDs."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_context_indices.py::test_small_allowlist_is_not_lost_in_a_large_table_sample",
+            "behavior": "Three eligible context IDs in a 12,000-row table are selected before sampling and all survive on frames, DuckDB and a partial custom source."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_context_indices.py::test_explicit_population_is_selected_after_excluding_scored_rows",
+            "behavior": "An explicit context population excludes scored rows before selecting eligible static examples. Default seeded selection remains compatible with 2.0.0."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_context_indices.py::test_explicit_context_still_obeys_sample_cap",
+            "behavior": "num_context_samples narrows the allowed, labelled, unscored context to the requested count."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_context_indices.py::test_tabular_supplied_rows_use_the_explicit_context_selection",
+            "behavior": "Supplied Tabular scoring rows retain independent context selection while scoring-key overlap and missing labels are removed."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_context_indices.py::test_tabular_empty_selection_is_refused",
+            "behavior": "Tabular rejects empty, all-scored and all-unlabelled selections with context_rows=0."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_context_indices.py::test_complete_tuple_context_keys_keep_both_identity_parts",
+            "behavior": "Composite context IDs use the complete declared tuple, deduplicate repeated tuples and exclude the scored tuple without excluding another row sharing one component."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_context_indices.py::test_timestamp_context_ids_use_the_same_precision_as_scoring",
+            "behavior": "Microsecond timestamp context and scoring values are accepted on frames, DuckDB and a partial custom source, producing three usable examples with the expected labels after exclusions."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_context_indices.py::test_selected_temporal_context_keeps_scored_entities_past_windows",
+            "behavior": "An explicit temporal context can retain the scored entities' earlier windows, bounded by the context anchor."
+          }
+        ]
       },
       "sdm_client.RelationalTask": {
         "capability": "custom-examples",
@@ -7143,6 +7463,14 @@
           {
             "test": "packages/structured-data-models-client/tests/test_frame_materialize_core.py::test_sanitization_report_is_durable_and_includes_clean_tables",
             "behavior": "Public report access retains exact input/output and dropped-row counters, frozen values and persistence."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_missing_score_ids.py::test_unavailable_table_names_are_immutable_and_legacy_construction_still_works",
+            "behavior": "Default-empty unavailable table names preserve legacy construction and immutable values."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_missing_score_ids.py::test_sampled_sources_name_tables_without_whole_table_counts",
+            "behavior": "SQL and custom Source reports name original tables without fabricated counts or added scans, and survive saved requests."
           }
         ]
       },
@@ -7171,7 +7499,13 @@
         "capability": "schema-edits"
       },
       "sdm_client.Schema.from_data": {
-        "capability": "schema-edits"
+        "capability": "schema-edits",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_timestamp_formats.py::test_clearing_epoch_format_restores_integer_calendar_default",
+            "behavior": "The factory accepts a per-table timestamp format mapping. Entity labels use the declared epoch unit."
+          }
+        ]
       },
       "sdm_client.Schema.from_relbench": {
         "capability": "relbench",
@@ -7188,6 +7522,10 @@
           {
             "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_a_lookup_asked_in_parts_is_answered_as_one",
             "behavior": "A schema is built from a caller's own Source, which declares no keys, with the keys the caller names."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_timestamp_formats.py::test_clearing_epoch_format_restores_integer_calendar_default",
+            "behavior": "The factory accepts a per-table timestamp format mapping. Entity labels use the declared epoch unit."
           }
         ]
       },
@@ -7704,8 +8042,8 @@
         "capability": "data-providers",
         "assertions": [
           {
-            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_capabilities_declared_is_sent_as_the_shared_vectors_say",
-            "behavior": "Declared capabilities reach the core as the shared vectors write them, in both languages."
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_capabilities_read_and_written_again_are_the_ones_sent",
+            "behavior": "Optional grouped, derived-clock and exact path capabilities reach the core independently and default to disabled."
           }
         ]
       },
@@ -8064,8 +8402,8 @@
         "capability": "data-providers",
         "assertions": [
           {
-            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_is_read_as_the_shared_vectors_say",
-            "behavior": "Each request and filter the core sends is read into the public types as the shared vectors say, in both languages."
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
           }
         ]
       },
@@ -8492,6 +8830,24 @@
           }
         ]
       },
+      "sdm_client.provider.KeySet.reader": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Every request, filter, value type and derived relation is read into the public types and written back exactly as the core sent it, in both languages."
+          }
+        ]
+      },
+      "sdm_client.provider.KeySet.schema": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Every request, filter, value type and derived relation is read into the public types and written back exactly as the core sent it, in both languages."
+          }
+        ]
+      },
       "sdm_client.provider.Lookup": {
         "capability": "data-providers",
         "assertions": [
@@ -8748,8 +9104,8 @@
         "capability": "data-providers",
         "assertions": [
           {
-            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_is_read_as_the_shared_vectors_say",
-            "behavior": "Each request and filter the core sends is read into the public types as the shared vectors say, in both languages."
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
           }
         ]
       },
@@ -9181,6 +9537,373 @@
       },
       "sdm_connectors.resolve_sql": {
         "capability": "sql-helpers"
+      },
+      "sdm_client.Schema.with_unique_relationship": {
+        "capability": "schema-refinement",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_unique_relationships.py::test_unique_alternate_key_preserves_product_ids_totals_and_filters",
+            "behavior": "Unique alternate-key links preserve primary IDs, exact totals and filters across frames, SQL and custom Sources."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_unique_relationships.py::test_unique_relationship_rejects_ambiguous_or_unlinked_sales",
+            "behavior": "Duplicate target values and unlinked source rows fail before sampling without changing ordinary relationships."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_unique_relationships.py::test_explicitly_unlinked_sales_are_reported_and_contribute_to_no_product",
+            "behavior": "Explicitly allowed missing and unmatched source keys are counted and excluded from product totals."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_unique_relationships.py::test_unique_relationship_survives_schema_edits_and_serialization",
+            "behavior": "Constraints survive snapshots, saved schemas and unrelated edits, and are removed with their relationship."
+          }
+        ]
+      },
+      "sdm_client.provider.Capabilities.derived_times": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_capabilities_read_and_written_again_are_the_ones_sent",
+            "behavior": "Optional grouped, derived-clock and exact path capabilities reach the core independently and default to disabled."
+          }
+        ]
+      },
+      "sdm_client.provider.Capabilities.grouped_relations": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_capabilities_read_and_written_again_are_the_ones_sent",
+            "behavior": "Optional grouped, derived-clock and exact path capabilities reach the core independently and default to disabled."
+          }
+        ]
+      },
+      "sdm_client.provider.Capabilities.join_paths": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_capabilities_read_and_written_again_are_the_ones_sent",
+            "behavior": "Optional grouped, derived-clock and exact path capabilities reach the core independently and default to disabled."
+          }
+        ]
+      },
+      "sdm_client.provider.DerivedTimeColumn": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.DerivedTimeStep": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.Grouped": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.Grouped.binary_order": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.Grouped.cutoff": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.Grouped.floats": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.Grouped.stored": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.GroupedSide": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.GroupedSide.members": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.Masked": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.PATH_COUNT": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_source_optimized.py::test_optional_path_totals_match_bounded_fallback",
+            "behavior": "Named answer columns deliver exact aggregate labels through a real non-SQL Source."
+          }
+        ]
+      },
+      "sdm_client.provider.PATH_GROUP": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_source_optimized.py::test_optional_path_totals_match_bounded_fallback",
+            "behavior": "Named answer columns deliver exact aggregate labels through a real non-SQL Source."
+          }
+        ]
+      },
+      "sdm_client.provider.PATH_HIGH": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_source_optimized.py::test_optional_path_totals_match_bounded_fallback",
+            "behavior": "Named answer columns deliver exact aggregate labels through a real non-SQL Source."
+          }
+        ]
+      },
+      "sdm_client.provider.PATH_LOW": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_source_optimized.py::test_optional_path_totals_match_bounded_fallback",
+            "behavior": "Named answer columns deliver exact aggregate labels through a real non-SQL Source."
+          }
+        ]
+      },
+      "sdm_client.provider.PATH_VALUE": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_source_optimized.py::test_optional_path_totals_match_bounded_fallback",
+            "behavior": "Named answer columns deliver exact aggregate labels through a real non-SQL Source."
+          }
+        ]
+      },
+      "sdm_client.provider.PathAggregation": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.PathAggregation.COUNT": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.PathAggregation.MAX": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.PathAggregation.MIN": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.PathAggregation.SUM": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.PathHop": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.PathRead": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.PathTotal": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.PathTotals": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.PathTotals.name": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.Relation.derived_time": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.Relation.group": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.Relation.mask": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.TimeReading": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.TimeReading.TIME": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.provider.TimeReading.YYYYMMDD": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
+            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
+          }
+        ]
+      },
+      "sdm_client.SanitizationReport.unavailable_tables": {
+        "capability": "sanitization-reports",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_missing_score_ids.py::test_unavailable_table_names_are_immutable_and_legacy_construction_still_works",
+            "behavior": "Default-empty unavailable table names preserve legacy construction and immutable values."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_missing_score_ids.py::test_sampled_sources_name_tables_without_whole_table_counts",
+            "behavior": "SQL and custom Source reports name original tables without fabricated counts or added scans, and survive saved requests."
+          }
+        ]
+      },
+      "sdm_client.Schema.static_range_labels": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_static_range_labels.py::test_static_ranges_feed_static_predictions_without_future_sales",
+            "behavior": "Explicit product/date policies produce independent totals20 and0, omit incomplete outcomes, preserve IDs and prevent future events from entering static model inputs."
+          }
+        ]
+      },
+      "sdm_client.StaticRangeTarget": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_static_range_labels.py::test_static_ranges_feed_static_predictions_without_future_sales",
+            "behavior": "Explicit product/date policies produce independent totals20 and0, omit incomplete outcomes, preserve IDs and prevent future events from entering static model inputs."
+          }
+        ]
+      },
+      "sdm_client.SDMClient.predict_candidates": {
+        "capability": "relational-materialization",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_candidate_prediction.py::test_streamed_candidates_preserve_payloads_and_answers",
+            "behavior": "Streamed inference preserves ordinary payloads, answers and sampler state across frames, SQL and partial non-SQL Sources."
+          }
+        ]
       }
     },
     "java": {
@@ -9246,6 +9969,15 @@
       },
       "com.nvidia.sdm.Column#public java.lang.String toString();": {
         "capability": "schema-edits"
+      },
+      "com.nvidia.sdm.Column#public java.util.Optional<java.lang.String> timestampFormat();": {
+        "capability": "schema-edits",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/TimestampFormatsTest.java#formatsControlLabelsAndImmutableEdits",
+            "behavior": "Column.timestampFormat returns the declared format and an empty Optional after clearing."
+          }
+        ]
       },
       "com.nvidia.sdm.ColumnExplanations": {
         "capability": "column-explanations",
@@ -10048,6 +10780,15 @@
       "com.nvidia.sdm.FromSourceOptions$Builder#public com.nvidia.sdm.FromSourceOptions$Builder timeColumn(java.lang.String, java.lang.String);": {
         "capability": "schema-edits"
       },
+      "com.nvidia.sdm.FromSourceOptions$Builder#public com.nvidia.sdm.FromSourceOptions$Builder timestampFormat(java.lang.String, java.lang.String, java.lang.String);": {
+        "capability": "schema-edits",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/TimestampFormatsTest.java#formatsControlLabelsAndImmutableEdits",
+            "behavior": "The source builder configures a per-column date pattern before extraction and the resulting labels honor day-first order."
+          }
+        ]
+      },
       "com.nvidia.sdm.GradientExplanations": {
         "capability": "gradient-explanations"
       },
@@ -10251,6 +10992,24 @@
       },
       "com.nvidia.sdm.MaterializeOptions$Builder#public com.nvidia.sdm.MaterializeOptions$Builder contextAnchorTime(java.time.LocalDateTime);": {
         "capability": "direct-dtypes-options"
+      },
+      "com.nvidia.sdm.MaterializeOptions$Builder#public com.nvidia.sdm.MaterializeOptions$Builder contextIndices(java.lang.Object...);": {
+        "capability": "direct-dtypes-options",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/ContextIndicesTest.java#singleTableSelectionKeepsTabularDispatch",
+            "behavior": "Varargs context selection retains the exact two eligible labels under default and explicit Tabular dispatch and refuses a selection containing only scored or unlabelled rows."
+          }
+        ]
+      },
+      "com.nvidia.sdm.MaterializeOptions$Builder#public com.nvidia.sdm.MaterializeOptions$Builder contextIndices(java.util.List<?>);": {
+        "capability": "direct-dtypes-options",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/ContextIndicesTest.java#selectedContextExcludesScoredAndUnlabelledCustomers",
+            "behavior": "List-based context selection retains customers 2 and 3 with their exact labels across two prediction batches on frames, custom sources and DuckDB; shuffled service replies map each row_index to the original scoring ID."
+          }
+        ]
       },
       "com.nvidia.sdm.MaterializeOptions$Builder#public com.nvidia.sdm.MaterializeOptions$Builder contextTimeLimit(java.time.Duration);": {
         "capability": "context-reports",
@@ -10483,6 +11242,24 @@
       "com.nvidia.sdm.PredictiveQuery": {
         "capability": "direct-dtypes-options"
       },
+      "com.nvidia.sdm.PredictiveQuery#public com.nvidia.sdm.PredictiveQuery via(java.util.List<java.lang.String>);": {
+        "capability": "path-choice",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/PathChoiceTest.java#via_picks_the_other_path",
+            "behavior": "via names the link columns the query paths must use."
+          }
+        ]
+      },
+      "com.nvidia.sdm.PredictiveQuery#public com.nvidia.sdm.PredictiveQuery windowOn(java.lang.String);": {
+        "capability": "window-clock",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/WindowOnTest.java#twoClocksAreRefusedUntilWindowOnPicksOne",
+            "behavior": "windowOn names the table whose time the target window counts by, giving the labels Python gives."
+          }
+        ]
+      },
       "com.nvidia.sdm.PredictiveQuery#public com.nvidia.sdm.Request materialize(com.nvidia.sdm.RelationalMaterializer, com.nvidia.sdm.MaterializeOptions);": {
         "capability": "direct-dtypes-options"
       },
@@ -10500,6 +11277,24 @@
       },
       "com.nvidia.sdm.PredictiveQuery#public java.lang.String toString();": {
         "capability": "direct-dtypes-options"
+      },
+      "com.nvidia.sdm.PredictiveQuery#public java.lang.String windowOn();": {
+        "capability": "window-clock",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/WindowOnTest.java#twoClocksAreRefusedUntilWindowOnPicksOne",
+            "behavior": "windowOn names the table whose time the target window counts by, giving the labels Python gives."
+          }
+        ]
+      },
+      "com.nvidia.sdm.PredictiveQuery#public java.util.List<java.lang.String> via();": {
+        "capability": "path-choice",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/PathChoiceTest.java#via_picks_the_other_path",
+            "behavior": "via names the link columns the query paths must use."
+          }
+        ]
       },
       "com.nvidia.sdm.PredictiveQuery#public org.apache.arrow.vector.table.Table labels(com.nvidia.sdm.Schema, com.nvidia.sdm.LabelsOptions);": {
         "capability": "labels-only"
@@ -10901,7 +11696,17 @@
         "capability": "sanitization-reports"
       },
       "com.nvidia.sdm.SanitizationReport#public com.nvidia.sdm.SanitizationReport(java.lang.String, java.util.List<com.nvidia.sdm.TableSanitizationReport>);": {
-        "capability": "sanitization-reports"
+        "capability": "sanitization-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/ARefusalNamesTheCallersValuesTest.java#unavailableTableNamesAreImmutableAndLegacyReportsRestore",
+            "behavior": "Unavailable table names are immutable and the legacy constructor and persisted reports retain empty defaults."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/ARefusalNamesTheCallersValuesTest.java#sourcePreparationReportsNameTheUncheckedTables",
+            "behavior": "SQL and custom Source requests retain original unavailable table names across persistence and decomposition."
+          }
+        ]
       },
       "com.nvidia.sdm.SanitizationReport#public final boolean equals(java.lang.Object);": {
         "capability": "sanitization-reports"
@@ -10968,6 +11773,33 @@
       },
       "com.nvidia.sdm.Schema#public com.nvidia.sdm.Schema withTimeColumn(java.lang.String, java.lang.String);": {
         "capability": "schema-edits"
+      },
+      "com.nvidia.sdm.Schema#public com.nvidia.sdm.Schema withTimestampFormat(java.lang.String, java.lang.String, java.lang.String);": {
+        "capability": "schema-edits",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/TimestampFormatsTest.java#formatsControlLabelsAndImmutableEdits",
+            "behavior": "Editing the timestamp format returns a new schema with month-first labels and preserves day-first labels on the original schema."
+          }
+        ]
+      },
+      "com.nvidia.sdm.Schema#public com.nvidia.sdm.Schema withUniqueRelationship(com.nvidia.sdm.Relationship);": {
+        "capability": "schema-refinement",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/UniqueRelationshipTest.java#validatesCurrentRowsAndPreservesExplicitPolicy",
+            "behavior": "Validates current alternate-key uniqueness and unlinked rows, supports explicit opt-out for unmatched rows and retains primary IDs."
+          }
+        ]
+      },
+      "com.nvidia.sdm.Schema#public com.nvidia.sdm.Schema withUniqueRelationship(com.nvidia.sdm.Relationship, boolean);": {
+        "capability": "schema-refinement",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/UniqueRelationshipTest.java#validatesCurrentRowsAndPreservesExplicitPolicy",
+            "behavior": "Validates current alternate-key uniqueness and unlinked rows, supports explicit opt-out for unmatched rows and retains primary IDs."
+          }
+        ]
       },
       "com.nvidia.sdm.Schema#public com.nvidia.sdm.Schema withoutColumn(java.lang.String, java.lang.String);": {
         "capability": "schema-edits"
@@ -11161,6 +11993,10 @@
           {
             "test": "java/src/test/java/com/nvidia/sdm/internal/HostProviderFiltersTest.java#aSourcesDeclaredFiltersReachTheCore",
             "behavior": "A caller's own Source declares its capabilities, and the value filters it declares reach the core."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/OptimizedSourceTest.java#pathTotalsAndPartialFallbackKeepExactWindows",
+            "behavior": "Typed exact path totals cross the Java Source boundary and match bounded scan fallback with fewer returned rows."
           }
         ]
       },
@@ -11352,6 +12188,362 @@
       },
       "com.nvidia.sdm.TimeSeriesOptions$Builder#public com.nvidia.sdm.TimeSeriesOptions$Builder timestampsColumn(java.lang.String);": {
         "capability": "timeseries-preparation"
+      },
+      "com.nvidia.sdm.SanitizationReport#public com.nvidia.sdm.SanitizationReport(java.lang.String, java.util.List<com.nvidia.sdm.TableSanitizationReport>, java.util.List<java.lang.String>);": {
+        "capability": "sanitization-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/ARefusalNamesTheCallersValuesTest.java#unavailableTableNamesAreImmutableAndLegacyReportsRestore",
+            "behavior": "Unavailable table names are immutable and the legacy constructor and persisted reports retain empty defaults."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/ARefusalNamesTheCallersValuesTest.java#sourcePreparationReportsNameTheUncheckedTables",
+            "behavior": "SQL and custom Source requests retain original unavailable table names across persistence and decomposition."
+          }
+        ]
+      },
+      "com.nvidia.sdm.SanitizationReport#public java.util.List<java.lang.String> unavailableTables();": {
+        "capability": "sanitization-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/ARefusalNamesTheCallersValuesTest.java#unavailableTableNamesAreImmutableAndLegacyReportsRestore",
+            "behavior": "Unavailable table names are immutable and the legacy constructor and persisted reports retain empty defaults."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/ARefusalNamesTheCallersValuesTest.java#sourcePreparationReportsNameTheUncheckedTables",
+            "behavior": "SQL and custom Source requests retain original unavailable table names across persistence and decomposition."
+          }
+        ]
+      },
+      "com.nvidia.sdm.Schema#public org.apache.arrow.vector.table.Table staticRangeLabels(com.nvidia.sdm.StaticRangeTarget);": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget#public static com.nvidia.sdm.StaticRangeTarget$Builder builder();": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Bounds": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Bounds#public static com.nvidia.sdm.StaticRangeTarget$Bounds valueOf(java.lang.String);": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Bounds#public static com.nvidia.sdm.StaticRangeTarget$Bounds[] values();": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Bounds#public static final com.nvidia.sdm.StaticRangeTarget$Bounds BOTH;": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Bounds#public static final com.nvidia.sdm.StaticRangeTarget$Bounds LEFT;": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Bounds#public static final com.nvidia.sdm.StaticRangeTarget$Bounds NEITHER;": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Bounds#public static final com.nvidia.sdm.StaticRangeTarget$Bounds RIGHT;": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Builder": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget build();": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget$Builder bounds(com.nvidia.sdm.StaticRangeTarget$Bounds);": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget$Builder entity(java.lang.String, java.lang.String, java.lang.String, java.lang.String);": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget$Builder events(java.lang.String, java.lang.String, java.lang.String, java.lang.String);": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget$Builder observedBetween(java.time.LocalDateTime, java.time.LocalDateTime);": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget$Builder observedBetween(java.time.ZonedDateTime, java.time.ZonedDateTime);": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget$Builder overlap(com.nvidia.sdm.StaticRangeTarget$Overlap);": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget$Builder timezone(java.lang.String);": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Overlap": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Overlap#public static com.nvidia.sdm.StaticRangeTarget$Overlap valueOf(java.lang.String);": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Overlap#public static com.nvidia.sdm.StaticRangeTarget$Overlap[] values();": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Overlap#public static final com.nvidia.sdm.StaticRangeTarget$Overlap EACH;": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Overlap#public static final com.nvidia.sdm.StaticRangeTarget$Overlap REJECT;": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.SdmClient#public com.nvidia.sdm.PredictionResult predictCandidates(com.nvidia.sdm.PredictiveQuery, com.nvidia.sdm.Schema, com.nvidia.sdm.MaterializeOptions);": {
+        "capability": "relational-materialization",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/CandidatePredictionTest.java#rankingsAndExplicitLabelsUseTheSameBinaryModel",
+            "behavior": "The default bounded ranking returns scored original candidates and reports unknown candidates."
+          }
+        ]
+      },
+      "com.nvidia.sdm.SdmClient#public com.nvidia.sdm.PredictionResult predictCandidates(com.nvidia.sdm.PredictiveQuery, com.nvidia.sdm.Schema, com.nvidia.sdm.MaterializeOptions, int, java.time.Duration, java.lang.Double);": {
+        "capability": "relational-materialization",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/CandidatePredictionTest.java#partialAndScanOnlySourcesUseFilteredLabelsAndRefuseBudgetsBeforeReads",
+            "behavior": "Explicit budgets refuse before source reads and threshold selection preserves labels on partial and scan-only Sources."
+          }
+        ]
       }
     }
   },
@@ -11701,6 +12893,21 @@
       "reason": "The snapshot records the package version, which moves from 2.0.0rc1 to 2.0.0; no public name or signature changes."
     },
     {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "public_api_snapshot_sha256",
+      "reason": "The snapshot records the move from 2.0.0 to 2.1.0rc1, KeySet's public reader and schema attributes, and PredictiveQuery.materialize(context_indices=) for selecting eligible context independently of scored IDs."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory",
+      "reason": "KeySet's reader and schema are now public attributes of the Python type, as they are of the Java record, so a source reads a key set as often as it needs; each is mapped to the shared request vectors that read it. Maps the changed Python materialize signature and both new Java contextIndices builder overloads to their exact context-selection behavior assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_contracts/schema-edits",
+      "reason": "The frame time-edit test is renamed for its new behavior: a table's key may also be its time column and stays the key, as the owner's rule to refuse only when no answer exists asks; the other schema-edit tests and the API are unchanged. Column-level timestamp formats and epoch units share Rust parsing in frame, database and custom Source schema journeys. Clearing a format restores default time reading."
+    },
+    {
       "base_commit": "0048967c50a55d32a33d3590d12a2ff05f7eafda",
       "record": "api_contracts/direct-dtypes-options",
       "reason": "Both clients take exact_url and bearer_token (Java exactUrl, bearerToken) for an endpoint that serves predictions at one URL, such as a hosted model in the NVIDIA API catalog, in place of recognising the catalog's URL; the group gains the Java test of both options."
@@ -11879,6 +13086,481 @@
       "base_commit": "33dfa332f45507ae2a814fc5f9f13557c84d449d",
       "record": "api_inventory/python/sdm_connectors.Source.namespace",
       "reason": "Removed with sdm_connectors.Source in 2.0: sdm_client.Source declares a source's traits through capabilities(); connection and namespace are on the built-in classes."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_contracts/window-clock",
+      "reason": "Added: window_on (Python PredictiveQuery(window_on=), Java PredictiveQuery.windowOn) picks the table whose time a target window counts by, where several on the path have one (window-clock.md)."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_contracts/path-choice",
+      "reason": "Added: via (Python PredictiveQuery(via=), Java PredictiveQuery.via) names the link columns a query's paths must use (path-choice.md). Require an explicit choice between parallel relationships. Verify both choices govern labels and filters, invalid or incomplete choices fail, both links remain in model inputs, and unrelated route shapes keep automatic selection."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_contracts/schema-refinement",
+      "reason": "Add explicit unique relationship constraints without changing existing links, with current-row validation and Python/Java behavior coverage."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/python/sdm_client.Schema.with_unique_relationship",
+      "reason": "Add explicit unique relationship constraints without changing existing links, with current-row validation and Python/Java behavior coverage."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.Schema#public com.nvidia.sdm.Schema withUniqueRelationship(com.nvidia.sdm.Relationship);",
+      "reason": "Add explicit unique relationship constraints without changing existing links, with current-row validation and Python/Java behavior coverage."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.Schema#public com.nvidia.sdm.Schema withUniqueRelationship(com.nvidia.sdm.Relationship, boolean);",
+      "reason": "Add explicit unique relationship constraints without changing existing links, with current-row validation and Python/Java behavior coverage."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_contracts/direct-dtypes-options",
+      "reason": "Add existing focused Python and Java context-selection tests and their shared native owners. Coverage includes independent allowlists, global static scored-ID exclusion before retries, empty usable-context errors, unchanged default dispatch, supplied Tabular scoring, exact typed context keys and retained temporal history. Existing hosted scenarios and their evidence requirements are unchanged."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/python/sdm_client.PredictiveQuery.materialize",
+      "reason": "Adds optional context_indices with direct assertions for independent typed context selection, default behavior, sampling limits, static overlap exclusion and temporal history."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.MaterializeOptions$Builder#public com.nvidia.sdm.MaterializeOptions$Builder contextIndices(java.util.List<?>);",
+      "reason": "Adds the contextIndices builder overload, tied to java/src/test/java/com/nvidia/sdm/ContextIndicesTest.java#selectedContextExcludesScoredAndUnlabelledCustomers for exact eligible context and scoring identity behavior."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.MaterializeOptions$Builder#public com.nvidia.sdm.MaterializeOptions$Builder contextIndices(java.lang.Object...);",
+      "reason": "Adds the contextIndices builder overload, tied to java/src/test/java/com/nvidia/sdm/ContextIndicesTest.java#singleTableSelectionKeepsTabularDispatch for exact eligible context and scoring identity behavior."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_contracts/relational-materialization",
+      "reason": "Adds confirmed recording intervals through existing generic materialize options. Tests cover exact historical labels and input cutoffs, calendar steps, explicit-date validation and representative non-SQL Sources in Python and Java. Validate unique current keys for scalar related-value lookups, preserve missing matches and hidden answers, and protect nullable integer identity without extra conversion reads across SQL and representative custom Sources. Execute correlated COUNT-inside-COUNT entity filters with each example cutoff, coverage checks and bounded recursive reads. Verify chain totals and unbounded filters across SQL and representative custom Sources. The offline API gate selects the filtered-sum journey across local SQL and custom Sources. The full numerical matrix remains in the maintained suite, including optional warehouse runs and the documented SQLite decimal exception. The unreleased undated-filter notice and inferred parent-availability feature are deferred and their dedicated tests and ownership entries are removed. A compact baseline test checks that undated model rows do not infer parent clocks while directly dated parent rows still respect cutoffs."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_contracts/labels-only",
+      "reason": "Check scalar related-value key uniqueness, composite and missing matches, unchanged plural filters and exact nullable integer IDs through public label queries across SQL and representative custom Sources. Execute correlated COUNT-inside-COUNT entity filters with each example cutoff, coverage checks and bounded recursive reads. Verify chain totals and unbounded filters across SQL and representative custom Sources. Preserve explicit missing-value filter choices and exact SUM/AVG calculations across SQL and custom Sources. Remove integer narrowing in optimized SQL totals and refuse finite results outside float32 range without changing input conversions or source types. The offline API gate selects the filtered-sum journey across local SQL and custom Sources. The full numerical matrix remains in the maintained suite, including optional warehouse runs and the documented SQLite decimal exception."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_contracts/data-providers",
+      "reason": "Exercise bounded batch consumption through the public custom Source interface, including whole-table schema facts beyond the preview and existing source limits. Page custom Source streams across Python and Java boundaries with run-owned cursor cleanup. Preserve bounded reductions through parsed and linked clocks, and retain only demanded parent values. Preserves the Java KeySet.reader cursor used by existing Source loops and adds KeySet.openReader for explicitly independent replay. The KeySetRereadTest journeys check repeated-accessor loop termination, rereading, interleaved readers and closed-owner refusal. The existing Java per-symbol collector excludes the public provider package; this capability records the behavior without claiming direct inventory coverage for its previously omitted declarations."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/python/sdm_client.Column",
+      "reason": "The public column constructor accepts an explicit date pattern or epoch unit and retains the old default when omitted."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/python/sdm_client.Column.timestamp_format",
+      "reason": "Assigning None to an epoch format restores the integer YYYYMMDD clock for later labels."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/python/sdm_client.Schema.from_source",
+      "reason": "The factory accepts a per-table timestamp format mapping. Entity labels use the declared epoch unit."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/python/sdm_client.Schema.from_data",
+      "reason": "The factory accepts a per-table timestamp format mapping. Entity labels use the declared epoch unit."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.Column#public java.util.Optional<java.lang.String> timestampFormat();",
+      "reason": "Column.timestampFormat returns the declared format and an empty Optional after clearing."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.FromSourceOptions$Builder#public com.nvidia.sdm.FromSourceOptions$Builder timestampFormat(java.lang.String, java.lang.String, java.lang.String);",
+      "reason": "The source builder configures a per-column date pattern before extraction and the resulting labels honor day-first order."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.Schema#public com.nvidia.sdm.Schema withTimestampFormat(java.lang.String, java.lang.String, java.lang.String);",
+      "reason": "Editing the timestamp format returns a new schema with month-first labels and preserves day-first labels on the original schema."
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.Capabilities",
+      "reason": "Optional grouped, derived-clock and exact path capabilities reach the core independently and default to disabled.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.Capabilities.derived_times",
+      "reason": "Optional grouped, derived-clock and exact path capabilities reach the core independently and default to disabled.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.Capabilities.grouped_relations",
+      "reason": "Optional grouped, derived-clock and exact path capabilities reach the core independently and default to disabled.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.Capabilities.join_paths",
+      "reason": "Optional grouped, derived-clock and exact path capabilities reach the core independently and default to disabled.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.DataRequest",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.DerivedTimeColumn",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.DerivedTimeStep",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.Grouped",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.Grouped.binary_order",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.Grouped.cutoff",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.Grouped.floats",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.Grouped.stored",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.GroupedSide",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.GroupedSide.members",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.Masked",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.PATH_COUNT",
+      "reason": "Named answer columns deliver exact aggregate labels through a real non-SQL Source.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.PATH_GROUP",
+      "reason": "Named answer columns deliver exact aggregate labels through a real non-SQL Source.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.PATH_HIGH",
+      "reason": "Named answer columns deliver exact aggregate labels through a real non-SQL Source.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.PATH_LOW",
+      "reason": "Named answer columns deliver exact aggregate labels through a real non-SQL Source.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.PATH_VALUE",
+      "reason": "Named answer columns deliver exact aggregate labels through a real non-SQL Source.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.PathAggregation",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.PathAggregation.COUNT",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.PathAggregation.MAX",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.PathAggregation.MIN",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.PathAggregation.SUM",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.PathHop",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.PathRead",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.PathTotal",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.PathTotals",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.PathTotals.name",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.Relation",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.Relation.derived_time",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.Relation.group",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.Relation.mask",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.TimeReading",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.TimeReading.TIME",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "record": "api_inventory/python/sdm_client.provider.TimeReading.YYYYMMDD",
+      "reason": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL.",
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be"
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_contracts/sanitization-reports",
+      "reason": "Source reports identify original tables whose whole-table counts are unavailable, without extra scans. Legacy construction and saved reports retain their defaults."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/python/sdm_client.SanitizationReport",
+      "reason": "Add default-empty unavailable_tables while preserving existing positional arguments, immutable report values and legacy saved-request defaults."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/python/sdm_client.SanitizationReport.unavailable_tables",
+      "reason": "Add default-empty unavailable_tables while preserving existing positional arguments, immutable report values and legacy saved-request defaults."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.SanitizationReport#public com.nvidia.sdm.SanitizationReport(java.lang.String, java.util.List<com.nvidia.sdm.TableSanitizationReport>, java.util.List<java.lang.String>);",
+      "reason": "Expose unavailable table names with a new record component and constructor while preserving the existing two-argument constructor and legacy saved reports."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.SanitizationReport#public java.util.List<java.lang.String> unavailableTables();",
+      "reason": "Expose unavailable table names with a new record component and constructor while preserving the existing two-argument constructor and legacy saved reports."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.SanitizationReport#public com.nvidia.sdm.SanitizationReport(java.lang.String, java.util.List<com.nvidia.sdm.TableSanitizationReport>);",
+      "reason": "Expose unavailable table names with a new record component and constructor while preserving the existing two-argument constructor and legacy saved reports."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_contracts/static-range-labels",
+      "reason": "Add explicit bounded static range outcomes and Python/Java public journeys for the approved promotion solution, reusing exact aggregation and the existing static prediction path."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/python/sdm_client.Schema.static_range_labels",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/python/sdm_client.StaticRangeTarget",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.Schema#public org.apache.arrow.vector.table.Table staticRangeLabels(com.nvidia.sdm.StaticRangeTarget);",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget#public static com.nvidia.sdm.StaticRangeTarget$Builder builder();",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Bounds",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Bounds#public static com.nvidia.sdm.StaticRangeTarget$Bounds valueOf(java.lang.String);",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Bounds#public static com.nvidia.sdm.StaticRangeTarget$Bounds[] values();",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Bounds#public static final com.nvidia.sdm.StaticRangeTarget$Bounds BOTH;",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Bounds#public static final com.nvidia.sdm.StaticRangeTarget$Bounds LEFT;",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Bounds#public static final com.nvidia.sdm.StaticRangeTarget$Bounds NEITHER;",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Bounds#public static final com.nvidia.sdm.StaticRangeTarget$Bounds RIGHT;",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Builder",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget build();",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget$Builder bounds(com.nvidia.sdm.StaticRangeTarget$Bounds);",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget$Builder entity(java.lang.String, java.lang.String, java.lang.String, java.lang.String);",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget$Builder events(java.lang.String, java.lang.String, java.lang.String, java.lang.String);",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget$Builder observedBetween(java.time.LocalDateTime, java.time.LocalDateTime);",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget$Builder observedBetween(java.time.ZonedDateTime, java.time.ZonedDateTime);",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget$Builder overlap(com.nvidia.sdm.StaticRangeTarget$Overlap);",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget$Builder timezone(java.lang.String);",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Overlap",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Overlap#public static com.nvidia.sdm.StaticRangeTarget$Overlap valueOf(java.lang.String);",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Overlap#public static com.nvidia.sdm.StaticRangeTarget$Overlap[] values();",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Overlap#public static final com.nvidia.sdm.StaticRangeTarget$Overlap EACH;",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Overlap#public static final com.nvidia.sdm.StaticRangeTarget$Overlap REJECT;",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/python/sdm_client.SDMClient.predict_candidates",
+      "reason": "Add explicit bounded candidate inference using existing binary sampling, typed candidate scores and threshold selection without changing materialize defaults."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.SdmClient#public com.nvidia.sdm.PredictionResult predictCandidates(com.nvidia.sdm.PredictiveQuery, com.nvidia.sdm.Schema, com.nvidia.sdm.MaterializeOptions);",
+      "reason": "Add explicit bounded candidate inference using existing binary sampling, typed candidate scores and threshold selection without changing materialize defaults."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.SdmClient#public com.nvidia.sdm.PredictionResult predictCandidates(com.nvidia.sdm.PredictiveQuery, com.nvidia.sdm.Schema, com.nvidia.sdm.MaterializeOptions, int, java.time.Duration, java.lang.Double);",
+      "reason": "Add explicit bounded candidate inference using existing binary sampling, typed candidate scores and threshold selection without changing materialize defaults."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "live_api_tests",
+      "reason": "Require hosted checks of explicit candidate scoring and independent threshold selection over frames, SQL and a partial non-SQL Source."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_contracts/results-merge",
+      "reason": "Candidate-scoring merges sum reported work across runs, propagate incomplete results, and preserve unrelated endpoint metadata."
     }
   ],
   "capabilities": [
@@ -13962,6 +15644,12 @@
       "test": "java/src/test/java/com/nvidia/sdm/GradientExplanationsTest.java#realModelEndpointGradients",
       "evidence_level": "live-required",
       "note": "Opt-in actual pretrained CPU models: Tabular/Relational classification and regression. Python uses the optional local runtime; Java calls that runtime over HTTP. No blanket warehouse or deployed-endpoint gradient claim."
+    },
+    {
+      "api_contract": "relational-materialization",
+      "test": "packages/structured-data-models-client/tests/test_live_customer_journeys.py::test_streamed_multilabel_uses_hosted_binary_probabilities",
+      "evidence_level": "live-required",
+      "note": "Hosted binary predictions over finite supplied categories through frames, DuckDB and a representative partial non-SQL Source. No claim of real Pyramid access or native open-ended multi-label output."
     }
   ]
 }

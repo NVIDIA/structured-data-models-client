@@ -58,6 +58,23 @@ with SDMClient(url='http://localhost:8001') as client:
 labelled examples in history, samples each entity's neighbourhood and encodes
 the result. This expensive work uses a separate call.
 
+Pass `context_indices` to choose eligible examples independently of the rows
+being scored. The client selects these entities before sampling, then applies
+the query's filters and removes rows without labels. For a static target it
+also removes every scored ID from context, including across prediction batches.
+An empty usable selection raises an error; omitting `context_indices` keeps
+the default selection. The option works for both Tabular and Relational:
+
+```python
+request = PredictiveQuery(
+    'PREDICT Customers.Segment FOR EACH Customers.CustomerKey', schema
+).materialize(indices=[95, 80, 12], context_indices=[76, 77, 80, 82, 83])
+```
+
+Here customer 80 is scored and cannot be context. Any selected customer with
+no `Segment` is also excluded. `num_context_samples` can further limit the
+remaining examples.
+
 **Pick a window your data can support.** An example's features come from
 before its anchor and its label from the window after it, so a query over
 `0, 30, days` needs a dataset spanning comfortably more than 30 days. A
@@ -69,6 +86,14 @@ days` covers `(anchor, anchor + 30 days]`: a row at the anchor itself does not
 count, one a day later does, one exactly thirty days later does, one thirty-one
 days later does not. If you compute the same aggregate to check a baseline,
 reversing either edge changes every number.
+
+A column prediction can return a linked ID as a category, for example
+`PREDICT Products.CategoryKey FOR EACH Products.ProductKey`. The request
+hides that answer column and its links in both directions before sampling,
+for context products as well as scored products. Products with missing
+categories can be scored. Answers come only from categories represented in
+the usable context, and no usable context produces a client error. A target
+cannot be part of its table's primary key, which would reveal the answer.
 
 ## Tables that stay in the warehouse
 
@@ -108,6 +133,25 @@ Leave `tables` out to take every table the source holds.
 Each is described from the catalog, which on a warehouse costs seconds per table, so on a large schema name the ones you need.
 Each key is then checked against every row, in one statement that scans each table once, because Databricks and Snowflake do not enforce a declared key.
 A key that repeats a value in more than 1% of rows is refused, as `Schema.from_data` refuses one; `check_keys=False` skips the scan and the check.
+
+When sales match products by a unique alternate code, keep the product's primary
+key and declare that the code must identify exactly one product:
+
+```python
+from sdm_client import Relationship
+
+schema = schema.with_unique_relationship(
+    Relationship('Sales', 'ProductCode', 'Products', 'ProductCode')
+)
+```
+
+Labels and materialization check the current keys before sampling. Repeated
+non-missing target codes fail. Missing or unmatched sales codes also fail unless
+you pass `allow_unlinked=True`. Those sales are then reported and contribute to
+no product's total. Validation reads the key columns in full and respects a
+custom Source's fallback limits. Existing relationships, including many-to-many
+links, keep their behavior. Java provides `withUniqueRelationship(link)` and
+`withUniqueRelationship(link, true)`.
 A schema's tables all come from one source.
 A semantic model, such as a Databricks metric view or a Snowflake semantic view, is a source of its own, and brings its tables, keys and relationships: `Schema.from_source(source.semantic_model('sales_metrics'))`.
 Its expressions run as SQL under your credentials, so a column calling anything but a standard built-in SQL function is left out with a message; `semantic_model(name, trust_expressions=True)` keeps it when you trust whoever wrote the model.
@@ -314,3 +358,17 @@ Both use several calls. A ranking over fifty candidates uses fifty calls.
 `request.context_rows` and `request.predict_rows` count the rows actually
 sent. Neither can be pinned with `fit()` because each part needs the context
 that supplies its own labels, while a session pins one context.
+
+
+### Predict for a composite primary key
+
+For a budget table keyed by store and month, name both columns in their declared order.
+The query defaults to Kumo Relational. Supply one tuple per prediction in Python or
+one ordered list per prediction in Java, such as `List.of(List.of("S1", 3))`.
+Each prediction returns the store and month in the same order and types.
+
+```python
+request = PredictiveQuery(
+    'PREDICT Budget.Target FOR EACH Budget.(StoreKey, Month)', schema
+).materialize(indices=[('S1', 3), ('S1', 4)])
+```

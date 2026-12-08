@@ -424,6 +424,7 @@ const JSON: &[(&str, &str)] = &[
     ("Operation/add_sql_column.schema", "Materialize.schema"),
     ("Operation/rebind_source.schema", "Materialize.schema"),
     ("Operation/materialize_examples.input", "example_input"),
+    ("Operation/static_range_labels.input", "static_range_input"),
     (
         "Operation/materialize_examples.inference",
         "Materialize.values",
@@ -659,6 +660,14 @@ const JSON: &[(&str, &str)] = &[
         "DirectValue.plan_result_merge",
     ),
     ("Operation/check_column.input", "CheckColumn.input"),
+    (
+        "Operation/composite_links_by_name.input",
+        "CompositeLinksByName.input",
+    ),
+    (
+        "OperationResult/direct_value.value",
+        "DirectValue.composite_links",
+    ),
     ("Operation/check_direct_cell.input", "CheckDirectCell.input"),
     (
         "Operation/check_direct_option.input",
@@ -863,6 +872,7 @@ const OTHER: &[(&str, &str)] = &[
         "retained native graph owner",
     ),
     ("Operation/materialize_frames.indices", "Arrow keys"),
+    ("Operation/materialize_frames.context_indices", "Arrow keys"),
     (
         "OperationResult/prepared_frame_graph.graph",
         "retained native graph owner",
@@ -994,6 +1004,10 @@ const OTHER: &[(&str, &str)] = &[
     ("ModelOutcome/response.body", "the endpoint's bytes"),
     ("ModelAnswer.detail", "the endpoint's or its SDK's text"),
     ("Operation/materialize.indices", "Arrow, with its schema"),
+    (
+        "Operation/materialize.context_indices",
+        "Arrow, with its schema",
+    ),
     ("FetchOutcome/data.data", "Arrow, with its schema"),
     ("KeySet.attachment", "Arrow, with its schema"),
     (
@@ -1082,9 +1096,9 @@ fn a_field_added_to_an_attachment_fails_the_lock() {
         "SourceDescription",
         "DescribedTable",
         "DescribedColumn",
-        "QuerySchema",
-        "QueryTable",
-        "QueryColumn",
+        "HeldSchema",
+        "HeldTable",
+        "HeldColumn",
         "ColumnRef",
         "StatePayload",
         "EndpointMetadata",

@@ -160,15 +160,8 @@ pub const SEED_KEY_TYPE: &str = "sdm:key_declared_type";
 /// of a `neighbors` or `lookup` result, under [`BATCH_COLUMN`], that names
 /// the seed a row answers.
 pub const SEED_BATCH: &str = "batch";
-/// The column of a `neighbors` or `lookup` result naming the seed each row
-/// answers, by its batch position: the reference's own name.
-pub const BATCH_COLUMN: &str = "__kumo_batch__";
-/// The column of a `lookup` result counting the rows that hold the seed's
-/// key: the reference's own name. A dialect may leave it out of an answer
-/// whose seeds say the count is not read ([`SEED_COUNT_UNREAD`]) or that
-/// the source enforces the key unique ([`SEED_KEY_UNIQUE`]), each key then
-/// held by one row.
-pub const MATCHES_COLUMN: &str = "__kumo_matches__";
+/// The columns of a `neighbors` or `lookup` result the core names itself.
+pub use crate::names::{BATCH_COLUMN, MATCHES_COLUMN};
 /// The metadata key, on a `lookup`'s seed [`SEED_KEY`] column, saying the
 /// source enforces the looked-up key unique (the described column's
 /// `unique`), with the value [`MARKED`]: set by the core so a SQL layer
@@ -272,6 +265,191 @@ pub struct Relation {
     /// columns, if any, are the relation's own.
     #[serde(default, skip_serializing_if = "is_false")]
     pub found: bool,
+    /// The relation is the core's own grouping of the source's rows by
+    /// value (`per-value-entities.md`): one row per distinct value of the
+    /// columns it names. Asked only of a provider declaring
+    /// [`ProviderCapabilities::grouped_relations`]; its `source` names the
+    /// table of values, never a table of the source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<Box<Grouped>>,
+    /// One column of the relation is read only where a condition holds, and
+    /// is null elsewhere (a member filter, `per-value-entities.md`). Asked
+    /// only of a provider declaring
+    /// [`ProviderCapabilities::grouped_relations`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<Box<Masked>>,
+    /// The relation holds one more column, the table's time as the core
+    /// derives it (`sdm_schema::derive`): read through links, or from
+    /// whole numbers written `YYYYMMDD`. Asked only of a provider
+    /// declaring [`ProviderCapabilities::derived_times`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_time: Option<Box<DerivedTimeColumn>>,
+}
+
+/// A relation's derived time column ([`Relation::derived_time`]): `column`,
+/// after the relation's own columns, holds the value of `read` on the row
+/// `steps` lead to, read as `reading` says; null where a link is null or
+/// names no row.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct DerivedTimeColumn {
+    pub column: String,
+    /// Each link up, in order: none where `read` is the relation's own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<DerivedTimeStep>,
+    pub read: String,
+    pub reading: TimeReading,
+}
+
+/// One link up a derived time's path: the column `link` of the rows so far
+/// names the row of `table` whose `key` equals it.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct DerivedTimeStep {
+    pub link: String,
+    pub table: Relation,
+    pub key: String,
+}
+
+/// How a derived time's values are read as times.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeReading {
+    /// A timestamp of no zone, or a date at its midnight.
+    Time,
+    /// A whole number written `YYYYMMDD` as the midnight of that date;
+    /// null where it names no date: a year outside 1 to 9999, a month
+    /// outside 1 to 12, or a day its month does not have.
+    Yyyymmdd,
+}
+
+/// A relation grouping rows by value ([`Relation::group`]): one row per
+/// distinct non-null value the sides' columns hold. Its `columns`, in
+/// order: the value, its key; how many rows of the member side hold it, up
+/// to `cutoff` where given, by the member side's time column; and, where
+/// named, the earliest such time.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct Grouped {
+    pub columns: Vec<String>,
+    pub sides: Vec<GroupedSide>,
+    /// The latest time, in nanoseconds of a zone-less timestamp, a member
+    /// counted holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutoff: Option<i64>,
+    /// One value of the member side's time column as the source stores
+    /// it, for a source comparing times as their stored text
+    /// ([`ProviderCapabilities::compares_stored_times`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored: Option<StoredTime>,
+    /// The values are text, ordered by their bytes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub binary_order: bool,
+    /// The values are floats, `-0.0` read as `0.0`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub floats: bool,
+}
+
+/// One relation whose column's values a [`Grouped`] relation holds: its
+/// `columns`, the value's, then, on the member side where its rows are
+/// counted by time, their time column.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct GroupedSide {
+    pub table: Relation,
+    pub columns: Vec<String>,
+    /// Its rows are the members a grouped relation counts.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub members: bool,
+}
+
+/// A stored time, as a scalar of the source's own type ([`Grouped::stored`]).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct StoredTime(pub Scalar);
+
+impl StoredTime {
+    fn text(&self) -> String {
+        serde_json::to_string(&self.0).unwrap_or_default()
+    }
+}
+
+impl PartialEq for StoredTime {
+    fn eq(&self, other: &Self) -> bool {
+        self.text() == other.text()
+    }
+}
+
+impl Eq for StoredTime {}
+
+impl PartialOrd for StoredTime {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for StoredTime {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.text().cmp(&other.text())
+    }
+}
+
+impl std::hash::Hash for StoredTime {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.text().hash(state);
+    }
+}
+
+/// A column read only where `filter` holds ([`Relation::mask`]); `columns`
+/// every column of the relation, in order.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct Masked {
+    pub column: String,
+    pub columns: Vec<String>,
+    pub filter: MemberFilter,
+}
+
+/// A value filter that holds exactly where a condition does, as a
+/// [`Masked`] column reads it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct MemberFilter(pub Filter);
+
+impl MemberFilter {
+    fn text(&self) -> String {
+        serde_json::to_string(&self.0).unwrap_or_default()
+    }
+}
+
+impl PartialOrd for MemberFilter {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for MemberFilter {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.text().cmp(&other.text())
+    }
+}
+
+impl std::hash::Hash for MemberFilter {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.text().hash(state);
+    }
 }
 
 /// One column of a derived relation: the name the relation gives it, and
@@ -303,6 +481,9 @@ impl Relation {
             columns: Vec::new(),
             filter: None,
             found: false,
+            group: None,
+            mask: None,
+            derived_time: None,
         }
     }
 
@@ -317,6 +498,37 @@ impl Relation {
     /// refers to.
     pub fn dotted(&self) -> String {
         self.source.join(".")
+    }
+
+    /// The relation as the source names it: without the core's grouping or
+    /// mask of its rows.
+    pub fn plain(&self) -> Relation {
+        Relation {
+            group: None,
+            mask: None,
+            derived_time: None,
+            ..self.clone()
+        }
+    }
+
+    /// The source's relations a relation reads besides its own: a grouped
+    /// relation's sides, and the tables a derived time is read through.
+    pub fn nested_mut(&mut self) -> Vec<&mut Relation> {
+        let mut nested: Vec<&mut Relation> = match &mut self.group {
+            Some(group) => group.sides.iter_mut().map(|side| &mut side.table).collect(),
+            None => Vec::new(),
+        };
+        if let Some(time) = &mut self.derived_time {
+            nested.extend(time.steps.iter_mut().map(|step| &mut step.table));
+        }
+        nested
+    }
+
+    /// Whether the relation is the core's own: grouped or masked, which
+    /// only a provider declaring
+    /// [`ProviderCapabilities::grouped_relations`] reads.
+    pub fn is_the_cores(&self) -> bool {
+        self.group.is_some() || self.mask.is_some()
     }
 
     /// The one part of a relation of one part; `None` for any other.
@@ -1012,7 +1224,79 @@ pub enum DataRequest {
         columns: Vec<String>,
         seeds: KeySet,
     },
+    /// The core's own totals of a join path in one statement, asked only of
+    /// a provider declaring [`ProviderCapabilities::join_paths`]: for each
+    /// example, its `batch`, its group ([`PATH_GROUP`], null where the
+    /// path's climb breaks) and `total` over the rows of its window
+    /// ([`PathTotal`]).
+    PathTotals { path: PathRead, total: PathTotal },
 }
+
+/// A join path from each example's entity to an aggregated table, read in
+/// one statement (`PathTotals`).
+///
+/// `seeds` hold each example's entity key ([`SEED_KEY`]), its `batch` and
+/// the window bounds `window` names. From the distinct entity keys the
+/// statement follows `hops` in order, each pair (entity, key) once; the
+/// first `climb` of them form the climb, where an entity reaching no row
+/// leaves its examples unreached. Past the climb each entity's keys are
+/// grouped by the key its climb ends at, which every entity climbing to it
+/// shares, where each entity's climb ends at one key; by the entity
+/// otherwise. The last keys held are joined to `table`'s column `key`, and
+/// each group reads the rows within the widest window of its examples.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PathRead {
+    pub seeds: KeySet,
+    pub hops: Vec<PathHop>,
+    pub climb: u32,
+    pub table: Relation,
+    pub key: String,
+    pub window: Window,
+}
+
+/// One hop of a [`PathRead`]: the rows of `table` whose column `key`
+/// holds a key held, each giving the value of its `column`, the next key
+/// held; a null gives nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PathHop {
+    pub table: Relation,
+    pub key: String,
+    pub column: String,
+}
+
+/// What a `path_totals` request totals over each example's window: the
+/// rows holding `column` (each row for none), counted ([`PATH_COUNT`]),
+/// and their exact sum as two 64-bit parts ([`PATH_HIGH`] and
+/// [`PATH_LOW`], the sum being `high * 2**32 + low`), or their least or
+/// greatest value ([`PATH_VALUE`]). `column` holds integers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PathTotal {
+    pub aggregation: PathAggregation,
+    pub column: Option<String>,
+}
+
+/// An exact aggregation a `path_totals` request computes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PathAggregation {
+    Count,
+    Sum,
+    Min,
+    Max,
+}
+
+/// The column of a `path_totals` answer naming the group an example belongs
+/// to.
+pub const PATH_GROUP: &str = "__sdm_group";
+/// The columns of a `path_totals` answer: the rows counted, the high and
+/// low parts of their sum, and their least or greatest value.
+pub const PATH_COUNT: &str = "__sdm_count";
+pub const PATH_HIGH: &str = "__sdm_high";
+pub const PATH_LOW: &str = "__sdm_low";
+pub const PATH_VALUE: &str = "__sdm_value";
 
 impl DataRequest {
     /// Each relation the request reads, with the field naming it: the
@@ -1031,6 +1315,9 @@ impl DataRequest {
         let mut found = Vec::new();
         if let DataRequest::Neighbors { seeds, .. } | DataRequest::Lookup { seeds, .. } = self {
             found.push(seeds.attachment);
+        }
+        if let DataRequest::PathTotals { path, .. } = self {
+            found.push(path.seeds.attachment);
         }
         for filter in self.filters() {
             filter.key_sets(&mut found);
@@ -1051,6 +1338,9 @@ impl DataRequest {
         match self {
             DataRequest::Neighbors { seeds, .. } | DataRequest::Lookup { seeds, .. } => {
                 rename(seeds);
+            }
+            DataRequest::PathTotals { path, .. } => {
+                rename(&mut path.seeds);
             }
             DataRequest::Scan { filters, .. }
             | DataRequest::CountRows { filters, .. }
@@ -1088,6 +1378,12 @@ impl DataRequest {
             | DataRequest::SampleEntities { table, .. }
             | DataRequest::Neighbors { table, .. }
             | DataRequest::Lookup { table, .. } => vec![("table", table)],
+            DataRequest::PathTotals { path, .. } => {
+                let mut read: Vec<(&'static str, &Relation)> =
+                    path.hops.iter().map(|h| ("hops", &h.table)).collect();
+                read.push(("table", &path.table));
+                read
+            }
         }
     }
 
@@ -1122,6 +1418,12 @@ impl DataRequest {
             | DataRequest::SampleEntities { table, .. }
             | DataRequest::Neighbors { table, .. }
             | DataRequest::Lookup { table, .. } => vec![table],
+            DataRequest::PathTotals { path, .. } => {
+                let mut read: Vec<&mut Relation> =
+                    path.hops.iter_mut().map(|h| &mut h.table).collect();
+                read.push(&mut path.table);
+                read
+            }
         }
     }
 
@@ -1139,6 +1441,7 @@ impl DataRequest {
             DataRequest::SampleEntities { .. } => "sample_entities",
             DataRequest::Neighbors { .. } => "neighbors",
             DataRequest::Lookup { .. } => "lookup",
+            DataRequest::PathTotals { .. } => "path_totals",
         }
     }
 
@@ -1156,6 +1459,9 @@ impl DataRequest {
             DataRequest::SampleEntities { .. } => Some(OptionalRequest::SampleEntities),
             DataRequest::Neighbors { .. } => Some(OptionalRequest::Neighbors),
             DataRequest::Lookup { .. } => Some(OptionalRequest::Lookup),
+            // The core's own reads, which only a provider declaring
+            // `join_paths` is asked, never in place of a fallback.
+            DataRequest::PathTotals { .. } => None,
         }
     }
 
@@ -1234,10 +1540,46 @@ impl DataRequest {
                 }
             }
             DataRequest::Lookup { key, seeds, .. } => check_seeds(self, key, seeds)?,
+            DataRequest::PathTotals { path, .. } => check_path(self, path)?,
             _ => {}
         }
         Ok(())
     }
+}
+
+/// A path's seeds hold a key, a batch and its window's bounds, each a
+/// zone-less `timestamp[ns]`; its window has an end; its climb is among its
+/// hops.
+fn check_path(request: &DataRequest, path: &PathRead) -> Result<(), CoreError> {
+    check_seeds(request, std::slice::from_ref(&path.key), &path.seeds)?;
+    if path.window.upper.is_none() {
+        return Err(refused(request, "window", "the window has no end"));
+    }
+    for bound in path.window.lower.iter().chain(&path.window.upper) {
+        let seed_time = path.seeds.columns.iter().any(|f| {
+            f.name == bound.seed_column
+                && f.column_type
+                    == ColumnType::Timestamp {
+                        unit: Unit::Ns,
+                        zone: None,
+                    }
+        });
+        if !seed_time {
+            return Err(refused(
+                request,
+                "window",
+                "a bound names no zone-less timestamp[ns] seed column",
+            ));
+        }
+    }
+    if path.climb as usize > path.hops.len() {
+        return Err(refused(
+            request,
+            "climb",
+            "the climb is longer than the hops",
+        ));
+    }
+    Ok(())
 }
 
 /// A key names some columns, and seeds hold the role-named columns of each
@@ -1430,6 +1772,24 @@ pub struct ProviderCapabilities {
     /// [`DERIVED_RULE`]).
     #[serde(default, skip_serializing_if = "is_false")]
     pub derived_relations: bool,
+    /// The provider reads the core's grouped and masked relations
+    /// ([`Relation::group`], [`Relation::mask`]), applying every member
+    /// filter and cutoff exactly. Left out, `false`: the core builds such
+    /// tables from its own bounded reads.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub grouped_relations: bool,
+    /// The provider answers the core's own join path totals
+    /// ([`DataRequest::PathTotals`]), applying every join and seed window
+    /// exactly. Aggregate answers cannot be corrected locally. Left out,
+    /// `false`: the core reads a path a step at a time.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub join_paths: bool,
+    /// The provider reads the core's derived time columns
+    /// ([`Relation::derived_time`]), following all links and preserving
+    /// missing values. Left out, `false`: the core computes such a time
+    /// on the rows it reads.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub derived_times: bool,
     /// The provider sizes an entity sample by the table's rows, as the
     /// reference's warehouse samplers do (a sampled percentage of the
     /// rows): the core counts each sampled table's rows first and names
@@ -1715,6 +2075,14 @@ impl FetchPlan {
 /// too; everything else the core reads of a provider is what the provider
 /// declared. `sdm_host::default_root` plugs in the built-in databases'.
 pub trait DataLayer: Send + Sync {
+    /// Whether accepted negative neighbor bounds mean no row limit in
+    /// this database. The source still validates the bound itself. False
+    /// by default: a custom source keeps the fallback's row-position rule.
+    fn negative_neighbors_unbounded(&self, capabilities: &ProviderCapabilities) -> bool {
+        let _ = capabilities;
+        false
+    }
+
     /// The kind of semantic model the provider reads, known before its
     /// definition is fetched. None by default: no semantic model is read.
     fn view_kind(&self, capabilities: &ProviderCapabilities) -> Option<crate::view::ViewKind> {
@@ -2037,7 +2405,8 @@ impl DataRequest {
             | DataRequest::RepeatedKey { .. }
             | DataRequest::SampleEntities { .. }
             | DataRequest::Neighbors { .. }
-            | DataRequest::Lookup { .. } => return ExpectedSchema::Discover {},
+            | DataRequest::Lookup { .. }
+            | DataRequest::PathTotals { .. } => return ExpectedSchema::Discover {},
         };
         ExpectedSchema::Schema {
             fields,

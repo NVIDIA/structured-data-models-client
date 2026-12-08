@@ -4,6 +4,7 @@
 
 package com.nvidia.sdm.provider;
 
+import com.nvidia.sdm.internal.ArrowData;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -43,6 +44,13 @@ public sealed interface DataRequest {
 
   /** The column of a seed key set holding each seed's batch position. */
   String SEED_BATCH = "batch";
+
+  /** PathTotals answer columns: group, count, exact sum parts, and extrema. */
+  String PATH_GROUP = "__sdm_group";
+  String PATH_COUNT = "__sdm_count";
+  String PATH_HIGH = "__sdm_high";
+  String PATH_LOW = "__sdm_low";
+  String PATH_VALUE = "__sdm_value";
 
   /** The request's name in the core's contract, such as {@code "neighbors"}. */
   String name();
@@ -231,6 +239,32 @@ public sealed interface DataRequest {
     }
   }
 
+  /**
+   * Exact totals, one int64 row per seed: BATCH_COLUMN, PATH_GROUP (null for a broken climb),
+   * PATH_COUNT, PATH_HIGH, PATH_LOW, PATH_VALUE. The exact sum is high * 2^32 + low;
+   * value is the minimum/maximum, null for an empty window. No extra row may contribute.
+   */
+  record PathTotals(PathRead path, PathTotal total) implements DataRequest {
+    public String name() { return "path_totals"; }
+  }
+
+  /** Follow distinct keys through hops, then join table.key within each seed's window.
+   * The first climb hops identify a shared group when unique, otherwise group by entity.
+   * A broken climb has a null group; duplicate join keys never multiply facts. */
+  record PathRead(KeySet seeds, List<PathHop> hops, long climb, Relation table, String key, Window window) {
+    public PathRead { hops = List.copyOf(hops); }
+  }
+
+  /** Join held keys to table.key and retain distinct non-null values of column. */
+  record PathHop(Relation table, String key, String column) {}
+
+  /** Count non-null column values (rows if absent), plus their sum or extrema. */
+  record PathTotal(PathAggregation aggregation, Optional<String> column) {
+    public PathTotal { Objects.requireNonNull(aggregation); Objects.requireNonNull(column); }
+  }
+
+  enum PathAggregation { COUNT, SUM, MIN, MAX }
+
   // --- parts of requests -----------------------------------------------------------------------
 
   /**
@@ -244,14 +278,23 @@ public sealed interface DataRequest {
    * catalog found, each read by its own name, and the source may read the table through them.
    */
   record Relation(
-      List<String> parts, List<RelationColumn> columns, Optional<String> filter, boolean found) {
+      List<String> parts, List<RelationColumn> columns, Optional<String> filter, boolean found,
+      Optional<Grouped> group, Optional<Masked> mask, Optional<DerivedTimeColumn> derivedTime) {
     public Relation {
       parts = List.copyOf(parts);
       columns = List.copyOf(columns);
       Objects.requireNonNull(filter, "filter");
+      Objects.requireNonNull(group, "group");
+      Objects.requireNonNull(mask, "mask");
+      Objects.requireNonNull(derivedTime, "derivedTime");
       if (parts.isEmpty()) {
         throw new IllegalArgumentException("a relation has at least one name part");
       }
+    }
+
+    /** A plain or SQL-derived relation, without optimized relation forms. */
+    public Relation(List<String> parts, List<RelationColumn> columns, Optional<String> filter, boolean found) {
+      this(parts, columns, filter, found, Optional.empty(), Optional.empty(), Optional.empty());
     }
 
     /** The table {@code parts} names, read whole. */
@@ -264,6 +307,35 @@ public sealed interface DataRequest {
       return parts.get(parts.size() - 1);
     }
   }
+
+  /** Distinct non-null values across sides, member counts, and optional earliest time.
+   * columns names value, count, and optional first time. cutoff is zone-less nanoseconds;
+   * stored is its original scalar for stored-text comparisons. All member filters are exact. */
+  record Grouped(List<String> columns, List<GroupedSide> sides, OptionalLong cutoff,
+      Optional<Value> stored, boolean binaryOrder, boolean floats) {
+    public Grouped { columns = List.copyOf(columns); sides = List.copyOf(sides); }
+  }
+
+  /** Values in columns[0], followed by the member time column where given. */
+  record GroupedSide(Relation table, List<String> columns, boolean members) {
+    public GroupedSide { columns = List.copyOf(columns); }
+  }
+
+  /** Read column as null wherever filter does not hold exactly; columns names all columns. */
+  record Masked(String column, List<String> columns, Filter filter) {
+    public Masked { columns = List.copyOf(columns); }
+  }
+
+  /** Append column from read after following steps; missing links yield null times. */
+  record DerivedTimeColumn(String column, List<DerivedTimeStep> steps, String read, TimeReading reading) {
+    public DerivedTimeColumn { steps = List.copyOf(steps); }
+  }
+
+  /** Follow link to table.key. */
+  record DerivedTimeStep(String link, Relation table, String key) {}
+
+  /** A timestamp/date or a whole YYYYMMDD date (invalid dates yield null). */
+  enum TimeReading { TIME, YYYYMMDD }
 
   /**
    * A column of a derived {@link Relation}: its name, and what it reads, exactly one of a column of
@@ -407,12 +479,23 @@ public sealed interface DataRequest {
   /**
    * A set of keys, as Arrow rows: {@code schema} declares its columns, each with what the core notes
    * of it in its field metadata (such as the joined key's declared type), which a source may ignore.
-   * A provider reads {@code reader} once; the library closes it.
+   *
+   * <p>{@link #reader()} returns the same cursor on every call, preserving existing source
+   * batch loops. Use {@link #openReader()} for each independent pass over all rows, including
+   * simultaneous readers. The library closes every reader still open once the request is answered.
+   *
+   * <p>The key set holds its rows: constructing one reads {@code reader} whole and closes it.
    */
   record KeySet(Schema schema, ArrowReader reader) {
     public KeySet {
       Objects.requireNonNull(schema, "schema");
       Objects.requireNonNull(reader, "reader");
+      reader = ArrowData.rereadable(reader);
+    }
+
+    /** A new reader of all rows, from the first, independent of {@link #reader()} and other passes. */
+    public ArrowReader openReader() {
+      return ((ArrowData.Rereadable) reader).open();
     }
 
     /** The key set's column names, in order: what each column means to the request. */

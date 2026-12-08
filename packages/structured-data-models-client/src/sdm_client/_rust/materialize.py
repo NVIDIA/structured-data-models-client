@@ -44,6 +44,7 @@ TAKEN = frozenset(
         'top_k',
         'rows_per_call',
         'context_time_limit',
+        'data_coverage',
         'lag_timesteps',
         'context_anchor_time',
         'exclude_cols_dict',
@@ -69,6 +70,7 @@ VALUED = frozenset(
         'top_k',
         'rows_per_call',
         'context_time_limit',
+        'data_coverage',
         'lag_timesteps',
         'exclude_cols_dict',
         'max_pq_iterations',
@@ -128,8 +130,9 @@ def _context_anchor(options: dict[str, Any]) -> dict[str, Any]:
 
 def _indices(indices: Sequence[Any]) -> Any:
     r"""The entities to predict for as one Arrow column, of the type
-    pyarrow infers from the values themselves (``pa.array``); where it
-    infers none, as when numbers and text are mixed or an integer is past
+    pyarrow infers from the values themselves (``pa.array``), retaining
+    pandas timestamp nanoseconds; where it infers none, as when numbers
+    and text are mixed or an integer is past
     int64, each value as its text (``_text``: ``str``, a boolean as
     ``true`` or ``false``, as Arrow writes one, and a float as the core
     writes a float entity), a missing one (``None``, ``pd.NA``,
@@ -141,17 +144,69 @@ def _indices(indices: Sequence[Any]) -> Any:
     import pyarrow as pa
 
     values = list(indices)
+    if any(isinstance(row, (tuple, list)) for row in values):
+        if not all(isinstance(row, (tuple, list)) for row in values):
+            raise StructuredDataError(
+                'indices mix scalar and tuple identities',
+                code='INVALID_REQUEST',
+            )
+        width = len(values[0])
+        if width < 2 or any(len(row) != width for row in values):
+            raise StructuredDataError(
+                'tuple indices must have a fixed width of at least two',
+                code='INVALID_REQUEST',
+            )
+        if any(
+            isinstance(part, (tuple, list)) for row in values for part in row
+        ):
+            raise StructuredDataError(
+                'tuple components must be scalar', code='INVALID_REQUEST'
+            )
+        columns = [
+            _index_column(part, tuple_part=True)
+            for part in zip(*values, strict=True)
+        ]
+        return pa.table(
+            {
+                'indices': pa.StructArray.from_arrays(
+                    columns, names=[str(i) for i in range(width)]
+                )
+            }
+        )
+    return pa.table({'indices': _index_column(values)})
+
+
+def _index_column(values: Sequence[Any], *, tuple_part: bool = False) -> Any:
+    from numbers import Integral
+
+    import pandas as pd
+    import pyarrow as pa
+
     try:
         column = pa.array(values)
+        # Arrow infers Python datetime resolution for pandas Timestamp
+        # lists. Read the original values again when that would lose nanos.
+        if pa.types.is_timestamp(column.type) and any(
+            isinstance(value, pd.Timestamp) and value.nanosecond
+            for value in values
+        ):
+            column = pa.array(values, type=pa.timestamp('ns', column.type.tz))
     except (pa.ArrowException, OverflowError, TypeError, ValueError):
-        if all(_missing(value) for value in values):
+        if tuple_part and all(
+            isinstance(value, Integral)
+            and not isinstance(value, bool)
+            and 0 <= int(value) < 2**64
+            for value in values
+        ):
+            column = pa.array(values, type=pa.uint64())
+        elif all(_missing(value) for value in values):
             column = pa.nulls(len(values))
         else:
             column = pa.array(
                 [None if _missing(value) else _text(value) for value in values],
                 pa.string(),
             )
-    return pa.table({'indices': column})
+    return column
 
 
 def _candidates(candidates: Sequence[Any]) -> list[Any]:
@@ -284,7 +339,33 @@ def gather(
     num_context_samples: int | None,
     options: dict[str, Any],
     candidates: Sequence[Any] | None = None,
+    context_indices: Sequence[Any] | None = None,
 ) -> tuple[tuple[dict[str, Any], ...], QueryFacts, CoreRequest, ContextReport]:
+    return unpack(
+        gather_run(
+            materializer,
+            query,
+            indices,
+            num_context_samples,
+            options,
+            candidates,
+            context_indices,
+        )
+    )
+
+
+def gather_run(
+    materializer: RelationalMaterializer,
+    query: CoreQuery,
+    indices: Sequence[Any],
+    num_context_samples: int | None,
+    options: dict[str, Any],
+    candidates: Sequence[Any] | None = None,
+    context_indices: Sequence[Any] | None = None,
+    *,
+    candidate_prediction: dict[str, Any] | None = None,
+    model_endpoints: Any = None,
+) -> Any:
     r"""The payloads of the request, gathered on the core; what the core
     resolved of the query; and what the request keeps for predict on the
     core (class:`~sdm_client._rust.results.CoreRequest`), with the parts of
@@ -342,9 +423,11 @@ def gather(
         # ( fix 21); only the core knows which a query is.
         'most_parts': max(0, min(int(decompose.MOST_PARTS), 2**32 - 1)),
     }
+    if candidate_prediction is not None:
+        operation['candidate_prediction'] = candidate_prediction
     attachments = {
         1: codec.attachment(held_schema(schema)),
-        2: codec.attachment(query.to_string()),
+        2: codec.attachment(query.question()),
         3: _indices(indices),
         # Values retain their types, including nonfinite numeric tokens in
         # this option attachment only; the core owns their admission.
@@ -366,6 +449,9 @@ def gather(
     if candidates is not None:
         operation['candidates'] = 6
         attachments[6] = codec.attachment(_candidates(candidates))
+    if context_indices is not None:
+        operation['context_indices'] = 7
+        attachments[7] = _indices(context_indices)
     # The sampler state the core's last run on this materializer left,
     # handed back, so a run skips what the reference's sampler reads once
     # ; the run leaves its own in its place, done or failed.
@@ -382,8 +468,9 @@ def gather(
             attachments,
             provider=provider,
             state=materializer._core_sampler_state,
+            model_endpoints=model_endpoints,
         )
-    return unpack(finished)
+    return finished
 
 
 def unpack(

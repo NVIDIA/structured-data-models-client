@@ -33,6 +33,7 @@ def from_source(
     relationships: Sequence[Relationship] | None,
     check_keys: bool,
     columns: Mapping[str, Sequence[str]] | None = None,
+    timestamp_formats: Mapping[str, Mapping[str, str]] | None = None,
 ) -> Schema:
     r"""The schema of the tables named, or of every table, of the DuckDB,
     SQLite or Postgres ``source``, described on the core; of a table
@@ -52,7 +53,6 @@ def from_source(
             a ``Relationship``, which the contract cannot carry; a source
             holding no table, named as the reference names it.
     """
-    from sdm_client.schema import Relationship
 
     # A table is named by a str (P1B-74, the owner's): JSON would write
     # another key as its text, so the host refuses it before the run.
@@ -69,6 +69,11 @@ def from_source(
     # Each table's source a relation of one part, its name never split on
     # a dot (contract v26, design choice 12).
     spec = {
+        **(
+            {'timestamp_formats': timestamp_formats}
+            if timestamp_formats
+            else {}
+        ),
         'tables': [
             {
                 'name': name,
@@ -91,23 +96,7 @@ def from_source(
         },
     }
     if relationships is not None:
-        links = list(relationships)
-        for link in links:
-            if not isinstance(link, Relationship):
-                raise StructuredDataError(
-                    f'a relationship must be a Relationship, got '
-                    f'{type(link).__name__}: {link!r}. Build one with '
-                    f'Relationship(source_table, source_column, '
-                    f'target_table, target_column)',
-                    code='INVALID_REQUEST',
-                )
-        given: Any = [
-            [
-                {'table': link.source_table, 'column': link.source_column},
-                {'table': link.target_table, 'column': link.target_column},
-            ]
-            for link in links
-        ]
+        given: Any = [codec.given_link(link) for link in relationships]
         spec['relationships'] = given
     choice, provider = host_providers.chosen(source)
     operation = {
@@ -129,6 +118,9 @@ def from_source(
     schema = build(
         cls, source, json.loads(finished.take(described.description))
     )
+    from sdm_client.schema import _set_timestamp_formats
+
+    _set_timestamp_formats(schema, timestamp_formats)
     schema._conversion_notes = conversion_notes(described.notes, schema)
     return schema
 
@@ -192,6 +184,7 @@ def build(cls: type[Schema], source: Any, described: dict[str, Any]) -> Schema:
             made = Column.__new__(Column)
             for field, value in (
                 ('name', column['name']),
+                ('timestamp_format', column.get('timestamp_format')),
                 ('dtype', dtype),
                 ('stype', column['stype']),
                 ('untyped', False),

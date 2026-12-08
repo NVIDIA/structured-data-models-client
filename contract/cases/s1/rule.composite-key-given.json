@@ -5,7 +5,8 @@
   "slice": "S1",
   "paths": [
     "schema.from-source/all-tables/duckdb",
-    "query.materialize/indices-regression/duckdb"
+    "query.materialize/indices-regression/duckdb",
+    "client.predict/regression/duckdb"
   ],
   "routes": [
     "schema.from-source/all-tables/duckdb",
@@ -89,14 +90,15 @@
         "zone": null
       },
       "seed": null
+    },
+    "predict": {
+      "model": "kumo-relational"
     }
   },
   "expect": {
-    "outcome": "refusal",
-    "stage": "materialize",
-    "error": "StructuredDataError",
-    "code": "INVALID_REQUEST"
+    "outcome": "success",
+    "stage": "predict"
   },
-  "why": "A primary key of two columns given to Schema.from_source for a fact table (orders keyed by order_id and line): rule composite_key",
+  "why": "A primary key of two columns given to Schema.from_source for a fact table (orders keyed by order_id and line), kept whole and folded for the run (composite-keys.md): rule composite_key",
   "source": "Correctness case rule.composite-key-given using the shop fixture."
 }

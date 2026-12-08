@@ -35,6 +35,12 @@ A rename that sweeps the tree will change these, and nothing will fail:
 Follow `CONTRIBUTING.md` for Python, Rust and Java checks.
 The standalone Python PQL and relational-engine distributions are archived and are not development dependencies.
 
+Changes that read source data must be tested with custom Sources as well as SQL
+backends. Include partial capabilities, scan fallback, shuffled batches, and
+filters that return extra rows where relevant. Database tests alone do not cover
+the custom Source contract. Use the real integration when available and state
+when only a representative Source was tested.
+
 ## skills/ is executable
 
 [`tests/test_skills.py`](tests/test_skills.py) reads the tables out of

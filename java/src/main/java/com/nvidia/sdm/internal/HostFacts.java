@@ -29,7 +29,10 @@ import java.util.regex.Pattern;
  *       exist, each with the database version read there;
  *   <li>{@code platform}: the operating system as Python's {@code sys.platform} names it, and
  *       whether its C library pads a year below 1000 to four digits, which macOS's does and
- *       glibc's does not.
+ *       glibc's does not;
+ *   <li>{@code memory}: the bytes the process may still take, the less of its control group's
+ *       headroom and the machine's available memory, and which of them it is ({@link #memory});
+ *       left out where neither can be read.
  * </ul>
  *
  * Java holds a date of any year, as pandas 3 does, so no {@code date_literal_range} is declared.
@@ -63,7 +66,61 @@ public final class HostFacts {
     platform.put("os", os);
     platform.put("strftime_pads_year", "darwin".equals(os));
     facts.put("platform", platform);
+    Map<String, Object> memory = memory(Path.of("/proc"), Path.of("/sys/fs/cgroup"));
+    if (memory != null) facts.put("memory", memory);
     return facts;
+  }
+
+  /**
+   * The bytes the process may still take, as the Python host reads them: its control group's
+   * (version 2) {@code memory.max} less its {@code memory.current} where it has a limit, the
+   * machine's {@code MemAvailable} of {@code /proc/meminfo}, the less of the two where both can be
+   * read, with which of them it is; null where neither can be read.
+   */
+  static Map<String, Object> memory(Path proc, Path cgroups) {
+    Long cgroup = cgroupHeadroom(proc, cgroups);
+    Long machine = memAvailable(proc);
+    Map<String, Object> memory = new LinkedHashMap<>();
+    if (cgroup != null && (machine == null || cgroup < machine)) {
+      memory.put("available", cgroup);
+      memory.put("read_from", "cgroup");
+    } else if (machine != null) {
+      memory.put("available", machine);
+      memory.put("read_from", "meminfo");
+    } else {
+      return null;
+    }
+    return memory;
+  }
+
+  private static Long cgroupHeadroom(Path proc, Path cgroups) {
+    try {
+      String path = null;
+      for (String line : Files.readAllLines(proc.resolve("self/cgroup"), StandardCharsets.US_ASCII))
+        if (line.startsWith("0::")) path = line.substring(3);
+      if (path == null) return null;
+      Path group = cgroups.resolve(path.replaceFirst("^/+", ""));
+      String limit = Files.readString(group.resolve("memory.max"), StandardCharsets.US_ASCII).strip();
+      if (limit.equals("max")) return null;
+      long used = Long.parseLong(Files.readString(group.resolve("memory.current"), StandardCharsets.US_ASCII).strip());
+      return Math.max(Long.parseLong(limit) - used, 0L);
+    } catch (IOException | RuntimeException e) {
+      return null;
+    }
+  }
+
+  private static Long memAvailable(Path proc) {
+    try {
+      for (String line : Files.readAllLines(proc.resolve("meminfo"), StandardCharsets.US_ASCII)) {
+        if (line.startsWith("MemAvailable:")) {
+          String[] parts = line.substring("MemAvailable:".length()).strip().split("\\s+");
+          return Math.multiplyExact(Long.parseLong(parts[0]), 1024L);
+        }
+      }
+    } catch (IOException | RuntimeException e) {
+      return null;
+    }
+    return null;
   }
 
   private static String osName() {

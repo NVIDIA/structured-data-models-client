@@ -240,6 +240,7 @@ def _schema(
             for name, value in (
                 ('name', native_name),
                 ('dtype', definition_column['dtype']),
+                ('timestamp_format', definition_column.get('timestamp_format')),
                 ('stype', definition_column['stype']),
                 (
                     'untyped',
@@ -302,6 +303,8 @@ def _schema(
     for name, value in (
         ('_tables', tables),
         ('_source', None),
+        # A schema of frames, whose edits the core makes as any other's.
+        ('_core_origin', 'frames'),
         ('relationships', []),
         ('_engine_tables', None),
         ('_conversion_notes', ()),

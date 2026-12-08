@@ -29,6 +29,7 @@ mod key_text;
 mod keys;
 pub mod kit;
 mod mt19937;
+mod path;
 mod pg_values;
 pub mod plan;
 mod postgres;
@@ -175,6 +176,10 @@ impl Databases {
 }
 
 impl DataLayer for Databases {
+    fn negative_neighbors_unbounded(&self, capabilities: &ProviderCapabilities) -> bool {
+        view_dialect(capabilities).is_some_and(SqlDialect::negative_neighbors_unbounded)
+    }
+
     fn view_kind(
         &self,
         capabilities: &ProviderCapabilities,
@@ -586,6 +591,12 @@ fn in_namespace(request: &DataRequest, namespace: &[String]) -> DataRequest {
     for relation in request.relations_mut() {
         if relation.source.len() == 1 {
             relation.source.splice(0..0, namespace.iter().cloned());
+        }
+        // A grouped relation's sides are the source's tables.
+        for side in relation.nested_mut() {
+            if side.source.len() == 1 {
+                side.source.splice(0..0, namespace.iter().cloned());
+            }
         }
     }
     request

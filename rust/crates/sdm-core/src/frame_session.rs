@@ -175,6 +175,9 @@ pub(crate) async fn run(
             if let Some(keys) = payloads[0].get("client_generated_keys") {
                 pinned.set("client_generated_keys", keys.clone());
             }
+            if let Some(key) = payloads[0].get("client_entity_key") {
+                pinned.set("client_entity_key", key.clone());
+            }
             let state_keys = row_keys(&body, "context", windowed)?;
             let column_analysis = Some(crate::columns::compute(std::slice::from_ref(&body))?);
             crate::columns::expose(&asker, column_analysis.as_deref(), &fields)?;

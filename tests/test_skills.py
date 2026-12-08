@@ -925,14 +925,13 @@ def test_a_single_question_is_one_part(schema):
     assert request.parts is None
 
 
-ANSWERED, REFUSED = split_table(
-    'Aggregation', 'Answered', 'Parsed, then refused'
-)
+(ANSWERED,) = split_table('Aggregation', 'Answered')
 
-ANY_VALUE, ORDERED, REFUSED_OPS = split_table(
+ANY_VALUE, ORDERED, STRINGS, REFUSED_OPS = split_table(
     'Comparison',
     'Answered on any value',
     'Answered on numbers and times only',
+    'Answered on strings only',
     'Parsed, then refused',
 )
 
@@ -953,18 +952,6 @@ def test_an_aggregation_the_skill_promises_is_answered(aggregation, schema):
         extra, kind = {}, 'regression'
     query = f'PREDICT {target} FOR EACH users.user_id'
     assert resolve(query, schema, **extra).task.kind == kind
-
-
-@pytest.mark.parametrize('aggregation', REFUSED)
-def test_an_aggregation_the_skill_warns_about_is_refused(aggregation, schema):
-    from sdm_client.errors import StructuredDataError
-
-    query = (
-        f'PREDICT {aggregation}(orders.price, 0, 30, days) '
-        f'FOR EACH users.user_id'
-    )
-    with pytest.raises(StructuredDataError, match='not supported'):
-        resolve(query, schema)
 
 
 #: A condition using each comparison, against a number, a time and a string.
@@ -1073,6 +1060,7 @@ def filtered(comparison: str, against: str) -> str:
 ROW_MEANS = {
     'Answered on any value': (True, True, True),
     'Answered on numbers and times only': (True, True, False),
+    'Answered on strings only': (False, False, True),
     'Parsed, then refused': (False, False, False),
 }
 
@@ -1100,6 +1088,7 @@ def refusal(comparison: str, against: str, schema) -> str | None:
         for row, names in (
             ('Answered on any value', ANY_VALUE),
             ('Answered on numbers and times only', ORDERED),
+            ('Answered on strings only', STRINGS),
             ('Parsed, then refused', REFUSED_OPS),
         )
         for comparison in names
@@ -1147,11 +1136,13 @@ def clause_table() -> dict[str, tuple[int, int]]:
     assert shown['Clause'] == ['Least', 'Most'], (
         f'pql.md heads the clause table Clause, {shown["Clause"]}'
     )
+
+    def bound(cell: str) -> int | str:
+        # A number in a code span, or words where the bound is not one.
+        return int(only(cell).replace(',', '')) if '`' in cell else cell.strip()
+
     return {
-        only(row): (
-            int(only(cells[0]).replace(',', '')),
-            int(only(cells[1]).replace(',', '')),
-        )
+        only(row): (bound(cells[0]), bound(cells[1]))
         for row, cells in shown.items()
         if row != 'Clause'
     }
@@ -1190,6 +1181,16 @@ def test_a_clause_is_refused_outside_the_range_the_skill_gives(clause, schema):
     assert f'at least {low}' in refused(low - 1), (
         f'{clause} does not say {low} is its least'
     )
+    if clause == 'RANK TOP k':
+        # Bounded by the candidates given, not a number: a `k` past them
+        # ranks them all (owner, 1 Dec).
+        assert high == 'the candidates', f'pql.md gives {high!r}'
+        resolve(
+            f'PREDICT {target.format(30)} FOR EACH users.user_id',
+            schema,
+            **extra,
+        )
+        return
     said = refused(high + 1)
     assert re.search(rf'maximum[^.]*\b{high}\b', said), (
         f'{clause} does not say {high} is its most; it says {said!r}, which '
@@ -1197,36 +1198,27 @@ def test_a_clause_is_refused_outside_the_range_the_skill_gives(clause, schema):
     )
 
 
-def test_a_fan_out_past_the_quoted_number_of_calls_is_refused(schema):
-    """The cap a reader meets before either clause's own bound.
-
-    A forecast of 10,000 steps is inside the language's range and is refused
-    for what it would cost. A ranking costs a call per candidate, not per
-    ``k``, so both are asked here: the number is read out of the prose rather
-    than written twice.
-    """
-    pd = pytest.importorskip('pandas')
-    from sdm_client.decompose import MOST_PARTS
+def test_python_can_lower_the_forecast_limit_in_the_skill(schema, monkeypatch):
+    from sdm_client import decompose
     from sdm_client.errors import StructuredDataError
 
-    said = re.search(r'past (\d+) of them', PQL.read_text(encoding='utf-8'))
-    assert said and int(said[1]) == MOST_PARTS, (
-        f'pql.md names {said and said[1]} calls and the client allows '
-        f'{MOST_PARTS}'
+    assert decompose.MOST_PARTS == CLAUSES['FORECAST n TIMEFRAMES'][1]
+    setting = re.search(
+        r'`sdm_client\.decompose\.MOST_PARTS = (\d+)`',
+        PQL.read_text(encoding='utf-8'),
     )
-    with pytest.raises(StructuredDataError, match=str(MOST_PARTS)):
+    assert setting
+    limit = int(setting[1])
+    assert 0 < limit < decompose.MOST_PARTS
+    monkeypatch.setattr(decompose, 'MOST_PARTS', limit)
+    with pytest.raises(StructuredDataError) as raised:
         resolve(
             f'PREDICT COUNT(orders.*, 0, 30, days) FORECAST '
-            f'{MOST_PARTS + 1} TIMEFRAMES FOR EACH users.user_id',
+            f'{limit + 1} TIMEFRAMES FOR EACH users.user_id',
             schema,
         )
-    with pytest.raises(StructuredDataError, match=str(MOST_PARTS)):
-        resolve(
-            'PREDICT LIST_DISTINCT(orders.item, 0, 30, days) RANK TOP 2 '
-            'FOR EACH users.user_id',
-            schema,
-            candidates=pd.Series(range(MOST_PARTS + 1)),
-        )
+    assert raised.value.details['limit'] == limit
+    assert raised.value.details['steps'] == limit + 1
 
 
 def transcripts() -> list[tuple[str, list[str]]]:
@@ -1520,18 +1512,21 @@ def test_a_window_must_start_before_it_ends(window, schema):
         )
 
 
-def test_a_column_across_a_relationship_cannot_be_named(schema):
-    """Aggregating over a join is the point; naming a column across one is
-    refused, as a target and inside a filter alike."""
+def test_a_column_across_a_relationship_is_read_up_and_refused_down(schema):
+    """A column of a table the entity's row reaches up a link is one value
+    and can be the target; one many rows hold for each entity is refused
+    as the target, and read inside an aggregation's filter."""
     from sdm_client.errors import StructuredDataError
 
-    for query in (
-        'PREDICT items.kind FOR EACH orders.order_id',
+    resolve('PREDICT items.kind FOR EACH orders.order_id', schema)
+    with pytest.raises(StructuredDataError, match='found multiple'):
+        resolve('PREDICT orders.price FOR EACH users.user_id', schema)
+    # Inside an aggregation's filter the far column is read, not refused.
+    resolve(
         "PREDICT COUNT(orders.* WHERE items.kind = 'a', 0, 30, days) "
         'FOR EACH users.user_id',
-    ):
-        with pytest.raises(StructuredDataError, match='Static references'):
-            resolve(query, schema)
+        schema,
+    )
 
 
 def test_a_ranking_takes_only_a_foreign_key(schema):
@@ -1566,13 +1561,7 @@ def test_a_forecast_takes_only_a_numerical_forward_target(schema):
         )
 
 
-def test_a_text_column_cannot_be_compared_at_all(schema_with_text):
-    """The rule beneath the comparison table.
-
-    Past 64 distinct values a string is read as text rather than as a label,
-    and then no comparison reaches it, which no row of that table would tell
-    you.
-    """
+def test_text_columns_support_filters_but_not_ordering(schema_with_text):
     from sdm_client.errors import StructuredDataError
 
     for condition in (
@@ -1580,38 +1569,43 @@ def test_a_text_column_cannot_be_compared_at_all(schema_with_text):
         "orders.note != 'x'",
         "orders.note IN ('x', 'y')",
         'orders.note IS NULL',
+        "orders.note CONTAINS 'free note'",
+        "orders.note LIKE 'a free%'",
     ):
-        with pytest.raises(StructuredDataError, match='text column'):
-            resolve(
-                f'PREDICT COUNT(orders.* WHERE {condition}, 0, 30, days) '
-                f'FOR EACH users.user_id',
-                schema_with_text,
-            )
-
-
-def test_a_rankings_top_k_is_capped(schema):
-    """The cap pql.md quotes on ``k``, which is how many come back ranked.
-
-    Not on how many candidates are considered; that is the fan-out, and it is
-    checked separately.
-    """
-    pd = pytest.importorskip('pandas')
-    from sdm_client.errors import StructuredDataError
-
-    with pytest.raises(StructuredDataError, match='maximum foundation model'):
-        resolve(
-            'PREDICT LIST_DISTINCT(orders.item, 0, 30, days) RANK TOP 21 '
-            'FOR EACH users.user_id',
-            schema,
-            candidates=pd.Series(range(4)),
+        request = resolve(
+            f'PREDICT COUNT(orders.* WHERE {condition}, 0, 30, days) '
+            f'FOR EACH users.user_id',
+            schema_with_text,
         )
+        assert request.task.kind == 'regression'
+    with pytest.raises(StructuredDataError, match='between strings'):
+        resolve(
+            "PREDICT COUNT(orders.* WHERE orders.note < 'x', 0, 30, days) "
+            'FOR EACH users.user_id',
+            schema_with_text,
+        )
+
+
+def test_a_rankings_top_k_is_any_number_of_candidates(schema):
+    """``k`` is how many come back ranked, any number of the candidates
+    given; the fan-out over candidates is checked separately."""
+    pd = pytest.importorskip('pandas')
+
+    resolve(
+        'PREDICT LIST_DISTINCT(orders.item, 0, 30, days) RANK TOP 21 '
+        'FOR EACH users.user_id',
+        schema,
+        candidates=pd.Series(range(4)),
+    )
 
 
 def test_a_window_in_the_past_is_refused(schema):
     """The rule ``pql.md`` leads with, because it is the one people hit."""
     from sdm_client.errors import StructuredDataError
 
-    with pytest.raises(StructuredDataError, match='in the past'):
+    with pytest.raises(
+        StructuredDataError, match='looks back from the prediction time'
+    ):
         resolve(
             'PREDICT COUNT(orders.*, -30, 0, days) FOR EACH users.user_id',
             schema,
@@ -2346,7 +2340,6 @@ def test_the_capability_table_is_the_clients_own(name, model_name):
 #: and a row naming no limit is a number nobody is holding to anything.
 LIMIT_ROWS = {
     'context rows, by default': 'context_rows_fast',
-    'classes': 'classes_max',
 }
 
 
@@ -2389,8 +2382,8 @@ def spelled_in_the_grammar(token: str) -> set[str]:
 @pytest.mark.parametrize(
     'token, answered, refused',
     [
-        ('AGGR', ANSWERED, REFUSED),
-        ('REL_OP', ANY_VALUE + ORDERED, REFUSED_OPS),
+        ('AGGR', ANSWERED, []),
+        ('REL_OP', ANY_VALUE + ORDERED + STRINGS, REFUSED_OPS),
     ],
 )
 def test_the_table_accounts_for_the_whole_language(token, answered, refused):

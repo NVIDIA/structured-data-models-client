@@ -5,7 +5,8 @@
 //! PQL parsing, schema resolution and validation.
 //! [`parse`] builds the query representation and [`resolve`] resolves it against a
 //! schema; the core determines whether the selected model supports the result.
-//! Resolution consults [`Filters`] for filter-specific capabilities.
+//! Resolution consults [`Permits`] for what the model validator lets a
+//! query ask.
 //!
 //! Compatibility-sensitive literal conversion is limited to the modules listed in
 //! `scripts/rust_core/emulation-allowlist.txt`: integer bounds, float formatting,
@@ -20,6 +21,7 @@ pub mod conversions;
 pub mod dates;
 pub mod dor;
 pub mod escapes;
+pub mod exists;
 pub mod float_repr;
 pub mod lexer;
 pub mod literal;
@@ -30,6 +32,7 @@ pub mod profiles;
 pub mod pyint;
 pub mod query;
 pub mod response;
+pub mod routes;
 pub mod schema;
 pub mod syntax;
 pub mod types;
@@ -37,9 +40,11 @@ pub mod validator;
 pub mod visitor;
 
 pub use api::{
-    DateWarning, LiteralWarning, Parse, Parsed, Resolved, Unparsed, parse, parse_held, resolve,
+    DateWarning, LiteralWarning, Parse, Parsed, Resolved, Resolving, Unparsed, parse, parse_held,
+    resolve,
 };
-pub use profiles::{Filters, Mode};
+pub use profiles::{Mode, Permits};
 pub use query::{ParsedQuery, ValidatedQuery};
 pub use response::{Span, ValidationError, ValidationResponse, ValidationWarning};
+pub use routes::{Followed, Reached, Routes};
 pub use schema::SchemaDefinition;

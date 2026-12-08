@@ -19,7 +19,7 @@ use crate::schema::ColumnKey;
 const QUOTE: char = '`';
 
 /// Whether `name` is a bare identifier, `[_a-zA-Z][_a-zA-Z0-9]*`.
-fn is_bare(name: &str) -> bool {
+pub(crate) fn is_bare(name: &str) -> bool {
     let mut chars = name.chars();
     chars
         .next()
@@ -29,7 +29,7 @@ fn is_bare(name: &str) -> bool {
 
 /// The name a bare or quoted spelling stands for, and the rest of `text`
 /// after it: a quoted name's doubled backticks read as one.
-fn read_name(text: &str) -> (String, &str) {
+pub(crate) fn read_name(text: &str) -> (String, &str) {
     let Some(quoted) = text.strip_prefix(QUOTE) else {
         let end = text.find('.').unwrap_or(text.len());
         return (text[..end].to_string(), &text[end..]);
@@ -64,6 +64,17 @@ pub fn split_column(text: &str) -> ColumnKey {
 
 /// `quote_name`: the name in backticks, each backtick in it doubled, if a
 /// bare identifier cannot spell it.
+/// Whether `name` names a table of a column's values, as
+/// `sdm_contract::names::value_table` writes one (held to it by a test of
+/// the core's).
+pub fn is_value_table(name: &str) -> bool {
+    name.starts_with(VALUE_TABLE_PREFIX)
+}
+
+/// How a table of a column's values is named, as
+/// `sdm_contract::names::value_table` names it.
+pub const VALUE_TABLE_PREFIX: &str = "__kumo_values_";
+
 pub fn quote_name(name: &str) -> String {
     if name == "*" || is_bare(name) {
         return name.to_string();

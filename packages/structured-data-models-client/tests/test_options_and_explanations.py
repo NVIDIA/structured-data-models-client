@@ -447,15 +447,15 @@ def ranked(**options):
     )
 
 
-@pytest.mark.parametrize('given', [0, -1, 21, 999, 1.5, True, 'five'])
-def test_a_top_k_the_model_cannot_rank_is_refused(given):
+@pytest.mark.parametrize('given', [0, -1, 1.5, True, 'five'])
+def test_a_top_k_that_is_not_a_count_is_refused(given):
     with pytest.raises(StructuredDataError) as raised:
         ranked(top_k=given)
     assert 'top_k' in str(raised.value)
 
 
-@pytest.mark.parametrize('given', [1, 5, 20])
-def test_a_top_k_the_model_can_rank_is_used(given):
+@pytest.mark.parametrize('given', [1, 5, 20, 21, 999])
+def test_a_top_k_over_named_candidates_is_used(given):
     assert ranked(top_k=given)._decomposition.top == given
 
 

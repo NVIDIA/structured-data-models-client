@@ -356,6 +356,24 @@ pub fn days_in_month(year: i64, month: u8) -> u8 {
     }
 }
 
+/// A whole number written `YYYYMMDD` (`20240301`) as the midnight of that
+/// date; none where it names no calendar date: a month past 12, a day past
+/// its month's (`20240230`), or a year outside the four digits it is
+/// written in.
+pub fn yyyymmdd(value: i64) -> Option<Instant> {
+    let (year, month, day) = (value / 10_000, (value / 100) % 100, value % 100);
+    if !(1..=9_999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let month = month as u8;
+    if !(1..=i64::from(days_in_month(year, month))).contains(&day) {
+        return None;
+    }
+    Some(Instant(
+        days_from_civil(year, month, day as u8) * SECONDS_PER_DAY * NANOS_PER_SECOND,
+    ))
+}
+
 /// Days from 1970-01-01 to a date (H. Hinnant's `days_from_civil`).
 fn days_from_civil(year: i64, month: u8, day: u8) -> i128 {
     let y = i128::from(year) - i128::from(month <= 2);
@@ -389,6 +407,25 @@ fn civil_from_days(days: i128) -> (i64, u8, u8) {
 mod tests {
     use super::*;
     use sdm_contract::ErrorCode;
+
+    #[test]
+    fn a_yyyymmdd_number_is_its_date_or_none() {
+        let day = |y, m, d| Instant(days_from_civil(y, m, d) * SECONDS_PER_DAY * NANOS_PER_SECOND);
+        assert_eq!(yyyymmdd(20_240_301), Some(day(2024, 3, 1)));
+        assert_eq!(yyyymmdd(20_240_229), Some(day(2024, 2, 29)));
+        assert_eq!(yyyymmdd(19_700_101), Some(Instant::EPOCH));
+        for wrong in [
+            20_230_229,
+            20_241_301,
+            20_240_100,
+            20_240_431,
+            0,
+            -20_240_301,
+            100_000_101,
+        ] {
+            assert_eq!(yyyymmdd(wrong), None, "{wrong}");
+        }
+    }
 
     #[test]
     fn civil_arithmetic_round_trips_across_the_range() {

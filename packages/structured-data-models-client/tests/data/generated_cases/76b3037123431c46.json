@@ -1,0 +1,155 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "labels": [
+   {
+    "2024-01-01": [
+     [{"type": "int", "value": 11}, {"type": "float", "value": 1.5}],
+     [{"type": "int", "value": 3}, {"type": "float", "value": 1.5}]
+    ],
+    "2024-03-01": [
+     [{"type": "int", "value": 10}, {"type": "float", "value": 37.5}]
+    ]
+   }
+  ],
+  "task": "regression"
+ },
+ "indices": [
+  {
+   "type": "int",
+   "value": 1
+  },
+  {
+   "type": "int",
+   "value": 2
+  },
+  {
+   "type": "int",
+   "value": 3
+  },
+  {
+   "type": "int",
+   "value": 4
+  },
+  {
+   "type": "int",
+   "value": 5
+  },
+  {
+   "type": "int",
+   "value": 6
+  },
+  {
+   "type": "int",
+   "value": 7
+  },
+  {
+   "type": "int",
+   "value": 8
+  },
+  {
+   "type": "int",
+   "value": 9
+  },
+  {
+   "type": "int",
+   "value": 10
+  },
+  {
+   "type": "int",
+   "value": 11
+  },
+  {
+   "type": "int",
+   "value": 12
+  }
+ ],
+ "keys": {
+  "facts": [
+   "fid"
+  ],
+  "notes": [
+   "notes_id"
+  ],
+  "p1": [
+   "p1_id"
+  ],
+  "returns": [
+   "returns_id"
+  ]
+ },
+ "links": [
+  [
+   "facts",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "returns",
+   "fid",
+   "facts",
+   "fid"
+  ]
+ ],
+ "name": "d1_down_plain_int_entity-key_time-timestamp_orphan-min-float-numerical-nulls-0..30-where-number-frames-s0",
+ "query": "PREDICT MIN(facts.value WHERE facts.amount > 15, 0, 30, days) FOR EACH returns.returns_id",
+ "settings": {
+  "depth": "1",
+  "diamond": "False",
+  "dtype": "float",
+  "entity": "key",
+  "filter": "number",
+  "first": "plain",
+  "hub": "False",
+  "key": "int",
+  "nulls": "True",
+  "orphan": "True",
+  "reach": "down",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "frames",
+  "star": "0",
+  "stype": "numerical",
+  "target": "MIN",
+  "time": "timestamp",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "facts": [
+   0,
+   5128
+  ],
+  "notes": [
+   5128,
+   1136
+  ],
+  "p1": [
+   6264,
+   1240
+  ],
+  "returns": [
+   7504,
+   1696
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "numerical"
+  ]
+ ],
+ "tables": [
+  "facts",
+  "notes",
+  "p1",
+  "returns"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}

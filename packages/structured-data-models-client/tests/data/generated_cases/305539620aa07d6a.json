@@ -1,0 +1,126 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "labels": [
+   {
+    "2023-12-02": [
+     [{"type": "str", "value": "Lyon"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "Nice"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "Paris"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "Rome"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "paris"}, {"type": "bool", "value": false}]
+    ],
+    "2024-01-01": [
+     [{"type": "str", "value": "Lyon"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "Nice"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "Paris"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "Rome"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "paris"}, {"type": "bool", "value": false}]
+    ],
+    "2024-01-31": [
+     [{"type": "str", "value": "Lyon"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "Nice"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "Paris"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "Rome"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "paris"}, {"type": "bool", "value": true}]
+    ],
+    "2024-03-01": [
+     [{"type": "str", "value": "Lyon"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "Nice"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "Paris"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "Rome"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "paris"}, {"type": "bool", "value": true}]
+    ]
+   }
+  ],
+  "task": "binary_classification"
+ },
+ "indices": [
+  {
+   "type": "str",
+   "value": "Lyon"
+  },
+  {
+   "type": "str",
+   "value": "Nice"
+  },
+  {
+   "type": "str",
+   "value": "Paris"
+  },
+  {
+   "type": "str",
+   "value": "Rome"
+  },
+  {
+   "type": "str",
+   "value": "paris"
+  }
+ ],
+ "keys": {
+  "facts": [
+   "fid"
+  ],
+  "p1": [
+   "p1_id"
+  ]
+ },
+ "links": [
+  [
+   "facts",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ]
+ ],
+ "name": "d1_up_plain_int_entity-value_time-timestamp-binary-float-numerical-nulls-0..30-frames-s0",
+ "query": "PREDICT SUM(facts.value, 0, 30, days) > 20 FOR EACH p1.city",
+ "settings": {
+  "depth": "1",
+  "diamond": "False",
+  "dtype": "float",
+  "entity": "value",
+  "filter": "none",
+  "first": "plain",
+  "hub": "False",
+  "key": "int",
+  "nulls": "True",
+  "orphan": "False",
+  "reach": "up",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "frames",
+  "star": "0",
+  "stype": "numerical",
+  "target": "binary",
+  "time": "timestamp",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "facts": [
+   0,
+   5128
+  ],
+  "p1": [
+   5128,
+   1240
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "numerical"
+  ]
+ ],
+ "tables": [
+  "facts",
+  "p1"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}

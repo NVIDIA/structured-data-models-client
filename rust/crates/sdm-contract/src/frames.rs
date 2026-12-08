@@ -65,6 +65,9 @@ pub struct MaterializeFrames {
     /// FrameCall encoded as JSON bytes.
     pub input: AttachmentId,
     pub indices: AttachmentId,
+    /// Optional typed keys eligible to supply labelled context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_indices: Option<AttachmentId>,
     /// Existing model-option JSON, decoded by the common bounded reader.
     pub values: Option<AttachmentId>,
 }
@@ -72,7 +75,9 @@ pub struct MaterializeFrames {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FrameCall {
-    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_prediction: Option<crate::ops::CandidatePrediction>,
+    pub query: crate::question::Question,
     pub candidates: Option<Vec<GivenCandidate>>,
     pub anchor_time: Option<Scalar>,
     pub seed: Option<Seed>,
@@ -104,6 +109,25 @@ pub struct AssembleFrameSchema {
     #[serde(default)]
     pub time_columns: std::collections::BTreeMap<String, crate::ops::Given<Option<String>>>,
     pub relationships: Option<Vec<Vec<crate::ops::ColumnRef>>>,
+    /// What the host read of each table's rows that the schema's advice
+    /// needs, by table name: a table with none read gets no advice.
+    #[serde(default)]
+    pub observed: std::collections::BTreeMap<String, FrameObservations>,
+}
+
+/// What a host read of one frame's rows for the advice given as its schema
+/// is assembled. The core decides which advice applies.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FrameObservations {
+    /// Each column another table also holds, counted as a key of that one
+    /// column. Only those columns: a name no other table holds links nothing.
+    #[serde(default)]
+    pub shared: std::collections::BTreeMap<String, FrameKeyCount>,
+    /// The text columns whose every value reads as a date, of a frame that
+    /// holds rows.
+    #[serde(default)]
+    pub dates_as_text: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

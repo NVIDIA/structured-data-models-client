@@ -2,9 +2,10 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The validated-query format: a predictive query PQL accepted, resolved
+//! The checked-query format: a predictive query PQL accepted, resolved
 //! against its schema, as the core's PQL adapter hands it to the rest of the
-//! core.
+//! core. How its aggregations reach the entity, and the tables of values it
+//! is answered with, are the query's plan's ([`crate::plan`]), not its own.
 //!
 //! The parser behind the adapter (`sdm-pql`) gives its
 //! answer in this format, so nothing past the adapter depends on the
@@ -25,12 +26,12 @@ use serde::{Deserialize, Serialize};
 use crate::ops::{ColumnRef, Dtype, Span, Stype};
 
 /// The version of the validated-query format this build writes.
-pub const VALIDATED_QUERY_VERSION: u32 = 2;
+pub const VALIDATED_QUERY_VERSION: u32 = 8;
 
 /// A query PQL accepted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ValidatedQuery {
+pub struct CheckedQuery {
     /// What the query predicts for: the entity column, or a filter over it.
     pub entity: PqlNode,
     /// What the query predicts, joined to the entity's table.
@@ -52,9 +53,61 @@ pub struct ValidatedQuery {
     pub evaluate: bool,
     /// The query started with `EXPLAIN`.
     pub explain: bool,
+    /// Where the query predicts for each value of a column that is neither
+    /// a key nor a link (`per-value-entities.md`): the table of its values
+    /// the entity is the key of, and what the query reads of its rows. The
+    /// table is defined in the query's plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_entity: Option<ValueEntity>,
+    /// The link the entity names (`ambiguous-links.md`): for
+    /// `FOR EACH T.c`, where `c` is a single-column foreign key, the link
+    /// from `T.c` to the key it refers to. `entity` is then that key, and
+    /// each aggregation reaching its table follows a path up to `T`, then
+    /// this link, as the query's plan holds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<NamedLink>,
 }
 
-/// One node of a validated query.
+/// A link named as the entity, and the rows of its table that follow it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NamedLink {
+    /// The named column.
+    pub from: ColumnRef,
+    /// The key it refers to: the entity.
+    pub to: ColumnRef,
+    /// The member part of the entity filter, over the named column's
+    /// table: which of its rows reach the entity through the link. The
+    /// column is read as null in every other row, wherever the run reads
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<PqlNode>,
+    /// The columns of that table a condition mixing both parts of the
+    /// entity filter read at the entity's level.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lifted: Vec<ColumnRef>,
+}
+
+/// The table of a column's values a query predicts for, and the rows of
+/// the column's table that count toward each value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ValueEntity {
+    /// The table of values, by its name in the query's plan.
+    pub table: String,
+    /// The column whose values the query predicts for.
+    pub entity: ColumnRef,
+    /// The member part of the entity filter, over the entity's table:
+    /// which of its rows count toward a value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<PqlNode>,
+    /// The member columns a condition mixing both parts read at the
+    /// value's level.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lifted: Vec<ColumnRef>,
+}
+
+/// One node of a checked query.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PqlNode {
@@ -104,8 +157,6 @@ pub enum NodeKind {
         target: Box<PqlNode>,
         /// The window the query wrote, in the unit validation left it in.
         window: Option<Window>,
-        /// The column the aggregation groups by, joined to the entity.
-        group_by: Option<ColumnRef>,
         /// The time column of the aggregated table, for a windowed
         /// aggregation.
         time_column: Option<ColumnRef>,
@@ -307,7 +358,7 @@ fn json_depth(text: &str) -> usize {
 /// the tree nests; text deeper than any accepted tree is refused before
 /// anything is built. The tree is as deep as the text, so a caller drops
 /// it on a stack deep enough, as the core's adapter does.
-pub fn read_validated_query(text: &str) -> Result<ValidatedQuery, ReadError> {
+pub fn read_validated_query(text: &str) -> Result<CheckedQuery, ReadError> {
     let depth = json_depth(text);
     if depth > MAX_JSON_DEPTH {
         return Err(ReadError::TooDeep { depth });
@@ -315,14 +366,14 @@ pub fn read_validated_query(text: &str) -> Result<ValidatedQuery, ReadError> {
     let mut deserializer = serde_json::Deserializer::from_str(text);
     deserializer.disable_recursion_limit();
     let deserializer = serde_stacker::Deserializer::new(&mut deserializer);
-    let query = ValidatedQuery::deserialize(deserializer).map_err(ReadError::Json)?;
+    let query = CheckedQuery::deserialize(deserializer).map_err(ReadError::Json)?;
     Ok(query)
 }
 
-/// The JSON Schema of [`ValidatedQuery`], as committed: pretty-printed, with
+/// The JSON Schema of [`CheckedQuery`], as committed: pretty-printed, with
 /// a trailing newline.
 pub fn validated_query_schema_json() -> String {
-    let mut schema = schemars::schema_for!(ValidatedQuery);
+    let mut schema = schemars::schema_for!(CheckedQuery);
     schema.insert(
         "$id".into(),
         format!("sdm-pql-validated-query/{VALIDATED_QUERY_VERSION}").into(),

@@ -32,6 +32,32 @@ pub struct HostFacts {
     /// supported date range.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date_literal_range: Option<InstantRange>,
+    /// The memory the host's process may still take, as the host read it
+    /// when the operation started; none where the host cannot read it,
+    /// and then no read is held to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<MemoryFact>,
+}
+
+/// The memory a host's process may still take, and where the host read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryFact {
+    /// Bytes.
+    pub available: u64,
+    pub read_from: MemoryReading,
+}
+
+/// Where a host read the memory its process may still take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryReading {
+    /// The process's control group: its limit less its use
+    /// (`memory.max` less `memory.current`), where that is less than what
+    /// the machine has available.
+    Cgroup,
+    /// The machine's available memory (`MemAvailable` of `/proc/meminfo`).
+    Meminfo,
 }
 
 /// Instants, inclusive at both ends, as nanoseconds from the Unix epoch on

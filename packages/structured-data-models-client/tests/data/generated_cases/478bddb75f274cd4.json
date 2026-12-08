@@ -1,0 +1,161 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "code": "INVALID_REQUEST",
+  "one_of": [],
+  "refusal": "required-links",
+  "says": [
+   "required links",
+   "requested target windows",
+   "Repair missing parents or bridge entries"
+  ]
+ },
+ "indices": [
+  {
+   "type": "int",
+   "value": 1
+  },
+  {
+   "type": "int",
+   "value": 2
+  },
+  {
+   "type": "int",
+   "value": 3
+  },
+  {
+   "type": "int",
+   "value": 4
+  },
+  {
+   "type": "int",
+   "value": 5
+  },
+  {
+   "type": "int",
+   "value": 6
+  }
+ ],
+ "keys": {
+  "facts": [
+   "fid"
+  ],
+  "facts_promos": [
+   "link_id"
+  ],
+  "p1": [
+   "p1_id"
+  ],
+  "p2": [
+   "p2_id"
+  ],
+  "p3": [
+   "p3_id"
+  ],
+  "promos": [
+   "promos_id"
+  ]
+ },
+ "links": [
+  [
+   "p2",
+   "p3_id",
+   "p3",
+   "p3_id"
+  ],
+  [
+   "p1",
+   "p2_id",
+   "p2",
+   "p2_id"
+  ],
+  [
+   "facts",
+   "city",
+   "p1",
+   "city"
+  ],
+  [
+   "facts_promos",
+   "fid",
+   "facts",
+   "fid"
+  ],
+  [
+   "facts_promos",
+   "promos_id",
+   "promos",
+   "promos_id"
+  ]
+ ],
+ "name": "d3_bridge_value_int_entity-key_time-text-max-float-numerical-nulls-0..30-where-entity-duckdb-s0",
+ "query": "PREDICT MAX(facts.value, 0, 30, days) FOR EACH promos.promos_id WHERE COUNT(facts.*, -INF, 0, days) > 0",
+ "settings": {
+  "depth": "3",
+  "diamond": "False",
+  "dtype": "float",
+  "entity": "key",
+  "filter": "entity",
+  "first": "value",
+  "hub": "False",
+  "key": "int",
+  "nulls": "True",
+  "orphan": "False",
+  "reach": "bridge",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "duckdb",
+  "star": "0",
+  "stype": "numerical",
+  "target": "MAX",
+  "time": "text",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "facts": [
+   0,
+   5992
+  ],
+  "facts_promos": [
+   5992,
+   2576
+  ],
+  "p1": [
+   8568,
+   1584
+  ],
+  "p2": [
+   10152,
+   1544
+  ],
+  "p3": [
+   11696,
+   1240
+  ],
+  "promos": [
+   12936,
+   1224
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "numerical"
+  ]
+ ],
+ "tables": [
+  "facts",
+  "facts_promos",
+  "p1",
+  "p2",
+  "p3",
+  "promos"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}

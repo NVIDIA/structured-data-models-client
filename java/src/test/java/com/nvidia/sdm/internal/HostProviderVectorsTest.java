@@ -191,21 +191,47 @@ class HostProviderVectorsTest {
           HostProviders.Requests.read(wire, id -> given.computeIfAbsent(id, this::keySet));
       Map<Integer, ArrowReader> keys = new LinkedHashMap<>();
       Map<String, Object> written = HostProviders.Requests.write(read, keys);
-      // A written request numbers its key sets anew: each is named back by the id the core gave
-      // its rows under, the very reader read.
+      // A written request numbers its key sets anew, each a new reader of the rows read: each is
+      // named back by the id the core gave those rows under.
       Map<Long, Long> renamed = new LinkedHashMap<>();
-      keys.forEach(
-          (at, reader) ->
-              given.forEach(
-                  (id, original) -> {
-                    if (original == reader) renamed.put((long) at, (long) id);
-                  }));
+      for (Map.Entry<Integer, ArrowReader> each : keys.entrySet()) {
+        List<List<Object>> rows = rows(each.getValue());
+        for (int id : given.keySet())
+          if (rows.equals(vectorRows(id))) renamed.put((long) each.getKey(), (long) id);
+      }
       assertEquals(keys.size(), renamed.size(), (String) vector.get("name"));
       assertEquals(
           wire, renamed(Json.read(Json.write(written)), renamed), (String) vector.get("name"));
     } finally {
       for (ArrowReader reader : given.values()) reader.close();
     }
+  }
+
+  /** The rows of key set {@code id} the vectors give, each value a {@code long}. */
+  @SuppressWarnings("unchecked")
+  private static List<List<Object>> vectorRows(int id) {
+    Map<String, Object> keySet =
+        (Map<String, Object>) ((Map<String, Object>) VECTORS.get("key_sets")).get(Integer.toString(id));
+    List<List<Object>> rows = new ArrayList<>();
+    for (List<Object> row : (List<List<Object>>) keySet.get("rows"))
+      rows.add(row.stream().map(value -> (Object) ((Number) value).longValue()).toList());
+    return rows;
+  }
+
+  /** {@code reader}'s rows, read whole; the reader is closed. */
+  private static List<List<Object>> rows(ArrowReader reader) throws Exception {
+    List<List<Object>> rows = new ArrayList<>();
+    try (reader) {
+      while (reader.loadNextBatch()) {
+        VectorSchemaRoot root = reader.getVectorSchemaRoot();
+        for (int at = 0; at < root.getRowCount(); at++) {
+          List<Object> row = new ArrayList<>();
+          for (FieldVector vector : root.getFieldVectors()) row.add(vector.getObject(at));
+          rows.add(row);
+        }
+      }
+    }
+    return rows;
   }
 
   @SuppressWarnings("unchecked")

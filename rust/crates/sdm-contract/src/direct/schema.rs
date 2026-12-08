@@ -139,7 +139,7 @@ pub enum ObservedSchema {
         utc_readings: Vec<bool>,
     },
     Schema {
-        schema: HeldSchema,
+        schema: Box<HeldSchema>,
         flags: Vec<ColumnFlags>,
     },
 }

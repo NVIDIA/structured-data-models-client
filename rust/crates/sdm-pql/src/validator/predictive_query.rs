@@ -7,10 +7,11 @@
 
 use crate::ast::{self, Kind, NodeRef};
 use crate::codes;
-use crate::profiles::{Filters, Mode};
+use crate::profiles::{Mode, Permits};
 use crate::query::{ParsedQuery, ValidatedQuery};
 use crate::response::{Span, ValidationError, ValidationResponse, ValidationWarning};
-use crate::schema::{ColumnKey, SchemaDefinition};
+use crate::routes::Routes;
+use crate::schema::{ColumnKey, Link, SchemaDefinition};
 use crate::types::{AggregationType, ProblemType, TaskType};
 
 use super::get_rhs_lp_table;
@@ -22,10 +23,14 @@ use super::type_validator::TypeValidator;
 
 pub struct PredictiveQueryValidator<'a> {
     pub schema: &'a SchemaDefinition,
+    /// The routes between the schema's tables, as the caller finds them.
+    pub routes: &'a dyn Routes,
     pub allow_array_targets: bool,
-    pub allow_timestamp_arrays: bool,
     pub mode: Mode,
-    pub filters: Filters,
+    pub permits: Permits,
+    /// The link the entity names, if it names one: each aggregation
+    /// reaching the entity's table follows it last.
+    pub link: Option<Link>,
 }
 
 /// Validation stopped where Python raises rather than reports.
@@ -47,13 +52,19 @@ fn span(node: &NodeRef) -> Option<Span> {
 }
 
 impl<'a> PredictiveQueryValidator<'a> {
-    pub fn new(schema: &'a SchemaDefinition, mode: Mode, filters: Filters) -> Self {
+    pub fn new(
+        schema: &'a SchemaDefinition,
+        routes: &'a dyn Routes,
+        mode: Mode,
+        permits: Permits,
+    ) -> Self {
         PredictiveQueryValidator {
             schema,
+            routes,
             allow_array_targets: false,
-            allow_timestamp_arrays: true,
             mode,
-            filters,
+            permits,
+            link: None,
         }
     }
 
@@ -66,7 +77,7 @@ impl<'a> PredictiveQueryValidator<'a> {
         let model = ModelValidator {
             schema: self.schema,
             mode: self.mode,
-            filters: self.filters,
+            permits: self.permits,
         };
         model.update_location_interval(&query);
         let mut response = ValidationResponse::default()
@@ -78,7 +89,6 @@ impl<'a> PredictiveQueryValidator<'a> {
         let types = TypeValidator {
             schema: self.schema,
             allow_array_targets: self.allow_array_targets,
-            allow_timestamp_arrays: self.allow_timestamp_arrays,
         };
         types.infer_dtypes(&query);
         types.infer_stypes(&query);
@@ -106,7 +116,7 @@ impl<'a> PredictiveQueryValidator<'a> {
         if !response.ok() {
             return Ok((None, response));
         }
-        let mut joins = JoinValidator::new(self.schema);
+        let mut joins = JoinValidator::new(self.schema, self.routes, self.link.clone());
         response = response.merge(joins.infer_and_validate_joins(&mut query)?);
         if !response.ok() {
             return Ok((None, response));
@@ -127,6 +137,9 @@ impl<'a> PredictiveQueryValidator<'a> {
             Some(ValidatedQuery {
                 query,
                 validation_response: response.clone(),
+                values: Vec::new(),
+                asked: None,
+                link: None,
             }),
             response,
         ))
@@ -163,9 +176,9 @@ impl<'a> PredictiveQueryValidator<'a> {
             response.errors.push(ValidationError::new(
                 "Unknown column name",
                 format!(
-                    "{}: Column '{column}' does not exist in table '{table}'. Please be mindful \
-                     of case sensitivity and ensure that the name is spelled correctly.",
-                    location.message_start()
+                    "{}: {}",
+                    location.message_start(),
+                    self.schema.absent_column(&table, &column)
                 ),
                 codes::SCHEMA_UNKNOWN_COLUMN,
                 Span::at(location),
@@ -302,18 +315,6 @@ impl<'a> PredictiveQueryValidator<'a> {
         if !self.schema.all_keys().contains(&&target_key) {
             return response;
         }
-        if matches!(aggr, AggregationType::First | AggregationType::Last) {
-            response.errors.push(ValidationError::new(
-                "Aggregation not supported on foreign key columns",
-                format!(
-                    "{}: LAST and FIRST aggregations are not supported onforeign key columns like \
-                     {target_key} yet. Currently, only LIST_DISTINCT is supported.",
-                    loc_start(&target)
-                ),
-                codes::TARGET_AGGREGATION_ON_FOREIGN_KEY,
-                span(&target),
-            ));
-        }
         if aggr != AggregationType::ListDistinct {
             return response;
         }
@@ -323,7 +324,7 @@ impl<'a> PredictiveQueryValidator<'a> {
         };
         if rhs_key.as_ref() == Some(&target_key) {
             let mut valid_entities = Vec::new();
-            for group in &self.schema.col_groups {
+            for group in &self.schema.col_groups() {
                 if group.columns.contains(&target_key) {
                     continue;
                 }

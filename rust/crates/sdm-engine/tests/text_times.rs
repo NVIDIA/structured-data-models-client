@@ -188,14 +188,19 @@ fn timezone_normalization_preserves_null_positions_and_fractional_seconds() {
         [None, Some(0), Some(1), None]
     );
     assert_eq!(
-        reader.column(
-            &[
-                Some("1970-01-01 00:00+01:00"),
-                Some("1970-01-01 00:00-01:00")
-            ],
-            false
-        ),
-        Err(Unread::MixedZones)
+        reader
+            .column(
+                &[
+                    Some("1970-01-01 00:00+01:00"),
+                    Some("1970-01-01 00:00-01:00")
+                ],
+                false
+            )
+            .unwrap()
+            .into_iter()
+            .map(|at| at.map(|at| at.nanos()))
+            .collect::<Vec<_>>(),
+        [Some(-3_600_000_000_000), Some(3_600_000_000_000)]
     );
 }
 
@@ -309,7 +314,7 @@ fn real_reader_inference_respects_name_weight_and_bounded_raw_samples() {
     for (values, rule) in [
         (vec![Some("03/15/99"), Some("15/11/00")], "text_time_order"),
         (
-            vec![Some("2024-01-15 10:00+01"), Some("2024-01-15 10:00+02")],
+            vec![Some("2024-01-15 10:00+01"), Some("2024-01-15 10:00")],
             "text_time_zones",
         ),
     ] {

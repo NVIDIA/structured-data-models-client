@@ -70,6 +70,25 @@ class HostFactsTest {
   }
 
   @Test
+  void theMemoryIsTheLessOfTheControlGroupsHeadroomAndTheMachines(@TempDir Path dir) throws Exception {
+    Path proc = Files.createDirectories(dir.resolve("proc/self")).getParent();
+    Path cgroups = Files.createDirectories(dir.resolve("cgroup/user.slice"));
+    Files.writeString(proc.resolve("meminfo"), "MemTotal: 900 kB\nMemAvailable:     500 kB\n");
+    Files.writeString(proc.resolve("self/cgroup"), "0::/user.slice\n");
+    Files.writeString(cgroups.resolve("memory.max"), "max\n");
+    Files.writeString(cgroups.resolve("memory.current"), "1000\n");
+    // No limit: the machine's.
+    assertEquals(Map.of("available", 512_000L, "read_from", "meminfo"),
+        HostFacts.memory(proc, dir.resolve("cgroup")));
+    // A limit with less headroom than the machine has: the group's.
+    Files.writeString(cgroups.resolve("memory.max"), "4096\n");
+    assertEquals(Map.of("available", 3096L, "read_from", "cgroup"),
+        HostFacts.memory(proc, dir.resolve("cgroup")));
+    // Nothing to read: none.
+    assertNull(HostFacts.memory(dir.resolve("none"), dir.resolve("none")));
+  }
+
+  @Test
   void theHostHoldsNoCopyOfTheZoneRule() throws Exception {
     // Run from java/ (Maven's base directory).
     String source =

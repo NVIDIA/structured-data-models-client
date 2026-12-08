@@ -19,6 +19,7 @@ use crate::types::{BoolOp, Dtype, Op, ProblemType, QueryType, Stype};
 #[derive(Clone, Debug)]
 pub struct ParsedQuery {
     pub entity_ast: NodeRef,
+    pub composite_parts: Vec<String>,
     pub target_ast: NodeRef,
     pub whatif_ast: Option<NodeRef>,
     pub top_k: Option<PyInt>,
@@ -33,6 +34,13 @@ pub struct ParsedQuery {
 }
 
 impl ParsedQuery {
+    /// Render the parsed target as a bounded ranking without changing its clauses.
+    pub fn as_ranking(mut self, top_k: u32) -> String {
+        self.problem_type = Some(ProblemType::Rank);
+        self.top_k = Some(PyInt::from_i64(i64::from(top_k)));
+        self.to_string_with(false, false)
+    }
+
     /// The entity column, its table and column apart.
     pub fn entity_column(&self) -> ColumnKey {
         ast::column_name(&self.entity_column_obj()).unwrap_or_else(|| ColumnKey::new("", ""))
@@ -100,6 +108,26 @@ impl ParsedQuery {
     pub fn render_entity(&self, rich: bool) -> String {
         let bold = |t: &str| ast::maybe_bold(t, rich);
         let mut text = bold(&self.for_each);
+        if !self.composite_parts.is_empty() {
+            let parts = self
+                .composite_parts
+                .iter()
+                .map(|p| crate::names::quote_name(p))
+                .collect::<Vec<_>>()
+                .join(", ");
+            text.push_str(&format!(
+                " {}.({parts})",
+                crate::names::quote_name(&self.entity_table())
+            ));
+            if let Kind::Filter { condition, .. } = &self.entity_ast.borrow().kind {
+                text.push_str(&format!(
+                    " {} {}",
+                    bold("WHERE"),
+                    ast::render(condition, rich)
+                ));
+            }
+            return text;
+        }
         match &self.rfm_entity_ids {
             None => text.push_str(&format!(" {}", ast::render(&self.entity_ast, rich))),
             Some(ids) => {
@@ -200,6 +228,19 @@ impl ParsedQuery {
 pub struct ValidatedQuery {
     pub query: ParsedQuery,
     pub validation_response: ValidationResponse,
+    /// The tables of values the query was resolved with
+    /// ([`crate::validator::values`]); none for most.
+    pub values: Vec<crate::validator::values::ValueTable>,
+    /// The query as the caller wrote it, where it was rewritten onto a
+    /// table of values or onto the key a named link refers to: what its
+    /// text is written back from.
+    pub asked: Option<Box<ParsedQuery>>,
+    /// The link the entity names, `FOR EACH T.c` where `c` is a
+    /// single-column foreign key ([`crate::validator::links`]): the query
+    /// is rewritten onto the key it refers to, and each aggregation
+    /// reaching that key's table follows a route up to `T`, then this
+    /// link.
+    pub link: Option<Box<crate::validator::links::NamedLink>>,
 }
 
 impl ValidatedQuery {

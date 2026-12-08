@@ -152,6 +152,7 @@
       "Source",
       "SourceTable",
       "Split",
+      "StaticRangeTarget",
       "StructuredDataError",
       "Table",
       "TableMetadata",
@@ -169,12 +170,13 @@
         "kind": "class",
         "public_attributes": [
           "stype_declared",
+          "timestamp_format",
           "untyped"
         ],
         "public_methods": {
           "check_consistent": "(self) -> 'None'"
         },
-        "signature": "(name: 'str', dtype: 'str', stype: 'str') -> None"
+        "signature": "(name: 'str', dtype: 'str', stype: 'str', timestamp_format: 'str | None' = None) -> 'None'"
       },
       "ColumnExplanations": {
         "bases": [],
@@ -483,9 +485,9 @@
         "public_attributes": [],
         "public_methods": {
           "labels": "(self, size: 'int', *, anchor_time: 'pd.Timestamp | str | None' = None, random_seed: 'int | None' = 42, max_iterations: 'int' = 10) -> 'pd.DataFrame'",
-          "materialize": "(self, *, indices: 'Sequence[Any] | None' = None, predict: 'pd.DataFrame | None' = None, num_context_samples: 'int | None' = None, model: 'str | Model | None' = None, candidates: 'Sequence[Any] | None' = None, task: 'str | None' = None, **options: 'Any') -> 'Request'"
+          "materialize": "(self, *, indices: 'Sequence[Any] | None' = None, context_indices: 'Sequence[Any] | None' = None, predict: 'pd.DataFrame | None' = None, num_context_samples: 'int | None' = None, model: 'str | Model | None' = None, candidates: 'Sequence[Any] | None' = None, task: 'str | None' = None, **options: 'Any') -> 'Request'"
         },
-        "signature": "(query: 'str', data: 'Schema | Mapping[str, pd.DataFrame]') -> 'None'"
+        "signature": "(query: 'str', data: 'Schema | Mapping[str, pd.DataFrame]', *, via: 'Sequence[str] | None' = None, window_on: 'str | None' = None) -> 'None'"
       },
       "RelationalTask": {
         "bases": [],
@@ -554,7 +556,8 @@
           "health_ready": "(self) -> 'bool'",
           "in_process": "(*models: 'Any', device: 'Any' = None) -> 'SDMClient'",
           "models": "(self) -> 'list[str]'",
-          "predict": "(self, request: 'Request', *, model: 'str | Model', outputs: 'Sequence[str] | None' = None) -> 'PredictionResult'"
+          "predict": "(self, request: 'Request', *, model: 'str | Model', outputs: 'Sequence[str] | None' = None) -> 'PredictionResult'",
+          "predict_candidates": "(self, query: 'PredictiveQuery', *, indices: 'Sequence[Any]', candidates: 'Sequence[Any]', model: 'str | Model', threshold: 'float | None' = None, max_candidates: 'int' = 200, time_limit: 'float' = 300, context_indices: 'Sequence[Any] | None' = None, num_context_samples: 'int | None' = None, **options: 'Any') -> 'PredictionResult'"
         },
         "signature": "(url: 'str', api_key: 'str | None' = None, *, verify_ssl: 'bool' = True, timeout: 'float' = 60.0, max_retries: 'int' = 3, exact_url: 'bool' = False, bearer_token: 'bool' = False) -> 'None'"
       },
@@ -587,10 +590,11 @@
         "bases": [],
         "kind": "class",
         "public_attributes": [
-          "tables"
+          "tables",
+          "unavailable_tables"
         ],
         "public_methods": {},
-        "signature": "(status: Literal['available', 'unavailable', 'not_applicable'], tables: tuple[sdm_client.sanitization.TableSanitizationReport, ...] = ()) -> None"
+        "signature": "(status: Literal['available', 'unavailable', 'not_applicable'], tables: tuple[sdm_client.sanitization.TableSanitizationReport, ...] = (), unavailable_tables: tuple[str, ...] = ()) -> None"
       },
       "Schema": {
         "bases": [],
@@ -603,9 +607,9 @@
         ],
         "public_methods": {
           "check_consistent": "(self) -> 'None'",
-          "from_data": "(tables: 'Mapping[str, pd.DataFrame]', *, primary_keys: 'Mapping[str, str | Sequence[str]] | None' = None, time_columns: 'Mapping[str, str | None] | None' = None, relationships: 'Sequence[Relationship] | None' = None) -> 'Schema'",
+          "from_data": "(tables: 'Mapping[str, pd.DataFrame]', *, primary_keys: 'Mapping[str, str | Sequence[str]] | None' = None, time_columns: 'Mapping[str, str | None] | None' = None, timestamp_formats: 'Mapping[str, Mapping[str, str]] | None' = None, relationships: 'Sequence[Relationship] | None' = None) -> 'Schema'",
           "from_relbench": "(name: 'str', *, cache_dir: 'str | Path | None' = None, offline: 'bool' = False) -> 'Schema'",
-          "from_source": "(source: 'Source', tables: 'Mapping[str, str] | None' = None, *, primary_keys: 'Mapping[str, str | Sequence[str]] | None' = None, time_columns: 'Mapping[str, str | None] | None' = None, relationships: 'Sequence[Relationship] | None' = None, check_keys: 'bool' = True) -> 'Schema'",
+          "from_source": "(source: 'Source', tables: 'Mapping[str, str] | None' = None, *, primary_keys: 'Mapping[str, str | Sequence[str]] | None' = None, time_columns: 'Mapping[str, str | None] | None' = None, timestamp_formats: 'Mapping[str, Mapping[str, str]] | None' = None, relationships: 'Sequence[Relationship] | None' = None, check_keys: 'bool' = True) -> 'Schema'",
           "infer_links": "(self) -> 'Schema'",
           "infer_metadata": "(self) -> 'Schema'",
           "link_report": "(self) -> 'LinkReport'",
@@ -614,12 +618,14 @@
           "print_links": "(self) -> 'None'",
           "print_metadata": "(self) -> 'None'",
           "snapshot": "(self) -> 'Schema'",
+          "static_range_labels": "(self, target: 'StaticRangeTarget') -> 'pd.DataFrame'",
           "to_html": "(self, show_columns: 'bool' = True) -> 'str'",
           "to_mermaid": "(self, show_columns: 'bool' = True) -> 'str'",
           "visualize": "(self, path: 'Path | str | io.BytesIO | None' = None, show_columns: 'bool' = True, height: 'int' = 540) -> 'None'",
           "with_relationship": "(self, relationship: 'Relationship') -> 'Schema'",
           "with_source": "(self, source: 'Source') -> 'Schema'",
           "with_sql_column": "(self, table: 'str', name: 'str', expression: 'str') -> 'Schema'",
+          "with_unique_relationship": "(self, relationship: 'Relationship', *, allow_unlinked: 'bool' = False) -> 'Schema'",
           "without_relationship": "(self, relationship: 'Relationship') -> 'Schema'",
           "without_table": "(self, name: 'str') -> 'Schema'"
         },
@@ -678,6 +684,13 @@
         "public_attributes": [],
         "public_methods": {},
         "signature": "(instance_table: 'pd.DataFrame', related_tables: 'dict[str, pd.DataFrame]' = <factory>) -> None"
+      },
+      "StaticRangeTarget": {
+        "bases": [],
+        "kind": "class",
+        "public_attributes": [],
+        "public_methods": {},
+        "signature": "(*, entity_table: str, event_table: str, amount_column: str, entity_product_key: str, event_product_key: str, event_time_column: str, start_column: str, end_column: str, bounds: Literal['both', 'left', 'right', 'neither'], overlap: Literal['each', 'reject'], timezone: str, observed_start: Any, observed_end: Any) -> None"
       },
       "StructuredDataError": {
         "bases": [
@@ -766,7 +779,7 @@
       },
       "__version__": {
         "kind": "str",
-        "value": "2.0.0"
+        "value": "2.1.0rc1"
       },
       "build_timeseries": {
         "kind": "callable",
@@ -789,6 +802,8 @@
       "Count",
       "CountRows",
       "DataRequest",
+      "DerivedTimeColumn",
+      "DerivedTimeStep",
       "Describe",
       "DescribePart",
       "FailureFacts",
@@ -796,6 +811,8 @@
       "Fallback",
       "Filter",
       "FilterKind",
+      "Grouped",
+      "GroupedSide",
       "HasRows",
       "In",
       "IndexAdvice",
@@ -805,11 +822,22 @@
       "KeySet",
       "Lookup",
       "MATCHES_COLUMN",
+      "Masked",
       "NeighborLimit",
       "Neighbors",
       "NotNull",
       "NullOrder",
       "OptionalRequest",
+      "PATH_COUNT",
+      "PATH_GROUP",
+      "PATH_HIGH",
+      "PATH_LOW",
+      "PATH_VALUE",
+      "PathAggregation",
+      "PathHop",
+      "PathRead",
+      "PathTotal",
+      "PathTotals",
       "Preview",
       "ProviderFailure",
       "Relation",
@@ -831,6 +859,7 @@
       "TieTerm",
       "TimeBounds",
       "TimeRange",
+      "TimeReading",
       "Unusable",
       "Value",
       "Window"
@@ -885,11 +914,14 @@
           "column_types_are_affinities",
           "compares_stored_times",
           "derived_relations",
+          "derived_times",
           "engine",
           "fallback",
           "fallback_text_order",
           "filters",
+          "grouped_relations",
           "index_advice",
+          "join_paths",
           "key_enforcement",
           "keys_optional",
           "max_keys_per_request",
@@ -909,7 +941,7 @@
           "text_times"
         ],
         "public_methods": {},
-        "signature": "(optional: 'frozenset[OptionalRequest]' = frozenset(), max_keys_per_request: 'int | None' = None, sampling: 'Sampling' = <Sampling.SEEDED_STABLE: 'seeded_stable'>, max_seed: 'int' = 9223372036854775807, null_order: 'NullOrder | None' = <NullOrder.LAST: 'last'>, fallback: 'Fallback | None' = None, filters: 'frozenset[FilterKind]' = frozenset(), fallback_text_order: 'TextOrder | None' = None, text_times: 'TextTimes | None' = None, index_advice: 'IndexAdvice | None' = None, engine: 'str | None' = None, namespace: 'tuple[str, ...]' = (), ask_namespace_first: 'bool' = False, retry_upper_case_names: 'bool' = False, column_types_are_affinities: 'bool' = False, reread_tables_every_run: 'bool' = False, semantic_model: 'SemanticModel | None' = None, derived_relations: 'bool' = False, sample_by_row_count: 'bool' = False, sample_by_key_type: 'bool' = False, neighbor_lookback: 'bool' = False, keys_optional: 'bool' = False, key_enforcement: 'bool' = False, compares_stored_times: 'bool' = False, nan_is_missing: 'bool' = False, opaque_vendor: 'str | None' = None) -> None"
+        "signature": "(optional: 'frozenset[OptionalRequest]' = frozenset(), max_keys_per_request: 'int | None' = None, sampling: 'Sampling' = <Sampling.SEEDED_STABLE: 'seeded_stable'>, max_seed: 'int' = 9223372036854775807, null_order: 'NullOrder | None' = <NullOrder.LAST: 'last'>, fallback: 'Fallback | None' = None, filters: 'frozenset[FilterKind]' = frozenset(), fallback_text_order: 'TextOrder | None' = None, text_times: 'TextTimes | None' = None, index_advice: 'IndexAdvice | None' = None, engine: 'str | None' = None, namespace: 'tuple[str, ...]' = (), ask_namespace_first: 'bool' = False, retry_upper_case_names: 'bool' = False, column_types_are_affinities: 'bool' = False, reread_tables_every_run: 'bool' = False, semantic_model: 'SemanticModel | None' = None, derived_relations: 'bool' = False, sample_by_row_count: 'bool' = False, sample_by_key_type: 'bool' = False, neighbor_lookback: 'bool' = False, keys_optional: 'bool' = False, key_enforcement: 'bool' = False, compares_stored_times: 'bool' = False, nan_is_missing: 'bool' = False, opaque_vendor: 'str | None' = None, grouped_relations: 'bool' = False, derived_times: 'bool' = False, join_paths: 'bool' = False) -> None"
       },
       "ColumnRanges": {
         "bases": [
@@ -973,6 +1005,20 @@
       },
       "DataRequest": {
         "kind": "Union"
+      },
+      "DerivedTimeColumn": {
+        "bases": [],
+        "kind": "class",
+        "public_attributes": [],
+        "public_methods": {},
+        "signature": "(column: 'str', steps: 'tuple[DerivedTimeStep, ...]', read: 'str', reading: 'TimeReading') -> None"
+      },
+      "DerivedTimeStep": {
+        "bases": [],
+        "kind": "class",
+        "public_attributes": [],
+        "public_methods": {},
+        "signature": "(link: 'str', table: 'Relation', key: 'str') -> None"
       },
       "Describe": {
         "bases": [
@@ -1090,6 +1136,27 @@
         ],
         "public_methods": {}
       },
+      "Grouped": {
+        "bases": [],
+        "kind": "class",
+        "public_attributes": [
+          "binary_order",
+          "cutoff",
+          "floats",
+          "stored"
+        ],
+        "public_methods": {},
+        "signature": "(columns: 'tuple[str, ...]', sides: 'tuple[GroupedSide, ...]', cutoff: 'int | None' = None, stored: 'Value | None' = None, binary_order: 'bool' = False, floats: 'bool' = False) -> None"
+      },
+      "GroupedSide": {
+        "bases": [],
+        "kind": "class",
+        "public_attributes": [
+          "members"
+        ],
+        "public_methods": {},
+        "signature": "(table: 'Relation', columns: 'tuple[str, ...]', members: 'bool' = False) -> None"
+      },
       "HasRows": {
         "bases": [],
         "kind": "class",
@@ -1149,10 +1216,12 @@
         "bases": [],
         "kind": "class",
         "public_attributes": [
-          "columns"
+          "columns",
+          "reader",
+          "schema"
         ],
         "public_methods": {},
-        "signature": "(schema: 'pa.Schema', reader: 'pa.RecordBatchReader') -> None"
+        "signature": "(schema: 'pa.Schema', reader: 'pa.RecordBatchReader') -> 'None'"
       },
       "Lookup": {
         "bases": [
@@ -1168,6 +1237,13 @@
       "MATCHES_COLUMN": {
         "kind": "str",
         "value": "__kumo_matches__"
+      },
+      "Masked": {
+        "bases": [],
+        "kind": "class",
+        "public_attributes": [],
+        "public_methods": {},
+        "signature": "(column: 'str', columns: 'tuple[str, ...]', filter: 'Filter') -> None"
       },
       "NeighborLimit": {
         "kind": "Union"
@@ -1236,6 +1312,78 @@
         ],
         "public_methods": {}
       },
+      "PATH_COUNT": {
+        "kind": "str",
+        "value": "__sdm_count"
+      },
+      "PATH_GROUP": {
+        "kind": "str",
+        "value": "__sdm_group"
+      },
+      "PATH_HIGH": {
+        "kind": "str",
+        "value": "__sdm_high"
+      },
+      "PATH_LOW": {
+        "kind": "str",
+        "value": "__sdm_low"
+      },
+      "PATH_VALUE": {
+        "kind": "str",
+        "value": "__sdm_value"
+      },
+      "PathAggregation": {
+        "bases": [
+          "builtins.str",
+          "enum.Enum"
+        ],
+        "kind": "class",
+        "members": {
+          "COUNT": "count",
+          "MAX": "max",
+          "MIN": "min",
+          "SUM": "sum"
+        },
+        "public_attributes": [
+          "COUNT",
+          "MAX",
+          "MIN",
+          "SUM"
+        ],
+        "public_methods": {}
+      },
+      "PathHop": {
+        "bases": [],
+        "kind": "class",
+        "public_attributes": [],
+        "public_methods": {},
+        "signature": "(table: 'Relation', key: 'str', column: 'str') -> None"
+      },
+      "PathRead": {
+        "bases": [],
+        "kind": "class",
+        "public_attributes": [],
+        "public_methods": {},
+        "signature": "(seeds: 'KeySet', hops: 'tuple[PathHop, ...]', climb: 'int', table: 'Relation', key: 'str', window: 'Window') -> None"
+      },
+      "PathTotal": {
+        "bases": [],
+        "kind": "class",
+        "public_attributes": [],
+        "public_methods": {},
+        "signature": "(aggregation: 'PathAggregation', column: 'str | None') -> None"
+      },
+      "PathTotals": {
+        "bases": [
+          "sdm_client.provider._Request"
+        ],
+        "kind": "class",
+        "public_attributes": [
+          "name"
+        ],
+        "public_methods": {},
+        "signature": "(path: 'PathRead', total: 'PathTotal') -> None"
+      },
       "Preview": {
         "bases": [
           "sdm_client.provider._Request"
@@ -1265,12 +1413,15 @@
         "kind": "class",
         "public_attributes": [
           "columns",
+          "derived_time",
           "filter",
           "found",
+          "group",
+          "mask",
           "table"
         ],
         "public_methods": {},
-        "signature": "(parts: 'tuple[str, ...]', columns: 'tuple[RelationColumn, ...]' = (), filter: 'str | None' = None, found: 'bool' = False) -> None"
+        "signature": "(parts: 'tuple[str, ...]', columns: 'tuple[RelationColumn, ...]' = (), filter: 'str | None' = None, found: 'bool' = False, group: 'Grouped | None' = None, mask: 'Masked | None' = None, derived_time: 'DerivedTimeColumn | None' = None) -> None"
       },
       "RelationColumn": {
         "bases": [],
@@ -1445,6 +1596,22 @@
         "public_methods": {},
         "signature": "(column: 'str', lower: 'Bound | None', upper: 'Bound | None') -> None"
       },
+      "TimeReading": {
+        "bases": [
+          "builtins.str",
+          "enum.Enum"
+        ],
+        "kind": "class",
+        "members": {
+          "TIME": "time",
+          "YYYYMMDD": "yyyymmdd"
+        },
+        "public_attributes": [
+          "TIME",
+          "YYYYMMDD"
+        ],
+        "public_methods": {}
+      },
       "Unusable": {
         "bases": [
           "builtins.str",
@@ -1511,7 +1678,7 @@
       },
       "__version__": {
         "kind": "str",
-        "value": "2.0.0"
+        "value": "2.1.0rc1"
       },
       "quote_ident": {
         "kind": "callable",

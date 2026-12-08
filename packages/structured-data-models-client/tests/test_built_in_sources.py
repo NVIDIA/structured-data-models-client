@@ -256,22 +256,42 @@ def test_a_built_in_source_answers_directly_what_a_run_receives(
 
     from sdm_client import PredictiveQuery, Schema
     from sdm_client._rust import host_providers as host
+    from sdm_client._rust.run import Page
 
     connection = _duckdb(tmp_path)
     _shop(connection)
     source = DuckDBSource(connection)
     received: list[tuple[dict[str, Any], dict[int, pa.Table], pa.Table]] = []
+    pending: dict[
+        tuple[int, str],
+        tuple[dict[str, Any], dict[int, pa.Table], list[pa.Table]],
+    ] = {}
     asked = host.HostProvider.__call__
 
     def recorded(provider: Any, step: Any, keys: Any = None) -> Any:
-        # Each key set and the answer, read whole, so each can be read again.
+        # Keep each key set and reassemble the pages of each logical answer,
+        # while preserving the adapter's continuation protocol for the core.
         tables = {
             at: host._reader(given).read_all()
             for at, given in (keys or {}).items()
         }
-        answer = pa.table(asked(provider, step, tables))
-        received.append((step, tables, answer))
-        return answer
+        answer = asked(provider, step, tables)
+        page = pa.table(answer.data if isinstance(answer, Page) else answer)
+        continuation = step.get('continuation')
+        if continuation is None:
+            initial, original, pages = step, tables, []
+        else:
+            initial, original, pages = pending.pop((id(provider), continuation))
+        pages.append(page)
+        if isinstance(answer, Page):
+            pending[id(provider), answer.continuation] = (
+                initial,
+                original,
+                pages,
+            )
+            return Page(page, answer.continuation)
+        received.append((initial, original, pa.concat_tables(pages)))
+        return page
 
     monkeypatch.setattr(host.HostProvider, '__call__', recorded)
     schema = Schema.from_source(source, {'users': 'users', 'orders': 'orders'})
@@ -279,6 +299,7 @@ def test_a_built_in_source_answers_directly_what_a_run_receives(
         'PREDICT SUM(orders.price, 0, 30, days) FOR EACH users.user_id', schema
     ).materialize(indices=[0, 1, 2], anchor_time=pd.Timestamp('2024-03-01'))
     monkeypatch.undo()
+    assert not pending
 
     kinds = {step['request']['request'] for step, _, _ in received}
     assert {'describe', 'time_bounds', 'neighbors'} <= kinds, kinds
@@ -287,6 +308,10 @@ def test_a_built_in_source_answers_directly_what_a_run_receives(
         host.chosen(source)[0]['capabilities']
     )
     for step, tables, answer in received:
+        if host._names_the_cores(step['request']):
+            # The core's own requests (its join path totals) have no public
+            # form to ask directly.
+            continue
         request = host.read_request(step['request'], tables)
         expected = host.expected_schema(step['plan'].get('expect'))
         direct = pa.table(source.answer(request, expected))

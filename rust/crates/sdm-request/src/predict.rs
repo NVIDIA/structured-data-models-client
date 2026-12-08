@@ -49,6 +49,9 @@ use arrow_array::{
     Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
 };
 use arrow_schema::{DataType, Field, Schema};
+use sdm_contract::names::{
+    INSTANCE_ID, INSTANCE_TABLE, TARGET as WIRE_TARGET, is_entity_reference,
+};
 use sdm_contract::{CoreError, Detail, Scalar, Sentence};
 use sdm_wire::json::{Value, is_integer_token};
 use sdm_wire::response::{PredictionResponse, Refused, integer_text, numeric_text};
@@ -90,25 +93,12 @@ pub const INFERENCE_OPTIONS: [&str; 6] = [
     "class_shuffle",
 ];
 
-/// The most classes `kumo-relational` classifies (`classes_max`).
-pub const CLASSES_MAX: usize = 10;
-
 /// The context rows a single-table request is sampled to where the caller
 /// names no `num_context_samples` (`context_rows_max`): a default, not a cap.
 pub const CONTEXT_ROWS_DEFAULT: usize = 10_000;
 
 /// The context the mode that explains takes at most (`context_rows_fast`).
 pub const CONTEXT_ROWS_FAST: usize = 1_000;
-
-/// What the wire calls the target column whatever the question was.
-const WIRE_TARGET: &str = "TARGET";
-
-/// What the wire calls the column holding the entity a row is about, by
-/// its prefix.
-const ENTITY_REF: &str = "__kumo_entity_ref";
-
-/// What the wire calls the column a row is answered under.
-const INSTANCE_ID: &str = "instance_id";
 
 /// The shapes a request may need of a model (`SHAPE_CAPABILITIES`), in the
 /// reference's order.
@@ -324,7 +314,7 @@ fn classifies(kind: &str) -> bool {
 
 /// One half's instance table: its column names and its rows.
 fn instance_table<'a>(payload: &'a Value, half: &str) -> Option<(Vec<&'a str>, &'a [Value])> {
-    let table = payload.get(half)?.get("instance_table")?;
+    let table = payload.get(half)?.get(INSTANCE_TABLE)?;
     let Some(Value::Array(columns)) = table.get("columns") else {
         return None;
     };
@@ -541,6 +531,23 @@ fn target_values<'a>(payload: &'a Value, column: Option<&str>) -> Option<Vec<&'a
     )
 }
 
+/// How many of the context's rows answer a binary question yes: its
+/// target true. None where the payload holds no context with a target.
+pub fn context_positives(payload: &Value) -> Option<usize> {
+    let column = payload
+        .get("task")
+        .and_then(|t| t.get("target"))
+        .and_then(|t| t.get("column_name"))
+        .and_then(Value::as_text);
+    let values = target_values(payload, column)?;
+    Some(
+        values
+            .iter()
+            .filter(|v| matches!(v, Value::Bool(true)))
+            .count(),
+    )
+}
+
 /// The adapter's checks of what the call sends, before it is sent
 /// (`_preflight`), in its order: a context with no rows, a classification
 /// target with more classes than the model takes, a context whose every
@@ -580,29 +587,6 @@ pub fn preflight_halves(
                     "no context rows are left",
                 )
                 .with_field("context_rows", count(0)));
-            }
-        }
-        for payload in payloads {
-            let kind = kind_of(payload)?;
-            if !classifies(kind) {
-                continue;
-            }
-            let column = payload
-                .get("task")
-                .and_then(|t| t.get("target"))
-                .and_then(|t| t.get("column_name"))
-                .and_then(Value::as_text);
-            if let Some(values) = target_values(payload, column) {
-                let labels: BTreeSet<String> = values.iter().map(|v| member(v)).collect();
-                if labels.len() > CLASSES_MAX {
-                    return Err(unsupported(
-                        Sentence::TooManyClasses,
-                        model,
-                        "the target has more classes than the model takes",
-                    )
-                    .with_field("classes", count(labels.len()))
-                    .with_field("limit", count(CLASSES_MAX)));
-                }
             }
         }
         for payload in payloads {
@@ -735,6 +719,7 @@ pub fn body(
     let kind = called(payload)?;
     let mut envelope = payload.clone();
     envelope.remove("client_generated_keys");
+    envelope.remove("client_entity_key");
     envelope.remove("client_analysis_delta");
     envelope.set("model", Value::text(model));
 
@@ -880,6 +865,9 @@ pub enum Entity {
     /// Any other value, as written: a boolean, an integer past int64, a
     /// float where no float is declared, an array or an object.
     Written(Value),
+    /// A date or timestamp restored from its folded model key.
+    Temporal(Scalar),
+    Tuple(String, sdm_contract::ColumnType),
 }
 
 /// An answer's prediction as the result gives it: a regression's as an
@@ -1212,7 +1200,7 @@ pub(crate) fn layout_with_answers(
 ) -> Result<Part, CoreError> {
     let (names, rows) = instance_table(payload, "predict").ok_or_else(|| bad_payload("predict"))?;
     let horizon = forecast_horizon(payload)?;
-    let (placed, text_ids) = match names.iter().position(|n| n.starts_with(ENTITY_REF)) {
+    let (mut placed, text_ids) = match names.iter().position(|n| is_entity_reference(n)) {
         Some(reference) => {
             let dtype = key_dtype(payload, names[reference]);
             let text_ids = dtype.as_deref() == Some("string");
@@ -1232,6 +1220,21 @@ pub(crate) fn layout_with_answers(
         None if horizon.is_some() => return Err(bad_payload("predict.entity_reference")),
         None => (as_written(response)?, true),
     };
+    if let Some(key) = payload.get("client_entity_key") {
+        let key = crate::temporal_ids::key(key)?;
+        let reference = names
+            .iter()
+            .find(|n| is_entity_reference(n))
+            .ok_or_else(|| bad_payload("client_entity_key"))?;
+        let (table, column) =
+            key_column(payload, reference).ok_or_else(|| bad_payload("client_entity_key"))?;
+        if key.table != table || key.column != column {
+            return Err(bad_payload("client_entity_key"));
+        }
+        for (_, id, _) in &mut placed {
+            *id = crate::temporal_ids::restore(id, &key.dtype)?;
+        }
+    }
 
     let mut decoder = crate::gradients::Decoder::new(payload).with_answers(answers, float_text);
     let mut laid = Vec::with_capacity(placed.len());
@@ -1433,6 +1436,7 @@ pub fn merge(parts: Vec<Part>) -> Result<Part, CoreError> {
     let descriptors = parts
         .iter()
         .map(|part| sdm_contract::result::MergeDescriptor {
+            candidate_summary: crate::result::candidate_summary(&part.metadata),
             manual_gradients: vec![],
             columns: part.columns.clone(),
             model: part.model.clone(),
@@ -1461,6 +1465,22 @@ pub fn merge_planned(
     first.columns = plan.columns.clone();
     if plan.single {
         return Ok(first);
+    }
+    if let Some(summary) = &plan.candidate_summary {
+        first
+            .metadata
+            .set("sdm_candidate_prediction", Value::int(1));
+        let count =
+            |value: Option<u64>| value.map_or(Value::Null, |v| Value::Number(v.to_string()));
+        first
+            .metadata
+            .set("candidate_count", count(summary.candidate_count));
+        first
+            .metadata
+            .set("model_calls", count(summary.model_calls));
+        first
+            .metadata
+            .set("complete", Value::Bool(summary.complete));
     }
     first.metadata.set(
         "batches",
@@ -1687,7 +1707,7 @@ pub fn table(part: &Part) -> Result<RecordBatch, CoreError> {
         rows.iter().map(|r| r.row_index),
     ));
     let ids: Vec<&Entity> = rows.iter().map(|r| &r.id).collect();
-    let (id_fields, id_columns) = id_columns(&ids, part.text_ids);
+    let (id_fields, id_columns) = id_columns(&ids, part.text_ids)?;
     let mut fields = vec![Field::new("row_index", DataType::Int64, false)];
     fields.extend(id_fields);
     let mut columns = vec![row_index];
@@ -1943,7 +1963,18 @@ pub fn table(part: &Part) -> Result<RecordBatch, CoreError> {
 /// is either; a missing one null; where they are mixed, or one is of
 /// another type, utf8 with `id_as_written`, each id as the JSON text of the
 /// reference's item value, or null.
-pub(crate) fn id_columns(ids: &[&Entity], text_ids: bool) -> (Vec<Field>, Vec<ArrayRef>) {
+pub(crate) fn id_columns(
+    ids: &[&Entity],
+    text_ids: bool,
+) -> Result<(Vec<Field>, Vec<ArrayRef>), CoreError> {
+    if let Some(column) =
+        crate::temporal_ids::tuples(ids)?.or_else(|| crate::temporal_ids::column(ids))
+    {
+        return Ok((
+            vec![Field::new("id", column.data_type().clone(), true)],
+            vec![column],
+        ));
+    }
     let integers = ids
         .iter()
         .all(|r| matches!(**r, Entity::Integer(_) | Entity::None));
@@ -1978,8 +2009,26 @@ pub(crate) fn id_columns(ids: &[&Entity], text_ids: bool) -> (Vec<Field>, Vec<Ar
         columns.push(Arc::new(StringArray::from_iter(
             ids.iter().map(|r| id_as_written(r)),
         )));
+        if ids.iter().any(|r| matches!(r, Entity::Temporal(_))) {
+            fields.push(Field::new("id_as_temporal", DataType::Utf8, true));
+            columns.push(Arc::new(StringArray::from_iter(ids.iter().map(
+                |r| match r {
+                    Entity::Temporal(value) => serde_json::to_string(value).ok(),
+                    _ => None,
+                },
+            ))));
+        }
     }
-    (fields, columns)
+    if ids.iter().any(|v| matches!(v, Entity::Tuple(..))) {
+        fields.push(Field::new("id_as_tuple", DataType::Utf8, true));
+        columns.push(Arc::new(StringArray::from_iter(ids.iter().map(
+            |v| match v {
+                Entity::Tuple(key, dtype) => serde_json::to_string(&(key, dtype)).ok(),
+                _ => None,
+            },
+        ))));
+    }
+    Ok((fields, columns))
 }
 
 /// The prediction column where an answer was given back as written, not
@@ -2123,6 +2172,7 @@ fn id_as_written(id: &Entity) -> Option<String> {
             Some(String::from_utf8_lossy(&Value::text(text).to_bytes()).into_owned())
         }
         Entity::Written(value) => Some(String::from_utf8_lossy(&value.to_bytes()).into_owned()),
+        Entity::Temporal(_) | Entity::Tuple(..) => None,
     }
 }
 
@@ -2140,6 +2190,19 @@ fn internal_layout() -> CoreError {
 /// of the table the reference's relationship points at, when it points at
 /// one column.
 fn key_dtype(payload: &Value, reference: &str) -> Option<String> {
+    let (target, column) = key_column(payload, reference)?;
+    payload
+        .get("schema")?
+        .get("related_tables")?
+        .get(target)?
+        .get("columns")?
+        .get(column)?
+        .get("dtype")?
+        .as_text()
+        .map(str::to_owned)
+}
+
+fn key_column<'a>(payload: &'a Value, reference: &str) -> Option<(&'a str, &'a str)> {
     let schema = payload.get("schema")?;
     let Some(Value::Array(links)) = schema.get("relationships") else {
         return None;
@@ -2155,20 +2218,13 @@ fn key_dtype(payload: &Value, reference: &str) -> Option<String> {
     let [column] = columns.as_slice() else {
         return None;
     };
-    schema
-        .get("related_tables")?
-        .get(target)?
-        .get("columns")?
-        .get(column.as_text()?)?
-        .get("dtype")?
-        .as_text()
-        .map(str::to_owned)
+    Some((target, column.as_text()?))
 }
 
 /// The dtype of the payload's entity key, as [`key_dtype`] finds it.
 fn entity_dtype(payload: &Value) -> Option<String> {
     let (names, _) = instance_table(payload, "predict")?;
-    let reference = names.iter().find(|n| n.starts_with(ENTITY_REF))?;
+    let reference = names.iter().find(|n| is_entity_reference(n))?;
     key_dtype(payload, reference)
 }
 

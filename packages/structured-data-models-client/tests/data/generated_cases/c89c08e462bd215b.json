@@ -1,0 +1,159 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "code": "INVALID_REQUEST",
+  "one_of": [
+   "can only operate on integers and floats",
+   "categorical columns are not supported",
+   "ID columns are not supported",
+   "not intended to operate on foreign keys and ID-type columns",
+   "which cannot be predicted"
+  ],
+  "refusal": "aggregate",
+  "says": []
+ },
+ "indices": [
+  {
+   "type": "int",
+   "value": 1
+  },
+  {
+   "type": "int",
+   "value": 2
+  },
+  {
+   "type": "int",
+   "value": 3
+  },
+  {
+   "type": "int",
+   "value": 4
+  },
+  {
+   "type": "int",
+   "value": 5
+  }
+ ],
+ "keys": {
+  "brands": [
+   "brands_id"
+  ],
+  "d0": [
+   "d0_id"
+  ],
+  "dates": [
+   "date_id"
+  ],
+  "facts": [
+   "fid"
+  ],
+  "listings": [
+   "listings_id"
+  ],
+  "p1": [
+   "p1_id"
+  ]
+ },
+ "links": [
+  [
+   "facts",
+   "date_id",
+   "dates",
+   "date_id"
+  ],
+  [
+   "facts",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "facts",
+   "d0_id",
+   "d0",
+   "d0_id"
+  ],
+  [
+   "listings",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "listings",
+   "brands_id",
+   "brands",
+   "brands_id"
+  ]
+ ],
+ "name": "d1_two-turn_plain_int_entity-key_time-linked_star1-sum-text-text-nulls-0..30-where-linked-text-custom-s0",
+ "query": "PREDICT SUM(facts.value WHERE d0.city = 'Paris', 0, 30, days) FOR EACH brands.brands_id",
+ "settings": {
+  "depth": "1",
+  "diamond": "False",
+  "dtype": "text",
+  "entity": "key",
+  "filter": "linked-text",
+  "first": "plain",
+  "hub": "False",
+  "key": "int",
+  "nulls": "True",
+  "orphan": "False",
+  "reach": "two-turn",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "custom",
+  "star": "1",
+  "stype": "text",
+  "target": "SUM",
+  "time": "linked",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "brands": [
+   0,
+   1192
+  ],
+  "d0": [
+   1192,
+   1248
+  ],
+  "dates": [
+   2440,
+   1048
+  ],
+  "facts": [
+   3488,
+   6032
+  ],
+  "listings": [
+   9520,
+   1944
+  ],
+  "p1": [
+   11464,
+   1240
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "text"
+  ]
+ ],
+ "tables": [
+  "brands",
+  "d0",
+  "dates",
+  "facts",
+  "listings",
+  "p1"
+ ],
+ "times": {
+  "facts": "date_id.date"
+ }
+}

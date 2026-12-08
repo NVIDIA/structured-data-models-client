@@ -10,11 +10,10 @@
 //!
 //! `materialize` refuses, in the client's order, what the client refuses
 //! of a ranking before it gathers anything: a prediction statistic, a
-//! ranking over no aggregation or over filtered rows, no candidates, none
-//! left once each is kept once, more than the host's limit (`most_parts`),
-//! a window with no start, a candidate that cannot be written into its
-//! question, and a `top_k` that is not a number of candidates the model
-//! ranks; then gathers each question in turn, as the client gathers each
+//! ranking over no aggregation, no candidates, none
+//! left once each is kept once, more than 200 distinct candidates, a window
+//! with no start, a candidate that cannot be written into its
+//! question, and a `top_k` that is not a positive number of candidates; then gathers each question in turn, as the client gathers each
 //! part with a materializer of its own, a refusal naming the candidate it
 //! happened in (`ranking_candidate`, its position among those given, and
 //! `ranking_parts`).
@@ -25,6 +24,9 @@
 //! no candidate is left), asks each question left as the client asks a
 //! classification, and puts the answers back together as one ranking.
 
+mod prediction;
+pub(crate) use prediction::{check_prediction, invalid_prediction};
+
 use sdm_contract::ops::{
     Materialized, OperationResult, QueryFacts, Ranking, RankingPart, RequestState, SamplerMemo,
 };
@@ -33,8 +35,7 @@ use sdm_request::ranking::{self, Candidate};
 use sdm_wire::json::Value;
 
 use crate::materialize::{
-    Call, Gathered, Inputs, MOST_PARTS, REQUEST_STATE_VERSION, asked_rows_per_call, attach_request,
-    one,
+    Call, Gathered, Inputs, PartKind, REQUEST_STATE_VERSION, attach_request, one,
 };
 use crate::pql::RankingPlan;
 use crate::run::Asker;
@@ -74,14 +75,17 @@ pub(crate) async fn materialize(
     facts: Option<QueryFacts>,
 ) -> Result<OperationResult, CoreError> {
     // `parts_of`: a statistic is a regression's, and each part is a
-    // classification.
-    if given(&inputs, "prediction_statistic").is_some() {
-        return Err(refused(
-            Sentence::RankingStatistic,
-            "prediction_statistic applies only to a regression, and a ranking is ordered by how \
-             likely each candidate is",
-            "prediction_statistic",
-        ));
+    // classification; and a ranking's own past is no feature of one
+    // candidate's question (Q4, owner, 2 Dec).
+    for option in ["prediction_statistic", "lag_timesteps"] {
+        if given(&inputs, option).is_some() {
+            return Err(refused(
+                Sentence::RankingStatistic,
+                "the option does not apply to a ranking, which is ordered by how likely each \
+                 candidate is",
+                option,
+            ));
+        }
     }
     // `_per_candidate`, in its order.
     let Some(ranked) = plan.ranked else {
@@ -92,14 +96,6 @@ pub(crate) async fn materialize(
             "query",
         ));
     };
-    if ranked.filtered() {
-        return Err(refused(
-            Sentence::RankingFilter,
-            "the rows to rank are chosen by a filter, which each candidate's question cannot \
-             combine with its own",
-            "query",
-        ));
-    }
     let Some(given_candidates) = &inputs.candidates else {
         return Err(refused(
             Sentence::CandidatesMissing,
@@ -127,15 +123,20 @@ pub(crate) async fn materialize(
             "candidates",
         ));
     }
-    let most = inputs.most_parts.unwrap_or(MOST_PARTS);
-    if kept.len() > most as usize {
+    // One full materialization and model call per distinct candidate. Refuse
+    // before constructing any candidate question or reading its source data.
+    let candidate_limit = inputs
+        .candidate_prediction
+        .as_ref()
+        .map_or(200, |p| p.max_candidates as usize);
+    if kept.len() > candidate_limit {
         return Err(refused(
-            Sentence::TooManyCandidates,
-            "a ranking asks one question per candidate, and these are more than the host's limit",
+            Sentence::CandidatesLimit,
+            "the number of distinct ranking candidates exceeds the supported limit",
             "candidates",
         )
-        .with_field("candidates", count(kept.len()))
-        .with_field("limit", Detail::Scalar(Scalar::UInt32(most))));
+        .with_field("count", count(kept.len()))
+        .with_field("limit", count(candidate_limit)));
     }
     // How the column ranked travels (`_how_the_column_travels`), which
     // decides how each candidate is written.
@@ -161,7 +162,7 @@ pub(crate) async fn materialize(
     }
     // `_candidates_to_rank`: the call's `top_k`, else the query's.
     let top_k = match given(&inputs, "top_k") {
-        Some(value) => Some(sdm_request::options::top_k(value)?),
+        Some(value) => Some(sdm_request::options::ranked_top_k(value)?),
         None => plan
             .top_k
             .as_deref()
@@ -173,25 +174,8 @@ pub(crate) async fn materialize(
     // candidate is reported unscored for the whole ranking, so one cold
     // batch would drop it from every row
     // (`refuse_a_part_that_would_take_several_calls`).
-    let per_call =
-        sdm_request::options::rows_one_call_scores(asked_rows_per_call(inputs.values.as_ref())?);
-    let entities = inputs.indices.as_ref().map_or(0, |data| {
-        data.batches.iter().map(|b| b.num_rows()).sum::<usize>()
-    });
-    let entities = u64::try_from(entities).unwrap_or(u64::MAX);
     let parts = u64::try_from(kept.len()).unwrap_or(u64::MAX);
-    if entities > per_call {
-        return Err(CoreError::new(
-            Sentence::BatchedPartRanking,
-            "a ranking over more entities than one call scores would batch each candidate's \
-             question",
-        )
-        .with_field("field", Detail::text("indices"))
-        .with_field("part_kind", Detail::text("ranking"))
-        .with_field("entities", Detail::Scalar(Scalar::UInt64(entities)))
-        .with_field("parts", Detail::Scalar(Scalar::UInt64(parts)))
-        .with_field("rows_per_call", Detail::Scalar(Scalar::UInt64(per_call))));
-    }
+    let after_intersection = PartKind::Ranking.row_limit(&inputs, parts, plan.has_entity_list)?;
     // Each question gathered with the call's values but `top_k`, which is
     // the whole ranking's, each by a materializer of its own, so with no
     // memo of another's reads; the materializer's own memo is left as it
@@ -204,11 +188,14 @@ pub(crate) async fn materialize(
         source: inputs.source.clone(),
         ..SamplerMemo::default()
     });
-    let parts = u64::try_from(questions.len()).unwrap_or(u64::MAX);
+    if inputs.candidate_prediction.is_some() {
+        return prediction::run(asker, inputs, questions, values, after_intersection, top_k).await;
+    }
     let mut gathered = Vec::with_capacity(questions.len());
     for (position, named, question) in questions {
         let mut asked = inputs.clone();
-        asked.query = if crate::pql::explained_query(&inputs.query).is_some() {
+        // Each candidate is asked with the query's `via` (`path-choice.md`).
+        asked.query.text = if crate::pql::explained_query(&inputs.query.text).is_some() {
             format!("EXPLAIN {question}")
         } else {
             question
@@ -224,7 +211,7 @@ pub(crate) async fn materialize(
             .with_field("ranking_parts", Detail::Scalar(Scalar::UInt64(parts)))
             .in_part(Sentence::PartRankingCandidate)
         };
-        let done = one(&asker, asked).await;
+        let done = one(&asker, asked, after_intersection).await;
         asker.keep(handed.clone());
         match done.map_err(tagged)? {
             Gathered::Done(result) => return Ok(result),
@@ -239,6 +226,28 @@ pub(crate) async fn materialize(
                 }
             },
         }
+    }
+    // The candidates no entity of their context reaches in the window:
+    // a question with no positive example, which `predict` leaves out.
+    let mut without = Vec::new();
+    for (_, named, payload, _, _) in &gathered {
+        let positives = sdm_request::predict::context_positives(&crate::predict::payload(payload)?);
+        if positives == Some(0) {
+            without.push(Scalar::Utf8(named.clone()));
+        }
+    }
+    if !without.is_empty() {
+        asker.warn(
+            sdm_contract::CoreWarning::new(
+                if without.len() > 1 {
+                    Sentence::CandidatesWithoutPositivesSeveral
+                } else {
+                    Sentence::CandidatesWithoutPositivesOne
+                },
+                "candidates have no positive example in their context",
+            )
+            .with_field("candidates", Detail::List(without)),
+        );
     }
     let mut attached = Vec::with_capacity(gathered.len());
     let mut context = Vec::with_capacity(gathered.len());
@@ -397,6 +406,13 @@ pub(crate) async fn predict(
             .with_field("candidates", positions(&cold)),
         );
     }
+    asker.warn(
+        sdm_contract::CoreWarning::new(
+            Sentence::RankingCalls,
+            "the ranking uses one model call per scored candidate",
+        )
+        .with_field("calls", count(questions.len() - cold.len())),
+    );
     // Each question left asked as a classification, in order, a refusal
     // said of its candidate, with how many were answered before it.
     let mut answers = Vec::with_capacity(questions.len() - cold.len());

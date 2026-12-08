@@ -236,6 +236,7 @@ class QueryFacts:
     num_forecasts: int
     text: str | None
     columns: QueryColumns | None = None
+    composite_entity: bool = False
 
     @classmethod
     def from_contract(cls, value: Any) -> QueryFacts:
@@ -243,9 +244,12 @@ class QueryFacts:
             value,
             "a query's facts",
             ('entity_table', 'windowed', 'num_forecasts'),
-            ('problem_type', 'text', 'columns'),
+            ('problem_type', 'text', 'columns', 'composite_entity'),
         )
         return cls(
+            composite_entity=False
+            if read['composite_entity'] is None
+            else _flag(read['composite_entity'], 'composite_entity'),
             entity_table=_text(read['entity_table'], 'entity_table'),
             problem_type=_maybe(read['problem_type'], _text, 'problem_type'),
             windowed=_flag(read['windowed'], 'windowed'),
@@ -265,6 +269,9 @@ class Diagnostic:
     code: str
     message: str
     severity: str
+    #: How to resolve the refusal in the caller's schema, as a note the
+    #: core words (its ``sentence`` and ``fields``); none where it cannot.
+    remedy: Mapping[str, Any] | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -280,13 +287,20 @@ def _validated(read: dict[str, Any]) -> Validated:
     diagnostics = []
     for each in _list(read['diagnostics'], 'diagnostics'):
         found = _fields(
-            each, 'a diagnostic', ('code', 'message', 'severity'), ('span',)
+            each,
+            'a diagnostic',
+            ('code', 'message', 'severity'),
+            ('span', 'remedy'),
         )
+        remedy = found['remedy']
+        if remedy is not None and not isinstance(remedy, Mapping):
+            raise CodecError('remedy is not an object')
         diagnostics.append(
             Diagnostic(
                 code=_text(found['code'], 'code'),
                 message=_text(found['message'], 'message'),
                 severity=_text(found['severity'], 'severity'),
+                remedy=remedy,
             )
         )
     return Validated(
@@ -582,6 +596,7 @@ def _result_item_segment(read: dict[str, Any]) -> ResultItemSegment:
                 'native',
                 'value',
                 'mapping',
+                'entity',
                 'mappings',
                 'candidate_list',
                 'candidate_rankings',
@@ -944,7 +959,16 @@ class CoreQuery:
     num_forecasts: int | None
     refusal: StructuredDataError | None
     columns: QueryColumns | None = None
+    via: tuple[str, ...] = ()
+    window_on: str | None = None
+    composite_entity: bool = False
 
     def to_string(self) -> str:
-        r"""The query's text, which materialize sends."""
+        r"""The query's text, which the request keeps as its query."""
         return self.text
+
+    def question(self) -> Any:
+        r"""The query as materialize sends it: its text, with ``via``."""
+        from sdm_client._rust import codec
+
+        return codec.question(self.text, self.via, self.window_on)

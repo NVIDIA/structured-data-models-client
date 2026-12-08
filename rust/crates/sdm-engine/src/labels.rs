@@ -12,13 +12,11 @@
 //! - A windowed aggregation ([`aggregate`], `execute_aggregation`) takes, of
 //!   each example, the rows whose value is present and whose time is after
 //!   its window's start, when it has one, and not after its end, in row
-//!   order: `SUM` of a float at float32 with Kahan's compensation (register
-//!   PK-2), of an integer in int64, of a decimal exactly at any size;
-//!   `COUNT` the rows; `AVG` a float's
-//!   Kahan sum at float32 over the count, an integer's at float64, a
-//!   decimal's exact sum over the count, at any size; `MIN` and `MAX`
-//!   exactly; then each read at float32, a decimal's exact value rounded
-//!   once to the nearest float32.
+//!   order: `SUM` adds the converted values exactly; `COUNT` counts the
+//!   rows; `AVG` divides the exact sum by the count; `MIN` and `MAX` pick
+//!   exactly. Each result is rounded once to the nearest float32, ties to
+//!   even. A sum or mean of finite values that rounds past finite float32
+//!   is refused with the model's range rather than returned as infinity.
 //!   An example with no row is 0 for `SUM` and `COUNT` and has no label
 //!   for the others.
 //! - A condition (`column_compare`, `execute_rel_op`) compares the values its
@@ -31,7 +29,7 @@
 //! - `NOT`, `AND` and `OR` ([`truth`], `execute_logical_operation`) join
 //!   their conditions' answers row by row, and label only the rows every
 //!   condition has a value for; a target's filter (`execute_filter`) keeps
-//!   the rows its condition holds for, which [`aggregate_kept`] aggregates.
+//!   the rows its condition holds for, which [`fold`] aggregates.
 //!
 //! - [`label`] puts them together as `execute` does: the examples whose
 //!   target has a value keep their label, in order; the rest have none.
@@ -39,7 +37,7 @@
 //! What the executor does by a path this does not port is refused by name
 //! ([`crate::not_yet`], B-3).
 
-use sdm_contract::{CoreError, Sentence};
+use sdm_contract::{CoreError, Detail, Sentence};
 
 use crate::not_yet;
 
@@ -82,6 +80,17 @@ impl Values {
     }
 }
 
+/// Which one row of a window an aggregation that returns a value picks:
+/// by time (`FIRST`, `LAST`) or by value (`MIN`, `MAX` of a column that is
+/// not numerical, which no sum reads).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Pick {
+    First,
+    Last,
+    Min,
+    Max,
+}
+
 /// An aggregation the executor computes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Aggregation {
@@ -90,6 +99,10 @@ pub enum Aggregation {
     Avg,
     Min,
     Max,
+    /// How many distinct values the rows hold: 0 for no row. A column of
+    /// any type is handed over as codes ([`Values::Int`], one per
+    /// distinct value).
+    CountDistinct,
 }
 
 /// Each example's window: times after `starts`, when given, and not after
@@ -248,6 +261,126 @@ fn decimal_mean(values: impl Iterator<Item = i128>, n: usize, scale: i8) -> f32 
     exact_to_f32(negative, limbs, n as u64, scale)
 }
 
+/// The exact sum of float32 values, in units of 2**-149 (the smallest
+/// float32 step), held in six 64-bit limbs whose carries are settled at
+/// the end: no rounding happens until [`FloatSum::to_f32`], so the order
+/// of the values never changes the answer. Infinities are counted apart;
+/// NaN never reaches a sum (a NaN row has no value).
+#[derive(Clone, Copy, Default)]
+struct FloatSum {
+    limbs: [i128; 6],
+    positive_infinity: bool,
+    negative_infinity: bool,
+}
+
+impl FloatSum {
+    fn of(values: impl Iterator<Item = f32>) -> Self {
+        let mut sum = Self::default();
+        for value in values {
+            sum.add(value);
+        }
+        sum
+    }
+
+    fn add(&mut self, value: f32) {
+        if value.is_infinite() {
+            if value > 0.0 {
+                self.positive_infinity = true;
+            } else {
+                self.negative_infinity = true;
+            }
+            return;
+        }
+        let bits = value.to_bits();
+        let exponent = (bits >> 23) & 0xff;
+        let fraction = bits & 0x7f_ffff;
+        // value = mantissa * 2**(shift - 149)
+        let (mantissa, shift) = if exponent == 0 {
+            (fraction, 0)
+        } else {
+            (fraction | 0x80_0000, exponent - 1)
+        };
+        if mantissa == 0 {
+            return;
+        }
+        let piece = u128::from(mantissa) << (shift % 64);
+        let at = (shift / 64) as usize;
+        let (low, high) = ((piece as u64) as i128, (piece >> 64) as i128);
+        if value < 0.0 {
+            self.limbs[at] -= low;
+            self.limbs[at + 1] -= high;
+        } else {
+            self.limbs[at] += low;
+            self.limbs[at + 1] += high;
+        }
+    }
+
+    /// The sum over `divisor`, rounded once to the nearest float32 (ties to
+    /// even). Both infinities give NaN, one gives itself; an exact zero is
+    /// +0; a sum past float32's range is an infinity.
+    fn to_f32(self, divisor: u64) -> f32 {
+        match (self.positive_infinity, self.negative_infinity) {
+            (true, true) => return f32::NAN,
+            (true, false) => return f32::INFINITY,
+            (false, true) => return f32::NEG_INFINITY,
+            (false, false) => {}
+        }
+        // Settle the carries into a 384-bit two's complement number.
+        let mut words = [0_u64; 6];
+        let mut carry = 0_i128;
+        for (at, limb) in self.limbs.iter().enumerate() {
+            let total = limb + carry;
+            words[at] = total.rem_euclid(1 << 64) as u64;
+            carry = total.div_euclid(1 << 64);
+        }
+        let negative = carry < 0;
+        if negative {
+            let mut add = true;
+            for word in &mut words {
+                *word = !*word;
+                if add {
+                    let (sum, over) = word.overflowing_add(1);
+                    *word = sum;
+                    add = over;
+                }
+            }
+        }
+        // Long division by the divisor, most significant word first.
+        let divisor = divisor.max(1);
+        let mut quotient = [0_u64; 6];
+        let mut remainder = 0_u128;
+        for at in (0..6).rev() {
+            let current = (remainder << 64) | u128::from(words[at]);
+            quotient[at] = (current / u128::from(divisor)) as u64;
+            remainder = current % u128::from(divisor);
+        }
+        let bit = |at: u32| (quotient[(at / 64) as usize] >> (at % 64)) & 1 == 1;
+        let top = (0..384_u32).rev().find(|&at| bit(at));
+        // Keep 24 significant bits, never finer than 2**-149.
+        let keep = top.map_or(0, |top| top.saturating_sub(23));
+        let mut mantissa: u64 = (keep..keep + 25)
+            .filter(|&at| at < 384 && bit(at))
+            .map(|at| 1_u64 << (at - keep))
+            .sum();
+        // What is cut below `keep`, against half of one kept step.
+        let remainder = remainder as u64;
+        let (half, above_half) = if keep == 0 {
+            let twice = u128::from(remainder) * 2;
+            (twice == u128::from(divisor), twice > u128::from(divisor))
+        } else {
+            let guard = bit(keep - 1);
+            let sticky = remainder != 0 || (0..keep - 1).any(&bit);
+            (guard && !sticky, guard && sticky)
+        };
+        if above_half || (half && mantissa & 1 == 1) {
+            mantissa += 1;
+        }
+        let magnitude = mantissa as f64 * 2_f64.powi(keep as i32 - 149);
+        let value = magnitude as f32;
+        if negative { -value } else { value }
+    }
+}
+
 /// `aggregation` of `values` for each of `examples` examples: the rows of
 /// example `batch[row]` whose value is present and whose time is in its
 /// window ([`Bounds`]), in row order. A decimal's sum and average are
@@ -260,32 +393,9 @@ pub fn aggregate(
     times: &[Option<i64>],
     bounds: Bounds<'_>,
 ) -> Result<Aggregated, CoreError> {
-    aggregate_kept(aggregation, examples, batch, values, times, bounds, None)
-}
-
-/// [`aggregate`] over the rows a target's filter keeps (`kept`, one for
-/// each row, from [`truth`]'s values), as `execute_filter` hands
-/// `execute_aggregation` only the rows whose condition holds and whose
-/// value is present; every row where `kept` is `None`.
-pub fn aggregate_kept(
-    aggregation: Aggregation,
-    examples: usize,
-    batch: &[usize],
-    values: &Values,
-    times: &[Option<i64>],
-    bounds: Bounds<'_>,
-    kept: Option<&[bool]>,
-) -> Result<Aggregated, CoreError> {
     let rows = batch.len();
-    if values.len() != rows
-        || times.len() != rows
-        || bounds.ends.len() != examples
-        || kept.is_some_and(|k| k.len() != rows)
-    {
-        return Err(CoreError::new(
-            Sentence::Internal,
-            "a label's rows, times and windows do not align",
-        ));
+    if values.len() != rows || times.len() != rows || bounds.ends.len() != examples {
+        return Err(misaligned());
     }
     let within = |row: usize| -> bool {
         let Some(time) = times[row] else {
@@ -297,119 +407,442 @@ pub fn aggregate_kept(
     // The rows each example aggregates, in row order.
     let mut taken: Vec<Vec<usize>> = vec![Vec::new(); examples];
     for row in 0..rows {
-        if values.present(row) && kept.is_none_or(|k| k[row]) && within(row) {
+        if values.present(row) && within(row) {
             taken[batch[row]].push(row);
         }
     }
-    let present: Vec<bool> = match aggregation {
-        Aggregation::Sum | Aggregation::Count => vec![true; examples],
-        _ => taken.iter().map(|rows| !rows.is_empty()).collect(),
+    let mut out = Aggregated {
+        values: vec![0_f32; examples],
+        present: vec![false; examples],
     };
-    let mut out = vec![0_f32; examples];
     for (at, rows) in taken.iter().enumerate() {
-        if !present[at] {
-            continue;
+        (out.values[at], out.present[at]) = of_rows(aggregation, values, rows)?;
+    }
+    Ok(out)
+}
+
+fn misaligned() -> CoreError {
+    CoreError::new(
+        Sentence::Internal,
+        "a label's rows, times and windows do not align",
+    )
+}
+
+/// Rows read once each, and which of them each example's window draws on,
+/// so that no row is copied for each example that takes it ([`fold`]).
+///
+/// Each row was read for one seed; each seed's rows count toward one or
+/// more groups (a key reached by several entities, a bridge); each example
+/// takes the rows of one group, its entity's or the shared parent its
+/// entity climbs to, in its window. Each group's rows are held sorted by
+/// time, so an example's window is two binary searches.
+#[derive(Debug, Clone)]
+pub struct Groups {
+    /// Each example's group; none where it takes no row.
+    group_of: Vec<Option<u32>>,
+    /// Group `g`'s rows are `order[bounds[g]..bounds[g + 1]]`.
+    bounds: Vec<usize>,
+    /// Row positions, each group's sorted by time and then position.
+    order: Vec<u32>,
+    /// The time of each entry of `order`.
+    times: Vec<i64>,
+    rows: usize,
+}
+
+impl Groups {
+    /// Bytes retained by this grouping, including spare vector capacity.
+    /// Memberships can repeat one row across many groups, so the row count
+    /// alone does not bound these buffers.
+    pub fn memory_size(&self) -> u64 {
+        (std::mem::size_of::<Self>() as u64)
+            .saturating_add(
+                (self.group_of.capacity() as u64)
+                    .saturating_mul(std::mem::size_of::<Option<u32>>() as u64),
+            )
+            .saturating_add(
+                (self.bounds.capacity() as u64).saturating_mul(std::mem::size_of::<usize>() as u64),
+            )
+            .saturating_add(
+                (self.order.capacity() as u64).saturating_mul(std::mem::size_of::<u32>() as u64),
+            )
+            .saturating_add(
+                (self.times.capacity() as u64).saturating_mul(std::mem::size_of::<i64>() as u64),
+            )
+    }
+
+    /// The rows at `times` (nanoseconds since the epoch), row `r` read for
+    /// seed `seed_of[r]`, whose rows count toward the groups
+    /// `seed_groups[seed]`; and each example's group, `group_of`, of
+    /// `groups` groups. A row position or a group past what 32 bits hold
+    /// is refused as one read too large to label.
+    pub fn new(
+        times: &[i64],
+        seed_of: &[usize],
+        seed_groups: &[Vec<usize>],
+        group_of: &[Option<usize>],
+        groups: usize,
+    ) -> Result<Groups, CoreError> {
+        let rows = times.len();
+        if seed_of.len() != rows
+            || seed_of.iter().any(|&s| s >= seed_groups.len())
+            || seed_groups.iter().flatten().any(|&g| g >= groups)
+            || group_of.iter().flatten().any(|&g| g >= groups)
+        {
+            return Err(misaligned());
         }
-        out[at] = match aggregation {
-            Aggregation::Count => rows.len() as i64 as f32,
-            Aggregation::Sum => match values {
-                Values::Float(v) => kahan_f32(rows.iter().map(|&r| v[r].unwrap_or(0.0))).0,
-                Values::Int(v) => rows
-                    .iter()
-                    .fold(0_i64, |s, &r| s.wrapping_add(v[r].unwrap_or(0)))
-                    as f32,
-                Values::Ones(_) => rows.len() as i64 as f32,
-                Values::Decimal {
-                    values: v, scale, ..
-                } => decimal_sum(rows.iter().map(|&r| v[r].unwrap_or(0)), *scale),
-            },
-            Aggregation::Avg => match values {
-                Values::Float(v) => {
-                    let (sum, n) = kahan_f32(rows.iter().map(|&r| v[r].unwrap_or(0.0)));
-                    sum / (n as i64 as f32)
-                }
-                Values::Int(v) => {
-                    let (sum, n) = kahan_f64(rows.iter().map(|&r| v[r].unwrap_or(0) as f64));
-                    (sum / (n as i64 as f64)) as f32
-                }
-                Values::Ones(_) => 1.0,
-                // A decimal's mean, at its scale, whatever the total.
-                Values::Decimal {
-                    values: v, scale, ..
-                } => decimal_mean(rows.iter().map(|&r| v[r].unwrap_or(0)), rows.len(), *scale),
-            },
-            Aggregation::Min | Aggregation::Max => {
-                let max = aggregation == Aggregation::Max;
-                match values {
-                    Values::Float(v) => {
-                        let mut best = if max {
-                            f32::NEG_INFINITY
-                        } else {
-                            f32::INFINITY
-                        };
-                        for &r in rows {
-                            let value = v[r].unwrap_or(0.0);
-                            if (max && value > best) || (!max && value < best) {
-                                best = value;
-                            }
-                        }
-                        best
-                    }
-                    Values::Int(v) => {
-                        let picked = rows.iter().filter_map(|&r| v[r]);
-                        let best = if max { picked.max() } else { picked.min() };
-                        best.unwrap_or(0) as f32
-                    }
-                    Values::Ones(_) => 1.0,
-                    Values::Decimal {
-                        values: v, scale, ..
-                    } => {
-                        let picked = rows.iter().filter_map(|&r| v[r]);
-                        let best = if max { picked.max() } else { picked.min() };
-                        decimal_to_f32(best.unwrap_or(0), *scale)
-                    }
+        if u32::try_from(rows).is_err() || u32::try_from(groups).is_err() {
+            return Err(CoreError::new(
+                Sentence::Internal,
+                "one label read holds more rows than 32 bits count",
+            ));
+        }
+        let mut bounds = vec![0_usize; groups + 1];
+        for &seed in seed_of {
+            for &group in &seed_groups[seed] {
+                bounds[group + 1] += 1;
+            }
+        }
+        for group in 0..groups {
+            bounds[group + 1] += bounds[group];
+        }
+        let mut next = bounds.clone();
+        let mut order = vec![0_u32; bounds[groups]];
+        for (row, &seed) in seed_of.iter().enumerate() {
+            for &group in &seed_groups[seed] {
+                order[next[group]] = row as u32;
+                next[group] += 1;
+            }
+        }
+        for group in 0..groups {
+            order[bounds[group]..bounds[group + 1]]
+                .sort_unstable_by_key(|&row| (times[row as usize], row));
+        }
+        let held = order.iter().map(|&row| times[row as usize]).collect();
+        Ok(Groups {
+            group_of: group_of.iter().map(|g| g.map(|g| g as u32)).collect(),
+            bounds,
+            order,
+            times: held,
+            rows,
+        })
+    }
+
+    /// How many rows there are.
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// How many examples there are.
+    pub fn examples(&self) -> usize {
+        self.group_of.len()
+    }
+
+    /// Whether `example` takes the rows of a group held here.
+    pub fn takes(&self, example: usize) -> bool {
+        self.group_of[example].is_some()
+    }
+
+    /// The rows of `example`'s group after `start`, when given, and not
+    /// after `end`, by time.
+    fn window(&self, example: usize, start: Option<i64>, end: i64) -> &[u32] {
+        let Some(group) = self.group_of[example] else {
+            return &[];
+        };
+        let (from, to) = (self.bounds[group as usize], self.bounds[group as usize + 1]);
+        let times = &self.times[from..to];
+        let low = start.map_or(0, |start| times.partition_point(|&t| t <= start));
+        let high = times.partition_point(|&t| t <= end);
+        &self.order[from + low..from + high.max(low)]
+    }
+
+    /// For each example, the row of its window in `bounds` that `pick`
+    /// picks among those `taken` keeps: the earliest (`FIRST`) or latest
+    /// (`LAST`) in time, of several at that time the one whose `rank` is
+    /// least for the earliest and greatest for the latest; or the least
+    /// (`MIN`) or greatest (`MAX`) `rank`, a value's place in the column's
+    /// order. So the choice is the data's, never the order rows were read
+    /// in. None where the window keeps no row.
+    pub fn edges(
+        &self,
+        bounds: Bounds<'_>,
+        taken: &[bool],
+        rank: &[u32],
+        pick: Pick,
+    ) -> Result<Vec<Option<usize>>, CoreError> {
+        self.aligned(bounds)?;
+        if taken.len() != self.rows || rank.len() != self.rows {
+            return Err(misaligned());
+        }
+        let mut out = Vec::with_capacity(self.examples());
+        for example in 0..self.examples() {
+            let Some(group) = self.group_of[example] else {
+                out.push(None);
+                continue;
+            };
+            let from = self.bounds[group as usize];
+            let times = &self.times[from..self.bounds[group as usize + 1]];
+            let start = bounds.starts.map(|starts| starts[example]);
+            let low = start.map_or(0, |start| times.partition_point(|&t| t <= start));
+            let high = times.partition_point(|&t| t <= bounds.ends[example]);
+            let kept = (low..high.max(low))
+                .map(|at| (times[at], self.order[from + at] as usize))
+                .filter(|&(_, row)| taken[row]);
+            let picked = match pick {
+                Pick::First => kept.min_by_key(|&(time, row)| (time, rank[row], row)),
+                Pick::Last => kept.max_by_key(|&(time, row)| (time, rank[row], row)),
+                Pick::Min => kept.min_by_key(|&(_, row)| rank[row]),
+                Pick::Max => kept.max_by_key(|&(_, row)| rank[row]),
+            };
+            out.push(picked.map(|(_, row)| row));
+        }
+        Ok(out)
+    }
+
+    /// The rows `example`'s window in `bounds` holds, in row order, into
+    /// `out`.
+    pub fn rows_of(&self, example: usize, bounds: Bounds<'_>, out: &mut Vec<usize>) {
+        out.clear();
+        let start = bounds.starts.map(|starts| starts[example]);
+        out.extend(
+            self.window(example, start, bounds.ends[example])
+                .iter()
+                .map(|&row| row as usize),
+        );
+        out.sort_unstable();
+    }
+
+    /// Whether some example's window in `bounds` holds each of the rows at
+    /// `times`, row `r` read for seed `seed_of[r]`, whose rows count toward
+    /// the groups `seed_groups[seed]`, each example taking the rows of its
+    /// group `group_of[example]`: [`Groups::new`]'s inputs. Each group's
+    /// windows are merged and sorted, and each row looked up among its
+    /// groups', so the rows are never sorted.
+    pub fn used(
+        times: &[i64],
+        seed_of: &[usize],
+        seed_groups: &[Vec<usize>],
+        group_of: &[Option<usize>],
+        groups: usize,
+        bounds: Bounds<'_>,
+    ) -> Result<Vec<bool>, CoreError> {
+        if seed_of.len() != times.len()
+            || seed_of.iter().any(|&s| s >= seed_groups.len())
+            || seed_groups.iter().flatten().any(|&g| g >= groups)
+            || group_of.iter().flatten().any(|&g| g >= groups)
+            || bounds.ends.len() != group_of.len()
+            || bounds.starts.is_some_and(|s| s.len() != group_of.len())
+        {
+            return Err(misaligned());
+        }
+        // Each group's windows, `(start, end]`, `i64::MIN` for none, merged
+        // where they overlap or touch, by start.
+        let mut windows: Vec<Vec<(i64, i64)>> = vec![Vec::new(); groups];
+        for (example, group) in group_of.iter().enumerate() {
+            if let Some(group) = group {
+                let start = bounds.starts.map_or(i64::MIN, |starts| starts[example]);
+                if start < bounds.ends[example] {
+                    windows[*group].push((start, bounds.ends[example]));
                 }
             }
+        }
+        for held in &mut windows {
+            held.sort_unstable();
+            let mut merged: Vec<(i64, i64)> = Vec::with_capacity(held.len());
+            for &(start, end) in held.iter() {
+                match merged.last_mut() {
+                    Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                    _ => merged.push((start, end)),
+                }
+            }
+            *held = merged;
+        }
+        let within = |group: usize, time: i64| {
+            let held = &windows[group];
+            // The last window starting before `time`.
+            let at = held.partition_point(|&(start, _)| start < time);
+            at > 0 && time <= held[at - 1].1
         };
+        Ok(times
+            .iter()
+            .zip(seed_of)
+            .map(|(&time, &seed)| seed_groups[seed].iter().any(|&g| within(g, time)))
+            .collect())
     }
-    Ok(Aggregated {
-        values: out,
-        present,
-    })
+
+    fn aligned(&self, bounds: Bounds<'_>) -> Result<(), CoreError> {
+        if bounds.ends.len() != self.examples()
+            || bounds.starts.is_some_and(|s| s.len() != self.examples())
+        {
+            return Err(misaligned());
+        }
+        Ok(())
+    }
 }
 
-/// The float32 Kahan sum of `values`, in order, and their count, as
-/// pandas' grouped sum and mean compute it: a compensation that turns NaN
-/// is reset to 0.
-fn kahan_f32(values: impl Iterator<Item = f32>) -> (f32, usize) {
-    let (mut sum, mut compensation, mut n) = (0_f32, 0_f32, 0_usize);
-    for value in values {
-        let y = value - compensation;
-        let t = sum + y;
-        compensation = (t - sum) - y;
-        if compensation.is_nan() {
-            compensation = 0.0;
-        }
-        sum = t;
-        n += 1;
+/// `aggregation` of `values`, one for each row of `groups`, for each of its
+/// examples: the rows of its window ([`Bounds`]) whose value is present and
+/// that `kept` keeps (every row where it is `None`), as `execute_filter`
+/// hands `execute_aggregation` only the rows whose condition holds. No
+/// answer depends on the rows' order: sums and means are exact and rounded
+/// once ([`FloatSum`], [`decimal_sum`]).
+pub fn fold(
+    aggregation: Aggregation,
+    groups: &Groups,
+    values: &Values,
+    bounds: Bounds<'_>,
+    kept: Option<&[bool]>,
+) -> Result<Aggregated, CoreError> {
+    groups.aligned(bounds)?;
+    if values.len() != groups.rows || kept.is_some_and(|k| k.len() != groups.rows) {
+        return Err(misaligned());
     }
-    (sum, n)
+    let examples = groups.examples();
+    let mut out = Aggregated {
+        values: vec![0_f32; examples],
+        present: vec![false; examples],
+    };
+    let mut rows: Vec<usize> = Vec::new();
+    for example in 0..examples {
+        let start = bounds.starts.map(|starts| starts[example]);
+        rows.clear();
+        rows.extend(
+            groups
+                .window(example, start, bounds.ends[example])
+                .iter()
+                .map(|&row| row as usize)
+                .filter(|&row| values.present(row) && kept.is_none_or(|k| k[row])),
+        );
+        (out.values[example], out.present[example]) = of_rows(aggregation, values, &rows)?;
+    }
+    Ok(out)
 }
 
-/// [`kahan_f32`] at float64, for an integer's mean.
-fn kahan_f64(values: impl Iterator<Item = f64>) -> (f64, usize) {
-    let (mut sum, mut compensation, mut n) = (0_f64, 0_f64, 0_usize);
-    for value in values {
-        let y = value - compensation;
-        let t = sum + y;
-        compensation = (t - sum) - y;
-        if compensation.is_nan() {
-            compensation = 0.0;
-        }
-        sum = t;
-        n += 1;
+/// `aggregation` of `values` over `rows`, in that order, at float32, and
+/// whether it has a value: `SUM` and `COUNT` always, the others where a row
+/// is taken.
+fn of_rows(
+    aggregation: Aggregation,
+    values: &Values,
+    rows: &[usize],
+) -> Result<(f32, bool), CoreError> {
+    let present = matches!(
+        aggregation,
+        Aggregation::Sum | Aggregation::Count | Aggregation::CountDistinct
+    ) || !rows.is_empty();
+    if !present {
+        return Ok((0.0, false));
     }
-    (sum, n)
+    let value = match aggregation {
+        Aggregation::Count => rows.len() as i64 as f32,
+        Aggregation::CountDistinct => match values {
+            Values::Int(v) => {
+                let distinct: std::collections::BTreeSet<i64> =
+                    rows.iter().filter_map(|&r| v[r]).collect();
+                distinct.len() as i64 as f32
+            }
+            // A float's values by their bits, -0 and +0 alike.
+            Values::Float(v) => {
+                let distinct: std::collections::BTreeSet<u32> = rows
+                    .iter()
+                    .filter_map(|&r| v[r].map(|v| (v + 0.0).to_bits()))
+                    .collect();
+                distinct.len() as i64 as f32
+            }
+            Values::Decimal { values: v, .. } => {
+                let distinct: std::collections::BTreeSet<i128> =
+                    rows.iter().filter_map(|&r| v[r]).collect();
+                distinct.len() as i64 as f32
+            }
+            Values::Ones(_) => f32::from(u8::from(!rows.is_empty())),
+        },
+        Aggregation::Sum => match values {
+            Values::Float(v) => FloatSum::of(rows.iter().map(|&r| v[r].unwrap_or(0.0))).to_f32(1),
+            // An integer's exact sum, rounded once: it never wraps.
+            Values::Int(v) => decimal_sum(rows.iter().map(|&r| i128::from(v[r].unwrap_or(0))), 0),
+            Values::Ones(_) => rows.len() as i64 as f32,
+            Values::Decimal {
+                values: v, scale, ..
+            } => decimal_sum(rows.iter().map(|&r| v[r].unwrap_or(0)), *scale),
+        },
+        Aggregation::Avg => match values {
+            Values::Float(v) => {
+                FloatSum::of(rows.iter().map(|&r| v[r].unwrap_or(0.0))).to_f32(rows.len() as u64)
+            }
+            Values::Int(v) => decimal_mean(
+                rows.iter().map(|&r| i128::from(v[r].unwrap_or(0))),
+                rows.len(),
+                0,
+            ),
+            Values::Ones(_) => 1.0,
+            // A decimal's mean, at its scale, whatever the total.
+            Values::Decimal {
+                values: v, scale, ..
+            } => decimal_mean(rows.iter().map(|&r| v[r].unwrap_or(0)), rows.len(), *scale),
+        },
+        Aggregation::Min | Aggregation::Max => {
+            let max = aggregation == Aggregation::Max;
+            match values {
+                Values::Float(v) => {
+                    let mut best = if max {
+                        f32::NEG_INFINITY
+                    } else {
+                        f32::INFINITY
+                    };
+                    // -0 counts as below +0, so the row order never
+                    // decides which of the two is picked.
+                    for &r in rows {
+                        let value = v[r].unwrap_or(0.0);
+                        let zeros = value == 0.0 && best == 0.0;
+                        let above = value > best
+                            || (zeros && best.is_sign_negative() && !value.is_sign_negative());
+                        let below = value < best
+                            || (zeros && !best.is_sign_negative() && value.is_sign_negative());
+                        if (max && above) || (!max && below) {
+                            best = value;
+                        }
+                    }
+                    best
+                }
+                Values::Int(v) => {
+                    let picked = rows.iter().filter_map(|&r| v[r]);
+                    let best = if max { picked.max() } else { picked.min() };
+                    best.unwrap_or(0) as f32
+                }
+                Values::Ones(_) => 1.0,
+                Values::Decimal {
+                    values: v, scale, ..
+                } => {
+                    let picked = rows.iter().filter_map(|&r| v[r]);
+                    let best = if max { picked.max() } else { picked.min() };
+                    decimal_to_f32(best.unwrap_or(0), *scale)
+                }
+            }
+        }
+    };
+    if value.is_infinite()
+        && matches!(aggregation, Aggregation::Sum | Aggregation::Avg)
+        && match values {
+            // Existing input conversions and explicit infinity behavior
+            // are unchanged. This error concerns overflow of finite terms.
+            Values::Float(values) => rows
+                .iter()
+                .all(|&row| values[row].is_some_and(f32::is_finite)),
+            _ => true,
+        }
+    {
+        let operation = if aggregation == Aggregation::Sum {
+            "SUM"
+        } else {
+            "AVG"
+        };
+        let reason = format!(
+            "{operation} result exceeds the model's finite float32 range; rescale the values before aggregation"
+        );
+        return Err(CoreError::new(Sentence::LabelsInvalid, &reason)
+            .with_field("field", Detail::text("aggregation"))
+            .with_field("reason", Detail::text(reason)));
+    }
+    Ok((value, true))
 }
 
 /// A comparison a condition makes.
@@ -421,6 +854,14 @@ pub enum RelOp {
     Le,
     Gt,
     Ge,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextOp {
+    Contains,
+    NotContains,
+    StartsWith,
+    EndsWith,
 }
 
 /// How `AND` and `OR` join two conditions (`execute_bool_op`).
@@ -445,6 +886,9 @@ pub enum Constant {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Labels {
     Float(Vec<f32>),
+    /// Categorical float64 identifiers retain their original values. Numeric
+    /// regression targets continue to use Float at the model's usual width.
+    Float64(Vec<f64>),
     Int(Vec<i64>),
     Bool(Vec<bool>),
     Text(Vec<String>),
@@ -454,6 +898,7 @@ impl Labels {
     pub fn len(&self) -> usize {
         match self {
             Labels::Float(v) => v.len(),
+            Labels::Float64(v) => v.len(),
             Labels::Int(v) => v.len(),
             Labels::Bool(v) => v.len(),
             Labels::Text(v) => v.len(),
@@ -476,6 +921,7 @@ impl Labels {
         }
         match self {
             Labels::Float(v) => Labels::Float(only(v, keep)),
+            Labels::Float64(v) => Labels::Float64(only(v, keep)),
             Labels::Int(v) => Labels::Int(only(v, keep)),
             Labels::Bool(v) => Labels::Bool(only(v, keep)),
             Labels::Text(v) => Labels::Text(only(v, keep)),
@@ -486,6 +932,7 @@ impl Labels {
     pub fn truncated(mut self, n: usize) -> Labels {
         match &mut self {
             Labels::Float(v) => v.truncate(n),
+            Labels::Float64(v) => v.truncate(n),
             Labels::Int(v) => v.truncate(n),
             Labels::Bool(v) => v.truncate(n),
             Labels::Text(v) => v.truncate(n),
@@ -769,6 +1216,11 @@ pub enum Target {
         target: Box<Target>,
         values: Vec<Constant>,
     },
+    Text {
+        target: Box<Target>,
+        op: TextOp,
+        value: String,
+    },
     /// `NOT condition`.
     Not(Box<Target>),
     /// `left AND right`, `left OR right`.
@@ -804,6 +1256,7 @@ pub struct Truth {
 enum Test<'a> {
     Compare(RelOp, Option<&'a Constant>),
     In(&'a [Constant]),
+    Text(TextOp, &'a str),
 }
 
 /// `target`'s truth for each row, a condition, `NOT`, `AND` or `OR`
@@ -824,6 +1277,7 @@ pub fn truth(target: &Target) -> Result<Truth, CoreError> {
             constant,
         } => leaf(target, &Test::Compare(*op, constant.as_ref()), false),
         Target::Member { target, values } => leaf(target, &Test::In(values), false),
+        Target::Text { target, op, value } => leaf(target, &Test::Text(*op, value), false),
         Target::Not(inner) => {
             let Truth { values, mask } = truth(inner)?;
             Ok(Truth {
@@ -883,12 +1337,28 @@ fn leaf(target: &Target, test: &Test<'_>, top: bool) -> Result<Truth, CoreError>
                 },
                 Test::Compare(op, Some(constant)) => column_compare(column, *op, constant)?,
                 Test::In(values) => column_member(column, values, top)?,
+                Test::Text(op, value) => {
+                    let Column::Text(rows) = column else {
+                        return Err(unpaired());
+                    };
+                    rows.iter()
+                        .map(|row| {
+                            row.as_deref().is_some_and(|row| match op {
+                                TextOp::Contains => row.contains(value),
+                                TextOp::NotContains => !row.contains(value),
+                                TextOp::StartsWith => row.starts_with(value),
+                                TextOp::EndsWith => row.ends_with(value),
+                            })
+                        })
+                        .collect()
+                }
             };
             Ok(Truth { values, mask })
         }
         Target::Aggregated(aggregated) => {
             let rows = aggregated.values.iter().zip(&aggregated.present);
             let values = match test {
+                Test::Text(..) => return Err(unpaired()),
                 Test::Compare(op, None) => match op {
                     // The executor compares the values it packed, each
                     // present.
@@ -1218,6 +1688,9 @@ fn labelled(target: &Target, classes: bool) -> Result<Labelled, CoreError> {
             target: inner,
             values,
         } => Ok(kept_truth(leaf(inner, &Test::In(values), true)?)),
+        Target::Text { target, op, value } => {
+            Ok(kept_truth(leaf(target, &Test::Text(*op, value), true)?))
+        }
         Target::Not(_) | Target::Both { .. } => Ok(kept_truth(truth(target)?)),
     }
 }
@@ -1229,6 +1702,255 @@ mod tests {
 
     fn bounds(ends: &[i64]) -> Bounds<'_> {
         Bounds { starts: None, ends }
+    }
+
+    /// A step of a linear congruential generator, for test data that is
+    /// the same on every run.
+    fn next(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *state >> 33
+    }
+
+    /// Folding the rows read once gives, bit for bit, what aggregating a
+    /// copy of each row for each example whose window holds it gives, in
+    /// row order: for every aggregation of floats (with NaN, nulls, -0 and
+    /// +0), integers, decimals and `*`; with windows open to the past and
+    /// bounded; with a filter; with seeds counting toward several groups
+    /// (a bridge) and examples sharing a group (a shared parent).
+    #[test]
+    fn folding_rows_read_once_is_copying_them_for_each_example_bit_for_bit() {
+        let mut state = 7;
+        let (rows, seeds, groups, examples) = (400, 23, 9, 40);
+        let times: Vec<i64> = (0..rows).map(|_| (next(&mut state) % 60) as i64).collect();
+        let seed_of: Vec<usize> = (0..rows)
+            .map(|_| next(&mut state) as usize % seeds)
+            .collect();
+        let seed_groups: Vec<Vec<usize>> = (0..seeds)
+            .map(|s| {
+                let mut g = vec![s % groups];
+                if s % 4 == 0 {
+                    g.push((s + 3) % groups);
+                }
+                g.sort_unstable();
+                g.dedup();
+                g
+            })
+            .collect();
+        let group_of: Vec<Option<usize>> = (0..examples)
+            .map(|e| (e % 11 != 0).then_some(e % groups))
+            .collect();
+        let ends: Vec<i64> = (0..examples)
+            .map(|_| (next(&mut state) % 70) as i64)
+            .collect();
+        let starts: Vec<i64> = ends
+            .iter()
+            .map(|&end| end - 1 - (next(&mut state) % 30) as i64)
+            .collect();
+        let kept: Vec<bool> = (0..rows)
+            .map(|_| !next(&mut state).is_multiple_of(5))
+            .collect();
+        let float: Vec<Option<f32>> = (0..rows)
+            .map(|_| match next(&mut state) % 9 {
+                0 => None,
+                1 => Some(f32::NAN),
+                2 => Some(-0.0),
+                3 => Some(0.0),
+                _ => Some((next(&mut state) % 100_000) as f32 / 7.0 - 5_000.0),
+            })
+            .collect();
+        let int: Vec<Option<i64>> = (0..rows)
+            .map(|_| {
+                (!next(&mut state).is_multiple_of(7)).then(|| next(&mut state) as i64 - (1 << 30))
+            })
+            .collect();
+        let decimal: Vec<Option<i128>> = (0..rows)
+            .map(|_| {
+                (!next(&mut state).is_multiple_of(7)).then(|| next(&mut state) as i128 - (1 << 30))
+            })
+            .collect();
+        let all_values = [
+            Values::Float(float),
+            Values::Int(int),
+            Values::Decimal {
+                values: decimal,
+                precision: 38,
+                scale: 3,
+            },
+            Values::Ones(rows),
+        ];
+        let folded =
+            Groups::new(&times, &seed_of, &seed_groups, &group_of, groups).expect("groups");
+        // The copies: each row, in row order, once for each example of a
+        // group its seed counts toward.
+        let mut batch = Vec::new();
+        let mut copied = Vec::new();
+        for row in 0..rows {
+            for (example, group) in group_of.iter().enumerate() {
+                if group.is_some_and(|g| seed_groups[seed_of[row]].contains(&g)) {
+                    batch.push(example);
+                    copied.push(row);
+                }
+            }
+        }
+        let copy = |values: &Values| -> Values {
+            match values {
+                Values::Float(v) => Values::Float(copied.iter().map(|&r| v[r]).collect()),
+                Values::Int(v) => Values::Int(copied.iter().map(|&r| v[r]).collect()),
+                Values::Decimal {
+                    values,
+                    precision,
+                    scale,
+                } => Values::Decimal {
+                    values: copied.iter().map(|&r| values[r]).collect(),
+                    precision: *precision,
+                    scale: *scale,
+                },
+                Values::Ones(_) => Values::Ones(copied.len()),
+            }
+        };
+        let copied_times: Vec<Option<i64>> = copied.iter().map(|&r| Some(times[r])).collect();
+        for values in &all_values {
+            for aggregation in [
+                Aggregation::Sum,
+                Aggregation::Count,
+                Aggregation::Avg,
+                Aggregation::Min,
+                Aggregation::Max,
+                Aggregation::CountDistinct,
+            ] {
+                for window in [None, Some(starts.as_slice())] {
+                    let bounds = Bounds {
+                        starts: window,
+                        ends: &ends,
+                    };
+                    for filter in [None, Some(kept.as_slice())] {
+                        // A filter keeps the copies of the rows it keeps.
+                        let copies = copy(values);
+                        let filtered = match filter {
+                            None => copies,
+                            Some(kept) => match copies {
+                                Values::Float(v) => Values::Float(
+                                    v.iter()
+                                        .zip(&copied)
+                                        .map(|(v, &r)| v.filter(|_| kept[r]))
+                                        .collect(),
+                                ),
+                                Values::Int(v) => Values::Int(
+                                    v.iter()
+                                        .zip(&copied)
+                                        .map(|(v, &r)| v.filter(|_| kept[r]))
+                                        .collect(),
+                                ),
+                                Values::Decimal {
+                                    values,
+                                    precision,
+                                    scale,
+                                } => Values::Decimal {
+                                    values: values
+                                        .iter()
+                                        .zip(&copied)
+                                        .map(|(v, &r)| v.filter(|_| kept[r]))
+                                        .collect(),
+                                    precision,
+                                    scale,
+                                },
+                                Values::Ones(_) => {
+                                    // `*` has no null: drop the rows instead.
+                                    let times: Vec<Option<i64>> = copied
+                                        .iter()
+                                        .map(|&r| kept[r].then_some(times[r]))
+                                        .collect();
+                                    let want = aggregate(
+                                        aggregation,
+                                        examples,
+                                        &batch,
+                                        &Values::Ones(copied.len()),
+                                        &times,
+                                        bounds,
+                                    )
+                                    .unwrap();
+                                    let got =
+                                        fold(aggregation, &folded, values, bounds, filter).unwrap();
+                                    assert_eq!(got.present, want.present);
+                                    assert_eq!(bits(&got.values), bits(&want.values));
+                                    continue;
+                                }
+                            },
+                        };
+                        let want = aggregate(
+                            aggregation,
+                            examples,
+                            &batch,
+                            &filtered,
+                            &copied_times,
+                            bounds,
+                        )
+                        .unwrap();
+                        let got = fold(aggregation, &folded, values, bounds, filter).unwrap();
+                        assert_eq!(got.present, want.present, "{aggregation:?} {values:?}");
+                        assert_eq!(
+                            bits(&got.values),
+                            bits(&want.values),
+                            "{aggregation:?} {window:?} {filter:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A row is used where some example of a group its seed counts
+    /// toward holds it in its window: as checking every example gives.
+    #[test]
+    fn the_rows_some_window_holds_are_those_each_example_would_check() {
+        let mut state = 11;
+        let (rows, seeds, groups, examples) = (500, 17, 7, 30);
+        let times: Vec<i64> = (0..rows).map(|_| (next(&mut state) % 80) as i64).collect();
+        let seed_of: Vec<usize> = (0..rows)
+            .map(|_| next(&mut state) as usize % seeds)
+            .collect();
+        let seed_groups: Vec<Vec<usize>> = (0..seeds)
+            .map(|s| {
+                let mut g = vec![s % groups, (s * 3) % groups];
+                g.sort_unstable();
+                g.dedup();
+                g
+            })
+            .collect();
+        let group_of: Vec<Option<usize>> = (0..examples)
+            .map(|e| (e % 9 != 0).then_some(e % groups))
+            .collect();
+        let ends: Vec<i64> = (0..examples)
+            .map(|_| (next(&mut state) % 90) as i64)
+            .collect();
+        let starts: Vec<i64> = ends
+            .iter()
+            .map(|&end| end - (next(&mut state) % 25) as i64)
+            .collect();
+        for window in [None, Some(starts.as_slice())] {
+            let bounds = Bounds {
+                starts: window,
+                ends: &ends,
+            };
+            let got =
+                Groups::used(&times, &seed_of, &seed_groups, &group_of, groups, bounds).unwrap();
+            let want: Vec<bool> = (0..rows)
+                .map(|row| {
+                    (0..examples).any(|e| {
+                        group_of[e].is_some_and(|g| seed_groups[seed_of[row]].contains(&g))
+                            && times[row] <= ends[e]
+                            && window.is_none_or(|s| times[row] > s[e])
+                    })
+                })
+                .collect();
+            assert_eq!(got, want);
+        }
+    }
+
+    fn bits(values: &[f32]) -> Vec<u32> {
+        values.iter().map(|v| v.to_bits()).collect()
     }
 
     #[test]
@@ -1266,23 +1988,164 @@ mod tests {
         assert_eq!(avg.values[1], 1.75);
     }
 
-    #[test]
-    fn kahan_s_compensation_keeps_what_a_plain_sum_loses() {
-        // A plain float32 sum of 1e8 and eight 1.0s stays 1e8; the
-        // compensated one is 1e8 + 8, as pandas sums it.
-        let mut v = vec![Some(1e8_f32)];
-        v.extend(std::iter::repeat_n(Some(1.0_f32), 8));
-        let n = v.len();
-        let out = aggregate(
-            Aggregation::Sum,
+    fn one(aggregation: Aggregation, values: Values) -> f32 {
+        let n = match &values {
+            Values::Float(v) => v.len(),
+            Values::Int(v) => v.len(),
+            _ => unreachable!(),
+        };
+        aggregate(
+            aggregation,
             1,
             &vec![0; n],
-            &Values::Float(v),
+            &values,
             &vec![Some(0); n],
             bounds(&[0]),
         )
-        .unwrap();
-        assert_eq!(out.values[0], 100_000_008.0);
+        .unwrap()
+        .values[0]
+    }
+
+    fn floats(values: &[f32]) -> Values {
+        Values::Float(values.iter().map(|&v| Some(v)).collect())
+    }
+
+    #[test]
+    fn a_float_sum_is_exact_and_rounded_once() {
+        // A plain float32 sum of 1e8 and eight 1.0s stays 1e8.
+        let mut v = vec![1e8_f32];
+        v.extend(std::iter::repeat_n(1.0_f32, 8));
+        assert_eq!(one(Aggregation::Sum, floats(&v)), 100_000_008.0);
+        // Large values that cancel leave the small one exactly.
+        for order in [[1e8, -1e8, 3.3], [3.3, 1e8, -1e8], [1e8, 3.3, -1e8]] {
+            assert_eq!(one(Aggregation::Sum, floats(&order)), 3.3_f32);
+        }
+    }
+
+    #[test]
+    fn a_float_sum_rounds_a_midpoint_to_even_and_past_it_up() {
+        // 2**24 + 1 lies halfway between two float32s: to the even one.
+        assert_eq!(
+            one(Aggregation::Sum, floats(&[16_777_216.0, 1.0])),
+            16_777_216.0
+        );
+        // A little more than halfway rounds up.
+        let past = floats(&[16_777_216.0, 1.0, 2_f32.powi(-20)]);
+        assert_eq!(one(Aggregation::Sum, past), 16_777_218.0);
+        // A mean rounds once: 4 / 3.
+        assert_eq!(
+            one(Aggregation::Avg, floats(&[1.0, 1.0, 2.0])),
+            4.0_f32 / 3.0
+        );
+        // The smallest steps add exactly.
+        let tiny = f32::from_bits(1);
+        assert_eq!(
+            one(Aggregation::Sum, floats(&[tiny, tiny])),
+            f32::from_bits(2)
+        );
+    }
+
+    #[test]
+    fn a_float_sum_is_the_same_in_any_row_order() {
+        let mut state = 7_u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            state
+        };
+        let values: Vec<f32> = (0..500)
+            .map(|_| {
+                let x = next();
+                let scale = 2_f32.powi((x % 60) as i32 - 30);
+                (((x >> 8) % 2_000_001) as f32 - 1_000_000.0) * scale
+            })
+            .collect();
+        let sum = one(Aggregation::Sum, floats(&values)).to_bits();
+        let mean = one(Aggregation::Avg, floats(&values)).to_bits();
+        let mut shuffled = values.clone();
+        for _ in 0..20 {
+            for at in (1..shuffled.len()).rev() {
+                let other = (next() % (at as u64 + 1)) as usize;
+                shuffled.swap(at, other);
+            }
+            assert_eq!(one(Aggregation::Sum, floats(&shuffled)).to_bits(), sum);
+            assert_eq!(one(Aggregation::Avg, floats(&shuffled)).to_bits(), mean);
+        }
+    }
+
+    #[test]
+    fn infinities_and_zeros_have_one_answer() {
+        let inf = f32::INFINITY;
+        assert!(one(Aggregation::Sum, floats(&[inf, 1.0])).is_infinite());
+        assert!(one(Aggregation::Sum, floats(&[inf, -inf])).is_nan());
+        // -0 is below +0 for MIN and MAX in either order.
+        for order in [[-0.0_f32, 0.0], [0.0, -0.0]] {
+            assert!(one(Aggregation::Max, floats(&order)).is_sign_positive());
+            assert!(one(Aggregation::Min, floats(&order)).is_sign_negative());
+        }
+    }
+
+    #[test]
+    fn only_the_final_sum_or_mean_must_fit_finite_float32() {
+        let sum = |aggregation, values: &Values| {
+            let n = values.len();
+            aggregate(
+                aggregation,
+                1,
+                &vec![0; n],
+                values,
+                &vec![Some(0); n],
+                bounds(&[0]),
+            )
+        };
+        for sign in [-1.0, 1.0] {
+            let values = floats(&[sign * f32::MAX, sign * f32::MAX]);
+            let error = sum(Aggregation::Sum, &values).unwrap_err();
+            assert_eq!(error.sentence, Sentence::LabelsInvalid);
+            assert!(error.message.contains("float32 range"));
+            assert_eq!(
+                sum(Aggregation::Avg, &values).unwrap().values,
+                [sign * f32::MAX]
+            );
+            let cancelled = floats(&[sign * f32::MAX, sign * f32::MAX, -sign * f32::MAX]);
+            assert_eq!(
+                sum(Aggregation::Sum, &cancelled).unwrap().values,
+                [sign * f32::MAX]
+            );
+        }
+        let decimal = Values::Decimal {
+            values: vec![Some(90_000_000_000_000_000_000_000_000_000_000_000_000); 4],
+            precision: 38,
+            scale: 0,
+        };
+        assert_eq!(
+            sum(Aggregation::Sum, &decimal).unwrap_err().sentence,
+            Sentence::LabelsInvalid
+        );
+        assert_eq!(sum(Aggregation::Avg, &decimal).unwrap().values, [9e37_f32]);
+        let mut scaled = decimal;
+        if let Values::Decimal { scale, .. } = &mut scaled {
+            *scale = -1;
+        }
+        assert_eq!(
+            sum(Aggregation::Avg, &scaled).unwrap_err().sentence,
+            Sentence::LabelsInvalid
+        );
+    }
+
+    #[test]
+    fn an_integer_sum_never_wraps_and_its_mean_is_exact() {
+        let big = Values::Int(vec![Some(i64::MAX), Some(i64::MAX)]);
+        assert_eq!(one(Aggregation::Sum, big), 1.844_674_4e19_f32);
+        let mean = Values::Int(vec![Some(i64::MAX), Some(i64::MAX), Some(-3)]);
+        let exact = (2.0 * i64::MAX as f64 - 3.0) / 3.0;
+        assert_eq!(one(Aggregation::Avg, mean), exact as f32);
+        let order = |v: Vec<i64>| Values::Int(v.into_iter().map(Some).collect());
+        assert_eq!(
+            one(Aggregation::Avg, order(vec![1, 2, 4])).to_bits(),
+            one(Aggregation::Avg, order(vec![4, 1, 2])).to_bits(),
+        );
     }
 
     #[test]
@@ -1825,12 +2688,18 @@ mod tests {
         .unwrap()
         .values;
         assert_eq!(kept, [true, true, false, true]);
-        let out = aggregate_kept(
-            Aggregation::Count,
-            2,
+        let groups = Groups::new(
+            &[5; 4],
             &[0, 0, 1, 1],
+            &[vec![0], vec![1]],
+            &[Some(0), Some(1)],
+            2,
+        )
+        .unwrap();
+        let out = fold(
+            Aggregation::Count,
+            &groups,
             &Values::Ones(4),
-            &[Some(5); 4],
             bounds(&[10, 10]),
             Some(&kept),
         )
@@ -1884,5 +2753,54 @@ mod tests {
         .unwrap();
         assert_eq!(out.mask, [true, false, true]);
         assert_eq!(out.labels, Labels::Bool(vec![false, true]));
+    }
+
+    /// `FIRST` and `LAST` take the earliest and latest row of each window;
+    /// of rows at one time, the least ranked and the greatest, whatever
+    /// order they were read in.
+    #[test]
+    fn the_edges_of_a_window_are_its_earliest_and_latest_rows() {
+        // Rows 0..5 of one group, at times 10, 20, 20, 30, 40; rows 1 and 2
+        // tie at 20, row 2 ranked first.
+        let times = [10, 20, 20, 30, 40];
+        let groups =
+            Groups::new(&times, &[0; 5], &[vec![0]], &[Some(0), Some(0), None], 1).unwrap();
+        let rank = [0, 2, 1, 3, 4];
+        let taken = [true; 5];
+        // Example 0 over (10, 20], example 1 over (0, 40], example 2 none.
+        let bounds = Bounds {
+            starts: Some(&[10, 0, 0]),
+            ends: &[20, 40, 40],
+        };
+        let first = groups.edges(bounds, &taken, &rank, Pick::First).unwrap();
+        let last = groups.edges(bounds, &taken, &rank, Pick::Last).unwrap();
+        assert_eq!(first, vec![Some(2), Some(0), None]);
+        assert_eq!(last, vec![Some(1), Some(4), None]);
+        // A row the filter drops is never an edge.
+        let taken = [false, true, true, true, false];
+        let first = groups.edges(bounds, &taken, &rank, Pick::First).unwrap();
+        let last = groups.edges(bounds, &taken, &rank, Pick::Last).unwrap();
+        assert_eq!(first, vec![Some(2), Some(2), None]);
+        assert_eq!(last, vec![Some(1), Some(3), None]);
+    }
+
+    /// `MIN` and `MAX` of a value that is not a number take the row whose
+    /// value is least and greatest, whatever its time.
+    #[test]
+    fn min_and_max_pick_by_value_not_by_time() {
+        let times = [10, 20, 20, 30, 40];
+        let groups =
+            Groups::new(&times, &[0; 5], &[vec![0]], &[Some(0), Some(0), None], 1).unwrap();
+        // Row 3 holds the least value, row 0 the greatest.
+        let rank = [4, 2, 1, 0, 3];
+        let taken = [true; 5];
+        let bounds = Bounds {
+            starts: Some(&[10, 0, 0]),
+            ends: &[20, 40, 40],
+        };
+        let min = groups.edges(bounds, &taken, &rank, Pick::Min).unwrap();
+        let max = groups.edges(bounds, &taken, &rank, Pick::Max).unwrap();
+        assert_eq!(min, vec![Some(2), Some(3), None]);
+        assert_eq!(max, vec![Some(1), Some(0), None]);
     }
 }

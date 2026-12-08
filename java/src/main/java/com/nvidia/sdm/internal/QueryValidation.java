@@ -19,19 +19,15 @@ import java.util.Objects;
 public final class QueryValidation {
   private QueryValidation() {}
 
-  /** The core's validation of {@code text} against {@code schema} for {@code profile}. */
-  public static Validation validate(String text, QuerySchema schema, Profile profile) {
-    return validate(text, Contract.querySchema(Objects.requireNonNull(schema, "schema")), profile);
-  }
-
   /**
    * The core's validation of {@code text} against {@code schema}, the contract's {@code
-   * QuerySchema} as JSON, for {@code profile}. A query the core refuses is answered, not thrown:
+   * HeldSchema} as JSON (the schema as the host holds it), for {@code profile}. A query the core refuses is answered, not thrown:
    * {@link Validation#accepted} is false and {@link Validation#reasons} says why. The query text
    * and the schema travel as attachments, so neither meets the control cap.
    */
   public static Validation validate(String text, Map<String, Object> schema, Profile profile) {
     Objects.requireNonNull(text, "text");
+    Objects.requireNonNull(schema, "schema");
     Objects.requireNonNull(profile, "profile");
     Map<String, Object> operation = new LinkedHashMap<>();
     operation.put("op", "validate_query");
@@ -63,7 +59,7 @@ public final class QueryValidation {
           validated.accepted(),
           diagnostics,
           given,
-          validated.accepted() && query != null ? query.text() : null);
+          validated.accepted() && query != null ? query.text() : null, query != null && query.compositeEntity());
     }
   }
 }

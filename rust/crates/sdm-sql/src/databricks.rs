@@ -97,6 +97,18 @@ const TMP: &str = "TMP";
 pub(crate) struct Databricks;
 
 impl SqlDialect for Databricks {
+    fn whole_div(&self, a: &str, b: &str) -> String {
+        format!("({a} DIV {b})")
+    }
+
+    fn plus_days(&self, date: &str, days: &str) -> String {
+        format!("date_add({date}, {days})")
+    }
+
+    fn month_days(&self, date: &str) -> String {
+        format!("day(last_day({date}))")
+    }
+
     fn name(&self) -> &'static str {
         NAME
     }
@@ -152,6 +164,9 @@ impl SqlDialect for Databricks {
             fallback_text_order: None,
             fallback: None,
             derived_relations: true,
+            grouped_relations: true,
+            derived_times: true,
+            join_paths: true,
             sample_rows: true,
             neighbor_lookback: true,
             // The reference carries on without keys its catalog fails to
@@ -312,6 +327,11 @@ impl SqlDialect for Databricks {
 
     fn seeds_relation(&self, name: &str) -> String {
         name.to_owned()
+    }
+
+    /// Databricks' `/` divides as a double; `div` as an integer.
+    fn exact_quotient(&self, dividend: &str, divisor: &str) -> String {
+        format!("({dividend}) div {divisor}")
     }
 
     /// One term of a neighbor order, its null order written only where it
@@ -663,7 +683,7 @@ fn describe(
             let (condition, params) = target.condition("tc");
             (
                 format!(
-                    "SELECT tc.constraint_type, tc.constraint_name,\n       kcu.column_name\nFROM {catalog}information_schema.table_constraints tc\nJOIN {catalog}information_schema.key_column_usage kcu\n  ON tc.constraint_catalog = kcu.constraint_catalog\n AND tc.constraint_schema = kcu.constraint_schema\n AND tc.constraint_name = kcu.constraint_name\n{condition}\n  AND tc.constraint_type IN ('PRIMARY KEY', 'UNIQUE')"
+                    "SELECT tc.constraint_type, tc.constraint_name,\n       kcu.column_name\nFROM {catalog}information_schema.table_constraints tc\nJOIN {catalog}information_schema.key_column_usage kcu\n  ON tc.constraint_catalog = kcu.constraint_catalog\n AND tc.constraint_schema = kcu.constraint_schema\n AND tc.constraint_name = kcu.constraint_name\n{condition}\n  AND tc.constraint_type IN ('PRIMARY KEY', 'UNIQUE')\nORDER BY tc.constraint_name, kcu.ordinal_position"
                 ),
                 params,
             )
@@ -675,7 +695,7 @@ fn describe(
             let condition = condition.replacen("WHERE ", "  AND ", 1);
             (
                 format!(
-                    "SELECT tc.constraint_name, kcu.column_name AS source_column,\n       ccu.table_catalog, ccu.table_schema,\n       ccu.table_name, ccu.column_name AS referenced_column\nFROM {catalog}information_schema.table_constraints tc\nJOIN {catalog}information_schema.referential_constraints rc\n  ON tc.constraint_catalog = rc.constraint_catalog\n AND tc.constraint_schema = rc.constraint_schema\n AND tc.constraint_name = rc.constraint_name\nJOIN {catalog}information_schema.key_column_usage kcu\n  ON tc.constraint_catalog = kcu.constraint_catalog\n AND tc.constraint_schema = kcu.constraint_schema\n AND tc.constraint_name = kcu.constraint_name\nJOIN {catalog}information_schema.constraint_column_usage ccu\n  ON rc.unique_constraint_catalog = ccu.constraint_catalog\n AND rc.unique_constraint_schema = ccu.constraint_schema\n AND rc.unique_constraint_name = ccu.constraint_name\nWHERE tc.constraint_type = 'FOREIGN KEY'\n{condition}"
+                    "SELECT tc.constraint_name, kcu.column_name AS source_column,\n       rk.table_catalog, rk.table_schema,\n       rk.table_name, rk.column_name AS referenced_column\nFROM {catalog}information_schema.table_constraints tc\nJOIN {catalog}information_schema.referential_constraints rc\n  ON tc.constraint_catalog = rc.constraint_catalog\n AND tc.constraint_schema = rc.constraint_schema\n AND tc.constraint_name = rc.constraint_name\nJOIN {catalog}information_schema.key_column_usage kcu\n  ON tc.constraint_catalog = kcu.constraint_catalog\n AND tc.constraint_schema = kcu.constraint_schema\n AND tc.constraint_name = kcu.constraint_name\nJOIN {catalog}information_schema.key_column_usage rk\n  ON rc.unique_constraint_catalog = rk.constraint_catalog\n AND rc.unique_constraint_schema = rk.constraint_schema\n AND rc.unique_constraint_name = rk.constraint_name\n AND rk.ordinal_position = kcu.position_in_unique_constraint\nWHERE tc.constraint_type = 'FOREIGN KEY'\n{condition}\nORDER BY tc.constraint_name, kcu.ordinal_position"
                 ),
                 params,
             )
@@ -695,13 +715,9 @@ fn describe(
 /// bound of the window names, as text, under the seed column's own name,
 /// so the shared join reads them as it reads any dialect's seeds.
 fn seed_cte(d: &Databricks, read: &SeedRead<'_>) -> Result<String, CoreError> {
-    let [_] = read.key else {
-        return Err(not_taken(
-            read.request,
-            "key",
-            "a key of several columns is read as the reference reads none",
-        ));
-    };
+    if read.key.len() > 1 {
+        return several_seeds_cte(d, read);
+    }
     let Some(key) = read.seeds.columns.iter().find(|c| c.name == SEED_KEY) else {
         return Err(refused(
             read.request,
@@ -781,6 +797,110 @@ fn seed_cte(d: &Databricks, read: &SeedRead<'_>) -> Result<String, CoreError> {
     Ok(format!(
         "WITH {TMP} AS (\n  SELECT {selects}\n  FROM posexplode(from_json(?, '{schema}'))\n)\n"
     ))
+}
+
+/// The unpacked key set of a key of several columns
+/// (`composite-keys.md`, point 5): each seed a JSON object, each part read
+/// by its own exact type ([`key_text::PartBinding`]) under its seed
+/// column's name (`key_1`, ...), and each seed time a bound as for a key
+/// of one column.
+fn several_seeds_cte(d: &Databricks, read: &SeedRead<'_>) -> Result<String, CoreError> {
+    let parts = sdm_contract::data::seed_key_columns(read.key.len());
+    let mut bound = Vec::new();
+    for part in &parts {
+        let Some(column) = read.seeds.columns.iter().find(|c| &c.name == part) else {
+            return Err(refused(
+                read.request,
+                "seeds",
+                "the seeds lack a key column",
+            ));
+        };
+        bound.push((
+            part.as_str(),
+            key_text::part_binding_of(&column.column_type),
+        ));
+    }
+    let times: Vec<&str> = read
+        .seeds
+        .columns
+        .iter()
+        .filter(|c| !parts.contains(&c.name) && c.name != SEED_BATCH)
+        .map(|c| c.name.as_str())
+        .collect();
+    for time in &times {
+        let named = read.window.is_some_and(|w| {
+            [&w.lower, &w.upper]
+                .into_iter()
+                .flatten()
+                .any(|b| b.seed_column == *time)
+        });
+        if !named {
+            return Err(not_taken(
+                read.request,
+                "seeds",
+                "a seed column past the key, the batch and the window's bounds",
+            ));
+        }
+    }
+    let named = key_text::fields(
+        parts
+            .iter()
+            .map(String::as_str)
+            .chain(times.iter().copied()),
+        read.request,
+    );
+    let mut fields = Vec::new();
+    let mut selects = vec![batch_select(read.offset)];
+    for (column, field) in &named {
+        let (kind, value) = match bound.iter().find(|(part, _)| part == column) {
+            Some((_, binding)) => part_select(*binding, field),
+            None => (
+                "string",
+                match read
+                    .window
+                    .and_then(|w| w.source_type.as_deref())
+                    .map(|t| t.trim().to_uppercase())
+                {
+                    Some(kind) if kind.starts_with("TIMESTAMP_NTZ") || kind == "DATE" => {
+                        format!("CAST(col.{field} AS TIMESTAMP_NTZ)")
+                    }
+                    Some(kind) if kind.starts_with("TIMESTAMP") => {
+                        format!("CAST(CONCAT(col.{field}, 'Z') AS TIMESTAMP)")
+                    }
+                    _ => format!("col.{field}"),
+                },
+            ),
+        };
+        fields.push(format!("{field}:{kind}"));
+        selects.push(format!("{value} AS {}", d.identifier(column)));
+    }
+    Ok(format!(
+        "WITH {TMP} AS (\n  SELECT {}\n  FROM posexplode(from_json(?, 'array<struct<{}>>'))\n)\n",
+        selects.join(", "),
+        fields.join(",")
+    ))
+}
+
+/// The JSON type a key part of `binding` is read from, and the expression
+/// reading it from field `field` as its own type.
+fn part_select(binding: key_text::PartBinding, field: &str) -> (&'static str, String) {
+    use key_text::PartBinding as B;
+    match binding {
+        B::Integer => ("bigint", format!("col.{field}")),
+        B::Double => ("double", format!("col.{field}")),
+        B::Text => ("string", format!("col.{field}")),
+        B::Decimal { precision, scale } => (
+            "string",
+            format!("CAST(col.{field} AS DECIMAL({precision}, {scale}))"),
+        ),
+        B::Date => ("string", format!("CAST(col.{field} AS DATE)")),
+        B::Timestamp { zoned: true } => (
+            "string",
+            format!("CAST(CONCAT(col.{field}, 'Z') AS TIMESTAMP)"),
+        ),
+        B::Timestamp { zoned: false } => ("string", format!("CAST(col.{field} AS TIMESTAMP_NTZ)")),
+        B::Bool => ("string", format!("CAST(col.{field} AS BOOLEAN)")),
+    }
 }
 
 /// The unpacked key set's batch, its position in the JSON array moved by
@@ -874,9 +994,9 @@ pub(crate) fn read(
         }
         DescribePart::Columns => read_columns(request, batches),
         DescribePart::Keys => {
-            // Single-column keys only, each constraint by its name, as the
-            // reference keeps them (no composite support): a primary key a
-            // primary and unique key, a unique one unique.
+            // Each constraint by its name, its columns in their order
+            // (`composite-keys.md`): a primary key a primary and unique
+            // key, a unique one unique.
             let mut constraints: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
             for batch in batches {
                 let kinds = text_at(batch, 0)?;
@@ -892,7 +1012,6 @@ pub(crate) fn read(
             Ok(CatalogAnswer::Keys(
                 constraints
                     .into_values()
-                    .filter(|(_, columns)| columns.len() == 1)
                     .map(|(kind, columns)| CatalogKey {
                         kind: match kind.trim().to_uppercase().as_str() {
                             "PRIMARY KEY" => KeyKind::Primary,
@@ -906,7 +1025,9 @@ pub(crate) fn read(
             ))
         }
         DescribePart::ForeignKeys => {
-            // Single-column foreign keys only, one row per constraint, the
+            // One foreign key per constraint, its column pairs in order,
+            // each foreign key column paired with the referenced key's
+            // column at its place (`position_in_unique_constraint`), the
             // table referred to named `catalog.schema.table`.
             let mut keys: Vec<(String, Vec<CatalogForeignKey>)> = Vec::new();
             for batch in batches {
@@ -937,12 +1058,15 @@ pub(crate) fn read(
             }
             Ok(CatalogAnswer::ForeignKeys(
                 keys.into_iter()
-                    .filter(|(_, rows)| rows.len() == 1)
                     .zip(0_i64..)
-                    .map(|((_, mut rows), key)| {
-                        let mut row = rows.remove(0);
-                        row.key = key;
-                        row
+                    .map(|((_, rows), key)| CatalogForeignKey {
+                        key,
+                        referenced_table: rows[0].referenced_table.clone(),
+                        columns: rows.iter().flat_map(|r| r.columns.clone()).collect(),
+                        referenced_columns: rows
+                            .iter()
+                            .flat_map(|r| r.referenced_columns.clone())
+                            .collect(),
                     })
                     .collect(),
             ))

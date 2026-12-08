@@ -56,40 +56,53 @@ public final class RelationalMaterializer implements AutoCloseable {
   SanitizationReport sanitization() { return sanitizationReport; }
 
   synchronized Request materialize(PredictiveQuery query, MaterializeOptions options) {
+    try (Host.Finished finished = gather(query, options, null, null)) {
+      Results.Gathered gathered = (Results.Gathered) Results.expect(finished.result(), "materialize");
+      @SuppressWarnings("unchecked") Map<String, Object> state = (Map<String, Object>) finished.result().get("state");
+      MaterializedRequest retained = new MaterializedRequest(state, finished);
+      return new Request(schema, retained, query.text(), gathered.query(),
+          PredictiveQuery.inferenceAsked(options.options().get("inference_config"))).withSanitizationReport(sanitizationReport)
+          .withQueryOptions(query)
+          .withContextReport(ContextReport.reported(finished.result().get("context")));
+    }
+  }
+
+  synchronized Host.Finished gather(PredictiveQuery query, MaterializeOptions options,
+      Map<String, Object> scoring, Host.Model model) {
     if (closed) throw new StructuredDataException("this materializer was closed", "INVALID_CONFIGURATION", Map.of(), null);
     if (options.model() != null && !SdmClient.KUMO_RELATIONAL.equals(options.model()))
       throw new StructuredDataException("a Relational materializer needs kumo-relational", "INVALID_REQUEST", Map.of(), null);
     if (options.indices() == null) throw new StructuredDataException(
         "materialize() needs indices naming the rows to score", "INVALID_REQUEST", Map.of(), null);
     Map<String, Object> input = new LinkedHashMap<>();
-    input.put("query", query.text());
+    input.put("query", query.question());
     input.put("candidates", PredictiveQuery.candidates(options.candidates()));
     input.put("anchor_time", options.anchorTime() == MaterializeOptions.EACH_ENTITY ? null : PredictiveQuery.timestamp(options.anchorTime()));
     input.put("anchor_entity", options.anchorTime() == MaterializeOptions.EACH_ENTITY);
     input.put("seed", PredictiveQuery.seed(options.options().get("random_seed")));
     input.put("unseeded", options.options().containsKey("random_seed") && options.options().get("random_seed") == null);
     input.put("options", List.of());
-    Map<String, Object> op = Map.of("op", "materialize_frames", "graph", 1, "input", 2, "indices", 3, "values", 4);
+    Map<String, Object> op = new LinkedHashMap<>(Map.of("op", "materialize_frames", "graph", 1, "input", 2, "indices", 3, "values", 4));
     Map<Integer, Object> attached = new LinkedHashMap<>();
     attached.put(1, graph());
+    if (scoring != null) input.put("candidate_prediction", scoring);
     attached.put(2, Host.attachment(input));
     attached.put(3, Indices.column(options.indices(), ArrowData.allocator()));
     attached.put(4, Host.optionAttachment(PredictiveQuery.values(options)));
-    try (Host.Finished finished = Host.run(op, attached)) {
-      Results.Gathered gathered = (Results.Gathered) Results.expect(finished.result(), "materialize");
-      @SuppressWarnings("unchecked") Map<String, Object> state = (Map<String, Object>) finished.result().get("state");
-      MaterializedRequest retained = new MaterializedRequest(state, finished);
-      return new Request(schema, retained, query.text(), gathered.query(),
-          PredictiveQuery.inferenceAsked(options.options().get("inference_config"))).withSanitizationReport(sanitizationReport)
-          .withContextReport(ContextReport.reported(finished.result().get("context")));
+    if (options.contextIndices() != null) {
+      op.put("context_indices", 5);
+      attached.put(5, Indices.column(options.contextIndices(), ArrowData.allocator()));
     }
+    Map<String, java.util.function.Function<Map<String, Object>, Object>> held = new LinkedHashMap<>();
+    PredictiveQuery.candidateValues(held, options.candidates());
+    return Host.run(op, attached, new Host.Call(null, model, held));
   }
 
   synchronized org.apache.arrow.vector.table.Table labels(PredictiveQuery query, LabelsOptions options) {
     if (closed) throw new StructuredDataException("this materializer was closed", "INVALID_CONFIGURATION", Map.of(), null);
     try (Host.Finished finished = Host.run(
         Map.of("op", "labels_frames", "graph", 1, "input", 2),
-        Map.of(1, graph(), 2, Host.attachment(options.input(query.text()))))) {
+        Map.of(1, graph(), 2, Host.attachment(options.input(query.question()))))) {
       return PredictiveQuery.labelTable(finished);
     }
   }

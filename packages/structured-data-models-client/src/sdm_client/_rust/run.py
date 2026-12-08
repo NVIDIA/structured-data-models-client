@@ -255,11 +255,22 @@ def run(
         errors.raise_from_core(refused.control, refused.attachments)
     try:
         return _steps(
-            core, handle, provider, model, quiet, given, kept, model_endpoints
+            core,
+            handle,
+            provider,
+            model,
+            quiet,
+            given,
+            kept,
+            model_endpoints,
         )
     finally:
-        if state is not None:
-            _keep(core, handle, state)
+        try:
+            if state is not None:
+                _keep(core, handle, state)
+        finally:
+            if isinstance(provider, host_providers.HostProvider):
+                provider.close()
 
 
 def _drops_the_state(refused: Any) -> bool:
@@ -604,5 +615,9 @@ def _warn(
     if taken is not None:
         control, sent = taken
         errors.warn_from_core(
-            control, sent, quiet=quiet, given=given, held=kept
+            control,
+            sent,
+            quiet=quiet,
+            given=given,
+            held=kept,
         )

@@ -5,6 +5,7 @@
 //! Admit one provider-computed column without re-inferring existing declarations.
 use crate::run::{Asker, Attachment, Attachments, Run, internal};
 use sdm_contract::data::{DataRequest, RelationColumn};
+use sdm_contract::names;
 use sdm_contract::ops::{
     DescribedColumn, DescribedSource, HeldSchema, NamedTable, OperationResult,
 };
@@ -23,7 +24,9 @@ pub(crate) fn start(
 ) -> Result<Run, CoreError> {
     let held: HeldSchema = crate::attached::take_json(&mut attachments, request.schema)?;
     let call: SqlColumnCall = crate::attached::take_json(&mut attachments, request.input)?;
-    let data = root.data_access(&request.provider)?;
+    let data = root
+        .data_access(&request.provider)?
+        .reading_text_by(crate::describe::text_reader(&facts)?);
     Ok(Run::with_data(data, move |asker| async move {
         run(asker, held, call, facts).await
     }))
@@ -40,9 +43,7 @@ async fn run(
             "the column name and SQL expression must be nonempty",
         ));
     }
-    if call.name.starts_with(sdm_engine::graph::RESERVED_PREFIX)
-        || sdm_request::payload::RESERVED.contains(&call.name.as_str())
-    {
+    if names::is_reserved(&call.name) || names::WIRE_RESERVED.contains(&call.name.as_str()) {
         return Err(invalid(
             "the calculated column name is reserved by the engine",
         ));
@@ -155,6 +156,7 @@ async fn run(
         received: column.received.clone(),
         dtype: column.dtype,
         stype: column.stype,
+        timestamp_format: None,
         stype_before_key: None,
         nullable: column.nullable,
         unique: false,
@@ -204,8 +206,8 @@ pub(crate) fn project(
     for column in calculated {
         if column.name.is_empty()
             || column.expression.trim().is_empty()
-            || column.name.starts_with(sdm_engine::graph::RESERVED_PREFIX)
-            || sdm_request::payload::RESERVED.contains(&column.name.as_str())
+            || names::is_reserved(&column.name)
+            || names::WIRE_RESERVED.contains(&column.name.as_str())
             || relation.columns.iter().any(|c| c.name == column.name)
         {
             return Err(invalid(
