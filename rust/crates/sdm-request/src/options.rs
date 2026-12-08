@@ -706,14 +706,6 @@ impl Hops {
         (hops, dropped)
     }
 
-    /// A reachable warehouse bound that uses the table's row rate.
-    pub fn needs_lookback_rate(&self) -> bool {
-        self.listed
-            .iter()
-            .take_while(|hop| !matches!(hop, Hop::Stop))
-            .any(|hop| matches!(hop, Hop::Negative(_) | Hop::Expression(_)))
-    }
-
     /// Each listed hop's size as the caller wrote it, for a message.
     pub fn sizes(&self) -> Vec<String> {
         (0..self.len())

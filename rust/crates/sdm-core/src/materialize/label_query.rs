@@ -207,14 +207,6 @@ pub(crate) async fn extract(
         .query
         .as_ref()
         .ok_or_else(|| unresolved(&inputs.query.text, &validation.diagnostics))?;
-    if let Some(notice) = crate::undated_filter::notice(
-        validated,
-        &schema,
-        &inputs.query,
-        validation.text.as_deref().unwrap_or(&inputs.query.text),
-    ) {
-        asker.warn(notice);
-    }
     if validation.ranking.is_some() {
         return Err(not_yet("ranking_labels"));
     }

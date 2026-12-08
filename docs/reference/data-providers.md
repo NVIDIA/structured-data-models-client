@@ -294,7 +294,7 @@ Each default is a plain source of tables, so a source declares only what differs
 | `index_advice` | `indexAdvice` | Which indexes serve the sampler's reads, for its warning of missing ones |
 | `sample_by_row_count` | `sampleByRowCount` | Size a sample by the table's rows, which the client counts first |
 | `sample_by_key_type` | `sampleByKeyType` | Order a seeded sample by the key's data type, which the client names |
-| `neighbor_lookback` | `neighborLookback` | Apply warehouse date-bound arithmetic to legacy negative or expression limits. For nonnegative integer limits, all history through the seed's anchor is eligible. |
+| `neighbor_lookback` | `neighborLookback` | Look back from each seed only as far as the table's rate of rows says |
 | `keys_optional` | `keysOptional` | Read a failed read of declared keys as no declared keys |
 | `key_enforcement` | `keyEnforcement` | The catalog answers which tables enforce their keys |
 | `compares_stored_times` | `comparesStoredTimes` | Compare a window's bounds with the stored text of its column |

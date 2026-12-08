@@ -118,14 +118,12 @@ def _core_answer(vector_id: str) -> dict[str, Any]:
         }
         assert answer['schema']['tables']
         assert answer['payloads']
-        # Every root is clock-free. Static targets also warn about scored
-        # answers; temporal targets also warn about unknown answer coverage.
+        # Static targets warn about scored answers, temporal targets about coverage.
         assert answer['sdm_warnings'] == {
             'from_source': 0,
-            'materialize': 2,
+            'materialize': 1,
         }
         codes = {
-            'HISTORICAL_AVAILABILITY_UNKNOWN': 1,
             'CONTEXT_ANSWERS'
             if vector['role'] == 'target'
             else 'DATA_COVERAGE_UNKNOWN': 1,
@@ -133,11 +131,6 @@ def _core_answer(vector_id: str) -> dict[str, Any]:
         if vector['database'] != 'postgres':
             codes['MISSING_INDICES'] = 1
         assert Counter(w['code'] for w in boundary.capture.warnings) == codes
-        assert [
-            [table['v'] for table in warning['fields']['tables']]
-            for warning in boundary.capture.warnings
-            if warning['code'] == 'HISTORICAL_AVAILABILITY_UNKNOWN'
-        ] == [['users']]
     return answer
 
 

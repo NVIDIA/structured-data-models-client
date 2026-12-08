@@ -880,62 +880,6 @@ def labelled(case: Any, found: Answer, anchor: pd.Timestamp) -> dict[Any, Any]:
     return out
 
 
-def historical_entities(
-    case: Any, found: Answer, anchor: pd.Timestamp
-) -> set[Any]:
-    """Entity rows whose nearest configured parent clocks exist by `anchor`.
-
-    This is input availability, independent of the future rows used by `label`.
-    The generated corpus configures only `facts` (including its linked clock).
-    Value entities have no physical entity row and retain their existing rules.
-    """
-    grown = case.grown
-    table, column = grown.entity.split('.')
-    if grown.keys.get(table) != column:
-        return set(found.entities)
-    paths: list[Route] = []
-    links = links_of(grown)
-
-    def visit(at: str, path: Route, seen: frozenset[str]) -> None:
-        if at in seen:
-            return
-        if at in grown.times:
-            assert at == 'facts', (
-                'extend the oracle for another configured clock'
-            )
-            paths.append(path)
-            return
-        for link in links:
-            if link.child == at:
-                visit(link.parent, (*path, Step(link, True)), seen | {at})
-
-    visit(table, (), frozenset())
-    rows = grown.tables[table]
-    kept_rows = set(rows.index)
-    when = times(case)
-    for path in paths:
-        pairs = walk(grown.tables, path, table)
-        eligible = {
-            int(row)
-            for row, clock in zip(pairs['row'], pairs['at'], strict=True)
-            if pd.notna(when.loc[clock]) and when.loc[clock] <= anchor
-        }
-        kept_rows &= eligible
-    return {_plain(rows.loc[row, column]) for row in kept_rows}
-
-
-def context_labelled(
-    case: Any, found: Answer, anchor: pd.Timestamp
-) -> dict[Any, Any]:
-    """Labels whose entity rows may also be used as historical model inputs."""
-    available = historical_entities(case, found, anchor)
-    return {
-        entity: value
-        for entity, value in labelled(case, found, anchor).items()
-        if entity in available
-    }
-
-
 def no_context(case: Any, found: Answer, latest: pd.Timestamp) -> bool:
     """Whether no entity has a label at any anchor the client draws
     context at: `latest`, the context anchor, and for a window each
@@ -947,11 +891,11 @@ def no_context(case: Any, found: Answer, latest: pd.Timestamp) -> bool:
         return True
     question = case.question
     if not question.windowed:
-        return not context_labelled(case, found, latest)
+        return not labelled(case, found, latest)
     step = pd.Timedelta(days=question.end - question.start)
     anchor = latest
     while True:
-        if context_labelled(case, found, anchor):
+        if labelled(case, found, anchor):
             return False
         anchor -= step
         if anchor < first:

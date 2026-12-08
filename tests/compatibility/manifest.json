@@ -5107,14 +5107,13 @@
           "packages/structured-data-models-client/tests/test_frame_materialize_core.py::test_link_prediction_frame_materialization",
           "packages/structured-data-models-client/tests/test_frame_materialize_core.py::test_composite_neighbor_identity_is_materialized",
           "packages/structured-data-models-client/tests/test_complete_context_windows.py",
-          "packages/structured-data-models-client/tests/test_undated_filter_notice.py",
           "packages/structured-data-models-client/tests/test_related_value_lookups.py",
           "packages/structured-data-models-client/tests/test_nullable_integer_ids.py",
           "packages/structured-data-models-client/tests/test_nested_count_filters.py",
           "packages/structured-data-models-client/tests/test_chain_aggregation_integrity.py",
           "packages/structured-data-models-client/tests/test_an_unbounded_past_window_filters_the_entities.py",
-          "packages/structured-data-models-client/tests/test_parent_time_availability.py",
-          "packages/structured-data-models-client/tests/test_exact_label_sums.py::test_filtered_sums_discard_extra_source_rows_before_adding"
+          "packages/structured-data-models-client/tests/test_exact_label_sums.py::test_filtered_sums_discard_extra_source_rows_before_adding",
+          "packages/structured-data-models-client/tests/test_undated_model_inputs.py"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/RelationalTest.java#candidateNumbersKeepTheirExactValuesAcrossTheBoundary",
@@ -5131,9 +5130,7 @@
           "java/src/test/java/com/nvidia/sdm/RelationalTest.java#laterSessionFailureRetainsAlreadyAnsweredRows",
           "java/src/test/java/com/nvidia/sdm/RelationalTest.java#failedDeleteCanRetryAndClientCloseAttemptsEverySession",
           "java/src/test/java/com/nvidia/sdm/CompleteContextWindowsTest.java",
-          "java/src/test/java/com/nvidia/sdm/UndatedFilterNoticeTest.java",
-          "java/src/test/java/com/nvidia/sdm/RelatedValueLookupsTest.java",
-          "java/src/test/java/com/nvidia/sdm/ParentTimeAvailabilityTest.java"
+          "java/src/test/java/com/nvidia/sdm/RelatedValueLookupsTest.java"
         ]
       },
       "ownership": {
@@ -5141,8 +5138,6 @@
           "rust/crates/sdm-core/src/materialize.rs",
           "rust/crates/sdm-core/src/materialize/lookups.rs",
           "rust/crates/sdm-core/src/subgraph.rs",
-          "rust/crates/sdm-core/src/subgraph/availability.rs",
-          "rust/crates/sdm-engine/src/availability.rs",
           "rust/crates/sdm-engine/src/frames.rs"
         ],
         "operations": [
@@ -12730,7 +12725,7 @@
     {
       "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
       "record": "api_contracts/relational-materialization",
-      "reason": "Adds confirmed recording intervals through existing generic materialize options and one suppressible undated-filter notice per query configuration. Tests cover exact historical labels and input cutoffs, calendar steps, explicit-date validation, notice lifetime and representative non-SQL Sources in Python and Java. Validate unique current keys for scalar related-value lookups, preserve missing matches and hidden answers, and protect nullable integer identity without extra conversion reads across SQL and representative custom Sources. Execute correlated COUNT-inside-COUNT entity filters with each example cutoff, coverage checks and bounded recursive reads. Verify chain totals and unbounded filters across SQL and representative custom Sources. Require every nearest parent clock before sampling undated model inputs, preserve sampling order and outcome windows, and explain unavailable historical timing. Cover source and frame sampling, excluded clocks, missing parents and multiple example cutoffs. The offline API gate selects the filtered-sum journey across local SQL and custom Sources. The full numerical matrix remains in the maintained suite, including optional warehouse runs and the documented SQLite decimal exception."
+      "reason": "Adds confirmed recording intervals through existing generic materialize options. Tests cover exact historical labels and input cutoffs, calendar steps, explicit-date validation and representative non-SQL Sources in Python and Java. Validate unique current keys for scalar related-value lookups, preserve missing matches and hidden answers, and protect nullable integer identity without extra conversion reads across SQL and representative custom Sources. Execute correlated COUNT-inside-COUNT entity filters with each example cutoff, coverage checks and bounded recursive reads. Verify chain totals and unbounded filters across SQL and representative custom Sources. The offline API gate selects the filtered-sum journey across local SQL and custom Sources. The full numerical matrix remains in the maintained suite, including optional warehouse runs and the documented SQLite decimal exception. The unreleased undated-filter notice and inferred parent-availability feature are deferred and their dedicated tests and ownership entries are removed. A compact baseline test checks that undated model rows do not infer parent clocks while directly dated parent rows still respect cutoffs."
     },
     {
       "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",

@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/97",
+  "$id": "sdm-contract/98",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -15664,7 +15664,7 @@
           "type": "boolean"
         },
         "neighbor_lookback": {
-          "description": "The provider uses warehouse date-bound arithmetic for legacy negative\nand expression neighbor limits (contract v28). Nonnegative integer\nlimits keep all history through each seed's anchor eligible, including\nrows before a table-wide rate estimate. Left out, `false`.",
+          "description": "The provider's neighbor reads by a foreign key over a table with a\ntime column look back no further than the reference's warehouse\nsamplers do (`_by_fkey`): from each seed's anchor back by five\ntimes the rows asked over the table's rate of rows per referenced\nrow and second, at most five years, the seconds rounded up. The\ncore counts the table's and the referenced table's rows, reads the\ntable's time bounds, and bounds each such read from below by that\nlook-back, exclusive (contract v28). Left out, `false`: no lower\nbound.",
           "type": "boolean"
         },
         "keys_optional": {
@@ -17300,12 +17300,8 @@
         "tables_unreached_several",
         "columns_unread_several",
         "filter_chose_examples",
-        "undated_filter_values",
         "data_coverage_invalid",
         "data_coverage_unknown",
-        "historical_availability_unknown",
-        "historical_entity_unavailable",
-        "historical_neighbor_expression",
         "context_coverage_adjusted",
         "context_coverage_shortage",
         "context_coverage_incomplete",

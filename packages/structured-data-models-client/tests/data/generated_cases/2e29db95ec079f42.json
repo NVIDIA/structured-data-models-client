@@ -3,89 +3,43 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
-  "code": "INVALID_REQUEST",
-  "one_of": [],
-  "refusal": "historical-entity",
-  "says": [
-   "historical model inputs",
-   "parent availability clock",
-   "Choose available indices and context_indices",
-   "entity identities are not silently dropped"
-  ]
- },
- "ground_truth": {
-  "2024-03-01": [
-   [
-    {
-     "type": "str",
-     "value": "returns11"
-    },
-    {
-     "type": "str",
-     "value": "Paris"
-    }
-   ],
-   [
-    {
-     "type": "str",
-     "value": "returns12"
-    },
-    {
-     "type": "str",
-     "value": "Paris"
-    }
-   ],
-   [
-    {
-     "type": "str",
-     "value": "returns2"
-    },
-    {
-     "type": "str",
-     "value": "paris"
-    }
-   ],
-   [
-    {
-     "type": "str",
-     "value": "returns3"
-    },
-    {
-     "type": "str",
-     "value": "Paris"
-    }
-   ],
-   [
-    {
-     "type": "str",
-     "value": "returns5"
-    },
-    {
-     "type": "str",
-     "value": "Paris"
-    }
-   ],
-   [
-    {
-     "type": "str",
-     "value": "returns7"
-    },
-    {
-     "type": "str",
-     "value": "Paris"
-    }
-   ],
-   [
-    {
-     "type": "str",
-     "value": "returns8"
-    },
-    {
-     "type": "str",
-     "value": "Lyon"
-    }
-   ]
-  ]
+  "labels": [
+   {
+    "2024-03-01": [
+     [
+      {
+       "type": "str",
+       "value": "returns12"
+      },
+      {
+       "type": "str",
+       "value": "Paris"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "returns2"
+      },
+      {
+       "type": "str",
+       "value": "paris"
+      }
+     ],
+     [
+      {
+       "type": "str",
+       "value": "returns8"
+      },
+      {
+       "type": "str",
+       "value": "Lyon"
+      }
+     ]
+    ]
+   }
+  ],
+  "task": "multiclass_classification"
  },
  "indices": [
   {

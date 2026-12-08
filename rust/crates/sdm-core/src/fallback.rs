@@ -39,7 +39,7 @@
 //! request's seed (RS-1, `numpy.random.default_rng(seed)`), the first `n`
 //! kept, so it is the same rows on every provider holding the same data.
 //! Times are read as UTC instants at microseconds: a zone-less timestamp as
-//! it is, one held in a zone as its UTC instant (`zoned-times.md`), a finer
+//! it is, one held in a zone as its UTC instant, a finer
 //! unit truncated toward zero, a date at its midnight.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1878,7 +1878,7 @@ fn seed_column(seeds: &RecordBatch, name: &str) -> Result<ArrayRef, CoreError> {
 
 /// `array`'s values in microseconds: a timestamp of any unit (a finer one
 /// truncated toward zero), one held in a zone read as its UTC instant, as
-/// frames and the built-in sources read it (`zoned-times.md`), or a date at
+/// frames and the built-in sources read it, or a date at
 /// its midnight; any other type is not read, by name.
 fn wall_us(
     request: &DataRequest,

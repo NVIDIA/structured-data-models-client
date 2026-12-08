@@ -121,9 +121,6 @@ confirmed coverage, calendar month steps use the actual month lengths,
 including leap years. Unknown coverage keeps the previous sampling schedule.
 Neither mode changes the windows specified by the query.
 
-See [undated filters](undated-filters.md) for the separate notice about
-filtering historical examples with today's related-table values.
-
 ## The core's text formats
 
 ### Accepted shapes

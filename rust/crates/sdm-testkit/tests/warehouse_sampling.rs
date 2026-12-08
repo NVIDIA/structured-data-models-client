@@ -11,13 +11,13 @@
 //!   entity sample, which names its table's rows (`num_rows_dict`, the
 //!   `TABLESAMPLE` percentage's denominator);
 //! - each neighbor read by a foreign key over a table with a time column
-//!   bounded above by the anchor without excluding older eligible neighbors
-//!   of sparse entities;
+//!   bounded below by a `start` seed column, exclusive, beside the anchor
+//!   (`_by_fkey`'s look-back window);
 //! - a provider declaring neither is asked no row count and no look-back.
 
 use std::path::PathBuf;
 
-use sdm_contract::data::DataRequest;
+use sdm_contract::data::{DataRequest, SeedBound};
 use sdm_host::default_root;
 use sdm_testkit::bases;
 use sdm_testkit::case;
@@ -93,7 +93,7 @@ fn a_warehouse_sized_provider_is_asked_each_table_s_rows_then_a_sample_naming_th
 }
 
 #[test]
-fn a_warehouse_sized_provider_preserves_older_eligible_neighbors() {
+fn a_warehouse_sized_provider_s_neighbor_reads_by_a_foreign_key_look_back() {
     let (case, memory) = memory(true);
     host::run_memory_over(&case, &memory, &default_root()).unwrap();
     let windowed: Vec<DataRequest> = asked(&memory)
@@ -122,8 +122,14 @@ fn a_warehouse_sized_provider_preserves_older_eligible_neighbors() {
         else {
             unreachable!()
         };
-        assert!(window.lower.is_none());
-        assert!(!seeds.columns.iter().any(|c| c.name == "start"));
+        assert_eq!(
+            window.lower,
+            Some(SeedBound {
+                seed_column: "start".into(),
+                inclusive: false,
+            })
+        );
+        assert!(seeds.columns.iter().any(|c| c.name == "start"));
     }
 }
 

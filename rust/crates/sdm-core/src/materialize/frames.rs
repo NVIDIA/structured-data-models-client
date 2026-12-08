@@ -84,14 +84,6 @@ impl FrameGraph {
         }
         Ok(Lease(self.clone()))
     }
-    pub(super) fn inherited_availability(
-        &self,
-        table: &str,
-        keys: &ArrayRef,
-    ) -> Result<Option<Vec<Option<i64>>>, CoreError> {
-        self.0.snapshot.inherited_availability(table, keys)
-    }
-
     /// Every admitted row of `table`, every column.
     pub(super) fn admitted(&self, table: &str) -> Result<RecordBatch, CoreError> {
         self.0.snapshot.admitted(table)

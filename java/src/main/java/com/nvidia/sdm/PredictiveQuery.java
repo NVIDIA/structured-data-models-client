@@ -19,8 +19,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 
 /**
@@ -42,7 +40,6 @@ public final class PredictiveQuery {
   private final List<String> via;
 
   private final String windowOn;
-  private final Set<String> noticeState = ConcurrentHashMap.newKeySet();
 
   private PredictiveQuery(String text, List<String> via, String windowOn) {
     this.text = text;
@@ -144,7 +141,7 @@ public final class PredictiveQuery {
     Objects.requireNonNull(schema, "schema");
     Objects.requireNonNull(options, "options");
     if (!schema.data().isEmpty()) {
-      try (RelationalMaterializer materializer = new RelationalMaterializer(schema, noticeState)) {
+      try (RelationalMaterializer materializer = new RelationalMaterializer(schema)) {
         return materializer.labels(this, options);
       }
     }
@@ -152,7 +149,7 @@ public final class PredictiveQuery {
     try (Host.Finished finished = Host.run(
         Map.of("op", "labels_source", "provider", chosen.choice(), "schema", 1, "input", 2),
         Map.of(1, Host.attachment(schema.toHeld()), 2, Host.attachment(options.input(question()))),
-        new Host.Call(chosen.provider(), null, chosen.held(), noticeState))) {
+        new Host.Call(chosen.provider(), null, chosen.held()))) {
       return labelTable(finished);
     }
   }
@@ -236,7 +233,7 @@ public final class PredictiveQuery {
       relational = true;
     }
     if (!schema.data().isEmpty() && relational) {
-      try (RelationalMaterializer materializer = new RelationalMaterializer(schema, noticeState)) {
+      try (RelationalMaterializer materializer = new RelationalMaterializer(schema)) {
         return materialize(materializer, options);
       }
     }
@@ -298,7 +295,7 @@ public final class PredictiveQuery {
         new LinkedHashMap<>(chosen.held());
     held.put("query", fields -> text);
     try (Host.Finished finished =
-        Host.run(operation, attachments, new Host.Call(chosen.provider(), null, held, noticeState))) {
+        Host.run(operation, attachments, new Host.Call(chosen.provider(), null, held))) {
       Results.Gathered gathered =
           (Results.Gathered) Results.expect(finished.result(), "materialize");
       if (gathered.query() == null) {

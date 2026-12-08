@@ -239,63 +239,6 @@ def test_nested_windows_keep_the_example_cutoff(source, tmp_path):
                     )
 
 
-@pytest.mark.parametrize('source', SOURCES)
-def test_next_weeks_purchase_cannot_qualify_this_weeks_example(
-    source, tmp_path
-):
-    data, options = shop()
-    next_week = ANCHOR + pd.Timedelta(days=7)
-    data['Orders'] = pd.concat(
-        [
-            data['Orders'],
-            pd.DataFrame(
-                {
-                    'OrderKey': [17, 18, 19],
-                    'CustomerKey': [5, 6, 7],
-                    'Status': 'paid',
-                    'OrderDate': [next_week, ANCHOR, next_week],
-                }
-            ),
-        ],
-        ignore_index=True,
-    )
-    data['OrderItems'] = pd.concat(
-        [
-            data['OrderItems'],
-            pd.DataFrame(
-                {
-                    'ItemKey': [8, 9, 10],
-                    'OrderKey': [17, 18, 19],
-                    'ProductKey': 'X',
-                    'ItemDate': [next_week, next_week, ANCHOR],
-                }
-            ),
-        ],
-        ignore_index=True,
-    )
-    with described(source, data, options, tmp_path) as schema:
-        query = PredictiveQuery(QUERY, schema)
-        for at, expected in [
-            (ANCHOR, {1: 26.0, 2: 39.0}),
-            (next_week, {1: 26.0, 2: 39.0, 5: 78.0, 6: 91.0, 7: 104.0}),
-        ]:
-            labels = query.labels(100, anchor_time=at)
-            assert len(labels) == len(expected)
-            assert labels.set_index('ENTITY').TARGET.to_dict() == expected
-        request = query.materialize(
-            model=KumoRelational(),
-            indices=[5, 6, 7],
-            anchor_time=ANCHOR + pd.Timedelta(days=60),
-            context_anchor_time=ANCHOR,
-            num_context_samples=24,
-        )
-    context = request.context.instance_table
-    assert set(context.__kumo_entity_ref_0) == {1, 2}
-    assert set(pd.to_datetime(context.__kumo_anchor_time, utc=True)) == {
-        ANCHOR.tz_localize('UTC')
-    }
-
-
 @pytest.mark.parametrize('source', ['frames', 'partial'])
 def test_nested_count_requires_clocks_and_explicit_windows(source, tmp_path):
     data, options = shop()

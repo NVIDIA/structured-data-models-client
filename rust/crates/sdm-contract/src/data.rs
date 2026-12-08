@@ -1797,10 +1797,15 @@ pub struct ProviderCapabilities {
     /// contract v28). Left out, `false`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub sample_rows: bool,
-    /// The provider uses warehouse date-bound arithmetic for legacy negative
-    /// and expression neighbor limits (contract v28). Nonnegative integer
-    /// limits keep all history through each seed's anchor eligible, including
-    /// rows before a table-wide rate estimate. Left out, `false`.
+    /// The provider's neighbor reads by a foreign key over a table with a
+    /// time column look back no further than the reference's warehouse
+    /// samplers do (`_by_fkey`): from each seed's anchor back by five
+    /// times the rows asked over the table's rate of rows per referenced
+    /// row and second, at most five years, the seconds rounded up. The
+    /// core counts the table's and the referenced table's rows, reads the
+    /// table's time bounds, and bounds each such read from below by that
+    /// look-back, exclusive (contract v28). Left out, `false`: no lower
+    /// bound.
     #[serde(default, skip_serializing_if = "is_false")]
     pub neighbor_lookback: bool,
     /// The provider's catalog may fail to read a table's declared keys and

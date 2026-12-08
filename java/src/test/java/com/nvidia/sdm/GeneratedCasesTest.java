@@ -198,28 +198,6 @@ class GeneratedCasesTest {
         schema = schema.withRelationships(links);
         for (List<Object> stype : (List<List<Object>>) held.get("stypes"))
           schema = schema.withStype((String) stype.get(0), (String) stype.get(1), (String) stype.get(2));
-        if (held.get("ground_truth") instanceof Map<?, ?> groundTruth) {
-          // A root can be unavailable as historical model input while its future label is
-          // well defined. Check those labels before asserting materialization's refusal.
-          var query = PredictiveQuery.parse(((String) held.get("query")).replace(" RANK TOP 2", ""))
-              .via((List<String>) held.getOrDefault("via", List.of()));
-          for (var anchor : groundTruth.entrySet()) {
-            Map<String, Object> wanted = new TreeMap<>();
-            for (List<Object> pair : (List<List<Object>>) anchor.getValue())
-              wanted.put(key(pair.get(0)), pair.get(1));
-            Map<String, Object> actual = new TreeMap<>();
-            try (var labels = query.labels(schema, LabelsOptions.builder(1000)
-                    .anchorTime(LocalDate.parse((String) anchor.getKey())).build());
-                var entities = labels.getVectorCopy(0); var targets = labels.getVectorCopy(2)) {
-              for (int row = 0; row < labels.getRowCount(); row++)
-                assertNull(actual.put(key(plain(entities.getObject(row))), plain(targets.getObject(row))));
-            }
-            assertEquals(wanted.keySet(), actual.keySet(), "raw labels at " + anchor.getKey());
-            for (var label : wanted.entrySet())
-              assertTrue(same(label.getValue(), actual.get(label.getKey())),
-                  "raw label " + label.getKey() + " at " + anchor.getKey());
-          }
-        }
         var options = MaterializeOptions.builder()
             .model(SdmClient.KUMO_RELATIONAL)
             .indices(values((List<Object>) held.get("indices")))
@@ -447,11 +425,6 @@ class GeneratedCasesTest {
 
   /** Equal and of one type; floats at float32 with a tolerance, as {@code generated_oracle.same}. */
   static boolean same(Object want, Object got) {
-    if (want instanceof List<?> values) {
-      return got instanceof List<?> actual
-          && values.stream().map(GeneratedCasesTest::key).collect(java.util.stream.Collectors.toSet())
-              .equals(actual.stream().map(GeneratedCasesTest::key).collect(java.util.stream.Collectors.toSet()));
-    }
     var typed = (Map<String, Object>) want;
     if (typed.containsKey("one_of")) {
       for (Object each : (List<Object>) typed.get("one_of")) if (same(each, got)) return true;
@@ -475,13 +448,5 @@ class GeneratedCasesTest {
       default:
         return got instanceof String && value.equals(got);
     }
-  }
-
-  /** Arrow's scalars represented as the payload JSON assertions already compare them. */
-  private static Object plain(Object value) {
-    if (value instanceof org.apache.arrow.vector.util.Text text) return text.toString();
-    if (value instanceof Float || value instanceof Double) return new BigDecimal(value.toString());
-    if (value instanceof List<?> list) return list.stream().map(GeneratedCasesTest::plain).toList();
-    return value;
   }
 }

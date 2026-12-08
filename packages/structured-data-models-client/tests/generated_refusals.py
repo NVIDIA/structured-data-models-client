@@ -46,20 +46,6 @@ class Refusal:
 
 REGISTER: list[Refusal] = [
     Refusal(
-        reason='historical-entity',
-        sentence='historical_entity_unavailable',
-        why='An explicitly scored entity has no reachable parent clock at '
-        'its cutoff, so its historical model inputs cannot be established.',
-        remedy='Choose available indices and context_indices, or a later cutoff.',
-        says=(
-            'historical model inputs',
-            'parent availability clock',
-            'Choose available indices and context_indices',
-            'entity identities are not silently dropped',
-        ),
-        approved='2026-12-06',
-    ),
-    Refusal(
         reason='past',
         sentence='unresolved',
         why='A target window that ends at the prediction time reads rows '

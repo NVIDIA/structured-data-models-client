@@ -745,9 +745,7 @@ warning_codes! {
     TablesUnreached = "TABLES_UNREACHED",
     ColumnsUnread = "COLUMNS_UNREAD",
     FilterChoseExamples = "FILTER_CHOSE_EXAMPLES",
-    UndatedFilterValues = "UNDATED_FILTER_VALUES",
     DataCoverageUnknown = "DATA_COVERAGE_UNKNOWN",
-    HistoricalAvailabilityUnknown = "HISTORICAL_AVAILABILITY_UNKNOWN",
     ContextCoverageAdjusted = "CONTEXT_COVERAGE_ADJUSTED",
     ContextCoverageShortage = "CONTEXT_COVERAGE_SHORTAGE",
     ContextAnswers = "CONTEXT_ANSWERS",
@@ -1200,12 +1198,8 @@ sentences! {
     TablesUnreachedSeveral = "tables_unreached_several", W::TablesUnreached;
     ColumnsUnreadSeveral = "columns_unread_several", W::ColumnsUnread;
     FilterChoseExamples = "filter_chose_examples", W::FilterChoseExamples;
-    UndatedFilterValues = "undated_filter_values", W::UndatedFilterValues;
     DataCoverageInvalid = "data_coverage_invalid", E::InvalidRequest;
     DataCoverageUnknown = "data_coverage_unknown", W::DataCoverageUnknown;
-    HistoricalAvailabilityUnknown = "historical_availability_unknown", W::HistoricalAvailabilityUnknown;
-    HistoricalEntityUnavailable = "historical_entity_unavailable", E::InvalidRequest;
-    HistoricalNeighborExpression = "historical_neighbor_expression", E::UnsupportedRequest, rule "historical_neighbor_expression";
     ContextCoverageAdjusted = "context_coverage_adjusted", W::ContextCoverageAdjusted;
     ContextCoverageShortage = "context_coverage_shortage", W::ContextCoverageShortage;
     ContextCoverageIncomplete = "context_coverage_incomplete", E::InvalidRequest;

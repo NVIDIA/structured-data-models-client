@@ -307,12 +307,9 @@ def test_each_key_pair_preserves_exact_values_and_joins():
             [['orders', 'user_id', 'users', 'user_id']] if compatible else []
         ), key
         assert got['warnings'] == (
-            # Compatible keys reach materialization: index, coverage and
-            # clock-free users' historical-availability notices. Incompatible
-            # keys retain their sole LINK_CANNOT_JOIN notice before refusal.
-            ['UserWarning', 'SDMWarning', 'SDMWarning']
-            if compatible
-            else ['SDMWarning']
+            # Compatible keys warn about the index and unknown coverage.
+            # Incompatible keys warn about LINK_CANNOT_JOIN before refusal.
+            ['UserWarning', 'SDMWarning'] if compatible else ['SDMWarning']
         ), key
         if not compatible:
             assert got['outcome'] == {

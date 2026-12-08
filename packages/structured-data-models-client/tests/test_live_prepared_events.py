@@ -24,7 +24,7 @@ pytestmark = [
 
 @pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
 @pytest.mark.parametrize(
-    'scenario', ['saved-ids', 'country', 'shipment', 'item-prices']
+    'scenario', ['saved-ids', 'country', 'shipment', 'item-lists']
 )
 def test_prepared_events_return_predictions_for_the_requested_ids(
     source, scenario, tmp_path
@@ -74,7 +74,6 @@ def test_prepared_events_return_predictions_for_the_requested_ids(
         )
         expected = {customer: 4.0 for customer in range(24)}
     else:
-        data['Products']['Price'] = [10.0, 20.0, 30.0]
         orders = data.pop('Sales').rename(columns={'SaleKey': 'OrderKey'})
         orders['ProductKeys'] = [
             [product, None, product] for product in orders.pop('ProductKey')
@@ -84,9 +83,7 @@ def test_prepared_events_return_predictions_for_the_requested_ids(
         )
         data['Orders'] = orders.drop(columns='ProductKeys')
         data['ItemLists'] = snapshots
-        data['Items'] = prepare['attach_purchase_prices'](
-            items, data['Products']
-        )
+        data['Items'] = items
         options = dict(
             primary_keys={
                 'Customers': 'CustomerKey',
@@ -109,12 +106,11 @@ def test_prepared_events_return_predictions_for_the_requested_ids(
                 Relationship('Items', 'ProductKey', 'Products', 'ProductKey'),
             ],
         )
-        text = 'PREDICT SUM(Items.Price, 0, 30, days) FOR EACH Customers.CustomerKey'
+        text = (
+            'PREDICT COUNT(Items.*, 0, 30, days) FOR EACH Customers.CustomerKey'
+        )
         clock = 'Items'
-        expected = {
-            customer: [80.0, 160.0, 240.0][customer % 3]
-            for customer in range(24)
-        }
+        expected = {customer: 12 for customer in range(24)}
     with described(source, data, options, tmp_path) as schema:
         request = PredictiveQuery(text, schema, window_on=clock).materialize(
             indices=asked,

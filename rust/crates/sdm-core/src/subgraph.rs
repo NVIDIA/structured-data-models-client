@@ -36,9 +36,6 @@
 //! and then numbers the rows it adds out of step with the rows it keeps,
 //! so its request links rows across examples.
 
-mod availability;
-
-pub(crate) use availability::{Availability, Read as AvailabilityRead};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -124,43 +121,6 @@ pub(crate) struct Walked {
     pub links: Vec<SampledLink>,
 }
 
-/// Clock-free model inputs with actual historical cutoffs. Collected across
-/// payload batches so one materialization explains every sampled table once.
-pub(crate) fn unknown_availability(
-    graph: &Graph,
-    anchors: &[i64],
-    sampled: &Walked,
-) -> BTreeSet<String> {
-    if !anchors
-        .iter()
-        .any(|&anchor| anchor != -i64::MAX && anchor != sample::MISSING_ANCHOR)
-    {
-        return BTreeSet::new();
-    }
-    let paths = sdm_engine::availability::clock_paths(graph);
-    sampled
-        .tables
-        .iter()
-        .filter(|table| paths[&table.name].is_empty())
-        .map(|table| table.name.clone())
-        .collect()
-}
-
-pub(crate) fn warn_unknown_availability(asker: &Asker, unknown: BTreeSet<String>) {
-    if !unknown.is_empty() {
-        asker.warn(
-            CoreWarning::new(
-                Sentence::HistoricalAvailabilityUnknown,
-                "historical availability is unknown without a configured clock",
-            )
-            .with_field(
-                "tables",
-                Detail::List(unknown.into_iter().map(Scalar::Utf8).collect()),
-            ),
-        );
-    }
-}
-
 /// The instant `times` holds at `row`, in nanoseconds: a timestamp's own
 /// value (a zoned one's UTC instant), a date at its midnight; none for a
 /// null or another type.
@@ -212,8 +172,6 @@ pub(crate) struct Walk<'a> {
     pub link_entity: Option<&'a str>,
     pub asker: &'a Asker,
     pub graph: &'a Graph,
-    /// Original time-control topology, before target feature/link masking.
-    pub availability_graph: &'a Graph,
     /// The tables of values the run added to the graph, by name.
     pub values: &'a BTreeSet<String>,
     pub times: &'a Times,
@@ -233,8 +191,10 @@ pub(crate) struct Walk<'a> {
     /// the reference's sampler neither reads nor sends
     /// (`get_exclude_cols_dict`, `exclude_cols_dict`).
     pub excluded: &'a [(String, String)],
-    /// The rates used for warehouse arithmetic on legacy negative and
-    /// expression limits (`ProviderCapabilities::neighbor_lookback`).
+    /// The look-back rate of each table referring to another, where the
+    /// provider's neighbor reads look back as the reference's warehouse
+    /// samplers do (`ProviderCapabilities::neighbor_lookback`); empty for
+    /// any other provider.
     pub lookback: &'a [Lookback],
 }
 
@@ -402,25 +362,6 @@ impl Walk<'_> {
     /// [`sample_columns`].
     pub(crate) async fn run(&self, entity_rows: RecordBatch) -> Result<Walked, CoreError> {
         let examples = entity_rows.num_rows();
-        let mut availability = Availability::new(self.availability_graph);
-        if availability.inherited(self.entity) {
-            let times = availability
-                .times(AvailabilityRead::from(self), self.entity, &entity_rows)
-                .await?;
-            let unavailable = times
-                .iter()
-                .zip(self.anchors)
-                .filter(|(time, anchor)| {
-                    **anchor == sample::MISSING_ANCHOR || !time.is_some_and(|time| time <= **anchor)
-                })
-                .count();
-            if unavailable > 0 {
-                return Err(sdm_engine::availability::unavailable_entity(
-                    &self.entity.name,
-                    unavailable,
-                ));
-            }
-        }
         let mut visits = vec![Visit::new(&self.entity.name)];
         let mut edges: Vec<Edge> = Vec::new();
         {
@@ -471,15 +412,8 @@ impl Walk<'_> {
                 .map(|v| (v.name.clone(), v.frames.len()))
                 .collect();
             for (name, end) in visiting {
-                self.visit(
-                    &mut visits,
-                    &mut edges,
-                    &name,
-                    end,
-                    (hop, &neighbors),
-                    &mut availability,
-                )
-                .await?;
+                self.visit(&mut visits, &mut edges, &name, end, hop, &neighbors)
+                    .await?;
             }
         }
         self.walked(visits, edges)
@@ -491,10 +425,9 @@ impl Walk<'_> {
         edges: &mut Vec<Edge>,
         name: &str,
         end: usize,
-        step: (usize, &sdm_contract::data::NeighborLimit),
-        availability: &mut Availability,
+        hop: usize,
+        neighbors: &sdm_contract::data::NeighborLimit,
     ) -> Result<(), CoreError> {
-        let (hop, neighbors) = step;
         let at = position(visits, name)?;
         if visits[at].reached(hop) == 0 {
             return Ok(());
@@ -568,7 +501,7 @@ impl Walk<'_> {
                     }
                 }
                 let seeds = take_array(named(&frame, fkey)?, &first_row)?;
-                let columns = availability.columns(self.graph, dst_table, self.excluded);
+                let columns = sample_columns(self.graph, dst_table, self.excluded);
                 let answer = self.times.read(
                     self.asker,
                     dst_table,
@@ -594,10 +527,10 @@ impl Walk<'_> {
                     // A row looked up is reached only once it exists at its
                     // example's anchor: a parent dated after it is cut, as
                     // every step down is (B36, S4).
-                    let has_clock = !availability.paths[&dst_table.name].is_empty();
-                    let available = availability
-                        .times(AvailabilityRead::from(self), dst_table, &answer)
-                        .await?;
+                    let dst_times = match dst_table.time_column.as_deref() {
+                        Some(time) => answer.column_by_name(time).cloned(),
+                        None => None,
+                    };
                     let mut taken = Vec::new();
                     let mut examples = Vec::new();
                     for (key, example) in &pairs {
@@ -610,11 +543,17 @@ impl Walk<'_> {
                             // time: a row is kept only when its time is set
                             // and not after the anchor; with no anchor, none
                             // is (a window of no anchor holds no row).
-                            let after = has_clock
-                                && !anchor.is_some_and(|anchor| {
-                                    anchor != sample::MISSING_ANCHOR
-                                        && available[answer_row].is_some_and(|time| time <= anchor)
-                                });
+                            let after = match &dst_times {
+                                Some(times) => match anchor {
+                                    Some(anchor) if anchor != sample::MISSING_ANCHOR => {
+                                        times.is_null(answer_row)
+                                            || instant(times, answer_row)
+                                                .is_some_and(|t| t > anchor)
+                                    }
+                                    _ => true,
+                                },
+                                None => false,
+                            };
                             if after {
                                 continue;
                             }
@@ -682,16 +621,16 @@ impl Walk<'_> {
         // source reaches no row of a timed table for it.
         let times: Vec<i64> = batch.iter().map(|&b| self.anchors[b]).collect();
         let mut requests = Vec::with_capacity(referring.len());
-        let mut neighbor_seeds = Vec::with_capacity(referring.len());
         for (src, fkey) in &referring {
             let src_table = table_named(self.graph, src)?;
-            // A table-wide rate cannot bound one entity's latest N rows:
-            // sparse keys may have their entire history before that bound.
-            // Preserve provider arithmetic for legacy non-unsigned limits.
+            // Where the provider looks back as the reference's warehouse
+            // samplers do, each seed's window starts that far before its
+            // anchor, exclusive (`_by_fkey`'s `start_time`); a missing
+            // anchor stays missing, and a start before the earliest time
+            // the reference holds is that time.
             let lookback = src_table
                 .time_column
                 .as_ref()
-                .filter(|_| !matches!(neighbors, sdm_contract::data::NeighborLimit::Unsigned(_)))
                 .and_then(|_| {
                     self.lookback
                         .iter()
@@ -726,11 +665,10 @@ impl Walk<'_> {
                 seed_times.push((sample::SEED_START, starts));
             }
             let seeds = sample::seeds(Arc::clone(named(&frame, pkey_column)?), seed_times)?;
-            neighbor_seeds.push(seeds.clone());
             let mut request = sample::by_fkey_limit(
                 src_table,
                 fkey,
-                availability.columns(self.graph, src_table, self.excluded),
+                sample_columns(self.graph, src_table, self.excluded),
                 key_set(self.asker, seeds)?,
                 neighbors.clone(),
                 self.nulls,
@@ -754,35 +692,27 @@ impl Walk<'_> {
         // is then asked after its own, in order.
         let answers = if self.asker.compares_stored_times() {
             let mut answers = Vec::with_capacity(requests.len());
-            for ((src, _), request) in referring.iter().zip(requests.iter().cloned()) {
+            for ((src, _), request) in referring.iter().zip(requests) {
                 let src_table = table_named(self.graph, src)?;
                 let request = self.times.windowed(self.asker, src_table, request).await?;
                 answers.push(ask(self.asker, request).await?);
             }
             answers
         } else {
-            ask_all_vec(self.asker, requests.clone()).await?
+            ask_all_vec(self.asker, requests).await?
         };
-        for ((((src, fkey), answer), request), seeds) in referring
-            .iter()
-            .zip(answers)
-            .zip(requests)
-            .zip(neighbor_seeds)
-        {
+        for ((src, fkey), answer) in referring.iter().zip(answers) {
             let src_table = table_named(self.graph, src)?;
             let answer = self
                 .times
                 .read(self.asker, src_table, one_batch(&answer)?)?;
-            let answer = availability
-                .neighbors(self, src_table, request, answer, &batch, &seeds)
-                .await?;
             if answer.num_rows() == 0 {
                 continue;
             }
             let positions = batches(&answer, batch.len())?;
             let cols: Vec<usize> = positions.iter().map(|&p| index[p]).collect();
             let examples: Vec<usize> = positions.iter().map(|&p| batch[p]).collect();
-            let columns = availability.columns(self.graph, src_table, self.excluded);
+            let columns = sample_columns(self.graph, src_table, self.excluded);
             let fetched = project(&answer, &columns)?;
             let src_at = reach(visits, src);
             let src_visit = &mut visits[src_at];

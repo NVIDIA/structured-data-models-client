@@ -143,27 +143,3 @@ def expand_item_lists(
         }
     )
     return snapshots, items
-
-
-def attach_purchase_prices(
-    items: pd.DataFrame, products: pd.DataFrame
-) -> pd.DataFrame:
-    """Use these product prices only when they are known to be valid at purchase."""
-    by_key = {_key(key): row for row, key in enumerate(products.ProductKey)}
-    if products.ProductKey.isna().any() or len(by_key) != len(products):
-        raise ValueError(
-            'Products.ProductKey: provide unique, non-missing IDs.'
-        )
-    if 'Price' in items:
-        raise ValueError(
-            'Items.Price: keep the already recorded purchase price.'
-        )
-    rows = [by_key.get(_key(key), -1) for key in items.ProductKey]
-    price = products.Price
-    if (
-        -1 in rows
-        and isinstance(price.dtype, np.dtype)
-        and price.dtype.kind in 'iu'
-    ):
-        price = price.convert_dtypes()
-    return items.assign(Price=price.array.take(rows, allow_fill=True))

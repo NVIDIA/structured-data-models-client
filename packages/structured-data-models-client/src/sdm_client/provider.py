@@ -397,9 +397,9 @@ class Capabilities:
         sample_by_key_type: Whether the source orders a seeded sample by
             the key's data type, which the core names on each
             :class:`SampleEntities`.
-        neighbor_lookback: Whether legacy negative or expression neighbor
-            limits use warehouse date-bound arithmetic. For nonnegative
-            integer limits, all history through the seed's anchor is eligible.
+        neighbor_lookback: Whether neighbor reads by a foreign key over a
+            table with a time column look back from each seed only as far
+            as the table's rate of rows says, as warehouse samplers do.
         keys_optional: Whether a failed read of a table's declared keys is
             read as no declared keys, rather than failing the description.
         key_enforcement: Whether the catalog answers which tables enforce

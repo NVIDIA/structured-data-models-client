@@ -103,7 +103,6 @@ struct Table {
     rows: RecordBatch,
     valid: Vec<usize>,
     index: BTreeMap<Key, usize>,
-    repeated: BTreeSet<usize>,
     missing_time: BTreeSet<Key>,
     /// Original instants in nanoseconds; cuts use their floor seconds.
     time: Option<Vec<Option<i64>>>,
@@ -407,7 +406,6 @@ impl Snapshot {
             let mut seen = BTreeSet::new();
             let mut null_keys = 0;
             let mut duplicate_keys = 0;
-            let mut repeated = BTreeSet::new();
             let mut null_times = 0;
             let mut missing_time = BTreeSet::new();
             let mut has_time = |row: usize| {
@@ -437,9 +435,6 @@ impl Snapshot {
                     // later duplicate cannot replace a missing-time row.
                     if !seen.insert(key.clone()) {
                         duplicate_keys += 1;
-                        if let Some(&first) = index.get(&key) {
-                            repeated.insert(first);
-                        }
                         None
                     } else if !has_time(row) {
                         missing_time.insert(key);
@@ -500,7 +495,6 @@ impl Snapshot {
                     rows,
                     valid,
                     index,
-                    repeated,
                     missing_time,
                     time,
                     bounds,
@@ -1263,64 +1257,6 @@ impl Snapshot {
         self.walk_configured(graph, entity, entity_rows, anchors, &configured, rng)
     }
 
-    /// The nearest clocks along each configured parent branch. Adjacency
-    /// already resolves folded composite keys and excludes missing parents.
-    fn parent_availability(
-        &self,
-        row: usize,
-        paths: &[crate::availability::ClockPath],
-    ) -> Result<Option<i64>, CoreError> {
-        let mut available = Some(i64::MIN);
-        for path in paths {
-            let mut parent_row = row;
-            for edge in path {
-                let adjacency = self
-                    .adjacency
-                    .iter()
-                    .find(|adj| adj.reversed && adj.edge == *edge)
-                    .ok_or_else(|| invalid("availability adjacency is absent"))?;
-                let Some(&next) = adjacency
-                    .groups
-                    .get(parent_row)
-                    .and_then(|group| group.first())
-                else {
-                    return Ok(None);
-                };
-                parent_row = next;
-                if self.tables[&edge.parent].repeated.contains(&parent_row) {
-                    return Err(crate::availability::repeated(
-                        self.graph.table(&edge.parent).expect("known table"),
-                        1,
-                    ));
-                }
-            }
-            let table = &self.tables[&path.last().expect("inherited clock path").parent];
-            available = crate::availability::combine(
-                available,
-                table.time.as_ref().expect("configured clock")[parent_row],
-            );
-        }
-        Ok(available)
-    }
-
-    /// Availability for context candidates, before the sampler chooses
-    /// examples. It remains a control value, never a new model feature.
-    pub fn inherited_availability(
-        &self,
-        table: &str,
-        keys: &ArrayRef,
-    ) -> Result<Option<Vec<Option<i64>>>, CoreError> {
-        let paths = crate::availability::clock_paths(&self.graph);
-        if self.tables[table].time.is_some() || paths[table].is_empty() {
-            return Ok(None);
-        }
-        let rows = self.entity_rows(table, keys)?;
-        rows.into_iter()
-            .map(|row| self.parent_availability(row, &paths[table]))
-            .collect::<Result<Vec<_>, _>>()
-            .map(Some)
-    }
-
     /// Walk per-relationship rules without exporting or rebuilding graph state.
     pub fn walk_configured(
         &self,
@@ -1349,23 +1285,6 @@ impl Snapshot {
             .any(|row| table.valid.binary_search(row).is_err())
         {
             return Err(invalid("a frame reference names a removed or unknown row"));
-        }
-        let clock_paths = crate::availability::clock_paths(graph);
-        let mut availability = BTreeMap::<(String, usize), Option<i64>>::new();
-        if table.time.is_none() && !clock_paths[entity].is_empty() {
-            let mut unavailable = 0;
-            for (&row, &anchor) in entity_rows.iter().zip(anchors) {
-                let time = self.parent_availability(row, &clock_paths[entity])?;
-                availability.insert((entity.to_owned(), row), time);
-                if anchor == crate::sample::MISSING_ANCHOR
-                    || !time.is_some_and(|time| time <= anchor)
-                {
-                    unavailable += 1;
-                }
-            }
-            if unavailable > 0 {
-                return Err(crate::availability::unavailable_entity(entity, unavailable));
-            }
         }
         let mut rules = vec![None; self.adjacency.len()];
         for hop in hops {
@@ -1467,32 +1386,6 @@ impl Snapshot {
                                 latest_eligible(end, count, |position| {
                                     times[group[position]].is_some_and(|time| time <= anchor)
                                 })
-                            } else if !clock_paths[to].is_empty() {
-                                let mut eligible = Vec::new();
-                                for (position, &row) in group.iter().enumerate() {
-                                    let time = match availability.entry((to.clone(), row)) {
-                                        std::collections::btree_map::Entry::Occupied(entry) => {
-                                            *entry.get()
-                                        }
-                                        std::collections::btree_map::Entry::Vacant(entry) => *entry
-                                            .insert(
-                                                self.parent_availability(row, &clock_paths[to])?,
-                                            ),
-                                    };
-                                    if anchors[batch] != crate::sample::MISSING_ANCHOR
-                                        && time.is_some_and(|time| time <= anchors[batch])
-                                    {
-                                        eligible.push(position);
-                                    }
-                                }
-                                if count < 0 {
-                                    eligible
-                                } else {
-                                    rng.floyd(eligible.len(), count as usize)
-                                        .into_iter()
-                                        .map(|at| eligible[at])
-                                        .collect()
-                                }
                             } else if count < 0 {
                                 (0..group.len()).collect()
                             } else {

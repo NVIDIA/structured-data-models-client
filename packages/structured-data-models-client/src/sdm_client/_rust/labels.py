@@ -62,7 +62,6 @@ def extract(
             finished = run(
                 {'op': 'labels_frames', 'graph': 1, 'input': 2},
                 {1: _graph(materializer), 2: codec.attachment(call)},
-                notice_state=materializer._core_notice_state,
             )
     else:
         choice, provider = host_providers.chosen(schema.source)
@@ -78,7 +77,6 @@ def extract(
                 2: codec.attachment(call),
             },
             provider=provider,
-            notice_state=materializer._core_notice_state,
         )
     if finished.result.get('op') != 'labels':
         raise StructuredDataError(

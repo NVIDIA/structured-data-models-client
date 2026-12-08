@@ -48,9 +48,6 @@ class RelationalMaterializer:
     def __init__(self, schema: Schema) -> None:
         self.schema = schema
         self._core_sampler_state: dict[str, Any] = {}
-        from sdm_client.core.warnings import _NoticeState
-
-        self._core_notice_state = _NoticeState()
         self._core_frame_graph: Any = None
         self._core_frame_formats: tuple[tuple[str, str, str], ...] = ()
         self._core_frame_lock = threading.Lock()

@@ -3699,10 +3699,7 @@ fn typed_indices(
 }
 
 pub(crate) async fn run(asker: Asker, inputs: Inputs) -> Result<OperationResult, CoreError> {
-    let (steps, ranked, facts, links, notice) = resolved(&inputs);
-    if let Some(notice) = notice {
-        asker.warn(notice);
-    }
+    let (steps, ranked, facts, links) = resolved(&inputs);
     // A ranking, asked as one binary question per candidate.
     if let Some(plan) = ranked {
         if crate::pql::explained_query(&inputs.query.text).is_some() {
@@ -3981,18 +3978,17 @@ fn resolved(
     Option<crate::pql::RankingPlan>,
     Option<QueryFacts>,
     bool,
-    Option<CoreWarning>,
 ) {
     let mut description = inputs.description.clone();
     if consistent(&mut description, &inputs.types).is_err() {
-        return (None, None, None, false, None);
+        return (None, None, None, false);
     }
     // Use the same effective clocks as materialization and labels. A counted
     // table can acquire a clock through a linked table for this query alone.
     match clock::timed(&description, &inputs.query, &inputs.facts, &*inputs.zones) {
         Ok(Some(timed)) => description = timed,
         Ok(None) => {}
-        Err(_) => return (None, None, None, false, None),
+        Err(_) => return (None, None, None, false),
     }
     // Resolved as the run resolves it, each key of several columns folded
     // (`composite-keys.md`); a frame graph's description was folded as the
@@ -4007,7 +4003,7 @@ fn resolved(
         capabilities: Default::default(),
     });
     let Ok(schema) = sdm_schema::graph::from_description(&description) else {
-        return (None, None, None, false, None);
+        return (None, None, None, false);
     };
     match crate::pql::resolve(
         &inputs.query,
@@ -4018,14 +4014,6 @@ fn resolved(
     ) {
         Ok(validation) => {
             let facts = validation.facts(&schema);
-            let notice = validation.query.as_ref().and_then(|query| {
-                crate::undated_filter::notice(
-                    query,
-                    &schema,
-                    &inputs.query,
-                    validation.text.as_deref().unwrap_or(&inputs.query.text),
-                )
-            });
             let links = match (&validation.query, &validation.plan, &facts) {
                 (Some(query), Some(plan), Some(facts)) => matches!(
                     target_shape(&query.target, &facts.entity_table, plan),
@@ -4033,9 +4021,9 @@ fn resolved(
                 ),
                 _ => false,
             };
-            (validation.steps, validation.ranking, facts, links, notice)
+            (validation.steps, validation.ranking, facts, links)
         }
-        Err(_) => (None, None, None, false, None),
+        Err(_) => (None, None, None, false),
     }
 }
 
@@ -4755,15 +4743,7 @@ pub(crate) async fn one(
                 "max_pq_iterations",
             )
         })?;
-    let mut parent_availability = crate::subgraph::Availability::new(&graph);
     let mut entity_columns = BTreeSet::from([key.clone()]);
-    if parent_availability.inherited(entity) {
-        for path in &parent_availability.paths[&entity.name] {
-            if let Some(edge) = path.first() {
-                entity_columns.extend(edge.child_columns.iter().cloned());
-            }
-        }
-    }
     if let Some(time) = &entity.time_column {
         entity_columns.insert(time.clone());
     }
@@ -5147,24 +5127,6 @@ pub(crate) async fn one(
                 };
                 Some(kept.iter().map(|&r| all[r]).collect::<Vec<_>>())
             }
-            None if parent_availability.inherited(entity) => {
-                if let Some(frames) = &frames {
-                    frames.inherited_availability(&entity.name, &entity_key)?
-                } else {
-                    let all = parent_availability
-                        .times(
-                            crate::subgraph::AvailabilityRead {
-                                asker,
-                                graph: &graph,
-                                times: &read_times,
-                            },
-                            entity,
-                            &sampled,
-                        )
-                        .await?;
-                    Some(kept.iter().map(|&row| all[row]).collect())
-                }
-            }
             None => None,
         };
         // The entities, cast to the sampled key's type under the core's rule
@@ -5382,7 +5344,6 @@ pub(crate) async fn one(
             }
         }
     };
-    drop(parent_availability);
     coverage::shortage(asker, skipped_coverage_windows);
     // Each route through a shared parent said, with how many of the
     // entities labelled reach no parent.
@@ -5688,7 +5649,6 @@ pub(crate) async fn one(
     }
     // Remove the answer's links before either direction of the graph is sampled.
     let original_linked = linked_tables(&graph, &asked.entity_table);
-    let availability_graph = &graph;
     let mut graph = graph.clone();
     graph.edges.retain(|edge| {
         !excluded.iter().any(|(table, column)| {
@@ -5731,7 +5691,7 @@ pub(crate) async fn one(
         Some(built) => values::hops(asker, built, walk_hops, deferred.neighbors.is_some()),
         None => walk_hops,
     };
-    let lookback = if frames.is_none() && walk_hops.needs_lookback_rate() {
+    let lookback = if frames.is_none() {
         lookbacks(&mut memo, &read_times, &graph).await?
     } else {
         Vec::new()
@@ -5786,8 +5746,7 @@ pub(crate) async fn one(
     let unread = unread_columns(&graph, &excluded);
     excluded.extend(unread.iter().cloned());
     let train_anchors = anchors.len();
-    let entity_names =
-        crate::subgraph::Availability::new(availability_graph).columns(&graph, entity, &excluded);
+    let entity_names = crate::subgraph::sample_columns(&graph, entity, &excluded);
     // The labelled context's examples before narrowing, then the entities
     // predicted for: the examples the lags were read for.
     let labelled_examples = gathered;
@@ -5795,7 +5754,6 @@ pub(crate) async fn one(
     // entities the whole request scores.
     let mut lag_columns: Option<Vec<sdm_request::payload::LagColumn>> = None;
     let all_scored = num_test;
-    let mut unknown_availability = BTreeSet::new();
     // The columns each call reads of its examples' entity rows: with an
     // anchor at each entity's own time, its time column too, which anchors
     // each row (`_sample_subgraph`), sent only where it is a feature.
@@ -5906,7 +5864,6 @@ pub(crate) async fn one(
                 },
                 asker,
                 graph: &graph,
-                availability_graph,
                 values: &value_names,
                 times: &read_times,
                 anchors: &anchors,
@@ -5922,11 +5879,6 @@ pub(crate) async fn one(
             (!unseeded).then(|| seed.to_u128()).flatten(),
         )
         .await?;
-        unknown_availability.extend(crate::subgraph::unknown_availability(
-            availability_graph,
-            &anchors,
-            &walked,
-        ));
         let mut walked = walked;
         if !validation.composite_parts.is_empty() {
             composite::wire_parts(&mut walked.tables, &folds)?;
@@ -6045,7 +5997,6 @@ pub(crate) async fn one(
     }) {
         return Err(error);
     }
-    crate::subgraph::warn_unknown_availability(asker, unknown_availability);
     // What the request leaves out, said once as the client says it of all
     // its calls, in its order: the tables no call carries, the columns the
     // model does not read, and the context that answers the question,

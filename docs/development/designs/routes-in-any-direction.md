@@ -62,4 +62,4 @@ No public API change in Python or Java.
 ## Not changed from 2.0.0
 
 - A route of one upward link retains its route choice. The arithmetic and
-  historical-availability corrections in the changelog can still change labels.
+  dated-route cutoff corrections in the changelog can still change labels.

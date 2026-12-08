@@ -294,12 +294,12 @@ def test_requests_and_results_follow_forecast_options() -> None:
             line('forecast.lag-2')
         ), database
         said = line('forecast.quantiles-unanswered')['host']['warnings']
-        # Three missing-output notices, two coverage/availability notices per
-        # step, and the forecast's model-call count.
-        assert said.count('SDMWarning') == 8, database
+        # Three missing-output notices, coverage for each step,
+        # and the forecast's model-call count.
+        assert said.count('SDMWarning') == 6, database
         for case_id in RESPONSE_FIELD:
             assert line(case_id)['host']['warnings'].count('SDMWarning') == (
-                2 * STEPS.get(case_id, 1) + int(case_id in STEPS)
+                STEPS.get(case_id, 1) + int(case_id in STEPS)
             ), (case_id, database)
             result = line(case_id)['public']['result']
             assert result['digest'] == _the_rule_s_rows(case_id), (

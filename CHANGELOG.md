@@ -20,8 +20,7 @@ these packages. The three Python distributions share one version.
   `context_indices` must be eligible, labelled examples; scored answers are
   excluded when they would leak the target. Historical examples require a
   complete target window, and dated related rows must be available at each
-  example's anchor. Undated input tables produce a historical-availability
-  warning. These corrections can change context rows and predictions.
+  example's anchor. These corrections can change context rows and predictions.
 - Date, timestamp and complete composite entity keys retain their original
   identities in results. Static categorical ID targets are accepted without
   exposing their answer-bearing links as features. The fixed client-side
@@ -35,7 +34,7 @@ these packages. The three Python distributions share one version.
   some diagnostic codes change as detailed below. In particular, integer
   overflow and order-dependent float sums are corrected; labels are not
   promised to match 2.0.0 bit for bit.
-- Native host/core contract versions 76–97 are internal matching-build
+- Native host/core contract versions 76–98 are internal matching-build
   versions, not model HTTP API versions. The generated `sdm_api` model types
   are unchanged. Saved request state now retains temporal/composite identity
   metadata locally; matching Python/Java bindings and native builds are

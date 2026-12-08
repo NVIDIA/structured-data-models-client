@@ -69,7 +69,6 @@ pub use materialize::frames::FrameGraph;
 mod frame_schema;
 mod frame_session;
 mod timeseries;
-mod undated_filter;
 mod value_filter;
 
 mod split;

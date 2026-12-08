@@ -197,6 +197,5 @@ def _gather_locked(
         finished = run(
             operation,
             attachments,
-            notice_state=materializer._core_notice_state,
         )
     return unpack(finished)

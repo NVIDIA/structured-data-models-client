@@ -1426,19 +1426,7 @@ pub fn template(sentence: Sentence) -> Template {
         S::ColumnsUnreadSeveral => said(
             r#"{columns!c} are typed text, which this model does not read, so they are left out of the request and they contribute nothing to the prediction. Type a column categorical if its values are labels rather than prose, or leave it out to say so."#,
         ),
-        S::UndatedFilterValues => said(
-            "This filter uses supplied values for all dates. Historical values are not reconstructed.",
-        ),
         S::DataCoverageInvalid => said("Invalid data_coverage: {reason}."),
-        S::HistoricalNeighborExpression => said(
-            "Historical availability filtering requires numeric num_neighbors bounds: a source SQL expression cannot be reapplied after filtering parent clocks. Pass whole-number hop sizes.",
-        ),
-        S::HistoricalEntityUnavailable => said(
-            "Cannot build historical model inputs: {rows} entity rows of {table} lack a parent availability clock at their example cutoff. Choose available indices and context_indices, or a later cutoff; entity identities are not silently dropped.",
-        ),
-        S::HistoricalAvailabilityUnknown => said(
-            "Historical availability is unknown for {tables}: no configured clock is reachable through parent links. Their supplied rows are used at every example cutoff.",
-        ),
         S::DataCoverageUnknown => said(
             "Confirmed data coverage is unknown for {tables}; context sampling keeps its existing behavior and may include incomplete answer periods.",
         ),

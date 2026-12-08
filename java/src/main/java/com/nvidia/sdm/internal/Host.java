@@ -11,7 +11,6 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.function.Function;
 import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.memory.BufferAllocator;
@@ -161,11 +160,7 @@ public final class Host {
    * may name ({@code {host.<name>}}), each read from the error's or warning's fields.
    */
   public record Call(
-      Provider provider, Model model, Map<String, Function<Map<String, Object>, Object>> held,
-      Set<String> noticeState) {
-    public Call(Provider provider, Model model, Map<String, Function<Map<String, Object>, Object>> held) {
-      this(provider, model, held, null);
-    }
+      Provider provider, Model model, Map<String, Function<Map<String, Object>, Object>> held) {
     public Call {
       held = held == null ? Map.of() : Map.copyOf(held);
     }
@@ -833,13 +828,6 @@ public final class Host {
     Trace trace = Trace.installed();
     if (trace != null) {
       trace.warned(given);
-    }
-    if (call.noticeState() != null) {
-      given.removeIf(warning -> {
-        if (!"UNDATED_FILTER_VALUES".equals(warning.get("code"))) return false;
-        Object configuration = Messages.details(warning).get("configuration");
-        return configuration instanceof String key && !call.noticeState().add(key);
-      });
     }
     for (Wording.Said said : Wording.warnings(given, call.held())) {
       for (Map<String, Object> warning : said.warnings()) {

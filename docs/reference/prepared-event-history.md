@@ -105,36 +105,3 @@ copy the later list metadata onto the earlier order row.
 The example assumes the saved list and its positions
 describe a fixed snapshot. Changing lists need their own item identities and
 recorded availability history.
-
-## Count purchases at purchase prices
-
-If prices are already recorded on Items, use them. If the Products price is
-known to be valid for each purchase, attach it once:
-
-```python
-items = attach_purchase_prices(items, products)
-```
-
-The join preserves every item and leaves an unmatched price missing. For an
-integer price column, a missing match uses a nullable integer of the same width
-and signedness. Today's
-catalog price cannot reconstruct a different historical price.
-
-Link Items to Orders. If the items and their prices were known at purchase,
-configure `time_columns={'Orders': 'OrderDate', 'Items': 'OrderKey.OrderDate'}`.
-When items were observed later, keep their recorded `AvailableAt` clock.
-Those windows count observations, and later observations stay out of earlier
-model inputs. The SDK currently refuses combining that clock with
-`window_on='Orders'` for purchase-date totals. Do not replace the later clock
-with an earlier purchase date to bypass this check.
-
-For items known at purchase, sum the item rows:
-
-```text
-PREDICT SUM(Items.Price, 0, 30, days) FOR EACH Customers.CustomerKey
-```
-
-Two item rows priced at 10 contribute 20. `AVG(Items.Price, ...)` averages
-known item prices. `COUNT(Items.Price, ...)` counts known prices, while
-`COUNT(Items.*, ...)` counts items, including those with no price. A separate
-query that sums distinct Products keeps its existing meaning.

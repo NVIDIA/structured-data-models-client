@@ -441,7 +441,6 @@ def gather(
             attachments,
             provider=provider,
             state=materializer._core_sampler_state,
-            notice_state=materializer._core_notice_state,
         )
     return unpack(finished)
 

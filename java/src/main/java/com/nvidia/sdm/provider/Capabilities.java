@@ -531,8 +531,8 @@ public final class Capabilities {
     }
 
     /**
-     * Whether legacy negative or expression neighbor limits use warehouse date-bound arithmetic.
-     * For nonnegative integer limits, all history through the seed's anchor is eligible.
+     * Whether neighbor reads by a foreign key over a table with a time column look back from each
+     * seed only as far as the table's rate of rows says, as warehouse samplers do.
      */
     public Builder neighborLookback(boolean value) {
       neighborLookback = value;
