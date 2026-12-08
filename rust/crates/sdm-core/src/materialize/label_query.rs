@@ -145,6 +145,7 @@ pub(crate) async fn extract(
     }
     kept_checks(&inputs.description)?;
     super::date_keys::validate(asker, &inputs.description, frames.as_ref()).await?;
+    super::composite::warn_unlinked(asker, &inputs.description, frames.as_ref()).await?;
     super::relationships::validate(asker, &inputs.description, frames.as_ref()).await?;
     // Each target window's clock, the time of the table it counts
     // (`window-clock.md`).
@@ -575,6 +576,16 @@ pub(crate) async fn extract(
     }
     examples.index.truncate(trials);
     examples.anchors.truncate(trials);
+    super::target_integrity::validate(
+        asker,
+        &times,
+        &inputs.description,
+        &graph,
+        &asked.target,
+        &examples.anchors,
+        &mut super::target_integrity::Checked::default(),
+    )
+    .await?;
     let entity_rows: Vec<usize> = examples.index.iter().map(|i| kept[*i]).collect();
     let nested_unreached = NestedUnreached::default();
     let labelling = Labelling {
@@ -690,12 +701,11 @@ fn target_type(
             let dtype = column_type(graph, frames, &table, &column)?;
             // Ask the actual target conversion about an empty column. This also
             // refuses unsupported target storage without sampling any rows.
-            let target =
-                labels::Target::Column(static_column(&arrow_array::new_empty_array(&dtype), &[])?);
+            let array = arrow_array::new_empty_array(&dtype);
             let labelled = if asked.task == Task::Multiclass {
-                labels::label_classes(&target)?
+                class_column(&array, &[])?
             } else {
-                labels::label(&target)?
+                labels::label(&labels::Target::Column(static_column(&array, &[])?))?
             };
             target_array(PreparedLabels::Scalar(labelled.labels), &DataType::Null)?
                 .data_type()
@@ -708,6 +718,7 @@ fn target_type(
 fn target_array(labels: PreparedLabels, dtype: &DataType) -> Result<ArrayRef, CoreError> {
     let array: ArrayRef = match labels {
         PreparedLabels::Scalar(labels::Labels::Float(v)) => Arc::new(Float32Array::from(v)),
+        PreparedLabels::Scalar(labels::Labels::Float64(v)) => Arc::new(Float64Array::from(v)),
         PreparedLabels::Scalar(labels::Labels::Int(v)) => Arc::new(Int64Array::from(v)),
         PreparedLabels::Scalar(labels::Labels::Bool(v)) => Arc::new(BooleanArray::from(v)),
         PreparedLabels::Scalar(labels::Labels::Text(v)) => Arc::new(StringArray::from(v)),

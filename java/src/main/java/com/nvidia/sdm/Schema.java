@@ -465,6 +465,16 @@ public final class Schema {
     return edited(edit);
   }
 
+  /** Return complete ENTITY/ANCHOR_TIMESTAMP/TARGET outcomes for an explicit static range.
+   * The anchor is just before the first included outcome. Unknown outcomes are omitted with a warning.
+   * Feed these examples to materializeExamples with a regression task.
+   * Entity availability must reflect when its features were known, before the anchor.
+   * The returned Arrow table is caller-owned. No schema column or relationship is added.
+   */
+  public org.apache.arrow.vector.table.Table staticRangeLabels(StaticRangeTarget target) {
+    return StaticRanges.labels(this, target);
+  }
+
   /** Gather a Relational request from caller-supplied ENTITY/ANCHOR_TIMESTAMP/TARGET examples. */
   public Request materializeExamples(RelationalTask task, org.apache.arrow.vector.table.Table context, org.apache.arrow.vector.table.Table predict) {
     return materializeExamples(task,context,predict,ExamplesOptions.builder().build());

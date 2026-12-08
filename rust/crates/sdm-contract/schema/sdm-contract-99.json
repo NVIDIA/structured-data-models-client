@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/98",
+  "$id": "sdm-contract/99",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -408,6 +408,9 @@
         "Labels.input": {
           "$ref": "#/$defs/LabelsCall"
         },
+        "static_range_input": {
+          "$ref": "#/$defs/StaticRangeCall"
+        },
         "sql_column_input": {
           "$ref": "#/$defs/SqlColumnCall"
         },
@@ -736,6 +739,7 @@
         "AssembleFrameSchema.input",
         "FrameTables.names",
         "Labels.input",
+        "static_range_input",
         "sql_column_input",
         "example_input",
         "MaterializeFrames.input",
@@ -8457,6 +8461,84 @@
       "type": "string",
       "pattern": "^(0x0|-?0x[1-9a-f][0-9a-f]*)$"
     },
+    "StaticRangeCall": {
+      "type": "object",
+      "properties": {
+        "entity_table": {
+          "type": "string"
+        },
+        "event_table": {
+          "type": "string"
+        },
+        "amount_column": {
+          "type": "string"
+        },
+        "entity_product_key": {
+          "type": "string"
+        },
+        "event_product_key": {
+          "type": "string"
+        },
+        "event_time_column": {
+          "type": "string"
+        },
+        "start_column": {
+          "type": "string"
+        },
+        "end_column": {
+          "type": "string"
+        },
+        "bounds": {
+          "$ref": "#/$defs/RangeBounds"
+        },
+        "overlap": {
+          "$ref": "#/$defs/Overlap"
+        },
+        "timezone": {
+          "description": "Zone for calendar dates and timestamps without an offset.",
+          "type": "string"
+        },
+        "observed_start": {
+          "description": "Inclusive limits of the caller's confirmed complete event history.",
+          "$ref": "#/$defs/Scalar"
+        },
+        "observed_end": {
+          "$ref": "#/$defs/Scalar"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "entity_table",
+        "event_table",
+        "amount_column",
+        "entity_product_key",
+        "event_product_key",
+        "event_time_column",
+        "start_column",
+        "end_column",
+        "bounds",
+        "overlap",
+        "timezone",
+        "observed_start",
+        "observed_end"
+      ]
+    },
+    "RangeBounds": {
+      "type": "string",
+      "enum": [
+        "both",
+        "left",
+        "right",
+        "neither"
+      ]
+    },
+    "Overlap": {
+      "type": "string",
+      "enum": [
+        "each",
+        "reject"
+      ]
+    },
     "SqlColumnCall": {
       "type": "object",
       "properties": {
@@ -13675,6 +13757,27 @@
         {
           "type": "object",
           "properties": {
+            "source": {
+              "$ref": "#/$defs/ExampleSource"
+            },
+            "input": {
+              "$ref": "#/$defs/AttachmentId"
+            },
+            "op": {
+              "type": "string",
+              "const": "static_range_labels"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "source",
+            "input"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "provider": {
               "$ref": "#/$defs/ProviderChoice"
             },
@@ -17059,6 +17162,7 @@
         "no_such_table",
         "no_such_table_in_source",
         "provider_schema_mismatch",
+        "provider_total_integer",
         "value_not_a_number",
         "undeclared",
         "seed_past_range",
@@ -17089,6 +17193,7 @@
         "ranking_column",
         "candidates_missing",
         "candidates_empty",
+        "candidates_limit",
         "too_many_steps",
         "ranking_outputs_none",
         "ranking_output_unknown",
@@ -17197,6 +17302,7 @@
         "reserved_names",
         "schema_refinement",
         "relationship_target_repeated",
+        "target_path_incomplete",
         "relationship_unlinked",
         "relationship_unlinked_allowed",
         "schema_link_unread",
@@ -17301,6 +17407,8 @@
         "columns_unread_several",
         "filter_chose_examples",
         "data_coverage_invalid",
+        "static_range_incomplete",
+        "static_range_missing_amounts",
         "data_coverage_unknown",
         "context_coverage_adjusted",
         "context_coverage_shortage",

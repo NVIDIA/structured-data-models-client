@@ -120,6 +120,11 @@ def test_schema_with_one_link_needs_no_query_choice(source, tmp_path):
 
 def test_a_choice_must_resolve_every_parallel_step(tmp_path):
     data, options = dated_sales()
+    # This target has two required hops. Remove only sales the selected
+    # OrderDateKey route never assigned to any date/region.
+    data['Sales'] = data['Sales'][
+        data['Sales'].OrderDateKey.isin(data['Dates'].DateKey)
+    ].copy()
     data['Regions'] = pd.DataFrame({'RegionKey': [0, 1]})
     data['Dates']['RegionKey'] = data['Dates'].DateKey % 2
     data['Dates']['OtherRegionKey'] = (data['Dates'].DateKey + 1) % 2
@@ -151,6 +156,11 @@ def test_a_choice_must_resolve_every_parallel_step(tmp_path):
 @pytest.mark.parametrize('source', ['frames', 'partial'])
 def test_named_entity_link_also_controls_its_reverse_filter(source, tmp_path):
     data, options = dated_sales()
+    # Details reach Dates through Sales. Unlinked date facts contributed to no
+    # original date total; completeness failures are tested independently.
+    data['Sales'] = data['Sales'][
+        data['Sales'].OrderDateKey.isin(data['Dates'].DateKey)
+    ].copy()
     data['Details'] = data['Sales'][
         ['SaleKey', 'Amount', 'PurchasedAt']
     ].rename(columns={'SaleKey': 'DetailKey'})

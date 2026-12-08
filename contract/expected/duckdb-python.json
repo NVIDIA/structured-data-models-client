@@ -161,7 +161,7 @@
     "rank.decimal-key": {"code": null, "error": null, "result": "success", "stage": "predict"},
     "rank.entities-by-candidates.at": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "materialize"},
     "rank.entities-by-candidates.over": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "materialize"},
-    "rank.most-parts": {"code": null, "error": null, "result": "success", "stage": "materialize"},
+    "rank.most-parts": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "materialize"},
     "rank.no-candidates": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "materialize"},
     "rank.odd-column": {"code": null, "error": null, "result": "success", "stage": "predict"},
     "rank.repeated-candidates": {"code": null, "error": null, "result": "success", "stage": "predict"},

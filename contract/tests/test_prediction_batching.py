@@ -606,14 +606,14 @@ TINY = {
     'pql': 'PREDICT users.score FOR EACH users.user_id',
     'materialize': {'indices': [0, 1, 2], 'rows_per_call': 1, 'random_seed': 7},
 }
-#: The two unscored users in the order the seed samples them.
-TINY_CONTEXT = [3, 4]
+#: The original seeded sample, before all scored users are excluded.
+TINY_SAMPLE = [3, 1, 2, 4, 0]
 
 
 def test_three_seeded_calls_send_whole_requests() -> None:
     r"""Each of the three calls is the whole request: the shared task,
     schema, options and query. Context excludes all three scored users,
-    and each prediction follows the two remaining labelled examples."""
+    with the original instance IDs retained after exclusions."""
     from sdm_client import KumoRelational, PredictiveQuery, Schema, SDMClient
 
     run = runner()
@@ -704,7 +704,8 @@ def test_three_seeded_calls_send_whole_requests() -> None:
     for scored in TINY['materialize']['indices']:
         context = [
             [instance, user, float(user % 3)]
-            for instance, user in enumerate(TINY_CONTEXT)
+            for instance, user in enumerate(TINY_SAMPLE)
+            if user not in TINY['materialize']['indices']
         ]
         expected.append(
             {
@@ -718,7 +719,7 @@ def test_three_seeded_calls_send_whole_requests() -> None:
                     context, ['instance_id', '__kumo_entity_ref_0', 'TARGET']
                 ),
                 'predict': half(
-                    [[len(TINY_CONTEXT), scored]],
+                    [[len(TINY_SAMPLE), scored]],
                     ['instance_id', '__kumo_entity_ref_0'],
                 ),
             }

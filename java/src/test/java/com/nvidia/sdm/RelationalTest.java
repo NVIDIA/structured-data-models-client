@@ -239,7 +239,9 @@ class RelationalTest {
     assertThrows(StructuredDataException.class, () -> query.materialize(schema,
         MaterializeOptions.builder().model(SdmClient.KUMO_TABULAR).indices(1L, 2L).build()));
     Request request = query.materialize(schema, options(1L, 2L).build());
-    assertEquals(2, request.predictRows()); assertEquals(18, request.contextRows());
+    // Preserve the released seeded prefix of 18, then remove the two scored
+    // users; default static sampling does not refill their places.
+    assertEquals(2, request.predictRows()); assertEquals(16, request.contextRows());
     List<Long> contextEntities = CustomExamplesTest.column(instance(payload(request, 0), "context"),
         "__kumo_entity_ref_0").stream().map(value -> ((Number) value).longValue()).toList();
     assertFalse(contextEntities.contains(1L));
@@ -321,6 +323,43 @@ class RelationalTest {
         () -> hourlyForecast(10_001).materialize(schema, options));
     assertEquals("INVALID_REQUEST", excessive.code());
     assertTrue(excessive.getMessage().contains("maximum of 10000"));
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {199, 200})
+  void rankingCandidateLimitCountsTypedDistinctValues(int count) {
+    Schema schema = fixture(true, true);
+    List<Object> candidates = new ArrayList<>();
+    for (long i = 0; i < count; i++) {
+      candidates.add(i);
+      candidates.add((double) i);
+      candidates.add(BigDecimal.valueOf(i));
+    }
+    Request request = PredictiveQuery.parse(RANK).materialize(schema,
+        options(1L).candidates(candidates).numContextSamples(3)
+            .anchorTime(LocalDate.of(2024, 6, 1)).build());
+    assertEquals(count, request.parts().orElseThrow().size());
+  }
+
+  @Test void excessiveRankingIsRejectedBeforeAnyCandidateReads() throws Exception {
+    // Both Sources use shuffled scan fallback; partial also answers previews and overreturns filters.
+    for (boolean partial : List.of(false, true)) {
+      try (PartialSourceJourneyTest.Fixture fixture = new PartialSourceJourneyTest.Fixture(partial, "")) {
+        fixture.source.requests.clear();
+        List<Long> candidates = java.util.stream.LongStream.range(0, 201).boxed().toList();
+        StructuredDataException error = assertThrows(StructuredDataException.class,
+            () -> PredictiveQuery.parse("PREDICT LIST_DISTINCT(Products.CategoryKey, 0, 30, days) "
+                + "RANK TOP 25 FOR EACH Customers.CustomerKey").materialize(fixture.schema,
+                options(1L).candidates(candidates).numContextSamples(3)
+                    .anchorTime(PartialSourceJourneyTest.ANCHOR.plusDays(60)).build()));
+        assertEquals("INVALID_REQUEST", error.code());
+        assertEquals("candidates", error.details().get("field"));
+        assertEquals(201, ((Number) error.details().get("count")).intValue());
+        assertEquals(200, ((Number) error.details().get("limit")).intValue());
+        assertTrue(error.getMessage().contains("201") && error.getMessage().contains("200"));
+        assertTrue(fixture.source.requests.isEmpty(), "The refused ranking read candidate data");
+      }
+    }
   }
 
   @Test void categoryRankingUsesPurchaseEvents() throws Exception {

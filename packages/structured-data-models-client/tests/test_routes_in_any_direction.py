@@ -82,11 +82,15 @@ def non_key_in_a_chain() -> dict[str, Any]:
             'region_id': pd.Series([1, 1, 2, None], dtype='Int64'),
         }
     )
+    facts = sales(city=['Paris', 'Lyon', 'Nice', 'Rome', None])
+    # Nice has no region, Rome no shop and null no city. These facts never
+    # contributed to the oracle; invalid required paths have dedicated tests.
+    facts = facts[facts.city.isin(['Paris', 'Lyon'])].copy()
     return {
         'tables': {
             'regions': regions,
             'shops': shops,
-            'sales': sales(city=['Paris', 'Lyon', 'Nice', 'Rome', None]),
+            'sales': facts,
         },
         'keys': {
             'regions': 'region_id',
@@ -121,11 +125,14 @@ def values_through_a_shared_parent(keyed: bool = True) -> dict[str, Any]:
             ),
         }
     )
+    facts = sales(keyed, owner_id=[1, 2, 3, 4, None])
+    # Owner 4 has no card and null has no owner; neither reached any city/card.
+    facts = facts[facts.owner_id.isin([1, 2, 3])].copy()
     return {
         'tables': {
             'owners': owners,
             'cards': cards,
-            'sales': sales(keyed, owner_id=[1, 2, 3, 4, None]),
+            'sales': facts,
         },
         'keys': {'owners': 'owner_id', 'cards': 'card_id'}
         | ({'sales': 'sale_id'} if keyed else {}),
@@ -216,12 +223,15 @@ def two_turns_through_a_keyless_child(keyed: bool = True) -> dict[str, Any]:
             'shop_id': pd.Series([1, 2, 2, 1, 1, 3, 3], dtype='Int64'),
         }
     )
+    facts = sales(keyed, product_id=[1, 2, 3, 4, 5, None])
+    # Product 5 has no bridge entry and null no product. No shop counted them.
+    facts = facts[facts.product_id.isin([1, 2, 3, 4])].copy()
     return {
         'tables': {
             'shops': shops,
             'products': products,
             'stock': stock,
-            'sales': sales(keyed, product_id=[1, 2, 3, 4, 5, None]),
+            'sales': facts,
         },
         'keys': {'shops': 'shop_id', 'products': 'product_id'}
         | ({'sales': 'sale_id'} if keyed else {}),

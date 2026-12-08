@@ -62,8 +62,9 @@ and each is narrower than it looks:
 | `FORECAST n TIMEFRAMES` | `1` | `10000` |
 
 `k` selects how many scored candidates come back. For example, you can rank
-the top 24 of 201 supplied channels. The client prepares 201 parts when
-those channels are distinct and returns 24 when at least 24 can be scored. The model's own `top_k` limit of 20 applies to model-managed top-k.
+the top 25 of 30 supplied channels. After removing typed duplicates, the client
+accepts at most 200 candidates. A larger set fails before candidate reads or
+model calls. The model's own `top_k` limit of 20 applies to model-managed top-k.
 
 A forecast takes one call per step, up to the 10,000-step maximum. In Python,
 set `sdm_client.decompose.MOST_PARTS = 30` to limit a forecast to 30 calls.

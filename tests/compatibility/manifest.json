@@ -4042,7 +4042,7 @@
           "packages/structured-data-models-client/tests/test_context_indices.py::test_omitting_context_selection_keeps_the_existing_default",
           "packages/structured-data-models-client/tests/test_context_indices.py::test_context_selection_keeps_single_table_tabular_dispatch",
           "packages/structured-data-models-client/tests/test_context_indices.py::test_small_allowlist_is_not_lost_in_a_large_table_sample",
-          "packages/structured-data-models-client/tests/test_context_indices.py::test_default_draw_retries_after_excluding_scored_rows",
+          "packages/structured-data-models-client/tests/test_context_indices.py::test_explicit_population_is_selected_after_excluding_scored_rows",
           "packages/structured-data-models-client/tests/test_context_indices.py::test_explicit_context_still_obeys_sample_cap",
           "packages/structured-data-models-client/tests/test_context_indices.py::test_tabular_supplied_rows_use_the_explicit_context_selection",
           "packages/structured-data-models-client/tests/test_context_indices.py::test_tabular_empty_selection_is_refused",
@@ -5674,13 +5674,15 @@
           "packages/structured-data-models-client/tests/test_chain_aggregation_integrity.py",
           "packages/structured-data-models-client/tests/test_an_unbounded_past_window_filters_the_entities.py",
           "packages/structured-data-models-client/tests/test_missing_channel_filters.py",
-          "packages/structured-data-models-client/tests/test_exact_label_sums.py::test_filtered_sums_discard_extra_source_rows_before_adding"
+          "packages/structured-data-models-client/tests/test_exact_label_sums.py::test_filtered_sums_discard_extra_source_rows_before_adding",
+          "packages/structured-data-models-client/tests/test_target_path_completeness.py"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/LabelsTest.java",
           "java/src/test/java/com/nvidia/sdm/RelatedValueLookupsTest.java",
           "java/src/test/java/com/nvidia/sdm/NestedCountFiltersTest.java",
-          "java/src/test/java/com/nvidia/sdm/LabelArithmeticTest.java"
+          "java/src/test/java/com/nvidia/sdm/LabelArithmeticTest.java",
+          "java/src/test/java/com/nvidia/sdm/TargetPathCompletenessTest.java"
         ]
       },
       "gate": "local",
@@ -6278,9 +6280,56 @@
           "reason": "This group does not define dtype or semantic-type admission."
         }
       }
+    },
+    {
+      "id": "static-range-labels",
+      "apis": {
+        "python": [
+          "StaticRangeTarget",
+          "Schema.static_range_labels"
+        ],
+        "java": [
+          "StaticRangeTarget",
+          "Schema.staticRangeLabels"
+        ]
+      },
+      "tests": {
+        "python": [
+          "packages/structured-data-models-client/tests/test_static_range_labels.py"
+        ],
+        "java": [
+          "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java"
+        ]
+      },
+      "gate": "local",
+      "note": "Explicit static outcomes reuse exact SUM and supplied examples. Calendar/instant bounds, overlap, complete coverage, missing amounts, read limits and feature cutoffs are independent assertions. SQL and representative custom Sources are covered; real Pyramid is unavailable.",
+      "ownership": {
+        "paths": [
+          "rust/crates/sdm-core/src/materialize/static_range.rs",
+          "rust/crates/sdm-engine/src/labels.rs"
+        ],
+        "operations": [
+          "static_range_labels",
+          "materialize_examples"
+        ]
+      },
+      "scope": {
+        "scenarios": {
+          "refs": [],
+          "reason": "Focused range calculations produce labels without a model; supplied-example tests check the subsequent static regression payload."
+        },
+        "input_paths": {
+          "refs": [],
+          "reason": "This operation reads an existing admitted Schema and is not a new input route."
+        },
+        "type_contracts": {
+          "refs": [],
+          "reason": "Focused tests check exact keys and supported amount/date representations, without claiming a new general type-admission rule."
+        }
+      }
     }
   ],
-  "public_api_snapshot_sha256": "d2659513680cc7cfc08cdfb17a15cdb6ef079cef13ec93cf66214f6fcc939a89",
+  "public_api_snapshot_sha256": "722d460124c999b0b152b4d86b5f9affd64a81ed93b73e41527589d46d7b2347",
   "api_inventory": {
     "python": {
       "sdm_api.Endpoint": {
@@ -7150,8 +7199,8 @@
             "behavior": "Three eligible context IDs in a 12,000-row table are selected before sampling and all survive on frames, DuckDB and a partial custom source."
           },
           {
-            "test": "packages/structured-data-models-client/tests/test_context_indices.py::test_default_draw_retries_after_excluding_scored_rows",
-            "behavior": "Static column, condition, NOT and OR targets retry a draw after excluding all scored IDs, fill the available context and exclude those IDs from every batch."
+            "test": "packages/structured-data-models-client/tests/test_context_indices.py::test_explicit_population_is_selected_after_excluding_scored_rows",
+            "behavior": "An explicit context population excludes scored rows before selecting eligible static examples. Default seeded selection remains compatible with 2.0.0."
           },
           {
             "test": "packages/structured-data-models-client/tests/test_context_indices.py::test_explicit_context_still_obeys_sample_cap",
@@ -9819,6 +9868,24 @@
             "behavior": "SQL and custom Source reports name original tables without fabricated counts or added scans, and survive saved requests."
           }
         ]
+      },
+      "sdm_client.Schema.static_range_labels": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_static_range_labels.py::test_static_ranges_feed_static_predictions_without_future_sales",
+            "behavior": "Explicit product/date policies produce independent totals20 and0, omit incomplete outcomes, preserve IDs and prevent future events from entering static model inputs."
+          }
+        ]
+      },
+      "sdm_client.StaticRangeTarget": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_static_range_labels.py::test_static_ranges_feed_static_predictions_without_future_sales",
+            "behavior": "Explicit product/date policies produce independent totals20 and0, omit incomplete outcomes, preserve IDs and prevent future events from entering static model inputs."
+          }
+        ]
       }
     },
     "java": {
@@ -12129,6 +12196,318 @@
             "behavior": "SQL and custom Source requests retain original unavailable table names across persistence and decomposition."
           }
         ]
+      },
+      "com.nvidia.sdm.Schema#public org.apache.arrow.vector.table.Table staticRangeLabels(com.nvidia.sdm.StaticRangeTarget);": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget#public static com.nvidia.sdm.StaticRangeTarget$Builder builder();": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Bounds": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Bounds#public static com.nvidia.sdm.StaticRangeTarget$Bounds valueOf(java.lang.String);": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Bounds#public static com.nvidia.sdm.StaticRangeTarget$Bounds[] values();": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Bounds#public static final com.nvidia.sdm.StaticRangeTarget$Bounds BOTH;": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Bounds#public static final com.nvidia.sdm.StaticRangeTarget$Bounds LEFT;": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Bounds#public static final com.nvidia.sdm.StaticRangeTarget$Bounds NEITHER;": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Bounds#public static final com.nvidia.sdm.StaticRangeTarget$Bounds RIGHT;": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Builder": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget build();": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget$Builder bounds(com.nvidia.sdm.StaticRangeTarget$Bounds);": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget$Builder entity(java.lang.String, java.lang.String, java.lang.String, java.lang.String);": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget$Builder events(java.lang.String, java.lang.String, java.lang.String, java.lang.String);": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget$Builder observedBetween(java.time.LocalDateTime, java.time.LocalDateTime);": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget$Builder observedBetween(java.time.ZonedDateTime, java.time.ZonedDateTime);": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget$Builder overlap(com.nvidia.sdm.StaticRangeTarget$Overlap);": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget$Builder timezone(java.lang.String);": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Overlap": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Overlap#public static com.nvidia.sdm.StaticRangeTarget$Overlap valueOf(java.lang.String);": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Overlap#public static com.nvidia.sdm.StaticRangeTarget$Overlap[] values();": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Overlap#public static final com.nvidia.sdm.StaticRangeTarget$Overlap EACH;": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.StaticRangeTarget$Overlap#public static final com.nvidia.sdm.StaticRangeTarget$Overlap REJECT;": {
+        "capability": "static-range-labels",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes",
+            "behavior": "The public Java range request yields independent totals20 and0 with unknown outcomes omitted and future events absent from static training inputs."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticRangeLabelsTest.java#boundsAndZonedCoverageControlExactTotalsAndOverlapRefusal",
+            "behavior": "All four boundary choices yield independent timestamp totals, overlap rejection differs from count-in-each, and zoned coverage is interpreted as an instant across SQL and custom Sources."
+          }
+        ]
       }
     }
   },
@@ -12986,6 +13365,141 @@
       "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
       "record": "api_inventory/java/com.nvidia.sdm.SanitizationReport#public com.nvidia.sdm.SanitizationReport(java.lang.String, java.util.List<com.nvidia.sdm.TableSanitizationReport>);",
       "reason": "Expose unavailable table names with a new record component and constructor while preserving the existing two-argument constructor and legacy saved reports."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_contracts/static-range-labels",
+      "reason": "Add explicit bounded static range outcomes and Python/Java public journeys for the approved promotion solution, reusing exact aggregation and the existing static prediction path."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/python/sdm_client.Schema.static_range_labels",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/python/sdm_client.StaticRangeTarget",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.Schema#public org.apache.arrow.vector.table.Table staticRangeLabels(com.nvidia.sdm.StaticRangeTarget);",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget#public static com.nvidia.sdm.StaticRangeTarget$Builder builder();",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Bounds",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Bounds#public static com.nvidia.sdm.StaticRangeTarget$Bounds valueOf(java.lang.String);",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Bounds#public static com.nvidia.sdm.StaticRangeTarget$Bounds[] values();",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Bounds#public static final com.nvidia.sdm.StaticRangeTarget$Bounds BOTH;",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Bounds#public static final com.nvidia.sdm.StaticRangeTarget$Bounds LEFT;",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Bounds#public static final com.nvidia.sdm.StaticRangeTarget$Bounds NEITHER;",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Bounds#public static final com.nvidia.sdm.StaticRangeTarget$Bounds RIGHT;",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Builder",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget build();",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget$Builder bounds(com.nvidia.sdm.StaticRangeTarget$Bounds);",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget$Builder entity(java.lang.String, java.lang.String, java.lang.String, java.lang.String);",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget$Builder events(java.lang.String, java.lang.String, java.lang.String, java.lang.String);",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget$Builder observedBetween(java.time.LocalDateTime, java.time.LocalDateTime);",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget$Builder observedBetween(java.time.ZonedDateTime, java.time.ZonedDateTime);",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget$Builder overlap(com.nvidia.sdm.StaticRangeTarget$Overlap);",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Builder#public com.nvidia.sdm.StaticRangeTarget$Builder timezone(java.lang.String);",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Overlap",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Overlap#public static com.nvidia.sdm.StaticRangeTarget$Overlap valueOf(java.lang.String);",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Overlap#public static com.nvidia.sdm.StaticRangeTarget$Overlap[] values();",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Overlap#public static final com.nvidia.sdm.StaticRangeTarget$Overlap EACH;",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
+    },
+    {
+      "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
+      "record": "api_inventory/java/com.nvidia.sdm.StaticRangeTarget$Overlap#public static final com.nvidia.sdm.StaticRangeTarget$Overlap REJECT;",
+      "reason": "Expose the explicit static range operation and immutable caller-selected boundary, overlap, timezone and coverage options with direct outcome and payload assertions."
     }
   ],
   "capabilities": [

@@ -43,6 +43,10 @@ def world() -> dict[str, pd.DataFrame]:
         (i, o, rng.randrange(0, 8))
         for i, o in enumerate(rng.choices(range(600), k=1500))
     ]
+    # The target counts orders through their items. Orders with no item
+    # never contributed to this context-cut fixture; required multi-hop
+    # targets now refuse those absent bridges, which separate tests cover.
+    orders = orders.loc[orders.order_id.isin({order for _, order, _ in items})]
     return {
         'customers': pd.DataFrame({'customer_id': range(30)}),
         'products': pd.DataFrame({'product_id': range(8)}),

@@ -161,6 +161,7 @@ fn complete_in(
     prediction: i64,
 ) -> Result<Option<i64>, CoreError> {
     let Some(low) = w.start else {
+        // Finite recording coverage cannot confirm an open-lower window's entire past.
         return Ok(None);
     };
     // Labels use (start, end], whereas confirmed coverage uses [start, end).

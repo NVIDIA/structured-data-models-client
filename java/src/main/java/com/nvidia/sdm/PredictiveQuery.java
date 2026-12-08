@@ -100,7 +100,7 @@ public final class PredictiveQuery {
     return via;
   }
 
-  /** The query as the core reads it (contract 89): its text alone, or its text and {@link #via()}. */
+  /** The query as the shared contract reads it: text alone, or text with route and window-clock choices. */
   Object question() {
     if (via.isEmpty() && windowOn == null) return text;
     Map<String, Object> asked = new LinkedHashMap<>();

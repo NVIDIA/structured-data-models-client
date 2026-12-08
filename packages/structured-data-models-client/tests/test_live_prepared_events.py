@@ -13,13 +13,91 @@ import pytest
 from customer_journeys import ANCHOR, PREDICT_AT, purchases
 from test_linked_dates import described
 
-from sdm_client import KumoRelational, PredictiveQuery, Relationship, SDMClient
+from sdm_client import (
+    KumoRelational,
+    PredictiveQuery,
+    RelationalTask,
+    Relationship,
+    SDMClient,
+)
 
 URL = os.environ.get('SDM_RELATIONAL_URL')
 pytestmark = [
     pytest.mark.live_nim,
     pytest.mark.skipif(not URL, reason='set SDM_RELATIONAL_URL'),
 ]
+
+
+@pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
+@pytest.mark.parametrize('history', [True, False])
+def test_explicit_static_range_examples_return_hosted_predictions(
+    source, history, tmp_path
+):
+    from test_static_range_labels import described as range_schema
+    from test_static_range_labels import target
+
+    products = [10, 20, 30]
+    data = {
+        'Promotions': pd.DataFrame(
+            {
+                'PromotionKey': range(1, 28),
+                'ProductKey': products * 9,
+                'Discount': [0.1, 0.2, 0.15] * 9,
+                'Start': pd.to_datetime(
+                    ['2024-03-01'] * 24 + ['2024-04-01'] * 3
+                ),
+                'End': pd.to_datetime(['2024-03-07'] * 24 + ['2024-04-07'] * 3),
+            }
+        ),
+        'Products': pd.DataFrame(
+            {'ProductKey': products, 'Price': [5.0, 10.0, 15.0]}
+        ),
+        'Sales': pd.DataFrame(
+            {
+                'SaleKey': range(1, 10),
+                'ProductKey': [
+                    product for product in products for _ in range(3)
+                ],
+                'Amount': [5, 5, 10, 10, 10, 20, 15, 15, 30],
+                'SoldAt': pd.to_datetime(
+                    ['2024-03-01 12:00', '2024-03-03 12:00', '2024-03-07 23:59']
+                    * 3
+                ),
+            }
+        ),
+    }
+    if history:
+        previous = data['Sales'].copy()
+        previous['SaleKey'] += 100
+        previous['SoldAt'] -= pd.Timedelta(days=29)
+        data['Sales'] = pd.concat([previous, data['Sales']], ignore_index=True)
+    with range_schema(source, data, tmp_path) as schema:
+        with pytest.warns(UserWarning, match='(?i)incomplete'):
+            context = schema.static_range_labels(target())
+        assert context.set_index('ENTITY').TARGET.to_dict() == {
+            entity: float(20 * ((entity - 1) % 3 + 1))
+            for entity in range(1, 25)
+        }
+        predict = pd.DataFrame(
+            {
+                'ENTITY': [25, 27, 26],
+                'ANCHOR_TIMESTAMP': [
+                    pd.Timestamp('2024-04-01') - pd.Timedelta(1, 'ns')
+                ]
+                * 3,
+            }
+        )
+        if not history:
+            schema = schema.without_table('Sales')
+        request = schema.materialize_examples(
+            RelationalTask('regression', 'Promotions'),
+            context,
+            predict,
+        )
+    with SDMClient(url=URL, timeout=600) as client:
+        result = client.predict(request, model=KumoRelational()).to_pandas()
+    assert result.id.tolist() == [25, 27, 26]
+    assert result.prediction.notna().all()
 
 
 @pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])

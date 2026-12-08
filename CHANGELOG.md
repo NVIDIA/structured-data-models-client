@@ -13,7 +13,7 @@ these packages. The three Python distributions share one version.
   require a minor release under the compatibility policy.
 - Public Python exports remain available. Additions include `via`, `window_on`,
   `context_indices`, `timestamp_formats`, `Column.timestamp_format`,
-  `Schema.with_unique_relationship`, and optional Source capabilities for
+  `Schema.with_unique_relationship`, `Schema.static_range_labels`, `StaticRangeTarget`, and optional Source capabilities for
   grouped relations, derived times and path totals. Existing Sources can leave
   these capabilities disabled and use bounded fallback reads.
 - Context selection is independent of the entities being scored. Explicit
@@ -25,7 +25,7 @@ these packages. The three Python distributions share one version.
   identities in results. Static categorical ID targets are accepted without
   exposing their answer-bearing links as features. The fixed client-side
   10-class check is removed; deployment class limits still apply at the model.
-- Ranking accepts more than 200 supplied candidates and more than 20 results;
+- Ranking accepts up to 200 distinct supplied candidates and more than 20 results;
   model-managed `top_k` remains limited to 20. Forecasts accept 1–10,000 steps.
   Entity lists intersect explicit scoring indices, so excluded indices no
   longer bypass the PQL entity selection. Unsupported ranking options are
@@ -34,13 +34,31 @@ these packages. The three Python distributions share one version.
   some diagnostic codes change as detailed below. In particular, integer
   overflow and order-dependent float sums are corrected; labels are not
   promised to match 2.0.0 bit for bit.
-- Native host/core contract versions 76–98 are internal matching-build
+- Native host/core contract versions 76–99 are internal matching-build
   versions, not model HTTP API versions. The generated `sdm_api` model types
   are unchanged. Saved request state now retains temporal/composite identity
   metadata locally; matching Python/Java bindings and native builds are
   required. This internal version change alone is not a public API removal.
 
 ### Changed
+
+- Static range labels calculate each promotion's sales total using explicit
+  product keys, period bounds, timezone, overlap policy and confirmed history.
+  Complete periods without sales yield zero. Incomplete periods and missing
+  amounts are reported and excluded from training. The resulting examples use
+  the existing static prediction path, with features cut off before outcomes begin.
+- Multi-hop target aggregation rejects missing required links and missing bridge
+  entries within target windows, even when a target `WHERE` excludes the affected
+  event. Every required bridge edge must be valid. Explicitly allowed unlinked
+  alternate keys and permitted incomplete or unmatched composite keys remain
+  excluded from totals; later required links are still checked. Repeated paths
+  count each event once per entity. This check applies only to the selected
+  prediction target, preserving entity filters, ordinary single-hop relationships
+  and graph sampling.
+- Floating-point category IDs retain their original values in classification,
+  saved requests and results. Numeric regression keeps its existing precision.
+- Composite links report unmatched complete keys. Strict relationships sharing
+  a target reuse its validated keys within the request, and recheck on the next request.
 
 - **A window counts by one clock, and `window_on` picks it.**
   A window used to count by the aggregated table's own time alone: "top categories per customer" was refused because products have no purchase time, and with `products.created_at` it counted products created in the window that the customer ever bought.
@@ -182,7 +200,8 @@ these packages. The three Python distributions share one version.
   The client now sends the whole route as one statement, and the database adds up each example's window with running totals over each entity's or shared parent's rows, sorted once, so only one number per example comes back.
   Float sums and averages, integer averages and decimals are read a link at a time and use the shared exact accumulator. Integer SQL totals are returned in exact parts and combined before conversion to the model's float32 label.
   The SQL optimization preserves the exact arithmetic described below; it does not promise the overflow or rounding behavior of 2.0.0.
-  A source of your own, frames, and a route through a table of a column's values that the client builds itself are read a step at a time, as before.
+  A Source without exact path-total support, frames, and routes through internal value tables are read a step at a time.
+  Source-provided sum components must fit signed 64-bit integers. A wider out-of-range component is refused rather than treated as an empty sum. This path does not promise unbounded SQL group sizes.
 - **Integer sums no longer wrap, and sums and means do not depend on row order.**
   In 2.0.0, an integer `SUM` used signed 64-bit wrapping arithmetic: `i64::MAX + 1` produced approximately `-9.22e18`. It now accumulates exactly and produces approximately `+9.22e18`, rounded once to the model's float32 label.
   `SUM` and `AVG` also accumulate float32-converted inputs exactly and round once, so cancellation and source row order can change labels relative to 2.0.0. Integer means use the exact sum divided by the count. This applies to frames, custom Sources and SQL paths alike.

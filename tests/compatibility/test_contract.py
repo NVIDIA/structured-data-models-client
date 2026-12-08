@@ -255,6 +255,7 @@ def test_helper_api_registry_has_real_behavior_tests_and_declared_scope():
         'column-explanations',
         'window-clock',
         'path-choice',
+        'static-range-labels',
     }
 
 

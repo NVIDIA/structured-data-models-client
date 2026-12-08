@@ -701,6 +701,21 @@ fn target(
                     .collect(),
             )
         }
+        (Kind::Multiclass, Labels::Float64(values)) => {
+            let mut seen = BTreeSet::new();
+            (
+                Dtype::Float64,
+                values
+                    .iter()
+                    .map(|v| float_cell(*v, TARGET))
+                    .collect::<Result<_, _>>()?,
+                values
+                    .iter()
+                    .filter(|v| seen.insert((**v + 0.0).to_bits()))
+                    .map(|v| float_text(*v))
+                    .collect(),
+            )
+        }
         (Kind::Regression, Labels::Float(values)) => (
             Dtype::Float32,
             values
@@ -722,8 +737,10 @@ fn target(
             values.iter().map(|v| Value::Bool(*v)).collect(),
             vec![],
         ),
-        (Kind::Regression, Labels::Text(_)) => {
-            return Err(internal("a regression's labels are text"));
+        (Kind::Regression, Labels::Text(_) | Labels::Float64(_)) => {
+            return Err(internal(
+                "a regression's labels have a classification-only type",
+            ));
         }
     })
 }
@@ -948,14 +965,20 @@ fn supplied_target(
 
 /// Link encoding for either source; scalar task labels are unused.
 pub fn build_links(sampled: &Sampled, target: &LinkTarget) -> Result<Built, CoreError> {
-    build_mode(sampled, Some(target), None)
+    build_mode(sampled, Some(target), None, &[])
 }
 
 /// The payload of one batch's request, as the reference's engine builds it
 /// (`predict_request_to_json`) and its client then sends it, the context
 /// that answers the question taken out.
 pub fn build(sampled: &Sampled) -> Result<Built, CoreError> {
-    build_mode(sampled, None, None)
+    build_excluding(sampled, &[])
+}
+
+/// Remove globally scored context examples after the caller's sample has
+/// been selected, keeping the same instance IDs across prediction batches.
+pub fn build_excluding(sampled: &Sampled, excluded: &[usize]) -> Result<Built, CoreError> {
+    build_mode(sampled, None, None, excluded)
 }
 
 /// Caller-provided labels are retained, including overlapping context examples.
@@ -969,13 +992,14 @@ pub fn build_supplied(
     link: Option<&LinkTarget>,
     supplied: &Supplied<'_>,
 ) -> Result<Built, CoreError> {
-    build_mode(sampled, link, Some(supplied))
+    build_mode(sampled, link, Some(supplied), &[])
 }
 
 fn build_mode(
     sampled: &Sampled,
     link: Option<&LinkTarget>,
     supplied: Option<&Supplied<'_>>,
+    excluded: &[usize],
 ) -> Result<Built, CoreError> {
     let examples = sampled.num_train + sampled.num_test;
     if sampled.anchors.len() != examples
@@ -1114,7 +1138,27 @@ fn build_mode(
         } else {
             None
         };
-    let (target_dtype, mut target_cells, classes) = match link {
+    // Determine exclusions before deriving classes, so a class represented
+    // only by scored rows cannot become a prediction answer.
+    let answered = if supplied.is_some() {
+        BTreeSet::new()
+    } else {
+        let mut answered = answering(
+            &instance,
+            sampled.num_train,
+            sampled.windowed,
+            anchor_column.as_deref(),
+            &reference,
+        )?;
+        if excluded.iter().any(|&row| row >= sampled.num_train) {
+            return Err(internal(
+                "an excluded context instance is outside the context",
+            ));
+        }
+        answered.extend(excluded.iter().copied());
+        answered
+    };
+    let (target_dtype, mut target_cells, mut classes) = match link {
         Some(link) => (
             Dtype::StringList,
             link_target_cells(link, sampled.float_text)?,
@@ -1125,6 +1169,17 @@ fn build_mode(
             None => target(kind, &sampled.labels, sampled.float_text)?,
         },
     };
+    if kind == Kind::Multiclass && link.is_none() && supplied.is_none() && !excluded.is_empty() {
+        let keep: Vec<bool> = (0..sampled.num_train)
+            .map(|row| !answered.contains(&row))
+            .collect();
+        classes = target(
+            kind,
+            &sampled.labels.clone().kept(&keep),
+            sampled.float_text,
+        )?
+        .2;
+    }
     target_cells.resize(examples, Value::Null);
     instance.columns.push(FrameColumn {
         name: TARGET.to_owned(),
@@ -1332,17 +1387,6 @@ fn build_mode(
 
     // The context that answers the question, taken out of both the
     // instance table and the related rows that hang off it.
-    let answered = if supplied.is_some() {
-        BTreeSet::new()
-    } else {
-        answering(
-            &instance,
-            num_train,
-            sampled.windowed,
-            anchor_column.as_deref(),
-            &reference,
-        )?
-    };
     // The context rows sent: those left once the rows that answer the
     // question are taken out (`context-all-scored.md`). None left is no
     // request: refused here, where it is known, with the same words a

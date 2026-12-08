@@ -53,6 +53,17 @@ class RoutesInAnyDirectionTest {
     return out;
   }
 
+  /** Keep only facts previously counted by some entity; preserve original sale IDs and oracles. */
+  static Map<String, List<Object>> linkedSales(
+      Map<String, List<Object>> facts, String column, Set<Object> allowed) {
+    List<Integer> kept = new ArrayList<>();
+    for (int row = 0; row < facts.get(column).size(); row++)
+      if (facts.get(column).get(row) != null && allowed.contains(facts.get(column).get(row))) kept.add(row);
+    Map<String, List<Object>> out = new LinkedHashMap<>();
+    facts.forEach((name, values) -> out.put(name, kept.stream().map(values::get).toList()));
+    return out;
+  }
+
   static Table arrow(RootAllocator allocator, Map<String, List<Object>> table) {
     List<FieldVector> columns = new ArrayList<>();
     try {
@@ -139,7 +150,8 @@ class RoutesInAnyDirectionTest {
     Map<String, Map<String, List<Object>>> tables = new LinkedHashMap<>();
     tables.put("regions", Map.of("region_id", List.of(1L, 2L, 3L)));
     tables.put("shops", shops);
-    tables.put("sales", sales(Map.of("city", saleCity)));
+    // Nice has no region, Rome no shop and null no city: none contributed.
+    tables.put("sales", linkedSales(sales(Map.of("city", saleCity)), "city", Set.of("Paris", "Lyon")));
     return new Shape(tables, Map.of("regions", "region_id", "shops", "shop_id", "sales", "sale_id"),
         List.of(new Relationship("sales", "city", "shops", "city"),
             new Relationship("shops", "region_id", "regions", "region_id")),
@@ -166,7 +178,8 @@ class RoutesInAnyDirectionTest {
     Map<String, Map<String, List<Object>>> tables = new LinkedHashMap<>();
     tables.put("owners", Map.of("owner_id", List.of(1L, 2L, 3L, 4L)));
     tables.put("cards", cards);
-    tables.put("sales", sales(Map.of("owner_id", saleOwner)));
+    // Owner 4 has no card and null no owner: neither contributed to a city.
+    tables.put("sales", linkedSales(sales(Map.of("owner_id", saleOwner)), "owner_id", Set.of(1L, 2L, 3L)));
     return new Shape(tables, Map.of("owners", "owner_id", "cards", "card_id", "sales", "sale_id"),
         List.of(new Relationship("cards", "owner_id", "owners", "owner_id"),
             new Relationship("sales", "owner_id", "owners", "owner_id")),
@@ -197,7 +210,8 @@ class RoutesInAnyDirectionTest {
     tables.put("shops", Map.of("shop_id", List.of(1L, 2L, 3L, 4L)));
     tables.put("products", Map.of("product_id", List.of(1L, 2L, 3L, 4L, 5L)));
     tables.put("stock", stock);
-    tables.put("sales", sales(Map.of("product_id", saleProduct)));
+    // Product 5 has no stock entry and null no product: no shop counted them.
+    tables.put("sales", linkedSales(sales(Map.of("product_id", saleProduct)), "product_id", Set.of(1L, 2L, 3L, 4L)));
     return new Shape(tables, Map.of("shops", "shop_id", "products", "product_id", "sales", "sale_id"),
         List.of(new Relationship("sales", "product_id", "products", "product_id"),
             new Relationship("stock", "product_id", "products", "product_id"),

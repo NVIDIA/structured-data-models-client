@@ -175,7 +175,7 @@ def test_small_allowlist_is_not_lost_in_a_large_table_sample(source, tmp_path):
         "Customers.Segment = 'Gold' OR Customers.Age > 60",
     ],
 )
-def test_default_draw_retries_after_excluding_scored_rows(
+def test_explicit_population_is_selected_after_excluding_scored_rows(
     source, target, tmp_path
 ):
     data = pd.DataFrame(
@@ -191,6 +191,7 @@ def test_default_draw_retries_after_excluding_scored_rows(
         )
         options = dict(
             model=KumoRelational(),
+            context_indices=list(range(2000)),
             num_context_samples=1000,
             max_pq_iterations=1,
             random_seed=38,
@@ -208,6 +209,127 @@ def test_default_draw_retries_after_excluding_scored_rows(
         )
 
 
+@pytest.mark.parametrize('source', ['frames', 'duckdb', 'partner', 'partial'])
+@pytest.mark.parametrize('target', ['Score', 'Group'])
+@pytest.mark.parametrize('rows_per_call', [3, 2])
+def test_default_static_context_preserves_the_original_seeded_prefix(
+    source, target, rows_per_call, tmp_path
+):
+    # Independently captured from the released 2.0.0 SDK. The requested
+    # prefix is selected before scored rows are removed; it is not refilled.
+    expected = {
+        'frames': [
+            (0, 16),
+            (1, 15),
+            (2, 18),
+            (3, 19),
+            (4, 9),
+            (5, 7),
+            (6, 17),
+            (8, 6),
+            (9, 10),
+            (10, 3),
+            (11, 0),
+        ],
+        'duckdb': [
+            (0, 7),
+            (1, 3),
+            (2, 17),
+            (3, 14),
+            (4, 4),
+            (5, 21),
+            (6, 0),
+            (7, 1),
+            (9, 19),
+            (10, 8),
+            (11, 18),
+        ],
+        'partner': [
+            (0, 14),
+            (1, 11),
+            (2, 2),
+            (3, 4),
+            (4, 10),
+            (7, 8),
+            (8, 17),
+            (9, 3),
+            (10, 19),
+            (11, 16),
+        ],
+    }
+    anchor = pd.Timestamp('2024-06-01')
+    tables = {
+        'Customers': pd.DataFrame(
+            {
+                'CustomerKey': range(24),
+                'Group': ['a', 'b', 'c'] * 8,
+                'Score': [float(i * 3) for i in range(24)],
+            }
+        ),
+        'Sales': pd.DataFrame(
+            [
+                (
+                    i * 16 + j,
+                    i,
+                    float((i + 1) * ((j % 3) + 1)),
+                    anchor - pd.Timedelta(days=150 - j * 10),
+                )
+                for i in range(24)
+                for j in range(16)
+            ],
+            columns=['SaleKey', 'CustomerKey', 'Amount', 'SoldAt'],
+        ),
+    }
+    connection = (
+        nullcontext(
+            PartialPartnerSource({n: arrow(t) for n, t in tables.items()})
+        )
+        if source == 'partial'
+        else opened(source, tables, tmp_path)
+    )
+    with connection as db:
+        options = dict(
+            primary_keys={'Customers': 'CustomerKey', 'Sales': 'SaleKey'},
+            time_columns={'Sales': 'SoldAt'},
+            relationships=[
+                Relationship('Sales', 'CustomerKey', 'Customers', 'CustomerKey')
+            ],
+        )
+        schema = (
+            Schema.from_data(tables, **options)
+            if db is None
+            else Schema.from_source(db, **options)
+        )
+        request = PredictiveQuery(
+            f'PREDICT Customers.{target} FOR EACH Customers.CustomerKey', schema
+        ).materialize(
+            model=KumoRelational(),
+            indices=[23, 20, 22],
+            anchor_time=anchor,
+            random_seed=42,
+            num_context_samples=12,
+            num_neighbors=[8, 8],
+            rows_per_call=rows_per_call,
+        )
+    expected_rows = expected['partner' if source == 'partial' else source]
+    for payload in request.payloads:
+        context = frame(payload['context']['instance_table'])
+        assert (
+            list(
+                zip(
+                    context.instance_id,
+                    context.__kumo_entity_ref_0,
+                    strict=True,
+                )
+            )
+            == expected_rows
+        )
+        assert set(context.__kumo_entity_ref_0).isdisjoint({23, 20, 22})
+        assert context.TARGET.tolist() == [
+            tables['Customers'].loc[key, target] for _, key in expected_rows
+        ]
+
+
 def test_explicit_context_still_obeys_sample_cap():
     schema = Schema.from_data(
         {'Customers': customers()}, primary_keys={'Customers': 'CustomerKey'}
@@ -221,6 +343,28 @@ def test_explicit_context_still_obeys_sample_cap():
     context = frame(request.payloads[0]['context']['instance_table'])
     assert len(context) == 7
     assert set(context.__kumo_entity_ref_0) <= set(range(60)) - set(SCORED)
+
+
+@pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
+def test_duplicate_context_ids_are_one_example_and_invalid_ids_are_rejected(
+    source, tmp_path
+):
+    with described(source, tmp_path) as schema:
+        query = PredictiveQuery(QUERY, schema)
+        request = query.materialize(
+            indices=[95],
+            context_indices=[76, 76, 77, 77],
+            num_context_samples=100,
+            model=KumoRelational(),
+        )
+        context = frame(request.payloads[0]['context']['instance_table'])
+        assert set(context.__kumo_entity_ref_0) == {76, 77}
+        assert len(context) == 2
+        for ids in ([76, 999], [76, None], [76, 77.5]):
+            with pytest.raises(StructuredDataError):
+                query.materialize(
+                    indices=[95], context_indices=ids, model=KumoRelational()
+                )
 
 
 def test_tabular_supplied_rows_use_the_explicit_context_selection():

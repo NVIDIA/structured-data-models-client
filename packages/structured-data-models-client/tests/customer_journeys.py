@@ -124,7 +124,9 @@ def purchases():
 
 
 @contextmanager
-def described(source, tables, scratch, *, timestamp_formats=None):
+def described(
+    source, tables, scratch, *, timestamp_formats=None, expect_time_bounds=True
+):
     keys = {
         name: 'SaleKey'
         if name == 'Sales'
@@ -158,7 +160,7 @@ def described(source, tables, scratch, *, timestamp_formats=None):
         )
         yield Schema.from_source(db, **options)
         required = {'preview', 'scan'}
-        if not timestamp_formats:
+        if not timestamp_formats and expect_time_bounds:
             required.add('time_bounds')
         assert required <= set(db.asked), db.asked
         assert set(db.asked) <= {

@@ -10,10 +10,10 @@
 //!
 //! `materialize` refuses, in the client's order, what the client refuses
 //! of a ranking before it gathers anything: a prediction statistic, a
-//! ranking over no aggregation or over filtered rows, no candidates, none
-//! left once each is kept once, a window with no start, a candidate that cannot be written into its
-//! question, and a `top_k` that is not a number of candidates the model
-//! ranks; then gathers each question in turn, as the client gathers each
+//! ranking over no aggregation, no candidates, none
+//! left once each is kept once, more than 200 distinct candidates, a window
+//! with no start, a candidate that cannot be written into its
+//! question, and a `top_k` that is not a positive number of candidates; then gathers each question in turn, as the client gathers each
 //! part with a materializer of its own, a refusal naming the candidate it
 //! happened in (`ranking_candidate`, its position among those given, and
 //! `ranking_parts`).
@@ -119,6 +119,18 @@ pub(crate) async fn materialize(
             "candidates is empty, so there is nothing to rank",
             "candidates",
         ));
+    }
+    // One full materialization and model call per distinct candidate. Refuse
+    // before constructing any candidate question or reading its source data.
+    const CANDIDATE_LIMIT: usize = 200;
+    if kept.len() > CANDIDATE_LIMIT {
+        return Err(refused(
+            Sentence::CandidatesLimit,
+            "the number of distinct ranking candidates exceeds the supported limit",
+            "candidates",
+        )
+        .with_field("count", count(kept.len()))
+        .with_field("limit", count(CANDIDATE_LIMIT)));
     }
     // How the column ranked travels (`_how_the_column_travels`), which
     // decides how each candidate is written.

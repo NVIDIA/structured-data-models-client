@@ -43,7 +43,10 @@ search:
   steps, read from its own side, break has no label (a step into a
   table of values breaks on a null, not on a value nothing else holds);
   any other entity joined to no row gets 0 for `SUM`, `COUNT` and `COUNT_DISTINCT` and no
-  label otherwise.
+  label otherwise. For multi-hop targets (approved 7 Dec), every required
+  link of an in-window fact must exist, including intermediate bridge
+  entries. Missing links refuse instead of silently dropping facts; an
+  optional final child and existing single-hop behavior are preserved.
 - **Window** `(anchor + start, anchor + end]` on the aggregated table's
   time; a null time, or for an aggregation of a column a null value, is
   skipped.
@@ -422,7 +425,7 @@ class Answer:
         )
 
 
-def answer(case: Any) -> Answer:
+def answer(case: Any, *, context_anchor: pd.Timestamp | None = None) -> Answer:
     """The oracle's answer to `case`, or `NoAnswer` naming the rule that
     leaves none. Rules about the column hold before rules about routes:
     a schema refuses a declaration before a query is read."""
@@ -566,7 +569,7 @@ def answer(case: Any) -> Answer:
             held = found_read[1].get(int(row), [])
             if pd.notna(value) and held and held[0] is not None:
                 static[_plain(value)] = held[0]
-    return Answer(
+    result = Answer(
         task_of(question),
         entities,
         members,
@@ -575,6 +578,69 @@ def answer(case: Any) -> Answer:
         static,
         route if keyed or named is not None else None,
     )
+    if context_anchor is not None:
+        empty = no_context(case, result, context_anchor)
+        try:
+            require_complete(case, result, context_anchor)
+        except NoAnswer as no:
+            if empty:
+                # Both causes are independently proved. Refusal order is
+                # not a semantic promise; neither permits returning totals.
+                raise NoAnswer('required-links-or-no-context', str(no)) from no
+            raise
+        if empty:
+            raise NoAnswer('no-context')
+    return result
+
+
+def context_anchors(case: Any, latest: pd.Timestamp) -> Iterator[pd.Timestamp]:
+    """The declared context schedule, independent of the SDK's observations."""
+    yield latest
+    if not case.question.windowed:
+        return
+    step = pd.Timedelta(days=case.question.end - case.question.start)
+    first = times(case).min()
+    anchor = latest - step
+    while anchor >= first:
+        yield anchor
+        anchor -= step
+
+
+def require_complete(case: Any, found: Answer, latest: pd.Timestamp) -> None:
+    """Approved required-link completeness for multi-hop target windows.
+
+    Check actual row joins, including every outgoing bridge edge, before
+    target or entity filters. A missing required parent or intermediate
+    bridge entry has no complete answer. A parent need not have a final
+    child entity. Single logical links retain their prior semantics.
+    Physical existence and temporal eligibility differ: a future parent
+    exists, but does not propagate obligations to later steps.
+    """
+    route = found.route
+    if not case.question.windowed or route is None or len(route) < 2:
+        return
+    tables = case.grown.tables
+    when = times(case)
+    for anchor in context_anchors(case, latest):
+        lower = anchor + pd.Timedelta(days=case.question.start)
+        upper = anchor + pd.Timedelta(days=case.question.end)
+        rows = set(when.index[(when > lower) & (when <= upper)])
+        for index, step in enumerate(route):
+            pairs = walk(tables, (step,), step.start)
+            pairs = pairs[pairs['row'].isin(rows)]
+            final_child = index == len(route) - 1 and not step.forward
+            missing = rows - set(pairs['row'])
+            if missing and not final_child:
+                raise NoAnswer(
+                    'required-links',
+                    f'{step.link.named}: rows {sorted(missing)} have no '
+                    f'required match in {step.end}',
+                )
+            rows = set(pairs['at'])
+            clock = case.grown.times.get(step.end)
+            if clock and index < len(route) - 1:
+                at = pd.to_datetime(tables[step.end][clock])
+                rows.intersection_update(at.index[at <= upper])
 
 
 def dtype_of(series: pd.Series) -> str:
@@ -886,20 +952,12 @@ def no_context(case: Any, found: Answer, latest: pd.Timestamp) -> bool:
     anchor one window's length before the last, `latest - k * (end -
     start)`, while it is not before the aggregated table's first time.
     No example exists to learn from, and the client must say so."""
-    first = times(case).min()
-    if pd.isna(first):
+    if pd.isna(times(case).min()):
         return True
-    question = case.question
-    if not question.windowed:
-        return not labelled(case, found, latest)
-    step = pd.Timedelta(days=question.end - question.start)
-    anchor = latest
-    while True:
-        if labelled(case, found, anchor):
-            return False
-        anchor -= step
-        if anchor < first:
-            return True
+    return not any(
+        labelled(case, found, anchor)
+        for anchor in context_anchors(case, latest)
+    )
 
 
 # --- typed equality ------------------------------------------------------------

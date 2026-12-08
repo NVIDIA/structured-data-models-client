@@ -79,6 +79,106 @@ def labels(schema, query=QUERY):
     return {int(row.ENTITY): float(row.TARGET) for row in frame.itertuples()}
 
 
+def test_shared_unique_parent_is_checked_once_per_request_and_refreshed():
+    from sdm_client.provider import Scan
+
+    class Observed(PartialPartnerSource):
+        def __init__(self, data):
+            super().__init__(data)
+            self.validation_reads = []
+
+        def answer(self, request, expected):
+            if (
+                isinstance(request, Scan)
+                and request.table.table == 'Products'
+                and tuple(request.columns) == ('ProductCode',)
+                and not request.filters
+                and request.limit is not None
+                and request.limit > 1000
+            ):
+                self.validation_reads.append(request)
+            return super().answer(request, expected)
+
+    data = shop()
+    data['Returns'] = data['Sales'].copy()
+    source = Observed({name: arrow(table) for name, table in data.items()})
+    other = Relationship('Returns', 'ProductCode', 'Products', 'ProductCode')
+    schema = (
+        Schema.from_source(
+            source,
+            primary_keys={
+                'Products': 'ProductKey',
+                'Sales': 'SaleKey',
+                'Returns': 'SaleKey',
+            },
+            time_columns={'Sales': 'OrderDate', 'Returns': 'OrderDate'},
+            relationships=[LINK, other],
+        )
+        .with_unique_relationship(LINK)
+        .with_unique_relationship(other)
+    )
+    source.validation_reads.clear()
+    assert len(labels(schema)) == 30
+    assert len(source.validation_reads) == 1
+    changed = data['Products'].copy()
+    changed.loc[0, 'ProductCode'] = changed.loc[1, 'ProductCode']
+    source.tables['Products'] = arrow(changed)
+    with pytest.raises(StructuredDataError, match='more than one|unique'):
+        labels(schema)
+    assert len(source.validation_reads) == 2
+
+
+@pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
+@pytest.mark.parametrize('broken_downstream', [False, True])
+def test_explicit_unlinked_permission_preserves_required_downstream_path(
+    source, broken_downstream, tmp_path
+):
+    from test_linked_dates import described
+
+    data = shop()
+    data['Products']['CategoryKey'] = [i % 3 for i in range(30)]
+    data['Categories'] = pd.DataFrame({'CategoryKey': range(4)})
+    orphan = data['Sales'].iloc[[120]].copy()
+    orphan['SaleKey'] = 999
+    orphan['ProductCode'] = 999
+    orphan['Amount'] = 999_999.0
+    data['Sales'] = pd.concat([data['Sales'], orphan], ignore_index=True)
+    if broken_downstream:
+        data['Products'].loc[0, 'CategoryKey'] = 999
+    options = dict(
+        primary_keys={
+            'Products': 'ProductKey',
+            'Sales': 'SaleKey',
+            'Categories': 'CategoryKey',
+        },
+        time_columns={'Sales': 'OrderDate'},
+        relationships=[
+            LINK,
+            Relationship(
+                'Products', 'CategoryKey', 'Categories', 'CategoryKey'
+            ),
+        ],
+    )
+    with described(source, data, options, tmp_path) as schema:
+        strict = schema.with_unique_relationship(LINK, allow_unlinked=True)
+        query = PredictiveQuery(
+            'PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Categories.CategoryKey',
+            strict,
+        )
+        if broken_downstream:
+            with pytest.raises(StructuredDataError, match='reach'):
+                query.labels(100, anchor_time=ANCHOR)
+        else:
+            with pytest.warns(UserWarning, match='unlinked'):
+                got = query.labels(100, anchor_time=ANCHOR)
+            assert got.set_index('ENTITY').TARGET.to_dict() == {
+                0: 90.0,
+                1: 140.0,
+                2: 180.0,
+                3: 0.0,
+            }
+
+
 @pytest.mark.parametrize('source', SOURCES)
 @pytest.mark.parametrize('codes', ['integer', 'text', 'widened'])
 def test_unique_alternate_key_preserves_product_ids_totals_and_filters(

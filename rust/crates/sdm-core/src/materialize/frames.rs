@@ -16,7 +16,11 @@ struct Owner {
     snapshot: Snapshot,
     graph: Graph,
     types: sdm_schema::assemble::HostTypes,
-    identity_types: BTreeMap<(String, String), DataType>,
+    // Physical input types survive normalization, including DATE and zoned time.
+    received_types: BTreeMap<(String, String), DataType>,
+    // Normalized timestamps cannot retain each text value's calendar/offset
+    // meaning. Keep shared input buffers for operations that need that meaning.
+    original_time_text: BTreeMap<(String, String), ArrayRef>,
     folds: Vec<sdm_contract::graph::FoldedKey>,
     /// The continuing neighbor stream, shared with the graphs a request
     /// adds tables of values to ([`FrameGraph::with_tables`]).
@@ -63,7 +67,8 @@ impl FrameGraph {
             snapshot: Snapshot::new(graph, input)?,
             graph: graph.clone(),
             types: Default::default(),
-            identity_types: BTreeMap::new(),
+            received_types: BTreeMap::new(),
+            original_time_text: BTreeMap::new(),
             folds: vec![],
             neighbors: Arc::new(Mutex::new(Mt19937::seeded(123))),
             busy: AtomicBool::new(false),
@@ -93,6 +98,13 @@ impl FrameGraph {
         self.0.snapshot.column(table, column)
     }
 
+    pub(super) fn original_time_text(&self, table: &str, column: &str) -> Option<ArrayRef> {
+        self.0
+            .original_time_text
+            .get(&(table.to_owned(), column.to_owned()))
+            .cloned()
+    }
+
     /// This graph as `graph` holds it, for one request: the tables
     /// `replaced` names read from their rows there, every other from its
     /// rows here, sharing this graph's neighbor stream. How a request adds
@@ -112,6 +124,13 @@ impl FrameGraph {
         mut replaced: BTreeMap<String, RecordBatch>,
         description: SourceDescription,
     ) -> Result<FrameGraph, CoreError> {
+        let original_time_text = self
+            .0
+            .original_time_text
+            .iter()
+            .filter(|((table, _), _)| !replaced.contains_key(table))
+            .map(|(column, values)| (column.clone(), Arc::clone(values)))
+            .collect();
         let mut input = BTreeMap::new();
         let mut primary_keys = BTreeMap::new();
         for table in &graph.tables {
@@ -135,7 +154,8 @@ impl FrameGraph {
             snapshot,
             graph: graph.clone(),
             types: self.0.types.clone(),
-            identity_types: self.0.identity_types.clone(),
+            received_types: self.0.received_types.clone(),
+            original_time_text,
             folds: self.0.folds.clone(),
             neighbors: Arc::clone(&self.0.neighbors),
             busy: AtomicBool::new(false),
@@ -145,8 +165,11 @@ impl FrameGraph {
         self.0.snapshot.column_type(table, column)
     }
     pub(super) fn identity_type(&self, table: &str, column: &str) -> Option<&DataType> {
+        self.received_type(table, column)
+    }
+    pub(super) fn received_type(&self, table: &str, column: &str) -> Option<&DataType> {
         self.0
-            .identity_types
+            .received_types
             .get(&(table.to_owned(), column.to_owned()))
     }
     pub(super) fn description(&self) -> SourceDescription {
@@ -467,7 +490,8 @@ pub(crate) fn prepare(
     let graph = native.topology.clone();
     let times = Times::for_frames(crate::describe::text_reader(facts)?);
     let mut tables = BTreeMap::new();
-    let mut identity_types = BTreeMap::new();
+    let mut received_types = BTreeMap::new();
+    let mut original_time_text = BTreeMap::new();
     for (name, id) in names.into_iter().zip(input.tables) {
         let Some(Attachment::Arrow(data)) = attachments.remove(&id) else {
             return Err(internal("frame table is not Arrow"));
@@ -481,22 +505,29 @@ pub(crate) fn prepare(
             .find(|t| t.name == name)
             .ok_or_else(|| internal("frame table is absent from schema"))?;
         super::date_keys::validate_frame(original, &data)?;
-        for key in &original.primary_key {
-            let Ok(field) = identity_schema.field_with_name(key) else {
-                continue;
-            };
+        for field in identity_schema.fields() {
             let mut dtype = field.data_type();
             while let DataType::Dictionary(_, value) = dtype {
                 dtype = value.as_ref();
             }
-            identity_types.insert((name.clone(), key.clone()), dtype.clone());
+            received_types.insert((name.clone(), field.name().clone()), dtype.clone());
         }
         let data = with_folds(data, &name, &folded.folds)?;
         let table = graph
             .table(&name)
             .ok_or_else(|| internal("frame table is absent from schema"))?;
         let data = crate::frame_schema::graph_columns(data, table)?;
-        let rows = times.read(asker, table, one_batch(&data)?)?;
+        let rows = one_batch(&data)?;
+        for (field, values) in rows.schema().fields().iter().zip(rows.columns()) {
+            if matches!(values.data_type(), DataType::Utf8 | DataType::LargeUtf8)
+                && table
+                    .column(field.name())
+                    .is_some_and(|c| c.stype == sdm_contract::ops::Stype::Timestamp)
+            {
+                original_time_text.insert((name.clone(), field.name().clone()), Arc::clone(values));
+            }
+        }
+        let rows = times.read(asker, table, rows)?;
         if tables.insert(name, rows).is_some() {
             return Err(internal("duplicate frame table name"));
         }
@@ -553,7 +584,8 @@ pub(crate) fn prepare(
         snapshot,
         graph,
         types: read.types,
-        identity_types,
+        received_types,
+        original_time_text,
         folds: folded.folds,
         neighbors: Arc::new(Mutex::new(Mt19937::seeded(123))),
         busy: AtomicBool::new(false),

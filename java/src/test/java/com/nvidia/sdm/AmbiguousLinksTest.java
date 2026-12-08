@@ -84,6 +84,19 @@ class AmbiguousLinksTest {
         t.put("order_id", range(2 * ORDERS, i -> (long) (i / 2)));
         t.put("at", range(2 * ORDERS, i -> placed.get(i / 2)));
       }
+      case "shipped_details" -> {
+        // Only facts with a complete required route; the original details
+        // oracle below already excludes the last order's unshipped lines.
+        t = table("details");
+        var shipTo = table("orders").get(SHIP_TO);
+        var orderIds = t.get("order_id");
+        var kept = new LinkedHashMap<String, List<Object>>();
+        for (String column : t.keySet()) kept.put(column, new ArrayList<>());
+        for (int row = 0; row < orderIds.size(); row++)
+          if (shipTo.get((int) (long) (Long) orderIds.get(row)) != null)
+            for (String column : t.keySet()) kept.get(column).add(t.get(column).get(row));
+        t = kept;
+      }
       case "zoned_addresses" -> {
         // The first address is in zone 1.
         t.put("address_id", new ArrayList<>(ADDRESS_IDS));
@@ -431,7 +444,7 @@ class AmbiguousLinksTest {
     List<Relationship> links = new ArrayList<>(TWO_LINKS);
     links.add(new Relationship("details", "order_id", "orders", "order_id"));
     var got = said("PREDICT COUNT(details.*, 0, 30, days) FOR EACH orders." + SHIP_TO,
-        linked("addresses", "addresses", "orders", "orders", "details", "details"), links);
+        linked("addresses", "addresses", "orders", "orders", "details", "shipped_details"), links);
     assertEveryAddressAtTheAnchor(got.labels());
     var shipTo = table("orders").get(SHIP_TO);
     var rows = table("details");

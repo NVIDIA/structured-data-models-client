@@ -82,6 +82,9 @@ pub fn start(
         Operation::LabelsSource(request) => {
             crate::materialize::label_query::source(root, request, attachments, facts, zones)?
         }
+        Operation::StaticRangeLabels(request) => {
+            crate::materialize::static_range::start(root, request, attachments, facts, zones)?
+        }
         Operation::PrepareTimeSeries(request) => {
             let input: sdm_contract::frames::TimeSeriesOptions =
                 take_json(&mut attachments, request.input)?;

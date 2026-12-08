@@ -29,35 +29,70 @@ seconds. Choose a reference date and a calendar rule before converting it.
 
 ## Totals for promotions
 
-Match sales by product and by each promotion's calendar dates. `StartDate`
-and `EndDate` must be parsed midnight dates in the sales' timezone. The
-example includes every purchase on both endpoint dates and credits a sale
-to every matching promotion if periods overlap. For a promotion from 1 March
-through 7 March, a sale at 23:59 on 7 March counts and a sale at midnight on
-8 March does not. The comparison is `[StartDate, midnight after EndDate)`;
-the next midnight is a calendar boundary, including across daylight saving
-time. Choose different overlap or timestamp boundary rules explicitly if
-the business requires them.
+Use `Schema.static_range_labels` to calculate historical outcomes directly.
+Both Promotions and Sales need stable primary keys. Product keys identify
+matching sales, and each SaleKey counts once per promotion. Two distinct sales
+with the same amount both count. No target column or range relationship is added.
 
 ```python
-promotions = promotion_totals(
-    promotions, sales, observed_through=pd.Timestamp('2024-03-31')
+from sdm_client import RelationalTask, StaticRangeTarget
+
+target = StaticRangeTarget(
+    entity_table='Promotions', event_table='Sales',
+    amount_column='Amount', entity_product_key='ProductKey',
+    event_product_key='ProductKey', event_time_column='PurchasedAt',
+    start_column='StartDate', end_column='EndDate',
+    bounds='both', overlap='each', timezone='America/Los_Angeles',
+    observed_start=pd.Timestamp('2024-01-01', tz='America/Los_Angeles'),
+    observed_end=pd.Timestamp('2024-03-31 23:59:59', tz='America/Los_Angeles'),
+)
+context = schema.static_range_labels(target)
+request = schema.materialize_examples(
+    RelationalTask('regression', 'Promotions'), context, prediction_examples,
 )
 ```
 
-`observed_through` must describe confirmed sales coverage through an instant
-at or after the midnight following `EndDate`. A completed
-promotion with no sales has a total of zero. A period whose outcome is not
-yet known, or whose matching sales contain missing amounts, has a missing
-total. Missing or reversed dates fail with the column name. For large data,
-perform the same product/date join and aggregation in the source.
+`bounds` explicitly selects included endpoints: `both`, `left`, `right` or
+`neither`. A DATE includes its whole calendar day, so March 1–7 includes
+23:59 on March 7 and excludes midnight on March 8. A TIMESTAMP denotes an
+exact instant. `timezone` interprets dates and timestamps without an offset.
+Ambiguous or nonexistent local times fail instead of being guessed.
+For a non-UTC timezone, event timestamps must carry explicit offsets or a named
+zone. Normalize them before loading if necessary. A local timestamp without
+an offset could otherwise disagree with the SDK's feature cutoff and is refused.
+Period DATE columns may remain unzoned when the events carry their zone.
+When a Source stores event timestamps as offset-bearing text, set an explicit
+`timestamp_format`, for example
+`schema['Sales']['PurchasedAt'].timestamp_format = '%Y-%m-%dT%H:%M:%S%:z'`,
+or expose parsed timezone-aware timestamps. This gives label calculation and
+model-input cutoffs the same clock; unformatted offset-text event clocks on
+Sources are refused. Explicit formats also apply to text period bounds:
+`'%d/%m/%Y'` denotes calendar dates, including the whole final day.
 
-Use `PREDICT Promotions.TotalSales FOR EACH Promotions.PromotionID` as a static
-prediction. Select completed, known promotions with `context_indices`. Set
-each promotion's time column to the date at which its prediction would have
-been made, and use `anchor_time='entity'`. Inputs for each example must have
-been available at that date. Future sales and the prepared target cannot be
-model features. Product links alone do not restrict sales to promotion dates.
+`overlap='each'` credits a sale once to each matching promotion.
+`overlap='reject'` refuses overlapping periods for the same product.
+The observed bounds confirm complete event history. Completed periods with
+no matching sales yield zero. Incomplete periods or matching sales with
+missing amounts are reported and excluded from training.
+
+The output has `ENTITY`, `ANCHOR_TIMESTAMP` and `TARGET` columns. Each anchor
+is just before the first included outcome, so a sale exactly at the start
+cannot also be an input. Prediction examples supply the same entity and
+anchor columns without TARGET. Entity availability must reflect when the
+promotion's features became known, before the anchor. Do not configure its
+future period start as its availability date. Keep sales timed by their event
+date and omit realized totals from input features.
+
+If Sales has no rows before any context cutoff, prepare the labels first and
+use `schema.without_table('Sales')` for `materialize_examples`. This keeps
+promotion and product features while leaving out a related table with no
+training history. The hosted relational model can otherwise return an invalid
+output tensor for that empty context table, including with SDK 2.0.0.
+
+This is a static task and does not accept a relative PQL window. Reads and
+memory are bounded, with a clear refusal rather than partial totals if the
+source or request limits are exceeded. Event amounts use the same exact
+aggregation and final model precision as ordinary SUM targets.
 
 ## Unsupported columns
 

@@ -745,6 +745,8 @@ warning_codes! {
     TablesUnreached = "TABLES_UNREACHED",
     ColumnsUnread = "COLUMNS_UNREAD",
     FilterChoseExamples = "FILTER_CHOSE_EXAMPLES",
+    StaticRangeIncomplete = "STATIC_RANGE_INCOMPLETE",
+    StaticRangeMissingAmounts = "STATIC_RANGE_MISSING_AMOUNTS",
     DataCoverageUnknown = "DATA_COVERAGE_UNKNOWN",
     ContextCoverageAdjusted = "CONTEXT_COVERAGE_ADJUSTED",
     ContextCoverageShortage = "CONTEXT_COVERAGE_SHORTAGE",
@@ -957,6 +959,7 @@ sentences! {
     NoSuchTable = "no_such_table", E::InvalidRequest, rule "no_such_table";
     NoSuchTableInSource = "no_such_table_in_source", E::InvalidRequest, rule "no_such_table";
     ProviderSchemaMismatch = "provider_schema_mismatch", E::ProviderSchemaMismatch;
+    ProviderTotalInteger = "provider_total_integer", E::ProviderSchemaMismatch;
     ValueNotANumber = "value_not_a_number", E::ProviderSchemaMismatch;
     Undeclared = "undeclared", E::UnsupportedRequest;
     SeedPastRange = "seed_past_range", E::InvalidRequest;
@@ -987,6 +990,7 @@ sentences! {
     RankingColumn = "ranking_column", E::InvalidRequest, rule "ranking_column";
     CandidatesMissing = "candidates_missing", E::InvalidRequest, rule "candidates_missing";
     CandidatesEmpty = "candidates_empty", E::InvalidRequest, rule "candidates_empty";
+    CandidatesLimit = "candidates_limit", E::InvalidRequest, rule "candidates_limit";
     TooManySteps = "too_many_steps", E::InvalidRequest, rule "too_many_parts";
     RankingOutputsNone = "ranking_outputs_none", E::InvalidRequest, rule "ranking_outputs";
     RankingOutputUnknown = "ranking_output_unknown", E::InvalidRequest, rule "ranking_outputs";
@@ -1095,6 +1099,7 @@ sentences! {
     ReservedNames = "reserved_names", E::InvalidRequest;
     SchemaRefinement = "schema_refinement", E::InvalidRequest;
     RelationshipTargetRepeated = "relationship_target_repeated", E::InvalidRequest;
+    TargetPathIncomplete = "target_path_incomplete", E::InvalidRequest;
     RelationshipUnlinked = "relationship_unlinked", E::InvalidRequest;
     RelationshipUnlinkedAllowed = "relationship_unlinked_allowed", W::FrameSchema;
     SchemaLinkUnread = "schema_link_unread", E::InvalidRequest;
@@ -1199,6 +1204,8 @@ sentences! {
     ColumnsUnreadSeveral = "columns_unread_several", W::ColumnsUnread;
     FilterChoseExamples = "filter_chose_examples", W::FilterChoseExamples;
     DataCoverageInvalid = "data_coverage_invalid", E::InvalidRequest;
+    StaticRangeIncomplete = "static_range_incomplete", W::StaticRangeIncomplete;
+    StaticRangeMissingAmounts = "static_range_missing_amounts", W::StaticRangeMissingAmounts;
     DataCoverageUnknown = "data_coverage_unknown", W::DataCoverageUnknown;
     ContextCoverageAdjusted = "context_coverage_adjusted", W::ContextCoverageAdjusted;
     ContextCoverageShortage = "context_coverage_shortage", W::ContextCoverageShortage;

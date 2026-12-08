@@ -3,55 +3,14 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
-  "labels": [
-   {
-    "2024-01-31": [
-     [
-      {
-       "type": "str",
-       "value": "Nice"
-      },
-      {
-       "type": "float",
-       "value": 15.736666666666666
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "Paris"
-      },
-      {
-       "type": "float",
-       "value": 15.826666666666666
-      }
-     ]
-    ],
-    "2024-03-01": [
-     [
-      {
-       "type": "str",
-       "value": "Nice"
-      },
-      {
-       "type": "float",
-       "value": 24.831818181818182
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "Paris"
-      },
-      {
-       "type": "float",
-       "value": 27.013333333333332
-      }
-     ]
-    ]
-   }
-  ],
-  "task": "regression"
+  "code": "INVALID_REQUEST",
+  "one_of": [],
+  "refusal": "required-links",
+  "says": [
+   "required links",
+   "requested target windows",
+   "Repair missing parents or bridge entries"
+  ]
  },
  "indices": [
   {

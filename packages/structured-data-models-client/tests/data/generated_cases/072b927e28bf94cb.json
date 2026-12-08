@@ -3,139 +3,14 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
-  "labels": [
-   {
-    "2023-12-02": [
-     [
-      {
-       "type": "int",
-       "value": 2
-      },
-      {
-       "type": "float",
-       "value": 31.0
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 3
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 5
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ]
-    ],
-    "2024-01-01": [
-     [
-      {
-       "type": "int",
-       "value": 2
-      },
-      {
-       "type": "float",
-       "value": 64.5
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 3
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 5
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ]
-    ],
-    "2024-01-31": [
-     [
-      {
-       "type": "int",
-       "value": 2
-      },
-      {
-       "type": "float",
-       "value": 145.0
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 3
-      },
-      {
-       "type": "float",
-       "value": 66.5
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 5
-      },
-      {
-       "type": "float",
-       "value": 66.5
-      }
-     ]
-    ],
-    "2024-03-01": [
-     [
-      {
-       "type": "int",
-       "value": 2
-      },
-      {
-       "type": "float",
-       "value": 199.0
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 3
-      },
-      {
-       "type": "float",
-       "value": 44.5
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 5
-      },
-      {
-       "type": "float",
-       "value": 44.5
-      }
-     ]
-    ]
-   }
-  ],
-  "task": "regression"
+  "code": "INVALID_REQUEST",
+  "one_of": [],
+  "refusal": "required-links",
+  "says": [
+   "required links",
+   "requested target windows",
+   "Repair missing parents or bridge entries"
+  ]
  },
  "indices": [
   {

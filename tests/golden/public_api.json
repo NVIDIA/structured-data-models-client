@@ -152,6 +152,7 @@
       "Source",
       "SourceTable",
       "Split",
+      "StaticRangeTarget",
       "StructuredDataError",
       "Table",
       "TableMetadata",
@@ -616,6 +617,7 @@
           "print_links": "(self) -> 'None'",
           "print_metadata": "(self) -> 'None'",
           "snapshot": "(self) -> 'Schema'",
+          "static_range_labels": "(self, target: 'StaticRangeTarget') -> 'pd.DataFrame'",
           "to_html": "(self, show_columns: 'bool' = True) -> 'str'",
           "to_mermaid": "(self, show_columns: 'bool' = True) -> 'str'",
           "visualize": "(self, path: 'Path | str | io.BytesIO | None' = None, show_columns: 'bool' = True, height: 'int' = 540) -> 'None'",
@@ -681,6 +683,13 @@
         "public_attributes": [],
         "public_methods": {},
         "signature": "(instance_table: 'pd.DataFrame', related_tables: 'dict[str, pd.DataFrame]' = <factory>) -> None"
+      },
+      "StaticRangeTarget": {
+        "bases": [],
+        "kind": "class",
+        "public_attributes": [],
+        "public_methods": {},
+        "signature": "(*, entity_table: str, event_table: str, amount_column: str, entity_product_key: str, event_product_key: str, event_time_column: str, start_column: str, end_column: str, bounds: Literal['both', 'left', 'right', 'neither'], overlap: Literal['each', 'reject'], timezone: str, observed_start: Any, observed_end: Any) -> None"
       },
       "StructuredDataError": {
         "bases": [

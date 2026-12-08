@@ -69,7 +69,7 @@ def as_stored(case: Case) -> Case:
 def _refusal(case: Case) -> str | None:
     """The rule the oracle refuses `case` by, or None where it answers."""
     try:
-        oracle.answer(as_stored(case))
+        oracle.answer(as_stored(case), context_anchor=CONTEXT_AT)
     except oracle.NoAnswer as no:
         return no.reason
     return None
@@ -170,7 +170,9 @@ def judge(case: Case, outcome: Outcome) -> list[str]:
     """Everything wrong with `outcome`, judged against the oracle."""
     looked = as_stored(case)
     try:
-        expected: oracle.Answer | None = oracle.answer(looked)
+        expected: oracle.Answer | None = oracle.answer(
+            looked, context_anchor=CONTEXT_AT
+        )
         reason = None
     except oracle.NoAnswer as no:
         expected, reason = None, no
@@ -197,9 +199,10 @@ def judge(case: Case, outcome: Outcome) -> list[str]:
         if allowed is None:
             return [*problems, f'no register entry for {reason}: {text}']
         sentence = getattr(outcome.error, '_sentence', None)
-        if sentence != allowed.sentence and not (
-            allowed.reason == 'no-context' and sentence in NO_CONTEXT
-        ):
+        if sentence not in (
+            allowed.sentence,
+            *allowed.other_sentences,
+        ) and not (allowed.reason == 'no-context' and sentence in NO_CONTEXT):
             problems.append(
                 f'refused as {sentence!r}, the register says {allowed.sentence!r}: {text}'
             )
@@ -305,13 +308,35 @@ def test_a_generated_case_is_answered_as_the_oracle_says(
     problems = judge(case, outcome)
     route = ''
     try:
-        route = oracle.answer(as_stored(case)).describe()
+        route = oracle.answer(
+            as_stored(case), context_anchor=CONTEXT_AT
+        ).describe()
     except oracle.NoAnswer as no:
         route = str(no)
     assert not problems, (
         f'{case.query}\nsource: {case.source}\noracle: {route}\n'
         + '\n'.join(problems)
     )
+
+
+@pytest.mark.parametrize(
+    'case',
+    [
+        param
+        for param in CASES
+        if param.values[0].name.endswith('-complete')
+        or (
+            param.values[0].source == 'custom'
+            and param.values[0].question.target == 'SUM'
+        )
+    ],
+)
+def test_complete_and_incomplete_paths_on_a_partial_source(case, tmp_path):
+    """Scan fallback with partial filter support, shuffled batches and
+    extra source rows: the same independent expected labels/refusals."""
+    case = replace(case, source='partner')
+    problems = judge(case, run(case, tmp_path))
+    assert not problems, f'{case.query}: ' + '; '.join(problems)
 
 
 # --- saved cases ---------------------------------------------------------------
@@ -371,14 +396,18 @@ def saved(case: Case, scratch: Path) -> dict[str, Any]:
         return out
 
     try:
-        expected = oracle.answer(framed)
+        expected = oracle.answer(framed, context_anchor=CONTEXT_AT)
     except oracle.NoAnswer as no:
         return refused(no.reason)
     outcome = run(framed, scratch, 'frames')
-    if why or judge(framed, outcome):
-        out['known'] = why or 'differs from the oracle on frames'
+    if why:
+        out['known'] = why
         out['expected'] = {'task': expected.task}
         return out
+    # Regeneration must not convert a new SDK regression into a saved case
+    # Java silently skips. Only an explicit KNOWN entry permits that.
+    problems = judge(framed, outcome)
+    assert not problems, f'{case.name}: ' + '; '.join(problems)
     if outcome.request is None:
         # Refused as the register allows where no example exists.
         return refused('no-context')
@@ -444,13 +473,20 @@ def test_a_saved_case_is_the_generated_one(case: Case, tmp_path: Path):
     data, spans = tables_bytes(case)
     held = saved(case, tmp_path)
     held['spans'] = spans
-    text = json.dumps(held, indent=1, sort_keys=True) + '\n'
     question, tables = (
         SAVED / f'{stem(case.name)}.json',
         SAVED / f'{stem(case.name)}.arrows',
     )
     if os.environ.get('SDM_WRITE_GENERATED_CASES'):
         SAVED.mkdir(parents=True, exist_ok=True)
+        if question.exists() and tables.exists():
+            previous = json.loads(question.read_text())['spans']
+            stream = tables.read_bytes()
+            if _same_tables(case, stream, previous):
+                # A pyarrow/pandas metadata change alone need not rewrite
+                # unchanged tables or their byte offsets in every fixture.
+                data, held['spans'] = stream, previous
+        text = json.dumps(held, indent=1, sort_keys=True) + '\n'
         question.write_text(text)
         tables.write_bytes(data)
         return
@@ -473,6 +509,21 @@ def test_a_saved_case_is_the_generated_one(case: Case, tmp_path: Path):
         want = _comparable(arrow(case.grown.tables[name]))
         assert read.schema.equals(want.schema), f'{tables.name}: {name}'
         assert read.equals(want), f'{tables.name}: {name}'
+
+
+def _same_tables(
+    case: Case, stream: bytes, spans: dict[str, list[int]]
+) -> bool:
+    if sorted(spans) != sorted(case.grown.tables):
+        return False
+    for name, (start, length) in spans.items():
+        read = _comparable(
+            pa.ipc.open_stream(stream[start : start + length]).read_all()
+        )
+        want = _comparable(arrow(case.grown.tables[name]))
+        if not read.schema.equals(want.schema) or not read.equals(want):
+            return False
+    return True
 
 
 def _comparable(table: pa.Table) -> pa.Table:

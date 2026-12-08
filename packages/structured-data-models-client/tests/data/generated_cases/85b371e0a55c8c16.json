@@ -3,107 +3,14 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
-  "labels": [
-   {
-    "2024-01-01": [
-     [
-      {
-       "type": "str",
-       "value": "brands2"
-      },
-      {
-       "type": "float",
-       "value": 32.68
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "brands3"
-      },
-      {
-       "type": "float",
-       "value": 32.68
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "brands5"
-      },
-      {
-       "type": "float",
-       "value": 37.45
-      }
-     ]
-    ],
-    "2024-01-31": [
-     [
-      {
-       "type": "str",
-       "value": "brands2"
-      },
-      {
-       "type": "float",
-       "value": 25.06
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "brands3"
-      },
-      {
-       "type": "float",
-       "value": 25.06
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "brands5"
-      },
-      {
-       "type": "float",
-       "value": 1.39
-      }
-     ]
-    ],
-    "2024-03-01": [
-     [
-      {
-       "type": "str",
-       "value": "brands2"
-      },
-      {
-       "type": "float",
-       "value": -1.9
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "brands3"
-      },
-      {
-       "type": "float",
-       "value": -1.9
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "brands5"
-      },
-      {
-       "type": "float",
-       "value": -1.21
-      }
-     ]
-    ]
-   }
-  ],
-  "task": "regression"
+  "code": "INVALID_REQUEST",
+  "one_of": [],
+  "refusal": "required-links",
+  "says": [
+   "required links",
+   "requested target windows",
+   "Repair missing parents or bridge entries"
+  ]
  },
  "indices": [
   {

@@ -14,6 +14,7 @@ import functools
 import importlib.util
 import os
 import sys
+import warnings
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -118,7 +119,6 @@ NAMED: dict[str, list[str]] = {
     'sample.num-neighbors.number': ['num_neighbors', 'sequence'],
     'sample.seed.negative': ['random_seed', '-1'],
     'wording.rank-text-candidate': ['buys.item_id', "'1'"],
-    'wording.float32-classification': ['non-finite', 'inf'],
     'wording.float32-regression': ['non-finite', 'inf'],
     # A binary target with one class in its sample ( round 3).
     'wording.binary-one-class': [
@@ -158,10 +158,7 @@ WARNED: dict[str, tuple[str, ...]] = {
     ),
     'anchor-after-data': ('wording.anchor-after-data',),
     'missing-indices': ('wording.anchor-after-data', 'shape.star.customers'),
-    'runtime-warning': (
-        'wording.float32-classification',
-        'wording.float32-regression',
-    ),
+    'runtime-warning': ('wording.float32-regression',),
 }
 #: What FX-4's warning shows for each probe's whole-table MIN, as the
 #: reference shows it.
@@ -266,6 +263,46 @@ def same_outcome(want: tuple[Any, ...], got: tuple[Any, ...]) -> bool:
 def _words(message: str | None) -> str:
     r"""A refusal's text with its ``[CODE] `` prefix left out."""
     return recorder().CODE_PREFIX.sub('', message or '')
+
+
+@pytest.mark.parametrize('case_key', keys_of('wording.float32-classification'))
+def test_finite_category_values_above_float32_remain_exact(
+    case_key: str,
+) -> None:
+    from sdm_client import PredictiveQuery, Schema
+
+    if _skipped(case_key):
+        pytest.skip('Postgres test DSN is not configured')
+    case, _ = cases()['wording.float32-classification']
+    database = case_key.partition('@')[2] or 'duckdb'
+    run = runner()
+    connection, cleanup, _ = run._open(case, run.load_bases(), database)
+    try:
+        with warnings.catch_warnings(record=True) as shown:
+            warnings.simplefilter('always')
+            schema = Schema.from_source(run._source(database, connection))
+            request = PredictiveQuery(case['input']['pql'], schema).materialize(
+                **run._materialize_arguments(case['input']['materialize'])
+            )
+        for payload in request.payloads:
+            target = payload['task']['target']
+            assert target['dtype'] == 'float64'
+            assert {float(value) for value in target['classes']} == {
+                1e39,
+                1.0,
+                2.0,
+            }
+            context = payload['context']['instance_table']
+            labels = [
+                row[context['columns'].index('TARGET')]
+                for row in context['rows']
+            ]
+            assert set(labels) == {1e39, 1.0, 2.0}
+        assert not any(
+            issubclass(item.category, RuntimeWarning) for item in shown
+        )
+    finally:
+        cleanup()
 
 
 @pytest.mark.parametrize('case_key', NAMED_KEYS)
@@ -412,9 +449,11 @@ def test_infinite_timestamp_bounds_have_actionable_warning(name: str) -> None:
 
 
 def test_diagnostic_cases_and_connector_selectors_are_complete() -> None:
-    assert set(NAMED) | {
-        case for cases in WARNED.values() for case in cases
-    } == set(recorder().CASE_IDS)
+    assert (
+        set(NAMED)
+        | {case for cases in WARNED.values() for case in cases}
+        | {'wording.float32-classification'}
+    ) == set(recorder().CASE_IDS)
     assert set(NAMED_KEYS) == {key for case in NAMED for key in keys_of(case)}
     assert set(LABELS) == set(WARNED)
     assert all(case in cases() for case in recorder().CASE_IDS)

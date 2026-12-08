@@ -424,6 +424,7 @@ const JSON: &[(&str, &str)] = &[
     ("Operation/add_sql_column.schema", "Materialize.schema"),
     ("Operation/rebind_source.schema", "Materialize.schema"),
     ("Operation/materialize_examples.input", "example_input"),
+    ("Operation/static_range_labels.input", "static_range_input"),
     (
         "Operation/materialize_examples.inference",
         "Materialize.values",

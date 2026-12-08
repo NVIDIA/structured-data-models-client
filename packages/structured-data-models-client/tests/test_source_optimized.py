@@ -444,6 +444,14 @@ def test_whole_path_follows_climb_and_keeps_shared_parent_totals(
 ):
     source, _ = fixture(paths=enabled, extra=True)
     source.tables['groups'] = pa.table({'gid': [0, 1, 2]})
+    # These facts point directly to groups, whose keys are only 0..2.
+    # Keep the prior oracle's contributing rows and complete required links.
+    events = source.tables['events']
+    source.tables['events'] = events.filter(
+        pa.compute.is_in(
+            events['uid'], value_set=source.tables['groups']['gid']
+        )
+    )
     source.tables['users'] = source.tables['users'].append_column(
         'gid', pa.array([0, 0, 1, 1, 2, None if broken else 2])
     )

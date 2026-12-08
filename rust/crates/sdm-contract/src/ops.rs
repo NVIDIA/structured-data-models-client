@@ -37,6 +37,7 @@ pub enum Operation {
     AnalyzeColumns(crate::columns::AnalyzeColumns),
     LabelsFrames(crate::labels::LabelsFrames),
     LabelsSource(crate::labels::LabelsSource),
+    StaticRangeLabels(crate::static_range::StaticRangeLabels),
     AddSqlColumn(crate::sql_column::SqlColumn),
     RebindSource(crate::rebind::RebindSource),
     MaterializeExamples(crate::examples::MaterializeExamples),
@@ -134,6 +135,7 @@ impl Operation {
             Operation::PrepareTimeSeries(_) => "prepare_time_series",
             Operation::LabelsFrames(_) => "labels_frames",
             Operation::LabelsSource(_) => "labels_source",
+            Operation::StaticRangeLabels(_) => "static_range_labels",
             Operation::AddSqlColumn(_) => "add_sql_column",
             Operation::RebindSource(_) => "rebind_source",
             Operation::MaterializeExamples(_) => "materialize_examples",
@@ -275,6 +277,15 @@ impl Operation {
                 vec![(v.graph, AttachmentKind::FrameGraph), (v.input, Bytes)]
             }
             Operation::LabelsSource(v) => vec![(v.schema, Bytes), (v.input, Bytes)],
+            Operation::StaticRangeLabels(v) => {
+                let source = match &v.source {
+                    crate::examples::ExampleSource::Frames { graph } => {
+                        (*graph, AttachmentKind::FrameGraph)
+                    }
+                    crate::examples::ExampleSource::Sql { schema, .. } => (*schema, Bytes),
+                };
+                vec![source, (v.input, Bytes)]
+            }
             Operation::MaterializeExamples(v) => {
                 let mut parts = vec![(v.input, Bytes), (v.context, Arrow), (v.predict, Arrow)];
                 match &v.source {
@@ -2129,6 +2140,7 @@ pub struct Attachments {
     pub frame_tables_names: Vec<String>,
     #[schemars(rename = "Labels.input")]
     pub labels_input: crate::labels::LabelsCall,
+    pub static_range_input: crate::static_range::StaticRangeCall,
     pub sql_column_input: crate::sql_column::SqlColumnCall,
     pub example_input: crate::examples::ExampleCall,
     #[schemars(rename = "MaterializeFrames.input")]

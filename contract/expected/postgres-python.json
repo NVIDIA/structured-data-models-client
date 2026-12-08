@@ -161,7 +161,7 @@
     "rank.decimal-key@postgres": {"code": null, "error": null, "result": "success", "stage": "predict"},
     "rank.entities-by-candidates.at@postgres": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "materialize"},
     "rank.entities-by-candidates.over@postgres": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "materialize"},
-    "rank.most-parts@postgres": {"code": null, "error": null, "result": "success", "stage": "materialize"},
+    "rank.most-parts@postgres": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "materialize"},
     "rank.no-candidates@postgres": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "materialize"},
     "rank.odd-column@postgres": {"code": null, "error": null, "result": "success", "stage": "predict"},
     "rank.repeated-candidates@postgres": {"code": null, "error": null, "result": "success", "stage": "predict"},

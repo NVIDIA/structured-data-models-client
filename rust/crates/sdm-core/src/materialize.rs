@@ -72,6 +72,8 @@ mod pushdown;
 mod reach;
 mod relationships;
 mod routes;
+pub(crate) mod static_range;
+mod target_integrity;
 mod values;
 
 use sdm_contract::question::Question;
@@ -2347,6 +2349,23 @@ fn static_column(array: &ArrayRef, rows: &[usize]) -> Result<labels::Column, Cor
     })
 }
 
+/// A categorical ID's stored float64 value is its class identity, so a
+/// narrower model feature representation must never merge its classes.
+fn class_column(array: &ArrayRef, rows: &[usize]) -> Result<labels::Labelled, CoreError> {
+    if array.data_type() != &DataType::Float64 {
+        return labels::label_classes(&labels::Target::Column(static_column(array, rows)?));
+    }
+    let taken = take(array, rows)?;
+    let values = taken.as_primitive::<Float64Type>();
+    Ok(labels::Labelled {
+        mask: values
+            .iter()
+            .map(|v| v.is_some_and(|v| !v.is_nan()))
+            .collect(),
+        labels: labels::Labels::Float64(values.iter().flatten().filter(|v| !v.is_nan()).collect()),
+    })
+}
+
 /// A condition's column at `rows` of `array` (an entity's static column,
 /// or a column of the rows a filter tests), as the executor reads it: as
 /// [`static_column`] reads a target; a time too, which the reads have
@@ -4252,6 +4271,7 @@ pub(crate) async fn one(
     }
     kept_checks(&description)?;
     date_keys::validate(asker, &description, frames.as_ref()).await?;
+    composite::warn_unlinked(asker, &description, frames.as_ref()).await?;
     relationships::validate(asker, &description, frames.as_ref()).await?;
     let lookup_frames = frames.clone();
     // Each target window's clock, the time of the table it counts
@@ -4943,7 +4963,8 @@ pub(crate) async fn one(
     let mut answering: usize;
     let mut selected_context: Option<RecordBatch> = None;
     let mut skipped_coverage_windows = 0;
-    let (kept, entity_key, indices, examples, labelled, labelled_rows, report) = loop {
+    let mut target_checks = target_integrity::Checked::default();
+    let (kept, entity_key, indices, examples, labelled, labelled_rows, mut report) = loop {
         let mut context_timed_out = false;
         // Seeds are optional. An unseeded provider warns only of a seed the
         // caller named, above, not of the default one.
@@ -5240,6 +5261,16 @@ pub(crate) async fn one(
         // Their labels, as the reference's executor computes them over the
         // rows read for them.
         let entity_rows: Vec<usize> = examples.index.iter().map(|&i| kept[i]).collect();
+        target_integrity::validate(
+            asker,
+            &read_times,
+            &description,
+            &graph,
+            &asked.target,
+            &examples.anchors,
+            &mut target_checks,
+        )
+        .await?;
         let labelling = Labelling {
             graph: &graph,
             plan: &plan,
@@ -5259,7 +5290,7 @@ pub(crate) async fn one(
 
         let mut labelled = label_examples(&asked, &labelling, fetched, &examples, &nan_key)?;
         answering = 0;
-        {
+        if context_indices.is_some() || span.is_some() {
             let scored: BTreeSet<_> = crate::subgraph::key_values(entity, &key, &indices)?
                 .into_iter()
                 .collect();
@@ -5585,6 +5616,27 @@ pub(crate) async fn one(
         .map(|&row| examples.index[row])
         .collect();
     let train_keys = take(&entity_key, &train_rows)?;
+    // Default static sampling keeps its original seeded prefix and does not
+    // replace scored examples. Remove them from every batch's payload only
+    // after that selection, retaining the original instance IDs. Explicit
+    // context populations opt into selection from eligible rows above.
+    let excluded_context: Vec<usize> = if context_indices.is_none() && span.is_none() {
+        let scored: BTreeSet<_> = crate::subgraph::key_values(entity, &key, &indices)?
+            .into_iter()
+            .collect();
+        let keys = crate::subgraph::key_values(entity, &key, &entity_key)?;
+        report.kept = labelled_rows
+            .iter()
+            .filter(|&&row| !scored.contains(&keys[examples.index[row]]))
+            .count() as u64;
+        train_rows
+            .iter()
+            .enumerate()
+            .filter_map(|(row, &entity_row)| scored.contains(&keys[entity_row]).then_some(row))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut anchors: Vec<i64> = labelled_rows[..num_train]
         .iter()
         .map(|&row| examples.anchors[row])
@@ -5943,7 +5995,9 @@ pub(crate) async fn one(
             float_text: crate::pql::float_text,
         };
         let built = match &labels {
-            PreparedLabels::Scalar(_) => payload::build(&sampled_payload)?,
+            PreparedLabels::Scalar(_) => {
+                payload::build_excluding(&sampled_payload, &excluded_context)?
+            }
             PreparedLabels::Links(values) => {
                 let Shape::Links(window) = &asked.target else {
                     return Err(internal("link labels without a link target"));
@@ -8734,6 +8788,7 @@ fn labels_result(
     use arrow_array::{BooleanArray, Float32Array, Int64Array, StringArray};
     let target: ArrayRef = match labels {
         labels::Labels::Float(v) => Arc::new(Float32Array::from(v.clone())),
+        labels::Labels::Float64(v) => Arc::new(arrow_array::Float64Array::from(v.clone())),
         labels::Labels::Int(v) => Arc::new(Int64Array::from(v.clone())),
         labels::Labels::Bool(v) => Arc::new(BooleanArray::from(v.clone())),
         labels::Labels::Text(v) => Arc::new(StringArray::from(v.clone())),
@@ -8870,11 +8925,25 @@ fn label_examples(
             passed: 0,
         }
     } else {
-        let target = labelling.build(&asked.target, &fetched, true)?;
-        let scalar = if matches!(asked.task, Task::Multiclass) {
-            labels::label_classes(&target)?
-        } else {
-            labels::label(&target)?
+        let scalar = match (&asked.target, asked.task) {
+            (Shape::Column(column), Task::Multiclass) => {
+                class_column(named(labelling.sampled, column)?, labelling.entity_rows)?
+            }
+            (Shape::Aggregated(window), Task::Multiclass) if window.pick.is_some() => {
+                let picked = fetched
+                    .get(&window.key())
+                    .and_then(|folded| folded.picked.get(&format!("{window:?}")))
+                    .ok_or_else(|| internal("a categorical aggregation's rows were not read"))?;
+                class_column(picked, &(0..picked.len()).collect::<Vec<_>>())?
+            }
+            _ => {
+                let target = labelling.build(&asked.target, &fetched, true)?;
+                if matches!(asked.task, Task::Multiclass) {
+                    labels::label_classes(&target)?
+                } else {
+                    labels::label(&target)?
+                }
+            }
         };
         PreparedLabelled {
             mask: scalar.mask,
@@ -9749,6 +9818,42 @@ mod lifted {
                 Some(30),
                 None
             ]))
+        );
+    }
+
+    #[test]
+    fn categorical_float64_keeps_identity_while_regression_keeps_its_width() {
+        use super::{class_column, static_column};
+        use arrow_array::ArrayRef;
+        use sdm_engine::labels;
+        use std::sync::Arc;
+
+        let values: ArrayRef = Arc::new(arrow_array::Float64Array::from(vec![
+            Some(16777217.0),
+            Some(16777219.0),
+            Some(16777221.0),
+            Some(f64::NAN),
+            None,
+        ]));
+        let rows = [0, 1, 2, 3, 4];
+        let classes = class_column(&values, &rows).unwrap();
+        assert_eq!(classes.mask, vec![true, true, true, false, false]);
+        assert_eq!(
+            classes.labels,
+            labels::Labels::Float64(vec![16777217.0, 16777219.0, 16777221.0])
+        );
+        let regression = labels::label(&labels::Target::Column(
+            static_column(&values, &rows).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(
+            regression.labels,
+            labels::Labels::Float(vec![16777216.0, 16777220.0, 16777220.0])
+        );
+        let singles: ArrayRef = Arc::new(arrow_array::Float32Array::from(vec![1.25_f32, 2.5]));
+        assert_eq!(
+            class_column(&singles, &[0, 1]).unwrap().labels,
+            labels::Labels::Float(vec![1.25, 2.5])
         );
     }
 }

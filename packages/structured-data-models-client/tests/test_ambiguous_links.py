@@ -420,13 +420,17 @@ def details() -> pd.DataFrame:
 def test_a_table_further_away_follows_a_route_up_to_the_named_link():
     """Details reach orders, then ship-to: each address counts the lines
     of the orders shipped to it."""
+    # Keep this route-selection fixture's required target links complete.
+    # The original oracle below already excludes the unshipped order's lines.
+    shipped = orders().loc[orders()[SHIP_TO].notna(), 'order_id']
+    linked_details = details().loc[lambda rows: rows.order_id.isin(shipped)]
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         described = Schema.from_data(
             {
                 'addresses': addresses(),
                 'orders': orders(),
-                'details': details(),
+                'details': linked_details,
             },
             relationships=[
                 *TWO_LINKS,

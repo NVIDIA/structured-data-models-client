@@ -3,79 +3,14 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
-  "labels": [
-   {
-    "2023-12-02": [
-     [
-      {
-       "type": "str",
-       "value": "Rome"
-      },
-      {
-       "type": "float",
-       "value": 24.0
-      }
-     ]
-    ],
-    "2024-01-01": [
-     [
-      {
-       "type": "str",
-       "value": "Lyon"
-      },
-      {
-       "type": "float",
-       "value": 4.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "Rome"
-      },
-      {
-       "type": "float",
-       "value": 1.0
-      }
-     ]
-    ],
-    "2024-01-31": [
-     [
-      {
-       "type": "str",
-       "value": "Rome"
-      },
-      {
-       "type": "float",
-       "value": 25.0
-      }
-     ]
-    ],
-    "2024-03-01": [
-     [
-      {
-       "type": "str",
-       "value": "Lyon"
-      },
-      {
-       "type": "float",
-       "value": 27.25
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "Rome"
-      },
-      {
-       "type": "float",
-       "value": 30.666666666666668
-      }
-     ]
-    ]
-   }
-  ],
-  "task": "regression"
+  "code": "INVALID_REQUEST",
+  "one_of": [],
+  "refusal": "required-links",
+  "says": [
+   "required links",
+   "requested target windows",
+   "Repair missing parents or bridge entries"
+  ]
  },
  "indices": [
   {

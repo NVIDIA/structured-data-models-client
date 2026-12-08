@@ -2,6 +2,30 @@
 
 Path choice among several routes is now `path-choice.md`: the most rows reached wins, and `via` picks a route. Where this page says otherwise, that page holds.
 
+The approved 7 December target-integrity contract supersedes this page's
+permissive null-link behavior for selected multi-hop prediction targets. Every
+event in the requested target windows must have the required links along its
+selected route, including events excluded by a target `WHERE`. Missing parents,
+absent bridge entries, ambiguous parents, and broken bridge edges alongside
+valid ones are errors. Explicit `allow_unlinked=True` relationships and permitted
+incomplete or unmatched composite keys remain unlinked; downstream required
+links are still checked. A final reverse descent into an optional entity does
+not require each parent to have a child entity; required intermediate links
+remain checked. A declared forward alternate-key relationship stays required
+even when a generated value table represents it with an internal reverse step.
+Physically present future-dated parents or bridges establish link existence,
+but contribute through their outgoing links only once temporally eligible.
+Entity filters and nested filtering subqueries do not acquire this integrity
+rule. Ordinary logical single-hop targets remain permissive, including when
+internal value tables implement the relationship.
+
+Validation uses bounded scans and local checks even when source filters return
+extra rows. Results are cached only within one request. Untimed intermediate
+tables share validation across target windows; timed intermediate tables can
+require a separate scan for each distinct upper cutoff. Exhausted read or
+memory limits cause a clear error rather than partial totals. Current mappings
+cannot establish historical mapping changes that were never recorded.
+
 Status: reviewed, approved with changes (folded in below). Tie handling changed by owner decision: warn, do not refuse.
 
 Principle (owner, 1 Dec): when the graph allows several answers, pick the best by fixed rules and warn, naming the choice, the alternatives and how to choose another. Refuse only when there is no answer at all.

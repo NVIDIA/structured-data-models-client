@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use arrow_array::ArrayRef;
 use arrow_array::cast::AsArray;
-use arrow_array::types::Int64Type;
+use arrow_array::types::{Float64Type, Int64Type};
 use arrow_schema::DataType;
 use sdm_contract::CoreError;
 use sdm_contract::data::{
@@ -247,10 +247,105 @@ pub(super) async fn total(
 /// A column of integers of a join path's answer, as 64-bit integers: a
 /// column of nulls none, one of another integer or decimal type cast.
 fn integers(array: &ArrayRef) -> Result<Vec<Option<i64>>, CoreError> {
+    let invalid = || {
+        let reason = "a join-path total is not an exact signed 64-bit integer";
+        CoreError::new(sdm_contract::Sentence::ProviderTotalInteger, reason)
+            .with_field("check", sdm_contract::Detail::text("expected"))
+            .with_field("reason", sdm_contract::Detail::text(reason))
+    };
+    let options = arrow_cast::CastOptions {
+        // A failed default cast becomes NULL, which a SUM treats as an
+        // empty component and reconstructs as zero.
+        safe: false,
+        ..Default::default()
+    };
     let cast = match array.data_type() {
         DataType::Int64 => Arc::clone(array),
-        _ => arrow_cast::cast(array, &DataType::Int64)
-            .map_err(|_| internal("a join path's answer holds a column of no integers"))?,
+        _ => arrow_cast::cast_with_options(array, &DataType::Int64, &options)
+            .map_err(|_| invalid())?,
     };
+    if array.data_type().is_floating() {
+        let floats = arrow_cast::cast_with_options(array, &DataType::Float64, &options)
+            .map_err(|_| invalid())?;
+        if floats
+            .as_primitive::<Float64Type>()
+            .iter()
+            .flatten()
+            .any(|value| value.fract() != 0.0)
+        {
+            return Err(invalid());
+        }
+    } else if array.data_type().is_decimal() {
+        // Checked Arrow numeric casts still truncate fractional values.
+        // Whole scaled decimals are valid; require an exact round trip.
+        let restored = arrow_cast::cast_with_options(&cast, array.data_type(), &options)
+            .map_err(|_| invalid())?;
+        if restored.to_data() != array.to_data() {
+            return Err(invalid());
+        }
+    }
     Ok(cast.as_primitive::<Int64Type>().iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{Decimal128Array, Float64Array, NullArray, UInt64Array};
+
+    #[test]
+    fn wider_path_sum_parts_cannot_turn_overflow_into_zero() {
+        let decimal: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![Some(i128::from(i64::MAX) + 1)])
+                .with_precision_and_scale(38, 0)
+                .unwrap(),
+        );
+        let unsigned: ArrayRef = Arc::new(UInt64Array::from(vec![i64::MAX as u64 + 1]));
+        for input in [decimal, unsigned] {
+            // NULL means an empty sum and is reconstructed as zero. A
+            // present out-of-range component must refuse the whole answer.
+            assert!(
+                integers(&input).is_err(),
+                "overflow became an empty sum part"
+            );
+        }
+    }
+
+    #[test]
+    fn wide_representable_parts_and_genuine_empty_totals_remain_exact() {
+        let decimal: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![Some(i128::from(i64::MAX)), Some(0), None])
+                .with_precision_and_scale(38, 0)
+                .unwrap(),
+        );
+        assert_eq!(
+            integers(&decimal).unwrap(),
+            vec![Some(i64::MAX), Some(0), None]
+        );
+        let nulls: ArrayRef = Arc::new(NullArray::new(2));
+        assert_eq!(integers(&nulls).unwrap(), vec![None, None]);
+        let scaled: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![Some(10), Some(0), None])
+                .with_precision_and_scale(38, 1)
+                .unwrap(),
+        );
+        assert_eq!(integers(&scaled).unwrap(), vec![Some(1), Some(0), None]);
+        let floats: ArrayRef = Arc::new(Float64Array::from(vec![Some(1.0), Some(-0.0), None]));
+        assert_eq!(integers(&floats).unwrap(), vec![Some(1), Some(0), None]);
+    }
+
+    #[test]
+    fn fractional_path_sum_parts_cannot_be_truncated() {
+        let decimal: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![Some(15)])
+                .with_precision_and_scale(38, 1)
+                .unwrap(),
+        );
+        let float: ArrayRef = Arc::new(Float64Array::from(vec![1.5]));
+        for input in [decimal, float] {
+            assert!(
+                integers(&input).is_err(),
+                "a fractional component became an integer"
+            );
+        }
+    }
 }

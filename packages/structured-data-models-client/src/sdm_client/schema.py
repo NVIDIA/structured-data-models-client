@@ -65,6 +65,7 @@ if TYPE_CHECKING:
     from sdm_client.provider import Source
     from sdm_client.relational_task import RelationalTask
     from sdm_client.request import Request
+    from sdm_client.static_range import StaticRangeTarget
 
 # Semantic types this client can declare. These are the contract's, and match
 # ``predictive_query.Stype`` one for one.
@@ -767,6 +768,20 @@ class Schema:
         # This constructor takes declared relationships, including an empty
         # list. Only from_data/from_source infer links; snapshot/copy preserve
         # the compound links already held by a schema.
+
+    def static_range_labels(self, target: StaticRangeTarget) -> pd.DataFrame:
+        """Calculate complete historical totals for an explicit static task.
+
+        Returns ENTITY, ANCHOR_TIMESTAMP (just before the first outcome) and TARGET. Pass
+        these examples to ``materialize_examples`` with a regression task.
+        Unknown outcomes are omitted with a warning. No target column or
+        relationship is added to this schema, and no relative PQL window is used.
+        Entity availability must reflect when its features were known, rather
+        than the period start. It must precede the returned anchor.
+        """
+        from sdm_client._rust.static_range import extract
+
+        return extract(self, target)
 
     def materialize_examples(
         self,

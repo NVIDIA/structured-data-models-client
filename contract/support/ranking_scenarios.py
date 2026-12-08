@@ -924,6 +924,7 @@ CONTROLS = {
     'rank.no-candidates': {'set': {'candidates': [0, 1]}},
     'rank.candidates-empty': {'set': {'candidates': [0, 1]}},
     'rank.candidates-not-a-ranking': {'set': {'candidates': None}},
+    'rank.most-parts': {'set': {'candidates': list(range(200))}},
     'rank.batched': {'set': {'indices': [0, 1]}},
     # The entity ceiling over a ranking's parts, past it and at it: the
     # same candidates over the eight users the data holds.

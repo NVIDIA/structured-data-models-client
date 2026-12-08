@@ -130,7 +130,42 @@ TWO_HOPS = [DETAILS_TO_ORDERS, ORDERS_TO_TERRITORIES]
 THREE_HOPS = [DETAILS_TO_ORDERS, ORDERS_TO_STORES, STORES_TO_TERRITORIES]
 
 
-def schema(links: list[Relationship], **tables: pd.DataFrame) -> Schema:
+def keep_linked_details(frames, links, via=None):
+    """Remove only facts the selected arithmetic route never counted.
+
+    Keep the original fixture and pandas oracle intact. Competing shipment
+    routes retain every detail because they can reach otherwise unowned rows.
+    Dedicated invalid-link tests bypass this preparation.
+    """
+    if DETAILS_TO_SHIPMENTS in links:
+        return
+    first = [link for link in links if link.source_table == 'details']
+    if via:
+        first = [
+            link for link in first if f'details.{link.source_column}' in via
+        ]
+    if len(first) != 1 or first[0].target_table != 'orders':
+        return
+    parents = frames['orders'].drop_duplicates('oid').set_index('oid')
+    if ORDERS_TO_TERRITORIES in links:
+        territory = parents.tid
+    elif ORDERS_TO_STORES in links and STORES_TO_TERRITORIES in links:
+        territory = parents.sid.map(frames['stores'].set_index('sid').tid)
+    else:
+        return
+    frame = frames['details']
+    frames['details'] = frame[
+        frame[first[0].source_column].isin(parents.index[territory.notna()])
+    ].copy()
+
+
+def schema(
+    links: list[Relationship],
+    *,
+    keep_unlinked=False,
+    via=None,
+    **tables: pd.DataFrame,
+) -> Schema:
     frames = {
         'territories': territories(),
         'orders': orders(),
@@ -139,6 +174,8 @@ def schema(links: list[Relationship], **tables: pd.DataFrame) -> Schema:
         'shipments': shipments(),
     }
     frames.update(tables)
+    if not keep_unlinked:
+        keep_linked_details(frames, links, via)
     named = {link.source_table for link in links} | {
         link.target_table for link in links
     }
@@ -168,7 +205,7 @@ def labels_and_warnings(
     """The context's labels, and the route warnings materializing gave."""
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
-        built = schema(links, **tables)
+        built = schema(links, via=via, **tables)
         request = PredictiveQuery(
             query, built, via=via, **own_clock(query, built)
         ).materialize(
@@ -282,29 +319,26 @@ def test_two_links_aggregate_what_each_entity_reaches(aggregate):
     assert any(want)
 
 
-def test_a_null_key_on_the_way_reaches_no_entity():
+def test_a_null_key_on_the_required_target_path_is_rejected():
     """The last detail has no order and the last order no territory. Their
     amounts are in the window and belong to nobody."""
     frame = details()
     assert pd.isna(frame.oid.iloc[-1])
-    labels = context_labels(
-        'PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid',
-        TWO_HOPS,
-    )
-    at_anchor = labels[labels.anchor == ANCHOR]
     unowned = frame[
         (frame.oid.isna() | (frame.oid == ORDERS - 1))
         & (frame['at'] > ANCHOR)
         & (frame['at'] <= ANCHOR + WINDOW)
     ]
     assert len(unowned), 'the fixture lost its unowned rows in the window'
-    owned = frame[
-        frame.oid.notna()
-        & (frame.oid != ORDERS - 1)
-        & (frame['at'] > ANCHOR)
-        & (frame['at'] <= ANCHOR + WINDOW)
-    ]
-    assert at_anchor.label.sum() == owned.amount.sum()
+    query = PredictiveQuery(
+        'PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid',
+        schema(TWO_HOPS, keep_unlinked=True),
+        window_on='details',
+    )
+    with pytest.raises(
+        StructuredDataError, match='required links.*details.oid'
+    ):
+        query.labels(10, anchor_time=ANCHOR)
 
 
 # --- three links -------------------------------------------------------------
@@ -576,6 +610,7 @@ def duckdb_schema(links: list[Relationship], **tables: pd.DataFrame) -> Schema:
         'shipments': shipments(),
     }
     frames.update(tables)
+    keep_linked_details(frames, links)
     named = {link.source_table for link in links} | {
         link.target_table for link in links
     }
@@ -650,15 +685,16 @@ def test_a_database_source_follows_the_route(aggregate, route):
     assert rows(labels) == rows(context_labels(query, route))
 
 
-def test_a_key_repeated_in_a_middle_table_counts_each_row_once():
-    """Two rows of orders hold one key, so every detail of that order is
-    reached twice; each row counts once per entity (owner, 1 Dec;
-    `routes-in-any-direction.md`), so the labels are those without the
-    repeat."""
-    repeated = pd.concat([orders(), orders().iloc[[0]]], ignore_index=True)
+def test_a_key_repeated_in_a_required_parent_table_is_rejected():
+    """Duplicate required parents are ambiguous even with identical values.
+
+    Repeated valid bridge paths are covered separately and still count once.
+    """
+    # Order 1 has details inside the selected window; order 0's are outside it.
+    repeated = pd.concat([orders(), orders().iloc[[1]]], ignore_index=True)
     query = 'PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid'
-    labels = source_labels(query, duckdb_schema(TWO_HOPS, orders=repeated))
-    assert labels.label.tolist() == expected(labels, TWO_HOPS, 'SUM')
+    with pytest.raises(StructuredDataError, match='more than one|unique'):
+        source_labels(query, duckdb_schema(TWO_HOPS, orders=repeated))
 
 
 def test_a_database_source_counts_reach_on_its_rows():

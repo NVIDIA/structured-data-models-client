@@ -9,7 +9,6 @@ history can be inferred from a current snapshot. Custom Sources exercise
 scan fallback, partial capabilities, shuffled batches and extra filter rows.
 """
 
-import warnings
 from contextlib import contextmanager
 from dataclasses import replace
 
@@ -48,9 +47,9 @@ def tables(*, bridge=False, amount_type='float64'):
         for period in (-60, -30, 0, 30, 60)
         for day, amount in ((1, 2), (10, 3), (10, 3), (30, 5))
     ]
-    # Unreachable sales must never become another category's label, even
-    # when an optional source filter over-returns them.
-    rows += [(999, 99999, 10)]
+    # A source may return an unreachable sale outside every requested window.
+    # It must not invalidate these totals or become another category's label.
+    rows += [(999, 99999, 1000)]
     sales = pd.DataFrame(rows, columns=['ProductKey', 'Amount', 'day'])
     sales.insert(0, 'SaleKey', range(len(sales)))
     sales['Amount'] = sales.Amount.astype(amount_type)
@@ -73,7 +72,7 @@ def tables(*, bridge=False, amount_type='float64'):
 
 
 @contextmanager
-def described(source, data, scratch, *, links=None):
+def described(source, data, scratch, *, links=None, check_keys=True):
     options = dict(
         primary_keys=KEYS,
         time_columns={'Sales': 'PurchasedAt'},
@@ -81,14 +80,14 @@ def described(source, data, scratch, *, links=None):
     )
     if source == 'partial':
         db = PartialPartnerSource({n: arrow(f) for n, f in data.items()})
-        yield Schema.from_source(db, **options)
+        yield Schema.from_source(db, check_keys=check_keys, **options)
         assert {'preview', 'time_bounds', 'scan'} <= set(db.asked)
         return
     with opened(source, data, scratch) as db:
         yield (
             Schema.from_data(data, **options)
             if db is None
-            else Schema.from_source(db, **options)
+            else Schema.from_source(db, check_keys=check_keys, **options)
         )
 
 
@@ -160,36 +159,42 @@ def test_past_anchors_use_supplied_product_mappings(source, tmp_path):
 
 
 @pytest.mark.parametrize('source', SOURCES)
-def test_explicit_path_reports_a_broken_link_it_reads(source, tmp_path):
+@pytest.mark.parametrize('broken', [False, True])
+def test_explicit_path_checks_required_links_and_keeps_optional_entities(
+    source, broken, tmp_path
+):
     data = tables()
     data['Categories']['FeaturedProductKey'] = [1, 2, 3, 999]
+    if broken:
+        selected = data['Sales'].index[
+            data['Sales'].PurchasedAt == ANCHOR + pd.Timedelta(days=10)
+        ][0]
+        data['Sales'].loc[selected, 'ProductKey'] = 999
     links = [
         *LINKS,
         Relationship(
             'Categories', 'FeaturedProductKey', 'Products', 'ProductKey'
         ),
     ]
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
-        with described(source, data, tmp_path, links=links) as schema:
+    with described(source, data, tmp_path, links=links) as schema:
+        if broken:
+            with pytest.raises(StructuredDataError, match='reach'):
+                materialized(
+                    schema, [1, 1], via=['Categories.FeaturedProductKey']
+                )
+        else:
             request = materialized(
                 schema, [1, 1], via=['Categories.FeaturedProductKey']
             )
-    labels = frame(request.payloads[0]['context']['instance_table'])
-    assert set(labels.__kumo_entity_ref_0) == {10, 20, 30}
-    for entity, total in labels[['__kumo_entity_ref_0', 'TARGET']].itertuples(
-        index=False, name=None
-    ):
-        assert total == {10: 13.0, 20: 26.0, 30: 39.0}[entity]
-    notices = [
-        str(w.message) for w in caught if 'ROUTE_CHOSEN' in str(w.message)
-    ]
-    assert any(
-        'FeaturedProductKey' in text
-        and "1 'Categories' rows" in text
-        and "reach no 'Products' row" in text
-        for text in notices
-    ), notices
+            labels = frame(request.payloads[0]['context']['instance_table'])
+            # Each category counts its featured product, not its ordinary
+            # category membership. Product 4 needs no optional category
+            # child, and category 40 has no parent so receives no label.
+            assert labels.set_index('__kumo_entity_ref_0').TARGET.to_dict() == {
+                10: 13.0,
+                20: 26.0,
+                30: 39.0,
+            }
 
 
 @pytest.mark.parametrize('budget', ['rows', 'bytes'])
@@ -233,6 +238,10 @@ def test_a_bounded_chain_read_refuses_partial_totals(budget):
     with pytest.raises(StructuredDataError) as error:
         PredictiveQuery(QUERY, schema).labels(4, anchor_time=ANCHOR)
     assert error.value.code == 'UNSUPPORTED_REQUEST'
-    assert error.value.details['rule'] == 'fallback_limit'
-    assert error.value.details['request'] == 'neighbors'
+    assert error.value.details['rule'] in {
+        'fallback_limit',
+        'target_path_validation_limit',
+    }
+    if error.value.details['rule'] == 'fallback_limit':
+        assert error.value.details['request'] == 'neighbors'
     assert error.value.details['limit'] == f'max_{budget}'

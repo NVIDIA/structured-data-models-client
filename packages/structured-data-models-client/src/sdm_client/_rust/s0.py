@@ -42,12 +42,16 @@ def validate(
     profile: str,
     via: Sequence[str] = (),
     window_on: str | None = None,
+    *,
+    defer_refusal_warnings: bool = False,
 ) -> tuple[bool, list[str], list[dict[str, Any]], QueryFacts | None, str]:
     """Return validity, diagnostics, deferred warnings, resolved query facts,
     and the core's remedy of a refusal in this client's words (`` <words>``,
     or empty where it gives none).
 
     Query text and schema travel as attachments rather than control messages.
+    Internal profile selection can defer refusal warnings until it settles
+    which validation supplies the final result.
     """
     from sdm_client._rust import codec
 
@@ -73,7 +77,7 @@ def validate(
         # Preserve warnings emitted before a later validation error.
         errors.warn_held(kept)
         raise
-    if not result.accepted:
+    if not result.accepted and not defer_refusal_warnings:
         # A refused query has no later result on which to emit warnings.
         errors.warn_held(kept)
         kept = []

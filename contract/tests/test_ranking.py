@@ -46,8 +46,8 @@ CASES = {
     'rank.candidates-empty': 'no candidate to rank, refused',
     'rank.candidates-not-a-ranking': 'candidates beside a query that '
     'ranks nothing, refused',
-    'rank.most-parts': 'more candidates than the former 200-step forecast limit, each asked; the '
-    'reference refused them, a cost guard with no answer missing (DEPARTED)',
+    'rank.most-parts': '201 distinct candidates refused before candidate reads; '
+    'the separate ranking limit is 200',
     'rank.batched': 'the batched-ranking refusal (more entities than '
     'one call scores)',
     'rank.unscored-candidate': 'a candidate whose context '
@@ -230,6 +230,7 @@ REFUSED_FOR = {
     'rank.no-candidates': 'they have to be named',
     'rank.candidates-empty': 'candidates is empty',
     'rank.candidates-not-a-ranking': 'does not rank anything',
+    'rank.most-parts': '201 distinct candidates, exceeding the limit of 200',
     'rank.batched': 'A part is not batched',
     # Gathered with no entity ceiling, and refused only for the entities
     # from 8, which name no user.

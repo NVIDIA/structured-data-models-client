@@ -35,6 +35,8 @@ class Refusal:
     #: Words of which the refusal holds at least one, where a rule is
     #: worded per column.
     one_of: tuple[str, ...] = ()
+    #: Exact alternative sentences only when independent rules both refuse.
+    other_sentences: tuple[str, ...] = ()
 
     def missing(self, text: str) -> list[str]:
         """The words the refusal `text` should hold and does not."""
@@ -45,6 +47,37 @@ class Refusal:
 
 
 REGISTER: list[Refusal] = [
+    Refusal(
+        reason='required-links',
+        sentence='target_path_incomplete',
+        why='A multi-hop target must not silently discard in-window facts '
+        'whose required parents or intermediate bridge entries are absent.',
+        remedy='Repair missing parents or bridge entries before calculating '
+        'complete totals.',
+        says=(
+            'required links',
+            'requested target windows',
+            'Repair missing parents or bridge entries',
+        ),
+        approved='2026-12-07',
+    ),
+    Refusal(
+        reason='required-links-or-no-context',
+        sentence='target_path_incomplete',
+        other_sentences=(
+            'context_too_restrictive',
+            'no_label',
+            'no_label_filtered',
+        ),
+        why='The independent graph check proves missing required links and '
+        'the independent label calculation proves no context examples. '
+        'Either existing refusal is valid; no total can be returned.',
+        remedy='Repair required links and supply rows or filters that yield '
+        'context examples.',
+        says=(),
+        one_of=('required links', 'Failed to collect any context examples'),
+        approved='2026-12-07',
+    ),
     Refusal(
         reason='past',
         sentence='unresolved',

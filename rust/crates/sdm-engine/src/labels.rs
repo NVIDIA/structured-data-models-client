@@ -886,6 +886,9 @@ pub enum Constant {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Labels {
     Float(Vec<f32>),
+    /// Categorical float64 identifiers retain their original values. Numeric
+    /// regression targets continue to use Float at the model's usual width.
+    Float64(Vec<f64>),
     Int(Vec<i64>),
     Bool(Vec<bool>),
     Text(Vec<String>),
@@ -895,6 +898,7 @@ impl Labels {
     pub fn len(&self) -> usize {
         match self {
             Labels::Float(v) => v.len(),
+            Labels::Float64(v) => v.len(),
             Labels::Int(v) => v.len(),
             Labels::Bool(v) => v.len(),
             Labels::Text(v) => v.len(),
@@ -917,6 +921,7 @@ impl Labels {
         }
         match self {
             Labels::Float(v) => Labels::Float(only(v, keep)),
+            Labels::Float64(v) => Labels::Float64(only(v, keep)),
             Labels::Int(v) => Labels::Int(only(v, keep)),
             Labels::Bool(v) => Labels::Bool(only(v, keep)),
             Labels::Text(v) => Labels::Text(only(v, keep)),
@@ -927,6 +932,7 @@ impl Labels {
     pub fn truncated(mut self, n: usize) -> Labels {
         match &mut self {
             Labels::Float(v) => v.truncate(n),
+            Labels::Float64(v) => v.truncate(n),
             Labels::Int(v) => v.truncate(n),
             Labels::Bool(v) => v.truncate(n),
             Labels::Text(v) => v.truncate(n),

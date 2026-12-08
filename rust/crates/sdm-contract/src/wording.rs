@@ -755,6 +755,9 @@ pub fn template(sentence: Sentence) -> Template {
         S::ProviderSchemaMismatch => {
             said(r#"the data source answered with columns other than the ones asked for"#)
         }
+        S::ProviderTotalInteger => said(
+            "the data source returned an aggregate component that is not an exact signed 64-bit integer. Return whole, in-range components or disable optimized path totals",
+        ),
         S::ValueNotANumber => said(r#"column {column!r} holds a value that is not a number"#),
         S::Undeclared => said(
             r#"the data source does not take a {request} request, which this call needs: a data provider answers it by declaring it among its capabilities' optional requests, or lets the client answer it in memory by declaring a fallback"#,
@@ -835,6 +838,15 @@ pub fn template(sentence: Sentence) -> Template {
             r#"a ranking is over a set of candidates, and this model has no ranking task to choose them with, so they have to be named: {advice:name_candidates(column)}. One call is made per candidate."#,
         ),
         S::CandidatesEmpty => said(r#"candidates is empty, so there is nothing to rank"#),
+        S::StaticRangeIncomplete => said(
+            r#"Excluded {count} incomplete periods from {table}: confirmed event coverage does not contain their whole requested range. Their outcomes remain unknown."#,
+        ),
+        S::StaticRangeMissingAmounts => said(
+            r#"Excluded {count} periods from {table} because matching events have missing amounts. Their outcomes remain unknown rather than being reported as zero."#,
+        ),
+        S::CandidatesLimit => said(
+            r#"This ranking has {count} distinct candidates, exceeding the limit of {limit}. Supply at most {limit} distinct candidates. No candidate requests were built or model calls made."#,
+        ),
         S::ForecastCalls => {
             said(r#"This forecast needs {steps:,} model calls, one for each step."#)
         }
@@ -1131,6 +1143,9 @@ pub fn template(sentence: Sentence) -> Template {
         ),
         S::RelationshipUnlinked => said(
             "{source} has {missing:,} missing and {unmatched:,} unmatched keys for {target}. Fix these rows or explicitly allow them to remain unlinked. Unlinked rows contribute to no linked total.",
+        ),
+        S::TargetPathIncomplete => said(
+            "The selected path from {table} to {entity} has {missing:,} missing or unmatched required links from {source} to {target} in the requested target windows. These links do not reach the entity. Repair missing parents or bridge entries before calculating complete totals.",
         ),
         S::RelationshipUnlinkedAllowed => said(
             "{source} has {missing:,} missing and {unmatched:,} unmatched keys for {target}. These rows remain unlinked and contribute to no linked total.",

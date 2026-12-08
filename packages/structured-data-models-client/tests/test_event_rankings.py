@@ -275,18 +275,110 @@ def test_ranking_items_reads_their_orders_clock():
         )
 
 
-@pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
-def test_rankings_can_score_more_than_twenty_of_two_hundred_one_candidates(
-    source, tmp_path
+@pytest.mark.parametrize('source', ['frames', 'duckdb', 'custom', 'partial'])
+@pytest.mark.parametrize('count', [199, 200])
+def test_ranking_candidate_limit_counts_distinct_values(
+    source, count, tmp_path
 ):
     from test_decomposition_is_faithful import predict_parts
 
     data = purchases()
     data['Sales']['Channel'] = data['Sales'].CustomerKey.astype('string')
-    candidates = [str(i) for i in range(201)]
+    candidates = [str(i) for i in range(count)]
     with described(source, data, tmp_path) as schema:
         request = PredictiveQuery(
             'PREDICT LIST_DISTINCT(Sales.Channel, 0, 30, days) RANK TOP 24 '
+            'FOR EACH Customers.CustomerKey',
+            schema,
+        ).materialize(
+            indices=[2],
+            candidates=candidates + candidates,
+            num_context_samples=24,
+            context_anchor_time=ANCHOR,
+            anchor_time=PREDICT_AT,
+            num_neighbors=[1],
+        )
+    assert len(request.parts) == count
+    answer = predict_parts(request, [[0.5]] * 24)
+    assert answer.items[0].prediction == candidates[:24]
+    assert list(answer.unscored_candidates) == candidates[24:]
+
+
+@pytest.mark.parametrize('source', ['duckdb', 'custom', 'partner', 'partial'])
+def test_over_limit_ranking_fails_before_candidate_reads(
+    source, tmp_path, monkeypatch
+):
+    # Removing/moving the shared guard would read and build candidate requests.
+    # Record real Source calls rather than replacing their execution.
+    with described(
+        source, shop(), tmp_path, expect_time_bounds=False
+    ) as schema:
+        if source == 'duckdb':
+            schema.source.connection.execute('SET enable_logging = true')
+            schema.source.connection.execute("SET logging_level = 'INFO'")
+            schema.source.connection.execute('CALL truncate_duckdb_logs()')
+        reads = []
+        answer = schema.source.answer
+
+        def recording(request, expected):
+            reads.append(request.name)
+            return answer(request, expected)
+
+        monkeypatch.setattr(schema.source, 'answer', recording)
+        with pytest.raises(StructuredDataError) as error:
+            PredictiveQuery(
+                'PREDICT LIST_DISTINCT(Sales.Channel, 0, 30, days) RANK TOP 25 '
+                'FOR EACH Customers.CustomerKey',
+                schema,
+            ).materialize(
+                indices=[2],
+                candidates=[str(i) for i in range(201)],
+                num_context_samples=3,
+                context_anchor_time=ANCHOR,
+                anchor_time=PREDICT_AT,
+                num_neighbors=[1],
+            )
+        assert error.value.code == 'INVALID_REQUEST'
+        assert error.value.details['field'] == 'candidates'
+        assert error.value.details['count'] == 201
+        assert error.value.details['limit'] == 200
+        assert '201' in str(error.value) and '200' in str(error.value)
+        assert reads == []
+        if source == 'duckdb':
+            # Built-in SQL kits own per-operation answers, so instrument
+            # the connection as well as custom Source.answer callbacks.
+            queries = schema.source.connection.execute(
+                "SELECT count(*) FROM duckdb_logs() WHERE type = 'QueryLog'"
+            ).fetchone()[0]
+            assert queries == 0
+
+
+@pytest.mark.parametrize('source', ['duckdb', 'partial'])
+def test_every_candidate_at_the_limit_is_scored_once_despite_small_samples(
+    source, tmp_path
+):
+    from test_decomposition_is_faithful import predict_parts
+
+    data = purchases()
+    sales = data['Sales']
+    sales['Channel'] = 'other'
+    candidates = [str(i) for i in range(200)]
+    # Every candidate has a positive customer 0 and negative customers 1..23.
+    # Label extraction must see all purchases despite num_neighbors=[1].
+    extra = pd.DataFrame(
+        {
+            'SaleKey': range(len(sales), len(sales) + 200),
+            'CustomerKey': 0,
+            'ProductKey': 101,
+            'Amount': 1.0,
+            'PurchasedAt': ANCHOR + pd.Timedelta(days=1),
+            'Channel': candidates,
+        }
+    )
+    data['Sales'] = pd.concat([sales, extra], ignore_index=True)
+    with described(source, data, tmp_path) as schema:
+        request = PredictiveQuery(
+            'PREDICT LIST_DISTINCT(Sales.Channel, 0, 30, days) RANK TOP 25 '
             'FOR EACH Customers.CustomerKey',
             schema,
         ).materialize(
@@ -297,7 +389,13 @@ def test_rankings_can_score_more_than_twenty_of_two_hundred_one_candidates(
             anchor_time=PREDICT_AT,
             num_neighbors=[1],
         )
-    assert len(request.parts) == 201
-    answer = predict_parts(request, [[0.5]] * 24)
-    assert answer.items[0].prediction == candidates[:24]
-    assert list(answer.unscored_candidates) == candidates[24:]
+    assert len(request.parts) == 200
+    for part in request.parts:
+        context = frame(part.payloads[0]['context']['instance_table'])
+        assert dict(
+            zip(context.__kumo_entity_ref_0, context.TARGET, strict=True)
+        ) == {i: i == 0 for i in range(24)}
+    # The test endpoint records and requires exactly 200 model calls.
+    answer = predict_parts(request, [[0.5]] * 200)
+    assert answer.items[0].prediction == candidates[:25]
+    assert answer.unscored_candidates == ()

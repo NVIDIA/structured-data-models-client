@@ -9,6 +9,77 @@ fn invalid_tuple(message: &str) -> CoreError {
     CoreError::new(Sentence::SchemaRefinement, message).with_field("reason", Detail::text(message))
 }
 
+/// Report incomplete and unmatched child tuples using the same exact encoding
+/// as graph joins. These rows remain unlinked; no component is matched alone.
+/// Parent sets are local to this request and reused by all links to that key.
+pub(super) async fn warn_unlinked(
+    asker: &Asker,
+    schema: &SourceDescription,
+    frames: Option<&frames::FrameGraph>,
+) -> Result<(), CoreError> {
+    let mut parents: BTreeMap<Vec<(String, String)>, BTreeSet<String>> = BTreeMap::new();
+    let mut checked = BTreeSet::new();
+    let mut held_bytes = 0_u64;
+    for link in sdm_schema::fold::composite_links(schema.inference.as_ref()) {
+        if !sdm_schema::fold::is_composite(link) {
+            continue;
+        }
+        let (source, target) = sdm_schema::fold::ends(link);
+        let columns = |parts: &[ColumnRef]| {
+            parts
+                .iter()
+                .map(|c| (c.table.clone(), c.column.clone()))
+                .collect::<Vec<_>>()
+        };
+        let target_key = columns(target);
+        if !checked.insert((columns(source), target_key.clone())) {
+            continue;
+        }
+        if !parents.contains_key(&target_key) {
+            let values =
+                super::relationships::keys(asker, schema, frames, target, held_bytes).await?;
+            let targets: BTreeSet<String> = values.iter().flatten().map(str::to_owned).collect();
+            held_bytes = held_bytes.saturating_add(targets.iter().fold(0_u64, |total, key| {
+                total.saturating_add(key.len() as u64 + 64)
+            }));
+            parents.insert(target_key.clone(), targets);
+        }
+        let targets = &parents[&target_key];
+        let values = super::relationships::keys(asker, schema, frames, source, held_bytes).await?;
+        let missing = values.null_count();
+        let unmatched = values
+            .iter()
+            .flatten()
+            .filter(|value| !targets.contains(*value))
+            .count();
+        if missing + unmatched == 0 {
+            continue;
+        }
+        let name = |parts: &[ColumnRef]| {
+            format!(
+                "{}.({})",
+                parts[0].table,
+                parts
+                    .iter()
+                    .map(|c| c.column.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        asker.warn(
+            CoreWarning::new(
+                Sentence::RelationshipUnlinkedAllowed,
+                "incomplete or unmatched composite keys remain unlinked",
+            )
+            .with_field("source", Detail::text(name(source)))
+            .with_field("target", Detail::text(name(target)))
+            .with_field("missing", count(missing))
+            .with_field("unmatched", count(unmatched)),
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn indices(
     input: &ArrayRef,
     entity: &Table,

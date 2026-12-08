@@ -153,7 +153,8 @@ def test_a_refused_start_quotes_nothing_it_was_given() -> None:
         (malformed, {}, 'INVALID_MESSAGE'),
         (
             other_contract.replace(
-                f'"contract": {messages.CONTRACT}'.encode(), b'"contract": 99'
+                f'"contract": {messages.CONTRACT}'.encode(),
+                f'"contract": {messages.CONTRACT + 1}'.encode(),
             ),
             attachments,
             None,

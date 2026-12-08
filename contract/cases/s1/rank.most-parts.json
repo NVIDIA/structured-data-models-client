@@ -83,9 +83,11 @@
     }
   },
   "expect": {
-    "outcome": "success",
-    "stage": "materialize"
+    "outcome": "refusal",
+    "stage": "materialize",
+    "error": "StructuredDataError",
+    "code": "INVALID_REQUEST"
   },
-  "why": "A ranking asks each of 201 candidates, above the former 200-step forecast limit",
+  "why": "A ranking refuses 201 distinct candidates before candidate requests are built; the separate candidate limit is 200",
   "source": "Correctness case rank.most-parts using the shop fixture."
 }

@@ -1011,6 +1011,60 @@ def reference_rows() -> list[dict[str, Any]]:
     ]
 
 
+def complete_companions(seed: int) -> Iterator[Case]:
+    """Fifteen positive controls beside the unchanged broken-link draws.
+
+    Required-link completeness makes many original multi-hop draws valid
+    refusals. Keep SUM/COUNT/AVG arithmetic coverage on each route shape,
+    spread across every source, using explicitly named complete variants.
+    Only these variants repair links; the original fixtures stay intact.
+    """
+    base = {name: values[0] for name, values in SETTINGS.items()}
+    shapes = ('up', 'shared', 'bridge', 'two-turn', 'bridge-child')
+    for index, (reach, target) in enumerate(
+        itertools.product(shapes, ('SUM', 'COUNT', 'AVG'))
+    ):
+        case = case_of(
+            {
+                **base,
+                'depth': 3 if reach == 'up' else 1,
+                'reach': reach,
+                'target': target,
+                'source': SOURCES[index % len(SOURCES)],
+            },
+            seed,
+        )
+        tables = case.grown.tables
+        # These companions use scalar integer keys. Retain every valid
+        # reference and repair missing ones to an existing parent.
+        for link in case.grown.links:
+            parent = tables[link.target_table][link.target_column]
+            child = tables[link.source_table]
+            missing = ~child[link.source_column].isin(parent)
+            child.loc[missing, link.source_column] = parent.iloc[0]
+        # A reverse intermediate bridge also needs an entry for each
+        # fact (or shared parent), even when no random draw chose one.
+        if reach in ('bridge', 'bridge-child', 'two-turn'):
+            bridge, parent, column = (
+                ('listings', 'p1', 'p1_id')
+                if reach == 'two-turn'
+                else ('facts_promos', 'facts', 'fid')
+            )
+            held = tables[bridge]
+            missing = tables[parent][column][
+                ~tables[parent][column].isin(held[column])
+            ]
+            key = case.grown.keys[bridge]
+            additions = []
+            for offset, value in enumerate(missing):
+                row = held.iloc[[0]].copy()
+                row[column] = value
+                row[key] = int(held[key].max()) + offset + 1
+                additions.append(row)
+            tables[bridge] = pd.concat([held, *additions], ignore_index=True)
+        yield replace(case, name=f'{case.name}-complete')
+
+
 def cases(seeds: range = SEEDS) -> Iterator[Case]:
     seen: set[str] = set()
     for seed in seeds:
@@ -1024,6 +1078,7 @@ def cases(seeds: range = SEEDS) -> Iterator[Case]:
             if case.name not in seen:
                 seen.add(case.name)
                 yield case
+        yield from complete_companions(seed)
 
 
 __all__ = [

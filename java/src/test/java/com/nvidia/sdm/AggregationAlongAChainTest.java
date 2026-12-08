@@ -95,11 +95,16 @@ class AggregationAlongAChainTest {
   }
 
   static Table arrow(RootAllocator allocator, String name) {
+    return arrow(allocator, name, null);
+  }
+
+  static Table arrow(RootAllocator allocator, String name, List<Integer> kept) {
     List<FieldVector> columns = new ArrayList<>();
     try {
       for (var column : table(name).entrySet()) {
         String field = column.getKey();
-        List<Object> values = column.getValue();
+        List<Object> values = kept == null ? column.getValue()
+            : kept.stream().map(column.getValue()::get).toList();
         FieldVector vector = TIMES.containsValue(field) ? new TimeStampMilliVector(field, allocator)
             : field.equals("amount") ? new Float8Vector(field, allocator) : new BigIntVector(field, allocator);
         columns.add(vector);
@@ -121,6 +126,10 @@ class AggregationAlongAChainTest {
   }
 
   static Schema schema(List<Relationship> links) {
+    return schema(links, List.of(), false);
+  }
+
+  static Schema schema(List<Relationship> links, List<String> via, boolean keepUnlinked) {
     Set<String> names = new LinkedHashSet<>();
     for (Relationship link : links) {
       names.add(link.sourceTable());
@@ -129,7 +138,29 @@ class AggregationAlongAChainTest {
     try (RootAllocator allocator = new RootAllocator()) {
       Map<String, Table> tables = new LinkedHashMap<>();
       try {
-        for (String name : names) tables.put(name, arrow(allocator, name));
+        // Remove only details the selected arithmetic route never counted;
+        // retain the original table() oracle and competing shipment fixtures.
+        List<Integer> kept = null;
+        var first = links.stream().filter(link -> link.sourceTable().equals("details")
+            && (via.isEmpty() || via.contains("details." + link.sourceColumn()))).toList();
+        if (!keepUnlinked && !links.contains(DETAILS_TO_SHIPMENTS) && first.size() == 1
+            && first.get(0).targetTable().equals("orders")
+            && (links.contains(ORDERS_TO_TERRITORIES)
+                || links.contains(ORDERS_TO_STORES) && links.contains(STORES_TO_TERRITORIES))) {
+          kept = new ArrayList<>();
+          var details = table("details");
+          var orders = table("orders");
+          for (int row = 0; row < DETAILS; row++) {
+            Long order = (Long) details.get(first.get(0).sourceColumn()).get(row);
+            if (order == null) continue;
+            Object territory = links.contains(ORDERS_TO_TERRITORIES)
+                ? orders.get("tid").get(order.intValue())
+                : table("stores").get("tid").get(((Long) orders.get("sid").get(order.intValue())).intValue());
+            if (territory != null) kept.add(row);
+          }
+        }
+        for (String name : names)
+          tables.put(name, arrow(allocator, name, name.equals("details") ? kept : null));
         Schema schema = Schema.fromData(tables);
         for (String name : names) {
           schema = schema.withPrimaryKey(name, KEYS.get(name));
@@ -146,7 +177,7 @@ class AggregationAlongAChainTest {
   record Label(long entity, int anchor, double label) {}
 
   static List<Label> contextLabels(String query, List<Relationship> links, String... via) throws Exception {
-    Schema built = schema(links);
+    Schema built = schema(links, List.of(via), false);
     Request request = OwnClock.of(query, built).via(List.of(via)).materialize(built,
         MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL).indices(List.of(0L))
             .anchorTime(ANCHOR.plusDays(90)).contextAnchorTime(ANCHOR).build());
@@ -235,19 +266,22 @@ class AggregationAlongAChainTest {
   }
 
   /** The last detail has no order and the last order no territory: their amounts belong to nobody. */
-  @Test void aNullKeyOnTheWayReachesNoEntity() throws Exception {
-    var labels = contextLabels("PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid", TWO_HOPS);
+  @Test void aNullKeyOnTheRequiredTargetPathIsRejected() throws Exception {
     var d = table("details");
-    double owned = 0, unowned = 0;
+    double unowned = 0;
     for (int row = 0; row < DETAILS; row++) {
       int at = (Integer) d.get("at").get(row);
       if (at <= 0 || at > WINDOW) continue;
       Object order = d.get("oid").get(row);
       if (order == null || (Long) order == ORDERS - 1) unowned += (Double) d.get("amount").get(row);
-      else owned += (Double) d.get("amount").get(row);
     }
     assertTrue(unowned > 0, "the fixture lost its unowned rows in the window");
-    assertEquals(owned, labels.stream().filter(l -> l.anchor() == 0).mapToDouble(Label::label).sum());
+    var query = PredictiveQuery.parse(
+        "PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid").windowOn("details");
+    var built = schema(TWO_HOPS, List.of(), true);
+    var error = assertThrows(StructuredDataException.class,
+        () -> query.labels(built, LabelsOptions.builder(10).anchorTime(ANCHOR).build()));
+    assertTrue(error.getMessage().contains("required links"), error.getMessage());
   }
 
   @Test void threeLinksCountWhatEachEntityReaches() throws Exception {

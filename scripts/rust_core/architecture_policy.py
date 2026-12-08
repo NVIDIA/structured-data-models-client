@@ -856,6 +856,7 @@ _SQL_ORCHESTRATION = {
     'dispatch.rs': (r'Operation::AddSqlColumn', r'crate::sql_column'),
     'lib.rs': (r'mod sql_column;',),
     'materialize/examples.rs': (r'ExampleSource::Sql',),
+    'materialize/static_range.rs': (r'ExampleSource::Sql',),
     'sql_column.rs': (
         r'sdm_contract::sql_column',
         r'sdm_contract::sql_column::\{\s*SqlColumn,\s*SqlColumnCall\s*\}',

@@ -3,99 +3,14 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
-  "labels": [
-   {
-    "2023-12-02": [
-     [
-      {
-       "type": "str",
-       "value": "Paris"
-      },
-      {
-       "type": "float",
-       "value": 39.84
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "paris"
-      },
-      {
-       "type": "float",
-       "value": 24.13
-      }
-     ]
-    ],
-    "2024-01-01": [
-     [
-      {
-       "type": "str",
-       "value": "Paris"
-      },
-      {
-       "type": "float",
-       "value": 16.59
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "paris"
-      },
-      {
-       "type": "float",
-       "value": 14.353333333333333
-      }
-     ]
-    ],
-    "2024-01-31": [
-     [
-      {
-       "type": "str",
-       "value": "Paris"
-      },
-      {
-       "type": "float",
-       "value": 29.23
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "paris"
-      },
-      {
-       "type": "float",
-       "value": 22.365
-      }
-     ]
-    ],
-    "2024-03-01": [
-     [
-      {
-       "type": "str",
-       "value": "Paris"
-      },
-      {
-       "type": "float",
-       "value": 22.61
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "paris"
-      },
-      {
-       "type": "float",
-       "value": 27.457142857142856
-      }
-     ]
-    ]
-   }
-  ],
-  "task": "regression"
+  "code": "INVALID_REQUEST",
+  "one_of": [],
+  "refusal": "required-links",
+  "says": [
+   "required links",
+   "requested target windows",
+   "Repair missing parents or bridge entries"
+  ]
  },
  "indices": [
   {

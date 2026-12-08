@@ -961,6 +961,7 @@ class CoreQuery:
     columns: QueryColumns | None = None
     via: tuple[str, ...] = ()
     window_on: str | None = None
+    composite_entity: bool = False
 
     def to_string(self) -> str:
         r"""The query's text, which the request keeps as its query."""

@@ -261,24 +261,26 @@ class PredictiveQuery:
             or len(self.schema) > 1
             or bool(self.schema.relationships)
         )
-        if not relational and '.(' in self.text:
-            # The core decides whether this token occurs in the entity clause
-            # rather than inside a quoted identifier, comment or literal.
-            from sdm_client._rust import s0
-            from sdm_client._rust.spec import held_schema
-
-            _, _, _, facts, _ = s0.validate(
-                self.text,
-                held_schema(self.schema),
-                RELATIONAL,
-                self.via,
-                **(
-                    {}
-                    if self.window_on is None
-                    else {'window_on': self.window_on}
-                ),
+        asked = None
+        route_refusal = None
+        if (
+            not relational
+            and (indices is None) != (predict is None)
+            and any(
+                isinstance(table.primary_key, (tuple, list))
+                and len(table.primary_key) > 1
+                for table in self.schema.tables.values()
             )
-            if facts is not None and facts.composite_entity:
+        ):
+            # Only a declared tuple key can select this route. The core's
+            # existing validation decides whether the query actually names it.
+            try:
+                asked = self._resolve(TABULAR, route_composite=True)
+            except StructuredDataError as error:
+                # Routing must not move an ordinary call's argument refusal
+                # behind an invalid query just because its table has a tuple key.
+                route_refusal = error
+            if asked is not None and asked.composite_entity:
                 if spec is not None:
                     raise StructuredDataError(
                         'A composite entity query requires KumoRelational.',
@@ -312,7 +314,10 @@ class PredictiveQuery:
             options=options,
             bounded_by_the_core=relational,
         )
-        asked = self._resolve(RELATIONAL if relational else TABULAR)
+        if route_refusal is not None:
+            raise route_refusal
+        if asked is None:
+            asked = self._resolve(RELATIONAL if relational else TABULAR)
         if relational:
             # The call's own checks first, as for any relational query.
             if task is not None:
@@ -671,22 +676,45 @@ class PredictiveQuery:
         carrier._asked = self.text
         return carrier
 
-    def _resolve(self, profile: str) -> CoreQuery:
+    def _resolve(
+        self, profile: str, *, route_composite: bool = False
+    ) -> CoreQuery:
         """Validate and resolve the query with the shared Rust implementation."""
         from sdm_client._rust import errors, s0
         from sdm_client._rust.results import CoreQuery
         from sdm_client._rust.spec import held_schema
 
-        accepted, messages, held, resolved, remedy = s0.validate(
-            self.text,
-            held_schema(self.schema),
-            profile,
-            self.via,
-            **({} if self.window_on is None else {'window_on': self.window_on}),
-        )
+        schema = held_schema(self.schema)
+
+        def validate(chosen: str):
+            return s0.validate(
+                self.text,
+                schema,
+                chosen,
+                self.via,
+                **(
+                    {}
+                    if self.window_on is None
+                    else {'window_on': self.window_on}
+                ),
+                **({'defer_refusal_warnings': True} if route_composite else {}),
+            )
+
+        accepted, messages, held, resolved, remedy = validate(profile)
+        if not accepted and route_composite:
+            # A tuple query may use relational-only expressions or filters.
+            # Retry that profile only after Tabular refuses; retain its usual
+            # refusal unless the core confirms a valid composite entity.
+            alternative = validate(RELATIONAL)
+            if (
+                alternative[0]
+                and alternative[3] is not None
+                and alternative[3].composite_entity
+            ):
+                accepted, messages, held, resolved, remedy = alternative
+        errors.warn_held(held)
         if not accepted:
             raise self._refusal(messages, profile, remedy)
-        errors.warn_held(held)
         return CoreQuery(
             text=str(
                 (None if resolved is None else resolved.text) or self.text
@@ -696,6 +724,7 @@ class PredictiveQuery:
             columns=None if resolved is None else resolved.columns,
             via=self.via,
             window_on=self.window_on,
+            composite_entity=resolved is not None and resolved.composite_entity,
         )
 
     def _refusal(
