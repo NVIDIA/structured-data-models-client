@@ -6,110 +6,20 @@
   "labels": [
    {
     "2024-01-01": [
-     [
-      {
-       "type": "int",
-       "value": 7
-      },
-      {
-       "type": "float",
-       "value": -0.5
-      }
-     ]
+     [{"type": "int", "value": 7}, {"type": "float", "value": -0.5}]
     ],
     "2024-01-31": [
-     [
-      {
-       "type": "int",
-       "value": 2
-      },
-      {
-       "type": "float",
-       "value": 0.5
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 3
-      },
-      {
-       "type": "float",
-       "value": 16.5
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 4
-      },
-      {
-       "type": "float",
-       "value": 37.0
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 5
-      },
-      {
-       "type": "float",
-       "value": -3.0
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 6
-      },
-      {
-       "type": "float",
-       "value": 33.5
-      }
-     ]
+     [{"type": "int", "value": 2}, {"type": "float", "value": 0.5}],
+     [{"type": "int", "value": 3}, {"type": "float", "value": 16.5}],
+     [{"type": "int", "value": 4}, {"type": "float", "value": 37.0}],
+     [{"type": "int", "value": 5}, {"type": "float", "value": -3.0}],
+     [{"type": "int", "value": 6}, {"type": "float", "value": 33.5}]
     ],
     "2024-03-01": [
-     [
-      {
-       "type": "int",
-       "value": 2
-      },
-      {
-       "type": "float",
-       "value": -0.0
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 3
-      },
-      {
-       "type": "float",
-       "value": 24.0
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 5
-      },
-      {
-       "type": "float",
-       "value": 14.0
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 6
-      },
-      {
-       "type": "float",
-       "value": 8.5
-      }
-     ]
+     [{"type": "int", "value": 2}, {"type": "float", "value": -0.0}],
+     [{"type": "int", "value": 3}, {"type": "float", "value": 24.0}],
+     [{"type": "int", "value": 5}, {"type": "float", "value": 14.0}],
+     [{"type": "int", "value": 6}, {"type": "float", "value": 8.5}]
     ]
    }
   ],

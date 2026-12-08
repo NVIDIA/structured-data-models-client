@@ -28,10 +28,11 @@ import hashlib
 import json
 import os
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from pathlib import Path
+from textwrap import indent
 from typing import Any
 
 import generated_oracle as oracle
@@ -353,9 +354,7 @@ def _typed(value: Any) -> Any:
     return {'type': oracle._kind(value), 'value': value}
 
 
-def saved(case: Case, scratch: Path) -> dict[str, Any]:
-    """The case as its file holds it: what to ask, and what the answer
-    must be, read on frames."""
+def _saved_input(case: Case) -> dict[str, Any]:
     grown = case.grown
     out: dict[str, Any] = {
         'name': case.name,
@@ -380,6 +379,13 @@ def saved(case: Case, scratch: Path) -> dict[str, Any]:
     }
     if case.via:
         out['via'] = case.via
+    return out
+
+
+def saved(case: Case, scratch: Path) -> dict[str, Any]:
+    """The case as its file holds it: what to ask, and what the answer
+    must be, read on frames."""
+    out = _saved_input(case)
     framed = replace(case, source='frames')
     why = known(framed)
 
@@ -453,8 +459,86 @@ def tables_bytes(case: Case) -> tuple[bytes, dict[str, list[int]]]:
     return bytes(out), spans
 
 
-#: The cases saved: one seed's, whatever `SDM_GENERATED_SEEDS` asks.
-SAVED_CASES = [pytest.param(case, id=case.name) for case in cases(range(1))]
+def _unique_saved_cases(generated: Iterable[Case]) -> list[Case]:
+    """Java replays frames and Sources itself, so source-only copies add no coverage."""
+    seen = set()
+    kept = []
+    for case in sorted(generated, key=lambda c: (c.source != 'frames', c.name)):
+        question = _saved_input(case)
+        question.pop('name')
+        question['settings'].pop('source')
+        data, _ = tables_bytes(case)
+        key = (json.dumps(question, sort_keys=True), data)
+        if key not in seen:
+            seen.add(key)
+            kept.append(case)
+    return kept
+
+
+def _saved_text(held: dict[str, Any]) -> str:
+    """Keep each typed entity/label pair on one line."""
+    text = json.dumps(held, indent=1, sort_keys=True)
+    padding = ' ' * 5
+    for part in held.get('expected', {}).get('labels', []):
+        for pairs in part.values():
+            for pair in pairs:
+                expanded = indent(
+                    json.dumps(pair, indent=1, sort_keys=True), padding
+                )
+                text = text.replace(
+                    expanded, padding + json.dumps(pair, sort_keys=True)
+                )
+    return text + '\n'
+
+
+@pytest.mark.parametrize(
+    'changed',
+    [
+        'query',
+        'keys',
+        'times',
+        'links',
+        'stypes',
+        'indices',
+        'candidates',
+        'rows',
+    ],
+)
+def test_saved_cases_keep_distinct_inputs(changed):
+    original = replace(next(cases(range(1))), name='original')
+    duplicate = replace(original, source='custom', name='duplicate')
+    grown = original.grown
+    if changed == 'query':
+        variant = replace(
+            original, question=replace(original.question, target='COUNT')
+        )
+    else:
+        options = {
+            'keys': {**grown.keys, 'facts': ['fid', 'flag']},
+            'times': {},
+            'links': grown.links[:-1],
+            'stypes': {('facts', 'value'): 'categorical'},
+            'indices': list(reversed(grown.indices)),
+            'candidates': [1, 2],
+        }
+        if changed == 'rows':
+            tables = {
+                name: frame.copy() for name, frame in grown.tables.items()
+            }
+            tables['facts'].loc[0, 'value'] = 123.5
+            changes = {'tables': tables}
+        else:
+            changes = {changed: options[changed]}
+        variant = replace(original, grown=replace(grown, **changes))
+    variant = replace(variant, name='changed')
+    kept = _unique_saved_cases([duplicate, variant, original])
+    assert {case.name for case in kept} == {'original', 'changed'}
+
+
+SAVED_CASES = [
+    pytest.param(case, id=case.name)
+    for case in _unique_saved_cases(cases(range(1)))
+]
 
 
 def stem(name: str) -> str:
@@ -486,8 +570,7 @@ def test_a_saved_case_is_the_generated_one(case: Case, tmp_path: Path):
                 # A pyarrow/pandas metadata change alone need not rewrite
                 # unchanged tables or their byte offsets in every fixture.
                 data, held['spans'] = stream, previous
-        text = json.dumps(held, indent=1, sort_keys=True) + '\n'
-        question.write_text(text)
+        question.write_text(_saved_text(held))
         tables.write_bytes(data)
         return
     # The IPC bytes, and so the spans, differ between pyarrow versions;

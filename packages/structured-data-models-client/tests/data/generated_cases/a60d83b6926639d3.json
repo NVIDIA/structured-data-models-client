@@ -6,130 +6,22 @@
   "labels": [
    {
     "2024-01-01": [
-     [
-      {
-       "type": "str",
-       "value": "p12"
-      },
-      {
-       "type": "float",
-       "value": 0.52
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p13"
-      },
-      {
-       "type": "float",
-       "value": 16.55
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p14"
-      },
-      {
-       "type": "float",
-       "value": 37.45
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p15"
-      },
-      {
-       "type": "float",
-       "value": 33.47
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p16"
-      },
-      {
-       "type": "float",
-       "value": 35.18
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p17"
-      },
-      {
-       "type": "float",
-       "value": -0.38
-      }
-     ]
+     [{"type": "str", "value": "p12"}, {"type": "float", "value": 0.52}],
+     [{"type": "str", "value": "p13"}, {"type": "float", "value": 16.55}],
+     [{"type": "str", "value": "p14"}, {"type": "float", "value": 37.45}],
+     [{"type": "str", "value": "p15"}, {"type": "float", "value": 33.47}],
+     [{"type": "str", "value": "p16"}, {"type": "float", "value": 35.18}],
+     [{"type": "str", "value": "p17"}, {"type": "float", "value": -0.38}]
     ],
     "2024-01-31": [
-     [
-      {
-       "type": "str",
-       "value": "p13"
-      },
-      {
-       "type": "float",
-       "value": 24.38
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p15"
-      },
-      {
-       "type": "float",
-       "value": 20.76
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p16"
-      },
-      {
-       "type": "float",
-       "value": 33.97
-      }
-     ]
+     [{"type": "str", "value": "p13"}, {"type": "float", "value": 24.38}],
+     [{"type": "str", "value": "p15"}, {"type": "float", "value": 20.76}],
+     [{"type": "str", "value": "p16"}, {"type": "float", "value": 33.97}]
     ],
     "2024-03-01": [
-     [
-      {
-       "type": "str",
-       "value": "p12"
-      },
-      {
-       "type": "float",
-       "value": 34.55
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p15"
-      },
-      {
-       "type": "float",
-       "value": 14.47
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p16"
-      },
-      {
-       "type": "float",
-       "value": 30.47
-      }
-     ]
+     [{"type": "str", "value": "p12"}, {"type": "float", "value": 34.55}],
+     [{"type": "str", "value": "p15"}, {"type": "float", "value": 14.47}],
+     [{"type": "str", "value": "p16"}, {"type": "float", "value": 30.47}]
     ]
    }
   ],

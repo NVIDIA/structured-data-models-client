@@ -6,292 +6,40 @@
   "labels": [
    {
     "2023-12-02": [
-     [
-      {
-       "type": "str",
-       "value": "002cde1a-2aef-a42c-0000-000000000005"
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "22cac079-e877-1fef-0000-000000000002"
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "26d31edc-603b-6c9f-0000-000000000000"
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "2eb01257-fe20-a691-0000-000000000001"
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "3436f1d3-51c0-0dd3-0000-000000000004"
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "36dfb62f-d939-bd7c-0000-000000000006"
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "3bd83a01-e3d5-affb-0000-000000000003"
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ]
+     [{"type": "str", "value": "002cde1a-2aef-a42c-0000-000000000005"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "22cac079-e877-1fef-0000-000000000002"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "26d31edc-603b-6c9f-0000-000000000000"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "2eb01257-fe20-a691-0000-000000000001"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "3436f1d3-51c0-0dd3-0000-000000000004"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "36dfb62f-d939-bd7c-0000-000000000006"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "3bd83a01-e3d5-affb-0000-000000000003"}, {"type": "float", "value": 0.0}]
     ],
     "2024-01-01": [
-     [
-      {
-       "type": "str",
-       "value": "002cde1a-2aef-a42c-0000-000000000005"
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "22cac079-e877-1fef-0000-000000000002"
-      },
-      {
-       "type": "float",
-       "value": 1.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "26d31edc-603b-6c9f-0000-000000000000"
-      },
-      {
-       "type": "float",
-       "value": 1.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "2eb01257-fe20-a691-0000-000000000001"
-      },
-      {
-       "type": "float",
-       "value": 1.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "3436f1d3-51c0-0dd3-0000-000000000004"
-      },
-      {
-       "type": "float",
-       "value": 1.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "36dfb62f-d939-bd7c-0000-000000000006"
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "3bd83a01-e3d5-affb-0000-000000000003"
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ]
+     [{"type": "str", "value": "002cde1a-2aef-a42c-0000-000000000005"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "22cac079-e877-1fef-0000-000000000002"}, {"type": "float", "value": 1.0}],
+     [{"type": "str", "value": "26d31edc-603b-6c9f-0000-000000000000"}, {"type": "float", "value": 1.0}],
+     [{"type": "str", "value": "2eb01257-fe20-a691-0000-000000000001"}, {"type": "float", "value": 1.0}],
+     [{"type": "str", "value": "3436f1d3-51c0-0dd3-0000-000000000004"}, {"type": "float", "value": 1.0}],
+     [{"type": "str", "value": "36dfb62f-d939-bd7c-0000-000000000006"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "3bd83a01-e3d5-affb-0000-000000000003"}, {"type": "float", "value": 0.0}]
     ],
     "2024-01-31": [
-     [
-      {
-       "type": "str",
-       "value": "002cde1a-2aef-a42c-0000-000000000005"
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "22cac079-e877-1fef-0000-000000000002"
-      },
-      {
-       "type": "float",
-       "value": 1.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "26d31edc-603b-6c9f-0000-000000000000"
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "2eb01257-fe20-a691-0000-000000000001"
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "3436f1d3-51c0-0dd3-0000-000000000004"
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "36dfb62f-d939-bd7c-0000-000000000006"
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "3bd83a01-e3d5-affb-0000-000000000003"
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ]
+     [{"type": "str", "value": "002cde1a-2aef-a42c-0000-000000000005"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "22cac079-e877-1fef-0000-000000000002"}, {"type": "float", "value": 1.0}],
+     [{"type": "str", "value": "26d31edc-603b-6c9f-0000-000000000000"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "2eb01257-fe20-a691-0000-000000000001"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "3436f1d3-51c0-0dd3-0000-000000000004"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "36dfb62f-d939-bd7c-0000-000000000006"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "3bd83a01-e3d5-affb-0000-000000000003"}, {"type": "float", "value": 0.0}]
     ],
     "2024-03-01": [
-     [
-      {
-       "type": "str",
-       "value": "002cde1a-2aef-a42c-0000-000000000005"
-      },
-      {
-       "type": "float",
-       "value": 1.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "22cac079-e877-1fef-0000-000000000002"
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "26d31edc-603b-6c9f-0000-000000000000"
-      },
-      {
-       "type": "float",
-       "value": 1.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "2eb01257-fe20-a691-0000-000000000001"
-      },
-      {
-       "type": "float",
-       "value": 1.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "3436f1d3-51c0-0dd3-0000-000000000004"
-      },
-      {
-       "type": "float",
-       "value": 1.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "36dfb62f-d939-bd7c-0000-000000000006"
-      },
-      {
-       "type": "float",
-       "value": 1.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "3bd83a01-e3d5-affb-0000-000000000003"
-      },
-      {
-       "type": "float",
-       "value": 1.0
-      }
-     ]
+     [{"type": "str", "value": "002cde1a-2aef-a42c-0000-000000000005"}, {"type": "float", "value": 1.0}],
+     [{"type": "str", "value": "22cac079-e877-1fef-0000-000000000002"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "26d31edc-603b-6c9f-0000-000000000000"}, {"type": "float", "value": 1.0}],
+     [{"type": "str", "value": "2eb01257-fe20-a691-0000-000000000001"}, {"type": "float", "value": 1.0}],
+     [{"type": "str", "value": "3436f1d3-51c0-0dd3-0000-000000000004"}, {"type": "float", "value": 1.0}],
+     [{"type": "str", "value": "36dfb62f-d939-bd7c-0000-000000000006"}, {"type": "float", "value": 1.0}],
+     [{"type": "str", "value": "3bd83a01-e3d5-affb-0000-000000000003"}, {"type": "float", "value": 1.0}]
     ]
    }
   ],

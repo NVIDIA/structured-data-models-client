@@ -18,14 +18,9 @@ In-memory tables already cut them; every other source did not.
 
 - `sdm-core/src/subgraph.rs`: the step up drops a looked-up row whose time is after its example's anchor.
 
-## Not in this change (rest of B36, part S5)
+## Current limitation
 
-A table with no time reached from another with no time (order items reached from products) is still read whole; this is the larger leak.
-Reviewed rule for it:
-- Each table has an "exists at" bound: its own or declared time; otherwise the latest time of its nearest timed ancestors via up links, through untimed tables; null if any of those is null; none if it has no timed ancestor.
-- Every step keeps a row only if its bound is set and not after the anchor; a row with no bound is kept.
-- The bound is a filter, never a clock: labels and neighbour order still use the time column.
-- It is one hidden derived column, built like other derived times, pushed into the request before the per-row limit.
+Undated tables keep their existing behavior. Automatic inheritance of parent dates is deferred. Configure their time columns explicitly when historical availability matters.
 
 ## Tests
 

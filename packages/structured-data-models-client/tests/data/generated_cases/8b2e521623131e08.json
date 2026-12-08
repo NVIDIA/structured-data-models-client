@@ -6,26 +6,8 @@
   "labels": [
    {
     "2024-03-01": [
-     [
-      {
-       "type": "int",
-       "value": 2
-      },
-      {
-       "type": "str",
-       "value": "Red"
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 4
-      },
-      {
-       "type": "str",
-       "value": "green"
-      }
-     ]
+     [{"type": "int", "value": 2}, {"type": "str", "value": "Red"}],
+     [{"type": "int", "value": 4}, {"type": "str", "value": "green"}]
     ]
    }
   ],

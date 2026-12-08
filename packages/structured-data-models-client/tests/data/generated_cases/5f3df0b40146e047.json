@@ -6,82 +6,19 @@
   "labels": [
    {
     "2023-12-02": [
-     [
-      {
-       "type": "int",
-       "value": 6
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ]
+     [{"type": "int", "value": 6}, {"type": "float", "value": 0.0}]
     ],
     "2024-01-01": [
-     [
-      {
-       "type": "int",
-       "value": 6
-      },
-      {
-       "type": "float",
-       "value": 38.0
-      }
-     ]
+     [{"type": "int", "value": 6}, {"type": "float", "value": 38.0}]
     ],
     "2024-01-31": [
-     [
-      {
-       "type": "int",
-       "value": 4
-      },
-      {
-       "type": "float",
-       "value": 21.5
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 6
-      },
-      {
-       "type": "float",
-       "value": 66.5
-      }
-     ]
+     [{"type": "int", "value": 4}, {"type": "float", "value": 21.5}],
+     [{"type": "int", "value": 6}, {"type": "float", "value": 66.5}]
     ],
     "2024-03-01": [
-     [
-      {
-       "type": "int",
-       "value": 2
-      },
-      {
-       "type": "float",
-       "value": 32.0
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 4
-      },
-      {
-       "type": "float",
-       "value": 75.0
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 6
-      },
-      {
-       "type": "float",
-       "value": 56.5
-      }
-     ]
+     [{"type": "int", "value": 2}, {"type": "float", "value": 32.0}],
+     [{"type": "int", "value": 4}, {"type": "float", "value": 75.0}],
+     [{"type": "int", "value": 6}, {"type": "float", "value": 56.5}]
     ]
    }
   ],

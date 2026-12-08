@@ -20,6 +20,8 @@ No public API change; test code only, plus the fixes it finds.
 
 A case is a schema (tables as Arrow, keys, links, time columns), a query, and call options (indices, anchors, candidates).
 It is written by a case codec as Arrow IPC plus a JSON file, so a saved case is replayed exactly by Python and Java and kept as a regression example.
+Cases with identical queries, schema, options and table data share one saved fixture when only their Python source label differs.
+Python still tests every backend case, and Java replays each saved case through both frames and a custom Source.
 
 Schemas are built by a topology generator, not drawn from a fixed list of shapes, so combinations nobody wrote by hand are reached (owner, 1 Dec).
 It grows a graph of tables from the aggregated table outward, by settings each case draws:

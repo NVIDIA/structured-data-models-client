@@ -6,36 +6,9 @@
   "labels": [
    {
     "2024-03-01": [
-     [
-      {
-       "type": "int",
-       "value": 12
-      },
-      {
-       "type": "str",
-       "value": "Paris"
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 2
-      },
-      {
-       "type": "str",
-       "value": "paris"
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 8
-      },
-      {
-       "type": "str",
-       "value": "Lyon"
-      }
-     ]
+     [{"type": "int", "value": 12}, {"type": "str", "value": "Paris"}],
+     [{"type": "int", "value": 2}, {"type": "str", "value": "paris"}],
+     [{"type": "int", "value": 8}, {"type": "str", "value": "Lyon"}]
     ]
    }
   ],

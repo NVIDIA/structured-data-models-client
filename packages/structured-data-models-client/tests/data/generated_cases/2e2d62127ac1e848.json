@@ -6,292 +6,40 @@
   "labels": [
    {
     "2023-12-02": [
-     [
-      {
-       "type": "int",
-       "value": 1
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 2
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 3
-      },
-      {
-       "type": "float",
-       "value": 31.48
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 4
-      },
-      {
-       "type": "float",
-       "value": 22.51
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 5
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 6
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 7
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ]
+     [{"type": "int", "value": 1}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 2}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 3}, {"type": "float", "value": 31.48}],
+     [{"type": "int", "value": 4}, {"type": "float", "value": 22.51}],
+     [{"type": "int", "value": 5}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 6}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 7}, {"type": "float", "value": 0.0}]
     ],
     "2024-01-01": [
-     [
-      {
-       "type": "int",
-       "value": 1
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 2
-      },
-      {
-       "type": "float",
-       "value": 8.13
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 3
-      },
-      {
-       "type": "float",
-       "value": -0.38
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 4
-      },
-      {
-       "type": "float",
-       "value": 1.87
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 5
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 6
-      },
-      {
-       "type": "float",
-       "value": 38.24
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 7
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ]
+     [{"type": "int", "value": 1}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 2}, {"type": "float", "value": 8.13}],
+     [{"type": "int", "value": 3}, {"type": "float", "value": -0.38}],
+     [{"type": "int", "value": 4}, {"type": "float", "value": 1.87}],
+     [{"type": "int", "value": 5}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 6}, {"type": "float", "value": 38.24}],
+     [{"type": "int", "value": 7}, {"type": "float", "value": 0.0}]
     ],
     "2024-01-31": [
-     [
-      {
-       "type": "int",
-       "value": 1
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 2
-      },
-      {
-       "type": "float",
-       "value": 100.77
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 3
-      },
-      {
-       "type": "float",
-       "value": 20.76
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 4
-      },
-      {
-       "type": "float",
-       "value": 21.69
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 5
-      },
-      {
-       "type": "float",
-       "value": 16.55
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 6
-      },
-      {
-       "type": "float",
-       "value": 67.96
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 7
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ]
+     [{"type": "int", "value": 1}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 2}, {"type": "float", "value": 100.77}],
+     [{"type": "int", "value": 3}, {"type": "float", "value": 20.76}],
+     [{"type": "int", "value": 4}, {"type": "float", "value": 21.69}],
+     [{"type": "int", "value": 5}, {"type": "float", "value": 16.55}],
+     [{"type": "int", "value": 6}, {"type": "float", "value": 67.96}],
+     [{"type": "int", "value": 7}, {"type": "float", "value": 0.0}]
     ],
     "2024-03-01": [
-     [
-      {
-       "type": "int",
-       "value": 1
-      },
-      {
-       "type": "float",
-       "value": 135.08
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 2
-      },
-      {
-       "type": "float",
-       "value": 32.22
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 3
-      },
-      {
-       "type": "float",
-       "value": 30.47
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 4
-      },
-      {
-       "type": "float",
-       "value": 76.33
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 5
-      },
-      {
-       "type": "float",
-       "value": 6.4
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 6
-      },
-      {
-       "type": "float",
-       "value": 57.91
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 7
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ]
+     [{"type": "int", "value": 1}, {"type": "float", "value": 135.08}],
+     [{"type": "int", "value": 2}, {"type": "float", "value": 32.22}],
+     [{"type": "int", "value": 3}, {"type": "float", "value": 30.47}],
+     [{"type": "int", "value": 4}, {"type": "float", "value": 76.33}],
+     [{"type": "int", "value": 5}, {"type": "float", "value": 6.4}],
+     [{"type": "int", "value": 6}, {"type": "float", "value": 57.91}],
+     [{"type": "int", "value": 7}, {"type": "float", "value": 0.0}]
     ]
    }
   ],

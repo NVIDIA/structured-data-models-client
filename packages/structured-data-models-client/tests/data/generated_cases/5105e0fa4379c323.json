@@ -6,26 +6,8 @@
   "labels": [
    {
     "2024-03-01": [
-     [
-      {
-       "type": "str",
-       "value": "Lyon"
-      },
-      {
-       "type": "float",
-       "value": 30.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "Paris"
-      },
-      {
-       "type": "float",
-       "value": -0.0
-      }
-     ]
+     [{"type": "str", "value": "Lyon"}, {"type": "float", "value": 30.0}],
+     [{"type": "str", "value": "Paris"}, {"type": "float", "value": -0.0}]
     ]
    }
   ],

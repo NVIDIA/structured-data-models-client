@@ -6,212 +6,32 @@
   "labels": [
    {
     "2023-12-02": [
-     [
-      {
-       "type": "str",
-       "value": "Lyon"
-      },
-      {
-       "type": "bool",
-       "value": true
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "Nice"
-      },
-      {
-       "type": "bool",
-       "value": true
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "Paris"
-      },
-      {
-       "type": "bool",
-       "value": false
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "Rome"
-      },
-      {
-       "type": "bool",
-       "value": false
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "paris"
-      },
-      {
-       "type": "bool",
-       "value": false
-      }
-     ]
+     [{"type": "str", "value": "Lyon"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "Nice"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "Paris"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "Rome"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "paris"}, {"type": "bool", "value": false}]
     ],
     "2024-01-01": [
-     [
-      {
-       "type": "str",
-       "value": "Lyon"
-      },
-      {
-       "type": "bool",
-       "value": false
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "Nice"
-      },
-      {
-       "type": "bool",
-       "value": false
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "Paris"
-      },
-      {
-       "type": "bool",
-       "value": true
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "Rome"
-      },
-      {
-       "type": "bool",
-       "value": false
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "paris"
-      },
-      {
-       "type": "bool",
-       "value": false
-      }
-     ]
+     [{"type": "str", "value": "Lyon"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "Nice"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "Paris"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "Rome"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "paris"}, {"type": "bool", "value": false}]
     ],
     "2024-01-31": [
-     [
-      {
-       "type": "str",
-       "value": "Lyon"
-      },
-      {
-       "type": "bool",
-       "value": true
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "Nice"
-      },
-      {
-       "type": "bool",
-       "value": true
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "Paris"
-      },
-      {
-       "type": "bool",
-       "value": true
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "Rome"
-      },
-      {
-       "type": "bool",
-       "value": false
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "paris"
-      },
-      {
-       "type": "bool",
-       "value": true
-      }
-     ]
+     [{"type": "str", "value": "Lyon"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "Nice"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "Paris"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "Rome"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "paris"}, {"type": "bool", "value": true}]
     ],
     "2024-03-01": [
-     [
-      {
-       "type": "str",
-       "value": "Lyon"
-      },
-      {
-       "type": "bool",
-       "value": true
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "Nice"
-      },
-      {
-       "type": "bool",
-       "value": true
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "Paris"
-      },
-      {
-       "type": "bool",
-       "value": true
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "Rome"
-      },
-      {
-       "type": "bool",
-       "value": true
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "paris"
-      },
-      {
-       "type": "bool",
-       "value": true
-      }
-     ]
+     [{"type": "str", "value": "Lyon"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "Nice"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "Paris"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "Rome"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "paris"}, {"type": "bool", "value": true}]
     ]
    }
   ],

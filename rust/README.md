@@ -17,7 +17,7 @@ The last column is what `scripts/rust_core/dependency_policy.py` allows, for any
 | `sdm-wire` | The model API's JSON: the payload and the response | `sdm-contract` |
 | `sdm-schema` | Schema inference over Arrow, assembly and edits (the schema's types are `sdm-contract`'s) | `sdm-contract` |
 | `sdm-data` | The engine-neutral data layer: request parts and time-series preparation | `sdm-contract` |
-| `sdm-plan` | A checked query's plan: what its entity names, the tables of a column's values it is answered with, and the path of links each aggregation follows; reads no data and writes no SQL | `sdm-schema`, `sdm-contract` |
+| `sdm-plan` | A checked query's plan: what its entity names, the tables of a column's values it is answered with, and the path of links each aggregation follows; reads no data and writes no SQL | `sdm-contract` |
 | `sdm-sql` | The SQL kit: each dialect's statements (DuckDB, SQLite, Postgres, Databricks, Snowflake), key-set binding, catalog reading, view-text answers | `sdm-contract` |
 | `sdm-engine` | Time and zones, random streams, sampling rules, labels | `sdm-schema`, `sdm-contract` |
 | `sdm-request` | The model request's payload and options, the ranking and the result layout | `sdm-engine`, `sdm-schema`, `sdm-wire`, `sdm-contract` |

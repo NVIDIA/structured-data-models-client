@@ -6,292 +6,40 @@
   "labels": [
    {
     "2023-12-02": [
-     [
-      {
-       "type": "str",
-       "value": "p11"
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p12"
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p13"
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p14"
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p15"
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p16"
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p17"
-      },
-      {
-       "type": "float",
-       "value": 22.0
-      }
-     ]
+     [{"type": "str", "value": "p11"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "p12"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "p13"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "p14"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "p15"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "p16"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "p17"}, {"type": "float", "value": 22.0}]
     ],
     "2024-01-01": [
-     [
-      {
-       "type": "str",
-       "value": "p11"
-      },
-      {
-       "type": "float",
-       "value": 19.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p12"
-      },
-      {
-       "type": "float",
-       "value": 25.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p13"
-      },
-      {
-       "type": "float",
-       "value": 27.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p14"
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p15"
-      },
-      {
-       "type": "float",
-       "value": 38.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p16"
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p17"
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ]
+     [{"type": "str", "value": "p11"}, {"type": "float", "value": 19.0}],
+     [{"type": "str", "value": "p12"}, {"type": "float", "value": 25.0}],
+     [{"type": "str", "value": "p13"}, {"type": "float", "value": 27.0}],
+     [{"type": "str", "value": "p14"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "p15"}, {"type": "float", "value": 38.0}],
+     [{"type": "str", "value": "p16"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "p17"}, {"type": "float", "value": 0.0}]
     ],
     "2024-01-31": [
-     [
-      {
-       "type": "str",
-       "value": "p11"
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p12"
-      },
-      {
-       "type": "float",
-       "value": 25.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p13"
-      },
-      {
-       "type": "float",
-       "value": 32.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p14"
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p15"
-      },
-      {
-       "type": "float",
-       "value": 55.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p16"
-      },
-      {
-       "type": "float",
-       "value": 34.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p17"
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ]
+     [{"type": "str", "value": "p11"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "p12"}, {"type": "float", "value": 25.0}],
+     [{"type": "str", "value": "p13"}, {"type": "float", "value": 32.0}],
+     [{"type": "str", "value": "p14"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "p15"}, {"type": "float", "value": 55.0}],
+     [{"type": "str", "value": "p16"}, {"type": "float", "value": 34.0}],
+     [{"type": "str", "value": "p17"}, {"type": "float", "value": 0.0}]
     ],
     "2024-03-01": [
-     [
-      {
-       "type": "str",
-       "value": "p11"
-      },
-      {
-       "type": "float",
-       "value": 37.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p12"
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p13"
-      },
-      {
-       "type": "float",
-       "value": 32.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p14"
-      },
-      {
-       "type": "float",
-       "value": 66.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p15"
-      },
-      {
-       "type": "float",
-       "value": 30.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p16"
-      },
-      {
-       "type": "float",
-       "value": 83.0
-      }
-     ],
-     [
-      {
-       "type": "str",
-       "value": "p17"
-      },
-      {
-       "type": "float",
-       "value": 12.0
-      }
-     ]
+     [{"type": "str", "value": "p11"}, {"type": "float", "value": 37.0}],
+     [{"type": "str", "value": "p12"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "p13"}, {"type": "float", "value": 32.0}],
+     [{"type": "str", "value": "p14"}, {"type": "float", "value": 66.0}],
+     [{"type": "str", "value": "p15"}, {"type": "float", "value": 30.0}],
+     [{"type": "str", "value": "p16"}, {"type": "float", "value": 83.0}],
+     [{"type": "str", "value": "p17"}, {"type": "float", "value": 12.0}]
     ]
    }
   ],

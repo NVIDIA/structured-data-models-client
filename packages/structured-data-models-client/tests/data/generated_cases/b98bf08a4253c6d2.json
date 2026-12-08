@@ -6,132 +6,24 @@
   "labels": [
    {
     "2023-12-02": [
-     [
-      {
-       "type": "int",
-       "value": 11
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 3
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 7
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ]
+     [{"type": "int", "value": 11}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 3}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 7}, {"type": "float", "value": 0.0}]
     ],
     "2024-01-01": [
-     [
-      {
-       "type": "int",
-       "value": 11
-      },
-      {
-       "type": "float",
-       "value": 1.5
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 3
-      },
-      {
-       "type": "float",
-       "value": 1.5
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 7
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ]
+     [{"type": "int", "value": 11}, {"type": "float", "value": 1.5}],
+     [{"type": "int", "value": 3}, {"type": "float", "value": 1.5}],
+     [{"type": "int", "value": 7}, {"type": "float", "value": 0.0}]
     ],
     "2024-01-31": [
-     [
-      {
-       "type": "int",
-       "value": 11
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 3
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 7
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ]
+     [{"type": "int", "value": 11}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 3}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 7}, {"type": "float", "value": 0.0}]
     ],
     "2024-03-01": [
-     [
-      {
-       "type": "int",
-       "value": 11
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 3
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ],
-     [
-      {
-       "type": "int",
-       "value": 7
-      },
-      {
-       "type": "float",
-       "value": 0.0
-      }
-     ]
+     [{"type": "int", "value": 11}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 3}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 7}, {"type": "float", "value": 0.0}]
     ]
    }
   ],
