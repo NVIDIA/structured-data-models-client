@@ -32,7 +32,9 @@ class WideTotalsSource(Source):
         if not isinstance(request, PathTotals):
             return answer
         self.totals += 1
-        with pa.RecordBatchReader.from_stream(answer) as reader:
+        with pa.RecordBatchReader._import_from_c_capsule(
+            answer.__arrow_c_stream__()
+        ) as reader:
             result = reader.read_all()
         values = result[PATH_LOW].to_pylist()
         if self.invalid:
