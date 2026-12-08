@@ -307,7 +307,7 @@
     "transforms.whole-null": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "materialize"},
     "wording.anchor-after-data": {"code": null, "error": null, "result": "success", "stage": "materialize"},
     "wording.binary-one-class": {"code": "UNSUPPORTED_REQUEST", "error": "UnsupportedRequestError", "result": "refusal", "stage": "predict"},
-    "wording.float32-classification": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "materialize"},
+    "wording.float32-classification": {"code": null, "error": null, "result": "success", "stage": "materialize"},
     "wording.float32-regression": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "materialize"},
     "wording.key-missing-table": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "from_source"},
     "wording.key-none": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "from_source"},

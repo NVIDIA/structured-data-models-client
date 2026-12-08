@@ -305,7 +305,7 @@
     "transforms.whole-null@postgres": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "materialize"},
     "wording.anchor-after-data@postgres": {"code": null, "error": null, "result": "success", "stage": "materialize"},
     "wording.binary-one-class@postgres": {"code": "UNSUPPORTED_REQUEST", "error": "UnsupportedRequestError", "result": "refusal", "stage": "predict"},
-    "wording.float32-classification@postgres": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "materialize"},
+    "wording.float32-classification@postgres": {"code": null, "error": null, "result": "success", "stage": "materialize"},
     "wording.float32-regression@postgres": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "materialize"},
     "wording.key-missing-table@postgres": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "from_source"},
     "wording.key-none@postgres": {"code": "INVALID_REQUEST", "error": "StructuredDataError", "result": "refusal", "stage": "from_source"},
