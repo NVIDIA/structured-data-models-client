@@ -25,11 +25,8 @@
 //!   row adapter builds (the connector gives them as rows only), each read
 //!   by its position in the result, as the reference reads the rows;
 //! - an exact aggregate row count, also supporting views (approved P3D-2/3);
-//! - an entity sample drawn by a hash of the key and the seed
-//!   (`ORDER BY HASH(<key>, <seed>), <projected columns> LIMIT <n>`), at
-//!   most 1,000,000 rows: `SAMPLE ROW` takes no seed, so the draw orders
-//!   by the hash instead, the projected columns break key ties, and the
-//!   same seed gives the same rows;
+//! - an entity sample drawn by a hash of the key and the seed, at most
+//!   1,000,000 rows;
 //! - a declared type read by the reference's type map ([`declared_dtype`]);
 //! - the connector's Arrow conformed as the reference reads its frames
 //!   ([`conform`]);

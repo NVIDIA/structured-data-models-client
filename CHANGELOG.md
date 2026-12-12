@@ -11,6 +11,8 @@ these packages. The three Python distributions share one version.
 
 - **Snowflake samples ignored `random_seed`.**
   The draw now orders by a hash of the key and the seed (`ORDER BY HASH(<key>, <seed>) LIMIT <n>`) instead of `SAMPLE ROW`, which takes no seed, so the same seed gives the same rows on Snowflake as on the other sources, and the `SEED_IGNORED` warning is no longer raised for Snowflake sources.
+  The not-null filters on the key/time column now apply before the draw, so a table with nulls in that column returns the requested number of rows instead of fewer.
+  Matching the row-level draws of the other dialects holds for unique keys; with repeated keys, a key's rows are kept or dropped together.
 
 ## 2.0.0 - 2026-11-25
 
