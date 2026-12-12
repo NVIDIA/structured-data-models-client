@@ -42,7 +42,7 @@
         "result": "e6651bd9c438f0e383cadfd6ef1030804359f0e63a2978ae0b963123d0aeb4ab.arrow"
       },
       {
-        "text": "SELECT \"user_id\"\nFROM \"{catalog}\".\"{schema}\".\"users\"\nSAMPLE ROW (10000 ROWS)\nWHERE \"user_id\" IS NOT NULL",
+        "text": "SELECT \"user_id\"\nFROM \"{catalog}\".\"{schema}\".\"users\"\nWHERE \"user_id\" IS NOT NULL\nORDER BY HASH(\"user_id\", 42), \"user_id\"\nLIMIT 10000",
         "parameters": [],
         "result": "b8dd10dcc307e260d9eeca92611fa638810dbcaff668f4978c576562a8cd2a01.arrow"
       }
@@ -91,7 +91,7 @@
         "result": "e6651bd9c438f0e383cadfd6ef1030804359f0e63a2978ae0b963123d0aeb4ab.arrow"
       },
       {
-        "text": "SELECT \"user_id\"\nFROM \"{catalog}\".\"{schema}\".\"users\"\nSAMPLE ROW (10000 ROWS)\nWHERE \"user_id\" IS NOT NULL",
+        "text": "SELECT \"user_id\"\nFROM \"{catalog}\".\"{schema}\".\"users\"\nWHERE \"user_id\" IS NOT NULL\nORDER BY HASH(\"user_id\", 42), \"user_id\"\nLIMIT 10000",
         "parameters": [],
         "result": "b8dd10dcc307e260d9eeca92611fa638810dbcaff668f4978c576562a8cd2a01.arrow"
       }
@@ -140,7 +140,7 @@
         "result": "e6651bd9c438f0e383cadfd6ef1030804359f0e63a2978ae0b963123d0aeb4ab.arrow"
       },
       {
-        "text": "SELECT \"user_id\"\nFROM \"{catalog}\".\"{schema}\".\"users\"\nSAMPLE ROW (10000 ROWS)\nWHERE \"user_id\" IS NOT NULL",
+        "text": "SELECT \"user_id\"\nFROM \"{catalog}\".\"{schema}\".\"users\"\nWHERE \"user_id\" IS NOT NULL\nORDER BY HASH(\"user_id\", 42), \"user_id\"\nLIMIT 10000",
         "parameters": [],
         "result": "b8dd10dcc307e260d9eeca92611fa638810dbcaff668f4978c576562a8cd2a01.arrow"
       }
@@ -296,7 +296,7 @@
         "result": "d54f5bb0ca25d8b3057aff1c51df43ff7a5fe5f4170834af0b6484c1bb8d967a.arrow"
       },
       {
-        "text": "SELECT \"user_id\", \"country\", \"signup\"\nFROM \"{catalog}\".\"{schema}\".\"users\"\nSAMPLE ROW (10000 ROWS)\nWHERE \"user_id\" IS NOT NULL AND \"signup\" IS NOT NULL",
+        "text": "SELECT \"user_id\", \"country\", \"signup\"\nFROM \"{catalog}\".\"{schema}\".\"users\"\nWHERE \"user_id\" IS NOT NULL AND \"signup\" IS NOT NULL\nORDER BY HASH(\"user_id\", 42), \"user_id\", \"country\", \"signup\"\nLIMIT 10000",
         "parameters": [],
         "result": "77a1ddf8c89b8839928e344a46bf969c5fe4ca85adcf740771543d5d04361b1d.arrow"
       },
@@ -458,7 +458,7 @@
         "result": "e6651bd9c438f0e383cadfd6ef1030804359f0e63a2978ae0b963123d0aeb4ab.arrow"
       },
       {
-        "text": "SELECT \"user_id\"\nFROM \"{catalog}\".\"{schema}\".\"users\"\nSAMPLE ROW (10000 ROWS)\nWHERE \"user_id\" IS NOT NULL",
+        "text": "SELECT \"user_id\"\nFROM \"{catalog}\".\"{schema}\".\"users\"\nWHERE \"user_id\" IS NOT NULL\nORDER BY HASH(\"user_id\", 42), \"user_id\"\nLIMIT 10000",
         "parameters": [],
         "result": "70c43466adbdfaa257452640c288cb68484db1fc3c00de1ab5abb8b1eebd5c61.arrow"
       }
@@ -516,7 +516,7 @@
         "result": "e6651bd9c438f0e383cadfd6ef1030804359f0e63a2978ae0b963123d0aeb4ab.arrow"
       },
       {
-        "text": "SELECT \"user_id\"\nFROM \"{catalog}\".\"{schema}\".\"users\"\nSAMPLE ROW (10000 ROWS)\nWHERE \"user_id\" IS NOT NULL",
+        "text": "SELECT \"user_id\"\nFROM \"{catalog}\".\"{schema}\".\"users\"\nWHERE \"user_id\" IS NOT NULL\nORDER BY HASH(\"user_id\", 42), \"user_id\"\nLIMIT 10000",
         "parameters": [],
         "result": "b8dd10dcc307e260d9eeca92611fa638810dbcaff668f4978c576562a8cd2a01.arrow"
       }
@@ -575,7 +575,7 @@
         "result": "e6651bd9c438f0e383cadfd6ef1030804359f0e63a2978ae0b963123d0aeb4ab.arrow"
       },
       {
-        "text": "SELECT \"user_id\"\nFROM \"{catalog}\".\"{schema}\".\"USERS\"\nSAMPLE ROW (10000 ROWS)\nWHERE \"user_id\" IS NOT NULL",
+        "text": "SELECT \"user_id\"\nFROM \"{catalog}\".\"{schema}\".\"USERS\"\nWHERE \"user_id\" IS NOT NULL\nORDER BY HASH(\"user_id\", 42), \"user_id\"\nLIMIT 10000",
         "parameters": [],
         "result": "b8dd10dcc307e260d9eeca92611fa638810dbcaff668f4978c576562a8cd2a01.arrow"
       }
