@@ -309,6 +309,7 @@ def _review(
 ) -> list[dict[str, str]]:
     """Give the reviewer the checked facts without the generator's dialogue."""
     task = json.loads(original['content'])
+    task.pop('value_columns')
     task['candidate'] = {
         'pql': query.text,
         'via': query.via,

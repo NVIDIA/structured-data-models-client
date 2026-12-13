@@ -71,6 +71,7 @@ def test_lookup_repair_and_materialize(chat, source, tmp_path):
         messages = body['messages']
         task = json.loads(messages[-1]['content'])
         if 'candidate' in task:
+            assert 'value_columns' not in task
             assert task['observed_values'] == {'orders.item': ['a', 'b', 'c']}
             return response({'action': 'accept'})
         if len(messages) == 2:
