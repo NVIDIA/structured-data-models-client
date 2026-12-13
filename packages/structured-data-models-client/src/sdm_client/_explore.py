@@ -24,7 +24,8 @@ from sdm_client.provider import (
 )
 from sdm_client.schema import Schema, SourceTable, Table
 
-_ROWS = 256
+_PREVIEW = 256
+_SEARCH = 4096
 _BYTES = 256 * 1024
 
 
@@ -40,7 +41,7 @@ def _read(
     ):
         raise ValueError('Cannot preview this derived column.')
     caps = source.capabilities()
-    limit = _ROWS
+    limit = _PREVIEW if equals is None else _SEARCH
     budget = _BYTES
     if caps.fallback:
         limit = min(limit, caps.fallback.max_rows)
@@ -92,7 +93,8 @@ def explore(
     selected = schema[table]
     try:
         if isinstance(selected, Table):
-            sample = selected.data[column].iloc[:_ROWS]
+            limit = _PREVIEW if equals is None else _SEARCH
+            sample = selected.data[column].iloc[:limit]
             if sample.memory_usage(index=False, deep=True) > _BYTES:
                 raise ValueError('Preview too large.')
             rows = sample.tolist()

@@ -141,7 +141,10 @@ def test_cannot_silently_drop_a_group_or_repair_forever(chat):
         'Spend by segment and item',
         schema,
         group_by=['users.segment', 'orders.item'],
-        max_steps=2,
+    )
+    assert result.status == 'unsupported' and not chat.called
+    result = SDMClient.text2pql(
+        'Spend by item', schema, group_by=['orders.item'], max_steps=2
     )
     assert result.status == 'failed' and result.query is None
     assert result.calls == 2 and result.validation_errors == 2
@@ -503,3 +506,137 @@ def test_group_by_a_value_without_an_entity_table(chat):
     )
     totals = orders[week].groupby('item')['amount'].sum()
     assert labels.set_index('ENTITY')['TARGET'].to_dict() == totals.to_dict()
+
+
+def test_shared_skill_guides_both_calls(chat):
+    from importlib.resources import files
+
+    from sdm_client import text2pql
+
+    guide = (
+        files('sdm_client')
+        .joinpath('assets', 'sdm-relational.md')
+        .read_text(encoding='utf-8')
+    )
+    schema = Schema.from_data(tables(), **OPTIONS)
+    messages = text2pql._messages(QUESTION, schema, (), ())
+    review = text2pql._review(
+        messages[1],
+        text2pql.PredictiveQuery(PQL, schema),
+        text2pql._Evidence(()),
+    )
+    for turn in (messages, review):
+        assert guide in turn[0]['content']
+
+
+def test_all_filter_values_must_be_seen_in_their_own_column(chat):
+    data = tables()
+    schema = Schema.from_data(data, **OPTIONS)
+    query = (
+        "PREDICT COUNT(orders.* WHERE orders.item IN ('x', 'y') "
+        "AND users.segment = 'b', 0, 7, days) FOR EACH users.user_id"
+    )
+    chat.post(
+        ENDPOINT,
+        [
+            {'json': response(a)}
+            for a in [
+                LOOKUP,
+                {'action': 'explore', 'table': 'users', 'column': 'segment'},
+                {'action': 'query', 'pql': query.replace("'y'", "'b'")},
+                {'action': 'query', 'pql': query},
+                {'action': 'accept'},
+            ]
+        ],
+    )
+    result = SDMClient.text2pql(
+        'Count items x or y for each user in segment b next week.',
+        schema,
+        value_columns=['orders.item', 'users.segment'],
+    )
+    assert result.validation_errors == 1
+    assert result.query.text == query
+    assert not result.query.labels(15, anchor_time=ANCHOR).empty
+
+
+@pytest.mark.parametrize('source', SOURCES)
+def test_targeted_lookup_finds_a_rare_value(source, tmp_path):
+    from sdm_client.text2pql import explore
+
+    data = tables()
+    items = data['orders']
+    items.loc[items.index[-1], 'item'] = 'rare'
+    with described(source, data, tmp_path) as schema:
+        result = explore(schema, 'orders', 'item', equals='rare')
+        assert result['values'] == ['rare'] and result['counts'] == [1]
+        assert result['rows_read'] <= 4096
+
+
+def test_inspect_uses_real_validator_for_parallel_links(chat):
+    from test_parallel_link_choice import QUERY, dated_sales
+
+    data, options = dated_sales()
+    schema = Schema.from_data(data, **options)
+    chat.post(
+        ENDPOINT,
+        [
+            {'json': response(a)}
+            for a in [
+                {'action': 'inspect', 'pql': QUERY},
+                {'action': 'query', 'pql': QUERY, 'via': ['Sales.ShipDateKey']},
+                {
+                    'action': 'accept',
+                    'roles': {'Sales.ShipDateKey': 'shipping'},
+                },
+            ]
+        ],
+    )
+    result = SDMClient.text2pql('Use the shipping relationship', schema)
+    feedback = json.loads(
+        chat.request_history[1].json()['messages'][-1]['content']
+    )
+    assert 'Sales.ShipDateKey' in str(feedback)
+    assert 'Sales.OrderDateKey' in str(feedback)
+    assert result.query.via == ('Sales.ShipDateKey',)
+    assert result.rows_read == 0
+
+
+@pytest.mark.parametrize(
+    'evidence',
+    [
+        {},
+        {'Sales.OrderDateKey': 'calendar'},
+        {'Sales.ShipDateKey': 'shipped'},
+        {'Sales.OrderDateKey': 'calendar', 'Sales.ShipDateKey': 'day'},
+    ],
+)
+def test_parallel_link_must_be_independently_supported(chat, evidence):
+    from test_parallel_link_choice import QUERY, dated_sales
+
+    data, options = dated_sales()
+    question = 'How much per calendar day over the next month?'
+    chat.post(
+        ENDPOINT,
+        [
+            {
+                'json': response(
+                    {
+                        'action': 'query',
+                        'pql': QUERY,
+                        'via': ['Sales.ShipDateKey'],
+                    }
+                )
+            },
+            {'json': response({'action': 'accept', 'roles': evidence})},
+        ],
+    )
+    result = SDMClient.text2pql(
+        question, Schema.from_data(data, **options), max_steps=2
+    )
+    task = json.loads(chat.last_request.json()['messages'][-1]['content'])
+    assert 'Sales.ShipDateKey' not in str(task['candidate'])
+    assert result.status == 'clarify' and result.query is None
+    assert (
+        'Sales.OrderDateKey' in result.message
+        and 'Sales.ShipDateKey' in result.message
+    )
