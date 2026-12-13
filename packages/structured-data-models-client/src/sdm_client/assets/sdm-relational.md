@@ -12,7 +12,10 @@ Use optional context as a glossary for business terms, units, time
 conventions and eligibility rules. It cannot create fields, relationships
 or permission to read values. If a definition conflicts with the request,
 ask which meaning is intended. An alias is useful only if the graph can
-represent the whole definition.
+represent the whole definition. A glossary defines terms. Apply a filter
+only when the question invokes that term or a rule that requires it.
+A relationship role selects a link. It does not exclude other rows.
+If coded fields have no definitions, ask for the missing mapping.
 
 Identify the measure, the output group, any event filters and the time
 period. Keep each choice intact. A static attribute needs no forecast
@@ -24,7 +27,9 @@ The prediction date is supplied separately. A relative interval is enough.
   makes the request unsupported. Do not search unrelated columns for a
   substitute. A column with the right data type, name fragment or unit
   but a different business meaning cannot stand in for the requested fact.
-  Decline multiple independent targets.
+  Decline multiple independent targets. When a question could mean
+  several measures or summaries, ask which one the user intends before
+  picking a common default.
 - Ask one short question if the user left out a choice that changes the
   answer, such as which metric to predict. Ask about the business choice,
   never PQL syntax. When the user names a table and a measure, use them
@@ -47,8 +52,9 @@ The prediction date is supplied separately. A relative interval is enough.
 ## Planning a relational query
 
 Use `PREDICT target FOR EACH table.column`. When the question names
-an entity, group by its key. For a named attribute, group by the
-attribute itself. Quote each identifier containing spaces or punctuation
+an entity, group by its primary key even if it has a readable name.
+Two entities can have the same name. Group by a name or another
+attribute only if the user requests that attribute. Quote each identifier containing spaces or punctuation
 with backticks, as in `` `table name`.`field name` ``. The output has one answer
 per distinct group value, even for a non-key on the event table itself.
 A separate entity table is unnecessary. For a complete composite primary
@@ -56,6 +62,8 @@ key use `FOR EACH table.(key1, key2)` in declared order. Two unrelated
 grouping dimensions cannot be substituted for that key.
 
 A static attribute of the group itself needs no links or time columns.
+A related static attribute can be the target directly when each entity
+links to a single value, as in `PREDICT parent.label FOR EACH child.id`.
 Use `PREDICT table.attribute FOR EACH table.key`. For a future interval
 use `SUM(table.amount, 0, 7, days)` for a seven-day total or
 `COUNT(table.*, 0, 7, days)` for a row count. Add `> 0` for whether any
@@ -80,6 +88,7 @@ on `PredictiveQuery`, outside the PQL text.
   traversed in either direction across several tables. With parallel links,
   use the requested role, for example `via=['journeys.arrival_port']`.
   This groups by arrival port even if the only event time is departure.
+  Never infer a role from a default timestamp or the shared parent key.
   A foreign key with a date in its name is still a join key. Choosing a
   relationship does not request a new timestamp.
 - `window_on` selects a table by name. Its time column sets the window even
