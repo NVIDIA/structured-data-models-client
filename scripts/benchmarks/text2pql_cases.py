@@ -23,6 +23,7 @@ class Case:
     clock: str | None = None
     groups: tuple[str, ...] = ()
     broken: str = ''
+    context: str | None = None
 
 
 # Each domain uses a different set of identifiers. The seed also changes

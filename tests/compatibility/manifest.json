@@ -10796,6 +10796,10 @@
           {
             "test": "packages/structured-data-models-client/tests/test_text2pql.py::test_lookup_repair_and_materialize",
             "behavior": "A model sees approved categories, repairs a missing column and returns a query that materializes on frames, SQL and custom sources."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_text2pql.py::test_context_supports_a_metric_but_never_grants_reads",
+            "behavior": "Business context reaches screening, drafting and review without expanding the set of readable columns."
           }
         ]
       },
@@ -15952,7 +15956,7 @@
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_contracts/text2pql",
-      "reason": "Cover relational query generation, source lookups and validation through controlled chat exchanges."
+      "reason": "Cover request screening, context, relational query generation, source lookups and independent review."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
@@ -15967,7 +15971,7 @@
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "public_api_snapshot_sha256",
-      "reason": "Record the additional text2pql method and result type."
+      "reason": "Record the text2pql method with optional context and its result type."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
