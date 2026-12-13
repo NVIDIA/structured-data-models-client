@@ -3,7 +3,10 @@
 `SDMClient.text2pql` drafts a Python `PredictiveQuery` from a question and an
 existing `Schema`. The chat model first screens the request and identifies the
 measure, grouping and filter columns. The client checks these against the
-schema before reading any values. It validates the draft against the
+schema before reading any values. When the question and context leave
+the measure's column name implicit, a separate model call identifies
+the historical field without seeing the proposed choice. This check
+skips row counts. The client then validates the draft against the
 graph and compares it to that plan. A fresh conversation with the same
 model then checks the meaning against the original question. You decide whether
 to run the prediction. You can use this method without a prediction endpoint.
@@ -88,13 +91,15 @@ The model can still make the same mistake twice.
 | --- | --- |
 | `ready` | Review the measure, time window, filters and grouping before using `result.query`. A valid query can still misunderstand the question. |
 | `clarify` | Show `result.message` to the user. Call again with the original question and their answer together. Calls are stateless. |
-| `unsupported` | Check the question against the available columns and PQL features. |
+| `unsupported` | Check the available columns and PQL features. If a business term maps to an existing field, explain that mapping in `context`. |
 | `failed` | Planning, validation or review could not finish within the call limit. Inspect the question and available data. |
 
 Only `ready` carries a query. Configuration, input and endpoint errors raise
 `StructuredDataError`. The default limit is five model calls, including review.
 Set `max_steps` from 3 to 10. Screening, drafting and review each take
-one call. The default leaves two calls for follow-up lookups or corrections.
+one call. Checking an inferred field takes one more, so those questions
+need at least four calls. The remaining calls can be used for follow-up
+lookups and corrections.
 The SDK never prompts for input. Your application decides how to display a
 clarification and can pass the same `context` and permissions on the next call.
 

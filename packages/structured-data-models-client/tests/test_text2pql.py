@@ -16,7 +16,7 @@ from shop_on_three_sources import ANCHOR, KEYS, LINKS, tables
 from sdm_client import KumoRelational, Schema, SDMClient, StructuredDataError
 
 ENDPOINT = 'https://chat.example/v1/chat/completions'
-QUESTION = 'Predict next 30 days of spending on item b for each user.'
+QUESTION = 'Predict the total amount for item b per user in the next 30 days.'
 PQL = "PREDICT SUM(orders.amount WHERE orders.item = 'b', 0, 30, days) FOR EACH users.user_id"
 LOOKUP = {'action': 'explore', 'table': 'orders', 'column': 'item'}
 ANSWER = {'action': 'query', 'pql': PQL}
@@ -167,7 +167,7 @@ def test_cannot_silently_drop_a_group_or_repair_forever(chat):
     )
     assert result.status == 'unsupported' and not chat.called
     result = SDMClient.text2pql(
-        'Spend by item', schema, group_by=['orders.item'], max_steps=3
+        'Total amount by item', schema, group_by=['orders.item'], max_steps=3
     )
     assert result.status == 'failed' and result.query is None
     assert result.calls == 3 and result.validation_errors == 2
@@ -229,7 +229,7 @@ def test_preserves_composite_key_in_order(chat):
         ],
     )
     result = SDMClient.text2pql(
-        'Predict budget for each store and month',
+        'Predict the budget target for each store and month',
         schema,
         group_by=['budget.store', 'budget.month'],
     )
@@ -376,14 +376,15 @@ def test_valid_syntax_still_needs_an_independent_intent_check(chat):
         ],
     )
     result = SDMClient.text2pql(
-        'Who are our best users?', Schema.from_data(tables(), **OPTIONS)
+        'Who are our best users by amount?',
+        Schema.from_data(tables(), **OPTIONS),
     )
     assert result.status == 'clarify' and result.query is None
     assert 'metric' in result.message and result.calls == 3
     messages = chat.last_request.json()['messages']
     assert (
         json.loads(messages[-1]['content'])['question']
-        == 'Who are our best users?'
+        == 'Who are our best users by amount?'
     )
     assert all(m['role'] != 'assistant' for m in messages)
 
@@ -414,7 +415,7 @@ def test_review_cannot_replace_query_without_validation(chat):
         ],
     )
     result = SDMClient.text2pql(
-        'Next 30 days of spending per user',
+        'Next 30 days of total amount per user',
         Schema.from_data(tables(), **OPTIONS),
         max_steps=6,
     )
@@ -655,7 +656,9 @@ def test_inspect_uses_real_validator_for_parallel_links(chat):
             ]
         ],
     )
-    result = SDMClient.text2pql('Use the shipping relationship', schema)
+    result = SDMClient.text2pql(
+        'Use the shipping relationship for total amount', schema
+    )
     feedback = json.loads(
         chat.request_history[2].json()['messages'][-1]['content']
     )
@@ -678,7 +681,7 @@ def test_parallel_link_must_be_independently_supported(chat, evidence):
     from test_parallel_link_choice import QUERY, dated_sales
 
     data, options = dated_sales()
-    question = 'How much per calendar day over the next month?'
+    question = 'Total amount per calendar day over the next month?'
     chat.post(
         ENDPOINT,
         [
@@ -849,7 +852,7 @@ def test_quoted_names_and_literal_keywords_are_distinct(chat):
         ],
     )
     result = SDMClient.text2pql(
-        'Total net value for FOR EACH per account number next week.',
+        'Total net-value for FOR EACH per account number next week.',
         schema,
         value_columns=['event log.where'],
     )
@@ -972,7 +975,7 @@ def test_grouping_directly_by_a_foreign_key_also_checks_the_role(chat, chosen):
         ],
     )
     result = SDMClient.text2pql(
-        'Sum of amounts per shipping date over the next 30 days.',
+        'Total amount per shipping date over the next 30 days.',
         Schema.from_data(data, **options),
     )
     task = json.loads(chat.last_request.json()['messages'][-1]['content'])
@@ -1042,9 +1045,66 @@ def test_reviewer_must_confirm_the_time_of_a_related_measure(chat, clock):
         ],
     )
     result = SDMClient.text2pql(
-        'Count distinct users by item in the next 30 days.', schema
+        'Count distinct user_id values by item in the next 30 days.', schema
     )
     task = json.loads(chat.last_request.json()['messages'][-1]['content'])
     assert set(task['time_choices']) == {'users.joined', 'orders.at'}
     assert result.status == ('ready' if clock == 'users.joined' else 'clarify')
     assert (result.query is None) == (clock != 'users.joined')
+
+
+@pytest.mark.parametrize(
+    'measure,status',
+    [
+        ('orders.amount', 'ready'),
+        ('orders.order_id', 'clarify'),
+        (None, 'unsupported'),
+    ],
+)
+def test_check_an_inferred_measure_before_previewing_data(
+    chat, measure, status
+):
+    schema = Schema.from_data(tables(), **OPTIONS)
+    chat.post(
+        ENDPOINT,
+        [
+            {'json': response(a)}
+            for a in [
+                PLAN,
+                {
+                    'requested': 'spend',
+                    'available': 'transaction amount',
+                    'field': measure,
+                },
+                dict(ANSWER, pql=PQL.replace("'b'", "'x'")),
+                {'action': 'accept'},
+            ]
+        ],
+    )
+    result = SDMClient.text2pql(
+        'How much will each user spend on x in the next 30 days?',
+        schema,
+        value_columns=['orders.item'],
+        context='Each order is one sale.',
+    )
+    assert result.status == status
+    assert (result.query is not None) == (status == 'ready')
+    assert result.calls == (4 if result.query else 2)
+    assert bool(result.lookups) == (status == 'ready')
+    task = json.loads(chat.request_history[1].json()['messages'][-1]['content'])
+    assert task['context'] == 'Each order is one sale.'
+    assert set(task) == {'question', 'context', 'tables', 'response_format'}
+
+
+def test_unconfirmed_measure_never_produces_a_query(chat):
+    schema = Schema.from_data(tables(), **OPTIONS)
+    chat.post(ENDPOINT, json=response(PLAN))
+    for limit, calls in [(3, 1), (5, 2)]:
+        result = SDMClient.text2pql(
+            'Average duration by user next week.',
+            schema,
+            max_steps=limit,
+            value_columns=['orders.item'],
+        )
+        assert result.status == 'failed' and result.query is None
+        assert result.calls == calls and result.rows_read == 0
