@@ -204,6 +204,45 @@ do not prove two queries are equivalent on every dataset.
 The other 10 questions require either `clarify` or `unsupported`. The
 strict score distinguishes those outcomes. An unexpected query is a more
 serious failure. For five questions requiring a value, inspect
-`required_lookup`, `lookups` and the final filter together. Latency covers
+`required_lookups`, `lookups` and the final filter together. Latency covers
 generation through review and excludes historical scoring. Compare the
 same model and source mix across runs. Results can vary between calls.
+
+### Testing on new schemas
+
+Freeze the instructions before using `--holdout`. The additional suite uses
+200 generated questions across 20 domains, including parallel roles, chains
+of different lengths, unrelated tables, multiple timestamps, composite
+keys and filters on several columns. Questions share templates. These cases
+measure transfer to new schemas and vocabulary. They do not represent 200
+independently written user requests.
+
+To measure all 200 questions once, distribute them across four sources.
+The lookup score counts a question only when the agent requested every
+required column. It does not establish whether the values were used correctly.
+A partition index starts at zero. Use all four partitions exactly once.
+
+```bash
+python scripts/benchmarks/text2pql.py --holdout --check --sources frames duckdb custom partner
+i=0
+for source in frames duckdb custom partner
+do
+    python scripts/benchmarks/text2pql.py --holdout --modes agent --sources "$source" --shard "$i" 4 > "/tmp/holdout-$source.jsonl"
+    i=$((i+1))
+done
+python scripts/benchmarks/text2pql.py --summarize /tmp/holdout-{frames,duckdb,custom,partner}.jsonl
+```
+
+Omit `--shard` to run every question on every selected source. The
+independent development suite remains the default. To test a new skill
+revision after tuning on these cases, reserve fresh questions and graphs.
+
+### Updating the packaged skill
+
+Edit “Translating a question” in `skills/sdm-relational/SKILL.md` and
+“Planning a relational query” in `skills/sdm-relational/pql.md`.
+Run `python scripts/sync_text2pql_skill.py` and include the regenerated
+asset in the same commit. `tests/test_skills.py` compares it to both
+source sections. Keep tool formats and limits in the client. Keep
+benchmark questions, fixture identifiers and expected outputs out of
+the instructions.

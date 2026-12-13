@@ -13,7 +13,6 @@ import re
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
 from unittest.mock import patch
@@ -27,6 +26,7 @@ from sdm_client import (
     StructuredDataError,
 )
 from sdm_client import text2pql as agent
+from text2pql_cases import Case, holdout
 
 FIXTURES = (
     Path(__file__).resolve().parents[2]
@@ -36,18 +36,6 @@ sys.path.insert(0, str(FIXTURES))
 import test_window_on as shop  # noqa: E402
 from generated_sources import opened  # noqa: E402
 from test_parallel_link_choice import dated_sales  # noqa: E402
-
-
-@dataclass(frozen=True)
-class Case:
-    name: str
-    question: str
-    expected: str
-    lookup: str = ''
-    via: tuple[str, ...] = ()
-    clock: str | None = None
-    groups: tuple[str, ...] = ()
-    broken: str = ''
 
 
 def suites():
@@ -93,13 +81,13 @@ def suites():
                 'women',
                 'Total sales amount to women over the next 30 days per promotion.',
                 "PREDICT SUM(sales.amount WHERE customers.gender = 'Female', 0, 30, days) FOR EACH sales.promotion",
-                'customers.gender',
+                ('customers.gender',),
             ),
             Case(
                 'online',
                 'Count online (web) sales over the next 14 days for each customer.',
                 "PREDICT COUNT(sales.* WHERE sales.channel = 'Web', 0, 14, days) FOR EACH customers.id",
-                'sales.channel',
+                ('sales.channel',),
             ),
             Case(
                 'two-groups',
@@ -157,7 +145,7 @@ def suites():
                 'tariff',
                 'Average kwh per meter at off peak tariff over the next 20 days.',
                 "PREDICT AVG(readings.kwh WHERE readings.tariff = 'Off-peak', 0, 20, days) FOR EACH readings.meter",
-                'readings.tariff',
+                ('readings.tariff',),
             ),
             Case(
                 'missing-metric',
@@ -186,7 +174,7 @@ def suites():
                 'no-shows',
                 'How many no shows will each clinic have over the next 21 days?',
                 "PREDICT COUNT(visits.* WHERE visits.status = 'No-show', 0, 21, days) FOR EACH visits.clinic",
-                'visits.status',
+                ('visits.status',),
             ),
             Case(
                 'clinic-time',
@@ -284,7 +272,7 @@ def suites():
                 'device-count',
                 'Count mobile events for each page over the next 12 days.',
                 "PREDICT COUNT(events.* WHERE events.device = 'Mobile', 0, 12, days) FOR EACH events.page_id",
-                'events.device',
+                ('events.device',),
             ),
             Case(
                 'duration',
@@ -337,7 +325,7 @@ def score(case, schema, mode, allowed):
         )
         try:
             action = agent._ACTION.validate_json(raw)
-            if isinstance(action, agent._Query):
+            if isinstance(action, agent._Query) and action.action == 'query':
                 query = PredictiveQuery(
                     action.pql,
                     schema,
@@ -405,7 +393,7 @@ def score(case, schema, mode, allowed):
         via=query.via if query else None,
         window_on=query.window_on if query else None,
         message=result.message if result else None,
-        required_lookup=case.lookup,
+        required_lookups=case.lookups,
         lookups=result.lookups if result else (),
         validation_errors=result.validation_errors if result else 0,
         calls=result.calls - int(mode == 'repair') if result else 1,
@@ -424,7 +412,7 @@ def summarize(paths):
         trials = [r for r in rows if (r['model'], r['mode']) == (model, mode)]
         targets = [r for r in trials if r['expected'] == 'ready']
         stops = [r for r in trials if r['expected'] != 'ready']
-        required = [r for r in trials if r['required_lookup']]
+        required = [r for r in trials if r['required_lookups']]
         print(
             json.dumps(
                 dict(
@@ -437,14 +425,19 @@ def summarize(paths):
                     targets=len(targets),
                     matching_labels_and_path=sum(r['correct'] for r in targets),
                     exact=sum(r['exact'] is True for r in targets),
+                    wrong_queries=sum(
+                        r['status'] == 'ready' and not r['correct']
+                        for r in targets
+                    ),
                     guardrails=len(stops),
                     correct_stops=sum(r['correct'] for r in stops),
                     unexpected_queries=sum(
                         r['status'] == 'ready' for r in stops
                     ),
                     required_lookups=len(required),
-                    found_column=sum(
-                        r['required_lookup'] in r['lookups'] for r in required
+                    found_all_columns=sum(
+                        set(r['required_lookups']) <= set(r['lookups'])
+                        for r in required
                     ),
                     lookups=sum(len(r['lookups']) for r in trials),
                     rows_read=sum(r['rows_read'] for r in trials),
@@ -494,13 +487,37 @@ def main():
         nargs='+',
         help='Summarize existing JSONL files offline',
     )
+    parser.add_argument(
+        '--holdout',
+        action='store_true',
+        help='Run the separate generated graph suite',
+    )
+    parser.add_argument(
+        '--shard',
+        type=int,
+        nargs=2,
+        metavar=('INDEX', 'COUNT'),
+        help='Run one zero-based partition of the questions',
+    )
     args = parser.parse_args()
+    if args.shard and not 0 <= args.shard[0] < args.shard[1]:
+        parser.error('Expect 0 <= INDEX < COUNT')
     if args.summarize:
         summarize(args.summarize)
         return
     with tempfile.TemporaryDirectory() as scratch:
         for source in args.sources:
-            for data, options, allowed, cases in suites():
+            datasets = holdout() if args.holdout else suites()
+            for index, (data, options, allowed, cases) in enumerate(datasets):
+                if args.shard:
+                    offset, count = args.shard
+                    cases = [
+                        case
+                        for i, case in enumerate(cases)
+                        if (i + index + 2 * (index // count)) % count == offset
+                    ]
+                    if not cases:
+                        continue
                 with opened(source, data, Path(scratch)) as db:
                     schema = (
                         Schema.from_data(data, **options)

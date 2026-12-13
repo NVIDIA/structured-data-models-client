@@ -5,6 +5,12 @@ existing `Schema`. It calls a chat model, validates PQL against the graph and
 asks the model to check the meaning in a fresh conversation. You decide whether
 to run the prediction. You can use this method without a prediction endpoint.
 
+Drafting and review use the same two sections of the published
+`sdm-relational` skill, “Translating a question” and “Planning a relational
+query”. They ship with the Python wheel. No remote skill download is needed.
+The agent can ask the SDK to check a possible query, including its relationship
+and time choices, without sampling data or calling a prediction endpoint.
+
 ## Configure the chat model
 
 Set `SDM_LLM_ENDPOINT` to the full OpenAI-compatible chat completions URL
@@ -57,7 +63,11 @@ PREDICT COUNT(sales.* WHERE sales.channel = 'Web', 0, 7, days) FOR EACH sales.st
 Pass `group_by` when the required output columns are known, for example
 from a chart. The client checks the columns in order. Keep the returned
 query object so a selected relationship (`via`) or time table (`window_on`)
-stays attached.
+stays attached. When a query selects one of several foreign keys between
+the same tables using `via`, the reviewer chooses independently without
+seeing the proposed key. If the choices differ or the reviewer cannot
+quote the question to support the choice, the client asks for clarification.
+Both calls use the same model and can make the same mistake.
 
 | Status | What to do |
 | --- | --- |
@@ -78,12 +88,17 @@ By default the agent cannot preview values. Allow only safe columns with
 requests. The model cannot supply SQL. A scan works when preview is unavailable.
 The client checks equality again locally when a source returns extra rows.
 
-The client inspects up to 256 rows per lookup with a 256 KiB sample budget
-and sends up to 20 distinct values of at most 100 characters each, with
-sample counts. A missing value in a sample does not prove absence. The
-client requires an observed value for a direct quoted comparison. Complex
-text expressions can require a manual query. Numeric thresholds come from
-the model and need review.
+A preview inspects up to 256 rows. A targeted search for one spelling can
+inspect up to 4,096 rows. Both have a 256 KiB sample budget and respect
+smaller Source limits. A search can still miss a value. The endpoint sees
+up to 20 distinct values of at most 100 characters each and their sample
+counts. It gets no raw rows.
+
+The client checks each quoted comparison and each text member of an `IN`
+list against values observed in that specific column. Multiple filters
+can require several previews. Allow a step for each preview, drafting and
+review. Complex text expressions may require a manual query. Review numeric
+thresholds and any filtering assumptions before running the query.
 
 Inspect `result.lookups`, `rows_read`, `validation_errors`, `calls` and
 `tokens` to see what happened. Token usage is `None` when unavailable.
