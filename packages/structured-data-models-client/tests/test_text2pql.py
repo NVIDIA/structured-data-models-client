@@ -473,3 +473,32 @@ def test_review_sees_effective_clock_and_relationships(chat):
     )
     assert result.query.via == tuple(proposal['via'])
     assert result.query.window_on == 'orders'
+
+
+def test_group_by_a_value_without_an_entity_table(chat):
+    orders = tables()['orders']
+    schema = Schema.from_data(
+        {'orders': orders},
+        primary_keys={'orders': 'order_id'},
+        time_columns={'orders': 'at'},
+    )
+    pql = 'PREDICT SUM(orders.amount, 0, 7, days) FOR EACH orders.item'
+    chat.post(
+        ENDPOINT,
+        [
+            {'json': response({'action': 'query', 'pql': pql})},
+            {'json': response({'action': 'accept'})},
+        ],
+    )
+    result = SDMClient.text2pql(
+        'Total amount per item over the next seven days.',
+        schema,
+        group_by=['orders.item'],
+    )
+    assert result.status == 'ready' and not result.lookups
+    labels = result.query.labels(10, anchor_time=ANCHOR)
+    week = orders['at'].between(
+        ANCHOR, ANCHOR + pd.Timedelta(days=7), inclusive='right'
+    )
+    totals = orders[week].groupby('item')['amount'].sum()
+    assert labels.set_index('ENTITY')['TARGET'].to_dict() == totals.to_dict()
