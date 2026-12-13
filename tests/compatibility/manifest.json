@@ -6531,6 +6531,47 @@
           "reason": "Uses existing PQL types and does not read or convert source rows."
         }
       }
+    },
+    {
+      "id": "text2pql",
+      "apis": {
+        "python": [
+          "SDMClient.text2pql",
+          "Text2PQLResult"
+        ],
+        "java": []
+      },
+      "tests": {
+        "python": [
+          "packages/structured-data-models-client/tests/test_text2pql.py"
+        ],
+        "java": []
+      },
+      "gate": "local",
+      "note": "Controlled chat exchanges exercise read-only source tools, clarification and correction. The separate opt-in benchmark measures live model quality.",
+      "ownership": {
+        "paths": [
+          "packages/structured-data-models-client/src/sdm_client/text2pql.py",
+          "packages/structured-data-models-client/src/sdm_client/_explore.py"
+        ],
+        "operations": [
+          "validate_query"
+        ]
+      },
+      "scope": {
+        "scenarios": {
+          "refs": [],
+          "reason": "Generation ends before prediction. Its focused tests also materialize approved queries."
+        },
+        "input_paths": {
+          "refs": [],
+          "reason": "The agent takes an existing Schema and uses its bound Source or frames."
+        },
+        "type_contracts": {
+          "refs": [],
+          "reason": "The agent introduces no new data type or type inference rule."
+        }
+      }
     }
   ],
   "public_api_snapshot_sha256": "888a8d7bb289ddce3f64c048699e8f1306b54de687dc17ebffe16ce81d61c05e",
@@ -10748,6 +10789,24 @@
             "behavior": "Refuse each unapproved loss and produce an independent numeric column after approval."
           }
         ]
+      },
+      "sdm_client.SDMClient.text2pql": {
+        "capability": "text2pql",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_text2pql.py::test_lookup_repair_and_materialize",
+            "behavior": "A model sees approved categories, repairs a missing column and returns a query that materializes on frames, SQL and custom sources."
+          }
+        ]
+      },
+      "sdm_client.Text2PQLResult": {
+        "capability": "text2pql",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_text2pql.py::test_no_read_or_literal_guess_outside_allowlist",
+            "behavior": "A clarification contains a question, no query and zero data reads when no values are authorized."
+          }
+        ]
       }
     },
     "java": {
@@ -14650,6 +14709,11 @@
       "capability": "schema-notebook-display",
       "language": "java",
       "reason": "Automatic notebook display and BytesIO export are Python-specific; Java provides equivalent source, HTML and explicit file exports."
+    },
+    {
+      "capability": "text2pql",
+      "language": "java",
+      "reason": "This opt-in orchestration uses Python chat and Arrow interfaces. The query validator remains shared across both languages."
     }
   ],
   "contract_changes": [
@@ -15884,6 +15948,36 @@
       "base_commit": "b3d70d9f43eda89c2bb88929b3c41df01034811b",
       "record": "capabilities/prediction.foreign-key",
       "reason": "Require both relational clients to materialize the category query on the same connectors. Tabular still refuses a foreign-key target."
+    },
+    {
+      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "record": "api_contracts/text2pql",
+      "reason": "Cover relational query generation, source lookups and validation through controlled chat exchanges."
+    },
+    {
+      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "record": "api_exceptions",
+      "reason": "Scope the optional chat adapter to Python callers in this draft."
+    },
+    {
+      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "record": "api_inventory",
+      "reason": "Map the new method and its typed result to their behavior tests."
+    },
+    {
+      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "record": "public_api_snapshot_sha256",
+      "reason": "Record the additional text2pql method and result type."
+    },
+    {
+      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "record": "api_inventory/python/sdm_client.SDMClient.text2pql",
+      "reason": "A model sees approved categories, repairs a missing column and returns a query that materializes on frames, SQL and custom sources."
+    },
+    {
+      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "record": "api_inventory/python/sdm_client.Text2PQLResult",
+      "reason": "A clarification contains a question, no query and zero data reads when no values are authorized."
     }
   ],
   "capabilities": [

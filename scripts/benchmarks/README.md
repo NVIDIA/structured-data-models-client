@@ -168,3 +168,47 @@ DuckDB can compute exact totals in one statement. Use `--steps` to read one link
 - `materialize_seconds` excludes schema setup. `process_highwater_rss_bytes` includes setup and ends before the optional label check. The coordinator also measures the whole process, including that check.
 
 The pull-request suite runs the same shapes at 100,000 rows (`test_cost_at_scale.py`, `CostAtScaleTest.java`) and checks labels only.
+
+## Text2PQL
+
+The separate `text2pql.py` benchmark uses synthetic data and the client test
+fixtures. Run from the repository root with the Python development environment
+in [CONTRIBUTING.md](../../CONTRIBUTING.md). Check the reference queries,
+historical labels and invalid starting queries offline first.
+
+```bash
+python scripts/benchmarks/text2pql.py --check --sources frames duckdb sqlite custom partner
+```
+
+For a live run, configure the [chat model](../../docs/reference/text2pql.md).
+This makes billable chat requests. It does not call a prediction endpoint.
+Keep the JSONL outside the checkout.
+
+```bash
+python scripts/benchmarks/text2pql.py > /tmp/text2pql.jsonl
+python scripts/benchmarks/text2pql.py --summarize /tmp/text2pql.jsonl
+```
+
+The default run repeats the same 24 questions on frames, DuckDB and a
+custom Source with partial filter support and shuffled batches. Add
+`--sources sqlite custom` for SQLite and a scan-only Source. Use `--modes`
+to select any of the following.
+
+| Mode | What it measures |
+| --- | --- |
+| `skill` | One call with the question, schema and PQL instructions. The validator checks the result without feedback. |
+| `agent` | The same model and instructions with column previews, validation feedback and a separate intent check. |
+| `repair` | Three extra trials per source start with a missing column, a syntax error or a missing relationship choice. The real validator must reject the proposal and the model must fix it. The injected step uses one step of the budget and counts as zero model calls. |
+
+For 14 answerable questions, the scorer compares up to 50 historical
+entities, anchors and labels with a hand-written query on the same data.
+It also checks required `via` and `window_on` options. The separate exact
+score compares normalized PQL and all options. Equal results on one fixture
+do not prove two queries are equivalent on every dataset.
+
+The other 10 questions require either `clarify` or `unsupported`. The
+strict score distinguishes those outcomes. An unexpected query is a more
+serious failure. For five questions requiring a value, inspect
+`required_lookup`, `lookups` and the final filter together. Latency covers
+generation through review and excludes historical scoring. Compare the
+same model and source mix across runs. Results can vary between calls.

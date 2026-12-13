@@ -88,11 +88,13 @@ from sdm_client.validation import (
     QueryValidationResult,
     QueryWindow,
 )
+from sdm_client.text2pql import Text2PQLResult
 
 __all__ = [
     'AccuracyReport',
     'InferenceConfig',
     'ExplanationSummarizer',
+    'Text2PQLResult',
     'RelationalTask',
     'StaticRangeTarget',
     'ForecastInput',

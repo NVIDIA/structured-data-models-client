@@ -45,7 +45,8 @@ from sdm_client.request import (
 )
 from sdm_client.result import PredictionResult
 from sdm_client.sanitization import SanitizationReport
-from sdm_client.schema import _as_key_tuple
+from sdm_client.schema import Schema, _as_key_tuple
+from sdm_client.text2pql import Text2PQLResult, generate
 from sdm_client.wire.keys import (
     _named_by,
     without_the_keys,
@@ -448,6 +449,32 @@ class SDMClient:
     def health_ready(self) -> bool:
         r"""Whether the NIM answers ``GET /v1/health/ready`` with 200."""
         return self._transport.health_ready()
+
+    @staticmethod
+    def text2pql(
+        question: str,
+        schema: Schema,
+        *,
+        value_columns: Sequence[str] = (),
+        group_by: Sequence[str] = (),
+        max_steps: int = 5,
+    ) -> Text2PQLResult:
+        """Ask an LLM to draft a relational query. No prediction is run.
+
+        Set SDM_LLM_ENDPOINT (full chat completions URL), SDM_LLM_MODEL
+        and optionally SDM_LLM_API_KEY. The endpoint receives the question,
+        schema metadata, validation feedback and samples of the listed
+        value_columns only. Restrict the schema to authorized history first.
+        Supply group_by to enforce the chart's dimensions in order.
+        Check the result status and review the query before using it.
+        """
+        return generate(
+            question,
+            schema,
+            value_columns=value_columns,
+            group_by=group_by,
+            max_steps=max_steps,
+        )
 
     def predict(
         self,
