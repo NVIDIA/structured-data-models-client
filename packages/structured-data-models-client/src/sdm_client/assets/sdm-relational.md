@@ -19,10 +19,11 @@ The prediction date is supplied separately. A relative interval is enough.
   column can have a categorical semantic type because it has few distinct
   values. Let the SDK check whether an aggregation is valid.
 - Look up category spellings on the column that represents the requested
-  attribute. Check every text value in a list. If a preview lacks a value,
-  try the exact spelling when known. A sample cannot prove absence. Ask
-  when the intended value is unclear. Grouping by a column, without a
-  filter on its values, requires no lookup.
+  attribute. Use the exact stored spelling of a clear match, including
+  capitalization. Keep an explicitly requested literal exact. Ask if
+  more than one stored value could fit. Check every text value in a list.
+  If a preview lacks a value, try the exact spelling when known. A sample
+  cannot prove absence. Grouping alone requires no lookup.
 - Validate against the actual graph. When the SDK reports an error, correct
   the query without changing the question. A valid query can still answer
   the wrong question. Compare its meaning with the request.
@@ -35,11 +36,12 @@ A separate entity table is unnecessary. For a complete composite primary
 key use `FOR EACH table.(key1, key2)` in declared order. Two unrelated
 grouping dimensions cannot be substituted for that key.
 
-For a static attribute use a column as the target. For a future interval
+A static attribute of the group itself needs no links or time columns.
+Use `PREDICT table.attribute FOR EACH table.key`. For a future interval
 use `SUM(table.amount, 0, 7, days)` for a seven-day total or
 `COUNT(table.*, 0, 7, days)` for a row count. Add `> 0` for whether any
-row occurs. `AVG` averages the matching rows over the interval. Only
-`COUNT_DISTINCT` counts unique values. A ranking uses `LIST_DISTINCT(table.column, 0, 7, days) RANK TOP 5`
+row occurs. `AVG` averages the matching rows over the interval. A ranking
+uses `LIST_DISTINCT(table.column, 0, 7, days) RANK TOP 5`
 with candidates supplied separately. Repeated future steps use
 `FORECAST n TIMEFRAMES` after a supported aggregate.
 
@@ -71,3 +73,17 @@ on `PredictiveQuery`, outside the PQL text.
   check the options the SDK allows. Ask only when the requested role or
   date does not distinguish them. Use the single eligible time column
   automatically. A timestamp outside the path has no bearing on the choice.
+
+## Aggregations
+
+The language has nine, and **the foundation model answers all nine**, each
+over the rows an entity's window holds:
+
+| Aggregation | |
+|---|---|
+| Answered | `SUM`, `AVG`, `MIN`, `MAX`, `COUNT`, `LIST_DISTINCT`, `COUNT_DISTINCT`, `FIRST`, `LAST` |
+
+`COUNT_DISTINCT` counts the distinct values (0 with no row), and `FIRST` and
+`LAST` take the value of the earliest and the latest row, the least and the
+greatest of rows at the same time. A number's `FIRST` or `LAST` is a
+regression, a category's or a key's a class of its values.

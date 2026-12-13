@@ -2,7 +2,7 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Package the two query sections of the published relational skill."""
+"""Package the query sections of the published relational skill."""
 
 from pathlib import Path
 
@@ -27,6 +27,7 @@ def render():
                 '<!-- Generated from skills/sdm-relational by scripts/sync_text2pql_skill.py -->',
                 section('SKILL.md', 'Translating a question'),
                 section('pql.md', 'Planning a relational query'),
+                section('pql.md', 'Aggregations'),
             ]
         )
         + '\n'

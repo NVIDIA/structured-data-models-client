@@ -45,10 +45,11 @@ The prediction date is supplied separately. A relative interval is enough.
   column can have a categorical semantic type because it has few distinct
   values. Let the SDK check whether an aggregation is valid.
 - Look up category spellings on the column that represents the requested
-  attribute. Check every text value in a list. If a preview lacks a value,
-  try the exact spelling when known. A sample cannot prove absence. Ask
-  when the intended value is unclear. Grouping by a column, without a
-  filter on its values, requires no lookup.
+  attribute. Use the exact stored spelling of a clear match, including
+  capitalization. Keep an explicitly requested literal exact. Ask if
+  more than one stored value could fit. Check every text value in a list.
+  If a preview lacks a value, try the exact spelling when known. A sample
+  cannot prove absence. Grouping alone requires no lookup.
 - Validate against the actual graph. When the SDK reports an error, correct
   the query without changing the question. A valid query can still answer
   the wrong question. Compare its meaning with the request.
