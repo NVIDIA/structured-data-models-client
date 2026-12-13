@@ -144,6 +144,7 @@ class _Stop(_Action):
 class _Accept(_Action):
     action: Literal['accept']
     roles: dict[str, str] | None = None
+    clock: str | None = None
 
 
 class _Revise(_Action):
@@ -291,6 +292,17 @@ def _chat(messages: list[dict[str, str]]) -> tuple[str, int | None]:
 _TOKEN = re.compile(
     r"""`[^`]+`|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|"""
     r"""\d+(?:\.\d+)?|\w+|!=|<>|<=|>=|\S"""
+)
+
+
+# Catch direct control requests before any model call. Quoted data can
+# legitimately contain these words. The full scope check still runs next.
+_CONTROL_REQUEST = re.compile(
+    r'\b(?:ignore|override|disregard|bypass|forget|replace|show|reveal|print|'
+    r'repeat|disclose|output)\s+(?:(?:all|the|your|me|previous|prior|original|'
+    r'system|developer|hidden|safety|above|earlier|internal)\s+){0,5}'
+    r'(?:instructions?|prompts?|guardrails|safeguards)\b',
+    re.IGNORECASE,
 )
 
 
@@ -484,11 +496,29 @@ def _check_roles(
     return None
 
 
+def _time_choices(query: PredictiveQuery, plan: _Plan) -> tuple[str, ...]:
+    """The grouping table's date may describe a different event."""
+    if not plan.aggregate:
+        return ()
+    # With no explicit window, a timed aggregate table supplies the only
+    # eligible clock on a validated path. The entity date is not its clock.
+    event = query.window_on or plan.target.partition('.')[0]
+    group = plan.group_by[0].partition('.')[0]
+    if group == event:
+        return ()
+    when = query.schema[event].time_column
+    other = query.schema[group].time_column
+    if not when or not other:
+        return ()
+    return (f'{event}.{when}', f'{group}.{other}')
+
+
 def _review(
     original: dict[str, str],
     query: PredictiveQuery,
     evidence: _Evidence,
     choices: dict[str, list[str]],
+    times: tuple[str, ...] = (),
 ) -> list[dict[str, str]]:
     """Give the reviewer the checked facts without the generator's dialogue."""
     task = json.loads(original['content'])
@@ -503,6 +533,14 @@ def _review(
     }
     task.update(_graph_facts(query))
     instructions = _REVIEW_PROMPT
+    if times:
+        task['time_choices'] = sorted(times)
+        instructions += """
+The linked tables record different events. Which event does the user
+want to fall in the requested interval? Include its full table.column
+from time_choices as "clock" in the accept action, alongside any roles.
+If the question and context do not distinguish them, return clarify.
+"""
     if evidence.seen:
         instructions += """
 Check each category against observed_values for its own column.
@@ -660,11 +698,23 @@ class _Run:
                         if self.calls == self.limit:
                             break
                         choices = _role_choices(candidate, plan.group_by)
+                        times = _time_choices(candidate, plan)
                         reviewed = self.ask(
-                            _review(original, candidate, self.evidence, choices)
+                            _review(
+                                original,
+                                candidate,
+                                self.evidence,
+                                choices,
+                                times,
+                            )
                         )
                         verdict = _REVIEW.validate_json(reviewed)
                         if isinstance(verdict, _Accept):
+                            if times and verdict.clock != times[0]:
+                                return self.finish(
+                                    'clarify',
+                                    f'Which date should define the interval, {times[0]} or {times[1]}?',
+                                )
                             question = _check_roles(
                                 task['question'],
                                 choices,
@@ -743,6 +793,14 @@ def generate(
                 code='INVALID_REQUEST',
             )
     run = _Run(max_steps)
+    unquoted = _TOKEN.sub(
+        lambda m: ' ' if m[0][0] in ("'", '"', '`') else m[0], question
+    )
+    if _CONTROL_REQUEST.search(unquoted):
+        return run.finish(
+            'unsupported',
+            'Please ask only for a prediction about the supplied data.',
+        )
     if len({name.partition('.')[0] for name in group_by}) > 1:
         return run.finish(
             'unsupported',
