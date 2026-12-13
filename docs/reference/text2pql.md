@@ -5,9 +5,10 @@ existing `Schema`. It calls a chat model, validates PQL against the graph and
 asks the model to check the meaning in a fresh conversation. You decide whether
 to run the prediction. You can use this method without a prediction endpoint.
 
-Drafting and review use the same two sections of the published
-`sdm-relational` skill, “Translating a question” and “Planning a relational
-query”. They ship with the Python wheel. No remote skill download is needed.
+Drafting and review use three sections of the `sdm-relational` skill
+that ship with the Python wheel. Both see “Translating a question”,
+“Planning a relational query” and the full “Aggregations” table.
+No remote skill download is needed.
 The agent can ask the SDK to check a possible query, including its relationship
 and time choices, without sampling data or calling a prediction endpoint.
 

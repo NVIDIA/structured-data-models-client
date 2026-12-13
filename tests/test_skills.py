@@ -2599,6 +2599,8 @@ def test_a_session_answers_only_the_question_it_pinned(schema):
 def test_packaged_text2pql_guide_matches_the_skill():
     from scripts.sync_text2pql_skill import ASSET, render
 
-    assert ASSET.read_text(encoding='utf-8') == render(), (
+    guide = ASSET.read_text(encoding='utf-8')
+    assert all(f'`{op}`' in guide for op in ANSWERED)
+    assert guide == render(), (
         'Run python scripts/sync_text2pql_skill.py after editing query guidance'
     )

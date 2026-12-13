@@ -13,11 +13,12 @@ A separate entity table is unnecessary. For a complete composite primary
 key use `FOR EACH table.(key1, key2)` in declared order. Two unrelated
 grouping dimensions cannot be substituted for that key.
 
-For a static attribute use a column as the target. For a future interval
+A static attribute of the group itself needs no links or time columns.
+Use `PREDICT table.attribute FOR EACH table.key`. For a future interval
 use `SUM(table.amount, 0, 7, days)` for a seven-day total or
 `COUNT(table.*, 0, 7, days)` for a row count. Add `> 0` for whether any
-row occurs. `AVG` averages the matching rows over the interval. Only
-`COUNT_DISTINCT` counts unique values. A ranking uses `LIST_DISTINCT(table.column, 0, 7, days) RANK TOP 5`
+row occurs. `AVG` averages the matching rows over the interval. A ranking
+uses `LIST_DISTINCT(table.column, 0, 7, days) RANK TOP 5`
 with candidates supplied separately. Repeated future steps use
 `FORECAST n TIMEFRAMES` after a supported aggregate.
 
@@ -202,6 +203,8 @@ over the rows an entity's window holds:
 greatest of rows at the same time. A number's `FIRST` or `LAST` is a
 regression, a category's or a key's a class of its values.
 
+## Precision and input types
+
 `SUM` adds values exactly and `AVG` divides that exact sum by the count, then
 rounds the result once to float32 for the model. Source column types stay
 unchanged. Existing input conversions still apply: floating-point inputs are
@@ -235,6 +238,8 @@ PREDICT LIST_DISTINCT(orders.item, 0, 30, days) FOR EACH users.user_id
 
 That is what `RANK` is for: it asks the same question as one classification
 per candidate, which the endpoint does serve.
+
+## Window bounds
 
 ```
 AGGR(column, start, end, unit)

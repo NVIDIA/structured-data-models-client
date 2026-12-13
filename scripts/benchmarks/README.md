@@ -239,10 +239,11 @@ revision after tuning on these cases, reserve fresh questions and graphs.
 
 ### Updating the packaged skill
 
-Edit “Translating a question” in `skills/sdm-relational/SKILL.md` and
-“Planning a relational query” in `skills/sdm-relational/pql.md`.
+The package takes “Translating a question” from `skills/sdm-relational/SKILL.md`
+and “Planning a relational query” and “Aggregations” from
+`skills/sdm-relational/pql.md`.
 Run `python scripts/sync_text2pql_skill.py` and include the regenerated
-asset in the same commit. `tests/test_skills.py` compares it to both
+asset in the same commit. `tests/test_skills.py` compares it to the
 source sections. Keep tool formats and limits in the client. Keep
 benchmark questions, fixture identifiers and expected outputs out of
 the instructions.
