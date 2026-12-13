@@ -634,7 +634,12 @@ def test_parallel_link_must_be_independently_supported(chat, evidence):
         question, Schema.from_data(data, **options), max_steps=2
     )
     task = json.loads(chat.last_request.json()['messages'][-1]['content'])
-    assert 'Sales.ShipDateKey' not in str(task['candidate'])
+    assert task['candidate']['via'] == ['<selected key hidden>']
+    assert task['selected_links'] == {}
+    assert set(task['role_choices'][0]) == {
+        'Sales.ShipDateKey',
+        'Sales.OrderDateKey',
+    }
     assert result.status == 'clarify' and result.query is None
     assert (
         'Sales.OrderDateKey' in result.message

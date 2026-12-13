@@ -386,17 +386,30 @@ def _review(
     }
     task.update(_graph_facts(query))
     instructions = _REVIEW_PROMPT
+    if evidence.seen:
+        instructions += """
+Use observed_values to interpret the user's words. An unquoted category
+in ordinary prose can match a unique stored spelling with different case.
+The query must use that stored spelling. Respect explicit literals and
+case requirements. Ask if multiple stored values could match.
+"""
     choices = _role_choices(query)
     if choices:
         # Choose independently. Showing the proposed role can bias the review.
-        del task['candidate']['via']
-        del task['selected_links']
+        task['candidate']['via'] = [
+            '<selected key hidden>' if key in choices else key
+            for key in query.via
+        ]
+        for key in choices:
+            del task['selected_links'][key]
         task['role_choices'] = list(choices.values())
         instructions += """
-The proposed role is hidden. Choose one key per role_choices list solely
-from the question. On accept include "roles": {"table.foreign_key": "exact
-words from the question"} for each choice. Quote only the phrase that
-distinguishes it. If nothing distinguishes it, return clarify.
+Each hidden key is already selected and validated. The SDK will compare
+your answer to that selection. For each role_choices list, identify the
+key the user requested. If the question does not distinguish the keys,
+return clarify. Otherwise, if the rest of the query matches, return
+{"action":"accept","roles":{"table.foreign_key":"exact phrase from question"}}.
+Include one entry per choice. Never request a revision to reveal a key.
 """
     return [
         {'role': 'system', 'content': _skill() + instructions},
