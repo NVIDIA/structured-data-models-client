@@ -29,6 +29,11 @@ types, keys and relationships**, validation feedback and any values you
 allow below. Limit the schema to permitted history before calling. The
 agent does not apply a time cutoff or decide who may see the data.
 
+The client blocks common direct requests to reveal or override instructions
+before contacting the model. The model screens other requests, including
+predictions mixed with unrelated tasks. These checks can miss a request or
+decline a valid one. Enforce access control in your application and Source.
+
 ## Ask a question
 
 ```python
@@ -73,9 +78,10 @@ from a chart. The client checks the columns in order. Keep the returned
 query object so a selected relationship (`via`) or time table (`window_on`)
 stays attached. When a query selects one of several foreign keys between
 the same tables through `via` or `FOR EACH`, the reviewer chooses
-independently with that selection hidden. If the choices differ or the reviewer cannot
-quote the question or context to support the choice, the client asks for
-clarification.
+independently with that selection hidden. The client asks for clarification
+if the choices differ or the reviewer cannot quote the question or context
+to support the choice. If the event and grouping tables have different
+dates, the reviewer must also confirm which date the question refers to.
 The model can still make the same mistake twice.
 
 | Status | What to do |
