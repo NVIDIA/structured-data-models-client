@@ -71,10 +71,12 @@ from sdm_client.sources import (
 )
 from sdm_client.static_range import StaticRangeTarget
 from sdm_client.summaries import ExplanationSummarizer
+from sdm_client.text2pql import Text2PQLResult
 
 __all__ = [
     'InferenceConfig',
     'ExplanationSummarizer',
+    'Text2PQLResult',
     'RelationalTask',
     'StaticRangeTarget',
     'ForecastInput',

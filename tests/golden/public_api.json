@@ -159,6 +159,7 @@
       "TableSanitizationReport",
       "Target",
       "Task",
+      "Text2PQLResult",
       "UnknownModelError",
       "UnsupportedRequestError",
       "__version__",
@@ -557,7 +558,8 @@
           "in_process": "(*models: 'Any', device: 'Any' = None) -> 'SDMClient'",
           "models": "(self) -> 'list[str]'",
           "predict": "(self, request: 'Request', *, model: 'str | Model', outputs: 'Sequence[str] | None' = None) -> 'PredictionResult'",
-          "predict_candidates": "(self, query: 'PredictiveQuery', *, indices: 'Sequence[Any]', candidates: 'Sequence[Any]', model: 'str | Model', threshold: 'float | None' = None, max_candidates: 'int' = 200, time_limit: 'float' = 300, context_indices: 'Sequence[Any] | None' = None, num_context_samples: 'int | None' = None, **options: 'Any') -> 'PredictionResult'"
+          "predict_candidates": "(self, query: 'PredictiveQuery', *, indices: 'Sequence[Any]', candidates: 'Sequence[Any]', model: 'str | Model', threshold: 'float | None' = None, max_candidates: 'int' = 200, time_limit: 'float' = 300, context_indices: 'Sequence[Any] | None' = None, num_context_samples: 'int | None' = None, **options: 'Any') -> 'PredictionResult'",
+          "text2pql": "(question: 'str', schema: 'Schema', *, value_columns: 'Sequence[str]' = (), group_by: 'Sequence[str]' = (), max_steps: 'int' = 5) -> 'Text2PQLResult'"
         },
         "signature": "(url: 'str', api_key: 'str | None' = None, *, verify_ssl: 'bool' = True, timeout: 'float' = 60.0, max_retries: 'int' = 3, exact_url: 'bool' = False, bearer_token: 'bool' = False) -> 'None'"
       },
@@ -758,6 +760,13 @@
         ],
         "public_methods": {},
         "signature": "(kind: 'str', target: 'Target', entity_table: 'str | None' = None, options: 'dict[str, Any]' = <factory>) -> None"
+      },
+      "Text2PQLResult": {
+        "bases": [],
+        "kind": "class",
+        "public_attributes": [],
+        "public_methods": {},
+        "signature": "(status: \"Literal['ready', 'clarify', 'unsupported', 'failed']\", message: 'str', query: 'PredictiveQuery | None', calls: 'int', lookups: 'tuple[str, ...]', rows_read: 'int', validation_errors: 'int', tokens: 'int | None') -> None"
       },
       "UnknownModelError": {
         "bases": [
