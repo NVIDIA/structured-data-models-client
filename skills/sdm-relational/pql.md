@@ -7,7 +7,10 @@ could be either, `materialize(task=...)` settles it.)
 
 ## Planning a relational query
 
-Use `PREDICT target FOR EACH table.column`. The output has one answer
+Use `PREDICT target FOR EACH table.column`. When the question names
+an entity, group by its key. For a named attribute, group by the
+attribute itself. Quote each identifier containing spaces or punctuation
+with backticks, as in `` `table name`.`field name` ``. The output has one answer
 per distinct group value, even for a non-key on the event table itself.
 A separate entity table is unnecessary. For a complete composite primary
 key use `FOR EACH table.(key1, key2)` in declared order. Two unrelated
@@ -20,10 +23,13 @@ use `SUM(table.amount, 0, 7, days)` for a seven-day total or
 row occurs. `AVG` averages the matching rows over the interval. A ranking
 uses `LIST_DISTINCT(table.column, 0, 7, days) RANK TOP 5`
 with candidates supplied separately. Repeated future steps use
-`FORECAST n TIMEFRAMES` after a supported aggregate.
+`FORECAST n TIMEFRAMES` after a supported aggregate. A single total over
+several days is one interval. Only repeat when separate answers for
+successive intervals are requested.
 
 Filter events inside the aggregate, for example
 `COUNT(t.* WHERE t.kind IN ('A', 'B') AND t.cost > 0, 0, 7, days)`.
+A filter can use a column of a parent reached by a foreign key.
 Text comparisons are case sensitive. Use `IS NULL` for missing values.
 A `WHERE` after `FOR EACH` selects training examples. Supply the entities
 to score separately.

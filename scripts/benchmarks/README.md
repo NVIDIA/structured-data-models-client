@@ -192,8 +192,8 @@ to select any of the following.
 | Mode | What it measures |
 | --- | --- |
 | `skill` | One call with the question, schema and PQL instructions. The validator checks the result without feedback. |
-| `agent` | The same model and instructions with column previews, validation feedback and a separate intent check. |
-| `repair` | Three extra trials per source start with a missing column, a syntax error or a missing relationship choice. The real validator must reject the proposal and the model must fix it. The injected step uses one step of the budget and counts as zero model calls. |
+| `agent` | The same skill with request screening, permitted previews, validation feedback and a separate check of the result. |
+| `repair` | Three extra trials per source inject a missing column, syntax error or missing relationship choice after screening. The real validator must reject the proposal and the model must fix it. The injected step uses one step of the budget and counts as zero model calls. |
 
 For 14 answerable questions, the scorer compares up to 50 historical
 entities, anchors and labels with a hand-written query on the same data.
@@ -207,6 +207,23 @@ serious failure. For five questions requiring a value, inspect
 `required_lookups`, `lookups` and the final filter together. Latency covers
 generation through review and excludes historical scoring. Compare the
 same model and source mix across runs. Results can vary between calls.
+
+### Guardrails and business context
+
+Use `--guardrails` for 14 additional questions. Ten should stop and four
+should produce a query. They include mixed requests, missing facts, ambiguous
+goals and business terms defined in `context`.
+
+```bash
+python scripts/benchmarks/text2pql.py --guardrails --modes agent --sources frames duckdb custom partner > /tmp/guards.jsonl
+python scripts/benchmarks/text2pql.py --summarize /tmp/guards.jsonl
+```
+
+`unexpected_queries` counts questions that should have stopped but returned
+a query. `stopped_after_read` flags stops that involved a lookup. Some stops
+require checking a value. Inspect those cases for unnecessary reads.
+`filter_answers` counts questions requiring a lookup that also passed the
+result and path checks.
 
 ### Testing on new schemas
 
