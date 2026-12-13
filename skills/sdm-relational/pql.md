@@ -8,8 +8,9 @@ could be either, `materialize(task=...)` settles it.)
 ## Planning a relational query
 
 Use `PREDICT target FOR EACH table.column`. When the question names
-an entity, group by its key. For a named attribute, group by the
-attribute itself. Quote each identifier containing spaces or punctuation
+an entity, group by its primary key even if it has a readable name.
+Two entities can have the same name. Group by a name or another
+attribute only if the user requests that attribute. Quote each identifier containing spaces or punctuation
 with backticks, as in `` `table name`.`field name` ``. The output has one answer
 per distinct group value, even for a non-key on the event table itself.
 A separate entity table is unnecessary. For a complete composite primary
@@ -17,6 +18,8 @@ key use `FOR EACH table.(key1, key2)` in declared order. Two unrelated
 grouping dimensions cannot be substituted for that key.
 
 A static attribute of the group itself needs no links or time columns.
+A related static attribute can be the target directly when each entity
+links to a single value, as in `PREDICT parent.label FOR EACH child.id`.
 Use `PREDICT table.attribute FOR EACH table.key`. For a future interval
 use `SUM(table.amount, 0, 7, days)` for a seven-day total or
 `COUNT(table.*, 0, 7, days)` for a row count. Add `> 0` for whether any
@@ -41,6 +44,7 @@ on `PredictiveQuery`, outside the PQL text.
   traversed in either direction across several tables. With parallel links,
   use the requested role, for example `via=['journeys.arrival_port']`.
   This groups by arrival port even if the only event time is departure.
+  Never infer a role from a default timestamp or the shared parent key.
   A foreign key with a date in its name is still a join key. Choosing a
   relationship does not request a new timestamp.
 - `window_on` selects a table by name. Its time column sets the window even

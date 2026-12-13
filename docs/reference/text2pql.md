@@ -2,11 +2,12 @@
 
 `SDMClient.text2pql` drafts a Python `PredictiveQuery` from a question and an
 existing `Schema`. The chat model first screens the request and identifies the
-measure, grouping and filter columns. The client checks these against the
-schema before reading any values. When the question and context leave
+measure, grouping and filter columns. Each proposed filter must cite
+words in the question. The client checks the plan against the schema
+before reading any values. When the question and context leave
 the measure's column name implicit, a separate model call identifies
-the historical field without seeing the proposed choice. This check
-skips row counts. The client then validates the draft against the
+the historical field without seeing the proposed choice. It can ask
+which measure or unit you meant. This check skips row counts. The client then validates the draft against the
 graph and compares it to that plan. A fresh conversation with the same
 model then checks the meaning against the original question. You decide whether
 to run the prediction. You can use this method without a prediction endpoint.
@@ -31,6 +32,8 @@ context, **all schema names,
 types, keys and relationships**, validation feedback and any values you
 allow below. Limit the schema to permitted history before calling. The
 agent does not apply a time cutoff or decide who may see the data.
+Tables with identical column definitions, keys, timestamps and outgoing
+links share a description in the prompt. All table names are retained.
 
 The client blocks common direct requests to reveal or override instructions
 before contacting the model. The model screens other requests, including
@@ -79,12 +82,17 @@ PREDICT COUNT(sales.* WHERE sales.channel = 'Web', 0, 7, days) FOR EACH sales.st
 Pass `group_by` when the required output columns are known, for example
 from a chart. The client checks the columns in order. Keep the returned
 query object so a selected relationship (`via`) or time table (`window_on`)
-stays attached. When a query selects one of several foreign keys between
-the same tables through `via` or `FOR EACH`, the reviewer chooses
-independently with that selection hidden. The client asks for clarification
-if the choices differ or the reviewer cannot quote the question or context
-to support the choice. If the event and grouping tables have different
-dates, the reviewer must also confirm which date the question refers to.
+stays attached. For one prediction per entity, use its key. Asking for
+one prediction per name can combine different entities with the same name.
+
+When a query selects one of several foreign keys between the same tables
+through `via` or `FOR EACH`, a separate call chooses the relationship
+without seeing the draft or any sampled values. The client asks for
+clarification if the choices differ or the selection lacks support in
+the question or context. The final review sees the validated query,
+including the selected link and the available window information.
+For example, orders placed next week can be grouped by delivery date.
+The order timestamp sets the interval and the delivery link sets the group.
 The model can still make the same mistake twice.
 
 | Status | What to do |
@@ -97,9 +105,9 @@ The model can still make the same mistake twice.
 Only `ready` carries a query. Configuration, input and endpoint errors raise
 `StructuredDataError`. The default limit is five model calls, including review.
 Set `max_steps` from 3 to 10. Screening, drafting and review each take
-one call. Checking an inferred field takes one more, so those questions
-need at least four calls. The remaining calls can be used for follow-up
-lookups and corrections.
+one call. Checking an inferred measure and choosing between parallel
+links each take one additional call when needed. A question requiring
+both uses at least five calls. Allow extra steps for lookups or repairs.
 The SDK never prompts for input. Your application decides how to display a
 clarification and can pass the same `context` and permissions on the next call.
 
@@ -114,8 +122,11 @@ the plan and `value_columns`. Each lookup reads one column from a frame or a
 requests. The model cannot supply SQL. A scan works when preview is unavailable.
 The client checks equality again locally when a source returns extra rows.
 
-A preview inspects up to 256 rows. A targeted search for one spelling can
-inspect up to 4,096 rows. Both have a 256 KiB sample budget and respect
+A preview inspects up to 256 rows. If a planned text filter cites a single
+word or a quoted phrase missing from the preview, the SDK can try one
+exact search on the same column before drafting. It can send that phrase
+to the Source. An exact search inspects up to 4,096 rows returned by the
+Source. A provider may scan more data internally. Both have a 256 KiB sample budget and respect
 smaller Source limits. A search can still miss a value. The endpoint sees
 up to 20 distinct values of at most 100 characters each and their sample
 counts. It gets no raw rows.
