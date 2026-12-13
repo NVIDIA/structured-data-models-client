@@ -5,10 +5,12 @@
 """Exercise the public agent against real sources and the native validator."""
 
 import json
+from contextlib import contextmanager
 
 import pandas as pd
 import pytest
-from generated_sources import opened
+from customer_journeys import SOURCES, PartialPartnerSource
+from generated_sources import PartnerLikeSource, arrow, opened
 from shop_on_three_sources import ANCHOR, KEYS, LINKS, tables
 
 from sdm_client import KumoRelational, Schema, SDMClient, StructuredDataError
@@ -38,9 +40,25 @@ def chat(requests_mock, monkeypatch):
     return requests_mock
 
 
-@pytest.mark.parametrize(
-    'source', ['frames', 'duckdb', 'sqlite', 'custom', 'partner']
-)
+@contextmanager
+def described(source, data, tmp_path):
+    if source == 'partial':
+        db = PartialPartnerSource(
+            {name: arrow(frame) for name, frame in data.items()}
+        )
+        schema = Schema.from_source(db, **OPTIONS)
+        db.asked.clear()
+        yield schema
+        return
+    with opened(source, data, tmp_path) as db:
+        yield (
+            Schema.from_data(data, **OPTIONS)
+            if db is None
+            else Schema.from_source(db, **OPTIONS)
+        )
+
+
+@pytest.mark.parametrize('source', SOURCES)
 def test_lookup_repair_and_materialize(chat, source, tmp_path):
     data = tables()
     data['orders']['item'] = ['abc'[i % 3] for i in range(len(data['orders']))]
@@ -68,12 +86,7 @@ def test_lookup_repair_and_materialize(chat, source, tmp_path):
         return response(ANSWER)
 
     chat.post(ENDPOINT, json=reply)
-    with opened(source, data, tmp_path) as db:
-        schema = (
-            Schema.from_data(data, **OPTIONS)
-            if db is None
-            else Schema.from_source(db, **OPTIONS)
-        )
+    with described(source, data, tmp_path) as schema:
         result = SDMClient.text2pql(
             QUESTION, schema, value_columns=['orders.item']
         )
@@ -81,6 +94,8 @@ def test_lookup_repair_and_materialize(chat, source, tmp_path):
         assert result.lookups == ('orders.item',)
         assert result.validation_errors == 1 and result.calls == 4
         assert result.tokens == 160 and 0 < result.rows_read <= 256
+        if source == 'partial':
+            assert schema.source.asked == ['preview']
         request = result.query.materialize(
             model=KumoRelational(), indices=[1, 2], anchor_time=ANCHOR
         )
@@ -208,19 +223,12 @@ def test_limits_are_checked_before_the_model_or_source_is_called(chat):
     assert not chat.called
 
 
-@pytest.mark.parametrize(
-    'source', ['frames', 'duckdb', 'sqlite', 'custom', 'partner']
-)
+@pytest.mark.parametrize('source', SOURCES)
 def test_lookup_rechecks_superset_and_keeps_column_boundaries(source, tmp_path):
     from sdm_client.text2pql import explore
 
     data = tables()
-    with opened(source, data, tmp_path) as db:
-        schema = (
-            Schema.from_data(data, **OPTIONS)
-            if db is None
-            else Schema.from_source(db, **OPTIONS)
-        )
+    with described(source, data, tmp_path) as schema:
         sample = explore(schema, 'users', 'segment', equals='b')
         assert sample['values'] == ['b'] and sample['counts'] == [10]
         assert (
@@ -257,8 +265,6 @@ def test_uses_observed_value_on_the_correct_column(chat):
 
 
 def test_untrusted_value_cannot_expand_the_projection_or_repeat_a_read(chat):
-    from generated_sources import PartnerLikeSource, arrow
-
     class CountScans(PartnerLikeSource):
         scans = 0
 
@@ -377,8 +383,6 @@ def test_review_cannot_replace_query_without_validation(chat):
 
 def test_scan_respects_provider_budget_and_filter_types():
     from dataclasses import replace
-
-    from generated_sources import PartnerLikeSource, arrow
 
     from sdm_client.provider import Fallback, Scan
     from sdm_client.text2pql import explore
