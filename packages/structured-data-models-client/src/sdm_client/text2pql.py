@@ -101,7 +101,11 @@ Do not check syntax, connectivity, inference types or feasibility again.
   State the mismatch in one sentence. Never supply a replacement query.
 
 Read the following fields together:
-- FOR EACH names the output groups. COUNT(x.*) counts rows of x.
+- FOR EACH produces one answer per distinct value of the named column.
+  Any column can be the group, even a non-key on the event table itself.
+  No separate table is needed. A composite entity uses table.(key1,key2).
+  COUNT(x.*) counts rows of x. Numeric aggregates are valid even if the
+  column has a categorical semantic type.
   A WHERE within an aggregate filters events. A trailing WHERE restricts
   training examples. Quoted values are confirmed by observed_values.
 - selected_links gives the actual joins. Each key chooses one relationship.
