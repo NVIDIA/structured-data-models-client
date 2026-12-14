@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterable
 from typing import Any
 
 import pandas as pd
@@ -23,10 +24,24 @@ from sdm_client.provider import (
     Value,
 )
 from sdm_client.schema import Schema, SourceTable, Table
+from sdm_client.wire.dtypes import _arrow_holds_only_scalars, is_container
 
 _PREVIEW = 256
 _SEARCH = 4096
 _BYTES = 256 * 1024
+
+
+def _extend(rows: list[Any], values: Iterable[Any], budget: int) -> int:
+    """Check decoded text incrementally. Encoded buffers can be far smaller."""
+    for value in values:
+        if is_container(value):
+            raise ValueError('Expected scalar values.')
+        if isinstance(value, str):
+            budget -= len(value.encode())
+            if budget < 0:
+                raise ValueError('Preview too large.')
+        rows.append(value)
+    return budget
 
 
 def _read(
@@ -46,6 +61,7 @@ def _read(
     if caps.fallback:
         limit = min(limit, caps.fallback.max_rows)
         budget = min(budget, caps.fallback.max_bytes)
+    text_budget = budget
     # Preserve catalog names, projections and row restrictions from discovery.
     relation = facts.relation
     if relation['source'][-1] != table.source_name:
@@ -73,12 +89,21 @@ def _read(
     with _reader(source.answer(request, None)) as reader:
         if reader.schema.names != [column]:
             raise ValueError('Mismatched column.')
+        if not _arrow_holds_only_scalars(reader.schema.field(0).type):
+            raise ValueError('Expected scalar values.')
         for batch in reader:
+            # A custom reader can yield batches that differ from its schema.
+            if batch.schema != reader.schema:
+                raise ValueError('Mismatched column.')
             batch = batch.slice(0, limit - len(values))
             budget -= batch.nbytes
             if budget < 0:
                 raise ValueError('Preview too large.')
-            values.extend(batch.column(0).to_pylist())
+            text_budget = _extend(
+                values,
+                (scalar.as_py() for scalar in batch.column(0)),
+                text_budget,
+            )
             if len(values) >= limit:
                 break
     return values
@@ -97,7 +122,8 @@ def explore(
             sample = selected.data[column].iloc[:limit]
             if sample.memory_usage(index=False, deep=True) > _BYTES:
                 raise ValueError('Preview too large.')
-            rows = sample.tolist()
+            rows: list[Any] = []
+            _extend(rows, sample, _BYTES)
         else:
             rows = _read(schema, selected, column, equals)
         # A provider can return a superset even when it accepts the predicate.
