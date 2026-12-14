@@ -774,7 +774,11 @@ class PredictiveQuery:
         return carrier
 
     def _resolve(
-        self, profile: str, *, route_composite: bool = False
+        self,
+        profile: str,
+        *,
+        route_composite: bool = False,
+        include_data_hints: bool = True,
     ) -> CoreQuery:
         """Validate and resolve the query with the shared Rust implementation."""
         from sdm_client._rust import errors, s0
@@ -805,7 +809,9 @@ class PredictiveQuery:
                 accepted, messages, held, resolved, remedy, reason = alternative
         errors.warn_held(held)
         if not accepted:
-            raise self._refusal(messages, profile, remedy, reason)
+            raise self._refusal(
+                messages, profile, remedy, reason, include_data_hints=include_data_hints
+            )
         return CoreQuery(
             text=str(
                 (None if resolved is None else resolved.text) or self.text
@@ -823,6 +829,8 @@ class PredictiveQuery:
         profile: str,
         remedy: str,
         reason: str | None = None,
+        *,
+        include_data_hints: bool,
     ) -> StructuredDataError:
         r"""The refusal of a query the language does not accept.
 
@@ -837,11 +845,15 @@ class PredictiveQuery:
             )
             or 'the query did not resolve'
         )
+        hint = (
+            self._why_the_target_is_text(reasons, profile)
+            if include_data_hints
+            else ''
+        )
         refused = StructuredDataError(
             f'{self.text!r} is not a query {PROFILE_MODELS[profile]} '
             f'can answer: {_without_a_remedy_this_caller_cannot_run(reasons)}'
-            f'{self._why_the_target_is_text(reasons, profile)}'
-            f'{remedy}',
+            f'{hint}{remedy}',
             code='INVALID_REQUEST',
             reason=reason,
         )
