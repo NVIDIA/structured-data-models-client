@@ -718,6 +718,7 @@ def test_inspect_uses_real_validator_for_parallel_links(chat):
         {'Sales.OrderDateKey': 'calendar'},
         {'Sales.ShipDateKey': 'shipped'},
         {'Sales.ShipDateKey': 'Dates.DateKey'},
+        {'Sales.ShipDateKey': 'Total amount'},
         {'Sales.ShipDateKey': 'Total amount per Dates.DateKey'},
         {'Sales.OrderDateKey': 'calendar', 'Sales.ShipDateKey': 'day'},
     ],
@@ -757,6 +758,42 @@ def test_parallel_link_must_be_independently_supported(chat, evidence):
         'Sales.OrderDateKey' in result.message
         and 'Sales.ShipDateKey' in result.message
     )
+
+
+def test_indirect_route_does_not_make_the_shared_entity_a_role(chat):
+    from test_path_choice import DATE_KEYS, DATE_LINKS, dated_orders
+
+    from sdm_client import Relationship
+
+    data = dated_orders()
+    data['orders']['amount'] = data['orders'].order_id * 1.5
+    data['customers']['joined'] = data['customers'].customer_id
+    schema = Schema.from_data(
+        data,
+        primary_keys=DATE_KEYS,
+        time_columns={'orders': 'ts'},
+        relationships=[
+            *DATE_LINKS,
+            Relationship('customers', 'joined', 'dates', 'date_id'),
+        ],
+    )
+    script(
+        chat,
+        dict(PLAN, group_by=['dates.date_id'], filters={}),
+        dict(
+            ANSWER,
+            pql='PREDICT SUM(orders.amount, 0, 30, days) FOR EACH dates.date_id',
+            via=['orders.order_date_id'],
+        ),
+        dict(roles={'orders.order_date_id': 'for each date'}),
+        dict(action='accept', evidence='next 30 days'),
+    )
+    result = SDMClient.text2pql(
+        'Total amount for each date for orders in the next 30 days.',
+        schema,
+    )
+    assert result.status == 'clarify' and result.query is None
+    assert 'orders.ship_date_id' in result.message
 
 
 def test_context_supports_a_metric_but_never_grants_reads(chat):

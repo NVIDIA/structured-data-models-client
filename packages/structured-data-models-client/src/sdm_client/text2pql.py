@@ -243,7 +243,7 @@ _PERIOD = re.compile(
 
 
 def _names_group(text: str, names: Iterable[str]) -> bool:
-    """A shared entity name alone identifies neither a role nor a cadence."""
+    """A grouping label alone does not specify a cadence."""
     label = re.sub(r'^(?:per|by|for each|each)\s+', '', text.casefold()).rstrip(
         's'
     )
@@ -450,26 +450,27 @@ def _tables(schema: Schema) -> list[dict[str, Any]]:
     return list(groups.values())
 
 
+def _terms(text: str) -> set[str]:
+    split = re.sub(r'([a-z])([A-Z])', r'\1 \2', text)
+    return {
+        w.rstrip('s')
+        for w in re.findall(r'[^\W_]+', split.casefold())
+        if len(w) > 1
+    }
+
+
 def _focus_tables(task: dict[str, Any]) -> None:
     """Keep a searchable index of every field when screening large schemas."""
     tables = task['tables']
     if len(tables) <= 8:
         return
 
-    def terms(text: str) -> set[str]:
-        split = re.sub(r'([a-z])([A-Z])', r'\1 \2', text)
-        return {
-            w.rstrip('s')
-            for w in re.findall(r'[^\W_]+', split.casefold())
-            if len(w) > 1
-        }
-
-    words = terms(task['question'] + ' ' + task.get('context', ''))
+    words = _terms(task['question'] + ' ' + task.get('context', ''))
 
     def score(table: dict[str, Any]) -> tuple[int, int]:
         return (
-            len(words & terms(' '.join(table['names']))),
-            len(words & terms(' '.join(table['columns']))),
+            len(words & _terms(' '.join(table['names']))),
+            len(words & _terms(' '.join(table['columns']))),
         )
 
     tables.sort(key=score, reverse=True)
@@ -963,21 +964,28 @@ def _check_roles(
     roles_to_check: dict[str, list[str]],
     roles: dict[str, str],
     targets: dict[str, str],
+    plan: _Plan,
     context: str | None = None,
-    groups: Sequence[str] = (),
 ) -> str | None:
     """Require the reviewer to pick the same role and cite the question."""
     for name, choices in roles_to_check.items():
         quote = roles.get(name, '').strip().strip('"')
-        entities = {targets[key].partition('.')[0] for key in choices}
+        groups = [g for g in plan.group_by if g not in choices]
+        # A third route through another table does not distinguish two
+        # direct links to the same entity.
+        parent = targets[name].partition('.')[0]
+        common = _terms(' '.join([plan.target, *groups]))
+        common.update(
+            {'the', 'total', 'sum', 'count', 'for', 'each', 'per', 'by'}
+        )
+        if sum(targets[k].partition('.')[0] == parent for k in choices) > 1:
+            common.update(_terms(parent))
         if (
-            not quote
-            or (len(entities) == 1 and _names_group(quote, entities))
+            not _terms(_PERIOD.sub('', quote)).difference(common)
             or any(
                 quote.casefold() in group.casefold()
                 or group.casefold() in quote.casefold()
                 for group in groups
-                if group not in choices
             )
             or (
                 not _cites(question.casefold(), quote.casefold())
@@ -1361,7 +1369,7 @@ class _Run:
         self,
         task: dict[str, Any],
         choices: dict[str, list[str]],
-        groups: Sequence[str],
+        plan: _Plan,
         schema: Schema,
         timestamps: set[str],
         times: tuple[str, ...],
@@ -1396,8 +1404,8 @@ class _Run:
             choices,
             selection.roles,
             targets,
+            plan,
             task.get('context'),
-            groups,
         )
         if question:
             return self.finish('clarify', question)
@@ -1472,7 +1480,7 @@ class _Run:
             result = self.confirm_path(
                 task,
                 choices,
-                plan.group_by,
+                plan,
                 candidate.schema,
                 timestamps,
                 times,
