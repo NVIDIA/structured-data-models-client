@@ -1,8 +1,14 @@
 # Turn a question into PQL
 
-`SDMClient.text2pql` drafts a Python `PredictiveQuery` from a question and an
-existing `Schema`. The chat model first screens the request and identifies the
-measure, grouping and filter columns. Each proposed filter must cite
+`SDMClient.text2pql` drafts a Python `PredictiveQuery` from a question and a
+configured `Schema`. Set the keys, relationships and event times before
+calling it. The client checks the schema metadata before contacting the
+model. An empty graph or a key, link or event time that refers to a
+missing column raises `StructuredDataError` with code `INVALID_REQUEST`. This check
+cannot tell whether a valid link represents the intended business rule.
+
+The model screens the request and identifies the measure, grouping
+and filter columns. Each proposed filter must cite
 words in the question. The client checks the plan against the schema
 before reading any values. A separate model call checks an inferred
 measure against the schema and business definitions. It also checks a
@@ -50,7 +56,11 @@ types, keys and relationships**, validation feedback and any values you
 allow below. Limit the schema to permitted history before calling. The
 agent does not apply a time cutoff or decide who may see the data.
 Tables with identical column definitions, keys, timestamps and outgoing
-links share a description in the prompt. All table names are retained.
+links share a description in the prompt. For larger graphs, the first
+step shows types for the table definitions most relevant to the question
+and context. It keeps every table name, column name, key, link and
+configured timestamp. Drafting and review use the full schema, which
+still needs to fit the model’s context window.
 
 The client blocks common direct requests to reveal or override instructions
 before contacting the model. The model screens other requests, including
@@ -109,15 +119,23 @@ query object so a selected relationship (`via`) or time table (`window_on`)
 stays attached. For one prediction per entity, use its key. Asking for
 one prediction per name can combine different entities with the same name.
 
-When several foreign keys connect the same tables, including keys with
-multiple columns, a separate call checks the role selected through `via`
-or a single foreign key in `FOR EACH`. It chooses the relationship
-without seeing the draft or any sampled values. The client asks for
-clarification if the choices differ or the selection lacks support in
-the question or context. The final review sees the validated query,
-including the selected link and the available window information.
+An order can belong to a region through the customer or through the
+store. If the question leaves that choice open, the agent should ask
+which region to use. You can name a relationship in the question or
+describe the role in plain language. The client checks the proposed
+path against the graph. For an inferred choice between links it asks
+the model to identify the role independently of the draft and any
+sampled values. The final review also sees the intermediate links on
+the selected path from child to parent. This check follows up to six
+links and asks for clarification when there are too many paths to compare.
+
+The date that selects records can differ from the date used for grouping.
 For example, orders placed next week can be grouped by delivery date.
-The order timestamp sets the interval and the delivery link sets the group.
+To get one total per customer, ask for “total spending per customer over
+the next seven days”. For a series, ask for “daily spending per customer
+for each of the next seven days”. Give an explicit period in English,
+such as “next week” or “30 days”, in the question or context. The client
+can ask for clarification if it does not recognize the time expression.
 
 A `via` choice can also change the path to a filter on a related table.
 For these filters the agent asks for a revision if the graph accepts the
@@ -144,8 +162,8 @@ Only `ready` carries a query. Configuration, input and endpoint errors raise
 `StructuredDataError`. The default limit is five model calls, including review.
 Set `max_steps` from 3 to 10. Screening, drafting and review each take
 one call. Verifying an inferred measure or a count takes one extra call.
-Choosing between parallel links takes another call. A question requiring
-both uses at least five calls. Allow extra steps for lookups or repairs.
+Checking an inferred relationship can take another call. Allow extra
+steps for lookups or repairs.
 The SDK never prompts for input. Your application decides how to display a
 clarification and can pass the same `context` and permissions on the next call.
 
