@@ -4,12 +4,12 @@
 existing `Schema`. The chat model first screens the request and identifies the
 measure, grouping and filter columns. Each proposed filter must cite
 words in the question. The client checks the plan against the schema
-before reading any values. When the question and context leave
-the measure's column name implicit, a separate model call identifies
-the historical field without seeing the proposed choice. It can ask
-which measure or unit you meant. This check skips row counts. The client then validates the draft against the
-graph and compares it to that plan. A fresh conversation with the same
-model then checks the meaning against the original question. You decide whether
+before reading any values. A separate model call checks an inferred
+measure against the schema and business definitions. It also checks a
+field name shared by multiple tables unless the question names its
+table. This step skips row counts. The client validates the draft against
+the graph and compares it to the plan. A fresh conversation with the same
+model checks the meaning against the original question. You decide whether
 to run the prediction. You can use this method without a prediction endpoint.
 
 All three stages use three sections of the `sdm-relational` skill
@@ -39,6 +39,10 @@ The client blocks common direct requests to reveal or override instructions
 before contacting the model. The model screens other requests, including
 predictions mixed with unrelated tasks. These checks can miss a request or
 decline a valid one. Enforce access control in your application and Source.
+Restrict the schema and permitted samples to what the person receiving
+the answer may see. Treat model messages as untrusted text. The client
+suppresses direct repeats of sampled values in clarification and refusal
+messages, but a model can still paraphrase data or include it in PQL.
 
 ## Ask a question
 
@@ -93,6 +97,11 @@ the question or context. The final review sees the validated query,
 including the selected link and the available window information.
 For example, orders placed next week can be grouped by delivery date.
 The order timestamp sets the interval and the delivery link sets the group.
+For a general forecast, the table's configured timestamp sets the window.
+If the table has multiple timestamps, the reviewer must identify the
+requested event or the independent link check must confirm it.
+A request that requires a different time column on that table may need
+a schema change. Review the time window, grouping and measure before use.
 The model can still make the same mistake twice.
 
 | Status | What to do |
@@ -105,8 +114,8 @@ The model can still make the same mistake twice.
 Only `ready` carries a query. Configuration, input and endpoint errors raise
 `StructuredDataError`. The default limit is five model calls, including review.
 Set `max_steps` from 3 to 10. Screening, drafting and review each take
-one call. Checking an inferred measure and choosing between parallel
-links each take one additional call when needed. A question requiring
+one call. Checking the measure takes one extra call when needed.
+Choosing between parallel links takes another call. A question requiring
 both uses at least five calls. Allow extra steps for lookups or repairs.
 The SDK never prompts for input. Your application decides how to display a
 clarification and can pass the same `context` and permissions on the next call.
@@ -126,15 +135,19 @@ A preview inspects up to 256 rows. If a planned text filter cites a single
 word or a quoted phrase missing from the preview, the SDK can try one
 exact search on the same column before drafting. It can send that phrase
 to the Source. An exact search inspects up to 4,096 rows returned by the
-Source. A provider may scan more data internally. Both have a 256 KiB sample budget and respect
-smaller Source limits. A search can still miss a value. The endpoint sees
+Source. A provider may scan more data internally. Both have a 256 KiB
+sample budget and respect smaller Source limits. The client also checks
+the decoded text size and rejects nested values and batches that do
+not match the requested column. A search can still miss a value. The endpoint sees
 up to 20 distinct values of at most 100 characters each and their sample
 counts. It gets no raw rows.
 
 The client checks each quoted comparison and each text member of an `IN`
 list against values observed in that specific column. Complex text
-expressions may require a manual query. Review numeric
-thresholds and any filtering assumptions before running the query.
+expressions may require a manual query. The agent supports event filters
+inside the aggregate. It rejects training restrictions or assumptions
+after `FOR EACH`. Review numeric thresholds and filtering assumptions
+before running a query.
 
 Inspect `result.lookups`, `rows_read`, `validation_errors`, `calls` and
 `tokens` to see what happened. Token usage is `None` when unavailable.
