@@ -21,6 +21,17 @@ and time choices, without sampling data or calling a prediction endpoint.
 
 ## Configure the chat model
 
+**Start with GPT-5.2** if your endpoint offers it. In one comparison across
+six models it passed 56 of 61 synthetic trials. It returned no query in
+all 26 cases that required a clarification or refusal. It also stopped on
+four answerable requests. Check your own questions and business definitions
+before relying on any model.
+
+The SDK has no built-in model choice. Use the model ID from your provider.
+The endpoint must accept `response_format={"type": "json_object"}`,
+`temperature=0` and `max_tokens=512`. A model can return valid JSON and
+still choose the wrong measure, filter or time window.
+
 Set `SDM_LLM_ENDPOINT` to the full OpenAI-compatible chat completions URL
 and `SDM_LLM_MODEL` to a model that supports JSON object responses. Use HTTPS
 or run a local server on localhost. If the server requires a bearer token,
