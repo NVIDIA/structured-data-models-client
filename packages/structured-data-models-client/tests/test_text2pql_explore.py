@@ -18,8 +18,8 @@ def test_reader_cannot_switch_columns_mid_sample(monkeypatch, equals):
     data = pa.table({'id': [1, 2], 'item': ['x', 'y']})
     source = PartialPartnerSource({'orders': data})
     schema = Schema.from_source(source, primary_keys={'orders': 'id'})
-    first = pa.record_batch({'item': ['x']})
-    wrong = pa.record_batch({'note': ['private']})
+    first = pa.RecordBatch.from_pydict({'item': ['x']})
+    wrong = pa.RecordBatch.from_pydict({'note': ['private']})
     reader = pa.RecordBatchReader.from_batches(first.schema, [first, wrong])
     monkeypatch.setattr(source, 'answer', lambda request, expected: reader)
     with pytest.raises(StructuredDataError, match='Column preview unavailable'):
