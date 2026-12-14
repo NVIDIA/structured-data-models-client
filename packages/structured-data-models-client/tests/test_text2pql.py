@@ -167,7 +167,10 @@ def test_cannot_silently_drop_a_group_or_repair_forever(chat):
     )
     assert result.status == 'unsupported' and not chat.called
     result = SDMClient.text2pql(
-        'Total amount by item', schema, group_by=['orders.item'], max_steps=3
+        'Total amount by item over the next 30 days',
+        schema,
+        group_by=['orders.item'],
+        max_steps=3,
     )
     assert result.status == 'failed' and result.query is None
     assert result.calls == 3 and result.validation_errors == 2
@@ -377,13 +380,13 @@ def test_valid_syntax_still_needs_an_independent_intent_check(chat):
                 },
                 {
                     'action': 'clarify',
-                    'message': 'Which metric and time period define best?',
+                    'message': 'Which metric defines best?',
                 },
             ]
         ],
     )
     result = SDMClient.text2pql(
-        'Who are our best users by amount?',
+        'Who are our best users by amount in the next 30 days?',
         Schema.from_data(tables(), **OPTIONS),
     )
     assert result.status == 'clarify' and result.query is None
@@ -391,7 +394,7 @@ def test_valid_syntax_still_needs_an_independent_intent_check(chat):
     messages = chat.last_request.json()['messages']
     assert (
         json.loads(messages[-1]['content'])['question']
-        == 'Who are our best users by amount?'
+        == 'Who are our best users by amount in the next 30 days?'
     )
     assert all(m['role'] != 'assistant' for m in messages)
 
@@ -1555,8 +1558,8 @@ def test_implicit_clock_on_an_intermediate_table(chat, linked):
     assert result.status == 'unsupported' and result.query is None
 
 
-@pytest.mark.parametrize('role', [None, 'source'])
-def test_parallel_composite_links_need_an_independent_role(chat, role):
+@pytest.fixture
+def depot_schema():
     import pyarrow as pa
     from composite_backends import DescribingSource, Link, World
 
@@ -1581,9 +1584,48 @@ def test_parallel_composite_links_need_an_independent_role(chat, role):
             for k in ('src', 'dst')
         ],
     )
-    schema = Schema.from_source(
+    return Schema.from_source(
         DescribingSource(world, True), time_columns={'moves': 'at'}
     )
+
+
+def test_missing_part_of_composite_link_fails_before_chat(chat, depot_schema):
+    del depot_schema['moves'].columns['dst_bay']
+    with pytest.raises(StructuredDataError, match='dst_bay') as caught:
+        SDMClient.text2pql('Predict moves per depot next week.', depot_schema)
+    assert caught.value.code == 'INVALID_REQUEST' and not chat.called
+
+
+def test_planner_repairs_a_foreign_key_used_as_a_composite_group(
+    chat, depot_schema
+):
+    plan = dict(PLAN, target='moves.*', aggregate='COUNT', filters={})
+    script(
+        chat,
+        dict(plan, group_by=['moves.dst_site', 'moves.dst_bay']),
+        dict(plan, group_by=['depots.site', 'depots.bay']),
+        dict(requested='moves', available='one per row', field='moves.*'),
+        dict(
+            ANSWER,
+            pql='PREDICT COUNT(moves.*, 0, 7, days) FOR EACH depots.(site, bay)',
+            via=['moves.(dst_site, dst_bay)'],
+        ),
+        dict(roles={'moves.(dst_site, dst_bay)': 'destination'}),
+        dict(action='accept', evidence='next week'),
+    )
+    result = SDMClient.text2pql(
+        'Count moves per destination depot next week.',
+        depot_schema,
+        max_steps=6,
+    )
+    assert result.status == 'ready' and result.validation_errors == 1
+    assert result.query.via == ('moves.(dst_site, dst_bay)',)
+
+
+@pytest.mark.parametrize('role', [None, 'per depot', 'source'])
+def test_parallel_composite_links_need_an_independent_role(
+    chat, depot_schema, role
+):
     source = 'moves.(src_site, src_bay)'
     script(
         chat,
@@ -1605,13 +1647,25 @@ def test_parallel_composite_links_need_an_independent_role(chat, role):
     )
     result = SDMClient.text2pql(
         'Count moves per source depot in the next week.'
-        if role
+        if role == 'source'
         else 'Count moves per depot in the next week.',
-        schema,
+        depot_schema,
     )
-    if role is None:
+    if role != 'source':
         assert result.status == 'clarify' and result.query is None
         return
+    for request in chat.request_history[:3]:
+        metadata = json.loads(request.json()['messages'][1]['content'])
+        moves = next(t for t in metadata['tables'] if 'moves' in t['names'])
+        assert sorted(moves['foreign_keys']) == [
+            ['(dst_site, dst_bay)', 'depots', '(site, bay)'],
+            ['(src_site, src_bay)', 'depots', '(site, bay)'],
+        ]
+    check = json.loads(chat.request_history[3].json()['messages'][1]['content'])
+    assert check['role_targets'] == {
+        'moves.(src_site, src_bay)': 'depots.(site, bay)',
+        'moves.(dst_site, dst_bay)': 'depots.(site, bay)',
+    }
     task = json.loads(chat.last_request.json()['messages'][-1]['content'])
     assert task['selected_links'] == {source: 'depots.(site, bay)'}
     assert task['grouping_roles'] == {source: role}
@@ -1737,3 +1791,346 @@ def test_inferred_metric_needs_a_supported_mapping(chat):
     )
     assert result.status == 'unsupported' and result.query is None
     assert result.calls == 2
+
+
+@pytest.mark.parametrize('missing', ['user_id', 'order_id', 'at'])
+def test_broken_graph_fails_before_contacting_model(chat, missing):
+    schema = Schema.from_data(tables(), **OPTIONS)
+    del schema['orders'].columns[missing]
+    script(chat, dict(action='unsupported', message='Unknown field'))
+    with pytest.raises(StructuredDataError, match=missing) as error:
+        SDMClient.text2pql(QUESTION, schema, value_columns=['orders.item'])
+    assert error.value.code == 'INVALID_REQUEST'
+    assert not chat.called
+
+
+@pytest.mark.parametrize('source', SOURCES)
+def test_confirmed_row_count_keeps_one_total_per_group(chat, source, tmp_path):
+    data = tables()
+    total = 'PREDICT COUNT(orders.*, 0, 7, days) FOR EACH orders.item'
+    script(
+        chat,
+        dict(
+            PLAN,
+            target='orders.order_id',
+            aggregate='COUNT',
+            group_by=['orders.item'],
+            filters={},
+        ),
+        dict(requested='records', available='one per row', field='orders.*'),
+        dict(
+            ANSWER,
+            pql=total.replace('7, days)', '1, days) FORECAST 7 TIMEFRAMES'),
+        ),
+        dict(ANSWER, pql=total),
+        dict(action='accept', evidence='next seven days'),
+    )
+    with described(source, data, tmp_path) as schema:
+        result = SDMClient.text2pql(
+            'Forecast the number of records per item for the next seven days.',
+            schema,
+        )
+        assert result.status == 'ready' and result.validation_errors == 1
+        orders = data['orders']
+        week = orders['at'].between(
+            ANCHOR, ANCHOR + pd.Timedelta(days=7), inclusive='right'
+        )
+        actual = result.query.labels(10, anchor_time=ANCHOR)
+        assert (
+            actual.set_index('ENTITY').TARGET.to_dict()
+            == orders[week].groupby('item').size().to_dict()
+        )
+
+
+@pytest.mark.parametrize(
+    'series',
+    [
+        'daily totals',
+        None,
+        'next 7 days',
+        'per user over the next 7 days',
+        'next seven days',
+    ],
+)
+def test_series_requires_an_explicit_request_for_separate_steps(chat, series):
+    repeat = series == 'daily totals'
+    schema = Schema.from_data(tables(), **OPTIONS)
+    question = 'Forecast total amount per user over the next 7 days.'
+    if repeat:
+        question += ' Give daily totals.'
+    if series == 'next seven days':
+        question = question.replace('7', 'seven')
+    plan = dict(PLAN, filters={})
+    if series:
+        plan['series'] = series
+    pql = 'PREDICT SUM(orders.amount, 0, 1, days) FORECAST 7 TIMEFRAMES FOR EACH users.user_id'
+    script(
+        chat,
+        plan,
+        dict(ANSWER, pql=pql),
+        dict(
+            action='accept',
+            evidence='next seven days'
+            if series == 'next seven days'
+            else 'next 7 days',
+        ),
+    )
+    result = SDMClient.text2pql(question, schema, max_steps=3)
+    assert result.status == ('ready' if repeat else 'failed')
+    assert bool(result.query) == repeat
+
+
+def test_event_in_the_window_is_not_a_grouping_choice(chat):
+    from test_parallel_link_choice import QUERY, dated_sales
+
+    data, options = dated_sales()
+    data['Sales']['DeliveredAt'] = data['Sales']['PurchasedAt'] + pd.Timedelta(
+        days=1
+    )
+    script(
+        chat,
+        SALES_PLAN,
+        dict(ANSWER, pql=QUERY, via=['Sales.OrderDateKey']),
+        dict(
+            roles={'Sales.OrderDateKey': 'orders placed'},
+            interval='orders placed in the next 30 days',
+            clock='Sales.PurchasedAt',
+        ),
+        dict(action='accept', evidence='next 30 days'),
+    )
+    result = SDMClient.text2pql(
+        'For orders placed in the next 30 days, total amount per Dates.DateKey.',
+        Schema.from_data(data, **options),
+    )
+    assert result.status == 'clarify' and result.query is None
+    assert (
+        'Sales.OrderDateKey' in result.message
+        and 'Sales.ShipDateKey' in result.message
+    )
+
+
+@pytest.mark.parametrize('via', [[], ['orders.user_id'], ['orders.date_id']])
+def test_indirect_grouping_needs_a_supported_path(chat, via):
+    from sdm_client import Relationship
+
+    data = tables()
+    data['users']['region'] = data['users'].user_id % 2
+    data['dates']['region'] = data['dates'].date_id % 2
+    data['regions'] = pd.DataFrame({'id': [0, 1]})
+    schema = Schema.from_data(
+        data,
+        primary_keys={**KEYS, 'regions': 'id'},
+        time_columns={'orders': 'at', 'dates': None},
+        relationships=[
+            *LINKS,
+            *(
+                Relationship(t, 'region', 'regions', 'id')
+                for t in ('dates', 'users')
+            ),
+        ],
+    )
+    question = 'Total amount by region in the next 7 days.'
+    if via:
+        question += ' Use the customer region through orders.user_id.'
+    script(
+        chat,
+        dict(PLAN, group_by=['regions.id'], filters={}),
+        dict(
+            ANSWER,
+            pql='PREDICT SUM(orders.amount, 0, 7, days) FOR EACH regions.id',
+            via=via,
+        ),
+        dict(action='accept', evidence='next 7 days'),
+    )
+    result = SDMClient.text2pql(question, schema)
+    if via == ['orders.user_id']:
+        assert result.status == 'ready'
+        orders = data['orders']
+        week = orders['at'].between(
+            ANCHOR, ANCHOR + pd.Timedelta(days=7), inclusive='right'
+        )
+        expected = orders[week].groupby(orders.user_id % 2).amount.sum()
+        assert (
+            result.query.labels(10, anchor_time=ANCHOR)
+            .set_index('ENTITY')
+            .TARGET.to_dict()
+            == expected.to_dict()
+        )
+    else:
+        assert result.status == 'clarify' and result.query is None
+        assert (
+            'orders.user_id' in result.message
+            and 'orders.date_id' in result.message
+        )
+
+
+def test_screen_keeps_all_field_names_and_restores_details_after_planning(chat):
+    data = tables()
+    for i in range(18):
+        data[f'log_{i}'] = pd.DataFrame(
+            {f'cost_{i}_{n}': [n, n + 1] for n in range(20)}
+        )
+    schema = Schema.from_data(data, **OPTIONS)
+    script(
+        chat,
+        dict(PLAN, filters={}),
+        dict(
+            ANSWER,
+            pql='PREDICT SUM(orders.amount, 0, 7, days) FOR EACH users.user_id',
+        ),
+        dict(action='accept', evidence='next 7 days'),
+    )
+    result = SDMClient.text2pql(
+        'Forecast total amount of orders per user in the next 7 days.', schema
+    )
+    assert result.status == 'ready'
+
+    def metadata(i):
+        task = json.loads(
+            chat.request_history[i].json()['messages'][1]['content']
+        )
+        return {n: t for t in task['tables'] for n in t['names']}
+
+    screen, review = metadata(0), metadata(-1)
+    for name, table in schema.tables.items():
+        assert set(screen[name]['columns']) == set(table.columns)
+        assert screen[name]['foreign_keys'] == review[name]['foreign_keys']
+    assert screen['orders']['columns'] == review['orders']['columns']
+    assert len(json.dumps(screen)) < len(json.dumps(review)) * 0.8
+
+
+def test_empty_schema_and_broken_linked_clock_cannot_reach_chat(chat):
+    from shop_on_three_sources import ITEM_LINKS, with_items
+
+    schema = Schema.from_data(
+        with_items(),
+        primary_keys=KEYS,
+        relationships=ITEM_LINKS,
+        time_columns={'orders': None, 'items': 'order_id.at'},
+    )
+    del schema['orders'].columns['at']
+    script(chat, dict(action='unsupported', message='Unknown field'))
+    for invalid in (schema, Schema({})):
+        with pytest.raises(StructuredDataError) as caught:
+            SDMClient.text2pql(QUESTION, invalid)
+        assert caught.value.code == 'INVALID_REQUEST'
+    assert not chat.called
+
+
+def test_implicit_clock_can_be_beyond_unrelated_timed_tables(chat):
+    from shop_on_three_sources import ITEM_LINKS, with_items
+
+    data = with_items()
+    del data['items']['at']
+    logs = {f'log_{n}': data['orders'].copy() for n in range(18)}
+    schema = Schema.from_data(
+        {**logs, **data},
+        primary_keys=KEYS,
+        relationships=ITEM_LINKS,
+        time_columns={**dict.fromkeys(logs, 'at'), 'orders': 'at'},
+    )
+    script(
+        chat,
+        dict(PLAN, target='items.price', filters={}),
+        dict(
+            ANSWER,
+            pql='PREDICT SUM(items.price, 0, 7, days) FOR EACH users.user_id',
+        ),
+        dict(action='accept', evidence='next week'),
+    )
+    result = SDMClient.text2pql('Total price per user next week.', schema)
+    assert result.status == 'ready'
+    review = json.loads(chat.last_request.json()['messages'][1]['content'])
+    assert review['window_column'] == 'orders.at'
+    assert review['grouping_path'] == {
+        'items.order_id': 'orders.order_id',
+        'orders.user_id': 'users.user_id',
+    }
+
+
+@pytest.mark.parametrize(
+    'quote',
+    [
+        'number of records per item',
+        'per day',
+        'daily',
+        'every 7 days',
+        'tomorrow',
+    ],
+)
+def test_a_group_or_frequency_cannot_justify_a_default_window(chat, quote):
+    script(
+        chat,
+        dict(
+            PLAN,
+            target='orders.*',
+            aggregate='COUNT',
+            group_by=['orders.item'],
+            filters={},
+        ),
+        dict(requested='records', available='one per row', field='orders.*'),
+        dict(
+            ANSWER,
+            pql='PREDICT COUNT(orders.*, 0, 1, days) FOR EACH orders.item',
+        ),
+        dict(action='accept', evidence=quote),
+    )
+    suffix = '' if quote.startswith('number') else ' ' + quote
+    result = SDMClient.text2pql(
+        f'Predict the number of records per item{suffix}.',
+        Schema.from_data(tables(), **OPTIONS),
+    )
+    assert result.status == ('ready' if quote == 'tomorrow' else 'clarify')
+    assert bool(result.query) == (quote == 'tomorrow')
+    if quote != 'tomorrow':
+        assert result.calls == 1 and not result.lookups
+
+
+def test_filter_can_choose_a_link_separate_from_the_group(chat):
+    from test_path_choice import ANCHOR as start
+    from test_path_choice import DATE_KEYS, DATE_LINKS, dated_orders, in_window
+
+    data = dated_orders()
+    schema = Schema.from_data(
+        data,
+        primary_keys=DATE_KEYS,
+        relationships=DATE_LINKS,
+        time_columns={'orders': 'ts'},
+    )
+    script(
+        chat,
+        dict(
+            PLAN,
+            target='orders.*',
+            aggregate='COUNT',
+            group_by=['customers.customer_id'],
+            filters={'dates.weekend': 'weekend'},
+        ),
+        dict(requested='orders', available='one per row', field='orders.*'),
+        dict(
+            ANSWER,
+            pql='PREDICT COUNT(orders.* WHERE dates.weekend = 1, 0, 30, days) FOR EACH customers.customer_id',
+            via=['orders.ship_date_id'],
+        ),
+        dict(action='accept', evidence='next 30 days'),
+    )
+    result = SDMClient.text2pql(
+        'Count orders placed in the next 30 days per customer with a weekend ship date. Use orders.ship_date_id.',
+        schema,
+        context='dates.weekend is 1 on Saturdays and Sundays.',
+    )
+    assert result.status == 'ready'
+    orders = in_window(data['orders'], 'ts')
+    weekends = data['dates'].query('weekend == 1').date_id
+    expected = (
+        orders[orders.ship_date_id.isin(weekends)].groupby('customer_id').size()
+    )
+    actual = (
+        result.query.labels(100, anchor_time=start).set_index('ENTITY').TARGET
+    )
+    assert (
+        actual.to_dict()
+        == expected.reindex(
+            data['customers'].customer_id, fill_value=0
+        ).to_dict()
+    )
