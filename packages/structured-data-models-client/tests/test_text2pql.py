@@ -1878,6 +1878,16 @@ def test_series_requires_an_explicit_request_for_separate_steps(chat, series):
     result = SDMClient.text2pql(question, schema, max_steps=3)
     assert result.status == ('ready' if repeat else 'failed')
     assert bool(result.query) == repeat
+    if repeat:
+        review = json.loads(chat.last_request.json()['messages'][1]['content'])
+        assert review['output'] == {
+            'one_per_entity': 'users',
+            'per_timeframe': True,
+        }
+        request = result.query.materialize(
+            model=KumoRelational(), indices=[1, 2], anchor_time=ANCHOR
+        )
+        assert len(request.payloads) == 7
 
 
 def test_event_in_the_window_is_not_a_grouping_choice(chat):
