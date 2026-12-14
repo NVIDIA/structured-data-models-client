@@ -254,6 +254,47 @@ Omit `--shard` to run every question on every selected source. The
 independent development suite remains the default. To test a new skill
 revision after tuning on these cases, reserve fresh questions and graphs.
 
+### Compare chat models
+
+Use `compare_text2pql.py` to give each model the same 61 trials. These cover
+24 standard questions, 14 guardrail and business context cases, three repairs
+and one question from each of the 20 generated domains. Each trial uses the
+same source for every model. The sources rotate across DataFrames, DuckDB,
+a scan-only Source and a custom Source that returns shuffled batches and
+extra rows.
+
+Configure the chat endpoint and credentials as above. Set `OTHER_MODEL` to
+a second model ID on the same endpoint. Only `--models` and `--journey` make
+billable calls. Save results outside the checkout.
+
+```bash
+python scripts/benchmarks/compare_text2pql.py --check
+python scripts/benchmarks/compare_text2pql.py --models "$SDM_LLM_MODEL" "$OTHER_MODEL" > /tmp/models.jsonl
+python scripts/benchmarks/compare_text2pql.py --summarize /tmp/models.jsonl
+```
+
+Check `unexpected_query` first. It counts cases where the model returned
+PQL instead of asking for clarification or declining the request. A
+`missed_answer` means it stopped on an answerable question. A `review` means
+the historical comparison passed but a lookup was missing or the PQL
+differed from the reference. Equivalent expressions can need review.
+The summary rejects missing or duplicate trials and changed questions or
+references. Keep repeat runs in separate files and summarize them separately.
+
+For a separate two-turn test, set `SDM_RELATIONAL_URL` to a prediction
+endpoint approved for synthetic data. The script asks a question without
+a time window and supplies it in the next turn. It runs with and without
+a business definition on DuckDB and both custom Sources. Only a query that
+passes the lookup, PQL and historical checks reaches the prediction endpoint.
+
+```bash
+python scripts/benchmarks/compare_text2pql.py --journey "$SDM_LLM_MODEL" > /tmp/journey.jsonl
+```
+
+Each of the six results records the last stage reached. A pass requires
+finite predictions for the requested IDs in order. These checks cannot
+establish forecast accuracy or decide what a customer means by a business term.
+
 ### Updating the packaged skill
 
 The package takes “Translating a question” from `skills/sdm-relational/SKILL.md`

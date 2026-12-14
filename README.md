@@ -118,7 +118,11 @@ version of one is only tested against the same version of the others:
 
 The import name is not the package name, and is not derived from it.
 
-Write PQL with `sdm_client.PredictiveQuery`; parsing and validation run in the Rust core.
+Write PQL with `sdm_client.PredictiveQuery` or
+[draft it from a question](docs/reference/text2pql.md) with `SDMClient.text2pql`.
+We recommend starting with GPT-5.2 for drafting. You can
+[compare chat models](scripts/benchmarks/README.md#compare-chat-models)
+before choosing one for your data. The Rust core parses and validates PQL.
 
 Release history is in [`CHANGELOG.md`](CHANGELOG.md), and what a version bump
 means is in [stability](docs/reference/stability.md).
