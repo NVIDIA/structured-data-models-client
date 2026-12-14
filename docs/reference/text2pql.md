@@ -21,8 +21,9 @@ The client validates the draft against the graph and compares it to the plan.
 A fresh conversation with the same model checks the meaning against the
 original question. The reviewer must quote the forecast period or the
 words asking for a static prediction.
-The SDK checks that the quote appears in the input. You decide whether
-to run the prediction. You can draft PQL without a prediction endpoint.
+The SDK checks the quoted period against the query window and, for a
+series, the step size and number of steps. You decide whether to run the
+prediction. You can draft PQL without a prediction endpoint.
 
 All three stages use three sections of the `sdm-relational` skill
 that ship with the Python wheel. They use “Translating a question”,
@@ -88,13 +89,11 @@ schema = Schema.from_data(
     primary_keys={"sales": "id"},
     time_columns={"sales": "day"},
 )
-result = SDMClient.text2pql(
-    "How many online sales will each store have over the next 7 days?",
-    schema,
-    context="Our online channel is called Web.",
-    value_columns=["sales.channel"],
-    group_by=["sales.store"],
-)
+# Configure preview permissions once, after building the graph.
+schema = schema.with_text2pql_values(["sales.channel"])
+
+question = "How many Web sales will each store have over the next 7 days?"
+result = SDMClient.text2pql(question, schema)
 if result.query is not None:
     print(result.query.text, result.query.via, result.query.window_on)
 else:
@@ -105,16 +104,16 @@ Use `context` for a short explanation of business terms, units or rules
 that the schema and data cannot establish. It is optional and grants no
 access to values. For a business-specific mapping, the measure check
 asks the model to quote a definition from the question or context.
-Review that mapping because a model can mistake a business term for
-an ordinary synonym. Here the client can verify that `Web` appears in
+For example, pass `context="Our online channel is called Web."` if the user
+asks about online sales. The client can verify that `Web` appears in
 `sales.channel`. A matching query is
 
 ```text
 PREDICT COUNT(sales.* WHERE sales.channel = 'Web', 0, 7, days) FOR EACH sales.store
 ```
 
-Pass `group_by` when the required output columns are known, for example
-from a chart. The client checks the columns in order. Keep the returned
+The agent infers the grouping. If a chart requires specific output columns,
+pass them in `group_by`. The client checks the columns in order. Keep the returned
 query object so a selected relationship (`via`) or time table (`window_on`)
 stays attached. For one prediction per entity, use its key. Asking for
 one prediction per name can combine different entities with the same name.
@@ -134,8 +133,11 @@ For example, orders placed next week can be grouped by delivery date.
 To get one total per customer, ask for “total spending per customer over
 the next seven days”. For a series, ask for “daily spending per customer
 for each of the next seven days”. Give an explicit period in English,
-such as “next week” or “30 days”, in the question or context. The client
-can ask for clarification if it does not recognize the time expression.
+such as “next week” or “30 days”, in the question or a business definition
+in context. The client checks common relative periods starting at prediction
+time. A calendar month and 30 days can end on different dates. For a
+shifted window, a business calendar or an expression the client cannot
+verify, write the PQL directly.
 
 A `via` choice can also change the path to a filter on a related table.
 For these filters the agent asks for a revision if the graph accepts the
@@ -154,7 +156,7 @@ The model can still make the same mistake twice.
 | Status | What to do |
 | --- | --- |
 | `ready` | Review the measure, time window, filters and grouping before using `result.query`. A valid query can still misunderstand the question. |
-| `clarify` | Show `result.message` to the user. Call again with the original question and their answer together. Calls are stateless. |
+| `clarify` | Show `result.message` to the user. Resubmit the question, the clarification and the reply together. |
 | `unsupported` | Check the available columns and PQL features. If a business term maps to an existing field, explain that mapping in `context`. |
 | `failed` | Planning, validation or review could not finish within the call limit. Inspect the question and available data. |
 
@@ -164,8 +166,29 @@ Set `max_steps` from 3 to 10. Screening, drafting and review each take
 one call. Verifying an inferred measure or a count takes one extra call.
 Checking an inferred relationship can take another call. Allow extra
 steps for lookups or repairs.
-The SDK never prompts for input. Your application decides how to display a
-clarification and can pass the same `context` and permissions on the next call.
+
+Calls are stateless. Your application collects the answer and handles
+the next result the same way as the first. This example shows how to
+resubmit a question after the user supplies a missing time period.
+
+```python
+if result.status == "clarify":
+    answer = "Next seven days"
+    result = SDMClient.text2pql(
+        f"{question}\n{result.message}\n{answer}", schema
+    )
+```
+
+Pass the same `context` again if you supplied it. A `failed` result
+means the client could not verify a query. It carries no partial query.
+
+Temporary connection errors, timeouts and HTTP 408, 429, 500, 502, 503
+and 504 get one automatic retry of the affected model call. If
+`Retry-After` requests more than five seconds, the SDK leaves the retry
+to your application. Authentication errors and redirects stop immediately.
+A retry can incur a second charge if the service processed the first request.
+`calls` counts completed model replies, including review. Retries do not
+restart planning, repeat data lookups or consume a separate reasoning step.
 
 ## Use this in your own agent
 
@@ -185,11 +208,19 @@ against the same schema you will use for prediction.
 
 ## How the lookup works
 
-By default the agent cannot preview values. Allow only safe columns with
-`value_columns`. The client previews up to four allowed filter columns
-from the plan before drafting, without a separate model call per preview.
-Any further lookups are restricted to those columns that appear in both
-the plan and `value_columns`. Each lookup reads one column from a frame or a
+By default the model receives schema metadata and no column samples.
+An application can call `schema.with_text2pql_values(["sales.channel"])`
+to return a separate schema with a list of columns approved for sampling.
+Use the returned schema for subsequent calls. The original stays unchanged.
+Each call replaces the list. Pass `[]` to disable sampling on the new copy.
+If you used the earlier draft, move the `value_columns` argument here.
+
+Keep this configuration in trusted application code. It controls samples sent
+to the model. Access to query fields and rows still depends on your
+application and Source. The agent selects relevant columns from the
+question and previews up to four approved filter columns before drafting.
+Further lookups must be both planned and approved.
+Each lookup reads one column from a frame or a
 [Source](data-providers.md). SQL connectors and custom Sources use typed
 requests. The model cannot supply SQL. A scan works when preview is unavailable.
 The client checks equality again locally when a source returns extra rows.
@@ -212,11 +243,12 @@ up to 20 distinct values of at most 100 characters each and their sample
 counts. It gets no raw rows.
 
 The client checks each quoted comparison and each text member of an `IN`
-list against values observed in that specific column. A filter citing an
-observed value in quotation marks must preserve its exact spelling unless
-the context mentions the term. Complex text expressions may require a
-manual query. The agent supports event filters
-inside the aggregate. It rejects training restrictions or assumptions
+list against values observed in that specific column. A filter citing a
+quoted value must preserve its exact spelling unless the context defines
+it. A unique match ignoring case must use the spelling stored in the data.
+When the plan names a numeric threshold, the query must use it on the same
+column. Complex text expressions may require a manual query. The agent
+supports event filters inside the aggregate. It rejects training restrictions or assumptions
 after `FOR EACH`. Review numeric thresholds and filtering assumptions
 before running a query.
 

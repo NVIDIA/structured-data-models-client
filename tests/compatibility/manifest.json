@@ -6537,6 +6537,7 @@
       "apis": {
         "python": [
           "SDMClient.text2pql",
+          "Schema.with_text2pql_values",
           "Text2PQLResult"
         ],
         "java": []
@@ -6552,7 +6553,8 @@
       "ownership": {
         "paths": [
           "packages/structured-data-models-client/src/sdm_client/text2pql.py",
-          "packages/structured-data-models-client/src/sdm_client/_explore.py"
+          "packages/structured-data-models-client/src/sdm_client/_explore.py",
+          "packages/structured-data-models-client/src/sdm_client/schema.py"
         ],
         "operations": [
           "validate_query"
@@ -10800,6 +10802,10 @@
           {
             "test": "packages/structured-data-models-client/tests/test_text2pql.py::test_context_supports_a_metric_but_never_grants_reads",
             "behavior": "Business context reaches screening, drafting and review without expanding the set of readable columns."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_text2pql.py::test_reviewer_cannot_accept_a_different_forecast",
+            "behavior": "Even an accepted draft cannot return a query for the wrong window or frequency."
           }
         ]
       },
@@ -10809,6 +10815,15 @@
           {
             "test": "packages/structured-data-models-client/tests/test_text2pql.py::test_no_read_or_literal_guess_outside_allowlist",
             "behavior": "A clarification contains a question, no query and zero data reads when no values are authorized."
+          }
+        ]
+      },
+      "sdm_client.Schema.with_text2pql_values": {
+        "capability": "text2pql",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_text2pql.py::test_value_permissions_are_isolated_and_rechecked",
+            "behavior": "A schema copy limits previews to configured columns. The original stays private and stale permissions fail before chat."
           }
         ]
       }
@@ -15971,7 +15986,7 @@
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "public_api_snapshot_sha256",
-      "reason": "Record the text2pql method with optional context and its result type."
+      "reason": "Record the draft Text2PQL API with schema-level preview permissions, an optional grouping override and stateless results."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
@@ -15982,6 +15997,11 @@
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_inventory/python/sdm_client.Text2PQLResult",
       "reason": "A clarification contains a question, no query and zero data reads when no values are authorized."
+    },
+    {
+      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "record": "api_inventory/python/sdm_client.Schema.with_text2pql_values",
+      "reason": "A schema copy limits previews to configured columns. The original stays private and stale permissions fail before chat."
     }
   ],
   "capabilities": [

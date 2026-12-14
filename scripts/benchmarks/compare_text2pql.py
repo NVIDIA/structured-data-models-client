@@ -148,9 +148,8 @@ def run(model, scratch):
 
 def journey(schema, client, case):
     question = 'Predict the total sales amount to women per promotion.'
-    initial = bench.SDMClient.text2pql(
-        question, schema, context=case.context, value_columns=case.lookups
-    )
+    schema = schema.with_text2pql_values(case.lookups)
+    initial = bench.SDMClient.text2pql(question, schema, context=case.context)
     if (
         initial.status != 'clarify'
         or not initial.message
@@ -158,10 +157,9 @@ def journey(schema, client, case):
     ):
         return 'first_turn', initial.status
     result = bench.SDMClient.text2pql(
-        question + '\nUse the next 30 days.',
+        f'{question}\n{initial.message}\nUse the next 30 days.',
         schema,
         context=case.context,
-        value_columns=case.lookups,
     )
     if result.status != 'ready':
         return 'reply', result.status

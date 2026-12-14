@@ -445,9 +445,8 @@ def score(case, schema, mode, allowed):
         with patch.object(agent, '_chat', seeded):
             result = SDMClient.text2pql(
                 case.question,
-                schema,
+                schema.with_text2pql_values(allowed),
                 context=case.context,
-                value_columns=allowed,
                 group_by=case.groups,
             )
         status, query, tokens = result.status, result.query, result.tokens
