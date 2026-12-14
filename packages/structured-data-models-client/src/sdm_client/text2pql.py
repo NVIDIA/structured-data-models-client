@@ -10,17 +10,22 @@ import codecs
 import json
 import os
 import re
+import time
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from decimal import Decimal
 from importlib.resources import files
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import requests
 from pydantic import BaseModel, TypeAdapter, ValidationError
+from urllib3.exceptions import InvalidHeader
+from urllib3.util.retry import Retry
 
 from sdm_client._explore import explore
+from sdm_client.core.transport import _timed_out
 from sdm_client.errors import StructuredDataError
 from sdm_client.query import RELATIONAL, PredictiveQuery
 from sdm_client.schema import Schema, _as_key_tuple, composite_links_of
@@ -224,22 +229,95 @@ def _cites(text: str, phrase: str) -> bool:
     return re.search(start + re.escape(phrase) + end, text) is not None
 
 
-# A duration sets the horizon. A recurring frequency alone leaves it open.
-_PERIOD_QUESTION = 'What time period should the prediction cover?'
-_DURATION = (
-    r'(?:\d+|an?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|'
-    r'thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|'
-    r'thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)'
+_BUDGET_MESSAGE = (
+    "I couldn't verify a prediction query within the call limit. "
+    'Try specifying the metric, what to group by and the time period.'
 )
+_PERIOD_QUESTION = 'What time period should the prediction cover?'
+# A duration sets the horizon. A recurring frequency alone leaves it open.
+_ONES = 'one two three four five six seven eight nine'.split()
+_TEENS = 'ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen'.split()
+_TENS = 'twenty thirty forty fifty sixty seventy eighty ninety'.split()
+_NUMBERS = {word: n for n, word in enumerate(_ONES + _TEENS, 1)}
+_NUMBERS.update({word: 10 * n for n, word in enumerate(_TENS, 2)}, a=1, an=1)
+_COUNT = rf'(?:\d+|(?:{"|".join(_TENS)})[ -](?:{"|".join(_ONES)})|{"|".join(_NUMBERS)})'
 _PERIOD = re.compile(
-    r'\b(?<!every )(?<!each )(?<!per )'
+    r'\b(?<!\d[.,])(?<!every )(?<!each )(?<!per )'
     r'(?:(?:for|over|in|during)\s+)?(?:the\s+)?'
-    r'(?:(?:today|tomorrow|tonight|fortnight|q[1-4]|fy\d+|\d{4}-\d{2}-\d{2})|'
-    rf'(?:(?:next|this|coming|following|upcoming)(?:[ -]+{_DURATION})?|{_DURATION})[ -]*'
-    r'(?:(?:business|working|calendar|fiscal)[ -]+)?'
-    r'(?:second|minute|hour|day|week|month|quarter|year)s?)\b',
+    r'(?:(?P<relative>today|tomorrow|fortnight)|'
+    rf'(?:(?:next|this|coming|following|upcoming)(?:[ -]+(?P<count>{_COUNT}))?|(?P<size>{_COUNT}))[ -]*'
+    r'(?:calendar[ -]+)?'
+    r'(?P<unit>second|minute|hour|day|week|month|quarter|year)s?)\b',
     re.IGNORECASE,
 )
+# Calendar months cannot be converted to a fixed number of days.
+_SECONDS = {
+    'second': 1,
+    'minute': 60,
+    'hour': 3600,
+    'day': 86400,
+    'week': 604800,
+}
+_MONTHS = {'month': 1, 'quarter': 3, 'year': 12}
+_CADENCE = re.compile(
+    r'\b(?:(?P<frequency>hourly|daily|weekly|monthly|quarterly|yearly)|'
+    r'(?:per|every|each|by)\s+'
+    rf'(?:(?:of (?:the )?next {_COUNT}|(?P<count>{_COUNT}))\s+)?'
+    r'(?P<unit>second|minute|hour|day|week|month|quarter|year)s?)\b',
+    re.IGNORECASE,
+)
+
+
+def _duration(count: int, unit: str) -> tuple[int, int]:
+    return count * _MONTHS.get(unit, 0), count * _SECONDS.get(unit, 0)
+
+
+def _interval(match: re.Match[str]) -> tuple[int, int]:
+    fields = match.groupdict()
+    if fields.get('relative'):
+        return _duration(14 if fields['relative'] == 'fortnight' else 1, 'day')
+    frequency = fields.get('frequency')
+    if frequency:
+        return _duration(
+            1, 'day' if frequency == 'daily' else frequency.removesuffix('ly')
+        )
+    count = fields.get('count') or fields.get('size') or 'one'
+    if count.isdecimal():
+        n = int(count) if len(count) <= 9 else 0
+    else:
+        n = sum(_NUMBERS[word] for word in re.split('[ -]', count))
+    return _duration(n, fields['unit'])
+
+
+def _check_window(
+    text: str, series: str | None, horizon: tuple[int, int]
+) -> None:
+    """Compare the requested interval with the end of the validated aggregate."""
+    tokens = _TOKEN.findall(text.casefold())
+    end = tokens.index('for')
+    close = max(i for i in range(end) if tokens[i] == ')')
+    unit = 'day'
+    if tokens[close - 1].isalpha():
+        unit = tokens[close - 1].rstrip('s')
+        close -= 2
+    start, width = tokens[close - 3], tokens[close - 1]
+    steps = int(tokens[end - 2]) if series else 1
+    if not (
+        start == '0'
+        and width.isdecimal()
+        and _duration(int(width) * steps, unit) == horizon
+    ):
+        raise StructuredDataError(
+            'Use the requested time period. Check the start, duration and number of steps.',
+            code='INVALID_REQUEST',
+        )
+    if series:
+        cadence = _CADENCE.search(series.casefold())
+        if not cadence or _duration(int(width), unit) != _interval(cadence):
+            raise StructuredDataError(
+                'Each forecast step must match the requested frequency.',
+                code='INVALID_REQUEST',
+            )
 
 
 def _names_group(text: str, names: Iterable[str]) -> bool:
@@ -518,6 +596,75 @@ def _messages(
     ]
 
 
+_TEMPORARY = {408, 429, 500, 502, 503, 504}
+
+
+def _chat_error(error: requests.RequestException) -> tuple[str, float | None]:
+    """Return a safe message and an optional delay for one retry."""
+    response = error.response
+    if response is None:
+        if _timed_out(error):
+            return 'The chat request timed out. Please try again.', 0.5
+        if isinstance(error, requests.ConnectionError) and not isinstance(
+            error,
+            (requests.exceptions.SSLError, requests.exceptions.ProxyError),
+        ):
+            return (
+                'Could not connect to the chat endpoint. Please try again.',
+                0.5,
+            )
+        return (
+            'Could not connect to the chat endpoint. Check its configuration.',
+            None,
+        )
+    status = response.status_code
+    prefix = f'The chat endpoint returned HTTP {status}. '
+    if status == 401:
+        return prefix + 'Check your API key.', None
+    if status == 403:
+        return prefix + 'Check your access to this model.', None
+    if status not in _TEMPORARY:
+        return prefix + 'Check the endpoint and model settings.', None
+    message = (
+        'The service is busy.'
+        if status == 429
+        else 'The service is temporarily unavailable.'
+    )
+    delay = 0.5
+    if 'Retry-After' in response.headers:
+        try:
+            delay = Retry().parse_retry_after(response.headers['Retry-After'])
+        except (InvalidHeader, ValueError, OverflowError):
+            pass
+    return (
+        prefix + message + ' Please retry shortly.',
+        delay if delay <= 5 else None,
+    )
+
+
+def _completion(
+    endpoint: str, headers: dict[str, str], payload: dict[str, Any]
+) -> Any:
+    with requests.Session() as session:
+        session.trust_env = False
+        with session.post(
+            endpoint,
+            headers=headers,
+            allow_redirects=False,
+            timeout=60,
+            stream=True,
+            json=payload,
+        ) as response:
+            if not 200 <= response.status_code < 300:
+                raise requests.HTTPError(response=response)
+            buf = bytearray()
+            for chunk in response.iter_content(8192):
+                buf.extend(chunk)
+                if len(buf) > 65536:
+                    raise ValueError
+            return json.loads(buf)
+
+
 def _chat(messages: list[dict[str, str]]) -> tuple[str, int | None]:
     endpoint = os.getenv('SDM_LLM_ENDPOINT', '')
     model = os.getenv('SDM_LLM_MODEL', '')
@@ -545,41 +692,31 @@ def _chat(messages: list[dict[str, str]]) -> tuple[str, int | None]:
             code='INVALID_CONFIGURATION',
         )
     headers = {'Authorization': f'Bearer {key}'} if key else {}
+    payload = {
+        'model': model,
+        'messages': messages,
+        'temperature': 0,
+        'max_tokens': 512,
+        'response_format': {'type': 'json_object'},
+    }
     try:
-        with requests.Session() as session:
-            session.trust_env = False
-            with session.post(
-                endpoint,
-                headers=headers,
-                allow_redirects=False,
-                timeout=60,
-                stream=True,
-                json={
-                    'model': model,
-                    'messages': messages,
-                    'temperature': 0,
-                    'max_tokens': 512,
-                    'response_format': {'type': 'json_object'},
-                },
-            ) as response:
-                if not 200 <= response.status_code < 300:
+        for attempt in range(2):
+            try:
+                data = _completion(endpoint, headers, payload)
+                break
+            except requests.RequestException as exc:
+                message, delay = _chat_error(exc)
+                if attempt or delay is None:
                     raise StructuredDataError(
-                        f'The chat endpoint returned HTTP {response.status_code}',
-                        code='TRANSPORT_ERROR',
-                    )
-                buf = bytearray()
-                for chunk in response.iter_content(8192):
-                    buf.extend(chunk)
-                    if len(buf) > 65536:
-                        raise ValueError
-                data = json.loads(buf)
+                        message, code='TRANSPORT_ERROR'
+                    ) from None
+                time.sleep(delay)
         content = data['choices'][0]['message']['content']
         usage = (data.get('usage') or {}).get('total_tokens')
         if not isinstance(content, str) or len(content) > 8192:
             raise ValueError
         return content, usage if isinstance(usage, int) and usage >= 0 else None
     except (
-        requests.RequestException,
         ValueError,
         KeyError,
         IndexError,
@@ -588,7 +725,7 @@ def _chat(messages: list[dict[str, str]]) -> tuple[str, int | None]:
         RecursionError,
     ):
         raise StructuredDataError(
-            'The chat endpoint failed or returned an invalid response',
+            'The chat endpoint returned an invalid response. Check the model settings.',
             code='TRANSPORT_ERROR',
         ) from None
 
@@ -793,21 +930,46 @@ class _Evidence:
         return results
 
     def check(
-        self, text: str, filters: dict[str, str], question: str, context: str
+        self,
+        query: PredictiveQuery,
+        filters: dict[str, str],
+        question: str,
+        context: str,
     ) -> None:
-        """Require evidence on the exact column for every quoted value."""
-        required = {
-            (name, phrase)
-            for name, phrase in filters.items()
-            if phrase in self.seen.get(name, ())
-            and (f'"{phrase}"' in question or f"'{phrase}'" in question)
-            and not _cites(context, phrase)
-        }
-        tokens = _TOKEN.findall(text)
+        """Check literal values on the planned column, including numeric thresholds."""
+        required: set[tuple[str, str | Decimal]] = set()
+        for name, phrase in filters.items():
+            table, column = name.split('.')
+            if query.schema[table].columns[column].dtype != 'string':
+                if re.fullmatch(r'-?\d+(?:\.\d+)?', phrase):
+                    required.add((name, Decimal(phrase)))
+                continue
+            quoted = f'"{phrase}"' in question or f"'{phrase}'" in question
+            matches = [
+                v
+                for v in self.seen.get(name, ())
+                if v.casefold() == phrase.casefold()
+            ]
+            if quoted and not _cites(context, phrase):
+                required.add((name, phrase))
+            elif len(matches) == 1:
+                required.add((name, matches[0]))
+            elif len(matches) > 1:
+                raise StructuredDataError(
+                    'Several stored values differ only in case. Ask which spelling to use.',
+                    code='INVALID_REQUEST',
+                )
+        tokens = _TOKEN.findall(query.text)
         member = ''
         for i, token in enumerate(tokens):
-            if token[0] not in ("'", '"'):
+            if token == ')':
+                member = ''
+            literal = token[0] in ("'", '"')
+            if not literal and not token[0].isdecimal():
                 continue
+            if not literal and tokens[i - 1] == '-':
+                i -= 1
+                token = '-' + token
             op = tokens[i - 1].upper()
             if op == '(' and tokens[i - 2].upper() == 'IN':
                 member = _column(tokens[i - 5 : i - 2])
@@ -822,6 +984,9 @@ class _Evidence:
                     name = _column(tokens[i - 4 : i - 1])
                 else:
                     name = ''
+            if not literal:
+                required.discard((name, Decimal(token)))
+                continue
             value = _literal_value(token)
             required.discard((name, value))
             if value not in self.seen.get(name, set()):
@@ -831,7 +996,7 @@ class _Evidence:
                 )
         if required:
             raise StructuredDataError(
-                'Preserve the exact quoted filter value on its column, including capitalization.',
+                'Preserve the requested filter value on its column, including its stored spelling.',
                 code='INVALID_REQUEST',
             )
 
@@ -1288,10 +1453,7 @@ class _Run:
                         },
                     ]
                 )
-        return self.finish(
-            'failed',
-            'No valid plan with enough calls left for drafting and review.',
-        )
+        return self.finish('failed', _BUDGET_MESSAGE)
 
     def confirm_measure(
         self, task: dict[str, Any], plan: _Plan
@@ -1313,9 +1475,7 @@ class _Run:
             if matches == 1 or _cites(text, table.casefold()):
                 return None
         if self.calls + 3 > self.limit:
-            return self.finish(
-                'failed', 'Not enough calls left to verify the inferred field.'
-            )
+            return self.finish('failed', _BUDGET_MESSAGE)
         fields = (
             'question',
             'context',
@@ -1338,11 +1498,17 @@ class _Run:
         try:
             measure = _FIELD.validate_json(raw)
         except ValidationError:
-            return self.finish('failed', 'Could not verify the inferred field.')
+            return self.finish(
+                'failed',
+                "I couldn't verify which value to predict. Try naming the field.",
+            )
         if isinstance(measure, _Stop):
             if measure.message.strip():
                 return self.finish(measure.action, measure.message)
-            return self.finish('failed', 'Could not verify the inferred field.')
+            return self.finish(
+                'failed',
+                "I couldn't verify which value to predict. Try naming the field.",
+            )
         if measure.field is None or (
             not count
             and measure.basis != 'schema'
@@ -1457,7 +1623,7 @@ class _Run:
     ) -> Text2PQLResult | _Revise:
         task = json.loads(original['content'])
         self.evidence.check(
-            candidate.text,
+            candidate,
             plan.filters,
             task['question'],
             task.get('context', ''),
@@ -1489,9 +1655,7 @@ class _Run:
                 return result
             selection = result
         if self.calls == self.limit:
-            return self.finish(
-                'failed', 'No reviewed query within the step limit.'
-            )
+            return self.finish('failed', _BUDGET_MESSAGE)
         alternatives = timestamps.difference(times)
         review_times = times if selection else (*times, *sorted(alternatives))
         reviewed = self.ask(
@@ -1512,7 +1676,7 @@ class _Run:
             if verdict.message.strip():
                 return self.finish(verdict.action, verdict.message)
             return self.finish(
-                'failed', 'The reviewer returned no explanation.'
+                'failed', "I couldn't verify the query. Please try again."
             )
         if verdict.clock is not None and verdict.clock in alternatives:
             return self.wrong_time_column(times[0], verdict.clock)
@@ -1533,10 +1697,28 @@ class _Run:
                     'unsupported',
                     'Please ask for a prediction of an unknown value.',
                 )
-        elif not _PERIOD.search(evidence) or not (
-            cited or _cites(task.get('context', ''), evidence)
-        ):
-            return self.finish('clarify', _PERIOD_QUESTION)
+        else:
+            question = task['question']
+            source = (
+                question
+                if _PERIOD.search(question)
+                else task.get('context', '')
+            )
+            period = _PERIOD.search(evidence.casefold())
+            if not period or not _cites(source, evidence):
+                return self.finish('clarify', _PERIOD_QUESTION)
+            horizon = _interval(period)
+            if not any(
+                _interval(m) == horizon
+                for m in _PERIOD.finditer(source.casefold())
+            ):
+                return self.finish('clarify', _PERIOD_QUESTION)
+            if not plan.series and _CADENCE.search(question):
+                return self.finish(
+                    'clarify',
+                    'Do you want one total or a separate prediction for each interval?',
+                )
+            _check_window(candidate.text, plan.series, horizon)
         return self.finish('ready', '', candidate)
 
     def draft(
@@ -1621,7 +1803,7 @@ class _Run:
                     {'role': 'user', 'content': json.dumps(feedback)},
                 ]
             )
-        return self.finish('failed', 'No reviewed query within the step limit.')
+        return self.finish('failed', _BUDGET_MESSAGE)
 
 
 def generate(
@@ -1629,7 +1811,6 @@ def generate(
     schema: Schema,
     *,
     context: str | None = None,
-    value_columns: Sequence[str] = (),
     group_by: Sequence[str] = (),
     max_steps: int = 5,
 ) -> Text2PQLResult:
@@ -1668,21 +1849,8 @@ def generate(
     columns = {
         f'{name}.{column}' for name, t in schema.tables.items() for column in t
     }
-    for group in (value_columns, group_by):
-        if (
-            not isinstance(group, Sequence)
-            or isinstance(group, (str, bytes))
-            or any(
-                not isinstance(name, str)
-                or name.count('.') != 1
-                or name not in columns
-                for name in group
-            )
-        ):
-            raise StructuredDataError(
-                'Specify columns as a list of table.column names',
-                code='INVALID_REQUEST',
-            )
+    value_columns = schema._checked_columns(schema._text2pql_values)
+    group_by = schema._checked_columns(group_by)
     run = _Run(max_steps)
     unquoted = _TOKEN.sub(
         lambda m: ' ' if m[0][0] in ("'", '"', '`') else m[0], question

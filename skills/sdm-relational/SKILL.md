@@ -23,9 +23,10 @@ Writing the query itself is in [`pql.md`](pql.md).
 Configure an authorized chat endpoint before using it. That endpoint sees
 the question, optional business context, graph metadata, validation feedback
 and any allowed samples.
-Use `value_columns` to allow previews of specific columns. This permission
-does not restrict which columns a query may use. Review the result before
-calling a prediction endpoint.
+Start with `SDMClient.text2pql(question, schema)`. Grouping is inferred.
+Only a schema configured with `schema.with_text2pql_values(columns)` allows
+value previews. This controls what samples the chat model may see. Review
+the query before calling a prediction endpoint.
 
 ## Translating a question
 

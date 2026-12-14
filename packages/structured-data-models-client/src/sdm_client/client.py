@@ -456,7 +456,6 @@ class SDMClient:
         schema: Schema,
         *,
         context: str | None = None,
-        value_columns: Sequence[str] = (),
         group_by: Sequence[str] = (),
         max_steps: int = 5,
     ) -> Text2PQLResult:
@@ -464,17 +463,17 @@ class SDMClient:
 
         Set SDM_LLM_ENDPOINT (full chat completions URL), SDM_LLM_MODEL
         and optionally SDM_LLM_API_KEY. The endpoint receives the question,
-        optional business context, schema metadata, feedback and samples of the listed
-        value_columns only. Restrict the schema to authorized history first.
+        optional business context, schema metadata and validation feedback.
+        To let the agent look up filter values, first allow safe columns
+        with schema.with_text2pql_values(). Restrict the schema to authorized history.
         Use context for business definitions or units the data cannot explain.
-        Supply group_by to enforce the chart's dimensions in order.
+        Grouping is inferred unless group_by specifies the output columns.
         Check the result status and review the query before using it.
         """
         return generate(
             question,
             schema,
             context=context,
-            value_columns=value_columns,
             group_by=group_by,
             max_steps=max_steps,
         )
