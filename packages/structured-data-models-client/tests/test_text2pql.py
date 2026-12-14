@@ -87,7 +87,7 @@ def test_lookup_repair_and_materialize(chat, source, tmp_path):
         if 'candidate' in task:
             assert 'value_columns' not in task
             assert task['observed_values'] == {'orders.item': ['a', 'b', 'c']}
-            return response({'action': 'accept'})
+            return response({'action': 'accept', 'evidence': '30 days'})
         if 'plan' not in json.loads(messages[1]['content']):
             return response(PLAN)
         if len(messages) == 2:
@@ -224,7 +224,7 @@ def test_preserves_composite_key_in_order(chat):
                     'action': 'query',
                     'pql': 'PREDICT budget.target FOR EACH budget.(store, month)',
                 },
-                {'action': 'accept'},
+                {'action': 'accept', 'evidence': 'Predict'},
             ]
         ],
     )
@@ -286,7 +286,7 @@ def test_unplanned_column_is_denied_and_rare_filter_can_be_verified(chat):
                     'equals': 'b',
                 },
                 ANSWER,
-                {'action': 'accept'},
+                {'action': 'accept', 'evidence': '30 days'},
             ]
         ],
     )
@@ -417,7 +417,7 @@ def test_review_cannot_replace_query_without_validation(chat):
                     'pql': first['pql'].replace('orders.amount', 'orders.bad'),
                 },
                 {'action': 'query', 'pql': first['pql'].replace('10', '30')},
-                {'action': 'accept'},
+                {'action': 'accept', 'evidence': '30 days'},
             ]
         ],
     )
@@ -522,10 +522,23 @@ def test_review_sees_effective_clock_and_relationships(chat, selected):
                     )
                 )
             },
+            {
+                'json': response(
+                    dict(
+                        requested='products',
+                        available='one per row',
+                        field='products.*',
+                    )
+                )
+            },
             {'json': response(proposal)},
             {
                 'json': response(
-                    {'action': 'accept', 'clock': 'orders.order_date'}
+                    {
+                        'action': 'accept',
+                        'evidence': '30 days',
+                        'clock': 'orders.order_date',
+                    }
                 )
             },
         ],
@@ -565,7 +578,11 @@ def test_group_by_a_value_without_an_entity_table(chat):
                 )
             },
             {'json': response({'action': 'query', 'pql': pql})},
-            {'json': response({'action': 'accept'})},
+            {
+                'json': response(
+                    {'action': 'accept', 'evidence': '"seven days"'}
+                )
+            },
         ],
     )
     result = SDMClient.text2pql(
@@ -622,9 +639,14 @@ def test_all_filter_values_must_be_seen_in_their_own_column(chat):
                     aggregate='COUNT',
                     filters={'orders.item': 'x', 'users.segment': 'b'},
                 ),
+                dict(
+                    requested='orders',
+                    available='one per row',
+                    field='orders.*',
+                ),
                 {'action': 'query', 'pql': query.replace("'y'", "'b'")},
                 {'action': 'query', 'pql': query},
-                {'action': 'accept'},
+                {'action': 'accept', 'evidence': 'next week'},
             ]
         ],
     )
@@ -666,12 +688,13 @@ def test_inspect_uses_real_validator_for_parallel_links(chat):
                 {'action': 'inspect', 'pql': QUERY},
                 {'action': 'query', 'pql': QUERY, 'via': ['Sales.ShipDateKey']},
                 {'roles': {'Sales.ShipDateKey': 'shipping'}},
-                {'action': 'accept'},
+                {'action': 'accept', 'evidence': '30 days'},
             ]
         ],
     )
     result = SDMClient.text2pql(
-        'Use the shipping relationship for total amount', schema
+        'Use the shipping relationship for total amount in the next 30 days.',
+        schema,
     )
     feedback = json.loads(
         chat.request_history[2].json()['messages'][-1]['content']
@@ -751,12 +774,13 @@ def test_context_supports_a_metric_but_never_grants_reads(chat):
                 plan,
                 {
                     'requested': 'volume',
+                    'basis': 'Volume is the total orders.amount.',
                     'available': 'amount',
                     'field': 'orders.amount',
                 },
                 LOOKUP,
                 {'action': 'query', 'pql': pql},
-                {'action': 'accept'},
+                {'action': 'accept', 'evidence': 'seven days'},
             ]
         ],
     )
@@ -829,7 +853,7 @@ def test_valid_query_cannot_change_the_plan(chat, bad):
                 PLAN,
                 {'action': 'query', 'pql': bad},
                 ANSWER,
-                {'action': 'accept'},
+                {'action': 'accept', 'evidence': '30 days'},
             ]
         ],
     )
@@ -872,7 +896,7 @@ def test_quoted_names_and_literal_keywords_are_distinct(chat):
             for a in [
                 plan,
                 {'action': 'query', 'pql': text},
-                {'action': 'accept'},
+                {'action': 'accept', 'evidence': 'next week'},
             ]
         ],
     )
@@ -898,11 +922,12 @@ def test_context_defines_a_filter_and_clarification_is_stateless(chat):
                 dict(PLAN, filters={'orders.item': 'active spend'}),
                 {
                     'requested': 'active spend',
+                    'basis': 'Active spend is the amount on orders with item x.',
                     'available': 'amount',
                     'field': 'orders.amount',
                 },
                 {'action': 'query', 'pql': PQL.replace("'b'", "'x'")},
-                {'action': 'accept'},
+                {'action': 'accept', 'evidence': '30 days'},
             ]
         ],
     )
@@ -1004,7 +1029,7 @@ def test_grouping_directly_by_a_foreign_key_also_checks_the_role(chat, chosen):
                 dict(SALES_PLAN, group_by=[key]),
                 proposal,
                 {'roles': {chosen: 'shipping'}},
-                {'action': 'accept'},
+                {'action': 'accept', 'evidence': '30 days'},
             ]
         ],
     )
@@ -1081,11 +1106,12 @@ def test_reviewer_must_confirm_the_time_of_a_related_measure(chat, clock):
                 plan,
                 {
                     'requested': 'distinct users',
+                    'basis': 'schema',
                     'available': 'user identifier',
                     'field': 'users.user_id',
                 },
                 proposal,
-                dict(action='accept', clock=clock),
+                dict(action='accept', evidence='30 days', clock=clock),
             ]
         ],
     )
@@ -1118,11 +1144,12 @@ def test_check_an_inferred_measure_before_previewing_data(
                 dict(PLAN, filters={'orders.item': 'x'}),
                 {
                     'requested': 'spend',
+                    'basis': 'schema',
                     'available': 'transaction amount',
                     'field': measure,
                 },
                 dict(ANSWER, pql=PQL.replace("'b'", "'x'")),
-                {'action': 'accept'},
+                {'action': 'accept', 'evidence': '30 days'},
             ]
         ],
     )
@@ -1172,7 +1199,11 @@ def test_find_requested_spelling_beyond_preview(chat, source, tmp_path):
         ENDPOINT,
         [
             {'json': response(a)}
-            for a in [plan, dict(ANSWER, pql=pql), {'action': 'accept'}]
+            for a in [
+                plan,
+                dict(ANSWER, pql=pql),
+                {'action': 'accept', 'evidence': '30 days'},
+            ]
         ],
     )
     with described(source, data, tmp_path) as schema:
@@ -1261,7 +1292,7 @@ def test_reconsider_implicit_category_before_reading(chat):
                 dict(PLAN, filters={'orders.grade': 'b'}),
                 PLAN,
                 ANSWER,
-                {'action': 'accept'},
+                {'action': 'accept', 'evidence': '30 days'},
             ]
         ],
     )
@@ -1297,7 +1328,7 @@ def test_review_separates_grouping_link_from_default_event_time(chat, clock):
                     'interval': '"purchased in the next 30 days"',
                     'clock': clock,
                 },
-                {'action': 'accept'},
+                {'action': 'accept', 'evidence': '30 days'},
             ]
         ],
     )
@@ -1335,7 +1366,7 @@ def test_compare_decoded_pql_literals_to_the_observed_values(chat):
                 dict(PLAN, filters={'orders.item': r'\u0078'}),
                 dict(ANSWER, pql=PQL.replace("'b'", r"'\u0078'")),
                 dict(ANSWER, pql=wanted),
-                {'action': 'accept'},
+                {'action': 'accept', 'evidence': '30 days'},
             ]
         ],
     )
@@ -1360,7 +1391,7 @@ def test_alternative_timestamp_without_parallel_links(chat, clock):
             for a in [
                 dict(PLAN, filters={}),
                 dict(ANSWER, pql=PQL.replace(" WHERE orders.item = 'b'", '')),
-                {'action': 'accept', 'clock': clock},
+                {'action': 'accept', 'evidence': '30 days', 'clock': clock},
             ]
         ],
     )
@@ -1417,7 +1448,7 @@ def test_table_and_field_named_separately_are_explicit(chat):
             for a in [
                 dict(PLAN, filters={}),
                 dict(ANSWER, pql=PQL.replace(" WHERE orders.item = 'b'", '')),
-                {'action': 'accept'},
+                {'action': 'accept', 'evidence': '30 days'},
             ]
         ],
     )
@@ -1427,3 +1458,282 @@ def test_table_and_field_named_separately_are_explicit(chat):
         max_steps=3,
     )
     assert result.query is not None and result.calls == 3
+
+
+def script(chat, *actions):
+    chat.post(ENDPOINT, [{'json': response(action)} for action in actions])
+
+
+def test_repair_feedback_does_not_profile_unapproved_data(chat, monkeypatch):
+    from sdm_client import PredictiveQuery
+
+    users = pd.DataFrame(
+        {'id': range(110), 'private': [f'note{i}' for i in range(110)]}
+    )
+    schema = Schema.from_data({'users': users}, primary_keys={'users': 'id'})
+    pql = 'PREDICT users.private FOR EACH users.id'
+    with pytest.raises(StructuredDataError, match='110 distinct values'):
+        PredictiveQuery(pql, schema)._resolve('RELATIONAL')
+    script(
+        chat,
+        dict(
+            PLAN,
+            target='users.private',
+            aggregate=None,
+            group_by=['users.id'],
+            filters={},
+        ),
+        dict(ANSWER, pql=pql),
+        {
+            'action': 'unsupported',
+            'message': 'Text cannot be the target.',
+        },
+    )
+    monkeypatch.setattr(
+        pd.Series, 'nunique', lambda *a, **kw: pytest.fail('profiled rows')
+    )
+    result = SDMClient.text2pql('Predict private for each user.', schema)
+    assert result.status == 'unsupported' and result.rows_read == 0
+    error = json.loads(chat.last_request.json()['messages'][-1]['content'])[
+        'error'
+    ]
+    assert 'semantic type text' in error and '110' not in error
+
+
+@pytest.mark.parametrize('predicate', ["= 'B'", 'IS NOT NULL'])
+def test_quoted_filter_keeps_the_exact_observed_value(chat, predicate):
+    data = tables()
+    data['orders']['item'] = ['bB'[i % 2] for i in range(len(data['orders']))]
+    script(
+        chat,
+        PLAN,
+        dict(ANSWER, pql=PQL.replace("= 'b'", predicate)),
+        ANSWER,
+        {'action': 'accept', 'evidence': '30 days'},
+    )
+    result = SDMClient.text2pql(
+        QUESTION.replace('item b', 'item "b"'),
+        Schema.from_data(data, **OPTIONS),
+        value_columns=['orders.item'],
+    )
+    assert result.validation_errors == 1
+    assert result.query.text == PQL
+
+
+@pytest.mark.parametrize('linked', [False, True])
+def test_implicit_clock_on_an_intermediate_table(chat, linked):
+    from shop_on_three_sources import ITEM_LINKS, with_items
+
+    data = with_items()
+    del data['items']['at']
+    data['orders']['delivered'] = data['orders']['at'] + pd.Timedelta(days=4)
+    clocks = {'dates': 'date', 'orders': 'at'}
+    if linked:
+        clocks['items'] = 'order_id.at'
+    schema = Schema.from_data(
+        data, primary_keys=KEYS, relationships=ITEM_LINKS, time_columns=clocks
+    )
+    script(
+        chat,
+        dict(PLAN, target='items.price', filters={}),
+        dict(
+            ANSWER,
+            pql='PREDICT SUM(items.price, 0, 30, days) FOR EACH users.user_id',
+        ),
+        {
+            'action': 'accept',
+            'evidence': '30 days',
+            'clock': 'orders.delivered',
+        },
+    )
+    result = SDMClient.text2pql(
+        'Total price per user for orders delivered in the next 30 days.', schema
+    )
+    task = json.loads(chat.last_request.json()['messages'][-1]['content'])
+    assert task['window_column'] == 'orders.at'
+    assert set(task['time_choices']) == {'orders.at', 'orders.delivered'}
+    assert result.status == 'unsupported' and result.query is None
+
+
+@pytest.mark.parametrize('role', [None, 'source'])
+def test_parallel_composite_links_need_an_independent_role(chat, role):
+    import pyarrow as pa
+    from composite_backends import DescribingSource, Link, World
+
+    key = ('site', 'bay')
+    world = World(
+        tables={
+            'depots': pa.table(dict(site=[1, 1], bay=[1, 2])),
+            'moves': pa.table(
+                dict(
+                    id=[1, 2],
+                    src_site=[1, 1],
+                    src_bay=[1, 2],
+                    dst_site=[1, 1],
+                    dst_bay=[2, 2],
+                    at=pd.date_range('2024-01-01', periods=2),
+                )
+            ),
+        },
+        keys={'depots': key, 'moves': ('id',)},
+        links=[
+            Link('moves', (k + '_site', k + '_bay'), 'depots', key)
+            for k in ('src', 'dst')
+        ],
+    )
+    schema = Schema.from_source(
+        DescribingSource(world, True), time_columns={'moves': 'at'}
+    )
+    source = 'moves.(src_site, src_bay)'
+    script(
+        chat,
+        dict(
+            PLAN,
+            target='moves.*',
+            aggregate='COUNT',
+            group_by=['depots.site', 'depots.bay'],
+            filters={},
+        ),
+        dict(requested='moves', available='one per row', field='moves.*'),
+        dict(
+            ANSWER,
+            pql='PREDICT COUNT(moves.*, 0, 7, days) FOR EACH depots.(site, bay)',
+            via=[source],
+        ),
+        {'roles': {source: role} if role else {}},
+        {'action': 'accept', 'evidence': 'next week'},
+    )
+    result = SDMClient.text2pql(
+        'Count moves per source depot in the next week.'
+        if role
+        else 'Count moves per depot in the next week.',
+        schema,
+    )
+    if role is None:
+        assert result.status == 'clarify' and result.query is None
+        return
+    task = json.loads(chat.last_request.json()['messages'][-1]['content'])
+    assert task['selected_links'] == {source: 'depots.(site, bay)'}
+    assert task['grouping_roles'] == {source: role}
+    assert result.query.via == (source,)
+
+
+@pytest.mark.parametrize(
+    'question,target,aggregate,pql,status',
+    [
+        (
+            'Predict total amount per user.',
+            'orders.amount',
+            'SUM',
+            'PREDICT SUM(orders.amount, 0, 30, days) FOR EACH users.user_id',
+            'clarify',
+        ),
+        (
+            'Give me the age already stored for each user.',
+            'users.age',
+            None,
+            'PREDICT users.age FOR EACH users.user_id',
+            'unsupported',
+        ),
+    ],
+)
+def test_review_cannot_invent_an_interval_or_prediction_request(
+    chat, question, target, aggregate, pql, status
+):
+    script(
+        chat,
+        dict(PLAN, target=target, aggregate=aggregate, filters={}),
+        dict(ANSWER, pql=pql),
+        {'action': 'accept'},
+    )
+    result = SDMClient.text2pql(question, Schema.from_data(tables(), **OPTIONS))
+    assert result.status == status and result.query is None
+
+
+@pytest.mark.parametrize('target', ['orders.*', 'orders.units'])
+def test_counting_rows_cannot_replace_a_recorded_quantity(chat, target):
+    data = tables()
+    data['orders']['units'] = 4
+    script(
+        chat,
+        dict(PLAN, target=target, aggregate='COUNT'),
+        {
+            'requested': 'units',
+            'available': 'units per order',
+            'field': 'orders.units',
+        },
+        dict(
+            ANSWER,
+            pql=PQL.replace('SUM(orders.amount', f'COUNT({target}'),
+        ),
+        {'action': 'accept', 'evidence': '30 days'},
+    )
+    result = SDMClient.text2pql(
+        'How many units of item b will each user buy over the next 30 days?',
+        Schema.from_data(data, **OPTIONS),
+        value_columns=['orders.item'],
+    )
+    assert result.status == 'clarify' and result.query is None
+    assert result.lookups == () and result.calls == 2
+    check = json.loads(chat.last_request.json()['messages'][1]['content'])
+    assert check['event_table'] == 'orders'
+    assert 'plan' not in check and 'previews' not in check
+
+
+def test_optional_via_cannot_reroute_a_related_filter(chat):
+    from sdm_client import Relationship
+
+    data = tables()
+    data['dates']['weekend'] = (data['dates']['date'].dt.weekday > 4).astype(
+        int
+    )
+    data['users']['signup_date'] = data['dates']['date_id'].iloc[0]
+    links = [*LINKS, Relationship('users', 'signup_date', 'dates', 'date_id')]
+    schema = Schema.from_data(data, **dict(OPTIONS, relationships=links))
+    pql = PQL.replace("orders.item = 'b'", 'dates.weekend = 1')
+    script(
+        chat,
+        dict(PLAN, filters={'dates.weekend': 'weekend'}),
+        dict(ANSWER, pql=pql, via=['orders.user_id']),
+        dict(ANSWER, pql=pql),
+        {'action': 'accept', 'evidence': '30 days'},
+    )
+    result = SDMClient.text2pql(
+        'Total amount per user for weekend orders in the next 30 days.',
+        schema,
+        context='dates.weekend is 1 on Saturdays and Sundays.',
+    )
+    assert result.validation_errors == 1
+    assert result.query.via == ()
+    orders = data['orders']
+    interval = orders['at'].between(
+        ANCHOR, ANCHOR + pd.Timedelta(days=30), inclusive='right'
+    )
+    weekend = orders['at'].dt.weekday > 4
+    expected = orders[interval & weekend].groupby('user_id').amount.sum()
+    actual = (
+        result.query.labels(100, anchor_time=ANCHOR).set_index('ENTITY').TARGET
+    )
+    assert (
+        actual.to_dict()
+        == expected.reindex(data['users'].user_id, fill_value=0).to_dict()
+    )
+
+
+def test_inferred_metric_needs_a_supported_mapping(chat):
+    script(
+        chat,
+        dict(PLAN, filters={}),
+        {
+            'requested': 'rebate',
+            'available': 'sales amount',
+            'field': 'orders.amount',
+            'basis': 'A rebate is the full amount.',
+        },
+    )
+    result = SDMClient.text2pql(
+        'Predict total rebates per user over the next 30 days.',
+        Schema.from_data(tables(), **OPTIONS),
+    )
+    assert result.status == 'unsupported' and result.query is None
+    assert result.calls == 2

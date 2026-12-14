@@ -7,10 +7,16 @@ words in the question. The client checks the plan against the schema
 before reading any values. A separate model call checks an inferred
 measure against the schema and business definitions. It also checks a
 field name shared by multiple tables unless the question names its
-table. This step skips row counts. The client validates the draft against
-the graph and compares it to the plan. A fresh conversation with the same
-model checks the meaning against the original question. You decide whether
-to run the prediction. You can use this method without a prediction endpoint.
+table. For counts it checks what one row represents. For example, if each
+order has a quantity, the number of items sold is the sum of those
+quantities. Counting rows gives the number of orders.
+
+The client validates the draft against the graph and compares it to the plan.
+A fresh conversation with the same model checks the meaning against the
+original question. The reviewer must quote the forecast period or the
+words asking for a static prediction.
+The SDK checks that the quote appears in the input. You decide whether
+to run the prediction. You can draft PQL without a prediction endpoint.
 
 All three stages use three sections of the `sdm-relational` skill
 that ship with the Python wheel. They use “Translating a question”,
@@ -87,7 +93,10 @@ else:
 
 Use `context` for a short explanation of business terms, units or rules
 that the schema and data cannot establish. It is optional and grants no
-access to values. Here the client can verify that `Web` appears in
+access to values. For a business-specific mapping, the measure check
+asks the model to quote a definition from the question or context.
+Review that mapping because a model can mistake a business term for
+an ordinary synonym. Here the client can verify that `Web` appears in
 `sales.channel`. A matching query is
 
 ```text
@@ -100,15 +109,24 @@ query object so a selected relationship (`via`) or time table (`window_on`)
 stays attached. For one prediction per entity, use its key. Asking for
 one prediction per name can combine different entities with the same name.
 
-When a query selects one of several foreign keys between the same tables
-through `via` or `FOR EACH`, a separate call chooses the relationship
+When several foreign keys connect the same tables, including keys with
+multiple columns, a separate call checks the role selected through `via`
+or a single foreign key in `FOR EACH`. It chooses the relationship
 without seeing the draft or any sampled values. The client asks for
 clarification if the choices differ or the selection lacks support in
 the question or context. The final review sees the validated query,
 including the selected link and the available window information.
 For example, orders placed next week can be grouped by delivery date.
 The order timestamp sets the interval and the delivery link sets the group.
-For a general forecast, the table's configured timestamp sets the window.
+
+A `via` choice can also change the path to a filter on a related table.
+For these filters the agent asks for a revision if the graph accepts the
+query without `via`. It may stop if the intended path requires an optional
+override. Check which rows qualify before using a query with several paths.
+
+For a general forecast, the configured timestamp sets the window. A line
+item without a date can use the date of its order. When needed, supply
+the event in the question, such as “orders placed” or “orders delivered”.
 If the table has multiple timestamps, the reviewer must identify the
 requested event or the independent link check must confirm it.
 A request that requires a different time column on that table may need
@@ -125,11 +143,27 @@ The model can still make the same mistake twice.
 Only `ready` carries a query. Configuration, input and endpoint errors raise
 `StructuredDataError`. The default limit is five model calls, including review.
 Set `max_steps` from 3 to 10. Screening, drafting and review each take
-one call. Checking the measure takes one extra call when needed.
+one call. Verifying an inferred measure or a count takes one extra call.
 Choosing between parallel links takes another call. A question requiring
 both uses at least five calls. Allow extra steps for lookups or repairs.
 The SDK never prompts for input. Your application decides how to display a
 clarification and can pass the same `context` and permissions on the next call.
+
+## Use this in your own agent
+
+Call `SDMClient.text2pql` with the schema, the question and any trusted
+business definitions. Keep a human review step before prediction. If a
+chart needs a specific grouping, pass the columns in `group_by`. To check
+a draft on past data, call `result.query.labels` with a sample size and
+a historical anchor date. Compare the labels to your own calculation.
+Rankings need a separate check with the candidate list.
+
+If you implement the loop yourself, start with the
+[relational skill](../../skills/sdm-relational/SKILL.md) and the
+[Python implementation](../../packages/structured-data-models-client/src/sdm_client/text2pql.py).
+The private helpers can change between versions. Keep access checks in
+your application, limit which values may reach the model and validate
+against the same schema you will use for prediction.
 
 ## How the lookup works
 
@@ -141,6 +175,12 @@ the plan and `value_columns`. Each lookup reads one column from a frame or a
 [Source](data-providers.md). SQL connectors and custom Sources use typed
 requests. The model cannot supply SQL. A scan works when preview is unavailable.
 The client checks equality again locally when a source returns extra rows.
+
+Build a Source-backed schema with `Schema.from_source`. Use simple logical
+names without dots or backticks for the agent. For semantic models, the
+client disables previews and exact searches because reading the underlying
+table directly could skip required row filters. If you need value lookup,
+expose a permission-controlled view through a regular Source.
 
 A preview inspects up to 256 rows. If a planned text filter cites a single
 word or a quoted phrase missing from the preview, the SDK can try one
@@ -154,8 +194,10 @@ up to 20 distinct values of at most 100 characters each and their sample
 counts. It gets no raw rows.
 
 The client checks each quoted comparison and each text member of an `IN`
-list against values observed in that specific column. Complex text
-expressions may require a manual query. The agent supports event filters
+list against values observed in that specific column. A filter citing an
+observed value in quotation marks must preserve its exact spelling unless
+the context mentions the term. Complex text expressions may require a
+manual query. The agent supports event filters
 inside the aggregate. It rejects training restrictions or assumptions
 after `FOR EACH`. Review numeric thresholds and filtering assumptions
 before running a query.

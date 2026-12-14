@@ -56,13 +56,16 @@ def _read(
     ):
         raise ValueError('Cannot preview this derived column.')
     caps = source.capabilities()
+    # Semantic models retain logical table names in the schema. Only the
+    # engine resolves their current projections and mandatory row filters.
+    if caps.semantic_model is not None:
+        raise ValueError('Cannot preview a semantic model directly.')
     limit = _PREVIEW if equals is None else _SEARCH
     budget = _BYTES
     if caps.fallback:
         limit = min(limit, caps.fallback.max_rows)
         budget = min(budget, caps.fallback.max_bytes)
     text_budget = budget
-    # Preserve catalog names, projections and row restrictions from discovery.
     relation = facts.relation
     if relation['source'][-1] != table.source_name:
         raise ValueError('Refresh source metadata before exploring.')
