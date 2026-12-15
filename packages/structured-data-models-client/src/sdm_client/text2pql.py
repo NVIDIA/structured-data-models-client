@@ -1114,6 +1114,7 @@ class _Evidence:
                 )
         tokens = _TOKEN.findall(query.text)
         member = ''
+        listed: set[Decimal] = set()
         for i, token in enumerate(tokens):
             if token == ')':
                 member = ''
@@ -1127,6 +1128,15 @@ class _Evidence:
             if op == '(' and tokens[i - 2].upper() == 'IN':
                 member = _column(tokens[i - 5 : i - 2])
                 name = member
+                # A sample cannot enumerate all values below a threshold.
+                phrase = self.filters.get(member, '')
+                listed = {
+                    Decimal(value)
+                    for value in re.findall(
+                        r'(?<![\w.])-?\d+(?:\.\d+)?(?!\w)',
+                        f'{phrase} {context}',
+                    )
+                }
             elif op == ',':
                 name = member
             else:
@@ -1138,7 +1148,13 @@ class _Evidence:
                 else:
                     name = ''
             if not literal:
-                required.discard((name, Decimal(token)))
+                number = Decimal(token)
+                if member and number not in listed:
+                    raise StructuredDataError(
+                        'Keep numeric thresholds as comparisons. Use IN only for values explicitly listed in the filter or its definition.',
+                        code='INVALID_REQUEST',
+                    )
+                required.discard((name, number))
                 continue
             value = _literal_value(token)
             required.discard((name, value))

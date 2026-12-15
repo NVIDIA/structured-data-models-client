@@ -2593,6 +2593,27 @@ def test_reviewer_cannot_swap_a_requested_category_for_another_observed_value(
     assert result.validation_errors == 1 and result.query.text == PQL
 
 
+@pytest.mark.parametrize(
+    'phrase, valid',
+    [('25 or less', False), ('10 or 25', True)],
+)
+def test_numeric_lists_need_evidence_beyond_a_sample(chat, phrase, valid):
+    schema = Schema.from_data(tables(), **OPTIONS)
+    pql = PQL.replace("orders.item = 'b'", 'orders.amount IN (10.0, 25.0)')
+    script(
+        chat,
+        dict(PLAN, filters={'orders.amount': phrase}),
+        dict(ANSWER, pql=pql),
+        dict(action='accept', evidence='30 days'),
+    )
+    result = SDMClient.text2pql(
+        f'Total amount for orders with amount {phrase} per user in the next 30 days.',
+        schema,
+        max_steps=3,
+    )
+    assert (result.query is not None) == valid
+
+
 def test_numeric_threshold_is_not_a_category(chat):
     data = tables()
     data['orders'].loc[0, 'amount'] = 25
