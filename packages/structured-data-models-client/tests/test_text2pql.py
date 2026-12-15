@@ -1082,6 +1082,31 @@ def test_clarify_keeps_user_evidence_separate_across_turns(chat):
     ]
 
 
+@pytest.mark.parametrize('days', [7, 30])
+def test_clarification_must_respect_the_selected_period(chat, days):
+    schema = Schema.from_data(tables(), **OPTIONS)
+    script(
+        chat,
+        dict(action='clarify', message='Which period should I use?'),
+        dict(PLAN, filters={}),
+        dict(
+            ANSWER,
+            pql=f'PREDICT SUM(orders.amount, 0, {days}, days) FOR EACH users.user_id',
+        ),
+        dict(action='accept', evidence=f'{days} days'),
+    )
+    first = SDMClient.text2pql(
+        'Total amount per user for the next 30 days or 7 days?',
+        schema,
+        max_steps=3,
+    )
+    result = first.clarify('Use the next 7 days.', schema)
+    if days == 7:
+        assert result.status == 'ready' and result.query is not None
+    else:
+        assert result.status == 'clarify' and result.query is None
+
+
 def test_clarify_reuses_the_call_limit_and_requires_a_new_review(chat):
     schema = Schema.from_data(tables(), **OPTIONS)
     plan = dict(PLAN, filters={})
@@ -1372,6 +1397,105 @@ def test_check_an_inferred_measure_before_previewing_data(
         'response_format',
         'schema_format',
     }
+
+
+def test_an_unnamed_attribute_cannot_be_chosen_from_the_schema(chat):
+    schema = Schema.from_data(tables(), **OPTIONS)
+    plan = dict(PLAN, target='users.segment', aggregate=None, filters={})
+    script(
+        chat,
+        plan,
+        dict(
+            requested='outcome',
+            available='membership segment',
+            field='users.segment',
+            basis='schema',
+        ),
+        dict(ANSWER, pql='PREDICT users.segment FOR EACH users.user_id'),
+        dict(action='accept', evidence='Predict'),
+    )
+    result = SDMClient.text2pql('Predict the outcome for each user.', schema)
+    assert result.status == 'clarify' and result.query is None
+    assert not result.lookups
+
+
+@pytest.mark.parametrize(
+    'column, request_text',
+    [
+        ('segment', 'by loyalty level'),
+        ('segment_a', 'by segment B'),
+        ('segment', "for item 'segment' by level"),
+    ],
+)
+def test_cannot_substitute_a_related_attribute_for_a_missing_group(
+    chat, column, request_text
+):
+    data = tables()
+    data['users'][column] = data['users']['segment']
+    script(
+        chat,
+        dict(PLAN, group_by=[f'users.{column}'], filters={}),
+        dict(
+            ANSWER,
+            pql=f'PREDICT SUM(orders.amount, 0, 7, days) FOR EACH users.{column}',
+        ),
+        dict(action='accept', evidence='next week'),
+    )
+    result = SDMClient.text2pql(
+        f'Predict total amount {request_text} next week.',
+        Schema.from_data(data, **OPTIONS),
+    )
+    assert result.status == 'clarify' and result.query is None
+    assert result.calls == 1
+
+
+def test_group_by_entity_can_use_its_identifier_without_a_parent_table(chat):
+    data = tables()
+    data['orders']['batch_id'] = data['orders']['order_id'] // 3
+    pql = 'PREDICT SUM(orders.amount, 0, 7, days) FOR EACH orders.batch_id'
+    script(
+        chat,
+        dict(PLAN, group_by=['orders.batch_id'], filters={}),
+        dict(ANSWER, pql=pql),
+        dict(action='accept', evidence='next week'),
+    )
+    result = SDMClient.text2pql(
+        'Total amount per batch next week.',
+        Schema.from_data(data, **OPTIONS),
+    )
+    assert result.query is not None and result.query.text == pql
+
+
+def test_named_table_wins_over_identical_table_before_preview(chat):
+    from sdm_client import Relationship
+
+    data = tables()
+    data['orders']['item'] = 'b'
+    data['archive'] = data['orders'].assign(item='private')
+    schema = Schema.from_data(
+        data,
+        primary_keys={**KEYS, 'archive': 'order_id'},
+        time_columns={'orders': 'at', 'archive': 'at'},
+        relationships=[
+            *LINKS,
+            Relationship('archive', 'user_id', 'users', 'user_id'),
+            Relationship('archive', 'date_id', 'dates', 'date_id'),
+        ],
+    )
+    script(
+        chat,
+        dict(PLAN, target='archive.amount', filters={'archive.item': 'b'}),
+        PLAN,
+        ANSWER,
+        dict(action='accept', evidence='30 days'),
+    )
+    result = SDMClient.text2pql(
+        'Total amount from orders for item b per user in the next 30 days.',
+        schema,
+    )
+    assert result.lookups == ('orders.item',)
+    assert result.status == 'ready' and result.query.text == PQL
+    assert all('private' not in r.text for r in chat.request_history)
 
 
 def test_unconfirmed_measure_never_produces_a_query(chat):

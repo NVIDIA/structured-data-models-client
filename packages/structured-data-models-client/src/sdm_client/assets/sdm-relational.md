@@ -19,7 +19,8 @@ ask which meaning is intended. An alias is useful only if the graph can
 represent the whole definition. A glossary defines terms. Apply a filter
 only when the question invokes that term or a rule that requires it.
 A relationship role selects a link. It does not exclude other rows.
-If coded fields have no definitions, ask for the missing mapping.
+Ask for a mapping only when the relevant values are opaque and the
+question and context leave their meaning unclear.
 
 Identify the measure, the output group, any event filters and the time
 period. Keep each choice intact. A static attribute needs no forecast
@@ -45,13 +46,18 @@ The prediction date is supplied separately. A relative interval is enough.
   column can have a categorical semantic type because it has few distinct
   values. Let the SDK check whether an aggregation is valid.
 - Look up category spellings on the column that represents the requested
-  attribute. For ordinary words, compare ignoring case and write the
-  unique matching value exactly as stored. A difference in capitalization
+  attribute before asking the user how a category is recorded. For
+  ordinary words, compare ignoring case and write the unique matching
+  value exactly as stored. A difference in capitalization
   alone needs no follow-up. Preserve a value verbatim when the user quotes
   it or explicitly requests an exact match. Ask if multiple stored values
   could fit. Apply this rule separately to each value in a list.
   If a preview lacks a value, try the exact spelling when known. A sample
   cannot prove absence. Grouping alone requires no lookup.
+- Follow relationships through intermediate tables in either direction.
+  A missing direct link does not imply that two tables are disconnected.
+  Check the path with the SDK. If several paths give different answers,
+  ask which one to use unless the request already specifies it.
 - Validate against the actual graph. When the SDK reports an error, correct
   the query without changing the question. A valid query can still answer
   the wrong question. Compare its meaning with the request.
