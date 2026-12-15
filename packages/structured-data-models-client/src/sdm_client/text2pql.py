@@ -43,6 +43,10 @@ predicted. Never supply an unstated forecast period. Ask for it.
   "group_by":["table.key"],"filters":{"table.attribute":"phrase"}}.
 Use the bare aggregation name from the skill (LIST_DISTINCT for ranking,
 COUNT_DISTINCT for distinct counts), or null for a static attribute.
+For LIST_DISTINCT include "top_k" as the requested integer list size.
+Predicting the top distinct values in a future window ranks them by
+likelihood of occurrence. Plan the event value as target. The model
+scores candidates later. Do not require a score field or candidate table.
 For a row count use table.*. If a column records how many occurred per
 row, sum that column for totals.
 Use raw table.column names without backticks.
@@ -90,6 +94,16 @@ the verbatim definition from the question or context. A generic numeric
 amount does not establish a particular unit, entitlement or adjustment.
 If the mapping is missing, return null for field. Do not assume the
 only plausible numeric field must be the answer.
+"""
+
+_RANK_TARGET = """
+For a ranked prediction, identify the event column whose distinct values
+will appear in the list. The model scores each candidate by the probability
+of at least one matching event. Historical records need only identify
+which value occurred. A filter threshold never replaces the candidate.
+If the question names that column directly, use the literal basis "schema".
+If the ranking criterion is ambiguous, clarify. If the user wants to sort
+by a sum, count or stored score, return action "unsupported" with a message.
 """
 
 _COUNT_UNIT = """
@@ -334,6 +348,12 @@ def _duration(count: int, unit: str) -> tuple[int, int]:
     return count * _MONTHS.get(unit, 0), count * _SECONDS.get(unit, 0)
 
 
+def _number(count: str) -> int:
+    if count.isdecimal():
+        return int(count) if len(count) <= 9 else 0
+    return sum(_NUMBERS[word] for word in re.split('[ -]', count))
+
+
 def _interval(match: re.Match[str]) -> tuple[int, int]:
     fields = match.groupdict()
     if fields.get('relative'):
@@ -344,11 +364,7 @@ def _interval(match: re.Match[str]) -> tuple[int, int]:
             1, 'day' if frequency == 'daily' else frequency.removesuffix('ly')
         )
     count = fields.get('count') or fields.get('size') or 'one'
-    if count.isdecimal():
-        n = int(count) if len(count) <= 9 else 0
-    else:
-        n = sum(_NUMBERS[word] for word in re.split('[ -]', count))
-    return _duration(n, fields['unit'])
+    return _duration(_number(count), fields['unit'])
 
 
 def _check_window(
@@ -397,6 +413,17 @@ def _without_literals(text: str) -> str:
     return _TOKEN.sub(lambda m: ' ' if m[0][0] in ("'", '"') else m[0], text)
 
 
+def _ranking_sizes(question: str) -> set[int]:
+    """Exclude durations and prefer an explicit top k over other numbers."""
+    text = _PERIOD.sub(' ', _without_literals(question).casefold())
+    text = re.sub(r'(?<=\d),(?=\d{3}\b)', '', text)
+    number = rf'\b(?<!\d\.){_COUNT}\b(?!\.\d|\s*%)'
+    counts = re.findall(rf'\btop[ -]+({number})', text) or re.findall(
+        number, text
+    )
+    return {_number(n) for n in counts if n not in ('a', 'an')}
+
+
 def _mentions_attribute(text: str, column: str, *, group: bool = False) -> bool:
     """Allow spaces in place of underscores and camel case boundaries."""
 
@@ -420,6 +447,7 @@ class _Plan(_Action):
     group_by: list[str]
     filters: dict[str, str]
     series: str | None = None
+    top_k: int | None = None
 
     def check(
         self,
@@ -453,6 +481,13 @@ class _Plan(_Action):
             raise ValueError(
                 'Quote the exact request for repeated predictions or omit series.'
             )
+        if (self.aggregate or '').upper() == 'LIST_DISTINCT':
+            if not self.top_k or self.top_k not in _ranking_sizes(question):
+                raise ValueError(
+                    'Use the requested list size for top_k or ask how many results to rank.'
+                )
+        elif self.top_k is not None:
+            raise ValueError('Only LIST_DISTINCT accepts top_k.')
         if any(not _cites(question, text) for text in self.filters.values()):
             raise ValueError(
                 'Quote only the text of the question for each required filter, including the name of a defined metric. Omit unrequested conditions.'
@@ -949,6 +984,15 @@ def validate(
                 'Return separate steps for the requested cadence.'
                 if plan.series
                 else 'Use one window covering the whole requested period. Omit FORECAST and TIMEFRAMES.',
+                code='INVALID_REQUEST',
+            )
+        if plan.top_k is not None and words[end - 3 : end] != [
+            'RANK',
+            'TOP',
+            str(plan.top_k),
+        ]:
+            raise StructuredDataError(
+                f'Preserve the requested list size with RANK TOP {plan.top_k}.',
                 code='INVALID_REQUEST',
             )
         start = words.index('PREDICT') + 1
@@ -1567,6 +1611,14 @@ change the event.
             )
     if evidence.seen:
         instructions += _FILTER_SPELLING
+    if 'stored_spellings' in task:
+        task['verified_filter_values'] = {
+            name: {
+                'user_term': evidence.filters[name],
+                'matched_literal': value,
+            }
+            for name, value in task['stored_spellings'].items()
+        }
     return [
         {'role': 'system', 'content': _skill() + instructions},
         {'role': 'user', 'content': json.dumps(task, separators=(',', ':'))},
@@ -1719,14 +1771,15 @@ class _Run:
             'response_format',
         )
         request = {k: task[k] for k in fields if k in task}
+        instructions = _MEASURE
         if count:
             request['event_table'] = plan.target.partition('.')[0]
+            instructions = _COUNT_UNIT
+        elif plan.top_k is not None:
+            instructions += _RANK_TARGET
         raw = self.ask(
             [
-                {
-                    'role': 'system',
-                    'content': _COUNT_UNIT if count else _MEASURE,
-                },
+                {'role': 'system', 'content': instructions},
                 {'role': 'user', 'content': json.dumps(request)},
             ]
         )
@@ -1952,10 +2005,14 @@ class _Run:
                 if _PERIOD.search(turn['answer']):
                     source = turn['answer']
                     break
-            period = _PERIOD.search(evidence.casefold())
-            if not period or not _cites(source, evidence):
+            # A reviewer can quote the full exchange. Only the latest user
+            # answer specifying a duration can resolve a previous choice.
+            periods = {
+                _interval(m) for m in _PERIOD.finditer(evidence.casefold())
+            }
+            if len(periods) != 1 or not (cited or _cites(source, evidence)):
                 return self.finish('clarify', _PERIOD_QUESTION)
-            horizon = _interval(period)
+            horizon = periods.pop()
             if not any(
                 _interval(m) == horizon
                 for m in _PERIOD.finditer(source.casefold())
@@ -2004,7 +2061,11 @@ class _Run:
             return self.finish('clarify', str(exc))
         if paths:
             task['grouping_paths'] = paths
-        if not plan.filters:
+        if plan.filters:
+            task['population'] = (
+                'Use = for equality with one value. IN requires at least two values.'
+            )
+        else:
             task['population'] = (
                 'All events in the time window. Do not add a WHERE condition.'
             )
