@@ -457,25 +457,39 @@ class _Plan(_Action):
             ):
                 raise ValueError('Unknown measure')
 
-    def check_table_names(self, task: dict[str, Any]) -> None:
+    def table_question(self, task: dict[str, Any]) -> str | None:
         """Identical metadata does not make tables interchangeable."""
         used = {
             field.partition('.')[0]
             for field in (self.target, *self.group_by, *self.filters)
         }
-        question = _without_literals(task['question']).casefold()
+        # A reply can resolve an earlier choice between tables.
+        replies = reversed(task.get('clarifications', ()))
+        evidence = [turn['answer'] for turn in replies]
+        evidence.extend([task['question'], task.get('context', '')])
         for table in task['tables']:
             names = table['names']
             if len(names) == 1 or used.isdisjoint(names):
                 continue
-            named = [
-                name for name in names if _cites(question, name.casefold())
-            ]
-            if len(named) == 1 and used.intersection(names) != set(named):
+            for text in evidence:
+                question = _without_literals(text).casefold()
+                named = [
+                    name for name in names if _cites(question, name.casefold())
+                ]
+                if named:
+                    break
+            if len(named) != 1:
+                if self.target.partition('.')[0] not in names:
+                    continue
+                if len(names) <= 4:
+                    return f'Which table should I use, {" or ".join(names)}?'
+                return 'Which table should supply the data for this prediction?'
+            if used.intersection(names) != set(named):
                 raise ValueError(
                     f'Use the named table {named[0]} consistently. '
                     'The other tables with these columns have different rows.'
                 )
+        return None
 
     def grouping_question(
         self, task: dict[str, Any], columns: set[str], schema: Schema
@@ -1571,10 +1585,11 @@ class _Run:
                         'Which entity or group should each prediction cover?',
                     )
                 intent.check(schema, columns, question)
-                intent.check_table_names(task)
-                grouping = intent.grouping_question(task, columns, schema)
-                if grouping:
-                    return self.finish('clarify', grouping)
+                ask = intent.table_question(task) or intent.grouping_question(
+                    task, columns, schema
+                )
+                if ask:
+                    return self.finish('clarify', ask)
                 if intent.aggregate and not (
                     _PERIOD.search(question)
                     or _PERIOD.search(task.get('context', ''))
