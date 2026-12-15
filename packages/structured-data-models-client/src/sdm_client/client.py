@@ -469,7 +469,8 @@ class SDMClient:
         or restrict frames before building the schema.
         Use context for business definitions or units the data cannot explain.
         The agent infers grouping and asks when the choice is unclear.
-        Check the result status and review the query before using it.
+        For a clarification, show result.message and call
+        result.clarify(user_answer, schema). Review a ready query before use.
         """
         return generate(
             question,

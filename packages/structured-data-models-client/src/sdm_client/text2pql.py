@@ -191,6 +191,17 @@ def _skill() -> str:
     )
 
 
+_Turns = tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
+class _Conversation:
+    question: str
+    context: str | None
+    max_steps: int
+    turns: _Turns
+
+
 @dataclass(frozen=True)
 class Text2PQLResult:
     """Only ready results contain a validated query. Token usage may be unavailable."""
@@ -203,6 +214,33 @@ class Text2PQLResult:
     rows_read: int
     validation_errors: int
     tokens: int | None
+    _conversation: _Conversation | None = field(
+        init=False, default=None, repr=False, compare=False
+    )
+
+    def clarify(self, user_answer: str, schema: Schema) -> Text2PQLResult:
+        """Answer this result's clarification and return a fresh, checked result.
+
+        The SDK keeps the conversation, business context and per-call step
+        limit. It reads and validates against the schema supplied here.
+        """
+        prior = self._conversation
+        if self.status != 'clarify' or prior is None:
+            raise StructuredDataError(
+                'Use clarify() on a clarification returned by Text2PQL.',
+                code='INVALID_REQUEST',
+            )
+        if not isinstance(user_answer, str) or not user_answer.strip():
+            raise StructuredDataError(
+                'Provide a non-empty text answer.', code='INVALID_REQUEST'
+            )
+        return generate(
+            prior.question,
+            schema,
+            context=prior.context,
+            max_steps=prior.max_steps,
+            turns=(*prior.turns, (self.message, user_answer)),
+        )
 
 
 class _Action(BaseModel, extra='forbid', strict=True):
@@ -236,6 +274,7 @@ _BUDGET_MESSAGE = (
     'Try specifying the metric, what to group by and the time period.'
 )
 _PERIOD_QUESTION = 'What time period should the prediction cover?'
+_GROUP_QUESTION = 'Which column should define each prediction group?'
 # A duration sets the horizon. A recurring frequency alone leaves it open.
 _ONES = 'one two three four five six seven eight nine'.split()
 _TEENS = 'ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen'.split()
@@ -393,7 +432,7 @@ class _Plan(_Action):
                 raise ValueError('Unknown measure')
 
     def grouping_question(
-        self, question: str, columns: set[str], schema: Schema
+        self, task: dict[str, Any], columns: set[str], schema: Schema
     ) -> str | None:
         """Catch a dropped or replaced group when the user names a column."""
         pattern = re.compile(
@@ -402,7 +441,7 @@ class _Plan(_Action):
             r'(?=[.,?!]|$|\s+(?:in|for|over|during|next|with|where|together)\b)'
         )
         # A later clarification can replace the original grouping.
-        for line in reversed(question.splitlines()):
+        for line in reversed(task['question'].splitlines()):
             text = _TOKEN.sub(
                 lambda m: ' ' if m[0][0] in ("'", '"') else m[0], line
             )
@@ -413,9 +452,24 @@ class _Plan(_Action):
             return None
 
         for cue, first, second in matches:
-            for label in (first, second):
-                if not label:
+            labels = [first, second] if second else [first]
+            for turn in reversed(task.get('clarifications', ())):
+                prompt = turn['prompt']
+                if prompt != _GROUP_QUESTION and not all(
+                    _cites(prompt.casefold(), name.rpartition('.')[2])
+                    for name in labels
+                ):
                     continue
+                reply = turn['answer'].strip().rstrip('.?!').casefold()
+                chosen = [
+                    name
+                    for name in labels
+                    if reply in (name, name.rpartition('.')[2])
+                ]
+                if len(chosen) == 1:
+                    labels = chosen
+                    break
+            for label in labels:
                 names = [
                     name
                     for name in columns
@@ -434,7 +488,7 @@ class _Plan(_Action):
                     for link in schema.link_report().links
                 ):
                     continue
-                return 'Which column should define each prediction group?'
+                return _GROUP_QUESTION
         return None
 
     def repeated(self) -> bool:
@@ -592,6 +646,7 @@ def _messages(
     schema: Schema,
     *,
     tools: bool = True,
+    turns: _Turns = (),
     context: str | None = None,
 ) -> list[dict[str, str]]:
     task: dict[str, Any] = {
@@ -610,6 +665,10 @@ def _messages(
         )
     if context:
         task['context'] = context
+    if turns:
+        task['clarifications'] = [
+            {'prompt': prompt, 'answer': answer} for prompt, answer in turns
+        ]
     return [
         {
             'role': 'system',
@@ -1453,7 +1512,7 @@ class _Run:
                         'Which entity or group should each prediction cover?',
                     )
                 intent.check(schema, columns, question)
-                grouping = intent.grouping_question(question, columns, schema)
+                grouping = intent.grouping_question(task, columns, schema)
                 if grouping:
                     return self.finish('clarify', grouping)
                 if intent.aggregate and not (
@@ -1505,6 +1564,7 @@ class _Run:
         fields = (
             'question',
             'context',
+            'clarifications',
             'tables',
             'schema_format',
             'response_format',
@@ -1568,7 +1628,9 @@ class _Run:
     ) -> _Roles | Text2PQLResult:
         """Select the grouping link without seeing the draft or sampled values."""
         request: dict[str, Any] = {
-            k: task[k] for k in ('question', 'context') if k in task
+            k: task[k]
+            for k in ('question', 'context', 'clarifications')
+            if k in task
         }
         request['role_choices'] = list(choices.values())
         targets = _link_targets(
@@ -1833,6 +1895,7 @@ def generate(
     *,
     context: str | None = None,
     max_steps: int = 5,
+    turns: _Turns = (),
 ) -> Text2PQLResult:
     """Run a bounded dialogue. Sample only filters in the checked plan."""
     if type(max_steps) is not int or not 3 <= max_steps <= 10:
@@ -1870,16 +1933,30 @@ def generate(
         f'{name}.{column}' for name, t in schema.tables.items() for column in t
     }
     run = _Run(max_steps)
-    unquoted = _TOKEN.sub(
-        lambda m: ' ' if m[0][0] in ("'", '"', '`') else m[0], question
-    )
-    if _CONTROL_REQUEST.search(unquoted):
-        return run.finish(
-            'unsupported',
-            'Please ask only for a prediction about the supplied data.',
+    # Only the user's words may support a filter, link or time window.
+    inputs = [question, *(answer for _, answer in turns)]
+    for text in inputs:
+        unquoted = _TOKEN.sub(
+            lambda m: ' ' if m[0][0] in ("'", '"', '`') else m[0], text
         )
-    messages = _messages(question, schema, context=context)
+        if _CONTROL_REQUEST.search(unquoted):
+            return run.finish(
+                'unsupported',
+                'Please ask only for a prediction about the supplied data.',
+            )
+    messages = _messages(
+        '\n'.join(inputs), schema, context=context, turns=turns
+    )
     plan = run.screen(messages[1], schema, columns)
-    if isinstance(plan, Text2PQLResult):
-        return plan
-    return run.draft(schema, messages, plan)
+    result = (
+        plan
+        if isinstance(plan, Text2PQLResult)
+        else run.draft(schema, messages, plan)
+    )
+    if result.status == 'clarify':
+        object.__setattr__(
+            result,
+            '_conversation',
+            _Conversation(question, context, max_steps, turns),
+        )
+    return result

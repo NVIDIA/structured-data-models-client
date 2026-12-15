@@ -159,7 +159,7 @@ The model can still make the same mistake twice.
 | Status | What to do |
 | --- | --- |
 | `ready` | Review the measure, time window, filters and grouping before using `result.query`. A valid query can still misunderstand the question. |
-| `clarify` | Show `result.message` to the user. Resubmit the question, the clarification and the reply together. |
+| `clarify` | Show `result.message` and pass the answer to `result.clarify(user_answer, schema)`. |
 | `unsupported` | Check the available columns and PQL features. If a business term maps to an existing field, explain that mapping in `context`. |
 | `failed` | Planning, validation or review could not finish within the call limit. Inspect the question and available data. |
 
@@ -170,20 +170,35 @@ one call. Verifying an inferred measure or a count takes one extra call.
 Checking an inferred relationship can take another call. Allow extra
 steps for lookups or repairs.
 
-Calls are stateless. Your application collects the answer and handles
-the next result the same way as the first. This example shows how to
-resubmit a question after the user supplies a missing time period.
+## Answer a clarification
+
+Your application collects the answer. In a terminal, you can use `input()`.
+A chat application can keep the result until the user replies.
 
 ```python
-if result.status == "clarify":
-    answer = "Next seven days"
-    result = SDMClient.text2pql(
-        f"{question}\n{result.message}\n{answer}", schema
-    )
+result = SDMClient.text2pql("How many Web sales will each store have?", schema)
+while result.status == "clarify":
+    user_answer = input(result.message + " ")
+    result = result.clarify(user_answer, schema)
+
+if result.query is not None:
+    print(result.query.text)
+else:
+    print(result.message)
 ```
 
-Pass the same `context` again if you supplied it. A `failed` result
-means the client could not verify a query. It carries no partial query.
+For example, if the agent asks for the time period, reply “Next seven days.”
+The new result can have any of the four statuses. Each call gets the same
+`max_steps` limit and reports its own usage. An empty answer or a call on
+a result that did not ask for clarification raises `StructuredDataError`
+with code `INVALID_REQUEST`.
+
+The clarification result keeps the original question, follow-up questions,
+answers and business context locally. The SDK sends that history to the
+configured chat model on the next call. Keep the result private to that
+conversation. No server session is required. The SDK checks the supplied
+schema and permissions again and takes fresh samples as needed. The
+clarification result retains no graph or previews.
 
 Temporary connection errors, timeouts and HTTP 408, 429, 500, 502, 503
 and 504 get one automatic retry of the affected model call. If
