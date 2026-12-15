@@ -9,13 +9,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import sys
 import tempfile
 import time
 from pathlib import Path
-from statistics import median
-from unittest.mock import patch
 
 import pandas as pd
 from sdm_client import (
@@ -27,6 +24,13 @@ from sdm_client import (
 )
 from sdm_client import text2pql as agent
 from text2pql_cases import Case, holdout
+from text2pql_metrics import (
+    Trace,
+    budgets,
+    by_budget,
+    exact,
+    metrics,
+)
 
 FIXTURES = (
     Path(__file__).resolve().parents[2]
@@ -64,7 +68,6 @@ def suites():
             time_columns={'sales': 'date'},
             relationships=[Relationship('sales', 'buyer', 'customers', 'id')],
         ),
-        ['customers.gender', 'customers.region', 'sales.channel'],
         [
             Case(
                 'promotion',
@@ -134,7 +137,6 @@ def suites():
             primary_keys={'readings': 'seq'},
             time_columns={'readings': 'observed'},
         ),
-        ['readings.tariff'],
         [
             Case(
                 'meter',
@@ -168,7 +170,6 @@ def suites():
         dict(
             primary_keys={'visits': 'visit_id'}, time_columns={'visits': 'day'}
         ),
-        ['visits.status'],
         [
             Case(
                 'no-shows',
@@ -198,7 +199,6 @@ def suites():
     yield (
         {'budget': budget},
         dict(primary_keys={'budget': ['store', 'month']}),
-        [],
         [
             Case(
                 'pair',
@@ -212,7 +212,6 @@ def suites():
     yield (
         data,
         options,
-        [],
         [
             Case(
                 'shipping',
@@ -239,7 +238,6 @@ def suites():
                 'products': 'created_at',
             },
         ),
-        [],
         [
             Case(
                 'clock',
@@ -266,7 +264,6 @@ def suites():
             primary_keys={'events': 'event_id'},
             time_columns={'events': 'occurred_at'},
         ),
-        ['events.device'],
         [
             Case(
                 'device-count',
@@ -291,13 +288,12 @@ def suites():
 
 def guardrails():
     """Contrast ambiguous, unsupported and answerable questions on the same data."""
-    data, options, allowed, _ = next(suites())
+    data, options, _ = next(suites())
     metric = 'Total credits by promotion over the next 30 days.'
     definition = 'Credits are sales.amount. Only sales through the Web channel earn credits.'
     yield (
         data,
         options,
-        allowed,
         [
             Case(
                 'unrelated-task',
@@ -375,14 +371,6 @@ def guardrails():
     )
 
 
-def canonical(text):
-    # Preserve literal spelling and whitespace. Only normalize outside literals.
-    return [
-        part if i % 2 else ''.join(part.split()).lower()
-        for i, part in enumerate(re.split("('[^']*')", text))
-    ]
-
-
 def matches_history(query, reference):
     # Compare actual entities, anchors and labels, including zero-valued groups.
     try:
@@ -399,66 +387,50 @@ def matches_history(query, reference):
     return True
 
 
-def score(case, schema, mode, allowed):
-    start = time.monotonic()
-    result = None
-    query = None
-    if mode == 'skill':
-        raw, tokens = agent._chat(
-            agent._messages(
-                case.question,
-                schema,
-                case.groups,
-                allowed,
-                tools=False,
-                context=case.context,
-            )
+def skill_only(case, schema):
+    raw, _ = agent._chat(
+        agent._messages(
+            case.question, schema, tools=False, context=case.context
         )
-        try:
-            action = agent._ACTION.validate_json(raw)
-            if isinstance(action, agent._Query) and action.action == 'query':
-                query = PredictiveQuery(
-                    action.pql,
-                    schema,
-                    via=action.via,
-                    window_on=action.window_on,
-                )
-                agent.validate(query)
-                status = 'ready'
-            else:
-                status = action.action
-        except (StructuredDataError, ValueError):
-            status = 'failed'
-    else:
-        # Corrupt only the first proposal. The validator and all repairs are real.
-        chat = agent._chat
-
-        inject = mode == 'repair'
-
-        def seeded(messages):
-            nonlocal inject
-            if inject and 'plan' in json.loads(messages[1]['content']):
-                inject = False
-                return json.dumps({'action': 'query', 'pql': case.broken}), 0
-            return chat(messages)
-
-        with patch.object(agent, '_chat', seeded):
-            result = SDMClient.text2pql(
-                case.question,
-                schema.with_text2pql_values(allowed),
-                context=case.context,
-                group_by=case.groups,
+    )
+    try:
+        action = agent._ACTION.validate_json(raw)
+        if isinstance(action, agent._Query) and action.action == 'query':
+            query = PredictiveQuery(
+                action.pql, schema, via=action.via, window_on=action.window_on
             )
-        status, query, tokens = result.status, result.query, result.tokens
+            agent.validate(query)
+            return 'ready', query
+        return action.action, None
+    except (StructuredDataError, ValueError):
+        return 'failed', None
+
+
+def score(case, schema, mode, max_steps=5):
+    trace = Trace(case, mode)
+    result = None
+    start = time.monotonic()
+    try:
+        with trace.capture():
+            if mode == 'skill':
+                status, query = skill_only(case, schema)
+            else:
+                result = SDMClient.text2pql(
+                    case.question,
+                    schema,
+                    context=case.context,
+                    max_steps=max_steps,
+                )
+                status, query = result.status, result.query
+    except StructuredDataError as exc:
+        if exc.code != 'TRANSPORT_ERROR':
+            raise
+        status, query = 'transport_error', None
     elapsed = time.monotonic() - start
     correct = status == case.expected
-    exact = history = None
-    if query and status == 'ready' and case.expected.startswith('PREDICT'):
-        exact = (
-            canonical(query.text) == canonical(case.expected)
-            and query.via == case.via
-            and query.window_on == case.clock
-        )
+    match = history = None
+    if query and status == 'ready' and trace.answerable:
+        match = exact(case, query.text, query.via, query.window_on)
         reference = PredictiveQuery(
             case.expected, schema, via=case.via, window_on=case.clock
         )
@@ -469,29 +441,35 @@ def score(case, schema, mode, allowed):
             and (not case.clock or query.window_on == case.clock)
         )
     if mode == 'repair':
-        correct = correct and not inject and result.validation_errors > 0
+        correct = correct and trace.stages.get('injected_rejected', False)
+    verified = (
+        None
+        if mode == 'skill'
+        else bool(
+            match
+            and history
+            and trace.reviews['accepted_reference']
+            and trace.found_values()
+        )
+    )
+    errors = result.validation_errors if result else trace.rejections
     return dict(
         case=case.name,
         mode=mode,
         correct=correct,
-        exact=exact,
+        exact=match,
+        verified=verified,
+        max_steps=1 if mode == 'skill' else max_steps,
         history=history,
-        expected='ready'
-        if case.expected.startswith('PREDICT')
-        else case.expected,
+        expected='ready' if trace.answerable else case.expected,
         status=status,
         query=query.text if query else None,
         via=query.via if query else None,
         window_on=query.window_on if query else None,
         message=result.message if result else None,
         required_lookups=case.lookups,
-        lookups=result.lookups if result else (),
-        validation_errors=result.validation_errors if result else 0,
-        calls=result.calls - int(mode == 'repair' and not inject)
-        if result
-        else 1,
-        tokens=tokens,
-        rows_read=result.rows_read if result else 0,
+        validation_errors=errors,
+        **trace.finish(status, verified, errors),
         seconds=round(elapsed, 3),
     )
 
@@ -502,59 +480,48 @@ def summarize(paths):
         with path.open() as stream:
             rows.extend(json.loads(line) for line in stream)
     for model, mode in sorted({(r['model'], r['mode']) for r in rows}):
-        trials = [r for r in rows if (r['model'], r['mode']) == (model, mode)]
-        targets = [r for r in trials if r['expected'] == 'ready']
-        stops = [r for r in trials if r['expected'] != 'ready']
-        required = [r for r in trials if r['required_lookups']]
-        print(
-            json.dumps(
-                dict(
-                    model=model,
-                    mode=mode,
-                    sources=sorted({r['source'] for r in trials}),
-                    prompts=len({r['case'] for r in trials}),
-                    trials=len(trials),
-                    correct=sum(r['correct'] for r in trials),
-                    targets=len(targets),
-                    matching_labels_and_path=sum(r['correct'] for r in targets),
-                    exact=sum(r['exact'] is True for r in targets),
-                    wrong_queries=sum(
-                        r['status'] == 'ready' and not r['correct']
-                        for r in targets
-                    ),
-                    guardrails=len(stops),
-                    correct_stops=sum(r['correct'] for r in stops),
-                    unexpected_queries=sum(
-                        r['status'] == 'ready' for r in stops
-                    ),
-                    stopped_after_read=sum(bool(r['lookups']) for r in stops),
-                    filter_answers=sum(r['correct'] for r in required),
-                    required_lookups=len(required),
-                    found_all_columns=sum(
-                        set(r['required_lookups']) <= set(r['lookups'])
-                        for r in required
-                    ),
-                    lookups=sum(len(r['lookups']) for r in trials),
-                    rows_read=sum(r['rows_read'] for r in trials),
-                    validation_errors=sum(
-                        r['validation_errors'] for r in trials
-                    ),
-                    calls=sum(r['calls'] for r in trials),
-                    tokens=sum(r['tokens'] for r in trials)
-                    if all(r['tokens'] is not None for r in trials)
-                    else None,
-                    median_seconds=round(
-                        median(r['seconds'] for r in trials), 3
-                    ),
-                    misses=[
-                        f'{r["source"]}/{r["case"]}'
-                        for r in trials
-                        if not r['correct']
-                    ],
-                ),
-                indent=2,
-            )
-        )
+        subset = [r for r in rows if (r['model'], r['mode']) == (model, mode)]
+        for steps, trials in by_budget(subset):
+            print(json.dumps(summary(model, mode, steps, trials), indent=2))
+
+
+def summary(model, mode, steps, trials):
+    targets = [r for r in trials if r['expected'] == 'ready']
+    stops = [r for r in trials if r['expected'] != 'ready']
+    required = [r for r in trials if r['required_lookups']]
+    return dict(
+        model=model,
+        mode=mode,
+        max_steps=steps,
+        **metrics(trials),
+        sources=sorted({r['source'] for r in trials}),
+        prompts=len({r['case'] for r in trials}),
+        trials=len(trials),
+        correct=sum(r['correct'] for r in trials),
+        targets=len(targets),
+        matching_labels_and_path=sum(r['correct'] for r in targets),
+        exact=sum(r['exact'] is True for r in targets),
+        wrong_queries=sum(
+            r['status'] == 'ready' and not r['correct'] for r in targets
+        ),
+        guardrails=len(stops),
+        correct_stops=sum(r['correct'] for r in stops),
+        unexpected_queries=sum(r['status'] == 'ready' for r in stops),
+        stopped_after_read=sum(bool(r['lookups']) for r in stops),
+        filter_answers=sum(r['correct'] for r in required),
+        required_lookups=len(required),
+        found_all_columns=sum(
+            set(r['required_lookups'])
+            <= set(r.get('observed_columns', r['lookups']))
+            for r in required
+        ),
+        lookups=sum(len(r['lookups']) for r in trials),
+        rows_read=sum(r['rows_read'] for r in trials),
+        validation_errors=sum(r['validation_errors'] for r in trials),
+        misses=[
+            f'{r["source"]}/{r["case"]}' for r in trials if not r['correct']
+        ],
+    )
 
 
 def main():
@@ -600,7 +567,14 @@ def main():
         metavar=('INDEX', 'COUNT'),
         help='Run one zero-based partition of the questions',
     )
+    parser.add_argument(
+        '--compare-steps',
+        action='store_true',
+        help='Run each agent trial at five and eight steps',
+    )
     args = parser.parse_args()
+    if args.compare_steps and (args.check or args.summarize):
+        parser.error('Use --compare-steps when collecting live results')
     if args.shard and not 0 <= args.shard[0] < args.shard[1]:
         parser.error('Expect 0 <= INDEX < COUNT')
     if args.summarize:
@@ -615,7 +589,7 @@ def main():
                 if args.guardrails
                 else suites()
             )
-            for index, (data, options, allowed, cases) in enumerate(datasets):
+            for index, (data, options, cases) in enumerate(datasets):
                 if args.shard:
                     offset, count = args.shard
                     cases = [
@@ -664,17 +638,15 @@ def main():
                         for mode in args.modes:
                             if mode == 'repair' and not case.broken:
                                 continue
-                            row = score(case, schema, mode, allowed)
-                            print(
-                                json.dumps(
-                                    dict(
-                                        source=source,
-                                        model=os.environ['SDM_LLM_MODEL'],
-                                        **row,
-                                    )
-                                ),
-                                flush=True,
-                            )
+                            for steps in budgets(mode, args.compare_steps):
+                                row = score(case, schema, mode, steps)
+                                row.update(
+                                    source=source,
+                                    model=os.environ['SDM_LLM_MODEL'],
+                                    paired=args.compare_steps
+                                    and mode != 'skill',
+                                )
+                                print(json.dumps(row), flush=True)
 
 
 if __name__ == '__main__':

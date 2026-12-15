@@ -22,11 +22,12 @@ Writing the query itself is in [`pql.md`](pql.md).
 `SDMClient.text2pql` uses the query guidance here and in that reference.
 Configure an authorized chat endpoint before using it. That endpoint sees
 the question, optional business context, graph metadata, validation feedback
-and any allowed samples.
-Start with `SDMClient.text2pql(question, schema)`. Grouping is inferred.
-Only a schema configured with `schema.with_text2pql_values(columns)` allows
-value previews. This controls what samples the chat model may see. Review
-the query before calling a prediction endpoint.
+and sampled filter values with counts. Only supply rows and columns
+approved for the endpoint and the user. Restrict access in the Source
+or filter the data before building the schema.
+Start with `SDMClient.text2pql(question, schema)`. The agent infers grouping
+and selects filters. The SDK handles lookups. Review the query before
+calling a prediction endpoint.
 
 ## Translating a question
 
@@ -62,6 +63,9 @@ The prediction date is supplied separately. A relative interval is enough.
   answer, such as which metric to predict. Ask about the business choice,
   never PQL syntax. When the user names a table and a measure, use them
   literally. Do not ask whether they wanted a different measure.
+- Infer what one prediction represents. Use the full key for an entity
+  and group by an attribute only when requested. If several groupings
+  fit, ask which one to use. Never drop a requested dimension.
 - Use exact schema names. Respect the physical unit of a measure. A numeric
   column can have a categorical semantic type because it has few distinct
   values. Let the SDK check whether an aggregation is valid.

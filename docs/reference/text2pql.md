@@ -34,10 +34,10 @@ and time choices, without sampling data or calling a prediction endpoint.
 
 ## Configure the chat model
 
-**Start with GPT-5.2** if your endpoint offers it. In one comparison across
-six models it passed 56 of 61 synthetic trials. It returned no query in
-all 26 cases that required a clarification or refusal. It also stopped on
-four answerable requests. Check your own questions and business definitions
+GPT-5.2 passed 56 of 61 synthetic trials in an earlier six-model comparison
+with preset sampling permissions and grouping hints. That result does not
+measure automatic selection in this version.
+Check your own questions and business definitions
 before relying on any model.
 
 The SDK has no built-in model choice. Use the model ID from your provider.
@@ -51,11 +51,16 @@ or run a local server on localhost. If the server requires a bearer token,
 set `SDM_LLM_API_KEY` in the process environment. The client does not follow
 redirects or load a dotenv file.
 
-Choose an endpoint authorized to receive the question, any business
-context, **all schema names,
-types, keys and relationships**, validation feedback and any values you
-allow below. Limit the schema to permitted history before calling. The
-agent does not apply a time cutoff or decide who may see the data.
+**Only supply data that both the user and your configured model may see.**
+The endpoint receives the question, optional context, schema metadata
+including names, types, keys and links, and validation feedback. It can
+also receive sample values and counts from any column the agent selects
+as a filter. There is no separate column permission setting in Text2PQL.
+Remove sensitive columns and restrict rows to authorized history before
+building the graph. Use a restricted view or connector credentials for a
+Source, or filter and project your Pandas frames first. The agent applies
+no time cutoff.
+
 Tables with identical column definitions, keys, timestamps and outgoing
 links share a description in the prompt. For larger graphs, the first
 step shows types for the table definitions most relevant to the question
@@ -67,8 +72,7 @@ The client blocks common direct requests to reveal or override instructions
 before contacting the model. The model screens other requests, including
 predictions mixed with unrelated tasks. These checks can miss a request or
 decline a valid one. Enforce access control in your application and Source.
-Restrict the schema and permitted samples to what the person receiving
-the answer may see. Treat model messages as untrusted text. The client
+Treat model messages as untrusted text. The client
 suppresses direct repeats of sampled values in clarification and refusal
 messages, but a model can still paraphrase data or include it in PQL.
 
@@ -89,9 +93,6 @@ schema = Schema.from_data(
     primary_keys={"sales": "id"},
     time_columns={"sales": "day"},
 )
-# Configure preview permissions once, after building the graph.
-schema = schema.with_text2pql_values(["sales.channel"])
-
 question = "How many Web sales will each store have over the next 7 days?"
 result = SDMClient.text2pql(question, schema)
 if result.query is not None:
@@ -112,8 +113,10 @@ asks about online sales. The client can verify that `Web` appears in
 PREDICT COUNT(sales.* WHERE sales.channel = 'Web', 0, 7, days) FOR EACH sales.store
 ```
 
-The agent infers the grouping. If a chart requires specific output columns,
-pass them in `group_by`. The client checks the columns in order. Keep the returned
+The agent infers what each prediction represents. For a specific chart,
+say which groups you want in the question. If the choice is unclear,
+the agent asks for clarification. The SDK checks the inferred grouping
+against the query, including composite key order. Keep the returned
 query object so a selected relationship (`via`) or time table (`window_on`)
 stays attached. For one prediction per entity, use its key. Asking for
 one prediction per name can combine different entities with the same name.
@@ -194,7 +197,7 @@ restart planning, repeat data lookups or consume a separate reasoning step.
 
 Call `SDMClient.text2pql` with the schema, the question and any trusted
 business definitions. Keep a human review step before prediction. If a
-chart needs a specific grouping, pass the columns in `group_by`. To check
+chart needs a specific grouping, name it in the question. To check
 a draft on past data, call `result.query.labels` with a sample size and
 a historical anchor date. Compare the labels to your own calculation.
 Rankings need a separate check with the candidate list.
@@ -208,22 +211,16 @@ against the same schema you will use for prediction.
 
 ## How the lookup works
 
-By default the model receives schema metadata and no column samples.
-An application can call `schema.with_text2pql_values(["sales.channel"])`
-to return a separate schema with a list of columns approved for sampling.
-Use the returned schema for subsequent calls. The original stays unchanged.
-Each call replaces the list. Pass `[]` to disable sampling on the new copy.
-If you used the earlier draft, move the `value_columns` argument here.
+The model identifies relevant filter columns. The SDK checks them against
+the supplied graph and previews up to four before drafting. Later lookups
+are limited to filters in that plan. Grouping alone reads no values.
 
-Keep this configuration in trusted application code. It controls samples sent
-to the model. Access to query fields and rows still depends on your
-application and Source. The agent selects relevant columns from the
-question and previews up to four approved filter columns before drafting.
-Further lookups must be both planned and approved.
-Each lookup reads one column from a frame or a
-[Source](data-providers.md). SQL connectors and custom Sources use typed
-requests. The model cannot supply SQL. A scan works when preview is unavailable.
-The client checks equality again locally when a source returns extra rows.
+The SDK reads one column at a time from Pandas or sends typed requests to a
+[Source](data-providers.md). SQL connectors generate their own SQL. The model
+never supplies SQL. For custom Sources, the SDK requests a preview when
+supported and otherwise uses a bounded scan. A denied read blocks further
+lookups on that column for the call. The SDK checks exact matches locally
+even when a Source accepts a filter and returns extra rows.
 
 Build a Source-backed schema with `Schema.from_source`. Use simple logical
 names without dots or backticks for the agent. For semantic models, the

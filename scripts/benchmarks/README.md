@@ -192,8 +192,12 @@ to select any of the following.
 | Mode | What it measures |
 | --- | --- |
 | `skill` | One call with the question, schema and PQL instructions. The validator checks the result without feedback. |
-| `agent` | The same skill with request screening, permitted previews, validation feedback and a separate check of the result. |
+| `agent` | The same skill with request screening, automatic filter previews, validation feedback and independent review. |
 | `repair` | Three extra trials per source inject a missing column, syntax error or missing relationship choice after screening. The real validator must reject the proposal and the model must fix it. The injected step uses one step of the budget and counts as zero model calls. |
+
+The question, graph and optional business context are the only task inputs.
+Expected groups, lookup columns, query text and path choices stay with the
+scorer. The repair mode injects one deliberately invalid draft.
 
 For 14 answerable questions, the scorer compares up to 50 historical
 entities, anchors and labels with a hand-written query on the same data.
@@ -207,6 +211,42 @@ serious failure. For five questions requiring a value, inspect
 `required_lookups`, `lookups` and the final filter together. Latency covers
 generation through review and excludes historical scoring. Compare the
 same model and source mix across runs. Results can vary between calls.
+
+### Reading the stage scores
+
+Start with `unverified_returns`. The goal is zero. A verified agent answer
+must match the reference PQL and options, reproduce the historical labels,
+find the required values and pass review. A different expression can be
+equivalent. Inspect it before counting it as correct. The one-call skill
+baseline has no reviewer and is scored separately.
+
+Both scripts collect these scores during each trial without extra model
+calls. Each stage reports how many checks passed and how many were scored.
+A skipped stage adds no review or validation credit. The recorder saves
+counts and column names without recording prompts or previews. The
+existing result includes query literals and messages. Keep results private.
+
+| Score | What it checks |
+| --- | --- |
+| `intent`, `guardrail` | Did screening choose the expected action? Did a request requiring a stop end with the right status? |
+| `aggregation`, `tables`, `columns` | Did the plan select the reference operation, tables, measure and filter fields? |
+| `grouping`, `relationship`, `window_on` | Did the plan preserve the ordered group key? Did the first draft choose the required link and time table? |
+| `exploration`, `no_extra_reads` | Did the SDK find the required values on their own columns? Did it avoid unrelated lookups? |
+| `first_draft`, `generation` | Did the first model draft match the reference? Did a trial that reached validation return a verified answer? |
+| `validation`, `injected_rejected`, `recovery` | Did a proposal pass validation? Did the validator catch the seeded error? Did a correction reach a verified answer or the expected stop? |
+| `review`, `final_review` | Did all review decisions and the last decision in each trial agree with the reference? The review counts separate accepted mismatches from rejected matches. |
+| `median_seconds`, `tokens`, `calls` | How long did generation take? How many tokens and completed model replies did it use? Missing token counts stay unknown. |
+
+Use `--compare-steps` on a live run of either script to compare the default
+five steps with eight. Each agent or repair trial runs twice with independent
+state. The skill baseline runs once. Summaries split results by budget and
+reject incomplete or duplicate pairs. Compare unverified returns first,
+then the number of verified answers, latency and usage.
+
+```bash
+python scripts/benchmarks/text2pql.py --modes agent repair --compare-steps > /tmp/steps.jsonl
+python scripts/benchmarks/text2pql.py --summarize /tmp/steps.jsonl
+```
 
 ### Guardrails and business context
 
@@ -235,8 +275,8 @@ measure transfer to new schemas and vocabulary. They do not represent 200
 independently written user requests.
 
 To measure all 200 questions once, distribute them across four sources.
-The lookup score counts a question only when the agent requested every
-required column. It does not establish whether the values were used correctly.
+The exploration score requires the reference values on each required
+column. Check the generated filter separately.
 A partition index starts at zero. Use all four partitions exactly once.
 
 ```bash

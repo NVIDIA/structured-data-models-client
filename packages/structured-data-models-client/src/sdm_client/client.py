@@ -456,7 +456,6 @@ class SDMClient:
         schema: Schema,
         *,
         context: str | None = None,
-        group_by: Sequence[str] = (),
         max_steps: int = 5,
     ) -> Text2PQLResult:
         """Ask an LLM to draft a relational query. No prediction is run.
@@ -464,17 +463,18 @@ class SDMClient:
         Set SDM_LLM_ENDPOINT (full chat completions URL), SDM_LLM_MODEL
         and optionally SDM_LLM_API_KEY. The endpoint receives the question,
         optional business context, schema metadata and validation feedback.
-        To let the agent look up filter values, first allow safe columns
-        with schema.with_text2pql_values(). Restrict the schema to authorized history.
+        The SDK automatically samples relevant filter columns and sends
+        values and counts to that endpoint. Supply only rows and columns
+        approved for the model and the user. Enforce access in your Source
+        or restrict frames before building the schema.
         Use context for business definitions or units the data cannot explain.
-        Grouping is inferred unless group_by specifies the output columns.
+        The agent infers grouping and asks when the choice is unclear.
         Check the result status and review the query before using it.
         """
         return generate(
             question,
             schema,
             context=context,
-            group_by=group_by,
             max_steps=max_steps,
         )
 

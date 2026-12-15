@@ -690,41 +690,6 @@ class Schema:
     sent.
     """
 
-    _text2pql_values: tuple[str, ...] = ()
-
-    def with_text2pql_values(self, columns: Sequence[str]) -> Schema:
-        """Return a schema copy allowing Text2PQL to sample only these columns.
-
-        Use table.column names. The list replaces any previous permissions.
-        An empty list disables previews. Rows and the Source are shared.
-        This controls samples sent to the chat model, not access to predictions.
-        """
-        allowed = self._checked_columns(columns)
-        copied = self.snapshot()
-        copied._text2pql_values = tuple(dict.fromkeys(allowed))
-        return copied
-
-    def _checked_columns(self, columns: Sequence[str]) -> tuple[str, ...]:
-        if isinstance(columns, Sequence) and not isinstance(
-            columns, (str, bytes)
-        ):
-            names = tuple(columns)
-            for name in names:
-                if not isinstance(name, str) or name.count('.') != 1:
-                    break
-                table, column = name.split('.')
-                if (
-                    table not in self.tables
-                    or column not in self.tables[table].columns
-                ):
-                    break
-            else:
-                return names
-        raise StructuredDataError(
-            'Specify existing columns as a list of table.column names.',
-            code='INVALID_REQUEST',
-        )
-
     def check_consistent(self) -> None:
         r"""Refuse any column whose storage and meaning contradict, and any
         relationship that cannot join.
@@ -1134,7 +1099,6 @@ class Schema:
         copied._inference = copy.deepcopy(getattr(self, '_inference', None))
         copied._engine_tables = self._engine_tables
         copied._conversion_notes = self._conversion_notes
-        copied._text2pql_values = self._text2pql_values
         return copied
 
     @classmethod

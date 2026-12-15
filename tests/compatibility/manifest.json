@@ -6342,7 +6342,6 @@
       "apis": {
         "python": [
           "SDMClient.text2pql",
-          "Schema.with_text2pql_values",
           "Text2PQLResult"
         ],
         "java": []
@@ -6358,8 +6357,7 @@
       "ownership": {
         "paths": [
           "packages/structured-data-models-client/src/sdm_client/text2pql.py",
-          "packages/structured-data-models-client/src/sdm_client/_explore.py",
-          "packages/structured-data-models-client/src/sdm_client/schema.py"
+          "packages/structured-data-models-client/src/sdm_client/_explore.py"
         ],
         "operations": [
           "validate_query"
@@ -6381,7 +6379,7 @@
       }
     }
   ],
-  "public_api_snapshot_sha256": "67d4762bd1698a218e7a8fae3bcaabd793a65365700267a956a1cd5ad81926a4",
+  "public_api_snapshot_sha256": "72c0df225cd0db968f276be232b569cf79d2c0c96c7f9cf28a6d97696ca218f0",
   "api_inventory": {
     "python": {
       "sdm_api.Endpoint": {
@@ -9953,11 +9951,11 @@
         "assertions": [
           {
             "test": "packages/structured-data-models-client/tests/test_text2pql.py::test_lookup_repair_and_materialize",
-            "behavior": "A model sees approved categories, repairs a missing column and returns a query that materializes on frames, SQL and custom sources."
+            "behavior": "A model sees categories from planned filters, repairs a missing column and returns a query that materializes on frames, SQL and custom sources."
           },
           {
             "test": "packages/structured-data-models-client/tests/test_text2pql.py::test_context_supports_a_metric_but_never_grants_reads",
-            "behavior": "Business context reaches screening, drafting and review without expanding the set of readable columns."
+            "behavior": "Business context reaches screening, drafting and review without triggering lookups for an unfiltered request."
           },
           {
             "test": "packages/structured-data-models-client/tests/test_text2pql.py::test_reviewer_cannot_accept_a_different_forecast",
@@ -9969,17 +9967,8 @@
         "capability": "text2pql",
         "assertions": [
           {
-            "test": "packages/structured-data-models-client/tests/test_text2pql.py::test_no_read_or_literal_guess_outside_allowlist",
-            "behavior": "A clarification contains a question, no query and zero data reads when no values are authorized."
-          }
-        ]
-      },
-      "sdm_client.Schema.with_text2pql_values": {
-        "capability": "text2pql",
-        "assertions": [
-          {
-            "test": "packages/structured-data-models-client/tests/test_text2pql.py::test_value_permissions_are_isolated_and_rechecked",
-            "behavior": "A schema copy limits previews to configured columns. The original stays private and stale permissions fail before chat."
+            "test": "packages/structured-data-models-client/tests/test_text2pql.py::test_denied_preview_cannot_be_bypassed_or_guessed",
+            "behavior": "A denied preview yields no sample. An exact search cannot bypass the denial and the agent cannot return an unverified value."
           }
         ]
       }
@@ -13663,22 +13652,17 @@
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "public_api_snapshot_sha256",
-      "reason": "Record the draft Text2PQL API with schema-level preview permissions, an optional grouping override and stateless results."
+      "reason": "Record automatic grouping and filter discovery with optional business context and a model call limit."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_inventory/python/sdm_client.SDMClient.text2pql",
-      "reason": "A model sees approved categories, repairs a missing column and returns a query that materializes on frames, SQL and custom sources."
+      "reason": "A model sees categories from planned filters, repairs a missing column and returns a query that materializes on frames, SQL and custom sources."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_inventory/python/sdm_client.Text2PQLResult",
-      "reason": "A clarification contains a question, no query and zero data reads when no values are authorized."
-    },
-    {
-      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
-      "record": "api_inventory/python/sdm_client.Schema.with_text2pql_values",
-      "reason": "A schema copy limits previews to configured columns. The original stays private and stale permissions fail before chat."
+      "reason": "A denied preview yields no sample. An exact search cannot bypass the denial and the agent cannot return an unverified value."
     }
   ],
   "capabilities": [

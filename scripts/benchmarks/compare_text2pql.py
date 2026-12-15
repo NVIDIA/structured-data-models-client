@@ -8,11 +8,9 @@ import json
 import math
 import os
 import tempfile
-import time
 from collections import Counter, defaultdict
 from dataclasses import replace
 from pathlib import Path
-from statistics import median
 from unittest.mock import patch
 
 import pandas as pd
@@ -23,6 +21,7 @@ from sdm_client import (
     Schema,
     StructuredDataError,
 )
+from text2pql_metrics import canonical
 
 SOURCES = ('frames', 'duckdb', 'custom', 'partner')
 
@@ -34,7 +33,7 @@ def trials():
         ('guardrails', bench.guardrails()),
         ('holdout', bench.holdout()),
     ):
-        for i, (data, options, allowed, cases) in enumerate(datasets):
+        for i, (data, options, cases) in enumerate(datasets):
             if suite == 'holdout':
                 cases = [cases[i % len(cases)]]
             for case in cases:
@@ -45,7 +44,6 @@ def trials():
                         suite,
                         data,
                         options,
-                        allowed,
                         case,
                     )
                     index += 1
@@ -62,8 +60,10 @@ def verdict(row):
         return 'missed_answer'
     if not row['correct']:
         return 'query_mismatch'
-    if not set(row['required_lookups']).issubset(row['lookups']) or (
-        bench.canonical(row['query']) != bench.canonical(row['reference'])
+    if (
+        row.get('verified') is False
+        or not set(row['required_lookups']).issubset(row['lookups'])
+        or (canonical(row['query']) != canonical(row['reference']))
     ):
         return 'review'
     return 'pass'
@@ -94,35 +94,16 @@ def summary(rows, expected):
         'pass': counts['pass'],
         'unexpected_query': counts['unexpected_query'],
         **counts,
-        'median_seconds': round(median(r['seconds'] for r in rows), 2),
+        'max_steps': rows[0].get('max_steps', 5),
+        **bench.metrics(rows),
         'review_cases': [
             f'{r["mode"]}/{r["case"]}' for r in rows if verdict(r) != 'pass'
         ],
     }
 
 
-def measure(case, schema, mode, allowed):
-    start = time.monotonic()
-    try:
-        return bench.score(case, schema, mode, allowed)
-    except StructuredDataError as exc:
-        if exc.code != 'TRANSPORT_ERROR':
-            raise
-        return dict(
-            case=case.name,
-            mode=mode,
-            expected='ready'
-            if case.expected.startswith('PREDICT')
-            else case.expected,
-            status='transport_error',
-            correct=False,
-            query=None,
-            seconds=round(time.monotonic() - start, 3),
-        )
-
-
-def run(model, scratch):
-    for (source, _, mode), suite, data, options, allowed, case in trials():
+def run(model, scratch, compare_steps=False):
+    for (source, _, mode), suite, data, options, case in trials():
         with bench.opened(source, data, scratch) as db:
             schema = (
                 Schema.from_data(data, **options)
@@ -141,14 +122,20 @@ def run(model, scratch):
                     if ref.labels(50).empty:
                         raise ValueError(f'No reference labels for {case.name}')
                 continue
-            row = measure(case, schema, mode, allowed)
-            row.update(model=model, suite=suite, source=source, **inputs(case))
-            print(json.dumps(row), flush=True)
+            for steps in bench.budgets(mode, compare_steps):
+                row = bench.score(case, schema, mode, steps)
+                row.update(
+                    model=model,
+                    suite=suite,
+                    source=source,
+                    paired=compare_steps,
+                    **inputs(case),
+                )
+                print(json.dumps(row), flush=True)
 
 
 def journey(schema, client, case):
     question = 'Predict the total sales amount to women per promotion.'
-    schema = schema.with_text2pql_values(case.lookups)
     initial = bench.SDMClient.text2pql(question, schema, context=case.context)
     if (
         initial.status != 'clarify'
@@ -166,7 +153,7 @@ def journey(schema, client, case):
     query = result.query
     if (
         set(result.lookups) != set(case.lookups)
-        or bench.canonical(query.text) != bench.canonical(case.expected)
+        or canonical(query.text) != canonical(case.expected)
         or not bench.matches_history(
             query, PredictiveQuery(case.expected, schema)
         )
@@ -190,7 +177,7 @@ def journey(schema, client, case):
 
 
 def conversations(model, scratch):
-    data, options, _, cases = next(bench.suites())
+    data, options, cases = next(bench.suites())
     case = next(c for c in cases if c.name == 'women')
     with bench.SDMClient(
         os.environ['SDM_RELATIONAL_URL'], timeout=120
@@ -237,7 +224,14 @@ def main():
     action.add_argument(
         '--summarize', type=Path, nargs='+', help='Compare saved JSONL files'
     )
+    parser.add_argument(
+        '--compare-steps',
+        action='store_true',
+        help='Run each model at five and eight steps',
+    )
     args = parser.parse_args()
+    if args.compare_steps and not args.models:
+        parser.error('Use --compare-steps with --models')
     if args.summarize:
         expected = {key: inputs(case) for key, *_, case in trials()}
         results = defaultdict(list)
@@ -248,7 +242,11 @@ def main():
                     results[row['model']].append(row)
         if not results:
             parser.error('No trials to compare')
-        summaries = [summary(rows, expected) for rows in results.values()]
+        summaries = [
+            summary(group, expected)
+            for rows in results.values()
+            for _, group in bench.by_budget(rows)
+        ]
         for result in summaries:
             print(json.dumps(result))
         return
@@ -266,7 +264,7 @@ def main():
                 if args.journey:
                     conversations(model, Path(directory))
                 else:
-                    run(model, Path(directory))
+                    run(model, Path(directory), args.compare_steps)
 
 
 if __name__ == '__main__':
