@@ -1466,7 +1466,8 @@ def test_group_by_entity_can_use_its_identifier_without_a_parent_table(chat):
     assert result.query is not None and result.query.text == pql
 
 
-def test_named_table_wins_over_identical_table_before_preview(chat):
+@pytest.mark.parametrize('named', [True, False])
+def test_disambiguate_identical_tables_before_preview(chat, named):
     from sdm_client import Relationship
 
     data = tables()
@@ -1489,10 +1490,16 @@ def test_named_table_wins_over_identical_table_before_preview(chat):
         ANSWER,
         dict(action='accept', evidence='30 days'),
     )
-    result = SDMClient.text2pql(
-        'Total amount from orders for item b per user in the next 30 days.',
-        schema,
-    )
+    if named:
+        result = SDMClient.text2pql(
+            'Total amount from orders for item b per user in the next 30 days.',
+            schema,
+        )
+    else:
+        first = SDMClient.text2pql(QUESTION, schema)
+        assert first.status == 'clarify' and not first.lookups
+        assert 'orders' in first.message and 'archive' in first.message
+        result = first.clarify('Use orders.', schema)
     assert result.lookups == ('orders.item',)
     assert result.status == 'ready' and result.query.text == PQL
     assert all('private' not in r.text for r in chat.request_history)
