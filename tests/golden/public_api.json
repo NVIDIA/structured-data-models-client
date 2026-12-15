@@ -765,7 +765,9 @@
         "bases": [],
         "kind": "class",
         "public_attributes": [],
-        "public_methods": {},
+        "public_methods": {
+          "clarify": "(self, user_answer: 'str', schema: 'Schema') -> 'Text2PQLResult'"
+        },
         "signature": "(status: \"Literal['ready', 'clarify', 'unsupported', 'failed']\", message: 'str', query: 'PredictiveQuery | None', calls: 'int', lookups: 'tuple[str, ...]', rows_read: 'int', validation_errors: 'int', tokens: 'int | None') -> None"
       },
       "UnknownModelError": {

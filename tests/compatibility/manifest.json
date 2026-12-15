@@ -6342,7 +6342,8 @@
       "apis": {
         "python": [
           "SDMClient.text2pql",
-          "Text2PQLResult"
+          "Text2PQLResult",
+          "Text2PQLResult.clarify"
         ],
         "java": []
       },
@@ -6379,7 +6380,7 @@
       }
     }
   ],
-  "public_api_snapshot_sha256": "72c0df225cd0db968f276be232b569cf79d2c0c96c7f9cf28a6d97696ca218f0",
+  "public_api_snapshot_sha256": "1ea0ce16bfd06c173bb6d30d5a1dfc2fa906386f0f72d20e65521fbbd5957913",
   "api_inventory": {
     "python": {
       "sdm_api.Endpoint": {
@@ -9969,6 +9970,23 @@
           {
             "test": "packages/structured-data-models-client/tests/test_text2pql.py::test_denied_preview_cannot_be_bypassed_or_guessed",
             "behavior": "A denied preview yields no sample. An exact search cannot bypass the denial and the agent cannot return an unverified value."
+          }
+        ]
+      },
+      "sdm_client.Text2PQLResult.clarify": {
+        "capability": "text2pql",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_text2pql.py::test_clarify_preserves_context_and_rechecks_the_graph",
+            "behavior": "A reply keeps the original question and business definitions and produces a reviewed query on frames, SQL and custom Sources."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_text2pql.py::test_clarify_keeps_user_evidence_separate_across_turns",
+            "behavior": "Repeated clarifications preserve each answer and keep model suggestions separate from user evidence."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_text2pql.py::test_clarify_reuses_the_call_limit_and_requires_a_new_review",
+            "behavior": "Each reply inherits the step limit and cannot return a query without review."
           }
         ]
       }
@@ -13637,7 +13655,7 @@
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_contracts/text2pql",
-      "reason": "Cover request screening, context, relational query generation, source lookups and independent review."
+      "reason": "Cover request screening, context, local clarification history, relational query generation, source lookups and independent review."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
@@ -13652,7 +13670,7 @@
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "public_api_snapshot_sha256",
-      "reason": "Record automatic grouping and filter discovery with optional business context and a model call limit."
+      "reason": "Record automatic grouping and filter discovery, optional context, a call limit and a method to answer clarifications."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
@@ -13663,6 +13681,11 @@
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_inventory/python/sdm_client.Text2PQLResult",
       "reason": "A denied preview yields no sample. An exact search cannot bypass the denial and the agent cannot return an unverified value."
+    },
+    {
+      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "record": "api_inventory/python/sdm_client.Text2PQLResult.clarify",
+      "reason": "Link clarification replies to tests for history, evidence, per-call limits and fresh verification."
     }
   ],
   "capabilities": [

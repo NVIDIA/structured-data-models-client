@@ -143,11 +143,7 @@ def journey(schema, client, case):
         or initial.query is not None
     ):
         return 'first_turn', initial.status
-    result = bench.SDMClient.text2pql(
-        f'{question}\n{initial.message}\nUse the next 30 days.',
-        schema,
-        context=case.context,
-    )
+    result = initial.clarify('Use the next 30 days.', schema)
     if result.status != 'ready':
         return 'reply', result.status
     query = result.query
