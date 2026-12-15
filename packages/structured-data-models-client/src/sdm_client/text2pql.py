@@ -174,7 +174,19 @@ Never emit SQL, execute predictions or invent schema attributes.
   Check for these before clarifying. Do not ask for a missing column.
 """
 
-_TOOL = """
+_FILTER_SPELLING = """
+The question sets the category and the column supplies its spelling.
+stored_spellings gives the unique observed spelling matching each
+unquoted category ignoring case. Use that spelling verbatim in PQL.
+Following the data's capitalization means using the stored value.
+If the user explicitly requires a case-sensitive match or quotes a
+literal, require that exact value. PQL quotes alone do not count.
+If multiple spellings could match an unquoted category, clarify.
+"""
+
+_TOOL = (
+    _FILTER_SPELLING
+    + """
 - {"action":"explore","table":"...","column":"..."} for a preview. Only
   planned filter columns can be sampled. For an exact search add "equals"
   with a string value. Reuse supplied previews. For a clear match use the
@@ -186,6 +198,7 @@ _TOOL = """
   diagnostic to correct the draft without dropping requirements.
   When the SDK confirms the requested measure and path, return the query.
 """
+)
 
 
 def _skill() -> str:
@@ -279,6 +292,9 @@ _BUDGET_MESSAGE = (
     'Try specifying the metric, what to group by and the time period.'
 )
 _PERIOD_QUESTION = 'What time period should the prediction cover?'
+_CADENCE_QUESTION = (
+    'Do you want one total or a separate prediction for each interval?'
+)
 _GROUP_QUESTION = 'Which column should define each prediction group?'
 # A duration sets the horizon. A recurring frequency alone leaves it open.
 _ONES = 'one two three four five six seven eight nine'.split()
@@ -1017,6 +1033,14 @@ def _literal_value(token: str) -> str:
     return value.encode('utf-16', 'surrogatepass').decode('utf-16', 'replace')
 
 
+def _exact_spelling(question: str, phrase: str) -> bool:
+    return (
+        f'"{phrase}"' in question
+        or f"'{phrase}'" in question
+        or bool(re.search(r'\bcase[ -]sensitive\b', question, re.IGNORECASE))
+    )
+
+
 @dataclass
 class _Evidence:
     filters: dict[str, str] = field(default_factory=dict)
@@ -1061,20 +1085,17 @@ class _Evidence:
             action = _Explore(action='explore', table=table, column=column)
             sample = self.lookup(schema, action)
             results.append({'column': name, **sample})
-            quoted = f'"{phrase}"' in question or f"'{phrase}'" in question
+            exact = _exact_spelling(question, phrase)
             if (
                 'values' not in sample
                 or schema[table].columns[column].dtype != 'string'
                 or len(phrase) > 100
-                or not quoted
+                or not exact
                 and len(phrase.split()) != 1
             ):
                 continue
-            values = sample['values']
-            if (
-                phrase in values
-                or not quoted
-                and any(v.casefold() == phrase.casefold() for v in values)
+            if phrase in sample['values'] or (
+                not exact and self._matches(name)
             ):
                 continue
             match = self.lookup(
@@ -1082,6 +1103,21 @@ class _Evidence:
             )
             results.append({'column': name, 'equals': phrase, **match})
         return results
+
+    def _matches(self, name: str) -> list[str]:
+        phrase = self.filters[name].casefold()
+        return [v for v in self.seen.get(name, ()) if v.casefold() == phrase]
+
+    def add_spellings(self, task: dict[str, Any]) -> None:
+        spellings = {}
+        for name, phrase in self.filters.items():
+            if _exact_spelling(task['question'], phrase):
+                continue
+            matches = self._matches(name)
+            if len(matches) == 1 and matches[0] != phrase:
+                spellings[name] = matches[0]
+        if spellings:
+            task['stored_spellings'] = spellings
 
     def check(
         self,
@@ -1097,13 +1133,9 @@ class _Evidence:
                 if re.fullmatch(r'-?\d+(?:\.\d+)?', phrase):
                     required.add((name, Decimal(phrase)))
                 continue
-            quoted = f'"{phrase}"' in question or f"'{phrase}'" in question
-            matches = [
-                v
-                for v in self.seen.get(name, ())
-                if v.casefold() == phrase.casefold()
-            ]
-            if quoted and not _cites(context, phrase):
+            exact = _exact_spelling(question, phrase)
+            matches = self._matches(name)
+            if exact and not _cites(context, phrase):
                 required.add((name, phrase))
             elif len(matches) == 1:
                 required.add((name, matches[0]))
@@ -1293,6 +1325,33 @@ def _grouping(
     return selected, choices
 
 
+def _supports_role(words: set[str], name: str, alternatives: list[str]) -> bool:
+    """A parallel link needs a distinguishing word, even if both models agree."""
+
+    def matches(key: str, word: str) -> bool:
+        if key == word:
+            return True
+        if len(key) < 3:
+            return False
+        if word in {key + 'ed', key + 'ing', key + key[-1] + 'ing'}:
+            return True
+        # Abbreviations such as src and dst retain the leading consonants.
+        return not re.search('[aeiou]', key) and re.sub(
+            '[aeiou]', '', word
+        ).startswith(key)
+
+    supported = set()
+    for word in words:
+        links = {
+            link
+            for link in alternatives
+            if any(matches(key, word) for key in _terms(link.partition('.')[2]))
+        }
+        if len(links) == 1:
+            supported.update(links)
+    return supported == {name}
+
+
 def _check_roles(
     question: str,
     roles_to_check: dict[str, list[str]],
@@ -1312,10 +1371,15 @@ def _check_roles(
         common.update(
             {'the', 'total', 'sum', 'count', 'for', 'each', 'per', 'by'}
         )
-        if sum(targets[k].partition('.')[0] == parent for k in choices) > 1:
+        parallel = [
+            k for k in choices if targets[k].partition('.')[0] == parent
+        ]
+        if len(parallel) > 1:
             common.update(_terms(parent))
+        words = _terms(_PERIOD.sub('', quote)) - common
         if (
-            not _terms(_PERIOD.sub('', quote)).difference(common)
+            not words
+            or (len(parallel) > 1 and not _supports_role(words, name, parallel))
             or any(
                 quote.casefold() in group.casefold()
                 or group.casefold() in quote.casefold()
@@ -1422,6 +1486,7 @@ def _review(
     task['observed_values'] = {
         name: sorted(values) for name, values in evidence.seen.items()
     }
+    evidence.add_spellings(task)
     task.update(_graph_facts(query))
     if path:
         task['grouping_path'] = _link_targets(query.schema, path)
@@ -1501,14 +1566,7 @@ change the event.
                 'If the requested event is ambiguous, return clarify.'
             )
     if evidence.seen:
-        instructions += """
-Check each category against observed_values for its own column.
-Read the original question to decide if a value was quoted. PQL always
-quotes text. That does not mean the user requested an exact literal.
-For unquoted categories accept the unique stored spelling that matches
-ignoring case. A capitalization difference alone needs no clarification.
-Respect explicit case requirements. Ask if multiple values could match.
-"""
+        instructions += _FILTER_SPELLING
     return [
         {'role': 'system', 'content': _skill() + instructions},
         {'role': 'user', 'content': json.dumps(task, separators=(',', ':'))},
@@ -1903,12 +1961,20 @@ class _Run:
                 for m in _PERIOD.finditer(source.casefold())
             ):
                 return self.finish('clarify', _PERIOD_QUESTION)
-            if not plan.series and _CADENCE.search(question):
-                return self.finish(
-                    'clarify',
-                    'Do you want one total or a separate prediction for each interval?',
+            series = plan.series
+            if _CADENCE.search(question):
+                turns = task.get('clarifications', [])
+                single = (
+                    turns
+                    and turns[-1]['prompt'] == _CADENCE_QUESTION
+                    and turns[-1]['answer'].casefold().strip().rstrip('.!')
+                    in {'one total', 'a single total', 'single total'}
                 )
-            _check_window(candidate.text, plan.series, horizon)
+                if single:
+                    series = None
+                elif not series:
+                    return self.finish('clarify', _CADENCE_QUESTION)
+            _check_window(candidate.text, series, horizon)
         return self.finish('ready', '', candidate)
 
     def draft(
@@ -1943,6 +2009,7 @@ class _Run:
                 'All events in the time window. Do not add a WHERE condition.'
             )
         task['previews'] = self.evidence.previews(schema, task['question'])
+        self.evidence.add_spellings(task)
         messages[1] = {
             'role': 'user',
             'content': json.dumps(task, separators=(',', ':')),

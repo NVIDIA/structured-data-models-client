@@ -1825,6 +1825,36 @@ def test_repair_feedback_does_not_profile_unapproved_data(chat, monkeypatch):
     assert 'semantic type text' in error and '110' not in error
 
 
+@pytest.mark.parametrize('exact', [False, True])
+def test_draft_and_review_share_the_observed_category_spelling(chat, exact):
+    data = tables()
+    data['orders']['item'] = ['abc'[i % 3] for i in range(len(data['orders']))]
+    script(
+        chat,
+        dict(PLAN, filters={'orders.item': 'B'}),
+        ANSWER,
+        dict(action='accept', evidence='30 days'),
+    )
+    result = SDMClient.text2pql(
+        QUESTION.replace('item b', 'item B')
+        + (' Match case-sensitive values.' if exact else ''),
+        Schema.from_data(data, **OPTIONS),
+        max_steps=3,
+    )
+    if exact:
+        assert result.query is None and result.validation_errors == 1
+        draft = json.loads(
+            chat.request_history[1].json()['messages'][1]['content']
+        )
+        assert 'stored_spellings' not in draft
+        return
+    assert result.query.text == PQL
+    assert result.lookups == ('orders.item',)
+    for request in chat.request_history[1:]:
+        task = json.loads(request.json()['messages'][1]['content'])
+        assert task['stored_spellings'] == {'orders.item': 'b'}
+
+
 @pytest.mark.parametrize('predicate', ["= 'B'", 'IS NOT NULL'])
 def test_quoted_filter_keeps_the_exact_observed_value(chat, predicate):
     data = tables()
@@ -1943,7 +1973,9 @@ def test_planner_repairs_a_foreign_key_used_as_a_composite_group(
     assert result.query.via == ('moves.(dst_site, dst_bay)',)
 
 
-@pytest.mark.parametrize('role', [None, 'per depot', 'source'])
+@pytest.mark.parametrize(
+    'role', [None, 'per depot', 'depot location', 'destination', 'source']
+)
 def test_parallel_composite_links_need_an_independent_role(
     chat, depot_schema, role
 ):
@@ -1967,9 +1999,9 @@ def test_parallel_composite_links_need_an_independent_role(
         {'action': 'accept', 'evidence': 'next week'},
     )
     result = SDMClient.text2pql(
-        'Count moves per source depot in the next week.'
-        if role == 'source'
-        else 'Count moves per depot in the next week.',
+        f'Count moves per {role} depot in the next week.'
+        if role in ('source', 'destination')
+        else 'Count moves per depot location in the next week.',
         depot_schema,
     )
     if role != 'source':
@@ -2633,24 +2665,29 @@ def test_numeric_threshold_is_not_a_category(chat):
     assert result.validation_errors == 1 and result.query.text == pql
 
 
-def test_cannot_drop_a_requested_cadence_even_if_the_plan_and_review_agree(
-    chat,
+@pytest.mark.parametrize('reply', ['One total.', 'One total per day.'])
+def test_a_requested_cadence_can_only_be_dropped_after_clarification(
+    chat, reply
 ):
-    script(
-        chat,
-        dict(PLAN, filters={}),
-        dict(
-            ANSWER,
-            pql='PREDICT SUM(orders.amount, 0, 7, days) FOR EACH users.user_id',
-        ),
-        dict(action='accept', evidence='next week'),
+    plan = dict(PLAN, filters={})
+    answer = dict(
+        ANSWER,
+        pql='PREDICT SUM(orders.amount, 0, 7, days) FOR EACH users.user_id',
     )
+    review = dict(action='accept', evidence='next week')
+    script(chat, plan, answer, review, plan, answer, review)
+    schema = Schema.from_data(tables(), **OPTIONS)
     result = SDMClient.text2pql(
         'Predict daily totals of amount per user for the next week.',
-        Schema.from_data(tables(), **OPTIONS),
+        schema,
         max_steps=3,
     )
-    assert result.query is None
+    assert result.status == 'clarify' and result.query is None
+    follow = result.clarify(reply, schema)
+    if reply == 'One total.':
+        assert follow.query.text == answer['pql']
+    else:
+        assert follow.status == 'clarify' and follow.query is None
 
 
 @pytest.mark.parametrize(
