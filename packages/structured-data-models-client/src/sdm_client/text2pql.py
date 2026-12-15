@@ -47,17 +47,19 @@ For a row count use table.*. If a
 column records how many occurred per row, sum that column for totals.
 Use raw table.column names without backticks.
 If codes are opaque and undefined, ask for a mapping.
-Copy supplied group_by in order. Otherwise for each entity use its primary
-key, including every component. Only group by an attribute when requested.
+Infer the output group from the question. For each entity use its complete
+primary key in order. Only group by an attribute when requested. If several
+groups fit or the group is missing, ask what each prediction should cover.
+If the requested grouping cannot be expressed, return unsupported. Never
+drop a dimension.
 For filters use {} unless the question restricts which events to include.
 Map each filter column to the shortest verbatim phrase in the QUESTION
 that requires it, preferably the literal value. A named metric can invoke
 a rule in context. A glossary of possible values is never itself a
 restriction. By default include all outcomes, including incomplete events.
 Relationships and time windows are not filters. Never add null checks.
-When several fields could encode a requested category, use value_columns
-to identify which plausible spelling can be checked. Permissions alone
-never establish meaning. Plan the measure and grouping even across
+Ask which attribute to use if several could encode the requested category.
+Plan the measure and grouping even across
 indirect links. The SDK will check how to connect them. Do not refuse
 or ask about connectivity at this stage.
 Only for separate predictions at repeated intervals, add "series" with
@@ -169,7 +171,7 @@ Never emit SQL, execute predictions or invent schema attributes.
 
 _TOOL = """
 - {"action":"explore","table":"...","column":"..."} for a preview. Only
-  value_columns are available for lookup. For an exact search add "equals"
+  planned filter columns can be sampled. For an exact search add "equals"
   with a string value. Reuse supplied previews. For a clear match use the
   stored spelling directly. Do not repeat a successful lookup.
 - {"action":"inspect","pql":"..."} checks a possible query against the graph
@@ -342,7 +344,6 @@ class _Plan(_Action):
         self,
         schema: Schema,
         columns: set[str],
-        groups: Sequence[str],
         question: str,
     ) -> None:
         if (
@@ -353,11 +354,10 @@ class _Plan(_Action):
             )
             or not set(self.group_by) <= columns
             or not self.filters.keys() <= columns
-            or (groups and tuple(self.group_by) != tuple(groups))
             or len({c.partition('.')[0] for c in self.group_by}) != 1
         ):
             raise ValueError('Invalid grouping or filters')
-        if not groups and len(self.group_by) > 1:
+        if len(self.group_by) > 1:
             table = self.group_by[0].partition('.')[0]
             keys = _as_key_tuple(schema[table].primary_key)
             if self.group_by != [f'{table}.{key}' for key in keys]:
@@ -392,6 +392,51 @@ class _Plan(_Action):
             ):
                 raise ValueError('Unknown measure')
 
+    def grouping_question(
+        self, question: str, columns: set[str], schema: Schema
+    ) -> str | None:
+        """Catch a dropped or replaced group when the user names a column."""
+        pattern = re.compile(
+            r'\b(per|by|for each)\s+(\w+(?:\.\w+)?)'
+            r'(?:\s+(?:and|or)\s+(\w+(?:\.\w+)?))?'
+            r'(?=[.,?!]|$|\s+(?:in|for|over|during|next|with|where|together)\b)'
+        )
+        # A later clarification can replace the original grouping.
+        for line in reversed(question.splitlines()):
+            text = _TOKEN.sub(
+                lambda m: ' ' if m[0][0] in ("'", '"') else m[0], line
+            )
+            matches = pattern.findall(text.casefold())
+            if matches:
+                break
+        else:
+            return None
+
+        for cue, first, second in matches:
+            for label in (first, second):
+                if not label:
+                    continue
+                names = [
+                    name
+                    for name in columns
+                    if label == name.casefold()
+                    or label == name.partition('.')[2].casefold()
+                ]
+                if len(names) != 1 or names[0] in self.group_by:
+                    continue
+                name = names[0]
+                if cue == 'by' and name == self.target:
+                    continue
+                if any(
+                    name == f'{link.source_table}.{link.source_column}'
+                    and self.group_by
+                    == [f'{link.target_table}.{link.target_column}']
+                    for link in schema.link_report().links
+                ):
+                    continue
+                return 'Which column should define each prediction group?'
+        return None
+
     def repeated(self) -> bool:
         """The grouping and horizon alone do not request separate steps."""
         if not self.series:
@@ -401,23 +446,6 @@ class _Plan(_Action):
             phrase,
             (name for field in self.group_by for name in field.split('.')),
         )
-
-    def check_access(
-        self, schema: Schema, allowed: Sequence[str], question: str
-    ) -> None:
-        """Give the planner one chance to check an implicit category before any reads."""
-        for name in self.filters:
-            table, _, col = name.partition('.')
-            if (
-                name not in allowed
-                and schema[table].columns[col].dtype == 'string'
-                and col.casefold() not in question.casefold()
-            ):
-                raise ValueError(
-                    f'{name} cannot be previewed. Recheck the requested attribute on its entity. '
-                    'Use a searchable field only if it means what was asked. Never substitute a proxy. '
-                    'If ambiguous, ask which attribute to use.'
-                )
 
 
 class _Measure(_Action):
@@ -562,8 +590,6 @@ def _focus_tables(task: dict[str, Any]) -> None:
 def _messages(
     question: str,
     schema: Schema,
-    groups: Sequence[str],
-    allowed: Sequence[str],
     *,
     tools: bool = True,
     context: str | None = None,
@@ -574,7 +600,6 @@ def _messages(
         'schema_format': 'Each name in names is a separate table. Columns give [type, meaning]. Foreign keys give [column, referenced table, referenced column].',
         'tables': _tables(schema),
         'composite_links': composite_links_of(schema),
-        'group_by': list(groups),
     }
     if task['composite_links']:
         task['schema_format'] += (
@@ -585,8 +610,6 @@ def _messages(
         )
     if context:
         task['context'] = context
-    if tools:
-        task['value_columns'] = list(allowed)
     return [
         {
             'role': 'system',
@@ -865,7 +888,8 @@ def _literal_value(token: str) -> str:
 
 @dataclass
 class _Evidence:
-    allowed: tuple[str, ...]
+    filters: dict[str, str] = field(default_factory=dict)
+    unavailable: set[str] = field(default_factory=set)
     reads: dict[tuple[str, str | None], str] = field(default_factory=dict)
     seen: dict[str, set[str]] = field(default_factory=dict)
     rows: int = 0
@@ -873,12 +897,13 @@ class _Evidence:
     def lookup(self, schema: Schema, action: _Explore) -> dict[str, Any]:
         name = f'{action.table}.{action.column}'
         if (
-            name not in self.allowed
+            name not in self.filters
+            or name in self.unavailable
             or '.' in action.table
             or '.' in action.column
         ):
             return {
-                'error': 'Value access is disabled for that column. Ask for clarification.'
+                'error': 'This column cannot be explored. Ask for clarification.'
             }
         key = (name, action.equals)
         if key in self.reads:
@@ -891,22 +916,20 @@ class _Evidence:
                 schema, action.table, action.column, equals=action.equals
             )
         except StructuredDataError:
+            self.unavailable.add(name)
             return {'error': 'Preview unavailable. Ask for clarification.'}
         self.rows += data['rows_read']
         self.seen.setdefault(name, set()).update(data['values'])
         return data
 
-    def previews(
-        self, schema: Schema, filters: dict[str, str], question: str
-    ) -> list[dict[str, Any]]:
-        """Try one bounded spelling search per permitted filter missing from a preview."""
+    def previews(self, schema: Schema, question: str) -> list[dict[str, Any]]:
+        """Try one bounded spelling search per planned filter missing from a preview."""
         results = []
-        for name in self.allowed[:4]:
+        for name, phrase in list(self.filters.items())[:4]:
             table, column = name.split('.')
             action = _Explore(action='explore', table=table, column=column)
             sample = self.lookup(schema, action)
             results.append({'column': name, **sample})
-            phrase = filters[name]
             quoted = f'"{phrase}"' in question or f"'{phrase}'" in question
             if (
                 'values' not in sample
@@ -932,13 +955,12 @@ class _Evidence:
     def check(
         self,
         query: PredictiveQuery,
-        filters: dict[str, str],
         question: str,
         context: str,
     ) -> None:
         """Check literal values on the planned column, including numeric thresholds."""
         required: set[tuple[str, str | Decimal]] = set()
-        for name, phrase in filters.items():
+        for name, phrase in self.filters.items():
             table, column = name.split('.')
             if query.schema[table].columns[column].dtype != 'string':
                 if re.fullmatch(r'-?\d+(?:\.\d+)?', phrase):
@@ -1245,7 +1267,6 @@ def _review(
 ) -> list[dict[str, str]]:
     """Give the reviewer the checked facts without the generator's dialogue."""
     task = json.loads(original['content'])
-    task.pop('value_columns')
     task['candidate'] = {
         'pql': query.text,
         'via': query.via,
@@ -1350,7 +1371,7 @@ Respect explicit case requirements. Ask if multiple values could match.
 @dataclass
 class _Run:
     limit: int
-    evidence: _Evidence = field(default_factory=lambda: _Evidence(()))
+    evidence: _Evidence = field(default_factory=_Evidence)
     calls: int = 0
     errors: int = 0
     tokens: int | None = 0
@@ -1395,7 +1416,6 @@ class _Run:
         original: dict[str, str],
         schema: Schema,
         columns: set[str],
-        groups: Sequence[str],
     ) -> _Plan | Text2PQLResult:
         task = json.loads(original['content'])
         _focus_tables(task)
@@ -1419,7 +1439,7 @@ class _Run:
             },
         ]
         question = task['question']
-        for attempt in range(2):
+        for _ in range(2):
             raw = self.ask(screen)
             try:
                 intent = _INTENT.validate_json(raw)
@@ -1427,7 +1447,15 @@ class _Run:
                     if not intent.message.strip():
                         raise ValueError
                     return self.finish(intent.action, intent.message)
-                intent.check(schema, columns, groups, question)
+                if not intent.group_by:
+                    return self.finish(
+                        'clarify',
+                        'Which entity or group should each prediction cover?',
+                    )
+                intent.check(schema, columns, question)
+                grouping = intent.grouping_question(question, columns, schema)
+                if grouping:
+                    return self.finish('clarify', grouping)
                 if intent.aggregate and not (
                     _PERIOD.search(question)
                     or _PERIOD.search(task.get('context', ''))
@@ -1435,8 +1463,6 @@ class _Run:
                     return self.finish('clarify', _PERIOD_QUESTION)
                 if not intent.repeated():
                     intent.series = None
-                if attempt == 0 and self.limit >= 4 and task['value_columns']:
-                    intent.check_access(schema, task['value_columns'], question)
                 if self.calls + 2 > self.limit:
                     break
                 return intent
@@ -1542,7 +1568,7 @@ class _Run:
     ) -> _Roles | Text2PQLResult:
         """Select the grouping link without seeing the draft or sampled values."""
         request: dict[str, Any] = {
-            k: task[k] for k in ('question', 'context', 'group_by') if k in task
+            k: task[k] for k in ('question', 'context') if k in task
         }
         request['role_choices'] = list(choices.values())
         targets = _link_targets(
@@ -1624,7 +1650,6 @@ class _Run:
         task = json.loads(original['content'])
         self.evidence.check(
             candidate,
-            plan.filters,
             task['question'],
             task.get('context', ''),
         )
@@ -1729,8 +1754,7 @@ class _Run:
         stop = self.confirm_measure(task, plan)
         if stop is not None:
             return stop
-        allowed = tuple(c for c in plan.filters if c in task['value_columns'])
-        self.evidence = _Evidence(allowed)
+        self.evidence = _Evidence(plan.filters)
         if (plan.aggregate or '').upper() == 'COUNT':
             table, _, col = plan.target.partition('.')
             if schema[table].primary_key == col:
@@ -1749,14 +1773,11 @@ class _Run:
             return self.finish('clarify', str(exc))
         if paths:
             task['grouping_paths'] = paths
-        task['value_columns'] = allowed
         if not plan.filters:
             task['population'] = (
                 'All events in the time window. Do not add a WHERE condition.'
             )
-        task['previews'] = self.evidence.previews(
-            schema, plan.filters, task['question']
-        )
+        task['previews'] = self.evidence.previews(schema, task['question'])
         messages[1] = {
             'role': 'user',
             'content': json.dumps(task, separators=(',', ':')),
@@ -1811,10 +1832,9 @@ def generate(
     schema: Schema,
     *,
     context: str | None = None,
-    group_by: Sequence[str] = (),
     max_steps: int = 5,
 ) -> Text2PQLResult:
-    """Run a bounded dialogue. Only approved column samples may leave the client."""
+    """Run a bounded dialogue. Sample only filters in the checked plan."""
     if type(max_steps) is not int or not 3 <= max_steps <= 10:
         raise StructuredDataError(
             'max_steps must be from 3 to 10', code='INVALID_REQUEST'
@@ -1849,8 +1869,6 @@ def generate(
     columns = {
         f'{name}.{column}' for name, t in schema.tables.items() for column in t
     }
-    value_columns = schema._checked_columns(schema._text2pql_values)
-    group_by = schema._checked_columns(group_by)
     run = _Run(max_steps)
     unquoted = _TOKEN.sub(
         lambda m: ' ' if m[0][0] in ("'", '"', '`') else m[0], question
@@ -1860,15 +1878,8 @@ def generate(
             'unsupported',
             'Please ask only for a prediction about the supplied data.',
         )
-    if len({name.partition('.')[0] for name in group_by}) > 1:
-        return run.finish(
-            'unsupported',
-            'One query cannot group by columns from different tables.',
-        )
-    messages = _messages(
-        question, schema, group_by, value_columns, context=context
-    )
-    plan = run.screen(messages[1], schema, columns, group_by)
+    messages = _messages(question, schema, context=context)
+    plan = run.screen(messages[1], schema, columns)
     if isinstance(plan, Text2PQLResult):
         return plan
     return run.draft(schema, messages, plan)

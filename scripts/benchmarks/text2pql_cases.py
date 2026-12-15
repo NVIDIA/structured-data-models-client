@@ -273,6 +273,5 @@ def holdout():
         yield (
             data,
             dict(primary_keys=keys, relationships=links, time_columns=clocks),
-            [field, f'{events}.flag'],
             cases,
         )

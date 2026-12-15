@@ -34,6 +34,9 @@ The prediction date is supplied separately. A relative interval is enough.
   answer, such as which metric to predict. Ask about the business choice,
   never PQL syntax. When the user names a table and a measure, use them
   literally. Do not ask whether they wanted a different measure.
+- Infer what one prediction represents. Use the full key for an entity
+  and group by an attribute only when requested. If several groupings
+  fit, ask which one to use. Never drop a requested dimension.
 - Use exact schema names. Respect the physical unit of a measure. A numeric
   column can have a categorical semantic type because it has few distinct
   values. Let the SDK check whether an aggregation is valid.
