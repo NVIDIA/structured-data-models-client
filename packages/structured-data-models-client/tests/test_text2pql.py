@@ -649,6 +649,59 @@ def test_group_by_a_value_without_an_entity_table(chat):
     assert labels.set_index('ENTITY')['TARGET'].to_dict() == totals.to_dict()
 
 
+@pytest.mark.parametrize('source', SOURCES)
+def test_ranking_preserves_requested_list_size(chat, source, tmp_path):
+    plan = dict(
+        PLAN,
+        target='orders.item',
+        aggregate='LIST_DISTINCT',
+        filters={},
+        top_k=2,
+    )
+    pql = 'PREDICT LIST_DISTINCT(orders.item, 0, 7, days) RANK TOP 2 FOR EACH users.user_id'
+    script(
+        chat,
+        plan,
+        dict(
+            requested='products',
+            available='item ordered',
+            field='orders.item',
+            basis='schema',
+        ),
+        dict(ANSWER, pql=pql.replace('TOP 2', 'TOP 1')),
+        dict(ANSWER, pql=pql),
+        dict(action='accept', evidence='next week'),
+    )
+    with described(source, tables(), tmp_path) as schema:
+        result = SDMClient.text2pql(
+            'Predict one list per user of the two products they are most likely to order next week.',
+            schema,
+        )
+        assert result.status == 'ready' and result.query.text == pql
+        assert result.validation_errors == 1 and not result.lookups
+
+
+@pytest.mark.parametrize(
+    'size,limit', [('top 5', 7), ('top', 7), ('top 50%', 50), ('top 5,000', 5)]
+)
+def test_ranking_cannot_invent_a_limit_or_use_the_window_size(
+    chat, size, limit
+):
+    plan = dict(
+        PLAN,
+        target='orders.item',
+        aggregate='LIST_DISTINCT',
+        filters={},
+        top_k=limit,
+    )
+    script(chat, plan, plan)
+    result = SDMClient.text2pql(
+        f'Predict the {size} orders.item values per user in the next 7 days.',
+        Schema.from_data(tables(), **OPTIONS),
+    )
+    assert result.query is None and not result.lookups
+
+
 def test_shared_skill_guides_both_calls(chat):
     from importlib.resources import files
 
@@ -1013,7 +1066,7 @@ def test_clarify_preserves_context_and_rechecks_the_graph(
                     'field': 'orders.amount',
                 },
                 {'action': 'query', 'pql': PQL.replace("'b'", "'x'")},
-                {'action': 'accept', 'evidence': '30 days'},
+                {'action': 'accept', 'evidence': question + '\nNext 30 days.'},
             ]
         ],
     )
@@ -1853,6 +1906,10 @@ def test_draft_and_review_share_the_observed_category_spelling(chat, exact):
     for request in chat.request_history[1:]:
         task = json.loads(request.json()['messages'][1]['content'])
         assert task['stored_spellings'] == {'orders.item': 'b'}
+        if 'candidate' in task:
+            assert task['verified_filter_values'] == {
+                'orders.item': {'user_term': 'B', 'matched_literal': 'b'}
+            }
 
 
 @pytest.mark.parametrize('predicate', ["= 'B'", 'IS NOT NULL'])

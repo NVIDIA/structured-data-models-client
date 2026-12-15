@@ -23,12 +23,21 @@ links to a single value, as in `PREDICT parent.label FOR EACH child.id`.
 Use `PREDICT table.attribute FOR EACH table.key`. For a future interval
 use `SUM(table.amount, 0, 7, days)` for a seven-day total or
 `COUNT(table.*, 0, 7, days)` for a row count. Add `> 0` for whether any
-row occurs. `AVG` averages the matching rows over the interval. A ranking
-uses `LIST_DISTINCT(table.column, 0, 7, days) RANK TOP 5`
-with candidates supplied separately. Repeated future steps use
+row occurs. `AVG` averages the matching rows over the interval.
+Repeated future steps use
 `FORECAST n TIMEFRAMES` after a supported aggregate. A single total over
 several days is one interval. Only repeat when separate answers for
 successive intervals are requested.
+
+For the distinct values most likely to occur for each group, use
+`LIST_DISTINCT(table.column, 0, 7, days) RANK TOP 5` for five results
+over the next week. The target is the event column holding those values.
+The caller supplies candidates separately at prediction time. The model
+scores each candidate by the probability it occurs at least once in the
+whole window. No stored score column is needed. Return one list per group.
+Ranking by a sum, frequency or stored score is a different task that
+`RANK TOP` cannot express. If the ranking criterion or list size is
+unclear, ask for the missing choice.
 
 Filter events inside the aggregate, for example
 `COUNT(t.* WHERE t.kind IN ('A', 'B') AND t.cost > 0, 0, 7, days)`.
