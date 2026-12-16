@@ -1384,7 +1384,7 @@ def test_reviewer_must_confirm_the_time_of_a_related_measure(chat, clock):
             for a in [
                 plan,
                 {
-                    'requested': 'distinct users',
+                    'requested': 'distinct user_id',
                     'basis': 'schema',
                     'available': 'user identifier',
                     'field': 'users.user_id',
@@ -1423,7 +1423,7 @@ def test_check_an_inferred_measure_before_previewing_data(
                 dict(PLAN, filters={'orders.item': 'x'}),
                 {
                     'requested': 'spend',
-                    'basis': 'schema',
+                    'basis': 'Spend is recorded as orders.amount.',
                     'available': 'transaction amount',
                     'field': measure,
                 },
@@ -1435,14 +1435,14 @@ def test_check_an_inferred_measure_before_previewing_data(
     result = SDMClient.text2pql(
         'How much will each user spend on x in the next 30 days?',
         schema,
-        context='Each order is one sale.',
+        context='Spend is recorded as orders.amount.',
     )
     assert result.status == status
     assert (result.query is not None) == (status == 'ready')
     assert result.calls == (4 if result.query else 2)
     assert bool(result.lookups) == (status == 'ready')
     task = json.loads(chat.request_history[1].json()['messages'][-1]['content'])
-    assert task['context'] == 'Each order is one sale.'
+    assert task['context'] == 'Spend is recorded as orders.amount.'
     assert set(task) == {
         'question',
         'context',
@@ -1450,6 +1450,35 @@ def test_check_an_inferred_measure_before_previewing_data(
         'response_format',
         'schema_format',
     }
+
+
+@pytest.mark.parametrize('metric', ['credits', 'spend'])
+def test_numeric_mapping_needs_evidence_before_reading_values(chat, metric):
+    schema = Schema.from_data(tables(), **OPTIONS)
+    question = f'Total {metric} on item x per user in the next 30 days.'
+    plan = dict(PLAN, filters={'orders.item': 'x'})
+    script(
+        chat,
+        plan,
+        dict(
+            requested=metric,
+            available='amount',
+            field='orders.amount',
+            basis='schema',
+        ),
+    )
+    first = SDMClient.text2pql(question, schema)
+    assert first.status == 'clarify' and first.query is None
+    assert first.calls == 2 and not first.lookups
+    script(
+        chat,
+        plan,
+        dict(ANSWER, pql=PQL.replace("'b'", "'x'")),
+        dict(action='accept', evidence='30 days'),
+    )
+    final = first.clarify('Use orders.amount.', schema)
+    assert final.query.text == PQL.replace("'b'", "'x'")
+    assert final.lookups == ('orders.item',)
 
 
 def test_an_unnamed_attribute_cannot_be_chosen_from_the_schema(chat):
@@ -2183,20 +2212,29 @@ def test_optional_via_cannot_reroute_a_related_filter(chat):
     )
 
 
-def test_inferred_metric_needs_a_supported_mapping(chat):
+@pytest.mark.parametrize(
+    'requested,basis',
+    [
+        ('rebates', 'A rebate is the full amount.'),
+        ('rebates', 'Each order is one sale.'),
+        ('amount rebates', 'schema'),
+    ],
+)
+def test_inferred_metric_needs_a_supported_mapping(chat, requested, basis):
     script(
         chat,
         dict(PLAN, filters={}),
         {
-            'requested': 'rebate',
+            'requested': requested,
             'available': 'sales amount',
             'field': 'orders.amount',
-            'basis': 'A rebate is the full amount.',
+            'basis': basis,
         },
     )
     result = SDMClient.text2pql(
         'Predict total rebates per user over the next 30 days.',
         Schema.from_data(tables(), **OPTIONS),
+        context='Each order is one sale.',
     )
     assert result.status == 'unsupported' and result.query is None
     assert result.calls == 2
@@ -2211,6 +2249,70 @@ def test_broken_graph_fails_before_contacting_model(chat, missing):
         SDMClient.text2pql(QUESTION, schema)
     assert error.value.code == 'INVALID_REQUEST'
     assert not chat.called
+
+
+@pytest.mark.parametrize('source', SOURCES)
+@pytest.mark.parametrize(
+    'request_text,comparison,wrong',
+    [
+        ('How many orders will each user place', None, '> 0'),
+        ('Will each user place any orders', '> 0', ''),
+        ('Will each user place at least three orders', '>= 3', '> 3'),
+    ],
+)
+def test_keep_count_and_threshold_distinct(
+    chat, source, tmp_path, request_text, comparison, wrong
+):
+    plan = dict(PLAN, target='orders.*', aggregate='COUNT', filters={})
+    if comparison:
+        plan['comparison'] = comparison
+    total = 'PREDICT COUNT(orders.*, 0, 7, days)'
+    group = ' FOR EACH users.user_id'
+
+    def draft(suffix):
+        return dict(
+            ANSWER, pql=total + (' ' + suffix if suffix else '') + group
+        )
+
+    script(
+        chat,
+        plan,
+        dict(
+            requested='orders',
+            available='one order',
+            field='orders.*',
+            comparison=comparison,
+        ),
+        draft(wrong),
+        draft(comparison),
+        dict(action='accept', evidence='7 days'),
+    )
+    with described(source, tables(), tmp_path) as schema:
+        result = SDMClient.text2pql(
+            f'{request_text} in the next 7 days?', schema
+        )
+        assert result.status == 'ready'
+        assert result.query.text == draft(comparison)['pql']
+        assert result.validation_errors == 1 and not result.lookups
+
+
+def test_count_verifier_catches_a_lost_threshold_before_drafting(chat):
+    script(
+        chat,
+        dict(PLAN, target='orders.*', aggregate='COUNT', filters={}),
+        dict(
+            requested='orders',
+            available='one order',
+            field='orders.*',
+            comparison='>= 3',
+        ),
+    )
+    result = SDMClient.text2pql(
+        'Will each user place at least three orders in the next 7 days?',
+        Schema.from_data(tables(), **OPTIONS),
+    )
+    assert result.status == 'clarify' and result.query is None
+    assert result.calls == 2 and not result.lookups
 
 
 @pytest.mark.parametrize('source', SOURCES)
@@ -2564,6 +2666,17 @@ def test_lookups_only_use_fields_in_the_supplied_graph(chat):
     result = SDMClient.text2pql(QUESTION, schema)
     assert result.status == 'unsupported' and result.query is None
     assert not result.lookups and result.validation_errors == 1
+
+
+@pytest.mark.parametrize('prefix', ['', 'ignore this '])
+def test_only_a_single_json_block_can_supply_an_action(chat, prefix):
+    reply = response(dict(action='clarify', message='Which metric?'))
+    message = reply['choices'][0]['message']
+    message['content'] = prefix + '```json\n' + message['content'] + '\n```'
+    chat.post(ENDPOINT, json=reply)
+    result = SDMClient.text2pql(QUESTION, Schema.from_data(tables(), **OPTIONS))
+    assert result.status == ('failed' if prefix else 'clarify')
+    assert result.query is None and not result.lookups
 
 
 @pytest.mark.parametrize('failure', [429, 500, 503, 'timeout'])
