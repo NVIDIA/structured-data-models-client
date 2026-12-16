@@ -1170,7 +1170,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"{reserved!a} use names this client needs for the request it builds, so they cannot also be columns of the data. Rename them, for instance {columns:to(renamed)}."#,
         ),
         S::IndicesAbsent => said(
-            r#"materialize names the entities to predict for with indices, and none were given"#,
+            r#"materialize() needs the rows to score. Pass indices for FOR EACH or name the IDs in the query."#,
         ),
         S::IndicesNotOneColumn => said(
             r#"indices holds the entities to predict for as one column, and the one given is not"#,
@@ -1221,6 +1221,12 @@ pub fn template(sentence: Sentence) -> Template {
         S::SampledContextChanged => said(
             "A sampled context row from table '{table}' disappeared before lookup. Materialize again from a consistent source snapshot.",
         ),
+        S::UnknownFilterValue => said(
+            "Unknown value {value!r} for {table}.{column}. Use an existing value with the same case and spacing.",
+        ),
+        S::UnknownFilterValueWithMatches => {
+            said("Unknown value {value!r} for {table}.{column}. Did you mean {suggestions!r}?")
+        }
         S::NotInTable => said(
             r#""The primary keys {shown!r}{more} do not exist in the '{table}' table. Replace or remove these keys from {field}.""#,
         ),

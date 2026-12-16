@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/100",
+  "$id": "sdm-contract/101",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -14126,7 +14126,15 @@
               "$ref": "#/$defs/AttachmentId"
             },
             "indices": {
-              "$ref": "#/$defs/AttachmentId"
+              "description": "Omitted when the PQL names the entities to score.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AttachmentId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "context_indices": {
               "description": "Optional typed keys eligible to supply labelled context.",
@@ -14159,8 +14167,7 @@
           "required": [
             "op",
             "graph",
-            "input",
-            "indices"
+            "input"
           ]
         },
         {
@@ -17449,6 +17456,8 @@
         "frame_key_missing_parts",
         "frame_no_valid_rows",
         "sampled_context_changed",
+        "unknown_filter_value",
+        "unknown_filter_value_with_matches",
         "not_in_table",
         "unresolved",
         "anchor_not_a_time",
@@ -18908,6 +18917,17 @@
           "description": "A materialized request, held by the host and handed back to `predict`.",
           "type": "object",
           "properties": {
+            "selected": {
+              "description": "Typed scoring keys in request order when PQL names the entities.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AttachmentId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "state": {
               "$ref": "#/$defs/RequestState"
             },

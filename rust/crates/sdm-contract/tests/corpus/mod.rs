@@ -438,6 +438,7 @@ pub fn messages() -> Vec<ControlMessage> {
         }),
         ControlMessage::Step(Step::Done {
             result: OperationResult::Materialize(Materialized {
+                selected: None,
                 examples: None,
                 state,
                 query: None,

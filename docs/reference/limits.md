@@ -42,7 +42,7 @@ The answers already paid for are carried on the error as `details['answered']`, 
 A forecast keeps its answered steps the same way, under `details['answered']`, numbered by step, with how many under `details['parts_answered']`.
 A ranking keeps only the count, because an order over some of its candidates is a different answer.
 
-Each forecast step or ranking candidate must fit in one call. With a PQL entity list such as `FOR users.user_id IN (1, 2)`, only rows retained from `indices` by that list count toward `rows_per_call`. Each retained occurrence counts, including repeated IDs.
+Each forecast step or ranking candidate must fit in one call. With a PQL entity list such as `FOR users.user_id IN (1, 2)`, the listed IDs count toward `rows_per_call`. If you also supply `indices`, only the IDs retained from `indices` count. Each retained occurrence counts, including repeated IDs.
 A ranking accepts supplied candidates from a foreign key, an event channel or a related product category reached through the dated events.
 
 ## Aggregation windows open after the anchor and close on their last day

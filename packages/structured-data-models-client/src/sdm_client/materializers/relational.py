@@ -56,7 +56,7 @@ class RelationalMaterializer:
         self,
         *,
         query: CoreQuery,
-        indices: Sequence[Any],
+        indices: Sequence[Any] | None,
         num_context_samples: int | None,
         options: dict[str, Any],
         candidates: Sequence[Any] | None = None,
@@ -80,7 +80,7 @@ class RelationalMaterializer:
             from sdm_client._rust.frame_materialize import gather
         else:
             from sdm_client._rust.materialize import gather
-        payloads, facts, retained, context_report = gather(
+        payloads, facts, retained, context_report, selected = gather(
             self,
             query,
             indices,
@@ -89,6 +89,9 @@ class RelationalMaterializer:
             candidates,
             context_indices,
         )
+        if selected is not None:
+            indices = selected
+        assert indices is not None
         request = Request.materialized(
             payloads=payloads,
             windowed=facts.windowed,

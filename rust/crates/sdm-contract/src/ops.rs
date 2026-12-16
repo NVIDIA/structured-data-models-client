@@ -309,11 +309,8 @@ impl Operation {
                 ids
             }
             Operation::MaterializeFrames(v) => {
-                let mut ids = vec![
-                    (v.graph, AttachmentKind::FrameGraph),
-                    (v.input, Bytes),
-                    (v.indices, Arrow),
-                ];
+                let mut ids = vec![(v.graph, AttachmentKind::FrameGraph), (v.input, Bytes)];
+                ids.extend(v.indices.map(|id| (id, Arrow)));
                 ids.extend(v.values.map(|id| (id, Bytes)));
                 ids.extend(v.context_indices.map(|id| (id, Arrow)));
                 ids
@@ -1613,6 +1610,9 @@ impl JsonSchema for Seed {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Materialized {
+    /// Typed scoring keys in request order when PQL names the entities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<AttachmentId>,
     pub state: RequestState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub examples: Option<crate::examples::ExampleFacts>,

@@ -2853,7 +2853,7 @@
         "snowflake",
         "snowflake-semantic"
       ],
-      "pql": "PREDICT SUM(events.feature, 0, 30, days) FOR EACH users.id WHERE users.class IN ('3', '4') OR users.value > 48.5",
+      "pql": "PREDICT SUM(events.feature, 0, 30, days) FOR EACH users.id WHERE users.class IN ('3', '1') OR users.value > 48.5",
       "fixture": "fixtures/context.json",
       "options": {
         "indices": [
@@ -2894,7 +2894,7 @@
       "context": {
         "asked": 40,
         "kept": [
-          100
+          565
         ],
         "stopped": "full",
         "filtered_at_source": true,
@@ -2907,7 +2907,7 @@
       "variants": {
         "snowflake-semantic": {
           "fixture": "fixtures/context-snowflake-semantic.json",
-          "pql": "PREDICT SUM(events.FEATURE, 0, 30, days) FOR EACH users.ID WHERE users.CLASS IN ('3', '4') OR users.VALUE > 48.5",
+          "pql": "PREDICT SUM(events.FEATURE, 0, 30, days) FOR EACH users.ID WHERE users.CLASS IN ('3', '1') OR users.VALUE > 48.5",
           "preparation": {
             "users.CLASS": "string",
             "users.FLAG": "boolean-from-0-or-1",
@@ -2919,7 +2919,7 @@
           "context": {
             "asked": 40,
             "kept": [
-              100
+              565
             ],
             "stopped": "full",
             "filtered_at_source": false,
@@ -12585,6 +12585,11 @@
     }
   ],
   "contract_changes": [
+    {
+      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "record": "scenarios/context.where-in-or",
+      "reason": "Exercise IN and OR with two classes present in the fixture. Class 4 is absent and now causes an unknown value error. The two existing classes and the value condition select 113 users across five anchors each."
+    },
     {
       "base_commit": "33dfa332f45507ae2a814fc5f9f13557c84d449d",
       "record": "api_inventory/java",

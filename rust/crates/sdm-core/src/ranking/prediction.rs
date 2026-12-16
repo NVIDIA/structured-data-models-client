@@ -124,7 +124,7 @@ pub(super) async fn run(
                 .in_part(Sentence::PartRankingCandidate)
         };
         deadline(calls)?;
-        let mut candidate = inputs.clone();
+        let mut candidate = inputs.next_part();
         candidate.query.text = question.clone();
         candidate.candidates = None;
         candidate.candidate_prediction = None;
@@ -134,7 +134,7 @@ pub(super) async fn run(
         asker.keep(handed.clone());
         let gathered = gathered.map_err(tag)?;
         deadline(calls)?;
-        let Gathered::Request(payloads, _, _) = gathered else {
+        let Gathered::Request(payloads, _, _, _) = gathered else {
             return Err(crate::run::internal(
                 "candidate prediction did not gather a request",
             ));

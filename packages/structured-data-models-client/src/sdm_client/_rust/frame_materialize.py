@@ -110,7 +110,7 @@ def _graph(materializer: Any) -> Any:
 def gather(
     materializer: Any,
     query: Any,
-    indices: Sequence[Any],
+    indices: Sequence[Any] | None,
     num_context_samples: int | None,
     options: dict[str, Any],
     candidates: Sequence[Any] | None = None,
@@ -120,6 +120,7 @@ def gather(
     results.QueryFacts,
     results.CoreRequest,
     ContextReport,
+    list[Any] | None,
 ]:
     # Waiting here releases the GIL and does not occupy the Rust executor.
     # Include initialization: concurrent first callers must publish one graph.
@@ -138,7 +139,7 @@ def gather(
 def _gather_locked(
     materializer: Any,
     query: Any,
-    indices: Sequence[Any],
+    indices: Sequence[Any] | None,
     num_context_samples: int | None,
     options: dict[str, Any],
     candidates: Sequence[Any] | None,
@@ -148,6 +149,7 @@ def _gather_locked(
     results.QueryFacts,
     results.CoreRequest,
     ContextReport,
+    list[Any] | None,
 ]:
     return unpack(
         gather_run(
@@ -165,7 +167,7 @@ def _gather_locked(
 def gather_run(
     materializer: Any,
     query: Any,
-    indices: Sequence[Any],
+    indices: Sequence[Any] | None,
     num_context_samples: int | None,
     options: dict[str, Any],
     candidates: Sequence[Any] | None,
@@ -192,7 +194,6 @@ def gather_run(
     attachments = {
         1: _graph(materializer),
         2: codec.attachment(call),
-        3: _indices(indices),
         4: codec.attachment(
             named=True,
             option_values=True,
@@ -210,9 +211,11 @@ def gather_run(
         'op': 'materialize_frames',
         'graph': 1,
         'input': 2,
-        'indices': 3,
         'values': 4,
     }
+    if indices is not None:
+        operation['indices'] = 3
+        attachments[3] = _indices(indices)
     if context_indices is not None:
         operation['context_indices'] = 5
         attachments[5] = _indices(context_indices)

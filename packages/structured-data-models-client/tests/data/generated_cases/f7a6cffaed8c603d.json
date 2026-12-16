@@ -5,9 +5,9 @@
  "expected": {
   "code": "INVALID_REQUEST",
   "one_of": [],
-  "refusal": "no-context",
+  "refusal": "unknown-value",
   "says": [
-   "Failed to collect any context examples"
+   "Unknown value"
   ]
  },
  "indices": [

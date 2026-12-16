@@ -462,6 +462,7 @@ class Gathered:
 
     state: GatheredState
     query: QueryFacts | None
+    selected: int | None = None
     examples: ExampleFacts | None = None
     context: tuple[ContextDraw, ...] = ()
 
@@ -755,8 +756,9 @@ _RESULTS: dict[str, tuple[tuple[str, ...], tuple[str, ...], Any]] = {
     'edit_schema': (('schema',), ('declared',), _edited),
     'materialize': (
         ('state',),
-        ('query', 'examples', 'context'),
+        ('query', 'examples', 'context', 'selected'),
         lambda read: Gathered(
+            selected=read['selected'],
             examples=None
             if read['examples'] is None
             else ExampleFacts(**read['examples']),

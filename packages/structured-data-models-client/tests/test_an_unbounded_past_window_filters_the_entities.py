@@ -221,6 +221,7 @@ def paid_order_tables():
         (5, CUTOFF, 'cancelled'),
         (6, CUTOFF + DAY, 'paid'),
         (7, CUTOFF + DAY + TICK, 'paid'),
+        (7, CUTOFF + 2 * DAY, 'refunded'),
         (8, CUTOFF - 30 * DAY, 'paid'),
         (9, CUTOFF - 30 * DAY + TICK, 'paid'),
         (10, pd.NaT, 'paid'),

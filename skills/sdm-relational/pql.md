@@ -69,8 +69,8 @@ model calls. The model's own `top_k` limit of 20 applies to model-managed top-k.
 A forecast takes one call per step, up to the 10,000-step maximum. In Python,
 set `sdm_client.decompose.MOST_PARTS = 30` to limit a forecast to 30 calls.
 For either clause, the entities scored in each part must fit in one call.
-When the query uses `FOR ... IN (...)`, `rows_per_call` counts the rows of
-`indices` retained by that list, including repeated IDs.
+For `FOR ... IN (...)`, `rows_per_call` counts the selected IDs after
+any intersection with `indices`, including repeated IDs.
 
 Past the top of the forecast's range the refusal names the bound:
 
@@ -257,24 +257,18 @@ crosses the same link.
 
 ## Which entities get scored
 
-**`materialize()` decides that, not the query.** This is the part of the
-language most likely to be read wrongly, so it is worth being blunt.
+For relational queries, choose the IDs in PQL or pass them to `materialize()`.
+There is no default that scores every row.
 
-`indices` names the entities to score, by key. One of `indices` or `predict` is
-always required — there is no all-rows default, because it would silently score
-a whole table — and `predict=` takes a frame of rows the tables do not hold,
-which only a single-table schema supports.
+- `FOR users.user_id = 2` scores user 2. You can omit `indices`.
+- `FOR users.user_id IN (1, 2)` scores users 1 and 2. If you also pass
+  `indices=[2, 3]`, the client scores only 2 and warns about 3. It keeps
+  the order and duplicates from `indices`. An empty intersection is an error.
+- `FOR EACH users.user_id` requires `indices`. With
+  `WHERE users.segment = 'a'`, the condition selects the labelled examples.
+  Pass only the IDs you want scored.
 
-Two clauses look like they narrow that set, and only the first does:
-
-- `FOR users.user_id IN (1, 2)` **narrows `indices`**: the entities scored
-  are the indices the list names, and the client says which it left out.
-  Asked with `indices=[2, 3]`, entity 2 is what comes back; with
-  `indices=[3]`, nothing is left to score and the request is refused.
-- `FOR EACH users.user_id WHERE users.segment = 'a'` selects the **labelled
-  examples the model learns from**, not the entities scored.
-
-The client says so when you combine the second of those with `indices`:
+The client explains how `WHERE` affects scoring when you pass `indices`.
 
 ```
 the entity filter "users.segment = 'a'" selects the labelled examples the
@@ -309,7 +303,12 @@ answers:
 String filters are case-sensitive. They work on categorical strings and
 `text` columns, including columns with more than 64 distinct values. A text
 column can be filtered even when the model does not use it as a feature.
-Equality, membership and null checks also work on text. Ordered comparisons
+With `=` or `IN` in a filter, use values that exist in the column.
+The client checks each exact value across the visible column. An unknown
+value stops the request. It may suggest up to five values differing only in
+case or surrounding spaces. Confirm the intended value before retrying.
+A valid value can have no matches in a window. In that case `SUM` and
+`COUNT` still return zero. Null checks also work on text. Ordered comparisons
 such as `name < 'shoe'` are refused.
 
 Use `CONTAINS 'shoe'` for a substring, `STARTS WITH 'shoe'` for a prefix,

@@ -335,12 +335,18 @@ def _missing(value: Any) -> bool:
 def gather(
     materializer: RelationalMaterializer,
     query: CoreQuery,
-    indices: Sequence[Any],
+    indices: Sequence[Any] | None,
     num_context_samples: int | None,
     options: dict[str, Any],
     candidates: Sequence[Any] | None = None,
     context_indices: Sequence[Any] | None = None,
-) -> tuple[tuple[dict[str, Any], ...], QueryFacts, CoreRequest, ContextReport]:
+) -> tuple[
+    tuple[dict[str, Any], ...],
+    QueryFacts,
+    CoreRequest,
+    ContextReport,
+    list[Any] | None,
+]:
     return unpack(
         gather_run(
             materializer,
@@ -357,7 +363,7 @@ def gather(
 def gather_run(
     materializer: RelationalMaterializer,
     query: CoreQuery,
-    indices: Sequence[Any],
+    indices: Sequence[Any] | None,
     num_context_samples: int | None,
     options: dict[str, Any],
     candidates: Sequence[Any] | None = None,
@@ -407,7 +413,6 @@ def gather_run(
         'provider': choice,
         'schema': 1,
         'query': 2,
-        'indices': 3,
         'anchor_time': _anchor(options.get('anchor_time')),
         # The seed given, as its field, beside the call's values, which name
         # a seed of another type or none (an unseeded sample) for the core.
@@ -428,7 +433,6 @@ def gather_run(
     attachments = {
         1: codec.attachment(held_schema(schema)),
         2: codec.attachment(query.question()),
-        3: _indices(indices),
         # Values retain their types, including nonfinite numeric tokens in
         # this option attachment only; the core owns their admission.
         5: codec.attachment(
@@ -449,6 +453,9 @@ def gather_run(
     if candidates is not None:
         operation['candidates'] = 6
         attachments[6] = codec.attachment(_candidates(candidates))
+    if indices is not None:
+        operation['indices'] = 3
+        attachments[3] = _indices(indices)
     if context_indices is not None:
         operation['context_indices'] = 7
         attachments[7] = _indices(context_indices)
@@ -475,7 +482,13 @@ def gather_run(
 
 def unpack(
     finished: Any,
-) -> tuple[tuple[dict[str, Any], ...], QueryFacts, CoreRequest, ContextReport]:
+) -> tuple[
+    tuple[dict[str, Any], ...],
+    QueryFacts,
+    CoreRequest,
+    ContextReport,
+    list[Any] | None,
+]:
     """Present an existing core materialization result, for either data
     source, with how its context was drawn."""
     gathered = results.expect(finished.result, results.Gathered)
@@ -491,7 +504,14 @@ def unpack(
         if gathered.context
         else ContextReport('unavailable')
     )
-    return payloads, gathered.query, retained, report
+    selected = None
+    if gathered.selected is not None:
+        from sdm_client._rust.predict import _table
+
+        selected = (
+            _table(finished.take(gathered.selected)).column(0).to_pylist()
+        )
+    return payloads, gathered.query, retained, report, selected
 
 
 def unpack_state(

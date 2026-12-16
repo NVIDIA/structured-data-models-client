@@ -1127,6 +1127,8 @@ sentences! {
     FrameKeyMissingParts = "frame_key_missing_parts", E::InvalidRequest;
     FrameNoValidRows = "frame_no_valid_rows", E::InvalidRequest;
     SampledContextChanged = "sampled_context_changed", E::InvalidRequest;
+    UnknownFilterValue = "unknown_filter_value", E::InvalidRequest;
+    UnknownFilterValueWithMatches = "unknown_filter_value_with_matches", E::InvalidRequest;
     NotInTable = "not_in_table", E::InvalidRequest;
     Unresolved = "unresolved", E::InvalidRequest;
     AnchorNotATime = "anchor_not_a_time", E::InvalidRequest;

@@ -319,6 +319,14 @@ it exceeded.
 
 ## Filters
 
+For equality and `IN` filters on text or categorical columns, the SDK checks
+each value against rows visible to the connector, across all dates. A text
+lookup can confirm a match when the source supports the filter. If a lookup
+cannot confirm every value, the SDK can stream that column within the
+source's fallback limits. A limit error leaves the result unknown. Only a
+complete check can report an absent value. A text error can show up to five
+visible spellings that differ only in case or surrounding spaces.
+
 A `scan` or `sample_entities` carries the conditions its rows must meet; all of them hold.
 
 **Always applied.** `NotNull` reaches every source, which applies it: the client relies on the rows it gets meeting it.

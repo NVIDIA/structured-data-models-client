@@ -1388,6 +1388,11 @@ fn leaf(target: &Target, test: &Test<'_>, top: bool) -> Result<Truth, CoreError>
     }
 }
 
+/// Check a category with the same comparison rules used to compute labels.
+pub fn contains_value(column: &Column, value: &Constant) -> Result<bool, CoreError> {
+    Ok(column_compare(column, RelOp::Eq, value)?.contains(&true))
+}
+
 /// Each row's `value op constant`, as `execute_rel_op` makes it: a float
 /// column at float32, the constant cast to it; an integer column against
 /// an integer exactly, against a float at float64; a decimal exactly

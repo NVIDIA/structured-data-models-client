@@ -17,6 +17,7 @@ import warnings
 from typing import Any
 
 import duckdb
+import pandas as pd
 import pytest
 from generated_sources import arrow
 from shop_on_three_sources import ANCHOR, KEYS, LINKS, tables
@@ -54,7 +55,7 @@ def own(filters: Any) -> SqlSource:
     )
 
 
-def labels(source: Any) -> tuple[set[Any], Any]:
+def labels(source: Any, query: str = QUERY) -> tuple[set[Any], Any]:
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         schema = Schema.from_source(
@@ -63,7 +64,7 @@ def labels(source: Any) -> tuple[set[Any], Any]:
             time_columns={'orders': 'at'},
             relationships=LINKS,
         )
-        request = PredictiveQuery(QUERY, schema).materialize(
+        request = PredictiveQuery(query, schema).materialize(
             indices=[1, 2], model=KumoRelational(), anchor_time=ANCHOR
         )
     table = request.payloads[0]['context']['instance_table']
@@ -116,3 +117,43 @@ def test_a_window_check_holds_only_what_the_source_takes(
             assert p.FilterKind.COMPARE in declared, f
         if isinstance(f, p.KeyIn):
             assert p.FilterKind.IN in declared, f
+
+
+@pytest.mark.parametrize(
+    'extra', [set(), {p.FilterKind.COMPARE}, {p.FilterKind.IN}]
+)
+def test_nested_checks_preserve_only_supported_conditions(extra):
+    declared = {p.FilterKind.HAS_ROWS, *extra}
+    source = own(declared)
+    query = QUERY.replace(
+        'orders.amount > 3', "orders.item IN ('x', 'y') AND orders.amount > 3"
+    )
+    got, _ = labels(source, query)
+    sent = [
+        f
+        for request in source.asked
+        if isinstance(request, p.SampleEntities)
+        for f in nested(request.filters)
+    ]
+    kinds = {
+        p.HasRows: p.FilterKind.HAS_ROWS,
+        p.TimeRange: p.FilterKind.COMPARE,
+        p.Compare: p.FilterKind.COMPARE,
+        p.In: p.FilterKind.IN,
+        p.AllOf: p.FilterKind.ALL_OF,
+    }
+    assert any(isinstance(f, p.HasRows) for f in sent)
+    assert all(
+        isinstance(f, p.NotNull) or kinds[type(f)] in declared for f in sent
+    )
+    orders = tables()['orders']
+    eligible = orders[orders.item.isin(['x', 'y']) & (orders.amount > 3)]
+    assert got
+    for user, anchor, target in got:
+        start = pd.Timestamp(anchor).tz_localize(None)
+        rows = eligible[
+            (eligible.user_id == user)
+            & (eligible['at'] > start)
+            & (eligible['at'] <= start + pd.Timedelta(days=30))
+        ]
+        assert rows.amount.max() == target
