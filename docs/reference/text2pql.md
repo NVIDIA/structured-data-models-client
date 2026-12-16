@@ -15,7 +15,10 @@ measure against the schema and business definitions. It also checks a
 field name shared by multiple tables unless the question names its
 table. For counts it checks what one row represents. For example, if each
 order has a quantity, the number of items sold is the sum of those
-quantities. Counting rows gives the number of orders.
+quantities. Counting rows gives the number of orders. The plan and the
+count check must also agree on whether the answer is a number or a
+yes or no prediction. For example, “at least three orders” requires
+a count followed by `>= 3`.
 
 The client validates the draft against the graph and compares it to the plan.
 A fresh conversation with the same model checks the meaning against the
@@ -34,15 +37,17 @@ and time choices, without sampling data or calling a prediction endpoint.
 
 ## Configure the chat model
 
-GPT-5.2 passed 56 of 61 synthetic trials in an earlier six-model comparison
-with preset sampling permissions and grouping hints. That result does not
-measure automatic selection in this version.
-Check your own questions and business definitions
-before relying on any model.
+GPT-5.2 and Gemini 3.5 Flash each produced 59 expected outcomes in
+[61 synthetic trials](../../scripts/benchmarks/README.md#compare-chat-models)
+with the default five steps. The trials included questions that required
+clarification or refusal. Of 35 answerable requests, GPT-5.2 returned 34
+queries and Gemini returned 35. All matched the reference after checking
+equivalent expressions, paths and historical results. This was one run
+per model. Check your own questions and definitions before choosing a model.
 
 The SDK has no built-in model choice. Use the model ID from your provider.
 The endpoint must accept `response_format={"type": "json_object"}`,
-`temperature=0` and `max_tokens=512`. A model can return valid JSON and
+`temperature=0` and `max_tokens=1536`. A model can return valid JSON and
 still choose the wrong measure, filter or time window.
 
 Set `SDM_LLM_ENDPOINT` to the full OpenAI-compatible chat completions URL
@@ -104,8 +109,12 @@ else:
 Use `context` for a short explanation of business terms, units or rules
 that the schema and data cannot establish. It is optional and grants no
 access to values. For a business-specific mapping, the measure check
-asks the model to quote a definition from the question or context.
-For example, pass `context="Our online channel is called Web."` if the user
+asks the model to quote a definition that names the column. For example,
+`context="Spend is recorded in orders.amount."` tells the agent which
+field to sum. Without a definition, the SDK can ask for the column when
+the wording of a numeric measure shares no terms with its name.
+
+For filters, pass `context="Our online channel is called Web."` if the user
 asks about online sales. The client can verify that `Web` appears in
 `sales.channel`. A matching query is
 
