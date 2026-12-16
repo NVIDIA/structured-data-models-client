@@ -18,6 +18,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import pytest
+
 from sdm_client import PredictiveQuery, Schema, SnowflakeSource
 
 pytestmark = pytest.mark.live_warehouse
