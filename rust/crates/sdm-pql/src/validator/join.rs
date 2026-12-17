@@ -6,13 +6,15 @@
 //! of another table a query reads, inserted into the tree as `Join` nodes
 //! (`validator/join_validator.py`).
 
-use crate::ast::{self, HopKey, JoinHop, Kind, Location, NodeRef, PathItem};
+use crate::ast::{self, Dated, HopKey, JoinHop, Kind, Location, NodeRef, PathItem};
 use crate::codes;
 use crate::names;
 use crate::query::ParsedQuery;
 use crate::response::{Span, ValidationError, ValidationResponse};
 use crate::routes::Routes;
 use crate::schema::{ColumnKey, Link, SchemaDefinition};
+
+use super::time_range::adds;
 
 /// A join could not be built: the merge of two windows overflowed, which
 /// Python raises rather than reports.
@@ -425,11 +427,11 @@ impl<'a> JoinValidator<'a> {
         self.keys_to(&self.key_of(home), table).len() == 1
     }
 
-    /// Whether `table` has a time column.
+    /// Whether `table` has one date, which a window counts by with no `ON`.
     fn timed(&self, table: &str) -> bool {
         self.schema
             .table(table)
-            .is_some_and(|t| t.time_col.is_some())
+            .is_some_and(|t| t.time_col.is_some() && t.later_time_cols.is_empty())
     }
 
     /// Whether the hop from `start` to `end` reaches at most one row: from a
@@ -497,6 +499,102 @@ impl<'a> JoinValidator<'a> {
             hops.extend(written.into_iter().map(|(hop, _)| hop));
         }
         Ok(hops)
+    }
+
+    /// How each row of `table` reaches the date `node`'s `ON` names on another
+    /// table: by `ON`'s path; at a table its route `hops` passes; by one link.
+    fn dated(
+        &self,
+        node: &NodeRef,
+        hops: &[JoinHop],
+        table: &str,
+    ) -> Result<Result<Dated, ValidationResponse>, JoinFailure> {
+        let (on, date) = match &node.borrow().kind {
+            Kind::Aggregation {
+                on,
+                time_col: Some(date),
+                ..
+            } if date.table_name != table => (on.clone(), date.clone()),
+            _ => return Ok(Ok(Dated::Own)),
+        };
+        let Some((named, path)) = on.split_last() else {
+            return Ok(Ok(Dated::Own));
+        };
+        // The date as a column where `ON` writes it, which refusals name.
+        let column = ast::column(date.clone(), Vec::new(), named.location)
+            .map_err(|e| JoinFailure(e.message().to_string()))?;
+        if !path.is_empty() {
+            return Ok(self
+                .column_path(&column, &date, path, table, Context::Aggregation, None)
+                .map(Dated::Row));
+        }
+        let before_last = &hops[..hops.len().saturating_sub(1)];
+        if let Some(n) = before_last
+            .iter()
+            .position(|hop| hop.end.table == date.table_name)
+        {
+            // Read back from the aggregated row, each hop reaching one row,
+            // the route leads to the date's own row.
+            let back: Vec<JoinHop> = hops[n + 1..]
+                .iter()
+                .rev()
+                .map(|hop| JoinHop {
+                    start: hop.end.clone(),
+                    end: hop.start.clone(),
+                })
+                .collect();
+            let one_row = back
+                .iter()
+                .all(|hop| hop_columns(hop).is_some_and(|(start, end)| self.one_row(&start, &end)));
+            return Ok(Ok(if one_row {
+                Dated::Row(back)
+            } else {
+                Dated::Route(n + 1)
+            }));
+        }
+        Ok(match self.direct(table, &date.table_name).as_slice() {
+            [one] => Ok(Dated::Row(vec![one.clone()])),
+            [] => Err(self.date_not_reached(node, &column, &date, table)),
+            several => Err(self.several_column_keys(&column, &date, table, several)),
+        })
+    }
+
+    /// The refusal of `ON`'s `date`, written at `column`, whose table is not
+    /// on `node`'s route and holds no one row for each row of `table`.
+    fn date_not_reached(
+        &self,
+        node: &NodeRef,
+        column: &NodeRef,
+        date: &ColumnKey,
+        table: &str,
+    ) -> ValidationResponse {
+        let read = names::fqn(date);
+        let written: Vec<String> = self
+            .routes
+            .candidates(table, &date.table_name)
+            .iter()
+            .filter_map(|hops| self.column_items(hops))
+            .map(|items| format!("'{}'", path_text(&items, &read)))
+            .collect();
+        let mut message = format!(
+            "{}: Table {} is not on the route of {}, and no link leads from a row of table \
+             {table} to one row of it, so ON cannot read {date}.",
+            loc_start(column),
+            date.table_name,
+            ast::to_string(node)
+        );
+        if !written.is_empty() {
+            message.push_str(&format!(
+                " Write one of these in place of '{read}': {}.",
+                written.join(", ")
+            ));
+        }
+        ValidationResponse::error(ValidationError::new(
+            "Window date not reached",
+            message,
+            codes::TIME_WINDOW_ON_NOT_A_CANDIDATE,
+            span(column),
+        ))
     }
 
     /// `table`'s key, as a column.
@@ -733,15 +831,15 @@ impl<'a> JoinValidator<'a> {
                 // The route is known before the filter: a window may count
                 // the rows of another table on it.
                 let hops = self.hops(node, source_table, &target_table);
+                let dated = match &hops {
+                    Ok(hops) => self.dated(node, hops, &target_table)?,
+                    Err(_) => Ok(Dated::Own),
+                };
                 // An aggregation's own column is of its table; its filter's
-                // columns are read on the rows it aggregates.
-                let counted = match &hops {
-                    Ok(hops)
-                        if context == Context::Target
-                            && ast::is_filter(&target)
-                            && ast::aggr_time_range(node).is_some() =>
-                    {
-                        self.routes.window_rows(hops)
+                // columns are read on the rows it counts.
+                let counted = match (&hops, &dated) {
+                    (Ok(hops), Ok(Dated::Route(n))) if ast::is_filter(&target) => {
+                        Some(hops[n - 1].end.table.clone())
                     }
                     _ => None,
                 };
@@ -754,6 +852,17 @@ impl<'a> JoinValidator<'a> {
                     *target = new_target;
                 }
                 response = response.merge(target_response);
+                let dated = match dated {
+                    Ok(Dated::Route(n)) if adds(node) => {
+                        let counted = hops.as_ref().map_or("", |hops| &hops[n - 1].end.table);
+                        return Ok((node.clone(), response.merge(unsupported(node, counted))));
+                    }
+                    Ok(dated) => dated,
+                    Err(refused) => return Ok((node.clone(), response.merge(refused))),
+                };
+                if let Kind::Aggregation { dated: slot, .. } = &mut node.borrow_mut().kind {
+                    *slot = dated;
+                }
                 let hops = match hops {
                     Ok(hops) if response.ok() => hops,
                     Ok(_) => return Ok((node.clone(), response)),
@@ -799,7 +908,7 @@ impl<'a> JoinValidator<'a> {
                     ));
                 }
                 // The filter's own column, the aggregated or the entity's, is
-                // read as it stands, under a window clock too.
+                // read as it stands, where a window counts another table's rows too.
                 let filter_home = if context == Context::Aggregation {
                     source_table
                 } else {
@@ -881,6 +990,62 @@ fn missing(node: &NodeRef, explanation: &str) -> ValidationResponse {
         ),
         codes::JOIN_MISSING_FOREIGN_KEY,
         span(node),
+    ))
+}
+
+/// The refusal of `node`, which adds up values, where its window counts
+/// the rows of `counted`, a table on its route.
+fn unsupported(node: &NodeRef, counted: &str) -> ValidationResponse {
+    let (date, aggregated) = match &node.borrow().kind {
+        Kind::Aggregation { time_col, .. } => (
+            time_col
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+            ast::get_target_column_name(node).unwrap_or_else(|| ColumnKey::new("", "")),
+        ),
+        _ => return ValidationResponse::default(),
+    };
+    let table = &aggregated.table_name;
+    let mut message = format!(
+        "{}: The window of {} counts the rows of table {counted} by {date}, and a sum, an \
+         average or a count of a column over table {table} read that way is not supported.",
+        loc_start(node),
+        ast::to_string(node)
+    );
+    if let Some(count) = count_text(node, &aggregated) {
+        message.push_str(&format!(
+            " Count the rows of table {table} instead, as in '{count}'."
+        ));
+    }
+    ValidationResponse::error(ValidationError::new(
+        "Unsupported aggregation",
+        message,
+        codes::TIME_AGGREGATION_UNSUPPORTED,
+        span(node),
+    ))
+}
+
+/// `node`, which aggregates `aggregated`, written as a count of its table's
+/// rows, the rest as written.
+fn count_text(node: &NodeRef, aggregated: &ColumnKey) -> Option<String> {
+    let (aggr, path) = match &node.borrow().kind {
+        Kind::Aggregation { aggr, path, .. } => (*aggr, path.clone()),
+        _ => return None,
+    };
+    let route: String = path
+        .iter()
+        .map(|item| format!("{} -> ", names::fqn(&item.column)))
+        .collect();
+    let text = ast::to_string(node);
+    let rest = text.strip_prefix(&format!(
+        "{}({route}{}",
+        aggr.value(),
+        names::fqn(aggregated)
+    ))?;
+    Some(format!(
+        "COUNT({route}{}.*{rest}",
+        names::quote_name(&aggregated.table_name)
     ))
 }
 

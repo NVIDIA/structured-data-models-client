@@ -96,6 +96,8 @@ pub struct Aggr {
     pub target: AggrTarget,
     /// `(start, end, unit)`; `start` is an `INT` or `NEG_INFTY` token.
     pub window: Option<(usize, usize, Option<usize>)>,
+    /// The columns `ON` writes before the date, then the date.
+    pub on: Option<(Vec<usize>, usize)>,
     pub span: Span,
 }
 
@@ -531,12 +533,21 @@ impl Parser<'_> {
             }
             window = Some((start, end, unit));
         }
+        let mut on = None;
+        if self.at(Kind::On) {
+            if window.is_none() {
+                return Err(self.error("a window before ON"));
+            }
+            self.pos += 1;
+            on = Some(self.column_path()?);
+        }
         let close = self.expect(Kind::Close, "')' to close the aggregation")?;
         Ok(Aggr {
             aggr,
             path,
             target,
             window,
+            on,
             span: Span {
                 start: aggr,
                 stop: close,

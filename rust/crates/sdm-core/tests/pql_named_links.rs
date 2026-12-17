@@ -14,7 +14,6 @@ use sdm_contract::graph::{GraphColumn, GraphLink, GraphTable, SchemaGraph};
 use sdm_contract::ops::{ColumnRef, Dtype, Stype};
 use sdm_contract::plan::Plan;
 use sdm_contract::pql::{NodeKind, PqlNode};
-use sdm_contract::question::Question;
 use sdm_core::pql::{Validation, resolve};
 
 fn column(name: &str, dtype: Dtype, stype: Stype) -> GraphColumn {
@@ -127,29 +126,7 @@ fn read(query: &str) -> Validation {
 }
 
 fn read_for(query: &str, model: &str) -> Validation {
-    let schema = schema();
-    let asked = own_clock(query, &schema);
-    resolve(asked, &schema, &profile(model), &facts(), &NoZones).unwrap()
-}
-
-/// `query` with `window_on` naming its target table where it has a time of
-/// its own: what these routes mean by a window (`window-clock.md`).
-fn own_clock(query: &str, schema: &SchemaGraph) -> Question {
-    // The aggregated column is the last item of a written path.
-    let target = query
-        .split_once('(')
-        .and_then(|(_, rest)| rest.split(',').next())
-        .and_then(|aggregation| aggregation.rsplit(" -> ").next())
-        .and_then(|item| item.split_once('.'))
-        .map(|(table, _)| table.to_owned());
-    Question {
-        window_on: target.filter(|t| {
-            schema
-                .table(t)
-                .is_some_and(|table| table.time_column.is_some())
-        }),
-        ..Question::text(query)
-    }
+    resolve(query, &schema(), &profile(model), &facts(), &NoZones).unwrap()
 }
 
 fn accepted(query: &str) -> Validation {

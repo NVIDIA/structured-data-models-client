@@ -442,7 +442,7 @@
               ]
             },
             "time_column": {
-              "description": "The time column of the aggregated table, for a windowed\naggregation.",
+              "description": "The date a windowed aggregation counts by, of the aggregated\ntable or another.",
               "anyOf": [
                 {
                   "$ref": "#/$defs/ColumnRef"
@@ -451,6 +451,10 @@
                   "type": "null"
                 }
               ]
+            },
+            "dated": {
+              "description": "How each aggregated row reaches the row holding that date.",
+              "$ref": "#/$defs/Dated"
             },
             "node": {
               "type": "string",
@@ -461,7 +465,8 @@
           "required": [
             "node",
             "aggregation",
-            "target"
+            "target",
+            "dated"
           ]
         },
         {
@@ -692,6 +697,47 @@
         "first",
         "last",
         "list_distinct"
+      ]
+    },
+    "Dated": {
+      "description": "Where a window's date is read, from the rows the aggregation counts.",
+      "oneOf": [
+        {
+          "description": "The aggregated row's own date.",
+          "type": "string",
+          "const": "own"
+        },
+        {
+          "description": "The one row these hops reach from the aggregated row.",
+          "type": "object",
+          "properties": {
+            "row": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/JoinHop"
+              }
+            }
+          },
+          "required": [
+            "row"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "The rows of the table the route's hop `n` ends on, from 1: the\nwindow counts those rows.",
+          "type": "object",
+          "properties": {
+            "route": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "route"
+          ],
+          "additionalProperties": false
+        }
       ]
     },
     "JoinHop": {

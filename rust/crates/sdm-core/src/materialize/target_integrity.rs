@@ -221,7 +221,16 @@ pub(super) async fn validate(
             continue;
         }
         let scoped = asker.with_retained_memory(checked.bytes);
-        complete(&scoped, times, description, graph, &window.path, &bounds).await?;
+        complete(
+            &scoped,
+            times,
+            description,
+            graph,
+            &window.path,
+            window.time.as_deref(),
+            &bounds,
+        )
+        .await?;
         let (_, most) = allowance(asker)?;
         for (lower, upper) in bounds {
             // Charge each owned path, its strings, bounds and tree node.
@@ -239,12 +248,17 @@ pub(super) async fn validate(
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the window's path, its date and its bounds"
+)]
 async fn complete(
     asker: &Asker,
     times: &Times,
     description: &SourceDescription,
     graph: &Graph,
     path: &JoinPath,
+    date: Option<&str>,
     bounds: &[(i64, i64)],
 ) -> Result<(), CoreError> {
     let mut names = vec![path.start.clone()];
@@ -320,9 +334,13 @@ async fn complete(
         .with_field("missing", count(missing))
     };
     let (_, max_bytes) = allowance(asker)?;
-    let table = graph
-        .table(&path.start)
-        .ok_or_else(|| internal("target fact table absent"))?;
+    // The window's rows, dated as it counts them.
+    let table = &*super::window_table(
+        graph
+            .table(&path.start)
+            .ok_or_else(|| internal("target fact table absent"))?,
+        date,
+    );
     let column = &joins[0].0;
     let clock = table
         .time_column

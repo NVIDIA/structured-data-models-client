@@ -487,8 +487,7 @@ pub struct CheckColumn {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ValidateQuery {
-    /// The query: a bytes attachment of a JSON [`crate::question::Question`],
-    /// its text alone where it gives no `window_on`.
+    /// The query: a bytes attachment of a JSON [`crate::question::Question`].
     pub query: AttachmentId,
     /// A bytes attachment of a [`HeldSchema`] as JSON: the schema the
     /// host holds, as it sends `materialize` and `edit_schema`, which the
@@ -1381,8 +1380,7 @@ pub struct Materialize {
     /// A bytes attachment of a [`HeldSchema`] as JSON: the schema to
     /// sample, as the host holds it (contract v28).
     pub schema: AttachmentId,
-    /// The query: a bytes attachment of a JSON [`crate::question::Question`],
-    /// its text alone where it gives no `window_on`.
+    /// The query: a bytes attachment of a JSON [`crate::question::Question`].
     pub query: AttachmentId,
     /// The entities to predict for: an Arrow attachment of one column.
     pub indices: Option<AttachmentId>,
@@ -1753,8 +1751,7 @@ pub struct RequestState {
     /// A bytes attachment of the request's payload as JSON, as
     /// `materialize` wrote it or as the host holds it since.
     pub payload: AttachmentId,
-    /// The query: a bytes attachment of a JSON [`crate::question::Question`],
-    /// its text alone where it gives no `window_on`.
+    /// The query: a bytes attachment of a JSON [`crate::question::Question`].
     pub query: AttachmentId,
     /// A forecast (`FORECAST n TIMEFRAMES`), which the core asks as one
     /// regression per step, the window moved a span along at each (

@@ -20,7 +20,10 @@ pub struct Column {
 pub struct TableDefinition {
     pub cols: Vec<Column>,
     pub pkey: Option<String>,
+    /// The table's first date: when a row becomes known.
     pub time_col: Option<String>,
+    /// The table's other dates, in order.
+    pub later_time_cols: Vec<String>,
     pub end_time_col: Option<String>,
     /// Where the table is a table of values, the column whose values it
     /// holds; none for a table of the schema's own.
@@ -152,6 +155,7 @@ impl SchemaDefinition {
             cols: Vec::new(),
             pkey: None,
             time_col: None,
+            later_time_cols: Vec::new(),
             end_time_col: None,
             values_of: None,
         })

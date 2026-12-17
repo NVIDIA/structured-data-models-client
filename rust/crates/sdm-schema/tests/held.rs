@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sdm_contract::ops::{Dtype, HeldColumn, HeldSchema, HeldTable, SourceFacts, Stype};
-use sdm_contract::{ColumnType, ErrorCode, Scalar};
+use sdm_contract::{ColumnType, ErrorCode, Scalar, Sentence};
 use sdm_schema::held;
 
 fn facts(dtype: Dtype, received: ColumnType) -> SourceFacts {
@@ -281,4 +281,20 @@ fn explicit_boolean_integer_flags_keep_their_reading_and_original_storage() {
         Dtype::Int
     );
     assert_eq!(saved.tables[0].columns[0].dtype.as_deref(), Some("bool"));
+}
+
+/// A time read through links, held as a path, is refused when read: `ON`
+/// names such a date in the query now.
+///
+/// Assumptions:
+/// - `seen.at` names no column of users.
+#[test]
+fn a_time_column_held_as_a_path_is_refused() {
+    let mut held_schema = schema();
+    held_schema.tables[0].time_column = Some("seen.at".into());
+    let error = held::read(held_schema, &BTreeMap::new(), true).unwrap_err();
+    assert_eq!(
+        (error.code, error.sentence),
+        (ErrorCode::InvalidRequest, Sentence::NoColumn)
+    );
 }

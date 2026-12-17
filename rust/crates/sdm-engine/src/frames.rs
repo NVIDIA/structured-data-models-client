@@ -106,6 +106,8 @@ struct Table {
     missing_time: BTreeSet<Key>,
     /// Original instants in nanoseconds; cuts use their floor seconds.
     time: Option<Vec<Option<i64>>>,
+    /// Each later date's instants, by its column, which a window may count by.
+    later: BTreeMap<String, Vec<Option<i64>>>,
     bounds: Option<(Option<i64>, Option<i64>)>,
     key_encoding: Option<StringEncoding>,
     strings: BTreeMap<String, StringEncoding>,
@@ -220,6 +222,14 @@ pub struct Walked {
 pub struct TemporalWindow {
     pub lower: Option<i128>,
     pub upper: i128,
+}
+
+impl TemporalWindow {
+    /// Whether the window holds `at`, by its floor second.
+    fn holds(&self, at: i64) -> bool {
+        let second = i128::from(at.div_euclid(NANOS_PER_SECOND));
+        self.lower.is_none_or(|lower| second > lower) && second <= self.upper
+    }
 }
 
 /// One directed relationship's selection rule at each hop.
@@ -385,13 +395,17 @@ impl Snapshot {
                 })
                 .transpose()?;
             // A later time column is typed as the first one is.
+            let mut later = BTreeMap::new();
             for column in &table.later_time_columns {
+                let array = named(&rows, column)?;
                 if !matches!(
-                    named(&rows, column)?.data_type(),
+                    array.data_type(),
                     DataType::Timestamp(TimeUnit::Nanosecond, None)
                 ) {
                     return Err(crate::not_yet("frame_time_type"));
                 }
+                let instants = array.as_primitive::<TimestampNanosecondType>().iter();
+                later.insert(column.clone(), instants.collect());
             }
             let identity = identities.remove(&table.name);
             if identity.as_ref().is_some_and(|identity| {
@@ -506,6 +520,7 @@ impl Snapshot {
                     index,
                     missing_time,
                     time,
+                    later,
                     bounds,
                     key_encoding,
                     strings: encodings,
@@ -996,6 +1011,7 @@ impl Snapshot {
     pub fn temporal_rows(
         &self,
         edge: &GraphLink,
+        date: &str,
         keys: &ArrayRef,
         windows: &[TemporalWindow],
         columns: &[String],
@@ -1009,10 +1025,7 @@ impl Snapshot {
             .find(|adjacency| !adjacency.reversed && adjacency.edge == *edge)
             .ok_or_else(|| invalid("frame label read names an absent relationship"))?;
         let source = &self.tables[&edge.child];
-        let time = source
-            .time
-            .as_ref()
-            .ok_or_else(|| invalid("frame label read requires a temporal source"))?;
+        let (time, sorted) = self.dates(&edge.child, date)?;
         let entity = self
             .tables
             .get(&edge.parent)
@@ -1030,16 +1043,27 @@ impl Snapshot {
         }
         for (batch, (&entity, window)) in entities.iter().zip(windows).enumerate() {
             let group = &adjacency.groups[entity];
-            let second = |row: usize| {
-                // Adjacency contains only rows that survived null-time
-                // sanitization, and groups sort by this exact coarse time.
-                i128::from(time[row].unwrap().div_euclid(NANOS_PER_SECOND))
+            let held: Vec<usize> = if sorted {
+                let second = |row: usize| {
+                    // Adjacency contains only rows that survived null-time
+                    // sanitization, and groups sort by this exact coarse time.
+                    i128::from(time[row].unwrap().div_euclid(NANOS_PER_SECOND))
+                };
+                let begin = window.lower.map_or(0, |lower| {
+                    group.partition_point(|&row| second(row) <= lower)
+                });
+                let end =
+                    begin + group[begin..].partition_point(|&row| second(row) <= window.upper);
+                group[begin..end].to_vec()
+            } else {
+                // A later date sorts no group: each row is tested, a blank one never held.
+                group
+                    .iter()
+                    .copied()
+                    .filter(|&row| time[row].is_some_and(|at| window.holds(at)))
+                    .collect()
             };
-            let begin = window.lower.map_or(0, |lower| {
-                group.partition_point(|&row| second(row) <= lower)
-            });
-            let end = begin + group[begin..].partition_point(|&row| second(row) <= window.upper);
-            for &row in &group[begin..end] {
+            for row in held {
                 if edge.child != edge.parent || seen.insert((batch, row)) {
                     selected.push((batch, row));
                 }
@@ -1095,6 +1119,7 @@ impl Snapshot {
     pub fn temporal_keyed_rows(
         &self,
         table: &str,
+        date: &str,
         keys: &ArrayRef,
         windows: &[TemporalWindow],
         columns: &[String],
@@ -1106,10 +1131,7 @@ impl Snapshot {
             .tables
             .get(table)
             .ok_or_else(|| invalid("frame keyed read names an absent table"))?;
-        let time = held
-            .time
-            .as_ref()
-            .ok_or_else(|| invalid("frame label read requires a temporal source"))?;
+        let (time, _) = self.dates(table, date)?;
         let wanted = encoded_keys(keys, held.key_encoding)?;
         let mut selected = Vec::new();
         for (batch, (key, window)) in wanted.iter().zip(windows).enumerate() {
@@ -1119,8 +1141,7 @@ impl Snapshot {
             let Some(at) = time[row] else {
                 continue;
             };
-            let second = i128::from(at.div_euclid(NANOS_PER_SECOND));
-            if window.lower.is_none_or(|lower| second > lower) && second <= window.upper {
+            if window.holds(at) {
                 selected.push((batch, row));
             }
         }
@@ -1136,6 +1157,30 @@ impl Snapshot {
     /// How many of `table`'s admitted rows there are, and how many of them
     /// hold a value of `column`: a key column's coverage, as a source's
     /// key count gives it.
+    /// The instants of `table`'s date `date`, its first or a later one, and
+    /// whether it is the first, which its adjacency groups are sorted by.
+    fn dates(&self, table: &str, date: &str) -> Result<(&[Option<i64>], bool), CoreError> {
+        let held = self
+            .tables
+            .get(table)
+            .ok_or_else(|| invalid("frame label read names an absent table"))?;
+        let first = self
+            .graph
+            .table(table)
+            .and_then(|t| t.time_column.as_deref());
+        if first == Some(date) {
+            let time = held
+                .time
+                .as_deref()
+                .ok_or_else(|| invalid("frame label read requires a temporal source"))?;
+            return Ok((time, true));
+        }
+        held.later
+            .get(date)
+            .map(|later| (later.as_slice(), false))
+            .ok_or_else(|| invalid("frame label read names no date of its table"))
+    }
+
     pub fn non_null(&self, table: &str, column: &str) -> Result<(usize, usize), CoreError> {
         let held = self
             .tables

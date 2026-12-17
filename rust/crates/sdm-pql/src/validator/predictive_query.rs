@@ -107,6 +107,7 @@ impl<'a> PredictiveQueryValidator<'a> {
         let times = TimeRangeValidator {
             schema: self.schema,
             mode: self.mode,
+            entity_table: query.entity_table(),
         };
         response = response.merge(times.validate_time_ranges(&query));
         if !response.ok() {
@@ -565,15 +566,19 @@ fn validate_wildcard_col(node: &NodeRef) -> ValidationResponse {
     response
 }
 
-/// The columns each aggregation or column under `node` writes in its path,
-/// with where: no children of the node, so collected apart.
+/// The columns each aggregation or column under `node` writes in its path
+/// or its `ON`, with where: no children of the node, so collected apart.
 fn path_columns(node: &NodeRef, out: &mut Vec<(ColumnKey, Location)>) {
-    if let Kind::Aggregation { path, .. } | Kind::Column { path, .. } = &node.borrow().kind {
-        out.extend(
-            path.iter()
-                .filter_map(|item| Some((item.column.clone(), item.location?))),
-        );
-    }
+    let written = match &node.borrow().kind {
+        Kind::Aggregation { path, on, .. } => path.iter().chain(on).cloned().collect(),
+        Kind::Column { path, .. } => path.clone(),
+        _ => Vec::new(),
+    };
+    out.extend(
+        written
+            .into_iter()
+            .filter_map(|item| Some((item.column, item.location?))),
+    );
     for child in ast::children(node) {
         path_columns(&child, out);
     }

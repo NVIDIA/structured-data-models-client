@@ -76,6 +76,7 @@ mod target_integrity;
 mod values;
 
 use sdm_contract::question::Question;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -375,6 +376,9 @@ struct Windowed {
     /// plan holds it (`routes-in-any-direction.md`).
     path: JoinPath,
     column: Option<String>,
+    /// The date of `table` the window counts by, as `ON` names it; none
+    /// for one read through links, the table's own time for the run.
+    time: Option<String>,
     /// The condition choosing the rows aggregated (`WHERE`), over the
     /// table's columns: a [`Shape`] whose columns are the table's.
     filter: Option<Box<Shape>>,
@@ -861,7 +865,8 @@ fn aggregation_shape(
             aggregation,
             target,
             window,
-            ..
+            time_column,
+            dated,
         } => {
             // `MIN` and `MAX` of a column that is not a number pick one
             // row's value in the column's own order, as `FIRST` and `LAST`
@@ -904,9 +909,9 @@ fn aggregation_shape(
             // chooses (`execute_filter`).
             let (column, filter) = aggregation_target(target, plan)?;
             let window = window.ok_or_else(|| invariant(Invariant::AggregationHasWindow))?;
-            // A window counting the rows of a table the path reaches going
-            // down, by its clock (`window-clock.md`): each of the
-            // aggregated table's rows read up from them, counted once.
+            // A window counting the rows of a table on its route, by the
+            // date its `ON` names there: each of the aggregated table's rows
+            // read up from them, counted once.
             if let Some(clock) = counted_clock(plan, &column.table) {
                 let read = |name: &str| read_up(plan, clock, name);
                 let (aggregation, column) = match (aggregation, column.column.as_str()) {
@@ -923,6 +928,7 @@ fn aggregation_shape(
                     table: clock.counted.clone(),
                     path: planned(plan, &clock.counted, entity_table)?,
                     column,
+                    time: window_date(time_column.as_ref(), dated),
                     filter,
                     start: window.start.map(|start| Offset::of(start, window.unit)),
                     end: Offset::of(window.end, window.unit),
@@ -934,6 +940,7 @@ fn aggregation_shape(
                 table: column.table.clone(),
                 path,
                 column: (column.column != "*").then(|| column.column.clone()),
+                time: window_date(time_column.as_ref(), dated),
                 filter,
                 start: window.start.map(|start| Offset::of(start, window.unit)),
                 end: Offset::of(window.end, window.unit),
@@ -954,7 +961,8 @@ fn target_shape(node: &PqlNode, entity: &str, plan: &Plan) -> Result<Shape, Core
             aggregation: Aggregation::ListDistinct,
             target,
             window,
-            ..
+            time_column,
+            dated,
         } = &joined.kind
     {
         let (column, filter) = aggregation_target(target, plan)?;
@@ -966,6 +974,7 @@ fn target_shape(node: &PqlNode, entity: &str, plan: &Plan) -> Result<Shape, Core
                 table: clock.counted.clone(),
                 path: planned(plan, &clock.counted, entity)?,
                 column: Some(read_up(plan, clock, &column.column)?),
+                time: window_date(time_column.as_ref(), dated),
                 filter,
                 start: window.start.map(|start| Offset::of(start, window.unit)),
                 end: Offset::of(window.end, window.unit),
@@ -978,6 +987,7 @@ fn target_shape(node: &PqlNode, entity: &str, plan: &Plan) -> Result<Shape, Core
             table: column.table.clone(),
             path,
             column: Some(column.column.clone()),
+            time: window_date(time_column.as_ref(), dated),
             filter,
             start: window.start.map(|start| Offset::of(start, window.unit)),
             end: Offset::of(window.end, window.unit),
@@ -1004,8 +1014,18 @@ fn aggregation_target<'a>(
     Ok((column, filter))
 }
 
-/// The clock of a target window over `table` that counts the rows of
-/// another table (`window-clock.md`); none where it counts `table`'s own.
+/// The date a window counts by, of the table whose rows it counts, as `ON`
+/// names it; none for a date read through links, which the run makes the
+/// aggregated table's time ([`clock::timed`]).
+fn window_date(date: Option<&ColumnRef>, dated: &sdm_contract::pql::Dated) -> Option<String> {
+    match dated {
+        sdm_contract::pql::Dated::Row(_) => None,
+        _ => date.map(|date| date.column.clone()),
+    }
+}
+
+/// The clock of a window over `table` that counts the rows of another
+/// table on its route; none where it counts `table`'s own.
 fn counted_clock<'p>(plan: &'p Plan, table: &str) -> Option<&'p sdm_contract::plan::Clock> {
     plan.clocks
         .iter()
@@ -3659,7 +3679,7 @@ pub(crate) async fn run(asker: Asker, mut inputs: Inputs) -> Result<OperationRes
     let mut gathered = Vec::with_capacity(bound as usize);
     for step in 1..=bound {
         let mut asked = inputs.clone();
-        // Each step keeps the query's `window_on`; its text writes the paths.
+        // Each step's text writes the paths and the `ON`.
         asked.query.text = steps.step(u64::from(step));
         asked.memo = None;
         let tagged = |e: CoreError| in_step(e, step, bound);
@@ -4103,8 +4123,8 @@ pub(crate) async fn one(
     composite::warn_unlinked(asker, &description, frames.as_ref()).await?;
     relationships::validate(asker, &description, frames.as_ref()).await?;
     let lookup_frames = frames.clone();
-    // Each target window's clock, the time of the table it counts
-    // (`window-clock.md`).
+    // Each table with no date of its own, dated for this query by the row
+    // its windows' `ON` reads through links.
     if let Some(timed) = clock::timed(&description, &query, &facts, &*zones)? {
         match &frames {
             None => description = timed,
@@ -4470,7 +4490,11 @@ pub(crate) async fn one(
             .filter(|t| t.time_column.is_some())
             .collect()
     } else {
-        fetches.iter().map(|f| f.table).collect()
+        // Bounded by each table's own time: `ON` sets only the window.
+        fetches
+            .iter()
+            .filter_map(|f| graph.table(&f.table.name))
+            .collect()
     };
     // The window the target spans (`target_ast.date_offset_range`), whose
     // end steps the context's anchor back and whose length steps the
@@ -5203,8 +5227,10 @@ pub(crate) async fn one(
         let ends: Vec<Offset> = windows.iter().map(|w| w.end).collect();
         let mut aggregated: Vec<&Table> = Vec::new();
         for fetch in &fetches {
-            if !aggregated.iter().any(|t| t.name == fetch.table.name) {
-                aggregated.push(fetch.table);
+            if !aggregated.iter().any(|t| t.name == fetch.table.name)
+                && let Some(table) = graph.table(&fetch.table.name)
+            {
+                aggregated.push(table);
             }
         }
         aggregated.sort_by(|a, b| a.name.cmp(&b.name));
@@ -6394,7 +6420,10 @@ async fn empty_sample(
 /// from each example's anchor, pooled over those aggregations; and the
 /// columns they and their filters read, with the table's time column.
 pub(crate) struct Fetch<'g> {
-    table: &'g Table,
+    /// The aggregated table, the date its windows count by as its time.
+    table: Cow<'g, Table>,
+    /// That date, as `ON` names it ([`Windowed::time`]).
+    time: Option<String>,
     path: JoinPath,
     tables: Vec<&'g Table>,
     /// The pooled window; no start where one of its windows has none.
@@ -6523,9 +6552,13 @@ fn extensions<'g>(
     Ok(reads)
 }
 
+/// What a window's rows are read and kept by: the path they follow, and
+/// the date they are counted by ([`Windowed::time`]).
+type ReadKey = (PathKey, Option<String>);
+
 impl Windowed {
-    fn key(&self) -> PathKey {
-        self.path.key()
+    fn key(&self) -> ReadKey {
+        (self.path.key(), self.time.clone())
     }
 }
 
@@ -6550,8 +6583,8 @@ pub(crate) struct HopRead<'a> {
 }
 
 impl Fetch<'_> {
-    fn key(&self) -> PathKey {
-        self.path.key()
+    fn key(&self) -> ReadKey {
+        (self.path.key(), self.time.clone())
     }
 
     /// The route's hops from the entity's table to the keys of the column
@@ -6706,9 +6739,12 @@ fn fetches<'g>(
                 }
             }
             None => {
-                let table = graph
-                    .table(&windowed.table)
-                    .ok_or_else(|| internal("the aggregated table is not in the graph"))?;
+                let table = window_table(
+                    graph
+                        .table(&windowed.table)
+                        .ok_or_else(|| internal("the aggregated table is not in the graph"))?,
+                    windowed.time.as_deref(),
+                );
                 columns.insert(
                     table
                         .time_column
@@ -6725,6 +6761,7 @@ fn fetches<'g>(
                     .collect::<Result<Vec<_>, _>>()?;
                 out.push(Fetch {
                     table,
+                    time: windowed.time.clone(),
                     path: windowed.path.clone(),
                     tables,
                     start: windowed.start,
@@ -6736,6 +6773,18 @@ fn fetches<'g>(
         }
     }
     Ok(out)
+}
+
+/// `table` as a window counting by `time` reads it: that date its time.
+fn window_table<'g>(table: &'g Table, time: Option<&str>) -> Cow<'g, Table> {
+    match time {
+        Some(time) if table.time_column.as_deref() != Some(time) => {
+            let mut dated = table.clone();
+            dated.time_column = Some(time.to_owned());
+            Cow::Owned(dated)
+        }
+        _ => Cow::Borrowed(table),
+    }
 }
 
 /// The most and the fewest seconds `offset` can span, as the reference's
@@ -6905,7 +6954,7 @@ impl Labelling<'_> {
         &self,
         fetches: &[Fetch<'_>],
         wanted: &[&Windowed],
-    ) -> Result<BTreeMap<PathKey, Folded>, CoreError> {
+    ) -> Result<BTreeMap<ReadKey, Folded>, CoreError> {
         let keys = take(self.entity_key, &self.examples.index)?;
         let anchors = &self.examples.anchors;
         let mut folded = BTreeMap::new();
@@ -7089,7 +7138,7 @@ impl Labelling<'_> {
     fn build(
         &self,
         shape: &Shape,
-        fetched: &BTreeMap<PathKey, Folded>,
+        fetched: &BTreeMap<ReadKey, Folded>,
         whole: bool,
     ) -> Result<labels::Target, CoreError> {
         Ok(match shape {
@@ -7154,7 +7203,7 @@ fn autoregressive(target: &Shape) -> Shape {
 /// outside what nanoseconds hold is refused naming `field`.
 fn temporal_target(
     shape: &Shape,
-    fetched: &BTreeMap<PathKey, Fetched>,
+    fetched: &BTreeMap<ReadKey, Fetched>,
     statics: &BTreeMap<String, ArrayRef>,
     anchors: &[i64],
     examples: usize,
@@ -7815,7 +7864,7 @@ async fn windowed_rows(
         return Ok(Some(read));
     }
     let seeds_asked = keys.len();
-    let table = fetch.table;
+    let table = &*fetch.table;
     let time_column = table
         .time_column
         .clone()
@@ -8341,7 +8390,7 @@ fn stored_booleans(
 fn label_examples(
     asked: &Asked,
     labelling: &Labelling<'_>,
-    fetched: BTreeMap<PathKey, Folded>,
+    fetched: BTreeMap<ReadKey, Folded>,
     examples: &sample::Examples,
     nan_key: &BTreeSet<usize>,
 ) -> Result<PreparedLabelled, CoreError> {
@@ -8531,7 +8580,8 @@ mod tests {
                 BTreeMap::from([("users".into(), users), ("orders".into(), orders)]),
             )?);
             let fetch = Fetch {
-                table: graph.table("orders").unwrap(),
+                table: Cow::Borrowed(graph.table("orders").unwrap()),
+                time: None,
                 path: orders_to_users(),
                 tables: vec![
                     graph.table("orders").unwrap(),
@@ -8684,6 +8734,7 @@ mod tests {
                 table: "orders".into(),
                 path: orders_to_users(),
                 column: Some("value".into()),
+                time: None,
                 filter: None,
                 start: None,
                 end: Offset::of(0, TimeUnit::Days),
@@ -8860,6 +8911,7 @@ mod tests {
                 table: "orders".to_owned(),
                 path: orders_to_users(),
                 column: None,
+                time: None,
                 filter: None,
                 start: Some(Offset::of(0, TimeUnit::Days)),
                 end: Offset::of(30, TimeUnit::Days),
@@ -8981,6 +9033,7 @@ mod tests {
                 unit: TimeUnit::Days,
             }),
             time_column: Some(column("orders", "ts")),
+            dated: sdm_contract::pql::Dated::Own,
         });
         node(NodeKind::Join {
             target: Box::new(count),

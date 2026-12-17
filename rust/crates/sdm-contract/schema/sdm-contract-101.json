@@ -4246,7 +4246,7 @@
       ]
     },
     "Question": {
-      "description": "How a [`Question`] is written: its text alone, or its text and\n`window_on`.",
+      "description": "How a [`Question`] is written: its text alone, or an object holding\nonly its text.",
       "anyOf": [
         {
           "type": "string"
@@ -4256,12 +4256,6 @@
           "properties": {
             "text": {
               "type": "string"
-            },
-            "window_on": {
-              "type": [
-                "string",
-                "null"
-              ]
             }
           },
           "additionalProperties": false,
@@ -14233,7 +14227,7 @@
           "type": "object",
           "properties": {
             "query": {
-              "description": "The query: a bytes attachment of a JSON [`crate::question::Question`],\nits text alone where it gives no `window_on`.",
+              "description": "The query: a bytes attachment of a JSON [`crate::question::Question`].",
               "$ref": "#/$defs/AttachmentId"
             },
             "schema": {
@@ -15606,7 +15600,7 @@
               "$ref": "#/$defs/AttachmentId"
             },
             "query": {
-              "description": "The query: a bytes attachment of a JSON [`crate::question::Question`],\nits text alone where it gives no `window_on`.",
+              "description": "The query: a bytes attachment of a JSON [`crate::question::Question`].",
               "$ref": "#/$defs/AttachmentId"
             },
             "indices": {
@@ -16404,7 +16398,7 @@
           "$ref": "#/$defs/AttachmentId"
         },
         "query": {
-          "description": "The query: a bytes attachment of a JSON [`crate::question::Question`],\nits text alone where it gives no `window_on`.",
+          "description": "The query: a bytes attachment of a JSON [`crate::question::Question`].",
           "$ref": "#/$defs/AttachmentId"
         },
         "forecast": {

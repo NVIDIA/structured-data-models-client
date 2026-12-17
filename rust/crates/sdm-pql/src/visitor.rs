@@ -442,9 +442,14 @@ impl Visitor<'_> {
             AggrTarget::Filtered(f) => self.filtered(f)?,
         };
         let path = self.path(&aggr.path);
+        let on = aggr.on.as_ref().map_or_else(Vec::new, |(path, date)| {
+            let mut items = path.clone();
+            items.push(*date);
+            self.path(&items)
+        });
         let location = self.interval(aggr.span);
         let Some((start, end, unit)) = aggr.window else {
-            return Ok(ast::aggregation(target, kind, None, path, location)?);
+            return Ok(ast::aggregation(target, kind, None, path, on, location)?);
         };
         let start = if self.tokens[start].kind == Kind::Int {
             Some(self.int(start)?)
@@ -456,7 +461,14 @@ impl Visitor<'_> {
             TimeUnit::parse(&self.text(u).to_lowercase()).unwrap_or(TimeUnit::Days)
         });
         let range = DateOffsetRange::new(start.as_ref(), &end, unit).map_err(ParseError::syntax)?;
-        Ok(ast::aggregation(target, kind, Some(range), path, location)?)
+        Ok(ast::aggregation(
+            target,
+            kind,
+            Some(range),
+            path,
+            on,
+            location,
+        )?)
     }
 
     fn constant(&self, constant: &Const) -> Visited<NodeRef> {

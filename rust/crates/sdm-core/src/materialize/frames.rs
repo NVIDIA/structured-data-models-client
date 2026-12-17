@@ -271,23 +271,27 @@ impl FrameGraph {
             })
             .collect::<Vec<_>>();
         let columns = fetch.table.ordered(&fetch.columns);
+        let time = fetch
+            .table
+            .time_column
+            .as_deref()
+            .ok_or_else(|| internal("temporal frame has no time column"))?;
         // The route leaves the aggregated table up its link, or down a
         // link pointing at it, where the table is read by its own key.
         let first = &fetch.path.steps[0];
         let selected = if first.up {
             self.0
                 .snapshot
-                .temporal_rows(&first.link, keys, &windows, &columns)?
+                .temporal_rows(&first.link, time, keys, &windows, &columns)?
         } else {
-            self.0
-                .snapshot
-                .temporal_keyed_rows(&fetch.table.name, keys, &windows, &columns)?
+            self.0.snapshot.temporal_keyed_rows(
+                &fetch.table.name,
+                time,
+                keys,
+                &windows,
+                &columns,
+            )?
         };
-        let time = fetch
-            .table
-            .time_column
-            .as_deref()
-            .ok_or_else(|| internal("temporal frame has no time column"))?;
         Ok(Read {
             times: times_ns(named(&selected.rows, time)?, time)?,
             rows: selected.rows,

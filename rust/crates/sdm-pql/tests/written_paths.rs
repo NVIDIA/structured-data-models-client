@@ -5,7 +5,7 @@
 //! A path written in an aggregation, its columns joined by `->`: how it reads
 //! and prints, the joins built with or without one, and what is refused.
 
-use sdm_pql::ast::{self, JoinHop, Kind};
+use sdm_pql::ast::{self, Dated, JoinHop, Kind};
 use sdm_pql::schema::SchemaDefinition;
 use sdm_pql::validator::values::ValueTable;
 use sdm_pql::{Mode, Unparsed, ValidatedQuery, parse};
@@ -24,7 +24,15 @@ fn schema() -> SchemaDefinition {
         tables: vec![
             (
                 "employees".into(),
-                table("employee_id", None, &[id("employee_id"), id("manager_id")]),
+                table(
+                    "employee_id",
+                    Some("hired_at"),
+                    &[
+                        id("employee_id"),
+                        id("manager_id"),
+                        ("hired_at", "time", "timestamp"),
+                    ],
+                ),
             ),
             (
                 "customers".into(),
@@ -306,6 +314,7 @@ fn a_listed_route_turning_at_a_table_names_its_column_once() {
 ///   checks can refuse; each query fails one check.
 /// - An item on the table the hop before reached starts a hop; one on
 ///   another table ends a hop starting where the one before ended.
+/// - `customers` has no date, so a window over it names one with ON.
 #[test]
 fn a_written_path_that_does_not_hold_is_refused_where_it_fails() {
     let cases = [
@@ -321,7 +330,7 @@ fn a_written_path_that_does_not_hold_is_refused_where_it_fails() {
         ),
         (
             "COUNT(orders.employee_id -> orders.customer_id -> customers.city -> customers.*, \
-             0, 30, days)",
+             0, 30, days ON orders.ordered_at)",
             "PQL_JOIN_PATH_NOT_A_LINK",
             ("orders.customer_id", "customers.city"),
         ),
@@ -332,7 +341,7 @@ fn a_written_path_that_does_not_hold_is_refused_where_it_fails() {
             ("customers.customer_id", "customers.customer_id"),
         ),
         (
-            "COUNT(orders.employee_id -> customers.*, 0, 30, days)",
+            "COUNT(orders.employee_id -> customers.*, 0, 30, days ON orders.ordered_at)",
             "PQL_JOIN_PATH_DISCONNECTED",
             ("customers.*", "customers.*"),
         ),
@@ -371,6 +380,7 @@ fn an_unknown_path_item_is_an_unknown_name() {
 /// Assumptions:
 /// - `orders.employee_id` and `employees.manager_id` are the only keys to
 ///   `employees.employee_id`, one on each table.
+/// - Both tables have one date, which their windows count by.
 #[test]
 fn one_key_is_the_one_hop() {
     let validated = accepted("PREDICT COUNT(orders.*, 0, 30, days) FOR EACH employees.employee_id");
@@ -558,33 +568,26 @@ fn a_nested_count_joins_from_the_outer_table() {
     );
 }
 
-/// A target window's filter is read on the rows the caller names for the
-/// route's hops: here the path's middle table, which holds the filter's
-/// column.
+/// A window dated by `ON` on the path's middle table counts that table's
+/// rows, and its filter is read on them: the middle table holds the
+/// filter's column.
 ///
 /// Assumptions:
-/// - The caller names `orders` only when given exactly the written path's
-///   two hops. Read on `products` rows instead, the `orders` column would
-///   be refused: no link leads up from `products` to `orders`.
+/// - `products` has no date and `orders` has one. Read on `products` rows
+///   instead, the `orders` column would be refused: no link leads up from
+///   `products` to `orders`.
 #[test]
-fn a_window_counts_on_the_table_named_for_its_hops() {
-    fn counted(hops: &[JoinHop]) -> Option<String> {
-        let route = [
-            hop("customers.customer_id", "orders.customer_id"),
-            hop("orders.product_id", "products.product_id"),
-        ];
-        (*hops == route).then(|| "orders".to_owned())
-    }
-    let schema = schema();
-    let mut routes = Stated::new();
-    routes.window = counted;
-    accepted_with(
+fn a_window_counts_the_rows_of_the_table_on_whose_date_it_is() {
+    let validated = accepted(
         "PREDICT COUNT(orders.customer_id -> orders.product_id -> products.product_id -> \
-         products.* WHERE orders.status = 'open', 0, 30, days) FOR EACH customers.customer_id",
-        &schema,
-        Vec::new(),
-        &routes,
+         products.* WHERE orders.status = 'open', 0, 30, days ON orders.ordered_at) \
+         FOR EACH customers.customer_id",
     );
+    let aggregation = ast::target(&validated.query.target_ast).unwrap();
+    let Kind::Aggregation { dated, .. } = &aggregation.borrow().kind else {
+        panic!("no aggregation");
+    };
+    assert_eq!(*dated, Dated::Route(1));
 }
 
 /// For each value of a column, an aggregation of the column's own table
@@ -595,6 +598,7 @@ fn a_window_counts_on_the_table_named_for_its_hops() {
 /// Assumptions:
 /// - The caller joined the column's table of values into the schema and
 ///   predicts for its values.
+/// - Both aggregated tables have one date, which their windows count by.
 #[test]
 fn a_value_s_own_table_joins_by_the_step_alone() {
     for (entity, aggregated) in [

@@ -27,7 +27,7 @@
 //! "some member row holds it" (`COUNT(T.* WHERE term, -INF, 0, days) > 0`)
 //! and no member filter applies.
 
-use crate::ast::{self, ConstValue, Kind, NodeDtype, NodeRef};
+use crate::ast::{self, ConstValue, Kind, NodeDtype, NodeRef, PathItem};
 use crate::codes;
 use crate::dates::Reader;
 use crate::dor::DateOffsetRange;
@@ -172,11 +172,12 @@ fn member_columns(node: &NodeRef, into: &mut Vec<ColumnKey>) {
 
 /// `node` read at the value's level: each member term lifted to "some
 /// member row holds it", `COUNT(T.* WHERE term, -INF, 0, days) > 0`, each
-/// value term written onto the table's key.
+/// value term written onto the table's key. `on` is the count's `ON`.
 fn lifted(
     node: &NodeRef,
     entity: &ColumnKey,
     rename: &dyn Fn(&ColumnKey) -> Option<ColumnKey>,
+    on: &[PathItem],
     columns: &mut Vec<ColumnKey>,
 ) -> Result<NodeRef, ValidationResponse> {
     match part_of(node, entity) {
@@ -205,6 +206,7 @@ fn lifted(
                 AggregationType::Count,
                 Some(window),
                 Vec::new(),
+                on.to_vec(),
                 location,
             )
             .map_err(built)?;
@@ -226,9 +228,9 @@ fn lifted(
                 _ => return ast::copy(node, rename).map_err(built),
             };
             let location = node.borrow().base.location;
-            let left = lifted(&left, entity, rename, columns)?;
+            let left = lifted(&left, entity, rename, on, columns)?;
             let right = right
-                .map(|r| lifted(&r, entity, rename, columns))
+                .map(|r| lifted(&r, entity, rename, on, columns))
                 .transpose()?;
             ast::logical(left, op, right, location).map_err(built)
         }
@@ -303,9 +305,18 @@ pub fn split(
                 Part::Value => value_parts.push(ast::copy(&part, &rename).map_err(built)?),
                 Part::Member => member_parts.push(ast::copy(&part, &|_| None).map_err(built)?),
                 Part::Mixed => {
-                    let timed = schema
-                        .table(&entity.table_name)
-                        .is_some_and(|t| t.time_col.is_some());
+                    let holding = schema.table(&entity.table_name);
+                    let timed = holding.is_some_and(|t| t.time_col.is_some());
+                    // With several dates, the count names the first: when a row is known.
+                    let on: Vec<PathItem> = holding
+                        .filter(|t| !t.later_time_cols.is_empty())
+                        .and_then(|t| t.time_col.as_ref())
+                        .map(|first| PathItem {
+                            column: ColumnKey::new(&entity.table_name, first),
+                            location: None,
+                        })
+                        .into_iter()
+                        .collect();
                     if !timed {
                         return Err(ValidationResponse::error(ValidationError::new(
                             "Table missing a time column",
@@ -325,7 +336,7 @@ pub fn split(
                         )));
                     }
                     let mut columns = Vec::new();
-                    value_parts.push(lifted(&part, &entity, &rename, &mut columns)?);
+                    value_parts.push(lifted(&part, &entity, &rename, &on, &mut columns)?);
                     for column in columns {
                         if !lifted_columns.contains(&column) {
                             lifted_columns.push(column);
@@ -407,6 +418,7 @@ mod tests {
             cols,
             pkey: Some(pkey.to_owned()),
             time_col: None,
+            later_time_cols: Vec::new(),
             end_time_col: None,
             values_of,
         };

@@ -326,6 +326,15 @@ fn answered_by(windowed: &Windowed, graph: &Graph, at_least: u64) -> Option<Wind
         return None;
     }
     let table = graph.table(&windowed.table)?;
+    // A source is asked by the table's time; a window counting by another
+    // date is not checked there.
+    if windowed
+        .time
+        .as_ref()
+        .is_some_and(|time| table.time_column.as_ref() != Some(time))
+    {
+        return None;
+    }
     let mut filters = Vec::new();
     if let Some(column) = &windowed.column {
         filters.push(Filter::NotNull {

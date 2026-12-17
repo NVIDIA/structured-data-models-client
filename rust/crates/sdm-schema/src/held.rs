@@ -318,6 +318,18 @@ fn read_with_frame_widths(
             )
             .with_field("table", Detail::text(&table.name)));
         }
+        // A time read through links is no longer held: `ON` names it.
+        if let Some(time) = &table.time_column
+            && !table.columns.iter().any(|c| &c.name == time)
+        {
+            let columns: Vec<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
+            return Err(crate::assemble::no_column(
+                &table.name,
+                time,
+                "time_column",
+                &columns,
+            ));
+        }
         let mut seen = BTreeSet::new();
         let mut columns = Vec::with_capacity(table.columns.len());
         for column in &table.columns {

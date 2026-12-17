@@ -12,7 +12,6 @@
 
 #![forbid(unsafe_code)]
 
-mod clock;
 mod entity;
 mod hops;
 mod order;
@@ -26,7 +25,6 @@ use sdm_contract::plan::{EntityPlan, JoinPath, Plan, QueryTable, Reference};
 use sdm_contract::pql::{HopKey, JoinHop};
 use sdm_contract::{CoreError, Sentence};
 
-pub use clock::clock;
 pub use hops::{End, Hop, hops};
 pub use search::MOST_LINKS;
 

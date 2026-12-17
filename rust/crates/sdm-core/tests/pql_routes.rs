@@ -202,49 +202,47 @@ const BRANDED: &str = "PREDICT users.age FOR EACH users.user_id WHERE COUNT(orde
                        orders.product_id -> products.product_id -> products.* WHERE \
                        brands.country = 'US', -INF, 0, days) > 0";
 
+/// A window over a table with a date of its own counts by its own dates:
+/// `ON` naming another table's date, as `window_on` once could, is refused.
+///
+/// Assumptions:
+/// - Products have their own time, `created_at`; orders have `ordered_at`.
 #[test]
-fn a_static_filter_clock_keeps_its_predicates_parent_reference() {
-    let graph = branded();
+fn another_table_s_date_for_a_dated_table_is_refused() {
     let validation = resolve(
-        Question {
-            window_on: Some("orders".into()),
-            ..Question::text(BRANDED)
-        },
-        &graph,
+        BRANDED.replace("-INF, 0, days)", "-INF, 0, days ON orders.ordered_at)"),
+        &branded(),
         &profile("RELATIONAL"),
         &facts(),
         &NoZones,
     )
     .unwrap();
-    assert!(validation.query.is_some(), "{:?}", validation.diagnostics);
+    assert!(validation.query.is_none());
     assert!(
         validation
-            .plan
-            .unwrap()
-            .reference(
-                "orders",
-                "brands",
-                &[hop(("products", "brand_id"), ("brands", "brand_id"))]
-            )
-            .is_some(),
-        "the predicate must be readable from the rows its clock counts"
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "PQL_TIME_WINDOW_ON_NOT_A_CANDIDATE"),
+        "{:?}",
+        validation.diagnostics
     );
 }
 
 #[test]
 fn a_static_target_keeps_a_clock_used_by_its_windowed_entity_filter() {
     let graph = named_schema("schema-1");
-    for (clock, accepted) in [("orders", true), ("reviews", false), ("missing", false)] {
+    for (clock, accepted) in [("orders.ordered_at", true), ("reviews.created_at", false)] {
         let validation = resolve(
-            Question {
-                window_on: Some(clock.into()),
-                ..Question::text("PREDICT users.age FOR EACH users.user_id WHERE COUNT(orders.*, -INF, 0, days) > 0")
-            },
+            format!(
+                "PREDICT users.age FOR EACH users.user_id WHERE COUNT(orders.*, -INF, 0, days \
+                 ON {clock}) > 0"
+            ),
             &graph,
             &profile("RELATIONAL"),
             &facts(),
             &NoZones,
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(
             validation.query.is_some(),
             accepted,
@@ -265,12 +263,7 @@ fn a_static_target_keeps_a_clock_used_by_its_windowed_entity_filter() {
         .columns
         .push(column("age", Dtype::Int, Stype::Numerical));
     let validation = resolve(
-        Question {
-            window_on: Some("events".into()),
-            ..Question::text(
-                "PREDICT users.age FOR EACH users.user_id WHERE COUNT(events.*, -INF, 0, days) > 0",
-            )
-        },
+        "PREDICT users.age FOR EACH users.user_id WHERE COUNT(events.*, -INF, 0, days) > 0",
         &graph,
         &profile("RELATIONAL"),
         &facts(),
@@ -287,45 +280,15 @@ fn a_static_target_keeps_a_clock_used_by_its_windowed_entity_filter() {
 }
 
 #[test]
-fn a_static_target_refuses_an_inapplicable_window_clock() {
-    let graph = named_schema("schema-3");
-    for clock in ["people", "misspelled"] {
-        let validation = resolve(
-            Question {
-                window_on: Some(clock.into()),
-                ..Question::text("PREDICT people.churn FOR EACH people.person_id")
-            },
-            &graph,
-            &profile("RELATIONAL"),
-            &facts(),
-            &NoZones,
-        )
-        .unwrap();
-        assert!(
-            validation.query.is_none(),
-            "{clock}: clock was silently ignored"
-        );
-        assert!(
-            validation
-                .diagnostics
-                .iter()
-                .any(|d| d.code == "PQL_TIME_WINDOW_ON_NOT_A_CANDIDATE")
-        );
-    }
-}
-
-#[test]
 fn an_unsupported_clock_shape_is_distinct_from_a_missing_clock() {
     let graph = named_schema("schema-1");
     for aggregation in ["SUM", "AVG", "COUNT"] {
         let validation = resolve(
-            Question {
-                window_on: Some("orders".into()),
-                ..Question::text(format!(
-                    "PREDICT {aggregation}(orders.user_id -> orders.product_id -> \
-                     products.product_id -> products.price, 0, 30, days) FOR EACH users.user_id"
-                ))
-            },
+            format!(
+                "PREDICT {aggregation}(orders.user_id -> orders.product_id -> \
+                 products.product_id -> products.price, 0, 30, days ON orders.ordered_at) FOR \
+                 EACH users.user_id"
+            ),
             &graph,
             &profile("RELATIONAL"),
             &facts(),
@@ -339,7 +302,9 @@ fn an_unsupported_clock_shape_is_distinct_from_a_missing_clock() {
             .find(|d| d.code == "PQL_TIME_AGGREGATION_UNSUPPORTED")
             .unwrap_or_else(|| panic!("{:?}", validation.diagnostics));
         assert!(
-            diagnostic.message.contains("COUNT(products.*)"),
+            diagnostic
+                .message
+                .contains("products.*, 0, 30, days ON orders.ordered_at)"),
             "{}",
             diagnostic.message
         );
@@ -391,8 +356,8 @@ fn two_keys_into_one_table_require_a_choice() {
 #[test]
 fn candidate_questions_inherit_the_selected_event_and_its_clock() {
     let graph = named_schema("schema-1");
-    let query =
-        "PREDICT LIST_DISTINCT(products.category, 0, 30, days) RANK TOP 2 FOR EACH users.user_id";
+    let query = "PREDICT LIST_DISTINCT(products.category, 0, 30, days ON orders.ordered_at) RANK \
+                 TOP 2 FOR EACH users.user_id";
     let read = |text: &str| {
         resolve(
             Question::text(text),
@@ -410,13 +375,14 @@ fn candidate_questions_inherit_the_selected_event_and_its_clock() {
             .iter()
             .any(|d| d.code == "PQL_JOIN_MISSING_FOREIGN_KEY")
     );
-    for (event, value) in [("orders", "quantity"), ("reviews", "rating")] {
-        let query = query.replace(
-            "(products.category,",
-            &format!(
-                "({event}.user_id -> {event}.product_id -> products.product_id -> \
-                 products.category WHERE {event}.{value} > 1,"
-            ),
+    for (event, value, date) in [
+        ("orders", "quantity", "ordered_at"),
+        ("reviews", "rating", "created_at"),
+    ] {
+        let query = format!(
+            "PREDICT LIST_DISTINCT({event}.user_id -> {event}.product_id -> \
+             products.product_id -> products.category WHERE {event}.{value} > 1, 0, 30, days \
+             ON {event}.{date}) RANK TOP 2 FOR EACH users.user_id"
         );
         let ranking = read(&query).ranking.unwrap().ranked.unwrap();
         let question = ranking.question("\"books\"", str::to_owned).unwrap();
@@ -488,8 +454,8 @@ fn snapshots(dtype: Dtype, timed: bool) -> SchemaGraph {
 
 /// Each account's events, through its balances' snapshots.
 const THROUGH_SNAPSHOTS: &str = "PREDICT COUNT(balances.account_id -> balances.snapshot -> \
-                                 events.snapshot -> events.*, 0, 30, days) FOR EACH \
-                                 accounts.account_id";
+                                 events.snapshot -> events.*, 0, 30, days ON \
+                                 balances.snapshot) FOR EACH accounts.account_id";
 
 fn resolved(query: &str, schema: &SchemaGraph) -> Validation {
     resolve(query, schema, &profile("RELATIONAL"), &facts(), &NoZones).unwrap()
@@ -587,7 +553,7 @@ fn a_written_path_through_a_text_date_key_joins_on_its_own_columns() {
 #[test]
 fn an_unwritten_path_through_a_timestamp_key_is_offered_as_written() {
     let validation = resolved(
-        "PREDICT COUNT(events.*, 0, 30, days) FOR EACH accounts.account_id",
+        "PREDICT COUNT(events.*, 0, 30, days ON balances.snapshot) FOR EACH accounts.account_id",
         &snapshots(Dtype::Time, false),
     );
     assert!(validation.query.is_none());
@@ -652,7 +618,7 @@ fn steps_and_candidates_write_a_path_through_a_timestamp_key_as_written() {
     );
     let ranking = resolved(
         "PREDICT LIST_DISTINCT(balances.account_id -> balances.snapshot -> events.snapshot -> \
-         events.kind, 0, 30, days) RANK TOP 2 FOR EACH accounts.account_id",
+         events.kind, 0, 30, days ON balances.snapshot) RANK TOP 2 FOR EACH accounts.account_id",
         &schema,
     );
     let ranked = ranking.ranking.and_then(|r| r.ranked).expect("a ranking");
@@ -660,7 +626,8 @@ fn steps_and_candidates_write_a_path_through_a_timestamp_key_as_written() {
         ranked.question("'x'", str::to_owned).as_deref(),
         Some(
             "PREDICT COUNT(balances.account_id -> balances.snapshot -> events.snapshot -> \
-             events.* WHERE events.kind='x', 0, 30, days) > 0 FOR EACH accounts.account_id"
+             events.* WHERE events.kind='x', 0, 30, days ON balances.snapshot) > 0 FOR EACH \
+             accounts.account_id"
         )
     );
 }
@@ -675,7 +642,7 @@ fn steps_and_candidates_write_a_path_through_a_timestamp_key_as_written() {
 fn a_refusal_after_a_timestamp_key_names_its_column_as_written() {
     let validation = resolved(
         "PREDICT COUNT(balances.account_id -> balances.snapshot -> events.event_id -> \
-         events.*, 0, 30, days) FOR EACH accounts.account_id",
+         events.*, 0, 30, days ON balances.snapshot) FOR EACH accounts.account_id",
         &snapshots(Dtype::Time, false),
     );
     let [diagnostic] = validation.diagnostics.as_slice() else {
@@ -773,27 +740,35 @@ fn a_filter_column_is_read_along_its_join_s_hops() {
 /// aggregated table, then along the column's join's hops.
 ///
 /// Assumptions:
-/// - `window_on` names orders, so the window over products counts orders.
-/// - Products reach brands by one link, `products.brand_id`.
+/// - Products have no date of their own here, and `ON` names the orders'
+///   date, so the window over products counts orders.
+/// - The filter is read on the orders counted, so its path to brands is
+///   written from them: up to products, then by `products.brand_id`.
 #[test]
 fn a_counted_window_reads_its_filter_column_from_the_counted_rows() {
-    let validation = resolve(
-        Question {
-            window_on: Some("orders".into()),
-            ..Question::text(BRANDED)
-        },
-        &branded(),
-        &profile("RELATIONAL"),
-        &facts(),
-        &NoZones,
-    )
-    .unwrap();
+    let mut graph = branded();
+    for table in &mut graph.tables {
+        if table.name == "products" {
+            table.time_column = None;
+        }
+    }
+    let query = BRANDED
+        .replace(
+            "WHERE brands.country",
+            "WHERE orders.product_id -> products.product_id -> products.brand_id -> \
+             brands.brand_id -> brands.country",
+        )
+        .replace("-INF, 0, days)", "-INF, 0, days ON orders.ordered_at)");
+    let validation = resolve(query, &graph, &profile("RELATIONAL"), &facts(), &NoZones).unwrap();
     let plan = validation.plan.expect("planned");
     let (_, brand) = plan
         .reference(
             "orders",
             "brands",
-            &[hop(("products", "brand_id"), ("brands", "brand_id"))],
+            &[
+                hop(("orders", "product_id"), ("products", "product_id")),
+                hop(("products", "brand_id"), ("brands", "brand_id")),
+            ],
         )
         .expect("a reference from the counted rows");
     assert_eq!(brand.path.tables(), ["orders", "products", "brands"]);

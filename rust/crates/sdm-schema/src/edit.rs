@@ -446,33 +446,7 @@ fn time_column(
         held.push(column.clone());
     }
     description.tables[at].later_time_columns = held;
-    // A path up the table's links, its time read through them
-    // (`sdm_schema::derive`).
-    if description.tables[at]
-        .columns
-        .iter()
-        .all(|c| c.name != *name)
-    {
-        match crate::derive::resolve(description, table, name) {
-            Ok(Some(path)) => {
-                description.tables[at].time_column = Some(path);
-                return Ok(None);
-            }
-            Ok(None) => {
-                column_at(&description.tables[at], name, "time_column")?;
-            }
-            Err(paths) => {
-                return Err(invalid(
-                    Sentence::TimePathsSeveral,
-                    "a time column names the time of several rows a table's links lead up to",
-                    "time_column",
-                )
-                .with_field("table", Detail::text(table))
-                .with_field("written", Detail::text(name))
-                .with_field("paths", crate::assemble::texts(&paths)));
-            }
-        }
-    }
+    column_at(&description.tables[at], name, "time_column")?;
     let shape = &description.tables[at];
     // The key may be the time column: the run reads a copy of it as the
     // time (`sdm_schema::derive`), and it stays the key.
@@ -585,6 +559,14 @@ fn stype_of(
     let at = table_at(description, table, "stype")?;
     column_at(&description.tables[at], column, "stype")?;
     let meaning = declared_stype(table, column, stype)?;
+    if meaning != Stype::Timestamp
+        && description.tables[at]
+            .later_time_columns
+            .iter()
+            .any(|c| c == column)
+    {
+        return Err(end_error("a later time column must stay a timestamp"));
+    }
     assign(description, at, column, meaning, supports, "stype", types)
 }
 
@@ -751,7 +733,9 @@ fn leave_out(
         )
         .with_field("reason", Detail::text("left_out_key")));
     }
-    if shape.time_column.as_deref() == Some(name.as_str()) {
+    if shape.time_column.as_deref() == Some(name.as_str())
+        || shape.later_time_columns.contains(name)
+    {
         return Err(named(
             invalid(
                 Sentence::LeftOutTimeColumn,

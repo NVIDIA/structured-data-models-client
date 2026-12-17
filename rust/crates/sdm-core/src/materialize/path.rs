@@ -138,7 +138,7 @@ fn path_read(
     let key = fetch.joined(0, true)?;
     let (first, column) = match read.first() {
         Some((_, read)) => (read.table, read.from.as_str()),
-        None => (fetch.table, key.as_str()),
+        None => (&*fetch.table, key.as_str()),
     };
     let bounded = starts.is_some();
     let mut times = vec![(SEED_END, ends)];
@@ -157,7 +157,7 @@ fn path_read(
         climb: u32::try_from(climb).map_err(|_| internal("a route climbs past 32 bits"))?,
         table: fetch.table.source.clone(),
         key,
-        window: sample::window(fetch.table, bounded)?,
+        window: sample::window(&fetch.table, bounded)?,
     })
 }
 
@@ -194,7 +194,7 @@ pub(super) async fn total(
             column: windowed.column.clone(),
         },
     };
-    let request = times.windowed(asker, fetch.table, request).await?;
+    let request = times.windowed(asker, &fetch.table, request).await?;
     let answer = one_batch(&ask(asker, request).await?)?;
     let [batch, group, count, high, low, value] = [
         BATCH_COLUMN,

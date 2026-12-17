@@ -2,12 +2,12 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! A target window's clock as the counted table's time for one run
-//! (`window-clock.md`).
+//! The date a window's `ON` reads through links, as its table's time for
+//! one run.
 //!
 //! Where a window counts the rows of a table with no time of its own by the
-//! time of a table they reach going up (order items by their order's date),
-//! the run gives that table the clock as its time, written as a time column
+//! date of the one row each reaches going up (order items by their order's
+//! date), the run gives that table the date as its time, written as a time column
 //! read through links is written (`order_id.order_date`). From there it is
 //! read as any such time: computed in SQL by a source that can, in memory
 //! from scans by any other, and for frames given to the table's rows here.
@@ -25,9 +25,9 @@ use crate::profiles::Profile;
 use crate::run::{Asker, internal};
 use sdm_contract::question::Question;
 
-/// `description` with each counted table of `query`'s target windows given
-/// its clock as its time; none where no window needs it, or the query is
-/// refused (the run's own validation then says why).
+/// `description` with each table `query`'s windows date through links
+/// given that date as its time; none where no window needs it, or the
+/// query is refused (the run's own validation then says why).
 pub(crate) fn timed(
     description: &SourceDescription,
     query: &Question,

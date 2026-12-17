@@ -8,7 +8,7 @@
 use sdm_contract::CheckedQuery;
 use sdm_contract::ops::{ColumnRef, Dtype, Span, Stype};
 use sdm_contract::pql::{
-    Aggregation, ConditionOp, EntityClause, HopKey, JoinHop, LogicalOp, NodeKind, NodeType,
+    Aggregation, ConditionOp, Dated, EntityClause, HopKey, JoinHop, LogicalOp, NodeKind, NodeType,
     PqlLiteral, PqlNode, ProblemType, QueryMode, TimeUnit, ValueEntity, Window,
     read_validated_query,
 };
@@ -105,6 +105,7 @@ fn sample() -> CheckedQuery {
                 table: "orders".into(),
                 column: "ts".into(),
             }),
+            dated: Dated::Own,
         },
     );
     let ids = node(

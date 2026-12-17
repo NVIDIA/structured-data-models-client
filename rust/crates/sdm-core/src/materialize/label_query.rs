@@ -147,8 +147,8 @@ pub(crate) async fn extract(
     super::date_keys::validate(asker, &inputs.description, frames.as_ref()).await?;
     super::composite::warn_unlinked(asker, &inputs.description, frames.as_ref()).await?;
     super::relationships::validate(asker, &inputs.description, frames.as_ref()).await?;
-    // Each target window's clock, the time of the table it counts
-    // (`window-clock.md`).
+    // Each table with no date of its own, dated for this query by the row
+    // its windows' `ON` reads through links.
     if let Some(timed) = super::clock::timed(
         &inputs.description,
         &inputs.query,
@@ -354,7 +354,11 @@ pub(crate) async fn extract(
             .filter(|t| t.time_column.is_some())
             .collect()
     } else {
-        target_fetches.iter().map(|f| f.table).collect()
+        // Bounded by each table's own time: `ON` sets only the window.
+        target_fetches
+            .iter()
+            .filter_map(|f| graph.table(&f.table.name))
+            .collect()
     };
     let span = asked.range.map(|range| {
         (

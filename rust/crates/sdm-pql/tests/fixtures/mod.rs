@@ -24,6 +24,7 @@ pub fn table(key: &str, time: Option<&str>, cols: &[(&str, &str, &str)]) -> Tabl
             .collect(),
         pkey: Some(key.into()),
         time_col: time.map(str::to_owned),
+        later_time_cols: Vec::new(),
         end_time_col: None,
         values_of: None,
     }
@@ -41,20 +42,16 @@ pub fn link(from: &str, to: &str) -> Link {
     }
 }
 
-/// Routes as a test states them: the candidates, and a window's table for
-/// its hops, are the test's.
+/// Routes as a test states them: the candidates are the test's.
 pub struct Stated {
     pub candidates: Vec<Vec<JoinHop>>,
-    pub window: fn(&[JoinHop]) -> Option<String>,
 }
 
 impl Stated {
-    /// Routes listing no candidates, whose windows count the aggregated
-    /// table's rows.
+    /// Routes listing no candidates.
     pub fn new() -> Self {
         Stated {
             candidates: Vec::new(),
-            window: |_| None,
         }
     }
 }
@@ -62,10 +59,6 @@ impl Stated {
 impl Routes for Stated {
     fn candidates(&self, _: &str, _: &str) -> Vec<Vec<JoinHop>> {
         self.candidates.clone()
-    }
-
-    fn window_rows(&self, hops: &[JoinHop]) -> Option<String> {
-        (self.window)(hops)
     }
 
     fn most_links(&self) -> usize {

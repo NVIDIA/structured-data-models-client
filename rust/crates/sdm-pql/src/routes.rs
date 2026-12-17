@@ -13,12 +13,6 @@ pub trait Routes {
     /// its hops from `home`'s side; read only to list them in a refusal.
     fn candidates(&self, home: &str, table: &str) -> Vec<Vec<JoinHop>>;
 
-    /// The event rows a target window filters when its route, `hops`,
-    /// counts another table's rows. Otherwise filter the aggregated table.
-    fn window_rows(&self, _hops: &[JoinHop]) -> Option<String> {
-        None
-    }
-
     /// The most links a route follows, which a refusal names.
     fn most_links(&self) -> usize;
 }

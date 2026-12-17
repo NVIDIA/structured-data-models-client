@@ -222,6 +222,18 @@ pub struct JoinHop {
     pub end: HopKey,
 }
 
+/// Where a window's date is read, from the rows the aggregation counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Dated {
+    /// The aggregated row's own date.
+    Own,
+    /// The one row these hops reach from the aggregated row.
+    Row(Vec<JoinHop>),
+    /// The rows of the table the route's hop `n` ends on, from 1: the
+    /// window counts those rows.
+    Route(usize),
+}
+
 #[derive(Clone, Debug)]
 pub enum ConstValue {
     /// The constant as the query wrote it.
@@ -267,7 +279,13 @@ pub enum Kind {
         target: NodeRef,
         aggr: AggregationType,
         aggr_time_range: Option<DorRef>,
+        /// The date the window counts by, of the aggregated table or another.
         time_col: Option<ColumnKey>,
+        /// `ON` as written, the date last; empty where none is written. Not
+        /// children.
+        on: Vec<PathItem>,
+        /// How each aggregated row reaches the row holding its date.
+        dated: Dated,
         /// The columns written before the aggregated one, in order; empty
         /// where none is written. Not children: no check reads them as such.
         path: Vec<PathItem>,
@@ -519,6 +537,7 @@ pub fn aggregation(
     aggr: AggregationType,
     aggr_time_range: Option<DorRef>,
     path: Vec<PathItem>,
+    on: Vec<PathItem>,
     location: Option<Location>,
 ) -> Built {
     let base = Base {
@@ -533,6 +552,8 @@ pub fn aggregation(
             aggr,
             aggr_time_range,
             time_col: None,
+            on,
+            dated: Dated::Own,
             path,
         },
     ))
@@ -656,6 +677,7 @@ pub fn copy(node: &NodeRef, rename: &dyn Fn(&ColumnKey) -> Option<ColumnKey>) ->
             aggr,
             aggr_time_range,
             path,
+            on,
             ..
         } => aggregation(
             copy(target, rename)?,
@@ -665,6 +687,7 @@ pub fn copy(node: &NodeRef, rename: &dyn Fn(&ColumnKey) -> Option<ColumnKey>) ->
                 .map(|range| Rc::new(RefCell::new(range.borrow().clone()))),
             // A path's columns are as written, never renamed.
             path.clone(),
+            on.clone(),
             location,
         ),
         Kind::Join {
@@ -896,6 +919,7 @@ pub fn render(node: &NodeRef, rich: bool) -> String {
             aggr,
             aggr_time_range,
             path,
+            on,
             ..
         } => {
             let name = maybe_bold(aggr.value(), rich);
@@ -912,8 +936,16 @@ pub fn render(node: &NodeRef, rich: bool) -> String {
                     let start = range
                         .start
                         .map_or_else(|| "-INF".to_string(), |s| s.to_string());
+                    let on = match on.as_slice() {
+                        [] => String::new(),
+                        items => {
+                            let written: Vec<String> =
+                                items.iter().map(|item| names::fqn(&item.column)).collect();
+                            format!(" {} {}", maybe_bold("ON", rich), written.join(" -> "))
+                        }
+                    };
                     format!(
-                        "{name}({target}, {start}, {}, {})",
+                        "{name}({target}, {start}, {}, {}{on})",
                         range.end,
                         range.unit.value()
                     )
@@ -1167,6 +1199,7 @@ mod tests {
             col("t.*"),
             AggregationType::Count,
             Some(window),
+            Vec::new(),
             Vec::new(),
             None,
         )

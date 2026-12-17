@@ -61,6 +61,8 @@ pub struct Ranked {
     /// <condition>, ...)`), as the query writes it.
     pub condition: Option<String>,
     pub window: Option<Window>,
+    /// `ON` as the query writes it, its date last; none where none is written.
+    pub on: Option<String>,
     pub entity: String,
 }
 
@@ -94,8 +96,13 @@ impl Ranked {
             .as_ref()
             .map(|path| format!("{path} -> "))
             .unwrap_or_default();
+        let on = self
+            .on
+            .as_ref()
+            .map(|on| format!(" ON {on}"))
+            .unwrap_or_default();
         Some(format!(
-            "PREDICT COUNT({path}{}.* WHERE {kept}{}={literal}, {start}, {end}, {unit}) > 0 {}",
+            "PREDICT COUNT({path}{}.* WHERE {kept}{}={literal}, {start}, {end}, {unit}{on}) > 0 {}",
             quote(&self.table),
             self.target,
             self.entity,
@@ -1021,6 +1028,7 @@ mod tests {
                 end: 30,
                 unit: "days".into(),
             }),
+            on: None,
             entity: "FOR EACH users.user_id".into(),
         };
         let quote = |t: &str| t.to_owned();
@@ -1055,6 +1063,7 @@ mod tests {
                 end: 30,
                 unit: "days".into(),
             }),
+            on: None,
             entity: "FOR EACH users.user_id".into(),
         };
         assert_eq!(

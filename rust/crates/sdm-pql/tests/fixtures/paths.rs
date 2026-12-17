@@ -67,6 +67,7 @@ pub fn with_values(schema: &SchemaDefinition, entity: &str) -> (SchemaDefinition
             }],
             pkey: Some(held.col_name.clone()),
             time_col: None,
+            later_time_cols: Vec::new(),
             end_time_col: None,
             values_of: Some(held.clone()),
         },

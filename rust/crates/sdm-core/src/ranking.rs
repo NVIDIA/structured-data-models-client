@@ -194,7 +194,7 @@ pub(crate) async fn materialize(
     let mut gathered = Vec::with_capacity(questions.len());
     for (position, named, question) in questions {
         let mut asked = inputs.clone();
-        // Each candidate keeps the query's `window_on`; its text writes the path.
+        // Each candidate's text writes the path and the `ON`.
         asked.query.text = if crate::pql::explained_query(&inputs.query.text).is_some() {
             format!("EXPLAIN {question}")
         } else {

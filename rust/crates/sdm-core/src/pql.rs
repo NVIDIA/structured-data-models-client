@@ -33,8 +33,8 @@ use sdm_contract::ops::{
 };
 use sdm_contract::plan::{JoinPath, Plan, Reference};
 use sdm_contract::pql::{
-    Aggregation, CheckedQuery, ConditionOp, EntityClause, HopKey, JoinHop, LogicalOp, NodeKind,
-    NodeType, PqlLiteral, PqlNode, ProblemType, QueryMode, TimeUnit, ValueEntity, Window,
+    Aggregation, CheckedQuery, ConditionOp, Dated, EntityClause, HopKey, JoinHop, LogicalOp,
+    NodeKind, NodeType, PqlLiteral, PqlNode, ProblemType, QueryMode, TimeUnit, ValueEntity, Window,
 };
 use sdm_contract::question::Question;
 use sdm_contract::{
@@ -313,7 +313,6 @@ fn resolve_here(
     facts: &HostFacts,
     zones: &dyn Zones,
 ) -> Result<Validation, Halted> {
-    let window_on = query.window_on.as_deref();
     let query = query.text.as_str();
     // Resolve the current year up front; propagate a zone or clock error
     // only if a literal needs a two-digit year placed.
@@ -418,7 +417,6 @@ fn resolve_here(
     let joined = joined_definition(&planner).map_err(halted)?;
     let routes = PlannedRoutes {
         planner: &planner,
-        window_on,
         failed: std::cell::RefCell::new(None),
     };
     let resolving = parser::Resolving {
@@ -467,13 +465,10 @@ fn resolve_here(
         .map_err(halted)?;
     let mut references = references(&query, &planner).map_err(halted)?;
     let mut plan = planner.plan(&joins, &references);
-    // Each target window's clock (`window-clock.md`): where it counts the
-    // rows of a table its path reaches going down, the aggregation is
-    // counted there, the aggregated table's columns read up.
-    let clocks = match target_clocks(&query, &plan, schema, window_on) {
-        Ok(clocks) => clocks,
-        Err(refused) => return Ok(Validation::refused(vec![refused], warnings)),
-    };
+    // Each window dated by another table's date: where it counts the rows
+    // of a table on its route, the aggregation is counted there, the
+    // aggregated table's columns read up.
+    let clocks = clocks(&query, &planner, schema).map_err(halted)?;
     if clocks.iter().any(|c| c.counted != c.table) {
         let mut paths = joins.clone();
         for clock in clocks.iter().filter(|c| c.counted != c.table) {
@@ -589,6 +584,8 @@ pub struct ForecastPlan {
     start: i128,
     end: i128,
     unit: &'static str,
+    /// `ON` as written, its date last; none where none is written.
+    on: Option<String>,
     entity: String,
 }
 
@@ -600,13 +597,16 @@ impl ForecastPlan {
         let span = self.end - self.start;
         let moved = i128::from(step.saturating_sub(1)) * span;
         format!(
-            "{}PREDICT {}({}, {}, {}, {}) {}",
+            "{}PREDICT {}({}, {}, {}, {}{}) {}",
             if self.explain { "EXPLAIN " } else { "" },
             self.aggr,
             self.target,
             self.start + moved,
             self.end + moved,
             self.unit,
+            self.on
+                .as_ref()
+                .map_or_else(String::new, |on| format!(" ON {on}")),
             self.entity,
         )
     }
@@ -628,16 +628,20 @@ fn per_step(validated: &parser::ValidatedQuery) -> Result<Option<ForecastPlan>, 
     let aggregation = validated
         .get_final_target_aggregation()
         .ok_or_else(|| sdm_engine::not_yet("problem_type"))?;
-    let (aggr, target) = match &aggregation.borrow().kind {
+    let (aggr, target, on) = match &aggregation.borrow().kind {
         Kind::Aggregation {
-            aggr, target, path, ..
+            aggr,
+            target,
+            path,
+            on,
+            ..
         } => {
             let mut written: Vec<String> = path
                 .iter()
                 .map(|item| parser::names::fqn(&item.column))
                 .collect();
             written.push(ast::to_string(target));
-            (aggr.value(), written.join(" -> "))
+            (aggr.value(), written.join(" -> "), written_on(on))
         }
         _ => return Err(internal("a final aggregation is not an aggregation")),
     };
@@ -662,8 +666,19 @@ fn per_step(validated: &parser::ValidatedQuery) -> Result<Option<ForecastPlan>, 
         start,
         end: i128::from(window.end),
         unit: window.unit.value(),
+        on,
         entity: query.render_entity(false),
     }))
+}
+
+/// `ON` as the query writes it, its date last; none where none is written.
+fn written_on(on: &[parser::ast::PathItem]) -> Option<String> {
+    (!on.is_empty()).then(|| {
+        on.iter()
+            .map(|item| parser::names::fqn(&item.column))
+            .collect::<Vec<_>>()
+            .join(" -> ")
+    })
 }
 
 /// A ranking as the client's `_per_candidate` asks it: what every
@@ -692,9 +707,13 @@ fn per_candidate(validated: &parser::ValidatedQuery) -> Option<RankingPlan> {
     let ranked = validated
         .get_final_target_aggregation()
         .and_then(|aggregation| {
-            let Kind::Aggregation { target, path, .. } = &aggregation.borrow().kind else {
+            let Kind::Aggregation {
+                target, path, on, ..
+            } = &aggregation.borrow().kind
+            else {
                 return None;
             };
+            let on = written_on(on);
             let path = (!path.is_empty()).then(|| {
                 path.iter()
                     .map(|item| parser::names::fqn(&item.column))
@@ -735,6 +754,7 @@ fn per_candidate(validated: &parser::ValidatedQuery) -> Option<RankingPlan> {
                 path,
                 condition,
                 window,
+                on,
                 entity: query.render_entity(false),
             })
         });
@@ -1021,7 +1041,8 @@ fn schema_definition(schema: &SchemaGraph) -> Result<parser::SchemaDefinition, C
                 let definition = TableDefinition {
                     cols,
                     pkey: table.single_key().map(str::to_owned),
-                    time_col: name(&table.time_column),
+                    time_col: name(&table.time_column).filter(|time| !linked(table, time)),
+                    later_time_cols: table.later_time_columns.clone(),
                     end_time_col: name(&table.end_time_column),
                     values_of: None,
                 };
@@ -1164,182 +1185,109 @@ fn span(span: Option<parser::Span>) -> Option<Span> {
     })
 }
 
-/// The clock of each windowed aggregation of `query`'s target, in order
-/// (`window-clock.md`), or the refusal of the first that has none.
-fn target_clocks(
+/// The clock of each windowed aggregation of `query` dated by another
+/// table's date, in the order the query names them: the rows of the table
+/// on its route that holds the date, or its own rows each dated by the one
+/// row its `ON` hops reach.
+fn clocks(
     query: &CheckedQuery,
-    plan: &Plan,
+    planner: &sdm_plan::Planner,
     schema: &SchemaGraph,
-    window_on: Option<&str>,
-) -> Result<Vec<sdm_contract::plan::Clock>, PqlDiagnostic> {
-    let find = |part: &PqlNode| {
-        let mut found: Vec<(String, String, bool, bool, Vec<JoinHop>)> = Vec::new();
+) -> Result<Vec<sdm_contract::plan::Clock>, CoreError> {
+    let mut found = Vec::new();
+    let mut failed = None;
+    for part in [
+        Some(&query.target),
+        Some(&query.entity),
+        query.assuming.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
         walk(part, &mut |node| {
-            let NodeKind::Join {
-                target,
-                lhs_key,
-                hops,
-                ..
-            } = &node.kind
-            else {
+            let NodeKind::Join { target, hops, .. } = &node.kind else {
                 return;
             };
             let NodeKind::Aggregation {
-                aggregation,
                 target,
                 window: Some(_),
+                time_column: Some(date),
+                dated,
                 ..
             } = &target.kind
             else {
                 return;
             };
-            if let Some(aggregated) = aggregated_table(target) {
-                // Whether the rows' values add up: each row must then count
-                // once, which counting another table's rows does not keep.
-                let adds = matches!(aggregation, Aggregation::Sum | Aggregation::Avg)
-                    || (matches!(aggregation, Aggregation::Count)
-                        && counted_column(target).is_some_and(|c| c != "*"));
-                let wildcard = counted_column(target) == Some("*");
-                let pair = (
-                    aggregated.to_owned(),
-                    lhs_key.table.clone(),
-                    adds,
-                    wildcard,
-                    hops.clone(),
-                );
-                if !found.contains(&pair) {
-                    found.push(pair);
-                }
+            let Some(table) = aggregated_table(target) else {
+                return;
+            };
+            let key = schema
+                .table(table)
+                .map(|t| t.key.clone())
+                .unwrap_or_default();
+            let (counted, written) = match dated {
+                Dated::Own => return,
+                Dated::Route(hop) => match hop.checked_sub(1).and_then(|at| hops.get(at)) {
+                    Some(hop) => (hop.end.table.clone(), None),
+                    None => {
+                        failed.get_or_insert_with(|| internal("a window counts off its route"));
+                        return;
+                    }
+                },
+                Dated::Row(row) => match linked_date(planner, row, &date.column) {
+                    Ok(Some(written)) => (table.to_owned(), Some(written)),
+                    Ok(None) => {
+                        failed.get_or_insert_with(|| sdm_engine::not_yet("on_date_through_link"));
+                        return;
+                    }
+                    Err(error) => {
+                        failed.get_or_insert(error);
+                        return;
+                    }
+                },
+            };
+            let clock = sdm_contract::plan::Clock {
+                table: table.to_owned(),
+                counted,
+                timed: date.table.clone(),
+                written,
+                key,
+            };
+            if !found.contains(&clock) {
+                found.push(clock);
             }
         });
-        found
-    };
-    let mut found = find(&query.target);
-    // A static target can still use a clock in a windowed condition. Keep
-    // that choice meaningful and validate it against that condition's path.
-    if found.is_empty() && window_on.is_some() {
-        found.extend(find(&query.entity));
-        if let Some(assuming) = &query.assuming {
-            found.extend(find(assuming));
-        }
     }
-    let mut clocks = Vec::new();
-    if found.is_empty()
-        && let Some(asked) = window_on
-    {
-        return Err(PqlDiagnostic {
-            code: parser::codes::TIME_WINDOW_ON_NOT_A_CANDIDATE.to_owned(),
-            message: format!(
-                "window_on='{asked}' cannot be used: this query has no windowed aggregation. Remove window_on or use a windowed target or condition."
-            ),
-            severity: Severity::Error,
-            span: None,
-            remedy: None,
-        });
-    }
-    for (table, _, adds, wildcard, hops) in found {
-        let Some(path) = plan.route(&hops) else {
-            continue;
-        };
-        let clock = sdm_plan::clock(schema, path, window_on)
-            .map_err(|refused| no_clock(&table, refused, wildcard))?;
-        if adds && clock.counted != clock.table {
-            return Err(PqlDiagnostic {
-                code: parser::codes::TIME_AGGREGATION_UNSUPPORTED.to_owned(),
-                message: format!(
-                    "The window over '{table}' counts the rows of '{}' by the time of '{}', and a \
-                     sum, an average or a count of a column over '{table}' read that way is not \
-                     supported. Aggregate '{}' instead, or count '{table}' with COUNT({table}.*) or \
-                     COUNT_DISTINCT.",
-                    clock.counted, clock.timed, clock.counted
-                ),
-                severity: Severity::Error,
-                span: None,
-                remedy: None,
-            });
-        }
-        clocks.push(clock);
-    }
-    Ok(clocks)
-}
-
-/// The column an aggregation counts, its filter set aside.
-fn counted_column(target: &PqlNode) -> Option<&str> {
-    match &target.kind {
-        NodeKind::Column { column } => Some(column.column.as_str()),
-        NodeKind::Filter { target, .. } => counted_column(target),
-        _ => None,
+    match failed {
+        Some(error) => Err(error),
+        None => Ok(found),
     }
 }
 
-/// The refusal of a window over `table` with no clock.
-fn no_clock(table: &str, refused: sdm_contract::plan::NoClock, wildcard: bool) -> PqlDiagnostic {
-    use sdm_contract::plan::NoClock;
-    let listed = |candidates: &[String]| candidates.join(", ");
-    let (code, message) = match refused {
-        NoClock::None => (
-            parser::codes::TIME_TABLE_HAS_NO_TIME_COLUMN,
-            format!(
-                "No table on the path from the entity to '{table}' has a time, so the window has \
-                 nothing to count by. Set one, e.g. time_columns={{'{table}': '<column>'}}, or \
-                 time_columns={{'{table}': '<link column>.<column>'}} for a time of a table it \
-                 points at{}.",
-                if wildcard {
-                    ". There is no static form of this query to fall back on: a wildcard is only \
-                     legal inside COUNT, so ask about a column of the entity table instead"
-                } else {
-                    ", or ask about a column of the entity table instead of an aggregation"
-                }
-            ),
-        ),
-        NoClock::Several { candidates } => (
-            parser::codes::TIME_WINDOW_SEVERAL_CLOCKS,
-            format!(
-                "Several tables on the path from the entity to '{table}' have a time ({}), so \
-                 the window's clock is not clear. Name one with window_on, e.g. \
-                 window_on='{}'.",
-                listed(&candidates),
-                candidates.first().cloned().unwrap_or_default()
-            ),
-        ),
-        NoClock::NotACandidate { asked, candidates } => (
-            parser::codes::TIME_WINDOW_ON_NOT_A_CANDIDATE,
-            if candidates.is_empty() {
-                format!(
-                    "window_on='{asked}' names no table with a time on the path from the \
-                     entity to '{table}', and none has one. Set one with time_columns."
-                )
-            } else {
-                format!(
-                    "window_on='{asked}' names no table with a time on the path from the \
-                     entity to '{table}' (the entity's own table never counts). Name one of: {}.",
-                    listed(&candidates)
-                )
-            },
-        ),
-        NoClock::NotUpward { timed, candidates } => (
-            parser::codes::TIME_WINDOW_ON_NOT_A_CANDIDATE,
-            format!(
-                "window_on='{timed}' is not one time for each row the window over '{table}' \
-                 counts. Name one of: {}.",
-                listed(&candidates)
-            ),
-        ),
-        NoClock::OwnTimeElsewhere { counted, timed } => (
-            parser::codes::TIME_WINDOW_ON_NOT_A_CANDIDATE,
-            format!(
-                "window_on='{timed}' would count the rows of '{counted}' by another time than \
-                 their own, which is not supported yet. Use window_on='{counted}'."
-            ),
-        ),
-    };
-    PqlDiagnostic {
-        code: code.to_owned(),
-        message,
-        severity: Severity::Error,
-        span: None,
-        remedy: None,
+/// The date `column` of the one row `hops` reach from the aggregated row,
+/// each a step up a link of one column, written as a time read through
+/// links is (`order_id.ordered_at`); none for any other step.
+fn linked_date(
+    planner: &sdm_plan::Planner,
+    hops: &[JoinHop],
+    column: &str,
+) -> Result<Option<String>, CoreError> {
+    let path = planner.read_path(hops)?;
+    let mut written = Vec::new();
+    for step in &path.steps {
+        match step.link.child_columns.as_slice() {
+            [link] if step.up => written.push(link.clone()),
+            _ => return Ok(None),
+        }
     }
+    written.push(names::derived_time_written(column).unwrap_or_else(|| column.to_owned()));
+    Ok(Some(written.join(".")))
+}
+
+/// Whether `time`, `table`'s time column, is a date the run reads through
+/// links for one query ([`linked_date`]): none of the table's own.
+fn linked(table: &sdm_contract::graph::GraphTable, time: &str) -> bool {
+    names::derived_time_written(time).is_some_and(|written| table.column(&written).is_none())
 }
 
 /// The columns a window over `clock.table` reads, each read up from the
@@ -1576,28 +1524,7 @@ fn value_entity(table: &parser::validator::values::ValueTable) -> Result<ValueEn
 /// with.
 struct PlannedRoutes<'p> {
     planner: &'p sdm_plan::Planner,
-    window_on: Option<&'p str>,
     failed: std::cell::RefCell<Option<CoreError>>,
-}
-
-impl PlannedRoutes<'_> {
-    /// The table whose rows a target window over the route `hops` make
-    /// counts, where its clock counts another table's than the aggregated.
-    fn counted(&self, hops: &[JoinHop]) -> Option<String> {
-        let path = match self.planner.path(hops) {
-            Ok(path) => path,
-            Err(error) => {
-                self.failed.borrow_mut().get_or_insert(error);
-                return None;
-            }
-        };
-        path.turn()?;
-        let clock = sdm_plan::clock(self.planner.graph(), &path, self.window_on).ok()?;
-        if clock.counted == path.start {
-            return None;
-        }
-        Some(clock.counted)
-    }
 }
 
 impl parser::Routes for PlannedRoutes<'_> {
@@ -1624,10 +1551,6 @@ impl parser::Routes for PlannedRoutes<'_> {
                     .collect()
             })
             .collect()
-    }
-
-    fn window_rows(&self, hops: &[parser::ast::JoinHop]) -> Option<String> {
-        self.counted(&hops.iter().map(join_hop).collect::<Vec<_>>())
     }
 
     fn most_links(&self) -> usize {
@@ -1787,6 +1710,7 @@ fn node(n: &NodeRef) -> Result<PqlNode, CoreError> {
             aggr,
             aggr_time_range,
             time_col,
+            dated,
             ..
         } => NodeKind::Aggregation {
             aggregation: aggregation(*aggr),
@@ -1796,6 +1720,11 @@ fn node(n: &NodeRef) -> Result<PqlNode, CoreError> {
                 .map(|r| window(&r.borrow()))
                 .transpose()?,
             time_column: time_col.as_ref().map(column_ref),
+            dated: match dated {
+                ast::Dated::Own => Dated::Own,
+                ast::Dated::Row(hops) => Dated::Row(hops.iter().map(join_hop).collect()),
+                ast::Dated::Route(hop) => Dated::Route(*hop),
+            },
         },
         Kind::Join {
             rhs_target,

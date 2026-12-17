@@ -29,8 +29,8 @@ pub struct Plan {
     /// holding it and join's hops, in the order the query names them
     /// (`data-model-design.md`, 2.5).
     pub references: Vec<Reference>,
-    /// The clock of each windowed aggregation of the target, in the order
-    /// the query names them (`window-clock.md`).
+    /// The clock of each windowed aggregation whose date is not its own
+    /// row's, as its `ON` names it, in the order the query names them.
     pub clocks: Vec<Clock>,
 }
 
@@ -42,9 +42,9 @@ pub struct Clock {
     /// The aggregated table the query names.
     pub table: String,
     /// The table whose rows the window counts: the aggregated table, or
-    /// the last table its path reaches going down from the entity.
+    /// the table on its route whose date `ON` names.
     pub counted: String,
-    /// The table holding the clock, as the caller names it.
+    /// The table holding the date.
     pub timed: String,
     /// The time `counted` is read by, written as a time column is
     /// (`order_id.order_date`); none where it is `counted`'s own.
@@ -52,27 +52,6 @@ pub struct Clock {
     /// The aggregated table's key, by which each of its rows counts once
     /// where the window counts another table's rows.
     pub key: Vec<String>,
-}
-
-/// Why a window has no clock (`window-clock.md`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NoClock {
-    /// No table on the path has a time.
-    None,
-    /// Several do; `window_on` picks one.
-    Several { candidates: Vec<String> },
-    /// `window_on` names no table on the path with a time.
-    NotACandidate {
-        asked: String,
-        candidates: Vec<String>,
-    },
-    /// The clock picked is not reached going up from the counted rows.
-    NotUpward {
-        timed: String,
-        candidates: Vec<String>,
-    },
-    /// The counted rows have a time of their own, and another is picked.
-    OwnTimeElsewhere { counted: String, timed: String },
 }
 
 impl Plan {

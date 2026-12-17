@@ -16,7 +16,7 @@ use sdm_contract::ops::{
     ColumnRef, DescribedColumn, DescribedTable, Dtype, Given, SchemaEdit, SourceDescription, Stype,
     TimeColumns,
 };
-use sdm_contract::{ColumnType, CoreError, Detail, ErrorCode, Scalar};
+use sdm_contract::{ColumnType, CoreError, Detail, ErrorCode, Scalar, Sentence};
 use sdm_schema::edit::{self, Edited};
 
 /// The language's answer, as `sdm-core` passes it: the schema's tests hold
@@ -790,4 +790,29 @@ fn unique_relationship_constraints_follow_only_the_declared_link() {
         )
         .is_err()
     );
+}
+
+/// An edit that leaves out a later time column, or gives it a meaning
+/// other than a timestamp, is refused, as leaving out the time column is.
+///
+/// Assumptions:
+/// - Users' time columns are `signup`, then `seen`, both dates.
+#[test]
+fn a_later_time_column_left_out_or_retyped_is_refused() {
+    let both = SchemaEdit::TimeColumn {
+        table: "users".into(),
+        column: Given::Value(Some(TimeColumns::Several(vec![
+            "signup".into(),
+            "seen".into(),
+        ]))),
+    };
+    let timed = made(shop(), &both).unwrap().description;
+    let left_out = SchemaEdit::LeaveOut {
+        table: "users".into(),
+        column: Given::Value("seen".into()),
+    };
+    let refused = made(timed.clone(), &left_out).unwrap_err();
+    assert_eq!(refused.sentence, Sentence::LeftOutTimeColumn);
+    let refused = made(timed, &stype("users", "seen", "text")).unwrap_err();
+    assert_eq!(refused.sentence, Sentence::SchemaRefinement);
 }

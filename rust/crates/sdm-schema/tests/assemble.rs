@@ -763,10 +763,13 @@ fn keys_and_time_columns_named_are_applied_and_checked() {
         rule(named(&[], &[("nowhere", None)])),
         invalid("time_columns")
     );
-    // A name that is no column is resolved as a path up the links once
-    // they are known (`derive`), and the key may be the time column: a
+    // A name that is no column is refused: a time read through links is
+    // no longer declared, `ON` names it. The key may be the time column: a
     // copy of it is read as the time (step 8).
-    assert!(named(&[], &[("orders", Some("nothing"))]).is_ok());
+    assert_eq!(
+        rule(named(&[], &[("orders", Some("nothing"))])),
+        invalid("time_columns")
+    );
     let keyed = named(&[], &[("orders", Some("order_id"))]).unwrap();
     assert_eq!(keyed[0].time_column.as_deref(), Some("order_id"));
     assert_eq!(keyed[0].primary_key, ["order_id"]);

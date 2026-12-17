@@ -5,20 +5,18 @@
 //! A table's time where it is no timestamp column of its own (step 8):
 //!
 //! - read through links up to a column of a parent table, written as the
-//!   path of link columns and the column (`time_columns={'order_items':
-//!   'order_id.ordered_at'}`), each step a link up, so each row has one
-//!   time;
+//!   path of link columns and the column (`order_id.ordered_at`), each step
+//!   a link up, so each row has one time: the date a window's `ON` names,
+//!   given the table for one run (`sdm-core`'s `materialize::clock`);
 //! - a column of whole numbers written `YYYYMMDD` (`20240301`);
 //! - the table's key, where its values are times (`dates` keyed by its
 //!   `YYYYMMDD` date).
 //!
-//! The described schema keeps the time column as the caller wrote it (a
-//! path resolved to its full spelling, [`resolve`]). The run's schema
-//! ([`operational`]) gives each such table one hidden column holding the
-//! time ([`names::derived_time`]), which the run computes from the rows,
-//! so no source is asked to filter on a column it does not hold; a built-in
-//! SQL source computes it itself, as one more column of the table's
-//! relation (`sdm-core`'s `materialize::derived`).
+//! The run's schema ([`operational`]) gives each such table one hidden
+//! column holding the time ([`names::derived_time`]), which the run
+//! computes from the rows, so no source is asked to filter on a column it
+//! does not hold; a built-in SQL source computes it itself, as one more
+//! column of the table's relation (`sdm-core`'s `materialize::derived`).
 
 use std::collections::BTreeSet;
 
@@ -97,46 +95,6 @@ fn paths(description: &SourceDescription, table: &str) -> Vec<Vec<Step>> {
         }
     }
     out
-}
-
-/// What `written`, a time column named for `table` that is no column of
-/// its own, reads: `Ok(Some(full spelling))` where exactly one path up
-/// reaches a column it names, `Ok(None)` where none does, `Err(the
-/// candidates' spellings)` where several do. A spelling names a path by
-/// its link columns and column (`date_id.date`), or by its column alone
-/// (`date`) or the parent table's name and the column (`dates.date`);
-/// a full spelling is taken over any other.
-pub fn resolve(
-    description: &SourceDescription,
-    table: &str,
-    written: &str,
-) -> Result<Option<String>, Vec<String>> {
-    let mut exact = Vec::new();
-    let mut loose = Vec::new();
-    for steps in paths(description, table) {
-        let Some(last) = steps.last() else { continue };
-        let Some(parent) = description.tables.iter().find(|t| t.name == last.parent) else {
-            continue;
-        };
-        for column in &parent.columns {
-            let full = spelled(&steps, &column.name);
-            if full == written {
-                exact.push(full);
-            } else if column.name == written
-                || format!("{}.{}", parent.name, column.name) == written
-            {
-                loose.push(full);
-            }
-        }
-    }
-    let mut found = if exact.is_empty() { loose } else { exact };
-    found.sort();
-    found.dedup();
-    match found.len() {
-        0 => Ok(None),
-        1 => Ok(found.pop()),
-        _ => Err(found),
-    }
 }
 
 /// Whether a column of `dtype` holds whole numbers, which a time column
@@ -348,28 +306,6 @@ mod tests {
                 link("orders", "shipped_id", "dates", "date_id"),
             ],
         }
-    }
-
-    #[test]
-    fn a_path_is_resolved_whole_or_from_its_column() {
-        let shop = shop();
-        assert_eq!(
-            resolve(&shop, "items", "order_id.placed_id.date"),
-            Ok(Some("order_id.placed_id.date".to_owned()))
-        );
-        assert_eq!(
-            resolve(&shop, "orders", "shipped_id.date"),
-            Ok(Some("shipped_id.date".to_owned()))
-        );
-        // The column alone names two role links' dates.
-        assert_eq!(
-            resolve(&shop, "orders", "date"),
-            Err(vec![
-                "placed_id.date".to_owned(),
-                "shipped_id.date".to_owned()
-            ])
-        );
-        assert_eq!(resolve(&shop, "orders", "nothing"), Ok(None));
     }
 
     #[test]

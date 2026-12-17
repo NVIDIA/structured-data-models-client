@@ -130,9 +130,11 @@ pub enum NodeKind {
         target: Box<PqlNode>,
         /// The window the query wrote, in the unit validation left it in.
         window: Option<Window>,
-        /// The time column of the aggregated table, for a windowed
-        /// aggregation.
+        /// The date a windowed aggregation counts by, of the aggregated
+        /// table or another.
         time_column: Option<ColumnRef>,
+        /// How each aggregated row reaches the row holding that date.
+        dated: Dated,
     },
     /// `target`, reached through foreign keys: an aggregation from the
     /// entity's table, a column of another table from the table it is read
@@ -146,6 +148,19 @@ pub enum NodeKind {
         /// last hop's end.
         hops: Vec<JoinHop>,
     },
+}
+
+/// Where a window's date is read, from the rows the aggregation counts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Dated {
+    /// The aggregated row's own date.
+    Own,
+    /// The one row these hops reach from the aggregated row.
+    Row(Vec<JoinHop>),
+    /// The rows of the table the route's hop `n` ends on, from 1: the
+    /// window counts those rows.
+    Route(usize),
 }
 
 /// One hop: `start`'s key columns matched to `end`'s.

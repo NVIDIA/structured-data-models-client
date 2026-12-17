@@ -7,7 +7,8 @@
 //! input holds, against the times of every table on the way. Also the
 //! labels of a route through a link to a timestamp key, and of filters on
 //! a column of another table read along its join's hops. Also the orders'
-//! later time column, blank in the model input while after an anchor.
+//! later time column, blank in the model input while after an anchor, and
+//! the date `ON` names a window by: of the table or of a row it links to.
 
 #[allow(
     dead_code,
@@ -29,11 +30,12 @@ use sdm_contract::data::AttachmentId;
 use sdm_contract::frames::{DescribeFrameTables, FrameCall, MaterializeFrames, PrepareFrameGraph};
 use sdm_contract::labels::{LabelsCall, LabelsFrames};
 use sdm_contract::ops::{
-    EditSchema, Given, Operation, OperationResult, SchemaEdit, SchemaEditContext, TimeColumns,
+    EditSchema, Given, GivenCandidate, Operation, OperationResult, SchemaEdit, SchemaEditContext,
+    TimeColumns,
 };
 use sdm_contract::question::Question;
 use sdm_contract::run::StartRun;
-use sdm_contract::{CONTRACT_VERSION, Scalar, Step, Unit};
+use sdm_contract::{CONTRACT_VERSION, Scalar, Sentence, Step, Unit};
 use sdm_core::{ArrowData, Attachment, Attachments, CompositionRoot, Run};
 use serde_json::Value;
 
@@ -715,8 +717,8 @@ fn own_ship_days(payload: &Value) -> BTreeMap<i64, Option<i64>> {
 /// order placed after the window still brings its item dated inside it.
 ///
 /// Assumptions:
-/// - Items have their own time, the window's clock, so no `window_on` is
-///   given; orders are dated only in the second reading.
+/// - Items have their own time, which the window counts by, so no `ON` is
+///   written; orders are dated only in the second reading.
 /// - Order 13 is placed 60 days after the anchor; its item 105 is dated 10
 ///   days after it, inside the window.
 #[test]
@@ -827,7 +829,7 @@ fn a_middle_row_after_the_anchor_is_still_followed_into_an_earlier_label() {
 ///
 /// Assumptions:
 /// - Balances are keyed by their snapshot timestamp, which is also their
-///   time; events have no time, so they count by their snapshot's.
+///   time; events have no time, so `ON` names their snapshot's.
 /// - The expected values were counted by hand from the rows in
 ///   [`Snapshots::new`]: account 1's snapshots on days 2 and 25 hold events
 ///   1, 2, 5 and 9, while its day -5 (event 6) is before the window, so 4;
@@ -837,7 +839,8 @@ fn a_middle_row_after_the_anchor_is_still_followed_into_an_earlier_label() {
 #[test]
 fn a_written_path_through_a_timestamp_key_labels_each_account() {
     let query = "PREDICT COUNT(balances.account_id -> balances.snapshot -> \
-                 events.snapshot -> events.*, 0, 30, days) FOR EACH accounts.account_id";
+                 events.snapshot -> events.*, 0, 30, days ON balances.snapshot) FOR EACH \
+                 accounts.account_id";
     assert_eq!(
         labels(Snapshots::new().graph(), query),
         [(1, 4.0), (2, 1.0), (3, 1.0)]
@@ -1043,4 +1046,507 @@ fn one_time_column_sends_the_payload_sent_before() {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     });
     assert_eq!((digest, text.len()), (0x315a_06ad_38f5_11e2, 4606));
+}
+
+/// Customers; products, with no time, each of a category; purchases of a
+/// product by a customer, dated on their day.
+struct Purchases;
+
+impl Purchases {
+    fn tables() -> Vec<(&'static str, ArrowData)> {
+        let ints = |values: &[i64]| Arc::new(Int64Array::from(values.to_vec())) as ArrayRef;
+        let texts = |values: &[&str]| Arc::new(StringArray::from(values.to_vec())) as ArrayRef;
+        vec![
+            ("customers", arrow(vec![("customer_id", ints(&[1, 2, 3]))])),
+            (
+                "products",
+                arrow(vec![
+                    ("product_id", ints(&[1, 2, 3])),
+                    ("category", texts(&["toys", "books", "toys"])),
+                ]),
+            ),
+            (
+                "purchases",
+                arrow(vec![
+                    ("purchase_id", ints(&[10, 11, 12, 13, 14, 15])),
+                    ("customer_id", ints(&[1, 1, 2, 3, 2, 3])),
+                    ("product_id", ints(&[1, 2, 2, 3, 1, 2])),
+                    ("at", days(&[-20, -50, -10, -40, 5, -70])),
+                ]),
+            ),
+        ]
+    }
+
+    /// The frame graph: each table's key, the purchases' time, and their
+    /// links to customers and products.
+    fn graph() -> Attachment {
+        let mut schema = described(Self::tables());
+        for table in schema["tables"].as_array_mut().unwrap() {
+            let (key, time) = match table["name"].as_str().unwrap() {
+                "customers" => ("customer_id", None),
+                "products" => ("product_id", None),
+                _ => ("purchase_id", Some("at")),
+            };
+            table["primary_key"] = serde_json::json!([key]);
+            table["time_column"] = time.map_or(Value::Null, Value::from);
+        }
+        let link = |child: &str, column: &str, parent: &str| {
+            serde_json::json!([
+                {"table": child, "column": column},
+                {"table": parent, "column": column}
+            ])
+        };
+        schema["links"] = serde_json::json!([
+            link("purchases", "customer_id", "customers"),
+            link("purchases", "product_id", "products"),
+        ]);
+        if let Some(inference) = schema.get_mut("inference") {
+            inference["links"] = serde_json::json!([]);
+        }
+        prepared(Self::tables(), &schema)
+    }
+}
+
+/// Products, with no time; orders, placed and later shipped on their days;
+/// items, with no time, each of an order and a product. An item may name
+/// an order there is none of.
+struct Catalog {
+    orders: Vec<(i64, i64, i64)>,
+    items: Vec<(i64, i64, i64)>,
+}
+
+impl Catalog {
+    /// Order 22 is placed 10 days after the anchor, and order 21 shipped 3
+    /// days after it; the others are placed and shipped before it.
+    fn new() -> Catalog {
+        Catalog {
+            orders: vec![(20, -10, -5), (21, -5, 3), (22, 10, 15), (23, -40, -35)],
+            items: vec![(200, 20, 1), (201, 21, 1), (202, 22, 1), (203, 23, 2)],
+        }
+    }
+
+    fn tables(&self) -> Vec<(&'static str, ArrowData)> {
+        let ints = |values: Vec<i64>| Arc::new(Int64Array::from(values)) as ArrayRef;
+        let dated =
+            |at: fn(&(i64, i64, i64)) -> i64| days(&self.orders.iter().map(at).collect::<Vec<_>>());
+        vec![
+            ("products", arrow(vec![("product_id", ints(vec![1, 2]))])),
+            (
+                "orders",
+                arrow(vec![
+                    ("order_id", ints(self.orders.iter().map(|o| o.0).collect())),
+                    ("placed", dated(|o| o.1)),
+                    ("shipped", dated(|o| o.2)),
+                ]),
+            ),
+            (
+                "items",
+                arrow(vec![
+                    ("item_id", ints(self.items.iter().map(|i| i.0).collect())),
+                    ("order_id", ints(self.items.iter().map(|i| i.1).collect())),
+                    ("product_id", ints(self.items.iter().map(|i| i.2).collect())),
+                ]),
+            ),
+        ]
+    }
+
+    /// The frame graph: each table's key, the orders placed and later
+    /// shipped, and the items' links to their order and product.
+    fn graph(&self) -> Attachment {
+        let mut schema = described(self.tables());
+        for table in schema["tables"].as_array_mut().unwrap() {
+            let (key, time) = match table["name"].as_str().unwrap() {
+                "products" => ("product_id", None),
+                "orders" => ("order_id", Some("placed")),
+                _ => ("item_id", None),
+            };
+            table["primary_key"] = serde_json::json!([key]);
+            table["time_column"] = time.map_or(Value::Null, Value::from);
+            if time.is_some() {
+                table["later_time_columns"] = serde_json::json!(["shipped"]);
+            }
+        }
+        let link = |column: &str, parent: &str| {
+            serde_json::json!([
+                {"table": "items", "column": column},
+                {"table": parent, "column": column}
+            ])
+        };
+        schema["links"] =
+            serde_json::json!([link("order_id", "orders"), link("product_id", "products")]);
+        if let Some(inference) = schema.get_mut("inference") {
+            inference["links"] = serde_json::json!([]);
+        }
+        prepared(self.tables(), &schema)
+    }
+
+    /// The payload of `query` asked for products 1 and 2 at the anchor.
+    fn payload(&self, query: &str) -> Value {
+        payload_of(self.graph(), query, "product_id", &[1, 2])
+    }
+}
+
+/// Each items row of the payload's `half`: its example's anchor, as a day
+/// counted from the prediction anchor, and its item, in that order.
+fn item_ids(payload: &Value, half: &str) -> Vec<(i64, i64)> {
+    let anchors = anchors(payload, half);
+    let rows = &payload[half]["related_tables"]["items"];
+    let (example, item) = (at(rows, "instance_id"), at(rows, "item_id"));
+    let mut ids: Vec<(i64, i64)> = rows["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let anchor = anchors[&row[example].as_i64().unwrap()];
+            ((anchor - ANCHOR_US) / DAY_US, row[item].as_i64().unwrap())
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// Context examples, each its entity, its anchor as a day counted from
+/// the prediction anchor, and its label, in that order.
+type Labelled = Vec<(i64, i64, f64)>;
+
+/// Each context example of `payload`, in order ([`Labelled`]).
+fn context_labels(payload: &Value) -> Labelled {
+    let examples = &payload["context"]["instance_table"];
+    let (entity, anchor, target) = (
+        at(examples, "__kumo_entity_ref_0"),
+        at(examples, "__kumo_anchor_time"),
+        at(examples, "TARGET"),
+    );
+    let mut labels: Labelled = examples["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let label = &row[target];
+            (
+                row[entity].as_i64().unwrap(),
+                (micros(&row[anchor]) - ANCHOR_US) / DAY_US,
+                label
+                    .as_f64()
+                    .or_else(|| label.as_bool().map(f64::from))
+                    .expect("a label"),
+            )
+        })
+        .collect();
+    labels.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    labels
+}
+
+/// Each candidate's part of the ranking `query` asks over `graph` for
+/// customers 1 to 3 at the anchor, in order: its value, as the ranking
+/// names it, and its context labels ([`context_labels`]).
+fn ranked(graph: Attachment, query: &str, candidates: &[&str]) -> Vec<(String, Labelled)> {
+    let call = FrameCall {
+        candidate_prediction: None,
+        query: Question::text(query),
+        candidates: Some(
+            candidates
+                .iter()
+                .map(|c| GivenCandidate::Value(Scalar::Utf8((*c).into())))
+                .collect(),
+        ),
+        anchor_time: Some(anchor()),
+        seed: Some(7u128.into()),
+        unseeded: false,
+        anchor_entity: false,
+        options: vec![],
+        most_parts: None,
+    };
+    let indices = arrow(vec![(
+        "customer_id",
+        Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+    )]);
+    let mut run = start(
+        Operation::MaterializeFrames(MaterializeFrames {
+            graph: AttachmentId(1),
+            input: AttachmentId(2),
+            indices: AttachmentId(3),
+            context_indices: None,
+            values: None,
+        }),
+        [
+            (AttachmentId(1), graph),
+            (AttachmentId(2), bytes(&call)),
+            (AttachmentId(3), Attachment::Arrow(indices)),
+        ]
+        .into(),
+    );
+    let step = run.next().unwrap();
+    let Step::Done {
+        result: OperationResult::Materialize(materialized),
+    } = step
+    else {
+        panic!("not materialized: {step:?}")
+    };
+    let ranking = materialized.state.ranking.expect("a ranking");
+    let mut parts = vec![(ranking.value.clone(), materialized.state.payload)];
+    parts.extend(ranking.parts.iter().map(|p| (p.value.clone(), p.payload)));
+    parts
+        .into_iter()
+        .map(|(value, payload)| {
+            let Some(Attachment::Bytes(payload)) = run.take_attachment(payload) else {
+                panic!("no payload")
+            };
+            (
+                value,
+                context_labels(&serde_json::from_slice(&payload).unwrap()),
+            )
+        })
+        .collect()
+}
+
+/// `ON` picks which of a table's two dates a window counts by, each giving
+/// its own labels.
+///
+/// Assumptions:
+/// - Orders are placed on their day and shipped later, `shipped` their
+///   later time column; order 14, customer 2's, is placed on day 10.
+/// - Hand count, the 30 days after the anchor: placed in them is order 14
+///   only; shipped in them are orders 10 (day 5) and 11 (day 2), both
+///   customer 1's; 12, 13 and 14 ship on days 40, 65 and 35.
+#[test]
+fn on_picks_which_of_a_table_s_dates_a_window_counts_by() {
+    let mut shop = Shop::new();
+    shop.orders.push((14, 2, 10));
+    shop.shipped = vec![
+        (8, -140),
+        (9, -110),
+        (10, 5),
+        (11, 2),
+        (12, 40),
+        (13, 65),
+        (14, 35),
+    ];
+    let by = |date: &str| {
+        let query = format!(
+            "PREDICT COUNT(orders.*, 0, 30, days ON orders.{date}) FOR EACH customers.customer_id"
+        );
+        labels(shop.graph(&shop.schema(true)), &query)
+    };
+    assert_eq!(by("placed"), [(1, 0.0), (2, 1.0), (3, 0.0)]);
+    assert_eq!(by("shipped"), [(1, 2.0), (2, 0.0), (3, 0.0)]);
+}
+
+/// A window over a table with no date counts by the date of the one row
+/// each of its rows links to, named with its path written or not: the
+/// labels of a hand count, which the removed settings also gave.
+///
+/// Assumptions:
+/// - Items have no time; orders are placed on their day; order 14,
+///   customer 2's, is placed on day 10 and holds items 106 and 107.
+/// - Hand count, the 90 days after the anchor: orders 13 (customer 3, day
+///   60) and 14 (day 10) are placed in them, so customer 1 has no item,
+///   customer 2 two (106, 107) and customer 3 one (105).
+/// - The committed code gave these labels for the query with no `ON`, its
+///   clock picked from the orders, and with items timed by the path
+///   `order_id.placed` (a run recorded with this change).
+#[test]
+fn a_parent_row_s_date_labels_as_the_removed_settings_did() {
+    let mut shop = Shop::new();
+    shop.orders.push((14, 2, 10));
+    shop.items.extend([(106, 14, 4.0, 11), (107, 14, 6.0, 12)]);
+    let mut schema = shop.schema(true);
+    for table in schema["tables"].as_array_mut().unwrap() {
+        if table["name"] == "items" {
+            table["time_column"] = Value::Null;
+        }
+    }
+    for on in [
+        "orders.placed",
+        "items.order_id -> orders.order_id -> orders.placed",
+    ] {
+        let query = format!(
+            "PREDICT COUNT(orders.customer_id -> orders.order_id -> items.order_id -> items.*, \
+             0, 90, days ON {on}) FOR EACH customers.customer_id"
+        );
+        assert_eq!(
+            labels(shop.graph(&schema), &query),
+            [(1, 0.0), (2, 2.0), (3, 1.0)],
+            "{on}"
+        );
+    }
+}
+
+/// A ranking whose window counts the rows of a table on its route, that
+/// table's date named with `ON`, asks the parts with the labels the clock
+/// picked for it gave.
+///
+/// Assumptions:
+/// - Products have no time; purchases are dated on their day.
+/// - The context holds each customer at 30 and 60 days before the
+///   prediction anchor.
+/// - Hand count, each window the 30 days after its example's anchor: toys
+///   for customer 1 at -30 (purchase 10, day -20) and customer 3 at -60
+///   (13, day -40); books for customer 1 at -60 (11, day -50) and customer
+///   2 at -30 (12, day -10); every other example no.
+/// - The committed code gave these parts and labels for the query with no
+///   `ON`, its clock picked from the purchases (a run recorded with this
+///   change).
+#[test]
+fn a_ranking_by_a_route_table_s_date_asks_the_parts_the_picked_clock_did() {
+    let query = "PREDICT LIST_DISTINCT(purchases.customer_id -> purchases.product_id -> \
+                 products.product_id -> products.category, 0, 30, days ON purchases.at) RANK TOP \
+                 1 FOR EACH customers.customer_id";
+    let toys = vec![
+        (1, -60, 0.0),
+        (1, -30, 1.0),
+        (2, -60, 0.0),
+        (2, -30, 0.0),
+        (3, -60, 1.0),
+        (3, -30, 0.0),
+    ];
+    let books = vec![
+        (1, -60, 1.0),
+        (1, -30, 0.0),
+        (2, -60, 0.0),
+        (2, -30, 1.0),
+        (3, -60, 0.0),
+        (3, -30, 0.0),
+    ];
+    assert_eq!(
+        ranked(Purchases::graph(), query, &["toys", "books"]),
+        [
+            ("\"toys\"".to_owned(), toys),
+            ("\"books\"".to_owned(), books)
+        ]
+    );
+}
+
+/// A table with no date takes the date `ON` reads through its link as its
+/// time: an item whose order is placed after an example's anchor is not in
+/// that example's model input, though its product reaches it directly.
+///
+/// Assumptions:
+/// - Items have no time and are reached from their product, not through
+///   their order.
+/// - Hand count, at the prediction anchor: items 200 and 201 (product 1)
+///   and 203 (product 2) have orders placed before it; item 202's order 22
+///   is placed on day 10.
+#[test]
+fn a_row_whose_linked_date_is_after_the_anchor_is_not_in_the_model_input() {
+    let payload = Catalog::new().payload(
+        "PREDICT COUNT(items.*, 0, 30, days ON orders.placed) FOR EACH products.product_id",
+    );
+    assert_eq!(
+        item_ids(&payload, "predict"),
+        [(0, 200), (0, 201), (0, 203)]
+    );
+}
+
+/// `ON` dates after the anchor, moved to other dates after it, leave the
+/// model input as it was: a later date of the aggregated table, and the
+/// date of the row a table with no date links to.
+///
+/// Assumptions:
+/// - Order 21 ships on day 3 and order 22 is placed on day 10, both after
+///   the prediction anchor, the latest; order 22 ships on day 15.
+/// - The context's windows end at or before the prediction anchor.
+#[test]
+fn on_dates_after_the_anchor_leave_the_model_input_unchanged() {
+    let moved = |placed: i64, shipped: i64| {
+        let mut catalog = Catalog::new();
+        catalog.orders[1].2 = shipped;
+        catalog.orders[2].1 = placed;
+        catalog
+    };
+    let linked =
+        "PREDICT COUNT(items.*, 0, 30, days ON orders.placed) FOR EACH products.product_id";
+    let own = "PREDICT COUNT(items.product_id -> items.order_id -> orders.order_id -> orders.*, 0, \
+               30, days ON orders.shipped) FOR EACH products.product_id";
+    for query in [linked, own] {
+        assert_eq!(
+            moved(20, 9).payload(query),
+            moved(10, 3).payload(query),
+            "{query}"
+        );
+    }
+}
+
+/// A row whose linked date is missing is in no label and no model input,
+/// and the run reports it, counted.
+///
+/// Assumptions:
+/// - Item 204 (product 2) names order 99, which there is none of.
+/// - The context holds each product at 30 days before the prediction
+///   anchor.
+/// - Hand count, the 30 days after that anchor: product 1 counts items 200
+///   (day -10) and 201 (day -5); product 2 none, item 203 dated day -40
+///   and item 204 undated.
+#[test]
+fn a_row_whose_linked_date_is_missing_is_left_out_and_reported() {
+    let mut catalog = Catalog::new();
+    catalog.items.push((204, 99, 2));
+    let query = "PREDICT COUNT(items.*, 0, 30, days ON orders.placed) FOR EACH products.product_id";
+    let mut run = start(
+        Operation::MaterializeFrames(MaterializeFrames {
+            graph: AttachmentId(1),
+            input: AttachmentId(2),
+            indices: AttachmentId(3),
+            context_indices: None,
+            values: None,
+        }),
+        [
+            (AttachmentId(1), catalog.graph()),
+            (
+                AttachmentId(2),
+                bytes(&FrameCall {
+                    candidate_prediction: None,
+                    query: Question::text(query),
+                    candidates: None,
+                    anchor_time: Some(anchor()),
+                    seed: Some(7u128.into()),
+                    unseeded: false,
+                    anchor_entity: false,
+                    options: vec![],
+                    most_parts: None,
+                }),
+            ),
+            (
+                AttachmentId(3),
+                Attachment::Arrow(arrow(vec![(
+                    "product_id",
+                    Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
+                )])),
+            ),
+        ]
+        .into(),
+    );
+    let step = run.next().unwrap();
+    let Step::Done {
+        result: OperationResult::Materialize(materialized),
+    } = step
+    else {
+        panic!("not materialized: {step:?}")
+    };
+    let Some(Attachment::Bytes(payload)) = run.take_attachment(materialized.state.payload) else {
+        panic!("no payload")
+    };
+    let payload: Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(context_labels(&payload), [(1, -30, 2.0), (2, -30, 0.0)]);
+    for half in ["context", "predict"] {
+        assert!(
+            item_ids(&payload, half)
+                .iter()
+                .all(|(_, item)| *item != 204),
+            "{half}"
+        );
+    }
+    let reported: Vec<_> = run
+        .take_warnings()
+        .into_iter()
+        .filter(|w| w.sentence == Sentence::LinkedTimeValuesMissing)
+        .map(|w| (w.fields["table"].clone(), w.fields["unread"].clone()))
+        .collect();
+    assert_eq!(
+        reported,
+        [(
+            sdm_contract::Detail::text("items"),
+            sdm_contract::Detail::Scalar(Scalar::UInt64(1))
+        )]
+    );
 }

@@ -16,6 +16,8 @@ fn keyword_spelling_and_multiword_tokens_are_deliberate() {
         ("true True TRUE false False FALSE", Bool),
         ("IN in", RelOp),
         ("Predict Count Null Days tRUE Like", Id),
+        ("on ON", On),
+        ("On oN", Id),
     ] {
         for word in words.split(' ') {
             let tokens = tokenize(&word.chars().collect::<Vec<_>>()).unwrap();
