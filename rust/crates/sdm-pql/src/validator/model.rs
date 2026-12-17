@@ -61,10 +61,51 @@ fn structure(message: String, code: &'static str) -> ValidationError {
     ValidationError::new("Invalid query structure", message, code, None)
 }
 
+/// Whether `aggr` of `target` orders a category or an ID held as text or as
+/// a boolean, whose text order is not its order. Every mode refuses it.
+fn orders_text(aggr: AggregationType, target: &NodeRef) -> bool {
+    matches!(aggr, AggregationType::Min | AggregationType::Max)
+        && matches!(ast::stype(target), Some(Stype::Categorical | Stype::Id))
+        && !ast::dtype(target).is_some_and(|d| d.is_numerical())
+}
+
+/// The refusal of `node`, an aggregation of `target`, for its column.
+fn unsupported_aggregation(node: &NodeRef, target: &NodeRef) -> ValidationError {
+    ValidationError::new(
+        "Unsupported aggregation",
+        format!(
+            "{}: Aggregations of {} columns are not supported in the foundation model queries.",
+            loc_start(node),
+            ast::stype(target).map_or("None", Stype::value)
+        ),
+        codes::MODEL_UNSUPPORTED_AGGREGATION_COLUMN,
+        span(node),
+    )
+}
+
+/// The aggregations in `node` that [`orders_text`].
+fn find_text_orders(node: &NodeRef) -> ValidationResponse {
+    let mut response = ValidationResponse::default();
+    if let Some(aggr) = ast::aggr(node) {
+        let target = ast::target(node).expect("an aggregation has a target");
+        if orders_text(aggr, &target) {
+            response.errors.push(unsupported_aggregation(node, &target));
+        }
+    }
+    for child in ast::children(node) {
+        response = response.merge(find_text_orders(&child));
+    }
+    response
+}
+
 impl ModelValidator<'_> {
     /// Every reason a pretrained model refuses the query.
     pub fn validate(&self, query: &ParsedQuery) -> ValidationResponse {
         let mut response = ValidationResponse::default();
+        let parts: Vec<NodeRef> = std::iter::once(query.entity_ast.clone())
+            .chain(std::iter::once(query.target_ast.clone()))
+            .chain(query.whatif_ast.clone())
+            .collect();
         if self.mode == Mode::Training {
             if query.for_each == FOR {
                 response.errors.push(structure(
@@ -81,6 +122,11 @@ impl ModelValidator<'_> {
                         .to_string(),
                     codes::MODEL_ENTITY_IDS_REQUIRE_PRETRAINED,
                 ));
+            }
+            // No model's rule binds training, but text order is no
+            // category's order in either mode.
+            for part in &parts {
+                response = response.merge(find_text_orders(part));
             }
             return response;
         }
@@ -140,10 +186,6 @@ impl ModelValidator<'_> {
                 // a ranking the model makes.
             }
         }
-        let parts: Vec<NodeRef> = std::iter::once(query.entity_ast.clone())
-            .chain(std::iter::once(query.target_ast.clone()))
-            .chain(query.whatif_ast.clone())
-            .collect();
         for part in &parts {
             response = response.merge(self.find_disabled_ops(part));
         }
@@ -333,13 +375,9 @@ impl ModelValidator<'_> {
             let target = ast::target(node).expect("an aggregation has a target");
             let numerical = ast::dtype(&target).is_some_and(|d| d.is_numerical());
             // A target predicts a number, a category or an ID; a count is a
-            // number. A condition computes its value from any column, but
-            // `MIN` and `MAX` order no category or ID held as text anywhere.
-            let stype = ast::stype(&target);
-            let ordered_as_text = matches!(aggr, AggregationType::Min | AggregationType::Max)
-                && matches!(stype, Some(Stype::Categorical | Stype::Id));
+            // number. A condition computes its value from any column.
             let predicted = matches!(
-                stype,
+                ast::stype(&target),
                 Some(Stype::Numerical | Stype::Categorical | Stype::Id)
             );
             let in_target = permit_list_distinct && parent.is_none();
@@ -352,22 +390,13 @@ impl ModelValidator<'_> {
                     | AggregationType::Max => predicted,
                     _ => false,
                 };
-            if !numerical
-                && aggr != AggregationType::ListDistinct
-                && (!any_predicted || ordered_as_text)
-                && !self.permits.non_numeric_aggregation
+            if orders_text(aggr, &target)
+                || (!numerical
+                    && aggr != AggregationType::ListDistinct
+                    && !any_predicted
+                    && !self.permits.non_numeric_aggregation)
             {
-                response.errors.push(ValidationError::new(
-                    "Unsupported aggregation",
-                    format!(
-                        "{}: Aggregations of {} columns are not supported in the foundation \
-                         model queries.",
-                        loc_start(node),
-                        ast::stype(&target).map_or("None", Stype::value)
-                    ),
-                    codes::MODEL_UNSUPPORTED_AGGREGATION_COLUMN,
-                    span(node),
-                ));
+                response.errors.push(unsupported_aggregation(node, &target));
             }
             if aggr == AggregationType::ListDistinct
                 && !permit_list_distinct
