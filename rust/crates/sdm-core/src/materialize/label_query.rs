@@ -236,6 +236,14 @@ pub(crate) async fn extract(
         &graph,
         &plan.references,
         &super::routed_links(&plan),
+        &super::climbed(&asked.target),
+    )
+    .await?;
+    super::relationships::warn_unlinked(
+        asker,
+        &inputs.description,
+        inputs.frames.as_ref(),
+        &super::routed_links(&plan),
     )
     .await?;
     let entity = graph
@@ -576,16 +584,6 @@ pub(crate) async fn extract(
     }
     examples.index.truncate(trials);
     examples.anchors.truncate(trials);
-    super::target_integrity::validate(
-        asker,
-        &times,
-        &inputs.description,
-        &graph,
-        &asked.target,
-        &examples.anchors,
-        &mut super::target_integrity::Checked::default(),
-    )
-    .await?;
     let entity_rows: Vec<usize> = examples.index.iter().map(|i| kept[*i]).collect();
     let labelling = Labelling {
         graph: &graph,

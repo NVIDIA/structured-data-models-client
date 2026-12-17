@@ -161,19 +161,32 @@ impl Graph {
 
     /// `table`'s feature columns, in its order, with their semantic types:
     /// every column but its key and its foreign keys (the reference's
-    /// `table_stype_dict`).
+    /// `table_stype_dict`); a column a link points at is an ID.
     pub fn features(&self, table: &Table) -> Vec<(String, Stype)> {
         let foreign: BTreeSet<&str> = self
             .foreign_keys(&table.name)
             .into_iter()
             .map(|(fkey, _)| fkey)
             .collect();
+        let pointed: BTreeSet<&str> = self
+            .edges
+            .iter()
+            .filter(|e| e.parent == table.name)
+            .filter_map(|e| e.single().map(|(_, to)| to))
+            .collect();
         table
             .columns
             .iter()
             .filter(|c| table.primary_key.as_deref() != Some(c.name.as_str()))
             .filter(|c| !foreign.contains(c.name.as_str()))
-            .map(|c| (c.name.clone(), c.stype))
+            .map(|c| {
+                let stype = if pointed.contains(c.name.as_str()) {
+                    Stype::Id
+                } else {
+                    c.stype
+                };
+                (c.name.clone(), stype)
+            })
             .collect()
     }
 }

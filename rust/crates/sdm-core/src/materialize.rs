@@ -72,7 +72,6 @@ mod pushdown;
 mod relationships;
 mod routes;
 pub(crate) mod static_range;
-mod target_integrity;
 mod values;
 
 use sdm_contract::question::Question;
@@ -4391,6 +4390,7 @@ pub(crate) async fn one(
         &graph,
         &plan.references,
         &routed_links(&plan),
+        &climbed(&asked.target),
     )
     .await?;
     // A static target read along a reference is its table's column.
@@ -4792,7 +4792,6 @@ pub(crate) async fn one(
     let mut answering: usize;
     let mut selected_context: Option<RecordBatch> = None;
     let mut skipped_coverage_windows = 0;
-    let mut target_checks = target_integrity::Checked::default();
     let (kept, entity_key, indices, examples, labelled, labelled_rows, mut report) = loop {
         let mut context_timed_out = false;
         // Seeds are optional. An unseeded provider warns only of a seed the
@@ -5090,16 +5089,6 @@ pub(crate) async fn one(
         // Their labels, as the reference's executor computes them over the
         // rows read for them.
         let entity_rows: Vec<usize> = examples.index.iter().map(|&i| kept[i]).collect();
-        target_integrity::validate(
-            asker,
-            &read_times,
-            &description,
-            &graph,
-            &asked.target,
-            &examples.anchors,
-            &mut target_checks,
-        )
-        .await?;
         let labelling = Labelling {
             graph: &graph,
             plan: &plan,
@@ -5569,7 +5558,7 @@ pub(crate) async fn one(
     // Each column declared unique that a link the walk may follow points
     // at holds each value once.
     let walked = walkable(&graph, &entity.name, walk_hops.len());
-    lookups::validate(asker, lookup_frames.as_ref(), &graph, &[], &walked).await?;
+    lookups::validate(asker, lookup_frames.as_ref(), &graph, &[], &walked, &[]).await?;
     let lookback = if frames.is_none() {
         lookbacks(&mut memo, &read_times, &graph).await?
     } else {
@@ -5878,6 +5867,15 @@ pub(crate) async fn one(
     }) {
         return Err(error);
     }
+    // The rows each link of the routes leaves unlinked, said once the run
+    // has its answer.
+    relationships::warn_unlinked(
+        asker,
+        &description,
+        lookup_frames.as_ref(),
+        &routed_links(&plan),
+    )
+    .await?;
     // What the request leaves out, said once as the client says it of all
     // its calls, in its order: the tables no call carries, the columns the
     // model does not read, and the context that answers the question,
@@ -6529,6 +6527,27 @@ fn routed_links(plan: &Plan) -> Vec<&GraphLink> {
     for step in paths.flat_map(|path| &path.steps) {
         if !links.contains(&&step.link) {
             links.push(&step.link);
+        }
+    }
+    links
+}
+
+/// The links the target's routes of three source tables or more walk up
+/// from the aggregated side: each parent's column must name one row, as a
+/// lookup's must ([`lookups::validate`]).
+fn climbed(target: &Shape) -> Vec<GraphLink> {
+    let mut windows = Vec::new();
+    target.windowed(&mut windows);
+    let mut links: Vec<GraphLink> = Vec::new();
+    for window in windows {
+        let tables = window.path.tables();
+        if tables.iter().filter(|t| !names::is_value_table(t)).count() < 3 {
+            continue;
+        }
+        for step in window.path.steps.iter().filter(|s| s.up) {
+            if !names::is_value_table(&step.link.parent) && !links.contains(&step.link) {
+                links.push(step.link.clone());
+            }
         }
     }
     links

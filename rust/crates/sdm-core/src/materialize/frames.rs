@@ -433,11 +433,19 @@ impl FrameGraph {
             .links
             .into_iter()
             .map(|link| {
+                let fkey = link.edge.column()?.to_owned();
+                let unique = crate::subgraph::pointed_unique(
+                    graph,
+                    &link.edge.child,
+                    &fkey,
+                    &link.edge.parent,
+                );
                 Ok(SampledLink {
-                    fkey: link.edge.column()?.to_owned(),
+                    fkey,
                     src: link.edge.child,
                     dst: link.edge.parent,
                     pairs: link.pairs,
+                    unique,
                 })
             })
             .collect::<Result<_, CoreError>>()?;

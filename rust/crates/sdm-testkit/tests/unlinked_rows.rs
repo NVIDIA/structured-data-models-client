@@ -1,0 +1,367 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+// All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! The report of the rows each link a route follows leaves unlinked: the
+//! same counts on frames, DuckDB's SQL, SQLite and the minimal non-SQL
+//! provider (`sdm_testkit::memory`), for the same rows.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, TimestampNanosecondArray};
+use arrow_schema::{DataType, Field, Schema, TimeUnit};
+use sdm_contract::data::AttachmentId;
+use sdm_contract::ops::{Operation, OperationResult};
+use sdm_contract::run::StartRun;
+use sdm_contract::{CONTRACT_VERSION, ControlMessage, Step};
+use sdm_host::{ArrowData, Attachment, Attachments, HostRun, default_root, encode, read};
+use sdm_testkit::case::{self, Case};
+use sdm_testkit::{bases, host, layer};
+use serde_json::{Value, json};
+
+fn repository() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..")
+}
+
+/// Each child's link to its parent's key, a float: one names parent 1,
+/// one parent 3, one no parent (2.5), and two are empty (NaN, null).
+const LINKS: [Option<f64>; 5] = [Some(1.0), Some(3.0), Some(2.5), Some(f64::NAN), None];
+
+/// The same links as integers: 1, 3, one naming no parent (9), and two
+/// empty.
+const WHOLE: [Option<i64>; 5] = [Some(1), Some(3), Some(9), None, None];
+
+/// Each child's day, and the same in seconds since the epoch.
+const DAYS: [(&str, i64); 5] = [
+    ("2023-11-01", 1_698_796_800),
+    ("2023-12-01", 1_701_388_800),
+    ("2024-01-10", 1_704_844_800),
+    ("2024-02-01", 1_706_745_600),
+    ("2024-02-20", 1_708_387_200),
+];
+
+const QUERY: &str = "PREDICT COUNT(children.*, 0, 30, days) FOR EACH parents.pid";
+
+/// Each child's link as SQL writes it: [`LINKS`] as floats, NaN loaded as
+/// the null a source with no NaN stores where `nan_as_null`; else
+/// [`WHOLE`].
+fn written(float: bool, nan_as_null: bool) -> Vec<String> {
+    if !float {
+        return WHOLE
+            .iter()
+            .map(|link| link.map_or("NULL".to_owned(), |v| v.to_string()))
+            .collect();
+    }
+    LINKS
+        .iter()
+        .map(|link| match link {
+            Some(value) if value.is_nan() && nan_as_null => "NULL".to_owned(),
+            Some(value) if value.is_nan() => "'NaN'::DOUBLE".to_owned(),
+            Some(value) => format!("{value:?}"),
+            None => "NULL".to_owned(),
+        })
+        .collect()
+}
+
+/// `base.binary`, its tables replaced by parents keyed 1 to 3 and children
+/// linked to them ([`written`]), asked [`QUERY`].
+fn linked(float: bool, nan_as_null: bool) -> Case {
+    let path = repository().join("contract/cases/s1/base.binary.json");
+    let mut given = case::load(&[path]).unwrap().remove(0).case;
+    let children: Vec<String> = written(float, nan_as_null)
+        .iter()
+        .enumerate()
+        .map(|(at, link)| format!("({at}, {link}, TIMESTAMP '{}')", DAYS[at].0))
+        .collect();
+    let link_type = if float { "DOUBLE" } else { "BIGINT" };
+    given.input.setup = Some(vec![
+        "DROP TABLE orders".into(),
+        "DROP TABLE users".into(),
+        "CREATE TABLE parents AS SELECT i::BIGINT AS pid FROM range(1, 4) t(i)".into(),
+        format!("CREATE TABLE children (cid BIGINT, pid {link_type}, seen TIMESTAMP)"),
+        format!("INSERT INTO children VALUES {}", children.join(", ")),
+    ]);
+    given.input.pql = QUERY.into();
+    let core = given.core.as_mut().unwrap();
+    core.describe_source.as_mut().unwrap().source = json!({
+        "tables": [],
+        "primary_keys": {"parents": {"value": ["pid"]}, "children": {"value": ["cid"]}},
+        "time_columns": {"parents": {"value": null}, "children": {"value": "seen"}},
+        "relationships": [[
+            {"table": "children", "column": "pid"},
+            {"table": "parents", "column": "pid"}
+        ]]
+    });
+    core.materialize.as_mut().unwrap().indices =
+        vec![json!({"t": "i64", "v": "1"}), json!({"t": "i64", "v": "2"})];
+    given
+}
+
+/// Each report of unlinked rows among `warnings`, as `[source, target,
+/// missing, unmatched]`, each field's value (`{"t": type, "v": value}`).
+fn reported(warnings: &[Value]) -> Vec<[Value; 4]> {
+    let field = |warning: &Value, name: &str| warning["fields"][name]["v"].clone();
+    warnings
+        .iter()
+        .filter(|w| w["fields"].get("unmatched").is_some())
+        .map(|w| {
+            [
+                field(w, "source"),
+                field(w, "target"),
+                field(w, "missing"),
+                field(w, "unmatched"),
+            ]
+        })
+        .collect()
+}
+
+/// Runs `operation` over frames to its result, the warnings it gave added
+/// to `warnings` as `{"code", "fields"}`.
+fn run(
+    operation: Value,
+    attachments: Attachments,
+    warnings: &mut Vec<Value>,
+) -> (HostRun, OperationResult) {
+    let operation: Operation = serde_json::from_value(operation).unwrap();
+    let message = encode(&ControlMessage::Start(Box::new(StartRun {
+        contract: CONTRACT_VERSION,
+        facts: host::facts().unwrap(),
+        operation,
+    })))
+    .unwrap();
+    let handle = HostRun::start(&default_root(), &message, attachments).unwrap();
+    let next = handle.next().unwrap();
+    if let Ok(Some(out)) = handle.take_warnings()
+        && let Ok(ControlMessage::Warnings { warnings: given }) = read(&out)
+    {
+        warnings.extend(
+            given
+                .into_iter()
+                .map(|w| json!({"code": w.code, "fields": w.fields})),
+        );
+    }
+    let ControlMessage::Step(Step::Done { result }) = read(&next).unwrap() else {
+        panic!("a frames run asked for data")
+    };
+    (handle, result)
+}
+
+fn bytes(value: &Value) -> Attachment {
+    Attachment::Bytes(serde_json::to_vec(value).unwrap())
+}
+
+fn taken(handle: &HostRun, id: AttachmentId) -> Value {
+    match handle.take_attachment(id).unwrap() {
+        Some(Attachment::Bytes(bytes)) => serde_json::from_slice(&bytes).unwrap(),
+        _ => panic!("no bytes attachment {id:?}"),
+    }
+}
+
+/// The warnings a materialize of [`QUERY`] gives over the same rows as
+/// frames, the links floats or integers.
+fn on_frames(float: bool) -> Vec<Value> {
+    let ints = |values: Vec<i64>| Arc::new(Int64Array::from(values)) as ArrayRef;
+    let batch = |fields: Vec<Field>, columns: Vec<ArrayRef>| {
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+    };
+    let parents = batch(
+        vec![Field::new("pid", DataType::Int64, true)],
+        vec![ints(vec![1, 2, 3])],
+    );
+    let children = batch(
+        vec![
+            Field::new("cid", DataType::Int64, true),
+            Field::new(
+                "pid",
+                if float {
+                    DataType::Float64
+                } else {
+                    DataType::Int64
+                },
+                true,
+            ),
+            Field::new(
+                "seen",
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                true,
+            ),
+        ],
+        vec![
+            ints((0..LINKS.len() as i64).collect()),
+            if float {
+                Arc::new(Float64Array::from(LINKS.to_vec())) as ArrayRef
+            } else {
+                Arc::new(Int64Array::from(WHOLE.to_vec()))
+            },
+            Arc::new(TimestampNanosecondArray::from(
+                DAYS.iter()
+                    .map(|(_, seconds)| seconds * 1_000_000_000)
+                    .collect::<Vec<_>>(),
+            )),
+        ],
+    );
+    let tables = [("parents", parents), ("children", children)];
+    let names: Vec<&str> = tables.iter().map(|(n, _)| *n).collect();
+    let arrow =
+        |rows: &RecordBatch| Attachment::Arrow(ArrowData::new(rows.schema(), vec![rows.clone()]));
+    let mut warnings = Vec::new();
+    let mut attached: Attachments = BTreeMap::from([(AttachmentId(1), bytes(&json!(names)))]);
+    for (at, (_, rows)) in tables.iter().enumerate() {
+        attached.insert(AttachmentId(2 + at as u32), arrow(rows));
+    }
+    let (handle, result) = run(
+        json!({"op": "describe_frame_tables", "names": 1, "tables": [2, 3]}),
+        attached,
+        &mut warnings,
+    );
+    let OperationResult::DirectValue(value) = result else {
+        panic!("the frames were not described")
+    };
+    let mut schema = taken(&handle, value.value);
+    for table in schema["tables"].as_array_mut().unwrap() {
+        let (key, time) = match table["name"].as_str().unwrap() {
+            "parents" => (json!(["pid"]), Value::Null),
+            _ => (json!(["cid"]), json!("seen")),
+        };
+        table["primary_key"] = key;
+        table["time_column"] = time;
+    }
+    schema["links"] = json!([[
+        {"table": "children", "column": "pid"},
+        {"table": "parents", "column": "pid"}
+    ]]);
+    if let Some(inference) = schema.get_mut("inference") {
+        inference["links"] = json!([]);
+    }
+    let mut attached: Attachments = BTreeMap::from([
+        (AttachmentId(1), bytes(&schema)),
+        (AttachmentId(2), bytes(&json!(names))),
+    ]);
+    for (at, (_, rows)) in tables.iter().enumerate() {
+        attached.insert(AttachmentId(3 + at as u32), arrow(rows));
+    }
+    let (handle, result) = run(
+        json!({"op": "prepare_frame_graph", "schema": 1, "names": 2, "tables": [3, 4]}),
+        attached,
+        &mut warnings,
+    );
+    let OperationResult::PreparedFrameGraph(prepared) = result else {
+        panic!("the frame graph was not prepared")
+    };
+    let graph = handle.take_attachment(prepared.graph).unwrap().unwrap();
+    let call = json!({"candidate_prediction": null, "query": QUERY, "candidates": null,
+        "anchor_time": {"t": "ts", "v": "1709251200000000000", "unit": "ns", "zone": null},
+        "seed": null, "unseeded": false, "anchor_entity": false, "options": [],
+        "most_parts": null});
+    let indices = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("pid", DataType::Int64, true)])),
+        vec![ints(vec![1, 2])],
+    )
+    .unwrap();
+    let mut materialized = Vec::new();
+    run(
+        json!({"op": "materialize_frames", "graph": 1, "input": 2, "indices": 3}),
+        BTreeMap::from([
+            (AttachmentId(1), graph),
+            (AttachmentId(2), bytes(&call)),
+            (AttachmentId(3), arrow(&indices)),
+        ]),
+        &mut materialized,
+    );
+    materialized
+}
+
+/// The count a report gives every source for [`LINKS`] and [`WHOLE`]:
+/// two empty, one unmatched.
+fn two_empty_one_unmatched() -> [[Value; 4]; 1] {
+    [[
+        json!("children.pid"),
+        json!("parents.pid"),
+        json!("2"),
+        json!("1"),
+    ]]
+}
+
+/// A float link's empty values, NaN and null, and its value that names no
+/// parent are counted alike on frames, DuckDB and SQLite: two empty, one
+/// unmatched.
+///
+/// Assumptions:
+/// - Parents are keyed 1, 2 and 3; the children's links are 1.0 and 3.0,
+///   which name parents, 2.5, which names none, NaN and null.
+/// - SQLite holds no NaN: its loader refuses one, so SQLite's row holds the
+///   null it would store; the counts are the same.
+/// - The memory provider compares no float key with integer seeds, before
+///   this change too: it refuses the run's read, so it is held to the same
+///   counts with integer links ([`whole_links_are_counted_alike_on_every_source`]).
+#[test]
+fn empty_and_unmatched_float_links_are_counted_alike() {
+    let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
+    let duckdb = host::run(&linked(true, false), &bases).unwrap();
+    let sqlite = host::run_sqlite(&linked(true, true), &bases, &repository()).unwrap();
+    for (source, warnings) in [
+        ("frames", on_frames(true)),
+        ("duckdb", duckdb.warnings),
+        ("sqlite", sqlite.warnings),
+    ] {
+        assert_eq!(
+            reported(&warnings),
+            two_empty_one_unmatched(),
+            "{source}: {warnings:?}"
+        );
+    }
+}
+
+/// The same links as integers, two empty and one naming no parent, are
+/// counted alike on frames, DuckDB, SQLite and the memory provider.
+///
+/// Assumptions:
+/// - Parents are keyed 1, 2 and 3; the children's links are 1, 3, 9 and
+///   two nulls.
+#[test]
+fn whole_links_are_counted_alike_on_every_source() {
+    let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
+    let given = linked(false, false);
+    let duckdb = host::run(&given, &bases).unwrap();
+    let sqlite = host::run_sqlite(&given, &bases, &repository()).unwrap();
+    let memory = host::run_memory(&given, &bases, &layer::root()).unwrap();
+    for (source, warnings) in [
+        ("frames", on_frames(false)),
+        ("duckdb", duckdb.warnings),
+        ("sqlite", sqlite.warnings),
+        ("memory", memory.warnings),
+    ] {
+        assert_eq!(
+            reported(&warnings),
+            two_empty_one_unmatched(),
+            "{source}: {warnings:?}"
+        );
+    }
+}
+
+/// A link every row of which names a parent is not reported.
+///
+/// Assumptions:
+/// - `base.binary`'s orders each name one of its users.
+#[test]
+fn a_link_every_row_of_which_matches_is_not_reported() {
+    let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
+    let path = repository().join("contract/cases/s1/base.binary.json");
+    let given = case::load(&[path]).unwrap().remove(0).case;
+    let duckdb = host::run(&given, &bases).unwrap();
+    let memory = host::run_memory(&given, &bases, &layer::root()).unwrap();
+    for (source, observed) in [("duckdb", duckdb), ("memory", memory)] {
+        assert!(
+            !matches!(observed.answer, host::Answer::Error { .. }),
+            "{source}: {:?}",
+            observed.answer
+        );
+        assert_eq!(
+            reported(&observed.warnings),
+            Vec::<[Value; 4]>::new(),
+            "{source}"
+        );
+    }
+}

@@ -349,11 +349,32 @@ fn catalog(request: &DataRequest) -> Option<FetchResult> {
     }
 }
 
+/// What this source answers the report of each link's unlinked rows with
+/// (`relationships::warn_unlinked`): no row read whole, no row counted.
+fn unlinked(request: &DataRequest) -> Option<FetchResult> {
+    match request {
+        DataRequest::Scan { columns, .. } => Some(data(
+            columns
+                .iter()
+                .map(|c| (c.as_str(), shop_column(c, 0, None)))
+                .collect(),
+        )),
+        DataRequest::CountRows { .. } => Some(data(vec![(
+            "n",
+            Arc::new(Int64Array::from(vec![0_i64])) as ArrayRef,
+        )])),
+        _ => None,
+    }
+}
+
 /// The shop's tables as DuckDB's catalog and a preview answer them, under
 /// either naming ([`shop`], [`renamed`]): each run reads every table of a
 /// source as it stands, its columns, keys and
 /// first rows, before it samples.
 fn shop_source(request: &DataRequest) -> Option<FetchResult> {
+    if let Some(answer) = unlinked(request) {
+        return Some(answer);
+    }
     let answer = duckdb_shop_source(request)?;
     let (DataRequest::Describe { .. }, FetchResult::Data(rows)) = (request, &answer) else {
         return Some(answer);
@@ -997,6 +1018,7 @@ fn tables_to_the_result(run: &mut Run) -> Vec<(&'static str, String)> {
             DataRequest::SampleEntities { table, .. } => Some(("sample_entities", name(&table))),
             DataRequest::Neighbors { table, .. } => Some(("neighbors", name(&table))),
             DataRequest::Lookup { table, .. } => Some(("lookup", name(&table))),
+            DataRequest::Scan { table, .. } => Some(("scan", name(&table))),
             other => panic!("{other:?}"),
         })
         .collect()
@@ -1071,6 +1093,9 @@ fn try_steps_sampling(
                     shop_source(&asked.request).unwrap()
                 }
                 DataRequest::TimeBounds { .. } => catalog(&asked.request).unwrap(),
+                DataRequest::Scan { .. } | DataRequest::CountRows { .. } => {
+                    unlinked(&asked.request).unwrap()
+                }
                 DataRequest::SampleEntities { columns, .. } => sample(columns),
                 DataRequest::Neighbors { columns, .. } => {
                     let mut answer: Vec<(&str, ArrayRef)> = columns
@@ -1164,6 +1189,8 @@ fn a_table_named_otherwise_is_read_by_its_source_name() {
             ("neighbors", "app_orders"),
             ("lookup", "app_users"),
             ("neighbors", "app_orders"),
+            ("scan", "app_users"),
+            ("scan", "app_orders"),
         ]
     );
     // An index is the source's: one over the source table's column covers
@@ -1620,6 +1647,9 @@ fn times_to_the_end(
                     ));
                     answer.push((MATCHES_COLUMN, Arc::new(Int64Array::from(vec![1_i64; n]))));
                     data(answer)
+                }
+                DataRequest::Scan { .. } | DataRequest::CountRows { .. } => {
+                    unlinked(&asked.request).unwrap()
                 }
                 other => panic!("{other:?}"),
             };
@@ -2173,7 +2203,9 @@ fn a_second_call_skips_the_reads_the_first_made() {
             "sample_entities",
             "neighbors",
             "lookup",
-            "neighbors"
+            "neighbors",
+            "scan",
+            "scan"
         ]
     );
     assert_eq!(steps.1, ["MISSING_INDICES", "DATA_COVERAGE_UNKNOWN"]);
@@ -2193,7 +2225,14 @@ fn a_second_call_skips_the_reads_the_first_made() {
     let again = steps_to_the_result(&mut second, &|| indexes(&[]));
     assert_eq!(
         kinds(&again),
-        ["sample_entities", "neighbors", "lookup", "neighbors"]
+        [
+            "sample_entities",
+            "neighbors",
+            "lookup",
+            "neighbors",
+            "scan",
+            "scan"
+        ]
     );
     assert_eq!(again.1, ["DATA_COVERAGE_UNKNOWN"]);
     assert_eq!(memo(&left(&mut second).unwrap()), kept);

@@ -113,6 +113,9 @@ pub struct SampledLink {
     pub fkey: String,
     pub dst: String,
     pub pairs: Vec<(usize, usize)>,
+    /// The column of `dst` declared unique that the link points at; none
+    /// for a link to its key.
+    pub unique: Option<String>,
 }
 
 /// The values of one lagged target column (`__kumo_arl<k>__`), one
@@ -1274,7 +1277,9 @@ fn build_mode(
         if link.pairs.is_empty() {
             continue;
         }
-        let dst_key = frames[dst].2.clone();
+        // A link to a column declared unique keeps that column's values
+        // and names it; any other is written as its parent's key.
+        let dst_key = link.unique.clone().unwrap_or_else(|| frames[dst].2.clone());
         let (dst_rows, key_cells, key_dtype) = {
             let column = frames[dst]
                 .1

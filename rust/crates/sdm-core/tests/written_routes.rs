@@ -550,6 +550,34 @@ fn refusal(graph: Attachment, query: &str) -> sdm_contract::CoreError {
     labels_run(graph, query).next().unwrap_err()
 }
 
+/// The labels operation reading `query` over `graph` run to its end, and
+/// the links it reports rows of, as `(source, target, missing, unmatched)`.
+fn unlinked(graph: Attachment, query: &str) -> Vec<(String, String, u64, u64)> {
+    let mut run = labels_run(graph, query);
+    let step = run.next().unwrap();
+    assert!(matches!(step, Step::Done { .. }), "{step:?}");
+    let text = |detail: &sdm_contract::Detail| match detail {
+        sdm_contract::Detail::Scalar(Scalar::Utf8(text)) => text.clone(),
+        other => panic!("not a text: {other:?}"),
+    };
+    let number = |detail: &sdm_contract::Detail| match detail {
+        sdm_contract::Detail::Scalar(Scalar::UInt64(n)) => *n,
+        other => panic!("not a count: {other:?}"),
+    };
+    run.take_warnings()
+        .into_iter()
+        .filter(|w| w.sentence == Sentence::RelationshipUnlinkedAllowed)
+        .map(|w| {
+            (
+                text(&w.fields["source"]),
+                text(&w.fields["target"]),
+                number(&w.fields["missing"]),
+                number(&w.fields["unmatched"]),
+            )
+        })
+        .collect()
+}
+
 /// The payload of the request asked for customers 1 to 3 at the anchor
 /// over `graph`.
 fn payload(graph: Attachment) -> Value {
@@ -2308,6 +2336,45 @@ fn a_key_link_and_a_unique_link_are_each_followed_by_their_path() {
     }
 }
 
+/// On frames, the model input names a link to a unique column by that
+/// column: the relationship points at it, it is an ID, and each linked row
+/// keeps the code it names.
+///
+/// Assumptions:
+/// - Sales name products only by code; products 3 and 4 are predicted.
+/// - By hand: the sales dated before the anchor of codes 103 and 104 are
+///   14 (104, day -5), 16 (103, day -50) and 17 (104, day -70).
+#[test]
+fn the_model_input_names_the_unique_column_on_frames() {
+    let payload = payload_of(Codes::new().graph(), SOLD, "product_key", &[3, 4]);
+    let schema = &payload["schema"];
+    assert!(
+        schema["relationships"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!({
+                "source_table": "sales", "source_columns": ["product_code"],
+                "target_table": "products", "target_columns": ["product_code"]
+            })),
+        "{}",
+        schema["relationships"]
+    );
+    assert_eq!(
+        schema["related_tables"]["products"]["columns"]["product_code"]["stype"],
+        "ID"
+    );
+    let sales = &payload["predict"]["related_tables"]["sales"];
+    let code = at(sales, "product_code");
+    let mut codes: Vec<i64> = sales["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row[code].as_i64().unwrap())
+        .collect();
+    codes.sort_unstable();
+    assert_eq!(codes, [103, 104, 104]);
+}
+
 /// A value a link to a unique column points at, held by more than one row,
 /// stops the run, which names the column and how many rows repeat.
 ///
@@ -2362,5 +2429,90 @@ fn an_on_path_to_a_formatted_date_counts_by_it() {
             );
             assert_eq!(labels(formatted_sales_dates(), &query), expected, "{query}");
         }
+    }
+}
+
+/// A link's empty and unmatched values are reported, counted, for the link
+/// the route follows, and the rows holding them count for no entity.
+///
+/// Assumptions:
+/// - Sale 21 (day 3, 50.0) names no code; sale 22 (day 4, 60.0) names code
+///   999, which no product holds.
+/// - Hand count as in `a_link_to_a_unique_column_labels_by_its_values`:
+///   neither sale adds to any product.
+#[test]
+fn empty_and_unmatched_link_values_are_reported_and_count_for_nobody() {
+    let mut codes = Codes::new();
+    codes.sales.push((21, 908, 1, None, 1, 50.0, 3));
+    codes.sales.push((22, 909, 2, Some(999), 2, 60.0, 4));
+    assert_eq!(
+        unlinked(codes.graph(), SOLD),
+        [(
+            "sales.product_code".into(),
+            "products.product_code".into(),
+            1,
+            1
+        )]
+    );
+    assert_eq!(
+        labels(codes.graph(), SOLD),
+        [(1, 11.0), (2, 6.0), (3, 0.0), (4, 0.0)]
+    );
+}
+
+/// An item naming an order that no row holds no longer stops the run: the
+/// link the route follows from items to orders reports it, and the item
+/// counts for no customer.
+///
+/// Assumptions:
+/// - Item 106 (9.0, day 5) names order 77, which no order holds. It is
+///   dated inside the window, so the run used to stop on it.
+/// - Every other link value matches, so only that link is reported.
+/// - The labels are those of `a_written_route_labels_each_entity_along_it`:
+///   item 106 adds to no customer.
+#[test]
+fn an_item_of_no_order_is_reported_and_counts_for_nobody() {
+    let mut shop = Shop::new();
+    shop.items.push((106, 77, 9.0, 5));
+    let schema = shop.schema(true);
+    assert_eq!(
+        unlinked(shop.graph(&schema), QUERY),
+        [("items.order_id".into(), "orders.order_id".into(), 0, 1)]
+    );
+    assert_eq!(
+        labels(shop.graph(&schema), QUERY),
+        [(1, 8.0), (2, 2.0), (3, 13.0)]
+    );
+}
+
+/// An order key held by two rows stops a route that climbs from items
+/// through orders, naming the column and how many rows repeat, whether or
+/// not an item names that order.
+///
+/// Assumptions:
+/// - The schema is described before the repeat, so `order_id` stays the
+///   orders' key and items stay linked to it.
+/// - Order 10, which items 100 and 101 name, is held twice in one run;
+///   order 99, which no item names, is held twice in the other.
+#[test]
+fn a_repeated_order_key_stops_a_route_through_orders() {
+    let schema = Shop::new().schema(true);
+    for repeated in [vec![(10, 2, -10)], vec![(99, 2, -10), (99, 3, -10)]] {
+        let mut shop = Shop::new();
+        shop.orders.extend(repeated);
+        let refused = refusal(shop.graph(&schema), QUERY);
+        assert_eq!(
+            (
+                refused.sentence,
+                refused.fields.get("target"),
+                refused.fields.get("duplicates")
+            ),
+            (
+                Sentence::RelationshipTargetRepeated,
+                Some(&sdm_contract::Detail::text("orders.order_id")),
+                Some(&sdm_contract::Detail::Scalar(Scalar::UInt64(1)))
+            ),
+            "{refused:?}"
+        );
     }
 }

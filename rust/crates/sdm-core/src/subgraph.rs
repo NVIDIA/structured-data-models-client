@@ -131,6 +131,17 @@ impl Visit {
     }
 }
 
+/// The column declared unique that the link of `src.fkey` to `dst` points
+/// at; none for a link to `dst`'s key.
+pub(crate) fn pointed_unique(graph: &Graph, src: &str, fkey: &str, dst: &str) -> Option<String> {
+    let edge = graph
+        .edges
+        .iter()
+        .find(|e| e.child == src && e.parent == dst && e.column().is_ok_and(|c| c == fkey))?;
+    let (_, to) = edge.single()?;
+    (graph.table(dst)?.primary_key.as_deref() != Some(to)).then(|| to.to_owned())
+}
+
 /// The columns of `table` a link points at that are not its key: columns
 /// declared unique.
 fn linked_unique<'g>(graph: &'g Graph, table: &Table) -> Vec<&'g str> {
@@ -921,6 +932,7 @@ impl Walk<'_> {
                 } else {
                     e.rows.into_iter().zip(e.cols).collect()
                 };
+                let unique = pointed_unique(self.graph, &e.src, &e.fkey, &e.dst);
                 SampledLink {
                     pairs: pairs
                         .into_iter()
@@ -929,6 +941,7 @@ impl Walk<'_> {
                     src: e.src,
                     fkey: e.fkey,
                     dst: e.dst,
+                    unique,
                 }
             })
             .collect();

@@ -270,3 +270,101 @@ fn a_repeated_unique_value_stops_the_run_naming_the_column() {
         );
     }
 }
+
+/// A link's empty and unmatched values are reported, counted, for the link
+/// the route follows, on SQL and on a custom source alike, and the rows
+/// holding them count for no entity.
+///
+/// Assumptions:
+/// - Sale 21 names no code and sale 22 names code 999, which no product
+///   holds; both fall two days before the anchor, inside the context's
+///   latest window.
+/// - The labels are those of `SALES` alone ([`labels_match_sales`]).
+#[test]
+fn empty_and_unmatched_link_values_are_reported_per_link() {
+    let bases = bases();
+    let mut given = sold();
+    given.input.setup.get_or_insert_with(Vec::new).push(
+        "INSERT INTO sales VALUES (21, NULL, 50.0, TIMESTAMP '2024-02-28'), (22, 999, 60.0, \
+         TIMESTAMP '2024-02-28')"
+            .into(),
+    );
+    let on_duckdb = host::run(&given, &bases).unwrap();
+    let swapped = host::run_memory(&given, &bases, &layer::root()).unwrap();
+    for (provider, observed) in [("duckdb", &on_duckdb), ("memory", &swapped)] {
+        // Each field is written `{"t": type, "v": value}`.
+        let field = |warning: &Value, name: &str| warning["fields"][name]["v"].clone();
+        let reported: Vec<[Value; 4]> = observed
+            .warnings
+            .iter()
+            .filter(|w| field(w, "source") == "sales.product_code")
+            .map(|w| {
+                [
+                    field(w, "source"),
+                    field(w, "target"),
+                    field(w, "missing"),
+                    field(w, "unmatched"),
+                ]
+            })
+            .collect();
+        assert_eq!(
+            reported,
+            [[
+                json!("sales.product_code"),
+                json!("products.product_code"),
+                json!("1"),
+                json!("1")
+            ]],
+            "{provider}: {:?}",
+            observed.warnings
+        );
+        labels_match_sales(provider, observed);
+    }
+}
+
+/// The model input names a link to a unique column by that column: the
+/// relationship points at it, it is an ID, and each linked row keeps the
+/// code it names, on SQL and on a custom source alike.
+///
+/// Assumptions:
+/// - Sales name products only by code; products 1 and 2 are predicted.
+/// - By hand: the predicted rows are sales 18 and 20 (code 101) and 19
+///   (code 102).
+#[test]
+fn the_model_input_names_the_unique_column() {
+    let bases = bases();
+    let given = sold();
+    let on_duckdb = host::run(&given, &bases).unwrap();
+    let swapped = host::run_memory(&given, &bases, &layer::root()).unwrap();
+    for (provider, observed) in [("duckdb", &on_duckdb), ("memory", &swapped)] {
+        let payload = &observed.materialized.as_ref().expect("materialized")["payload"];
+        let schema = &payload["schema"];
+        assert!(
+            schema["relationships"].as_array().unwrap().contains(
+                &json!({"source_table": "sales", "source_columns": ["product_code"],
+                    "target_table": "products", "target_columns": ["product_code"]})
+            ),
+            "{provider}: {}",
+            schema["relationships"]
+        );
+        assert_eq!(
+            schema["related_tables"]["products"]["columns"]["product_code"]["stype"], "ID",
+            "{provider}"
+        );
+        let sales = &payload["predict"]["related_tables"]["sales"];
+        let at = sales["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|c| c == "product_code")
+            .unwrap();
+        let mut codes: Vec<i64> = sales["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row[at]["number"].as_str().unwrap().parse().unwrap())
+            .collect();
+        codes.sort_unstable();
+        assert_eq!(codes, [101, 101, 102], "{provider}");
+    }
+}
