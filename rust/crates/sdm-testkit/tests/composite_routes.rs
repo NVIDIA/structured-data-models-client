@@ -14,6 +14,10 @@ use sdm_testkit::case::{self, Case};
 use sdm_testkit::host::{self, Observed};
 use serde_json::{Value, json};
 
+#[path = "support/context_examples.rs"]
+mod context_examples;
+use context_examples::context_examples;
+
 fn repository() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..")
 }
@@ -123,31 +127,11 @@ fn routed(query: &str, sales_dated: bool) -> Case {
 /// Each context example of a run's payload, as `(store, anchor, label)`.
 fn context_labels(observed: &Observed) -> Vec<(i64, String, f64)> {
     let materialized = observed.materialized.as_ref().expect("materialized");
-    let examples = &materialized["payload"]["context"]["instance_table"];
-    let at = |name: &str| {
-        examples["columns"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .position(|c| c == name)
-            .unwrap()
-    };
-    let number = |cell: &Value| cell["number"].as_str().unwrap().parse::<f64>().unwrap();
-    let (entity, anchor, target) = (
-        at("__kumo_entity_ref_0"),
-        at("__kumo_anchor_time"),
-        at("TARGET"),
-    );
-    examples["rows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| {
-            (
-                number(&row[entity]) as i64,
-                row[anchor].as_str().unwrap().to_owned(),
-                number(&row[target]),
-            )
+    context_examples(materialized)
+        .into_iter()
+        .map(|(store, anchor, label)| {
+            let store = store["number"].as_str().unwrap().parse::<f64>().unwrap();
+            (store as i64, anchor, label)
         })
         .collect()
 }

@@ -5,7 +5,8 @@
 //! The report of the rows each link a route follows leaves unlinked: the
 //! same counts on frames, DuckDB's SQL, SQLite and the minimal non-SQL
 //! provider (`sdm_testkit::memory`), for the same rows; a link to a key of
-//! one date counted as well; and each link counted once a run.
+//! one date counted as well; each link counted once a run; and a link to a
+//! table the run holds in memory read whole, the run answering.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -21,6 +22,10 @@ use sdm_host::{ArrowData, Attachment, Attachments, HostRun, default_root, encode
 use sdm_testkit::case::{self, Case};
 use sdm_testkit::{bases, host, layer};
 use serde_json::{Value, json};
+
+#[path = "support/context_examples.rs"]
+mod context_examples;
+use context_examples::context_examples;
 
 fn repository() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..")
@@ -470,4 +475,241 @@ fn a_forecast_counts_a_link_s_rows_once() {
         .filter(|fetch| fetch["request"]["request"] == "count_rows")
         .count();
     assert_eq!(counts, 3, "{:?}", observed.answer);
+}
+
+/// Customers, as `(cid, city, segment, score)`, each joined on
+/// 2023-06-01: Paris and Lyon each have one retail customer, who alone
+/// scores 1; Nice has none.
+const CUSTOMERS: [(i64, &str, &str, f64); 5] = [
+    (1, "Paris", "retail", 1.0),
+    (2, "Paris", "corporate", 0.0),
+    (3, "Lyon", "retail", 1.0),
+    (4, "Lyon", "corporate", 0.0),
+    (5, "Nice", "corporate", 0.0),
+];
+
+/// Transactions, as `(tid, cid, amount, status, day)`, days counted from
+/// the anchor, 2024-03-01, none on a window's edge: transaction 10 names
+/// no customer, 11 none at all.
+const TRANSACTIONS: [(i64, Option<i64>, f64, &str, i64); 12] = [
+    (1, Some(1), 1.0, "paid", -100),
+    (2, Some(2), 2.0, "paid", -95),
+    (3, Some(3), 4.0, "open", -80),
+    (4, Some(1), 8.0, "paid", -70),
+    (5, Some(4), 16.0, "open", -50),
+    (6, Some(3), 32.0, "paid", -45),
+    (7, Some(1), 64.0, "open", -20),
+    (8, Some(2), 128.0, "paid", -15),
+    (9, Some(5), 256.0, "paid", -10),
+    (10, Some(99), 512.0, "paid", -40),
+    (11, None, 1024.0, "paid", -25),
+    (12, Some(3), 2048.0, "paid", 5),
+];
+
+/// Each city's retail customers' spending in the 30 days after an anchor.
+const RETAIL: &str = "PREDICT SUM(transactions.amount, 0, 30, days) FOR EACH customers.city \
+                      WHERE customers.segment=\"retail\"";
+
+/// The same customers, chosen also by their score, a float, which no
+/// source filters exactly as the labels do.
+const SCORED: &str = "PREDICT SUM(transactions.amount, 0, 30, days) FOR EACH customers.city \
+                      WHERE customers.segment=\"retail\" AND customers.score > 0.5";
+
+/// The statuses of each city's retail customers' transactions, ranked.
+const RANKED: &str = "PREDICT LIST_DISTINCT(transactions.status, 0, 30, days) RANK TOP 1 FOR \
+                      EACH customers.city WHERE customers.segment=\"retail\"";
+
+/// [`RETAIL`]'s label for each city at each context anchor's day, worked
+/// out by hand from [`TRANSACTIONS`] for the retail customers, 1 in Paris
+/// and 3 in Lyon: transactions 3 and 4 at 2023-12-02; 6 at 2024-01-01,
+/// Lyon's corporate 5 left out; 7 at 2024-01-31, Paris's corporate 8 left
+/// out.
+fn retail_labels() -> Vec<(String, String, f64)> {
+    [
+        ("Lyon", "2023-12-02", 4.0),
+        ("Lyon", "2024-01-01", 32.0),
+        ("Lyon", "2024-01-31", 0.0),
+        ("Paris", "2023-12-02", 8.0),
+        ("Paris", "2024-01-01", 0.0),
+        ("Paris", "2024-01-31", 64.0),
+    ]
+    .iter()
+    .map(|(city, day, label)| ((*city).to_owned(), (*day).to_owned(), *label))
+    .collect()
+}
+
+/// `base.binary`, its tables replaced by [`CUSTOMERS`] and
+/// [`TRANSACTIONS`], customers joined at a time of type `clock`, asked
+/// `query` for Paris.
+fn members(query: &str, clock: &str) -> Case {
+    let path = repository().join("contract/cases/s1/base.binary.json");
+    let mut given = case::load(&[path]).unwrap().remove(0).case;
+    let day = |at: i64| format!("TIMESTAMP '2024-03-01' + INTERVAL ({at}) DAY");
+    let customers: Vec<String> = CUSTOMERS
+        .iter()
+        .map(|(cid, city, segment, score)| {
+            format!("({cid}, '{city}', '{segment}', {score:?}, TIMESTAMP '2023-06-01')")
+        })
+        .collect();
+    let transactions: Vec<String> = TRANSACTIONS
+        .iter()
+        .map(|(tid, cid, amount, status, at)| {
+            let cid = cid.map_or("NULL".to_owned(), |c| c.to_string());
+            format!("({tid}, {cid}, {amount:?}, '{status}', {})", day(*at))
+        })
+        .collect();
+    let customers_table = format!(
+        "CREATE TABLE customers (cid BIGINT, city VARCHAR, segment VARCHAR, score DOUBLE, \
+         joined {clock})"
+    );
+    let transactions_table = "CREATE TABLE transactions (tid BIGINT, cid BIGINT, amount DOUBLE, \
+                              status VARCHAR, paid TIMESTAMP)";
+    given.input.setup = Some(vec![
+        "DROP TABLE orders".into(),
+        "DROP TABLE users".into(),
+        customers_table,
+        format!("INSERT INTO customers VALUES {}", customers.join(", ")),
+        transactions_table.into(),
+        format!(
+            "INSERT INTO transactions VALUES {}",
+            transactions.join(", ")
+        ),
+    ]);
+    given.input.pql = query.into();
+    let core = given.core.as_mut().unwrap();
+    core.describe_source.as_mut().unwrap().source = json!({
+        "tables": [],
+        "primary_keys": {"customers": {"value": ["cid"]}, "transactions": {"value": ["tid"]}},
+        "time_columns": {
+            "customers": {"value": "joined"},
+            "transactions": {"value": "paid"}
+        },
+        "relationships": [[
+            {"table": "transactions", "column": "cid"},
+            {"table": "customers", "column": "cid"}
+        ]]
+    });
+    core.materialize.as_mut().unwrap().indices = vec![json!({"t": "utf8", "v": "Paris"})];
+    given
+}
+
+/// Each context example of a run's payload, as `(city, anchor's day,
+/// label)`, in order.
+fn city_labels(observed: &host::Observed) -> Vec<(String, String, f64)> {
+    let materialized = observed.materialized.as_ref().expect("materialized");
+    let mut labels: Vec<(String, String, f64)> = context_examples(materialized)
+        .into_iter()
+        .map(|(city, anchor, label)| {
+            (
+                city.as_str().unwrap().to_owned(),
+                anchor[..10].to_owned(),
+                label,
+            )
+        })
+        .collect();
+    labels.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    labels
+}
+
+/// The one report the runs over [`TRANSACTIONS`] give: transaction 11
+/// names no customer, 10 one no row holds.
+fn one_empty_one_unmatched() -> [[Value; 4]; 1] {
+    [[
+        json!("transactions.cid"),
+        json!("customers.cid"),
+        json!("1"),
+        json!("1"),
+    ]]
+}
+
+/// A run that holds a member filter's table, customers, in memory answers
+/// on DuckDB, a source that counts a link's rows itself: the link to
+/// customers is counted by its columns read whole, and each city's label
+/// sums only its retail customers' transactions.
+///
+/// Assumptions:
+/// - customers.joined is a bare TIMESTAMP, which DuckDB's grouped values do
+///   not compare, so the run builds the table of values from its own reads
+///   and holds customers, `city` null where a customer is not retail.
+/// - The labels are worked out by hand ([`retail_labels`]).
+#[test]
+fn a_link_to_a_table_the_run_holds_is_counted_and_the_run_answers() {
+    let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
+    let observed = host::run(&members(RETAIL, "TIMESTAMP"), &bases).unwrap();
+    assert_eq!(
+        observed.answer.outcome().0,
+        "success",
+        "{:?}",
+        observed.answer
+    );
+    assert_eq!(
+        reported(&observed.warnings),
+        one_empty_one_unmatched(),
+        "{:?}",
+        observed.warnings
+    );
+    assert_eq!(city_labels(&observed), retail_labels());
+}
+
+/// A member filter that no source writes exactly, here through a float in
+/// a condition of two parts, has the run hold its table where DuckDB would
+/// build the values itself: the run answers with the same report and the
+/// same labels.
+///
+/// Assumptions:
+/// - customers.joined is a TIMESTAMP_NS, which DuckDB's grouped values
+///   compare, so only the filter's float part has the run hold customers.
+/// - Only the retail customers score above 0.5, so the labels are
+///   [`retail_labels`].
+#[test]
+fn a_member_filter_no_source_writes_holds_its_table_and_the_run_answers() {
+    let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
+    let observed = host::run(&members(SCORED, "TIMESTAMP_NS"), &bases).unwrap();
+    assert_eq!(
+        observed.answer.outcome().0,
+        "success",
+        "{:?}",
+        observed.answer
+    );
+    assert_eq!(
+        reported(&observed.warnings),
+        one_empty_one_unmatched(),
+        "{:?}",
+        observed.warnings
+    );
+    assert_eq!(city_labels(&observed), retail_labels());
+}
+
+/// A ranking over the values a member filter keeps asks one question per
+/// candidate in one run: the run answers, and the link to the held
+/// customers is reported once.
+///
+/// Assumptions:
+/// - customers.joined is a bare TIMESTAMP, so the run holds customers
+///   from the first question on.
+/// - The candidates are the statuses "paid" and "open".
+/// - The scripted endpoint says how sure each answer is, as it does for
+///   the ranking cases.
+#[test]
+fn a_ranking_over_values_a_member_filter_keeps_counts_the_link_once_and_answers() {
+    let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
+    let mut given = members(RANKED, "TIMESTAMP");
+    given.input.materialize.candidates = Some(vec![
+        case::Index::Text("paid".into()),
+        case::Index::Text("open".into()),
+    ]);
+    given.input.probabilities = Some(true);
+    let observed = host::run(&given, &bases).unwrap();
+    assert_eq!(
+        observed.answer.outcome().0,
+        "success",
+        "{:?}",
+        observed.answer
+    );
+    assert_eq!(
+        reported(&observed.warnings),
+        one_empty_one_unmatched(),
+        "{:?}",
+        observed.warnings
+    );
 }
