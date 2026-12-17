@@ -109,9 +109,14 @@ pub fn whole_numbers(dtype: Dtype) -> bool {
 }
 
 /// The derivation of `table`'s time, where the run derives it: its time
-/// column a path, a column of whole numbers, or its key.
+/// column a path, a column of whole numbers, or its key; none for a time
+/// the run derived already.
 pub fn derived(description: &SourceDescription, table: &DescribedTable) -> Option<Derived> {
     let time = table.time_column.as_ref()?;
+    // A derived copy keeps its column's format: read it as it stands.
+    if names::derived_time_written(time).is_some() {
+        return None;
+    }
     let derive = |steps: Vec<Step>, read: String| Derived {
         table: table.name.clone(),
         column: names::derived_time(time),

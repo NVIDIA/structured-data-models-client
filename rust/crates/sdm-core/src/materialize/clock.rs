@@ -34,7 +34,11 @@ pub(crate) fn timed(
     facts: &HostFacts,
     zones: &dyn Zones,
 ) -> Result<Option<SourceDescription>, CoreError> {
-    let schema = sdm_schema::graph::from_description(description)?;
+    // Resolved as the run resolves the query, each key and link of several
+    // columns folded; a frame graph's description is folded already.
+    let folded = sdm_schema::fold::operational(description);
+    let mut schema = sdm_schema::graph::from_description(&folded.description)?;
+    schema.folds = folded.folds;
     let profile = Profile::resolve(&ProfileSpec {
         name: ProfileName::Relational,
         model: None,

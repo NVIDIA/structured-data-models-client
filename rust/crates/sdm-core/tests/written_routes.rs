@@ -1809,6 +1809,62 @@ impl SalesDates {
     }
 }
 
+/// The dates of [`SalesDates`] held as text written `%d|%m|%Y`, the
+/// format configured on the column, which stays `Dates`' time.
+fn formatted_sales_dates() -> Attachment {
+    let mut tables = SalesDates::tables();
+    let texts = [
+        "03|03|2024",
+        "06|03|2024",
+        "21|03|2024",
+        "10|04|2024",
+        "25|02|2024",
+        "26|03|2024",
+    ];
+    for (name, data) in tables.iter_mut() {
+        if *name == "Dates" {
+            *data = arrow(vec![
+                (
+                    "DateKey",
+                    Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5, 6])) as ArrayRef,
+                ),
+                (
+                    "Date",
+                    Arc::new(StringArray::from(texts.to_vec())) as ArrayRef,
+                ),
+            ]);
+        }
+    }
+    let mut schema = described(tables.clone());
+    for table in schema["tables"].as_array_mut().unwrap() {
+        let (key, time) = match table["name"].as_str().unwrap() {
+            "Customers" => ("CustomerKey", None),
+            "Products" => ("ProductKey", None),
+            "Dates" => ("DateKey", Some("Date")),
+            _ => ("SalesKey", None),
+        };
+        table["primary_key"] = serde_json::json!([key]);
+        table["time_column"] = time.map_or(Value::Null, Value::from);
+        let dates = table["name"] == "Dates";
+        for column in table["columns"].as_array_mut().unwrap() {
+            if dates && column["name"] == "Date" {
+                column["timestamp_format"] = Value::from("%d|%m|%Y");
+                column["stype"] = Value::from("timestamp");
+            }
+        }
+    }
+    let link = |column: &str, parent: &str, key: &str| serde_json::json!([{"table": "Sales", "column": column}, {"table": parent, "column": key}]);
+    schema["links"] = serde_json::json!([
+        link("CustomerKey", "Customers", "CustomerKey"),
+        link("ProductKey", "Products", "ProductKey"),
+        link("OrderDateKey", "Dates", "DateKey"),
+    ]);
+    if let Some(inference) = schema.get_mut("inference") {
+        inference["links"] = serde_json::json!([]);
+    }
+    prepared(tables, &schema)
+}
+
 /// A window dated by a route table above the route's turn counts the
 /// turn's rows, each dated by the one order it reaches: each customer's
 /// products, each counted once.
@@ -2273,4 +2329,38 @@ fn a_repeated_unique_value_stops_the_run() {
             Some(&sdm_contract::Detail::Scalar(Scalar::UInt64(1)))
         )
     );
+}
+
+/// `ON` names a date held as text in a configured format, with its path
+/// written or not: each sale counts by that date, and a filter reads it as
+/// a date. The run reads the date on a parsed copy, which a timed frame
+/// graph derives once.
+///
+/// Assumptions:
+/// - `Dates.Date` is text written `%d|%m|%Y`, its format configured, and
+///   `Dates`' time; sales have no time.
+/// - Hand count, the 30 days after the anchor (2024-03-01): customer 1's
+///   sales 1 (03-03), 2 (03-06) and 3 (03-21), so 3; customer 2's fall on
+///   04-10 and 02-25, so 0; customer 3's sales 6 (03-26) and 7 (03-03), so
+///   2. Of those dated after 03-04: 2, 0 and 1.
+#[test]
+fn an_on_path_to_a_formatted_date_counts_by_it() {
+    for on in [
+        "Sales.OrderDateKey -> Dates.DateKey -> Dates.Date",
+        "Dates.Date",
+    ] {
+        for (filter, expected) in [
+            ("", [(1, 3.0), (2, 0.0), (3, 2.0)]),
+            (
+                " WHERE Dates.Date > 2024-03-04",
+                [(1, 2.0), (2, 0.0), (3, 1.0)],
+            ),
+        ] {
+            let query = format!(
+                "PREDICT COUNT(Sales.*{filter}, 0, 30, days ON {on}) FOR EACH \
+                 Customers.CustomerKey"
+            );
+            assert_eq!(labels(formatted_sales_dates(), &query), expected, "{query}");
+        }
+    }
 }
