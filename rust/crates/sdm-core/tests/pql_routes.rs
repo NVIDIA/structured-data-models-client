@@ -433,6 +433,7 @@ fn snapshots(dtype: Dtype, timed: bool) -> SchemaGraph {
                 &[
                     ("snapshot", dtype, Stype::Timestamp),
                     ("account_id", Dtype::Int, Stype::Id),
+                    ("balance", Dtype::Int, Stype::Numerical),
                 ],
             ),
             table(
@@ -632,4 +633,83 @@ fn steps_and_candidates_write_a_path_through_a_timestamp_key_as_written() {
              events.* WHERE events.kind='x', 0, 30, days) > 0 FOR EACH accounts.account_id"
         )
     );
+}
+
+/// A refusal of a hop that is no link names the columns as the query wrote
+/// them, never the hidden column a timestamp key is read on.
+///
+/// Assumptions:
+/// - `balances.snapshot` is read on its hidden column before the hops are
+///   checked; no link joins it and `events.event_id`.
+#[test]
+fn a_refusal_after_a_timestamp_key_names_its_column_as_written() {
+    let validation = resolved(
+        "PREDICT COUNT(balances.account_id -> balances.snapshot -> events.event_id -> \
+         events.*, 0, 30, days) FOR EACH accounts.account_id",
+        &snapshots(Dtype::Time, false),
+    );
+    let [diagnostic] = validation.diagnostics.as_slice() else {
+        panic!("{:?}", validation.diagnostics);
+    };
+    assert_eq!(diagnostic.code, "PQL_JOIN_PATH_NOT_A_LINK");
+    assert!(
+        diagnostic
+            .message
+            .contains("No link of the schema joins balances.snapshot and events.event_id."),
+        "{}",
+        diagnostic.message
+    );
+}
+
+/// Every text written back for a timestamp key's own entity names it as
+/// the query wrote it: the query's text, a forecast's steps and a
+/// ranking's candidate questions.
+///
+/// Assumptions:
+/// - The entity is read on the key's hidden column ([`join`] shows it).
+/// - Events are dated by `at`, the window's clock.
+#[test]
+fn texts_written_back_for_a_timestamp_key_entity_name_its_column() {
+    let schema = snapshots(Dtype::Time, true);
+    let query = "PREDICT COUNT(events.*, 0, 30, days) FOR EACH balances.snapshot";
+    assert_eq!(resolved(query, &schema).text.as_deref(), Some(query));
+    let forecast = resolved(
+        &query.replace(") FOR EACH", ") FORECAST 2 TIMEFRAMES FOR EACH"),
+        &schema,
+    );
+    assert_eq!(forecast.steps.expect("a forecast").step(1), query);
+    let ranking = resolved(
+        "PREDICT LIST_DISTINCT(events.kind, 0, 30, days) RANK TOP 2 FOR EACH balances.snapshot",
+        &schema,
+    );
+    let ranked = ranking.ranking.and_then(|r| r.ranked).expect("a ranking");
+    assert_eq!(
+        ranked.question("'x'", str::to_owned).as_deref(),
+        Some(
+            "PREDICT COUNT(events.* WHERE events.kind='x', 0, 30, days) > 0 FOR EACH \
+             balances.snapshot"
+        )
+    );
+}
+
+/// The facts a host is given name a timestamp key's entity column as the
+/// query wrote it, since the host reads its own rows by it.
+///
+/// Assumptions:
+/// - The target is a column of the entity's own table, so the facts name
+///   both columns.
+#[test]
+fn query_facts_name_a_timestamp_key_entity_as_written() {
+    let schema = snapshots(Dtype::Time, false);
+    let validation = resolved(
+        "PREDICT balances.balance FOR EACH balances.snapshot",
+        &schema,
+    );
+    let facts = validation
+        .to_result(&schema)
+        .query
+        .expect("the query is accepted");
+    let columns = facts.columns.expect("both columns are named");
+    assert_eq!(columns.entity, at("balances", "snapshot"));
+    assert_eq!(columns.target, at("balances", "balance"));
 }

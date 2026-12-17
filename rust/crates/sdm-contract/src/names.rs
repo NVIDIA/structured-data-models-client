@@ -79,18 +79,21 @@ fn unhex(hex: &str) -> Option<String> {
 
 /// The columns a folded name was made of, where it was made of their
 /// names ([`folded_key`]); none for a digest or any other name.
-fn folded_columns(name: &str) -> Option<Vec<String>> {
+fn folded_parts(name: &str) -> Option<Vec<String>> {
     let rest = name.strip_prefix(FOLDED_PREFIX)?;
-    let parts: Option<Vec<String>> = rest
-        .split('_')
+    rest.split('_')
         .map(|part| {
             if part.is_empty() || part.len() % 2 != 0 {
                 return None;
             }
             unhex(part)
         })
-        .collect();
-    parts.filter(|p| p.len() > 1)
+        .collect()
+}
+
+/// [`folded_parts`] of a key of several columns.
+fn folded_columns(name: &str) -> Option<Vec<String>> {
+    folded_parts(name).filter(|p| p.len() > 1)
 }
 
 /// The prefix of a table of values' name.
@@ -312,8 +315,8 @@ pub fn columns_text<S: AsRef<str>>(columns: &[S]) -> String {
 /// and its key column (`<table of values>.<column>`) as the column it
 /// holds the values of; then each folded key as its columns, `(a, b)`
 /// (`composite-keys.md`, point 10), so a table of values over a folded
-/// key reads `t.(a, b)`. A folded key named by its digest is shown as it
-/// is.
+/// key reads `t.(a, b)`, and a key of one column as that column
+/// (`date-keys.md`). A folded key named by its digest is shown as it is.
 pub fn shown(text: &str) -> String {
     folded_keys_shown(&value_tables_shown(&derived_times_shown(text)))
 }
@@ -382,9 +385,13 @@ fn folded_keys_shown(text: &str) -> String {
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .map_or(after.len(), |e| e + FOLDED_PREFIX.len());
         let name = after[..end].trim_end_matches('_');
-        match folded_columns(name) {
+        match folded_parts(name) {
             Some(columns) => {
-                out.push_str(&columns_text(&columns));
+                // A key folded alone reads as its column (`date-keys.md`).
+                match columns.as_slice() {
+                    [column] => out.push_str(column),
+                    _ => out.push_str(&columns_text(&columns)),
+                }
                 rest = &after[name.len()..];
             }
             None => {
@@ -491,6 +498,22 @@ mod tests {
         );
         let digest = folded_key(&["a".repeat(60), "b".repeat(60)]);
         assert_eq!(shown(&digest), digest);
+    }
+
+    /// A message shows a key of one column, folded alone as a date key is,
+    /// as that column.
+    ///
+    /// Assumptions:
+    /// - The folded name is made of the column's own name, not a digest.
+    #[test]
+    fn a_message_shows_a_folded_key_of_one_column_as_that_column() {
+        let name = folded_key(&["snapshot".into()]);
+        assert_eq!(
+            shown(&format!(
+                "No link of the schema joins balances.{name} and events.event_id."
+            )),
+            "No link of the schema joins balances.snapshot and events.event_id."
+        );
     }
 
     #[test]

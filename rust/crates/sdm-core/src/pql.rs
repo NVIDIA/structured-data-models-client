@@ -129,8 +129,14 @@ impl Validation {
                         .table(&target.table)
                         .and_then(|table| table.column(&target.column))
                         .map(|column| {
+                            // A host reads its own rows by the entity column as written.
+                            let written =
+                                WrittenPaths(schema).written(&entity.table, &entity.column);
                             Box::new(QueryColumns {
-                                entity: entity.clone(),
+                                entity: ColumnRef {
+                                    table: entity.table.clone(),
+                                    column: written.unwrap_or_else(|| entity.column.clone()),
+                                },
                                 target: target.clone(),
                                 target_stype: column.stype,
                             })
@@ -447,9 +453,12 @@ fn resolve_here(
             return Ok(Validation::refused(diagnostics(&response), warnings));
         }
     };
-    // The hops keep the hidden columns; every text written back shows the path as written.
-    paths.give_back(&validated.query);
     let query = checked_query(&validated).map_err(halted)?;
+    // The checked query keeps the hidden columns; every text written back
+    // shows the query as written.
+    for written in std::iter::once(&validated.query).chain(validated.asked.as_deref()) {
+        paths.give_back(written);
+    }
     let mut found = diagnostics(&validated.validation_response);
     // Each condition of the entity filter on a column many rows hold for
     // one entity, read as a count of them (owner decision D5).
@@ -958,8 +967,9 @@ fn entity_on_folded_key(schema: &SchemaGraph, node: &NodeRef) {
     }
 }
 
-/// The columns a query's paths write, over a schema whose keys of one date
-/// or timestamp column are folded into hidden columns (`date-keys.md`).
+/// The columns a query writes in its paths and as its entity, over a schema
+/// whose keys of one date or timestamp column are folded into hidden
+/// columns (`date-keys.md`).
 struct WrittenPaths<'a>(&'a SchemaGraph);
 
 impl WrittenPaths<'_> {
@@ -974,13 +984,18 @@ impl WrittenPaths<'_> {
         });
     }
 
-    /// Gives each path column read on a hidden column its written name back.
+    /// Gives each column read on a hidden column its written name back: the
+    /// entity's ([`entity_on_folded_key`]) and each path's.
     fn give_back(&self, query: &parser::ParsedQuery) {
-        Self::each_column(query, |column| {
+        let give_back = |column: &mut parser::schema::ColumnKey| {
             if let Some(written) = self.written(&column.table_name, &column.col_name) {
                 column.col_name = written;
             }
-        });
+        };
+        Self::each_column(query, give_back);
+        if let Kind::Column { name, .. } = &mut query.entity_column_obj().borrow_mut().kind {
+            give_back(name);
+        }
     }
 
     /// `side` as a query writes it: a hidden column of one part as that part.
