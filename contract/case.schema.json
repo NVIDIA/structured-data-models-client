@@ -229,6 +229,7 @@
         "tables": {"type": ["array", "object"]},
         "primary_keys": {"type": "object"},
         "time_columns": {"type": "object"},
+        "unique_columns": {"type": "object"},
         "relationships": {
           "description": "Each a Relationship(source_table, source_column, target_table, target_column) passed in.",
           "type": "array",
