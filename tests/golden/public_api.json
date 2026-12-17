@@ -138,6 +138,7 @@
       "NimRequestError",
       "PostgresSource",
       "PredictionResult",
+      "PredictionWindow",
       "PredictiveQuery",
       "RelationalTask",
       "Relationship",
@@ -479,6 +480,13 @@
         },
         "signature": "(*, model: 'str', request_id: 'str', items: 'Sequence[PredictionItem]', metadata: 'dict[str, Any] | None' = None, explanation: 'dict[str, Any] | None' = None, explanations: 'Explanations | Mapping[Any, dict[str, Any]] | None' = None, outputs: 'Sequence[str]' = (), unscored_candidates: 'Sequence[Any]' = ()) -> 'None'"
       },
+      "PredictionWindow": {
+        "bases": [],
+        "kind": "class",
+        "public_attributes": [],
+        "public_methods": {},
+        "signature": "(anchor_time: 'pd.Timestamp', start_exclusive: 'pd.Timestamp | None', end_inclusive: 'pd.Timestamp | None', inferred_from: str | None) -> None"
+      },
       "PredictiveQuery": {
         "bases": [],
         "kind": "class",
@@ -533,6 +541,7 @@
           "payloads",
           "predict",
           "predict_rows",
+          "prediction_windows",
           "query",
           "sanitization_report",
           "target_moves_with_time"

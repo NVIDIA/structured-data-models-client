@@ -1396,6 +1396,15 @@ pub fn template(sentence: Sentence) -> Template {
         S::ContextBeforeDataUntimed => said(
             r#"Context anchor timestamp is too early or aggregation time range is too large: the context reaches back further than a time can be held."#,
         ),
+        S::PredictionInPast => said(
+            "The latest time in {source} is {anchor!t} UTC. The entire forecast is in the past, ending at {end!t} UTC. Check the data or set anchor_time explicitly.",
+        ),
+        S::PredictionInFuture => said(
+            "The latest time in {source} sets the prediction date to {anchor!t} UTC, which is in the future. Check the data or set anchor_time explicitly.",
+        ),
+        S::ExplicitPredictionInFuture => {
+            said("The supplied prediction date {anchor!t} UTC is in the future. Check anchor_time.")
+        }
         S::AnchorAfterData => said(
             r#"Anchor timestamp '{anchor!t}' is after the latest timestamp '{latest!t}' in the data. Please make sure this is intended."#,
         ),

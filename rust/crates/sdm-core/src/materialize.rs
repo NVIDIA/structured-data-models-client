@@ -103,7 +103,7 @@ use sdm_contract::ops::{
     ProfileName, ProfileSpec, QueryFacts, RequestBatch, RequestState, SamplerMemo, Seed,
     SourceDescription,
 };
-use sdm_contract::ops::{ContextReport, ContextStop};
+use sdm_contract::ops::{ContextReport, ContextStop, PredictionWindow};
 use sdm_contract::ops::{Dtype, Stype};
 use sdm_contract::plan::{JoinPath, PathKey, Plan, Use};
 use sdm_contract::pql::{
@@ -2481,6 +2481,19 @@ pub(crate) fn key_set(asker: &Asker, seeds: RecordBatch) -> Result<KeySet, CoreE
 struct Bounds {
     min: i64,
     max: i64,
+    latest: Option<usize>,
+}
+
+impl Bounds {
+    fn include(&mut self, index: usize, min: Option<i64>, max: Option<i64>) {
+        self.min = self.min.min(min.unwrap_or(TIME_MAX));
+        if let Some(value) = max
+            && (value > self.max || self.latest.is_none())
+        {
+            self.max = value;
+            self.latest = Some(index);
+        }
+    }
 }
 
 /// What the run has read of its source, which it leaves the host
@@ -2521,15 +2534,15 @@ async fn time_bounds(
     times: &Times,
     tables: &[&Table],
 ) -> Result<Bounds, CoreError> {
+    let mut bounds = Bounds {
+        min: TIME_MAX,
+        max: TIME_MIN,
+        latest: None,
+    };
     if let Some(frames) = &times.frames {
-        let mut bounds = Bounds {
-            min: TIME_MAX,
-            max: TIME_MIN,
-        };
-        for table in tables {
+        for (index, table) in tables.iter().enumerate() {
             let (min, max) = frames.time_bounds(&table.name)?;
-            bounds.min = bounds.min.min(min.unwrap_or(TIME_MAX));
-            bounds.max = bounds.max.max(max.unwrap_or(TIME_MIN));
+            bounds.include(index, min, max);
         }
         return Ok(bounds);
     }
@@ -2560,11 +2573,7 @@ async fn time_bounds(
         }
         memo.keep();
     }
-    let mut bounds = Bounds {
-        min: TIME_MAX,
-        max: TIME_MIN,
-    };
-    for table in tables {
+    for (index, table) in tables.iter().enumerate() {
         let column = table.time_column.as_deref();
         let Some(kept) = memo
             .memo
@@ -2574,8 +2583,7 @@ async fn time_bounds(
         else {
             return Err(internal("a table's time bounds were not kept"));
         };
-        bounds.min = bounds.min.min(kept.min.unwrap_or(TIME_MAX));
-        bounds.max = bounds.max.max(kept.max.unwrap_or(TIME_MIN));
+        bounds.include(index, kept.min, kept.max);
     }
     Ok(bounds)
 }
@@ -3756,7 +3764,55 @@ fn typed_indices(
     Ok(typed)
 }
 
-pub(crate) async fn run(asker: Asker, mut inputs: Inputs) -> Result<OperationResult, CoreError> {
+/// Judge a forecast as a whole. Earlier steps may already have elapsed.
+pub(crate) fn warn_prediction(asker: &Asker, now: &Scalar, reports: &[ContextReport]) {
+    let Scalar::Timestamp { unit, value, .. } = now else {
+        return;
+    };
+    let now = i128::from(*value) * if *unit == Unit::Us { 1000 } else { 1 };
+    let Some(window) = reports.last().and_then(|r| r.prediction_window.as_deref()) else {
+        return;
+    };
+    let future = i128::from(window.anchor_ns) > now;
+    let mut warning = match window.inferred_from.as_deref() {
+        Some(source) if future => CoreWarning::new(
+            Sentence::PredictionInFuture,
+            "the inferred prediction date is in the future",
+        )
+        .with_field("source", Detail::text(source)),
+        Some(source)
+            if window
+                .end_inclusive_ns
+                .is_some_and(|end| i128::from(end) < now) =>
+        {
+            CoreWarning::new(
+                Sentence::PredictionInPast,
+                "the inferred forecast is entirely in the past",
+            )
+            .with_field("source", Detail::text(source))
+        }
+        None if future => CoreWarning::new(
+            Sentence::ExplicitPredictionInFuture,
+            "the supplied prediction date is in the future",
+        ),
+        _ => return,
+    };
+    if !future && let Some(end) = window.end_inclusive_ns {
+        warning = warning.with_field("end", coverage::at_detail(end));
+    }
+    asker.warn(warning.with_field("anchor", coverage::at_detail(window.anchor_ns)));
+}
+
+pub(crate) async fn run(asker: Asker, inputs: Inputs) -> Result<OperationResult, CoreError> {
+    let now = inputs.facts.now.clone();
+    let result = gather(asker.clone(), inputs).await?;
+    if let OperationResult::Materialize(request) = &result {
+        warn_prediction(&asker, &now, &request.context);
+    }
+    Ok(result)
+}
+
+async fn gather(asker: Asker, mut inputs: Inputs) -> Result<OperationResult, CoreError> {
     if let Some(scoring) = &inputs.candidate_prediction {
         crate::ranking::check_prediction(scoring, &inputs)?;
         inputs.query.text = crate::pql::candidate_query(
@@ -4791,7 +4847,8 @@ pub(crate) async fn one(
     // context anchored the same way; no time bounds are read or checked
     // for it (`_get_task_table`). Otherwise the anchor and the context's
     // anchor, checked against the data's times.
-    let (anchor, context_anchor, earliest) = if anchor_entity {
+    let inferred = anchor_time.is_none();
+    let (anchor, context_anchor, bounds) = if anchor_entity {
         if span.is_some() {
             return Err(invalid(
                 Sentence::AnchorEntityNotStatic,
@@ -4826,6 +4883,26 @@ pub(crate) async fn one(
         )
         .await?
     };
+    let earliest = bounds.as_ref().map(|b| b.min);
+    let prediction_window = span.map(|(start, end)| {
+        let inferred_from = if inferred {
+            bounds.as_ref().and_then(|b| b.latest).map(|index| {
+                let table = bounded[index];
+                let clock = table.time_column.as_deref().unwrap_or_default();
+                let column = names::derived_time_written(clock);
+                format!("{}.{}", table.name, column.as_deref().unwrap_or(clock))
+            })
+        } else {
+            None
+        };
+        // Diagnostics must never reject a valid request near a timestamp limit.
+        Box::new(PredictionWindow {
+            anchor_ns: anchor,
+            start_exclusive_ns: start.add_to(anchor, "anchor_time").ok(),
+            end_inclusive_ns: end.add_to(anchor, "anchor_time").ok(),
+            inferred_from,
+        })
+    });
     let schedule = span
         .map(|span| {
             coverage::Schedule::new(
@@ -5460,6 +5537,7 @@ pub(crate) async fn one(
             Ok(larger) => draw_size = larger,
             Err(stopped) => {
                 let report = ContextReport {
+                    prediction_window,
                     draws,
                     rows_drawn: drawn_rows,
                     candidates: examples.index.len() as u64,
@@ -6258,8 +6336,8 @@ fn shared_anchor() -> CoreError {
 /// the anchor given, or the latest time of those tables; the context's
 /// anchor given (`context_anchor_time`), or the window's end
 /// (`end`, a temporal query's) before the anchor, by the calendar for
-/// months, a static query's being the anchor itself. Also the earliest
-/// time of those tables, where it was read. Confirmed recording coverage
+/// months, a static query's being the anchor itself. Also the observed
+/// bounds of those tables, where read. Confirmed recording coverage
 /// replaces observed event bounds when checking context completeness.
 #[allow(
     clippy::too_many_arguments,
@@ -6274,7 +6352,7 @@ async fn anchors_checked(
     anchor_time: Option<Scalar>,
     context_given: &AskedAnchor,
     confirmed_coverage: bool,
-) -> Result<(i64, i64, Option<i64>), CoreError> {
+) -> Result<(i64, i64, Option<Bounds>), CoreError> {
     let mut bounds: Option<Bounds> = None;
     let anchor = match anchor_time {
         None if bounded.is_empty() => TIME_MIN,
@@ -6418,7 +6496,7 @@ async fn anchors_checked(
             );
         }
     }
-    Ok((anchor, context_anchor, bounds.map(|b| b.min)))
+    Ok((anchor, context_anchor, bounds))
 }
 
 /// The feature columns of `graph` typed text that `excluded` does not

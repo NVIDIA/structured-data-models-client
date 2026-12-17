@@ -16,13 +16,14 @@ import datetime
 import json
 import math
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from sdm_client._rust import codec, errors, host_providers, results
 from sdm_client._rust.results import CoreQuery, CoreRequest, QueryFacts
 from sdm_client._rust.run import run
 from sdm_client._rust.spec import held_schema
-from sdm_client.context_report import ContextReport
+from sdm_client.context_report import ContextReport, PredictionWindow
 from sdm_client.errors import StructuredDataError
 
 if TYPE_CHECKING:
@@ -332,6 +333,16 @@ def _missing(value: Any) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class MaterializedQuery:
+    payloads: tuple[dict[str, Any], ...]
+    facts: QueryFacts
+    state: CoreRequest
+    context: ContextReport
+    prediction_windows: tuple[PredictionWindow, ...]
+    selected: list[Any] | None
+
+
 def gather(
     materializer: RelationalMaterializer,
     query: CoreQuery,
@@ -340,13 +351,7 @@ def gather(
     options: dict[str, Any],
     candidates: Sequence[Any] | None = None,
     context_indices: Sequence[Any] | None = None,
-) -> tuple[
-    tuple[dict[str, Any], ...],
-    QueryFacts,
-    CoreRequest,
-    ContextReport,
-    list[Any] | None,
-]:
+) -> MaterializedQuery:
     return unpack(
         gather_run(
             materializer,
@@ -482,13 +487,7 @@ def gather_run(
 
 def unpack(
     finished: Any,
-) -> tuple[
-    tuple[dict[str, Any], ...],
-    QueryFacts,
-    CoreRequest,
-    ContextReport,
-    list[Any] | None,
-]:
+) -> MaterializedQuery:
     """Present an existing core materialization result, for either data
     source, with how its context was drawn."""
     gathered = results.expect(finished.result, results.Gathered)
@@ -511,7 +510,14 @@ def unpack(
         selected = (
             _table(finished.take(gathered.selected)).column(0).to_pylist()
         )
-    return payloads, gathered.query, retained, report, selected
+    return MaterializedQuery(
+        payloads,
+        gathered.query,
+        retained,
+        report,
+        gathered.prediction_windows,
+        selected,
+    )
 
 
 def unpack_state(

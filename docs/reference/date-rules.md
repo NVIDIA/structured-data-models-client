@@ -73,6 +73,41 @@ history supplied to the model includes only rows at or before its anchor.
 SQL transports that store microsecond timestamps cannot recover nanoseconds
 discarded before the client reads them.
 
+## Check the prediction dates
+
+For a 30-day sales forecast, the default prediction date is the latest sale.
+A newer visit used only to filter training examples does not move it. If the
+latest sale was October 31 at midnight UTC, the forecast includes sales
+after that instant through November 30 at midnight UTC.
+
+Inspect the dates before calling the model. Each forecast step or ranking
+candidate has its own entry.
+
+```python
+request = query.materialize(indices=[42])
+for window in request.prediction_windows:
+    print(window.anchor_time, window.inferred_from)
+    print(window.start_exclusive, window.end_inclusive)
+```
+
+To predict from November 30 instead, set the date when building the request.
+
+```python
+request = query.materialize(indices=[42], anchor_time=pd.Timestamp("2026-11-30"))
+```
+
+In Java, read `request.predictionWindows()` and set the date with
+`.anchorTime(LocalDate.of(2026, 11, 30))` on the materialization options.
+
+All times are UTC. The source is the column that supplied the latest time,
+such as `Sales.sold_at`. An explicit date has no source column. A bound outside
+the timestamp range is absent. Static queries and requests saved before this
+feature have no entries.
+
+The SDK warns if the prediction date is in the future or an inferred forecast
+ends entirely in the past. It keeps the dates it shows. An explicit historical
+date allows backtesting without a stale forecast warning.
+
 ## Complete historical examples
 
 For a time-window prediction, past examples need recorded data for the whole

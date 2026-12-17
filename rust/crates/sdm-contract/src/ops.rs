@@ -1634,6 +1634,9 @@ pub struct Materialized {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ContextReport {
+    /// Scoring dates for this part, independent of the dates sampled for training.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prediction_window: Option<Box<PredictionWindow>>,
     /// The draws of the entity table: more than one where the first kept
     /// too few examples.
     pub draws: u32,
@@ -1652,6 +1655,17 @@ pub struct ContextReport {
     /// Whether any of the query's conditions went to the source with the
     /// draw (value filters).
     pub filtered_at_source: bool,
+}
+
+/// UTC nanoseconds. A bound can be absent outside the timestamp range.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PredictionWindow {
+    pub anchor_ns: i64,
+    pub start_exclusive_ns: Option<i64>,
+    pub end_inclusive_ns: Option<i64>,
+    /// The target time column that supplied the latest timestamp, or None for an explicit anchor.
+    pub inferred_from: Option<String>,
 }
 
 /// Why a part's context stopped drawing.

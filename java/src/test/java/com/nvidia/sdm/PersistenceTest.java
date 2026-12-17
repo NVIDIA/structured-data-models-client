@@ -86,6 +86,16 @@ class PersistenceTest {
       assertEquals(original.parts().map(List::size), restored.parts().map(List::size));
       assertEquals(original.contextRows(), restored.contextRows()); assertEquals(original.predictRows(), restored.predictRows());
       assertEquals(original.contextReport(), restored.contextReport());
+      assertEquals(original.predictionWindows(), restored.predictionWindows());
+      if (query.equals(RelationalTest.SCALAR)) {
+        assertTrue(restored.predictionWindows().isEmpty());
+      } else {
+        var windows = restored.predictionWindows();
+        assertEquals(restored.parts().orElseThrow().size(), windows.size());
+        assertEquals(List.of(windows.get(1)), restored.parts().orElseThrow().get(1).predictionWindows());
+        assertEquals(java.time.Instant.parse("2024-05-01T00:00:00Z"), windows.get(0).anchorTime());
+        assertTrue(windows.get(0).inferredFrom().isEmpty());
+      }
       assertEquals("available", restored.contextReport().status());
       try (RelationalTest.Endpoint endpoint = new RelationalTest.Endpoint(); SdmClient client = endpoint.client()) {
         assertEquals(client.predict(original, SdmClient.KUMO_RELATIONAL).rows(), client.predict(restored, SdmClient.KUMO_RELATIONAL).rows());

@@ -277,7 +277,7 @@ public final class PredictiveQuery {
       return new Request(schema, retained, text, gathered.query(),
               inferenceAsked(options.options().get("inference_config")))
           .withQueryOptions(this)
-          .withContextReport(ContextReport.reported(finished.result().get("context")));
+          .withReports(finished.result().get("context"));
     }
   }
 

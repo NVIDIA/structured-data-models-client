@@ -733,6 +733,8 @@ warning_codes! {
     MissingIndices = "MISSING_INDICES",
     ContextBeforeData = "CONTEXT_BEFORE_DATA",
     AnchorAfterData = "ANCHOR_AFTER_DATA",
+    PredictionInPast = "PREDICTION_IN_PAST",
+    PredictionInFuture = "PREDICTION_IN_FUTURE",
     Float32Overflow = "FLOAT32_OVERFLOW",
     ContextAfterAnchor = "CONTEXT_AFTER_ANCHOR",
     ContextLeaks = "CONTEXT_LEAKS",
@@ -1190,6 +1192,9 @@ sentences! {
     ContextBeforeData = "context_before_data", W::ContextBeforeData;
     ContextBeforeDataUntimed = "context_before_data_untimed", W::ContextBeforeData;
     AnchorAfterData = "anchor_after_data", W::AnchorAfterData;
+    PredictionInPast = "prediction_in_past", W::PredictionInPast;
+    PredictionInFuture = "prediction_in_future", W::PredictionInFuture;
+    ExplicitPredictionInFuture = "explicit_prediction_in_future", W::PredictionInFuture;
     Float32Overflow = "float32_overflow", W::Float32Overflow;
     ContextAfterAnchor = "context_after_anchor", W::ContextAfterAnchor;
     ContextLeaks = "context_leaks", W::ContextLeaks;

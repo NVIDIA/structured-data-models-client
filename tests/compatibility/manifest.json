@@ -5443,13 +5443,17 @@
         "python": [
           "Request.context_report",
           "ContextReport",
-          "ContextDraw"
+          "ContextDraw",
+          "Request.prediction_windows",
+          "PredictionWindow"
         ],
         "java": [
           "Request.contextReport",
           "ContextReport",
           "ContextDraw",
-          "MaterializeOptions.Builder.contextTimeLimit"
+          "MaterializeOptions.Builder.contextTimeLimit",
+          "Request.predictionWindows",
+          "PredictionWindow"
         ]
       },
       "tests": {
@@ -5460,18 +5464,26 @@
           "packages/structured-data-models-client/tests/test_context_filters_in_the_source.py::test_a_smaller_context_asked_for_is_not_drawn_again_for_more",
           "packages/structured-data-models-client/tests/test_context_filters_in_the_source.py::test_drawing_stops_at_the_time_limit_with_the_examples_kept",
           "packages/structured-data-models-client/tests/test_context_filters_in_the_source.py::test_a_time_limit_that_is_not_seconds_is_refused",
-          "packages/structured-data-models-client/tests/test_context_filters_in_the_source.py::test_a_draw_slower_than_the_time_limit_is_the_last"
+          "packages/structured-data-models-client/tests/test_context_filters_in_the_source.py::test_a_draw_slower_than_the_time_limit_is_the_last",
+          "packages/structured-data-models-client/tests/test_prediction_windows.py::test_only_target_dates_set_the_prediction_window",
+          "packages/structured-data-models-client/tests/test_prediction_windows.py::test_one_warning_for_the_whole_inferred_forecast",
+          "packages/structured-data-models-client/tests/test_prediction_windows.py::test_explicit_backtest_retains_the_instant_and_existing_gap_warning"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/RelationalTest.java#multipleTablesSelectRelationalAndSurviveCallerClosure",
           "java/src/test/java/com/nvidia/sdm/PersistenceTest.java#gatheredRelationalRestoresExactPayloadsPartsAndPredictsWithoutSampling",
-          "java/src/test/java/com/nvidia/sdm/RelationalTest.java#theContextTimeLimitReachesTheCoreAsSeconds"
+          "java/src/test/java/com/nvidia/sdm/RelationalTest.java#theContextTimeLimitReachesTheCoreAsSeconds",
+          "java/src/test/java/com/nvidia/sdm/RelationalTest.java#forecastDatesUseTheLatestSaleAndSurviveCalendarBoundaries"
         ]
       },
       "gate": "local",
       "ownership": {
         "paths": [
-          "rust/crates/sdm-core/src/materialize.rs"
+          "rust/crates/sdm-core/src/materialize.rs",
+          "packages/structured-data-models-client/src/sdm_client/context_report.py",
+          "packages/structured-data-models-client/src/sdm_client/request.py",
+          "java/src/main/java/com/nvidia/sdm/PredictionWindow.java",
+          "java/src/main/java/com/nvidia/sdm/Request.java"
         ],
         "operations": [
           "materialize"
@@ -6338,7 +6350,7 @@
       }
     }
   ],
-  "public_api_snapshot_sha256": "a6ba79d8064abc5cef3f17513385fa6451fdab74f66410eede54f61188ffab30",
+  "public_api_snapshot_sha256": "e99fc4b452d77fc86cf0ecd82d8b97af5578e08e0081d1890e690203950681d2",
   "api_inventory": {
     "python": {
       "sdm_api.Endpoint": {
@@ -9904,6 +9916,24 @@
             "behavior": "Streamed inference preserves ordinary payloads, answers and sampler state across frames, SQL and partial non-SQL Sources."
           }
         ]
+      },
+      "sdm_client.PredictionWindow": {
+        "capability": "context-reports",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_prediction_windows.py::test_only_target_dates_set_the_prediction_window",
+            "behavior": "Use the latest target timestamp and its public column even when a filter table has newer rows."
+          }
+        ]
+      },
+      "sdm_client.Request.prediction_windows": {
+        "capability": "context-reports",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_prediction_windows.py::test_one_warning_for_the_whole_inferred_forecast",
+            "behavior": "Return ordered intervals for the full forecast and only the corresponding interval on each step."
+          }
+        ]
       }
     },
     "java": {
@@ -12544,6 +12574,96 @@
             "behavior": "Explicit budgets refuse before source reads and threshold selection preserves labels on partial and scan-only Sources."
           }
         ]
+      },
+      "com.nvidia.sdm.PredictionWindow": {
+        "capability": "context-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RelationalTest.java#forecastDatesUseTheLatestSaleAndSurviveCalendarBoundaries",
+            "behavior": "A monthly forecast retains its source, prediction date and exact calendar boundaries across steps."
+          }
+        ]
+      },
+      "com.nvidia.sdm.PredictionWindow#public com.nvidia.sdm.PredictionWindow(java.time.Instant, java.time.Instant, java.time.Instant, java.util.Optional<java.lang.String>);": {
+        "capability": "context-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RelationalTest.java#forecastDatesUseTheLatestSaleAndSurviveCalendarBoundaries",
+            "behavior": "A monthly forecast retains its source, prediction date and exact calendar boundaries across steps."
+          }
+        ]
+      },
+      "com.nvidia.sdm.PredictionWindow#public final boolean equals(java.lang.Object);": {
+        "capability": "context-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/PersistenceTest.java#gatheredRelationalRestoresExactPayloadsPartsAndPredictsWithoutSampling",
+            "behavior": "Restored requests retain their original prediction intervals, scoped to each part, with no interval for static targets."
+          }
+        ]
+      },
+      "com.nvidia.sdm.PredictionWindow#public final int hashCode();": {
+        "capability": "context-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RelationalTest.java#forecastDatesUseTheLatestSaleAndSurviveCalendarBoundaries",
+            "behavior": "A monthly forecast retains its source, prediction date and exact calendar boundaries across steps."
+          }
+        ]
+      },
+      "com.nvidia.sdm.PredictionWindow#public final java.lang.String toString();": {
+        "capability": "context-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RelationalTest.java#forecastDatesUseTheLatestSaleAndSurviveCalendarBoundaries",
+            "behavior": "A monthly forecast retains its source, prediction date and exact calendar boundaries across steps."
+          }
+        ]
+      },
+      "com.nvidia.sdm.PredictionWindow#public java.time.Instant anchorTime();": {
+        "capability": "context-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RelationalTest.java#forecastDatesUseTheLatestSaleAndSurviveCalendarBoundaries",
+            "behavior": "A monthly forecast retains its source, prediction date and exact calendar boundaries across steps."
+          }
+        ]
+      },
+      "com.nvidia.sdm.PredictionWindow#public java.time.Instant endInclusive();": {
+        "capability": "context-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RelationalTest.java#forecastDatesUseTheLatestSaleAndSurviveCalendarBoundaries",
+            "behavior": "A monthly forecast retains its source, prediction date and exact calendar boundaries across steps."
+          }
+        ]
+      },
+      "com.nvidia.sdm.PredictionWindow#public java.time.Instant startExclusive();": {
+        "capability": "context-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RelationalTest.java#forecastDatesUseTheLatestSaleAndSurviveCalendarBoundaries",
+            "behavior": "A monthly forecast retains its source, prediction date and exact calendar boundaries across steps."
+          }
+        ]
+      },
+      "com.nvidia.sdm.PredictionWindow#public java.util.Optional<java.lang.String> inferredFrom();": {
+        "capability": "context-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RelationalTest.java#forecastDatesUseTheLatestSaleAndSurviveCalendarBoundaries",
+            "behavior": "A monthly forecast retains its source, prediction date and exact calendar boundaries across steps."
+          }
+        ]
+      },
+      "com.nvidia.sdm.Request#public java.util.List<com.nvidia.sdm.PredictionWindow> predictionWindows();": {
+        "capability": "context-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/PersistenceTest.java#gatheredRelationalRestoresExactPayloadsPartsAndPredictsWithoutSampling",
+            "behavior": "Restored requests retain their original prediction intervals, scoped to each part, with no interval for static targets."
+          }
+        ]
       }
     }
   },
@@ -13566,6 +13686,21 @@
       "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
       "record": "api_contracts/results-merge",
       "reason": "Candidate-scoring merges sum reported work across runs, propagate incomplete results, and preserve unrelated endpoint metadata."
+    },
+    {
+      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "record": "api_contracts/context-reports",
+      "reason": "Expose the scoring date, its source and exact target bounds, independent of training dates, on materialized requests in both languages."
+    },
+    {
+      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "record": "api_inventory",
+      "reason": "Map both public prediction interval accessors and their immutable values to the request and snapshot tests."
+    },
+    {
+      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "record": "public_api_snapshot_sha256",
+      "reason": "Expose PredictionWindow and Request.prediction_windows without changing any call signatures."
     }
   ],
   "capabilities": [

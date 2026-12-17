@@ -608,9 +608,13 @@ class PredictiveQuery:
             )
             part._sanitization_report = whole.sanitization_report
             part._context_report = whole.context_report
+            part._prediction_windows = whole.prediction_windows[
+                len(gathered) : len(gathered) + 1
+            ]
             part._core = CoreRequest(version=version)
             gathered.append((part, query, position, named))
         carrier = copy.copy(gathered[0][0])
+        carrier._prediction_windows = whole.prediction_windows
         carrier._parts = tuple(part for part, *_ in gathered)
         carrier._decomposition = Decomposition(
             RANKING,
@@ -667,9 +671,13 @@ class PredictiveQuery:
             )
             part._sanitization_report = whole.sanitization_report
             part._context_report = whole.context_report
+            part._prediction_windows = whole.prediction_windows[
+                len(gathered) : len(gathered) + 1
+            ]
             part._core = CoreRequest(version=version)
             gathered.append((part, query, step))
         carrier = copy.copy(gathered[0][0])
+        carrier._prediction_windows = whole.prediction_windows
         carrier._parts = tuple(part for part, _, _ in gathered)
         carrier._decomposition = dataclasses.replace(
             rewritten,

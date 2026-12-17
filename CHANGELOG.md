@@ -34,11 +34,20 @@ these packages. The three Python distributions share one version.
   some diagnostic codes change as detailed below. In particular, integer
   overflow and order-dependent float sums are corrected; labels are not
   promised to match 2.0.0 bit for bit.
-- Native host/core contract versions 76–100 are internal matching-build
+- Native host/core contract versions 76–102 are internal matching-build
   versions, not model HTTP API versions. The generated `sdm_api` model types
   are unchanged. Saved request state now retains temporal/composite identity
   metadata locally; matching Python/Java bindings and native builds are
   required. This internal version change alone is not a public API removal.
+
+### Added
+
+- Python `Request.prediction_windows` and Java `Request.predictionWindows()`
+  show the UTC prediction date, the column it came from and the time range
+  for each forecast step or ranking candidate. The SDK warns when the date
+  is in the future or the entire inferred forecast is in the past. It keeps
+  the selected dates and model inputs unchanged.
+  See [Check the prediction dates](docs/reference/date-rules.md#check-the-prediction-dates).
 
 ### Changed
 
