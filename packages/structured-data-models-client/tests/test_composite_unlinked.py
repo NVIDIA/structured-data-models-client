@@ -8,6 +8,7 @@ import warnings
 from dataclasses import replace
 
 import pandas as pd
+import pyarrow as pa
 import pytest
 from customer_journeys import PartialPartnerSource, frame
 from generated_sources import arrow
@@ -68,6 +69,11 @@ def notices(caught):
     ]
 
 
+def uncounted(caught):
+    """The reports of a link whose unlinked rows were not counted."""
+    return [str(w.message) for w in caught if 'not counted' in str(w.message)]
+
+
 @pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
 @pytest.mark.parametrize('operation', ['labels', 'materialize'])
 def test_unmatched_and_missing_pairs_are_reported_without_partial_matches(
@@ -122,6 +128,15 @@ def test_composite_diagnostic_reads_current_source_pairs():
 
 
 def test_composite_diagnostic_respects_scan_limits():
+    """Where reading the sales' pairs would pass the rows the source can
+    read a request, the report says the link was not counted, once, and
+    the run goes on. The next read past that limit, the neighbors of each
+    budget, then stops it, named by its own rule and request.
+
+    Assumptions:
+    - The source declares at most 5 rows a request once the schema is
+      described; `Sales` holds 7.
+    """
     data, options = world()
 
     class Limited(PartialPartnerSource):
@@ -135,19 +150,58 @@ def test_composite_diagnostic_respects_scan_limits():
     source = Limited({n: arrow(t) for n, t in data.items()})
     schema = Schema.from_source(source, **options)
     source.limit = 5
-    with pytest.raises(StructuredDataError, match='(?i)limit|max_rows'):
-        PredictiveQuery(QUERY, schema).labels(30, anchor_time=ANCHOR)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        with pytest.raises(StructuredDataError) as stopped:
+            PredictiveQuery(QUERY, schema).labels(30, anchor_time=ANCHOR)
+    assert uncounted(caught) == [
+        '[FRAME_SCHEMA] The rows of Sales.(StoreKey, Month) that link to no '
+        'row of Budget.(StoreKey, Month) were not counted: reading them '
+        'would pass max_rows (5). Such rows contribute to no linked total.'
+    ]
+    assert stopped.value.code == 'UNSUPPORTED_REQUEST'
+    details = stopped.value.details
+    assert (details['rule'], details['request'], details['limit']) == (
+        'fallback_limit',
+        'neighbors',
+        'max_rows',
+    )
 
 
 def test_composite_diagnostic_respects_frame_memory(monkeypatch):
+    """With memory the report of unlinked pairs cannot fit in but the rest
+    of the run can, the run answers with its labels unchanged and says the
+    link was not counted, once.
+
+    Assumptions:
+    - The run may use the least the report's read of the sales' pairs
+      needs: four copies of their values' Arrow bytes, and 64 bytes for
+      each sale and each budget key it holds (1,168 bytes here). The rest
+      of the run needs less (537 bytes on this world).
+    """
     from sdm_client._rust import facts
 
     data, options = world()
+    pairs = pa.Table.from_pandas(
+        data['Sales'][['StoreKey', 'Month']], preserve_index=False
+    )
+    least = 4 * pairs.nbytes + 64 * (len(data['Sales']) + len(data['Budget']))
     schema = Schema.from_data(data, **options)
     monkeypatch.setattr(
-        facts, 'memory', lambda: {'available': 1, 'read_from': 'meminfo'}
+        facts, 'memory', lambda: {'available': least, 'read_from': 'meminfo'}
     )
-    with pytest.raises(StructuredDataError) as caught:
-        PredictiveQuery(QUERY, schema).labels(30, anchor_time=ANCHOR)
-    assert caught.value.details['rule'] == 'relationship_validation_limit'
-    assert caught.value.details['limit'] == 'max_bytes'
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        labels = PredictiveQuery(QUERY, schema).labels(30, anchor_time=ANCHOR)
+    assert dict(zip(labels.ENTITY, labels.TARGET, strict=True)) == {
+        ('S1', 3): 10.0,
+        ('S1', 4): 20.0,
+        ('S2', 3): 30.0,
+    }
+    assert notices(caught) == []
+    assert uncounted(caught) == [
+        '[FRAME_SCHEMA] The rows of Sales.(StoreKey, Month) that link to no '
+        'row of Budget.(StoreKey, Month) were not counted: reading them '
+        f'would pass max_bytes ({least:,}). Such rows contribute to no '
+        'linked total.'
+    ]
