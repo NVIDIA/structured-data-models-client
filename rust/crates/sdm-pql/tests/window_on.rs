@@ -18,7 +18,9 @@ use paths::{READER, Refusal, column, hop, join_of, with_values};
 
 /// Customers buy in sales, dated when sold and when shipped, and order
 /// lines of products in orders, which are reviewed and carry promotions;
-/// transfers move between two stores.
+/// transfers move between two stores. Purchases and coupons have no date:
+/// a purchase is dated by its day, and a coupon by the day it is issued or
+/// expires, each day of a month.
 fn schema() -> SchemaDefinition {
     let id = |name| (name, "int", "ID");
     let time = |name| (name, "time", "timestamp");
@@ -29,6 +31,7 @@ fn schema() -> SchemaDefinition {
             id("sale_id"),
             id("customer_id"),
             id("product_id"),
+            id("day_key"),
             ("amount", "float", "numerical"),
             time("sold_at"),
             time("shipped_at"),
@@ -124,6 +127,49 @@ fn schema() -> SchemaDefinition {
                     ],
                 ),
             ),
+            (
+                "purchases".into(),
+                table(
+                    "purchase_id",
+                    None,
+                    &[
+                        id("purchase_id"),
+                        id("customer_id"),
+                        id("product_id"),
+                        id("day_key"),
+                    ],
+                ),
+            ),
+            (
+                "coupons".into(),
+                table(
+                    "coupon_id",
+                    None,
+                    &[
+                        id("coupon_id"),
+                        id("promotion_id"),
+                        id("product_id"),
+                        id("issued_key"),
+                        id("expires_key"),
+                    ],
+                ),
+            ),
+            (
+                "days".into(),
+                table(
+                    "day_key",
+                    Some("day"),
+                    &[id("day_key"), id("month_key"), time("day")],
+                ),
+            ),
+            (
+                "months".into(),
+                table(
+                    "month_key",
+                    Some("begins"),
+                    &[id("month_key"), time("begins")],
+                ),
+            ),
         ],
         links: vec![
             link("orders.customer_id", "customers.customer_id"),
@@ -138,6 +184,15 @@ fn schema() -> SchemaDefinition {
             link("transfers.customer_id", "customers.customer_id"),
             link("transfers.from_store", "stores.store_id"),
             link("transfers.to_store", "stores.store_id"),
+            link("sales.day_key", "days.day_key"),
+            link("purchases.customer_id", "customers.customer_id"),
+            link("purchases.product_id", "products.product_id"),
+            link("purchases.day_key", "days.day_key"),
+            link("coupons.promotion_id", "promotions.promotion_id"),
+            link("coupons.product_id", "products.product_id"),
+            link("coupons.issued_key", "days.day_key"),
+            link("coupons.expires_key", "days.day_key"),
+            link("days.month_key", "months.month_key"),
         ],
         left_out: vec![],
     }
@@ -590,7 +645,7 @@ fn a_route_table_s_date_counts_its_rows() {
         [(
             Some(column("sales.sold_at")),
             vec![column("sales.sold_at")],
-            Dated::Route(1)
+            Dated::Route(1, vec![])
         )]
     );
 }
@@ -607,7 +662,7 @@ fn a_route_table_s_rows_are_what_the_filter_reads() {
                 products.* WHERE sales.amount > 5, 0, 30, days ON sales.sold_at) \
                 FOR EACH customers.customer_id";
     let got = dates(&accepted(text).query.target_ast);
-    assert_eq!(got[0].2, Dated::Route(1));
+    assert_eq!(got[0].2, Dated::Route(1, vec![]));
 }
 
 /// A sum read by a route table's date is refused, since a row of the
@@ -778,4 +833,298 @@ fn a_mixed_value_condition_counts_by_the_first_date() {
     let counted = dates(&validated.query.entity_ast);
     let first = column("sales.sold_at");
     assert_eq!(counted, [(Some(first.clone()), vec![first], Dated::Own)]);
+}
+
+/// The route of a basket query: customers down to their orders, down to the
+/// order lines, up to the products they hold.
+const BASKET: &str = "orders.customer_id -> orders.order_id -> order_lines.order_id -> \
+                      order_lines.product_id -> products.product_id";
+
+/// The hops of the join around the first column of `table` under `node`.
+fn column_hops(node: &NodeRef, table: &str) -> Option<Vec<sdm_pql::ast::JoinHop>> {
+    if let Kind::Join {
+        rhs_target, hops, ..
+    } = &node.borrow().kind
+        && let Kind::Column { name, .. } = &rhs_target.borrow().kind
+        && name.table_name == table
+    {
+        return Some(hops.clone());
+    }
+    ast::children(node)
+        .iter()
+        .find_map(|child| column_hops(child, table))
+}
+
+/// A window dated on a table before the route's turn counts the rows of the
+/// turn, each dated on the one row of that table it reaches: the basket
+/// counts order lines, each dated by its order.
+///
+/// Assumptions:
+/// - Customers reach orders and their lines going down, then products going
+///   up; only orders have a date.
+#[test]
+fn a_window_dated_before_the_turn_counts_the_turn_s_rows() {
+    let validated = accepted(&format!(
+        "PREDICT COUNT({BASKET} -> products.*, 0, 30, days ON orders.ordered_at) \
+         FOR EACH customers.customer_id"
+    ));
+    let date = column("orders.ordered_at");
+    assert_eq!(
+        dates(&validated.query.target_ast),
+        [(
+            Some(date.clone()),
+            vec![date],
+            Dated::Route(2, vec![hop("order_lines.order_id", "orders.order_id")])
+        )]
+    );
+}
+
+/// The filters of a basket window, as a ranking's candidates write them,
+/// are read on the order lines it counts: a column of the product, and one
+/// of the order that dates each line, each one row away.
+///
+/// Assumptions:
+/// - Each order line holds one product and belongs to one order.
+#[test]
+fn a_basket_window_s_filters_are_read_on_its_lines() {
+    let ranked = accepted(&format!(
+        "PREDICT LIST_DISTINCT({BASKET} -> products.brand_id, 0, 30, days ON orders.ordered_at) \
+         RANK TOP 1 FOR EACH customers.customer_id"
+    ));
+    assert_eq!(
+        dates(&ranked.query.target_ast)[0].2,
+        Dated::Route(2, vec![hop("order_lines.order_id", "orders.order_id")])
+    );
+    for (filter, table, from_line) in [
+        (
+            "products.price > 5",
+            "products",
+            hop("order_lines.product_id", "products.product_id"),
+        ),
+        (
+            "orders.status = 'paid'",
+            "orders",
+            hop("order_lines.order_id", "orders.order_id"),
+        ),
+    ] {
+        let validated = accepted(&format!(
+            "PREDICT COUNT({BASKET} -> products.* WHERE {filter}, 0, 30, days \
+             ON orders.ordered_at) FOR EACH customers.customer_id"
+        ));
+        assert_eq!(
+            column_hops(&validated.query.target_ast, table),
+            Some(vec![from_line]),
+            "{filter}"
+        );
+    }
+}
+
+/// A date one link from the turn's rows is read on them, written as a path
+/// from the turn or with no path: each purchase is dated by its day.
+///
+/// Assumptions:
+/// - Customers reach purchases going down, then products going up;
+///   purchases have no date, and one link leads from them to days.
+#[test]
+fn a_date_one_link_from_the_turn_dates_its_rows() {
+    for on in ["purchases.day_key -> days.day_key -> days.day", "days.day"] {
+        let validated = accepted(&format!(
+            "PREDICT LIST_DISTINCT(purchases.customer_id -> purchases.product_id -> \
+             products.product_id -> products.brand_id, 0, 30, days ON {on}) RANK TOP 3 \
+             FOR EACH customers.customer_id"
+        ));
+        assert_eq!(
+            dates(&validated.query.target_ast)[0].2,
+            Dated::Route(1, vec![hop("purchases.day_key", "days.day_key")]),
+            "{on}"
+        );
+    }
+}
+
+/// A date many rows away from each row of the turn is refused at it.
+///
+/// Assumptions:
+/// - Customers reach orders going down, their promotion going up, its
+///   coupons going down and their products going up: one coupon reaches
+///   many orders of its promotion.
+#[test]
+fn a_date_many_rows_from_the_turn_is_refused() {
+    let text = "PREDICT COUNT(orders.customer_id -> orders.promotion_id -> \
+                promotions.promotion_id -> coupons.promotion_id -> coupons.product_id -> \
+                products.product_id -> products.*, 0, 30, days ON orders.ordered_at) \
+                FOR EACH customers.customer_id";
+    let (code, message, span) = one_refusal(text);
+    assert_eq!(code, "PQL_JOIN_PATH_MANY_ROWS");
+    assert_eq!(span, at(text, "orders.ordered_at"));
+    assert!(message.contains("table coupons"), "{message}");
+}
+
+/// The rows of a turn with a date of its own are counted by their own date:
+/// another table's, with or without a path, is refused.
+///
+/// Assumptions:
+/// - Customers reach sales going down, then products going up; sales have
+///   dates of their own, and one link leads from them to days.
+#[test]
+fn a_turn_with_its_own_date_is_counted_by_it() {
+    for on in ["days.day", "sales.day_key -> days.day_key -> days.day"] {
+        let text = format!(
+            "PREDICT COUNT(sales.customer_id -> sales.product_id -> products.product_id -> \
+             products.*, 0, 30, days ON {on}) FOR EACH customers.customer_id"
+        );
+        let (code, message, _) = one_refusal(&text);
+        assert_eq!(code, "PQL_TIME_WINDOW_ON_NOT_A_CANDIDATE", "{text}");
+        assert!(
+            message.contains("sales.sold_at, sales.shipped_at"),
+            "{message}"
+        );
+    }
+}
+
+/// An `ON` path starting on a table off the route is refused at its first
+/// column.
+///
+/// Assumptions:
+/// - Orders are not on the route from customers to products by purchases.
+#[test]
+fn an_on_path_starting_off_the_route_is_refused() {
+    let text = "PREDICT COUNT(purchases.customer_id -> purchases.product_id -> \
+                products.product_id -> products.*, 0, 30, days ON orders.store_id -> \
+                stores.store_id -> stores.opened_at) FOR EACH customers.customer_id";
+    let (code, _, span) = one_refusal(text);
+    assert_eq!(code, "PQL_JOIN_PATH_DISCONNECTED");
+    assert_eq!(span, at(text, "orders.store_id"));
+}
+
+/// A sum over the rows a turn's window reaches is refused, since a product
+/// may be reached through many lines; the count it suggests runs.
+///
+/// Assumptions:
+/// - The basket route; only orders have a date.
+#[test]
+fn a_sum_through_the_turn_s_rows_is_refused() {
+    let text = format!(
+        "PREDICT SUM({BASKET} -> products.price, 0, 30, days ON orders.ordered_at) \
+         FOR EACH customers.customer_id"
+    );
+    let (code, message, _) = one_refusal(&text);
+    assert_eq!(code, "PQL_TIME_AGGREGATION_UNSUPPORTED");
+    let count = format!("COUNT({BASKET} -> products.*, 0, 30, days ON orders.ordered_at)");
+    assert!(message.contains(&format!("'{count}'")), "{message}");
+    accepted(&format!("PREDICT {count} FOR EACH customers.customer_id"));
+}
+
+/// With no path, a date the turn's rows reach by several links is refused,
+/// each link listed as a path from the turn, and each runs when pasted.
+///
+/// Assumptions:
+/// - The coupon route; coupons link twice to days, by the issue day and the
+///   expiry day.
+#[test]
+fn several_links_from_the_turn_are_listed_and_each_runs() {
+    let text = "PREDICT COUNT(orders.customer_id -> orders.promotion_id -> \
+                promotions.promotion_id -> coupons.promotion_id -> coupons.product_id -> \
+                products.product_id -> products.*, 0, 30, days ON days.day) \
+                FOR EACH customers.customer_id";
+    let (code, message, _) = one_refusal(text);
+    assert_eq!(code, "PQL_JOIN_AMBIGUOUS_FOREIGN_KEY");
+    let paths = [
+        "coupons.expires_key -> days.day_key -> days.day",
+        "coupons.issued_key -> days.day_key -> days.day",
+    ];
+    let quoted: Vec<String> = paths.iter().map(|path| format!("'{path}'")).collect();
+    assert!(message.contains(&quoted.join(", ")), "{message}");
+    for path in paths {
+        let validated = accepted(&text.replacen("ON days.day", &format!("ON {path}"), 1));
+        let Dated::Route(3, hops) = &dates(&validated.query.target_ast)[0].2 else {
+            panic!("{path} does not count the coupons");
+        };
+        assert_eq!(hops.len(), 1, "{path}");
+    }
+}
+
+/// With no link from the turn's rows to the date's table, the refusal lists
+/// the paths the caller's routes write from the turn, which run.
+///
+/// Assumptions:
+/// - The caller's one route from purchases to months passes days, one row
+///   at each hop.
+#[test]
+fn a_date_out_of_the_turn_s_reach_lists_its_paths() {
+    let routes = Stated {
+        candidates: vec![vec![
+            hop("purchases.day_key", "days.day_key"),
+            hop("days.month_key", "months.month_key"),
+        ]],
+    };
+    let text = "PREDICT COUNT(purchases.customer_id -> purchases.product_id -> \
+                products.product_id -> products.*, 0, 30, days ON months.begins) \
+                FOR EACH customers.customer_id";
+    let got = refused_with(text, &routes);
+    let (code, message, _) = &got[0];
+    assert_eq!(
+        (got.len(), *code),
+        (1, "PQL_TIME_WINDOW_ON_NOT_A_CANDIDATE")
+    );
+    assert!(
+        message.contains("table products or of table purchases"),
+        "{message}"
+    );
+    let path = "purchases.day_key -> days.day_key -> days.month_key -> months.month_key -> \
+                months.begins";
+    assert!(message.contains(&format!("'{path}'")), "{message}");
+    accepted(&text.replacen("ON months.begins", &format!("ON {path}"), 1));
+}
+
+/// A window over a table with no date and no `ON` suggests the date its
+/// turn's rows are read by, and the suggestion runs.
+///
+/// Assumptions:
+/// - Purchases have no date and one link to days; in the basket, orders are
+///   dated and lines are not.
+#[test]
+fn no_date_suggests_the_date_of_the_turn_s_rows() {
+    for (aggregation, on) in [
+        (
+            "LIST_DISTINCT(purchases.customer_id -> purchases.product_id -> \
+             products.product_id -> products.brand_id, 0, 30, days",
+            "days.day",
+        ),
+        (
+            &*format!("COUNT({BASKET} -> products.*, 0, 30, days"),
+            "orders.ordered_at",
+        ),
+    ] {
+        let rank = if aggregation.starts_with("LIST") {
+            " RANK TOP 3"
+        } else {
+            ""
+        };
+        let text = format!("PREDICT {aggregation}){rank} FOR EACH customers.customer_id");
+        let (code, message, _) = one_refusal(&text);
+        assert_eq!(code, "PQL_TIME_TABLE_HAS_NO_TIME_COLUMN", "{text}");
+        let rewrite = format!("{aggregation} ON {on})");
+        assert!(message.contains(&format!("'{rewrite}'")), "{message}");
+        accepted(&format!(
+            "PREDICT {rewrite}{rank} FOR EACH customers.customer_id"
+        ));
+    }
+}
+
+/// An `ON` path starting at a route table with a date of its own is
+/// refused: that table's own date is named instead, with no path.
+///
+/// Assumptions:
+/// - The basket route; orders have a date of their own and one link to
+///   stores; order lines, which the window counts, have none.
+#[test]
+fn an_on_path_from_a_table_with_its_own_date_is_refused() {
+    let text = format!(
+        "PREDICT COUNT({BASKET} -> products.*, 0, 30, days ON orders.store_id -> \
+         stores.store_id -> stores.opened_at) FOR EACH customers.customer_id"
+    );
+    let (code, message, span) = one_refusal(&text);
+    assert_eq!(code, "PQL_TIME_WINDOW_ON_NOT_A_CANDIDATE");
+    assert_eq!(span, at(&text, "orders.store_id"));
+    assert!(message.contains("orders.ordered_at"), "{message}");
 }

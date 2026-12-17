@@ -724,13 +724,26 @@
           "additionalProperties": false
         },
         {
-          "description": "The rows of the table the route's hop `n` ends on, from 1: the\nwindow counts those rows.",
+          "description": "The rows of the table the route's hop `n` ends on, from 1, which the\nwindow counts, each dated on the one row these hops reach from it;\nnone for its own date.",
           "type": "object",
           "properties": {
             "route": {
-              "type": "integer",
-              "format": "uint",
-              "minimum": 0
+              "type": "array",
+              "prefixItems": [
+                {
+                  "type": "integer",
+                  "format": "uint",
+                  "minimum": 0
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/JoinHop"
+                  }
+                }
+              ],
+              "minItems": 2,
+              "maxItems": 2
             }
           },
           "required": [

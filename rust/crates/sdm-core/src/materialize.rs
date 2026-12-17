@@ -1016,10 +1016,11 @@ fn aggregation_target<'a>(
 
 /// The date a window counts by, of the table whose rows it counts, as `ON`
 /// names it; none for a date read through links, which the run makes the
-/// aggregated table's time ([`clock::timed`]).
+/// counted table's time ([`clock::timed`]).
 fn window_date(date: Option<&ColumnRef>, dated: &sdm_contract::pql::Dated) -> Option<String> {
     match dated {
         sdm_contract::pql::Dated::Row(_) => None,
+        sdm_contract::pql::Dated::Route(_, hops) if !hops.is_empty() => None,
         _ => date.map(|date| date.column.clone()),
     }
 }

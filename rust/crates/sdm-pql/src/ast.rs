@@ -229,9 +229,10 @@ pub enum Dated {
     Own,
     /// The one row these hops reach from the aggregated row.
     Row(Vec<JoinHop>),
-    /// The rows of the table the route's hop `n` ends on, from 1: the
-    /// window counts those rows.
-    Route(usize),
+    /// The rows of the table the route's hop `n` ends on, from 1, which the
+    /// window counts, each dated on the one row these hops reach from it;
+    /// none for its own date.
+    Route(usize, Vec<JoinHop>),
 }
 
 #[derive(Clone, Debug)]

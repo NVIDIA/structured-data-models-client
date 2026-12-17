@@ -59,7 +59,8 @@ impl Table {
 
 /// The tables and edges, in the order the description gives them: each
 /// edge a link of the schema's graph ([`SchemaGraph`]) whose child column
-/// refers to the primary key of its parent.
+/// refers to the primary key of its parent or a column of it declared
+/// unique.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Graph {
     pub tables: Vec<Table>,
@@ -72,9 +73,9 @@ fn invalid(message: &str, field: &str) -> CoreError {
 
 impl Graph {
     /// The graph of `description`. A link names a foreign key and the
-    /// primary key it refers to, `[foreign, referenced]`; one repeated is
-    /// kept once, and one whose referenced column is not its table's key is
-    /// left to the table of that column's values a request adds. A name the
+    /// column it refers to, `[foreign, referenced]`; one repeated is kept
+    /// once, and one whose referenced column is neither its table's key nor
+    /// declared unique is no edge. A name the
     /// core reserves was refused before the description was folded
     /// (`sdm_schema::fold::operational`). A table keyed by several columns is keyed by the column
     /// its key is folded into ([`folded_key`]), as a run's description
@@ -117,9 +118,11 @@ impl Graph {
             if src.column(foreign).is_none() {
                 return Err(invalid("a link names a column its table lacks", "schema"));
             }
-            // A link to a column declared unique, not the key, is no edge:
-            // no read joins on it.
-            if dst.primary_key.as_deref() != Some(referenced) {
+            // An edge points at its parent's key or at a column of it
+            // declared unique; every read joins on the edge's own columns.
+            if dst.primary_key.as_deref() != Some(referenced)
+                && !dst.unique_columns.iter().any(|c| c == referenced)
+            {
                 if dst.column(referenced).is_none() {
                     return Err(invalid("a link names a column its table lacks", "schema"));
                 }
@@ -274,10 +277,11 @@ impl NativeGraph {
                 .topology
                 .table(&edge.parent)
                 .ok_or_else(invalid_product)?;
-            if !edges.insert(edge)
-                || source.column(edge.column()?).is_none()
-                || target.primary_key.is_none()
-            {
+            let pointed = edge.single().is_some_and(|(_, to)| {
+                target.primary_key.as_deref() == Some(to)
+                    || target.unique_columns.iter().any(|c| c == to)
+            });
+            if !edges.insert(edge) || source.column(edge.column()?).is_none() || !pointed {
                 return Err(invalid_product());
             }
         }

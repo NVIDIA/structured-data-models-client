@@ -1235,9 +1235,9 @@ fn span(span: Option<parser::Span>) -> Option<Span> {
 }
 
 /// The clock of each windowed aggregation of `query` dated by another
-/// table's date, in the order the query names them: the rows of the table
-/// on its route that holds the date, or its own rows each dated by the one
-/// row its `ON` hops reach.
+/// table's date, in the order the query names them: the rows of its
+/// route's turn or its own, each dated by its own date or by the one row
+/// its date's hops reach.
 fn clocks(
     query: &CheckedQuery,
     planner: &sdm_plan::Planner,
@@ -1274,17 +1274,24 @@ fn clocks(
                 .table(table)
                 .map(|t| t.key.clone())
                 .unwrap_or_default();
-            let (counted, written) = match dated {
+            let (counted, row) = match dated {
                 Dated::Own => return,
-                Dated::Route(hop) => match hop.checked_sub(1).and_then(|at| hops.get(at)) {
-                    Some(hop) => (hop.end.table.clone(), None),
+                Dated::Route(hop, row) => match hop.checked_sub(1).and_then(|at| hops.get(at)) {
+                    Some(hop) => (hop.end.table.clone(), row),
                     None => {
                         failed.get_or_insert_with(|| internal("a window counts off its route"));
                         return;
                     }
                 },
-                Dated::Row(row) => match linked_date(planner, row, &date.column) {
-                    Ok(Some(written)) => (table.to_owned(), Some(written)),
+                Dated::Row(row) => (table.to_owned(), row),
+            };
+            // The counted rows' own date, or the one row the hops reach from
+            // each of them.
+            let written = if row.is_empty() {
+                None
+            } else {
+                match linked_date(planner, row, &date.column) {
+                    Ok(Some(written)) => Some(written),
                     Ok(None) => {
                         failed.get_or_insert_with(|| sdm_engine::not_yet("on_date_through_link"));
                         return;
@@ -1293,7 +1300,7 @@ fn clocks(
                         failed.get_or_insert(error);
                         return;
                     }
-                },
+                }
             };
             let clock = sdm_contract::plan::Clock {
                 table: table.to_owned(),
@@ -1805,7 +1812,9 @@ fn node(n: &NodeRef) -> Result<PqlNode, CoreError> {
             dated: match dated {
                 ast::Dated::Own => Dated::Own,
                 ast::Dated::Row(hops) => Dated::Row(hops.iter().map(join_hop).collect()),
-                ast::Dated::Route(hop) => Dated::Route(*hop),
+                ast::Dated::Route(hop, hops) => {
+                    Dated::Route(*hop, hops.iter().map(join_hop).collect())
+                }
             },
         },
         Kind::Join {

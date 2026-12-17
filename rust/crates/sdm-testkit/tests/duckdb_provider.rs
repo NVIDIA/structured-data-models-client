@@ -10,6 +10,8 @@
 //! database (`GLOBAL`) or source-session zone.
 //! Each fetch is planned by the root's data layer for DuckDB and echoed back
 //! by the test-only fetch, so what is compared is what the core admitted.
+//! A date read through links that is missing, or reads as no date, is named
+//! by its path as a query writes it.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -583,6 +585,82 @@ fn a_time_of_day_is_passed_over_as_holding_no_time_and_said() {
         .collect();
     assert!(codes.contains(&"TIME_VALUES_UNREAD"), "{codes:?}");
     assert!(codes.contains(&"TIME_COLUMNS_GUESSED"), "{codes:?}");
+}
+
+/// `base.binary` with products, and items of an order and a product with
+/// no time, after `setup`, asked `query`, which counts each user's
+/// products through items dated by their order's `ts`.
+fn basket(setup: &[&str]) -> case::Case {
+    let mut loaded = case::load(&[contract().join("cases/s1/base.binary.json")])
+        .unwrap()
+        .remove(0)
+        .case;
+    let mut statements = vec![
+        "CREATE TABLE products AS SELECT i::BIGINT AS product_id FROM range(5) t(i)".to_owned(),
+        "CREATE TABLE items AS SELECT i::BIGINT AS item_id, i::BIGINT AS order_id, \
+         (i % 5)::BIGINT AS product_id FROM range(80) t(i)"
+            .to_owned(),
+    ];
+    statements.extend(setup.iter().map(|s| (*s).to_owned()));
+    loaded.input.setup = Some(statements);
+    loaded.input.pql = "PREDICT COUNT(orders.user_id -> orders.order_id -> items.order_id -> \
+                        items.product_id -> products.product_id -> products.*, 0, 30, days ON \
+                        orders.ts) FOR EACH users.user_id"
+        .into();
+    loaded
+}
+
+/// A counted row whose date, read through links in SQL, is missing is
+/// reported by the path as a query writes it.
+///
+/// Assumptions:
+/// - Item 80 names order 999, which there is none of; every other item
+///   names its own order.
+/// - The sentence writes the path as `{table}.{column}`.
+#[test]
+fn a_missing_date_read_through_links_in_sql_is_reported_by_its_written_path() {
+    let loaded = basket(&["INSERT INTO items VALUES (80, 999, 0)"]);
+    let bases = bases::load(&contract().join("bases.yaml")).unwrap();
+    let observed = host::run(&loaded, &bases).unwrap();
+    // Each field is written `{"t": type, "v": value}`.
+    let reported: Vec<&Value> = observed
+        .warnings
+        .iter()
+        .filter(|w| w["fields"].get("unread").is_some() && w["fields"]["table"]["v"] == "items")
+        .map(|w| &w["fields"]["column"]["v"])
+        .collect();
+    assert_eq!(
+        reported,
+        [&Value::from("order_id -> orders.order_id -> orders.ts")],
+        "{:?}",
+        observed.warnings
+    );
+}
+
+/// A date read through links whose text names no date refuses the run,
+/// naming the path as a query writes it.
+///
+/// Assumptions:
+/// - Orders' `ts` is text, declared their time; order 3's reads as no date.
+#[test]
+fn an_unreadable_date_read_through_links_is_named_by_its_written_path() {
+    let mut loaded = basket(&[
+        "CREATE OR REPLACE TABLE orders AS SELECT order_id, user_id, price, CASE WHEN order_id = \
+         3 THEN 'not-a-date' ELSE strftime(ts, '%Y-%m-%d %H:%M:%S') END AS ts FROM orders",
+    ]);
+    let core = loaded.core.as_mut().unwrap();
+    core.describe_source.as_mut().unwrap().source["time_columns"] =
+        serde_json::json!({"orders": {"value": "ts"}});
+    let bases = bases::load(&contract().join("bases.yaml")).unwrap();
+    let observed = host::run(&loaded, &bases).unwrap();
+    let Answer::Error { fields, .. } = &observed.answer else {
+        panic!("not refused: {:?}", observed.answer)
+    };
+    assert_eq!(
+        fields.get("column").map(String::as_str),
+        Some("items.order_id -> orders.order_id -> orders.ts"),
+        "{fields:?}"
+    );
 }
 
 #[test]

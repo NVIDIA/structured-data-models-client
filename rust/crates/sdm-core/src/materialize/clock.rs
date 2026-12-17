@@ -86,12 +86,10 @@ impl FrameGraph {
             let raw = super::derived::with_raw_time(one, &rows, &|name| self.admitted(name))?;
             let read = times.read(asker, table, raw)?;
             if !one.steps.is_empty() {
-                let path = sdm_contract::names::derived_time_written(&one.column)
-                    .ok_or_else(|| internal("a linked clock has no original path"))?;
                 super::derived::warn_missing(
                     asker,
                     &one.table,
-                    &path,
+                    &super::derived::written_route(&one.table, &one.steps, &one.read),
                     super::named(&read, &one.column)?.null_count() as u64,
                     read.num_rows() as u64,
                 );

@@ -35,7 +35,7 @@ use sdm_contract::types::{ColumnType, Unit};
 use sdm_contract::{CoreError, CoreWarning, Detail, Scalar, Sentence};
 use sdm_engine::graph::{Graph, Table};
 use sdm_engine::time::Instant;
-use sdm_schema::derive::Derived;
+use sdm_schema::derive::{Derived, Step};
 
 use super::{Times, named, one_batch};
 use crate::run::{ArrowData, Ask, Asker, Budget, FetchResult, Reply, internal};
@@ -964,7 +964,10 @@ pub(crate) async fn warn_unread(
                 let rows = rows
                     .checked_add(unread)
                     .ok_or_else(|| internal("linked time row counts exceed their population"))?;
-                warn_missing(asker, &table.name, &path, unread, rows);
+                let (steps, read) = steps_up(graph, &table.name, &path)
+                    .ok_or_else(|| internal("a linked time's path is not the graph's"))?;
+                let route = written_route(&table.name, &steps, &read);
+                warn_missing(asker, &table.name, &route, unread, rows);
             }
         }
     }
@@ -1061,17 +1064,63 @@ pub(crate) async fn warn_unread(
     Ok(())
 }
 
-pub(super) fn warn_missing(asker: &Asker, table: &str, path: &str, unread: u64, rows: u64) {
+/// The steps up `graph`'s links that `path` (`oid.placed`) names from
+/// `table`, and the column read at their end.
+fn steps_up(graph: &Graph, table: &str, path: &str) -> Option<(Vec<Step>, String)> {
+    let mut at = table;
+    let mut rest = path;
+    let mut steps = Vec::new();
+    while graph.table(at)?.column(rest).is_none() {
+        let (edge, after) = graph.edges.iter().find_map(|edge| {
+            let [link] = edge.child_columns.as_slice() else {
+                return None;
+            };
+            let after = rest.strip_prefix(link.as_str())?.strip_prefix('.')?;
+            (edge.child == at && edge.parent_columns.len() == 1).then_some((edge, after))
+        })?;
+        steps.push(Step {
+            link: edge.child_columns[0].clone(),
+            parent: edge.parent.clone(),
+            parent_column: edge.parent_columns[0].clone(),
+        });
+        at = &edge.parent;
+        rest = after;
+    }
+    Some((steps, rest.to_owned()))
+}
+
+/// A time `table` reads through links, as a query writes its path:
+/// `items.oid -> orders.oid -> orders.placed`.
+pub(super) fn written_route(table: &str, steps: &[Step], read: &str) -> String {
+    let mut at = table;
+    let mut parts = Vec::with_capacity(2 * steps.len() + 1);
+    for step in steps {
+        parts.push(format!("{at}.{}", step.link));
+        parts.push(format!("{}.{}", step.parent, step.parent_column));
+        at = &step.parent;
+    }
+    parts.push(format!("{at}.{read}"));
+    parts.join(" -> ")
+}
+
+/// Warns that `unread` of `rows` rows of `table` have no time through
+/// `route` ([`written_route`]).
+pub(super) fn warn_missing(asker: &Asker, table: &str, route: &str, unread: u64, rows: u64) {
     if unread == 0 {
         return;
     }
+    // The sentence writes `{table}.{column}`: the route after the table.
+    let after = route
+        .strip_prefix(table)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .unwrap_or(route);
     asker.warn(
         CoreWarning::new(
             Sentence::LinkedTimeValuesMissing,
             "linked times missing from source facts",
         )
         .with_field("table", Detail::text(table))
-        .with_field("column", Detail::text(path))
+        .with_field("column", Detail::text(after))
         .with_field("unread", Detail::Scalar(Scalar::UInt64(unread)))
         .with_field("rows", Detail::Scalar(Scalar::UInt64(rows))),
     );
@@ -1121,14 +1170,10 @@ pub(crate) fn register(
             Arc::new(DerivedTime {
                 derived: one.clone(),
                 table: table.clone(),
-                times: times.reading((!one.steps.is_empty()).then(|| {
-                    format!(
-                        "{}.{}",
-                        one.table,
-                        sdm_contract::names::derived_time_written(&one.column)
-                            .unwrap_or_else(|| one.column.clone())
-                    )
-                })),
+                times: times.reading(
+                    (!one.steps.is_empty())
+                        .then(|| written_route(&one.table, &one.steps, &one.read)),
+                ),
                 up,
                 parents: Mutex::new(ParentCache::default()),
                 raw,

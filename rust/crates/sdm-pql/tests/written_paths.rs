@@ -587,7 +587,7 @@ fn a_window_counts_the_rows_of_the_table_on_whose_date_it_is() {
     let Kind::Aggregation { dated, .. } = &aggregation.borrow().kind else {
         panic!("no aggregation");
     };
-    assert_eq!(*dated, Dated::Route(1));
+    assert_eq!(*dated, Dated::Route(1, vec![]));
 }
 
 /// For each value of a column, an aggregation of the column's own table

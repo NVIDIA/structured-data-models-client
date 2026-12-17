@@ -5,14 +5,16 @@
 //! Time windows: where they are needed, where allowed, and which way they
 //! may look (`validator/time_range_validator.py`).
 
-use crate::ast::{self, Kind, NodeRef, PathItem};
+use crate::ast::{self, JoinHop, Kind, NodeRef, PathItem};
 use crate::codes;
 use crate::profiles::Mode;
 use crate::query::ParsedQuery;
 use crate::response::{Span, ValidationError, ValidationResponse, ValidationWarning};
-use crate::schema::{ColumnKey, Link, SchemaDefinition, TableDefinition};
+use crate::routes::Routes;
+use crate::schema::{ColumnKey, SchemaDefinition, TableDefinition};
 use crate::types::{AggregationType, ProblemType, Stype};
 
+use super::join::JoinValidator;
 use super::type_validator::validate_int64;
 
 pub const ENTITY: &str = "ENTITY";
@@ -92,10 +94,12 @@ impl TimeRangeValidator<'_> {
             .to_string()
     }
 
-    /// `validate_tree`: the windows of a subtree.
+    /// `validate_tree`: the windows of a subtree, whose aggregations are
+    /// evaluated for `home`'s rows.
     pub fn validate_tree(
         &self,
         node: &NodeRef,
+        home: &str,
         query_name: &str,
         problem_type: Option<ProblemType>,
         allow: Allow,
@@ -103,15 +107,24 @@ impl TimeRangeValidator<'_> {
     ) -> ValidationResponse {
         let mut response = ValidationResponse::default();
         if let Kind::Filter { target, condition } = &node.borrow().kind {
-            response =
-                response.merge(self.validate_tree(target, query_name, problem_type, allow, false));
+            response = response.merge(self.validate_tree(
+                target,
+                home,
+                query_name,
+                problem_type,
+                allow,
+                false,
+            ));
             let condition_allow = Allow {
                 past_looking: true,
                 static_: true,
                 ..allow
             };
+            // A filter's aggregations are evaluated for the rows it filters.
+            let filtered = ast::column_name(target).map(|c| c.table_name);
             return response.merge(self.validate_tree(
                 condition,
+                filtered.as_deref().unwrap_or(home),
                 query_name,
                 problem_type,
                 condition_allow,
@@ -125,6 +138,7 @@ impl TimeRangeValidator<'_> {
         for child in ast::children(node) {
             response = response.merge(self.validate_tree(
                 &child,
+                home,
                 query_name,
                 problem_type,
                 allow,
@@ -132,8 +146,14 @@ impl TimeRangeValidator<'_> {
             ));
         }
         if ast::is_aggregation(node) {
-            response =
-                response.merge(self.validate_aggr(node, query_name, problem_type, allow, is_label));
+            response = response.merge(self.validate_aggr(
+                node,
+                home,
+                query_name,
+                problem_type,
+                allow,
+                is_label,
+            ));
         }
         if ast::is_condition(node) {
             response = response.merge(self.validate_condition(node, query_name, allow));
@@ -144,6 +164,7 @@ impl TimeRangeValidator<'_> {
     fn validate_aggr(
         &self,
         node: &NodeRef,
+        home: &str,
         query_name: &str,
         problem_type: Option<ProblemType>,
         allow: Allow,
@@ -163,7 +184,7 @@ impl TimeRangeValidator<'_> {
         };
         let date = match window
             .is_some()
-            .then(|| self.date(node, &target_col_key, &own, &on))
+            .then(|| self.date(node, home, &target_col_key, &own, &on))
         {
             Some(Ok(date)) => Some(date),
             Some(Err(refused)) => return response.merge(refused),
@@ -318,6 +339,7 @@ impl TimeRangeValidator<'_> {
     fn date(
         &self,
         node: &NodeRef,
+        home: &str,
         aggregated: &ColumnKey,
         own: &[ColumnKey],
         on: &[PathItem],
@@ -326,7 +348,9 @@ impl TimeRangeValidator<'_> {
         let Some(named) = on.last() else {
             return match own {
                 [one] => Ok(one.clone()),
-                [] => Err(ValidationResponse::error(self.no_date(node, aggregated))),
+                [] => Err(ValidationResponse::error(
+                    self.no_date(node, home, aggregated),
+                )),
                 several => Err(ValidationResponse::error(several_dates(
                     node, table, several,
                 ))),
@@ -390,9 +414,9 @@ impl TimeRangeValidator<'_> {
 
     /// The refusal of `node`'s window, over a table with no date and no
     /// `ON`, with a date `ON` can name where one resolves and runs.
-    fn no_date(&self, node: &NodeRef, aggregated: &ColumnKey) -> ValidationError {
+    fn no_date(&self, node: &NodeRef, home: &str, aggregated: &ColumnKey) -> ValidationError {
         let table = &aggregated.table_name;
-        let fix = match self.date_to_name(node, table) {
+        let fix = match self.date_to_name(node, home, table) {
             Some(date) => format!(
                 "To fix this, name it with ON, such as '{}', or update your schema to include a \
                  \"Create date\" column in {table}",
@@ -417,50 +441,15 @@ impl TimeRangeValidator<'_> {
         )
     }
 
-    /// A date `ON` can name for `node`, over `table`, that resolves and runs: of
-    /// a table on its written route unless it adds up values, or one link up.
-    fn date_to_name(&self, node: &NodeRef, table: &str) -> Option<ColumnKey> {
-        let routed = match &node.borrow().kind {
-            Kind::Aggregation { path, .. } if !adds(node) => path
-                .iter()
-                .map(|item| item.column.table_name.clone())
-                .collect(),
-            _ => Vec::new(),
-        };
-        let mut linked: Vec<&Link> = self
-            .schema
-            .links
-            .iter()
-            .filter(|l| {
-                let key = |name: &str| self.schema.table(name).and_then(|t| t.pkey.clone());
-                l.from.table_name == table
-                    || (l.to.table_name == table
-                        && key(&l.from.table_name) == Some(l.from.col_name.clone()))
-            })
-            .collect();
-        linked.sort_by_cached_key(|l| l.from.to_string());
-        let one_link = |name: &str| {
-            linked
-                .iter()
-                .filter(|l| l.from.table_name == name || l.to.table_name == name)
-                .count()
-                == 1
-        };
-        let up = linked.iter().map(|l| {
-            if l.from.table_name == table {
-                l.to.table_name.clone()
-            } else {
-                l.from.table_name.clone()
-            }
-        });
-        routed
-            .into_iter()
-            .chain(up.filter(|name| one_link(name)))
-            .filter(|name| name != table && *name != self.entity_table)
-            .find_map(|name| {
-                let first = self.schema.table(&name)?.time_col.clone()?;
-                Some(ColumnKey::new(&name, &first))
-            })
+    /// A date `ON` can name for `node`, over `table` for `home`'s rows, that
+    /// resolves as the joins read it and runs.
+    fn date_to_name(&self, node: &NodeRef, home: &str, table: &str) -> Option<ColumnKey> {
+        JoinValidator::new(self.schema, &Unrouted, None).date_to_name(
+            node,
+            home,
+            table,
+            &self.entity_table,
+        )
     }
 
     fn validate_condition(
@@ -566,6 +555,7 @@ impl TimeRangeValidator<'_> {
         }
         response = response.merge(self.validate_tree(
             &query.entity_ast,
+            &self.entity_table,
             ENTITY,
             query.problem_type,
             // A windowed aggregation in the entity filter of a static query
@@ -578,6 +568,7 @@ impl TimeRangeValidator<'_> {
         ));
         response = response.merge(self.validate_tree(
             &query.target_ast,
+            &self.entity_table,
             TARGET,
             query.problem_type,
             Allow {
@@ -590,6 +581,7 @@ impl TimeRangeValidator<'_> {
         if let Some(whatif) = &query.whatif_ast {
             response = response.merge(self.validate_tree(
                 whatif,
+                &self.entity_table,
                 ASSUMPTION,
                 query.problem_type,
                 Allow {
@@ -604,8 +596,21 @@ impl TimeRangeValidator<'_> {
     }
 }
 
+/// Routes listing none: a suggested date is read along the written route.
+struct Unrouted;
+
+impl Routes for Unrouted {
+    fn candidates(&self, _: &str, _: &str) -> Vec<Vec<JoinHop>> {
+        Vec::new()
+    }
+
+    fn most_links(&self) -> usize {
+        0
+    }
+}
+
 /// `table`'s dates, named `name`, the first first.
-fn dates(name: &str, table: &TableDefinition) -> Vec<ColumnKey> {
+pub(super) fn dates(name: &str, table: &TableDefinition) -> Vec<ColumnKey> {
     table
         .time_col
         .iter()
@@ -615,7 +620,7 @@ fn dates(name: &str, table: &TableDefinition) -> Vec<ColumnKey> {
 }
 
 /// `columns` as a message lists them.
-fn listed(columns: &[ColumnKey]) -> String {
+pub(super) fn listed(columns: &[ColumnKey]) -> String {
     let names: Vec<String> = columns.iter().map(ToString::to_string).collect();
     names.join(", ")
 }
