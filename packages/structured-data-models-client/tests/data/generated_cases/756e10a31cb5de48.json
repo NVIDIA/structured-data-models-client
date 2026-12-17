@@ -93,7 +93,7 @@
   ]
  ],
  "name": "d1_bridge_plain_int_entity-key_time-timestamp-avg-float-numerical-nulls-0..30-postgres-s0-complete",
- "query": "PREDICT AVG(facts.value, 0, 30, days) FOR EACH promos.promos_id",
+ "query": "PREDICT AVG(facts_promos.promos_id -> facts_promos.fid -> facts.fid -> facts.value, 0, 30, days) FOR EACH promos.promos_id",
  "settings": {
   "depth": "1",
   "diamond": "False",

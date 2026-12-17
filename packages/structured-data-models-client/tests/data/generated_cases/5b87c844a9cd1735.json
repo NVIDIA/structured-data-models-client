@@ -110,7 +110,7 @@
   ]
  ],
  "name": "d3_bridge_composite_uuid_entity-key_time-date_star2-binary-decimal-numerical-nulls-0..30-where-time-frames-s0",
- "query": "PREDICT SUM(facts.value WHERE facts.at > 2024-02-01, 0, 30, days) > 20 FOR EACH promos.promos_id",
+ "query": "PREDICT SUM(facts_promos.promos_id -> facts_promos.fid -> facts.fid -> facts.value WHERE facts.at > 2024-02-01, 0, 30, days) > 20 FOR EACH promos.promos_id",
  "settings": {
   "depth": "3",
   "diamond": "False",

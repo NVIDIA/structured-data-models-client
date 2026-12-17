@@ -163,6 +163,29 @@ REGISTER: list[Refusal] = [
         one_of=(),
         approved='2026-12-03',
     ),
+    Refusal(
+        reason='missing-foreign-key',
+        sentence='unresolved',
+        why='With no path written, an aggregation follows the one foreign '
+        "key of its table that points at the entity's key, and there is "
+        "none. No path can be written that leaves the entity's table by a "
+        'column other than its key.',
+        remedy='Write the path the aggregation follows, or ask for the '
+        'entities of a table the path starts from by its key.',
+        says=('No foreign key of table',),
+        approved='2026-12-16',
+    ),
+    Refusal(
+        reason='ambiguous-foreign-key',
+        sentence='unresolved',
+        why='Two foreign keys join the same two tables, and the query does '
+        'not say which one it follows.',
+        remedy='Write the path the aggregation follows. A column of another '
+        'table read across two links has none.',
+        says=(),
+        one_of=('foreign keys to', 'Multiple relationships join'),
+        approved='2026-12-16',
+    ),
 ]
 
 

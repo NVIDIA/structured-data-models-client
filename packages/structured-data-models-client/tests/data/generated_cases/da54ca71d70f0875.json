@@ -65,7 +65,7 @@
   ]
  ],
  "name": "d1_two-turn_plain_int_entity-value_time-date-count-float-numerical-nulls-0..30-where-key-duckdb-s0",
- "query": "PREDICT COUNT(facts.* WHERE facts.fid > 20, 0, 30, days) FOR EACH brands.city",
+ "query": "PREDICT COUNT(listings.brands_id -> listings.p1_id -> p1.p1_id -> facts.p1_id -> facts.* WHERE facts.fid > 20, 0, 30, days) FOR EACH brands.city",
  "settings": {
   "depth": "1",
   "diamond": "False",

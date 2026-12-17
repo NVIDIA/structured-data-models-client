@@ -109,7 +109,7 @@
   ]
  ],
  "name": "d3_bridge_value_uuid_entity-link_time-yyyymmdd_star2-count_distinct-text-ID-nulls-0..30-where-key-sqlite-s0",
- "query": "PREDICT COUNT_DISTINCT(facts.value WHERE facts.fid > 20, 0, 30, days) FOR EACH facts_promos.promos_id",
+ "query": "PREDICT COUNT_DISTINCT(facts_promos.promos_id -> facts_promos.fid -> facts.fid -> facts.value WHERE facts.fid > 20, 0, 30, days) FOR EACH promos.promos_id",
  "settings": {
   "depth": "3",
   "diamond": "False",

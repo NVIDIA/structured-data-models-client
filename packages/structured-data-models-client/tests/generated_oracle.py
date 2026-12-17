@@ -13,29 +13,28 @@ search:
   entity's, each a declared link walked up (child to parent) or down
   (parent to child). A link to a column that repeats in its parent, which
   is not the parent's key, stands for a table of its values: walked
-  either way it is one step up. Kinds, tried in order, the search
-  stopping at the first that has a route: up only; one step down; one
-  turn (up then down, a shared parent; down then up, a bridge); two turns
-  (up, down, up); down, up, down. Where the entity is the values of a column, the route
-  ends in one more step up, into those values. No table twice, so no
-  cycle; a link from a table to
-  itself only as a whole route of one step up; at most six links.
-- **Choice within the kind,** rules in order until one route is left
-  (`path-choice.md`): fewest links; reach, the most rows of the route's
-  first table that join a row of its last along it; first by its steps,
-  `table.column` and then the direction.
+  either way it is one step up.
+- **An aggregation's route** is the path the query writes (the case's
+  `route`); with none written, the one link from the aggregated table to
+  the key of the entity's table. No such link, or two, has no answer.
+  Where the entity is the values of a column, the route reaches its
+  table, and each row counts toward its value.
 - **A column of another table** (`data-model-design.md`, 2.5): read on
   the row of the table it is asked of, its home (the aggregated table
   inside an aggregation's filter, else the entity's), along a route
-  chosen by the same kinds and rules;
-  where the home and the table are an aggregation's pair, its route. A
-  route of links up alone reads one value (null where a link is null or
-  dangling); any other route tests whether some row it reaches holds the
-  condition. A static target is such a read, and has no answer where the
-  route is not up alone.
-- **A named link** (`FOR EACH T.c`, `c` a link): a route of any kind to
-  `T`, then that link; only where none reaches `T`, a route to the
-  table it points at.
+  found by kind, tried in order and stopping at the first that has one:
+  up only; one step down; one turn (up then down; down then up); two
+  turns (up, down, up); down, up, down. No table twice; at most six
+  links. Two routes of the fewest links that pass the same tables the
+  same way, apart only in the link between two of them, have no answer.
+  Otherwise rules in order leave one (`path-choice.md`): fewest links;
+  reach, the most rows of the route's first table that join a row of its
+  last along it; first by its steps, `table.column` and then the
+  direction. Where the home and the table are an aggregation's pair, its
+  route. A route of links up alone reads one value (null where a link is
+  null or dangling); any other route tests whether some row it reaches
+  holds the condition. A static target is such a read, and has no answer
+  where the route is not up alone.
 - **Meaning.** An entity's label aggregates the set of the aggregated
   table's rows the route joins to it: set semantics over (entity, row)
   pairs, each row once per entity and possibly toward several. A null or
@@ -125,7 +124,7 @@ class Link:
         return f'{self.child}.{", ".join(self.child_columns)}'
 
 
-def links_of(grown: Any, via: list[str] | None = None) -> list[Link]:
+def links_of(grown: Any) -> list[Link]:
     """The declared links; one naming a column of a key of several, from a
     table holding every column of it, is read as the whole key."""
     out = []
@@ -152,16 +151,7 @@ def links_of(grown: Any, via: list[str] | None = None) -> list[Link]:
                 value,
             )
         )
-    selected = {
-        (link.child, link.parent): link
-        for link in out
-        if link.named in (via or [])
-    }
-    return [
-        link
-        for link in out
-        if selected.get((link.child, link.parent), link) == link
-    ]
+    return out
 
 
 @dataclass(frozen=True)
@@ -202,17 +192,13 @@ class Step:
 Route = tuple[Step, ...]
 
 
-def kind(route: Route, tail: bool = False) -> int | None:
+def kind(route: Route) -> int | None:
     """1 up only, 2 one step down, 3 one turn, 4 two turns, 5 down, up,
-    down; None for a shape no route takes. The empty route, a table to itself, is 0.
-    `tail`: the route ends in a step up into the values of a column, the
-    entity's own (`routes-in-any-direction.md`: the values of a column of
-    a table reached through a shared parent need up, then down, then
-    up)."""
-    if not route and not tail:
+    down; None for a shape no route takes. The empty route, a table to
+    itself, is 0."""
+    if not route:
         return 0
     shape = ''.join('U' if step.up else 'D' for step in route)
-    shape += 'U' if tail else ''
     if 'DD' in shape:
         return None
     turns = sum(a != b for a, b in itertools_pairwise(shape))
@@ -233,11 +219,8 @@ def itertools_pairwise(text: str) -> Iterator[tuple[str, str]]:
     return zip(text, text[1:], strict=False)
 
 
-def every_route(
-    links: Sequence[Link], start: str, end: str, tail: bool = False
-) -> list[Route]:
-    """Every route from `start` to `end` of a kind, within the hop limit;
-    `tail` as `kind` takes it."""
+def every_route(links: Sequence[Link], start: str, end: str) -> list[Route]:
+    """Every route from `start` to `end` of a kind, within the hop limit."""
     if start == end:
         found: list[Route] = [()]
         found.extend(
@@ -250,7 +233,7 @@ def every_route(
 
     def walk(at: str, so_far: Route, seen: frozenset[str]) -> None:
         if at == end:
-            if kind(so_far, tail) is not None:
+            if kind(so_far) is not None:
                 found.append(so_far)
             return
         if len(so_far) == MOST_LINKS:
@@ -277,18 +260,90 @@ def reach(tables: dict[str, pd.DataFrame], route: Route) -> int:
     return len(set(walk(tables, route, route[0].start)['row']))
 
 
-def choose(
-    tables: dict[str, pd.DataFrame], found: list[Route], tail: bool = False
-) -> Route:
-    best_kind = min(kind(r, tail) for r in found)  # type: ignore[type-var]
-    left = [r for r in found if kind(r, tail) == best_kind]
+def shortest(found: list[Route]) -> list[Route]:
+    """The routes of the first kind found, and of the fewest links."""
+    best_kind = min(kind(r) for r in found)  # type: ignore[type-var]
+    left = [r for r in found if kind(r) == best_kind]
     fewest = min(len(r) for r in left)
-    left = [r for r in left if len(r) == fewest]
+    return [r for r in left if len(r) == fewest]
+
+
+def choose(tables: dict[str, pd.DataFrame], found: list[Route]) -> Route:
+    left = shortest(found)
     if len(left) > 1:
         reached_rows = [reach(tables, r) for r in left]
         best = max(reached_rows)
         left = [r for r, n in zip(left, reached_rows, strict=True) if n == best]
     return min(left, key=lambda r: [s.shown for s in r])
+
+
+def parallel(found: list[Route]) -> None:
+    """No answer where two of the shortest routes pass the same tables the
+    same way and differ only in a link between two of them."""
+    left = shortest(found)
+    for at, one in enumerate(left):
+        for other in left[at + 1 :]:
+            way = [(s.start, s.end, s.forward) for s in one]
+            if way != [(s.start, s.end, s.forward) for s in other]:
+                continue
+            a, b = next(
+                (a, b) for a, b in zip(one, other, strict=True) if a != b
+            )
+            raise NoAnswer(
+                'ambiguous-foreign-key',
+                f'{a.link.named} and {b.link.named} both join '
+                f'{a.link.child} to {a.link.parent}',
+            )
+
+
+def along(route: Sequence[tuple[str, str]], links: Sequence[Link]) -> Route:
+    """`route`, hops `(start, end)` from the entity's key to `facts` as a
+    query writes them, as steps from `facts`. A link of several columns
+    is named by its first."""
+    steps = []
+    for start, end in route:
+        hop = (tuple(start.split('.')), tuple(end.split('.')))
+        for link in links:
+            child = (link.child, link.child_columns[0])
+            parent = (link.parent, link.parent_columns[0])
+            if hop == (parent, child):
+                steps.append(Step(link, True))
+                break
+            if hop == (child, parent):
+                steps.append(Step(link, False))
+                break
+        else:
+            raise AssertionError(f'no link joins {start} and {end}')
+    return tuple(reversed(steps))
+
+
+def aggregation_route(grown: Any, links: Sequence[Link], target: str) -> Route:
+    """The route an aggregation follows from `facts` to the entity's
+    table: the one the query writes, or with none written, the one link
+    from the aggregated table to that table's key."""
+    if grown.route is not None:
+        return along(grown.route, links)
+    table = grown.entity.split('.')[0]
+    key = grown.keys.get(table)
+    key_columns = tuple(key) if isinstance(key, list) else (key,)
+    counted = 'd0' if target == 'rank-linked' else 'facts'
+    into = [
+        link
+        for link in links
+        if link.child == counted
+        and link.parent == table
+        and link.parent_columns == key_columns
+    ]
+    if not into:
+        raise NoAnswer(
+            'missing-foreign-key', f'no link of {counted} to the key of {table}'
+        )
+    if len(into) > 1:
+        raise NoAnswer(
+            'ambiguous-foreign-key',
+            f'{len(into)} links of {counted} to the key of {table}',
+        )
+    return (Step(into[0], True),)
 
 
 def reached(
@@ -303,10 +358,10 @@ def reached(
     of `table` it reaches; None where no route reaches it. Where the
     aggregation's route, `aggregated`, joins the same two tables, it is
     the one."""
-    links = links_of(case.grown, case.via)
-    found = every_route(links, home, table)
+    found = every_route(links_of(case.grown), home, table)
     if not found:
         return None
+    parallel(found)
     route = choose(case.grown.tables, found)
     if aggregated and home == 'facts' and aggregated[-1].end == table:
         route = aggregated
@@ -412,8 +467,8 @@ class Answer:
     route: Route | None
     #: A static target's value per entity.
     static: dict[Any, Any] = field(default_factory=dict)
-    #: The route, where it joins `facts` to a table the query names (the
-    #: entity's, by its key or a link it names), not to a table of values.
+    #: The route, where it joins `facts` to the entity's table by its key,
+    #: not to a column's values.
     pair_route: Route | None = None
 
     def describe(self) -> str:
@@ -489,50 +544,20 @@ def answer(case: Any, *, context_anchor: pd.Timestamp | None = None) -> Answer:
             read = pd.to_datetime(held, errors='coerce', format='ISO8601')
             if held.size and read.isna().all():
                 raise NoAnswer('not-dates', f'{table}.{column} holds no dates')
-    links = links_of(grown, case.via)
     table, column = grown.entity.split('.')
-    named = next(
-        (
-            link
-            for link in links
-            if link.child == table
-            and link.child_columns[0] == column
-            and not link.value
-            and link.child != link.parent
-        ),
-        None,
-    )
     route: Route | None = None
-    if named is not None:
-        found = every_route(links, 'facts', named.child)
-        if found:
-            route = choose(tables, found)
-            pairs = walk(tables, route, 'facts')
-            values = tables[named.child][column]
-            route = (*route, Step(named, True))
-        else:
-            table, column = named.parent, named.parent_columns[0]
-            named = None
-    if named is None:
-        # The values of a column, not a key: the route ends in a step up
-        # into them.
-        tail = grown.keys.get(table) != column
-        found = every_route(links, 'facts', table, tail)
-        if not found:
-            raise NoAnswer('no-route', f'no route from facts to {table}')
-        route = choose(tables, found, tail)
+    members: dict[Any, set[int]] = {}
+    if question.windowed or question.filter == 'entity':
+        route = aggregation_route(grown, links_of(grown), target)
         pairs = walk(tables, route, 'facts')
         values = tables[table][column]
-    key = grown.keys.get(table)
-    keyed = named is None and key == column
-    members: dict[Any, set[int]] = {}
-    for row, at in zip(pairs['row'], pairs['at'], strict=True):
-        value = values.loc[at]
-        if pd.isna(value):
-            continue
-        members.setdefault(_plain(value), set()).add(int(row))
+        for row, at in zip(pairs['row'], pairs['at'], strict=True):
+            value = values.loc[at]
+            if pd.isna(value):
+                continue
+            members.setdefault(_plain(value), set()).add(int(row))
+    keyed = grown.keys.get(table) == column
     unlabelled: set[Any] = set()
-    assert route is not None
     last = route[-1] if route else None
     if keyed and last is not None and not last.up:
         # The entity's own leading up step, the route's last step read
@@ -549,11 +574,7 @@ def answer(case: Any, *, context_anchor: pd.Timestamp | None = None) -> Answer:
         held = tables[table][list(last.end_columns)].notna().all(axis=1)
         for row in tables[table].index[~held]:
             unlabelled.add(_plain(tables[table].loc[row, column]))
-    entity_frame = tables[named.parent if named is not None else table]
-    entity_column = named.parent_columns[0] if named is not None else column
-    entities = [
-        _plain(v) for v in pd.unique(entity_frame[entity_column].dropna())
-    ]
+    entities = [_plain(v) for v in pd.unique(tables[table][column].dropna())]
     static: dict[Any, Any] = {}
     if target == 'static':
         frame = tables[table]
@@ -576,7 +597,7 @@ def answer(case: Any, *, context_anchor: pd.Timestamp | None = None) -> Answer:
         unlabelled,
         route,
         static,
-        route if keyed or named is not None else None,
+        route if keyed else None,
     )
     if context_anchor is not None:
         empty = no_context(case, result, context_anchor)

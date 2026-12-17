@@ -87,7 +87,7 @@
   ]
  ],
  "name": "d1_two-turn_plain_int_entity-key_time-linked_star1-binary-text-ID-nulls-0..30-where-linked-text-custom-s0",
- "query": "PREDICT COUNT(facts.* WHERE d0.city = 'Paris', 0, 30, days) > 1 FOR EACH brands.brands_id",
+ "query": "PREDICT COUNT(listings.brands_id -> listings.p1_id -> p1.p1_id -> facts.p1_id -> facts.* WHERE d0.city = 'Paris', 0, 30, days) > 1 FOR EACH brands.brands_id",
  "settings": {
   "depth": "1",
   "diamond": "False",

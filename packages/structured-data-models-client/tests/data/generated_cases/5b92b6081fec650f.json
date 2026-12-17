@@ -69,7 +69,7 @@
   ]
  ],
  "name": "d1_two-turn_plain_int_entity-key_time-timestamp-first-float-numerical-nulls-0..30-where-text-postgres-s0",
- "query": "PREDICT FIRST(facts.value WHERE facts.status = 'paid', 0, 30, days) FOR EACH brands.brands_id",
+ "query": "PREDICT FIRST(listings.brands_id -> listings.p1_id -> p1.p1_id -> facts.p1_id -> facts.value WHERE facts.status = 'paid', 0, 30, days) FOR EACH brands.brands_id",
  "settings": {
   "depth": "1",
   "diamond": "False",

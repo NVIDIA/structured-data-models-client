@@ -16,7 +16,9 @@ of its own or none) and a hub are settings of it, not shapes written by hand.
 
 A `Question` is a target (an aggregation, a class, a static column, a
 ranking, a past window), the column it reads (its data type, its semantic
-type, whether it holds nulls), a window and a filter.
+type, whether it holds nulls), a window and a filter. An aggregation
+writes the route its topology implies, joined by `->`, unless one foreign
+key of the aggregated table into the entity's key needs no path.
 
 `covering` picks rows of every setting, schema, question and source
 alike, so that every pair of two settings' values appears together at
@@ -86,8 +88,9 @@ class Topology:
       parent).
     - `key`: `int`, `text` or `uuid` (uuid-like text) keys.
     - `entity`: `key` (the entity table's key), `value` (a plain column of
-      it), `link` (the link column into it from the table before it on
-      the route, naming that link), or `composite` (a key of two columns).
+      it), `link` (its key, the route written from the link into it from
+      the table before it on the route), or `composite` (one column of a
+      key of two).
     - `time`: the aggregated table's time column: a `timestamp`, a `date`,
       a `yyyymmdd` integer, `text`, or `linked` (read through a link to a
       table of dates, `facts.date_id.date`).
@@ -304,7 +307,15 @@ class Question:
             'linked-down': f'facts_promos.promos_id = {promo}',
         }[self.filter]
 
-    def query(self, entity: str, entity_table: str, promo: str = '1') -> str:
+    def query(
+        self,
+        entity: str,
+        entity_table: str,
+        promo: str = '1',
+        path: tuple[str, ...] = (),
+    ) -> str:
+        """The query; `path` the route written from the entity to `facts`
+        in each aggregation of it, empty where none is written."""
         if self.target == 'static':
             target = f'{entity_table}.value'
         elif self.target == 'linked-static':
@@ -319,8 +330,12 @@ class Question:
                 if self.target == 'rank-linked'
                 else 'facts.d0_id',
             }.get(aggregation, 'facts.value')
+            items = path
+            if self.target == 'rank-linked' and path:
+                items = (*path, 'facts.d0_id', 'd0.d0_id')
             condition = self.condition(promo)
-            inner = column + (f' WHERE {condition}' if condition else '')
+            inner = ' -> '.join((*items, column))
+            inner += f' WHERE {condition}' if condition else ''
             target = f'{aggregation}({inner}, {self.start}, {self.end}, days)'
             if self.target == 'binary':
                 target += f' > {self.threshold}'
@@ -328,7 +343,8 @@ class Question:
                 target += ' RANK TOP 2'
         text = f'PREDICT {target} FOR EACH {entity}'
         if self.filter == 'entity':
-            text += ' WHERE COUNT(facts.*, -INF, 0, days) > 0'
+            counted = ' -> '.join((*path, 'facts.*'))
+            text += f' WHERE COUNT({counted}, -INF, 0, days) > 0'
         if self.filter == 'entity-linked':
             text += " WHERE facts.status = 'paid'"
         return text
@@ -547,6 +563,69 @@ class Grown:
     entity_table: str
     indices: list[Any]
     candidates: list[Any] | None
+    #: The route an aggregation follows, as hops `(start, end)` of
+    #: `table.column` from the entity's key to `facts`: written in the
+    #: query, or where `waits`, the one the query cannot write yet. None
+    #: where one foreign key needs no path or no path can be written.
+    route: tuple[tuple[str, str], ...] | None = None
+    #: `not-a-key` (a link to a column that is not a key) or
+    #: `several-columns` (a link of several columns in a route of two or
+    #: more), where the route needs what the query cannot write yet.
+    waits: str | None = None
+
+
+def written(route: tuple[tuple[str, str], ...]) -> tuple[str, ...]:
+    """`route` as a query writes it: each hop's end, and its start only
+    where it is not the column just reached; never the entity's key."""
+    items: list[str] = []
+    at = None
+    for index, (start, end) in enumerate(route):
+        if index and start != at:
+            items.append(start)
+        items.append(end)
+        at = end
+    return tuple(items)
+
+
+def _hops(t: Topology, path: list[str]) -> list[tuple[str, str]] | None:
+    """The route the topology implies from the entity's key to `facts`:
+    the p-chain, through `facts.p1_id` where two links lead to `p1`. None
+    where it leaves the entity's table by a column other than its key."""
+    first, top = path[0], path[-1]
+    chain = [
+        (f'{upper}.{upper}_id', f'{lower}.{upper}_id')
+        for upper, lower in zip(path[:0:-1], path[-2::-1], strict=True)
+    ]
+    column = 'city' if t.first == 'value' else f'{first}_id'
+    chain.append((f'{first}.{column}', f'facts.{column}'))
+    if t.reach == 'up':
+        return chain
+    if t.reach in ('bridge', 'keyless-bridge'):
+        return [
+            ('promos.promos_id', 'facts_promos.promos_id'),
+            ('facts_promos.fid', 'facts.fid'),
+        ]
+    if t.reach == 'two-turn':
+        return [
+            ('brands.brands_id', 'listings.brands_id'),
+            (f'listings.{top}_id', f'{top}.{top}_id'),
+            *chain,
+        ]
+    return None
+
+
+def _waits(t: Topology, hops: list[tuple[str, str]]) -> str | None:
+    """What the route waits for where it crosses `facts`'s first link:
+    `facts.city`, and `listings.p1_id` beside a key of two columns, point
+    at a column that is not a key; `facts`'s link of two columns is
+    crossed with another."""
+    if t.reach not in ('up', 'two-turn'):
+        return None
+    if t.first == 'value' or (t.first == 'composite' and t.reach == 'two-turn'):
+        return 'not-a-key'
+    if t.first == 'composite' and len(hops) > 1:
+        return 'several-columns'
+    return None
 
 
 def _ids(kind: str, table: str, n: int, rng: np.random.Generator) -> pd.Series:
@@ -847,21 +926,43 @@ def grow(topology: Topology, question: Question, seed: int) -> Grown:
         stypes = {(entity_table, 'value'): question.stype}
     elif question.target == 'parent-static':
         stypes[('countries', 'city')] = 'categorical'
+    hops = _hops(t, path)
     if t.entity == 'value':
         entity = f'{entity_table}.city'
         indices = sorted(entity_frame['city'].dropna().unique().tolist())
     elif t.entity == 'link':
-        assert before is not None
+        assert before is not None and hops is not None
         column = (
             f'ship_{top}_id'
             if (before == 'facts' and t.first == 'role')
             else f'{entity_table}_id'
         )
-        entity = f'{before}.{column}'
+        # The entity's key, its route leaving by the link.
+        entity = f'{entity_table}.{entity_table}_id'
+        hops[0] = (hops[0][0], f'{before}.{column}')
         indices = entity_frame[f'{entity_table}_id'].tolist()
     else:
         entity = f'{entity_table}.{entity_table}_id'
         indices = entity_frame[f'{entity_table}_id'].dropna().unique().tolist()
+    route, waits = None, None
+    if hops is not None and (question.windowed or question.filter == 'entity'):
+        waits = _waits(t, hops)
+        key = keys[entity_table]
+        into = [
+            r
+            for r in links
+            if r.source_table == 'facts'
+            and r.target_table == entity_table
+            and r.target_column in (key if isinstance(key, list) else [key])
+        ]
+        if (
+            waits
+            or len(hops) > 1
+            or len(into) != 1
+            or t.entity == 'link'
+            or question.target == 'rank-linked'
+        ):
+            route = tuple(hops)
     if question.target in ('static', 'parent-static') or (
         question.target == 'linked-static' and t.reach == 'down'
     ):
@@ -888,6 +989,8 @@ def grow(topology: Topology, question: Question, seed: int) -> Grown:
         entity_table,
         [_plain(i) for i in indices],
         candidates and [_plain(c) for c in candidates],
+        route,
+        waits,
     )
 
 
@@ -905,25 +1008,12 @@ class Case:
 
     @property
     def query(self) -> str:
+        grown = self.grown
+        path = (
+            () if grown.route is None or grown.waits else written(grown.route)
+        )
         return self.question.query(
-            self.grown.entity, self.grown.entity_table, self.promo
-        )
-
-    @property
-    def via(self) -> list[str]:
-        """Role fixtures ask about the original parent link unless the entity names its role."""
-        topology = self.grown.topology
-        if topology.first != 'role' or self.grown.entity == 'facts.ship_p1_id':
-            return []
-        crosses = self.question.windowed and topology.reach in (
-            'up',
-            'shared',
-            'two-turn',
-        )
-        return (
-            ['facts.p1_id']
-            if crosses or self.question.filter == 'linked-role'
-            else []
+            grown.entity, grown.entity_table, self.promo, path
         )
 
     @property

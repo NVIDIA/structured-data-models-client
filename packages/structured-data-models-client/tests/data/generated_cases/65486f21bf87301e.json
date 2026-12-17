@@ -127,7 +127,7 @@
   ]
  ],
  "name": "d2_two-turn_plain_int_entity-value_time-text_star1-snow_diamond_hub_self-link_orphan-max-float-numerical-whole-0..30-where-time-frames-s0",
- "query": "PREDICT MAX(facts.value WHERE facts.at > 2024-02-01, 0, 30, days) FOR EACH brands.city",
+ "query": "PREDICT MAX(listings.brands_id -> listings.p2_id -> p2.p2_id -> p1.p2_id -> p1.p1_id -> facts.p1_id -> facts.value WHERE facts.at > 2024-02-01, 0, 30, days) FOR EACH brands.city",
  "settings": {
   "depth": "2",
   "diamond": "True",

@@ -84,7 +84,7 @@
   ]
  ],
  "name": "d1_two-turn_role_int_entity-key_time-linked-avg-float-numerical-nulls-0..30-where-key-sqlite-s0",
- "query": "PREDICT AVG(facts.value WHERE facts.fid > 20, 0, 30, days) FOR EACH brands.brands_id",
+ "query": "PREDICT AVG(listings.brands_id -> listings.p1_id -> p1.p1_id -> facts.p1_id -> facts.value WHERE facts.fid > 20, 0, 30, days) FOR EACH brands.brands_id",
  "settings": {
   "depth": "1",
   "diamond": "False",
@@ -145,8 +145,5 @@
  ],
  "times": {
   "facts": "date_id.date"
- },
- "via": [
-  "facts.p1_id"
- ]
+ }
 }

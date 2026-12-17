@@ -64,6 +64,7 @@
    "part"
   ]
  },
+ "known": "Waits for a link to a column that is not a primary key to be allowed as a step of a written route.",
  "links": [
   [
    "facts",
@@ -109,7 +110,7 @@
   ]
  ],
  "name": "d1_two-turn_composite_text_entity-link_time-text_star2-snow_orphan-count-decimal-numerical-nulls-0..30-where-linked-text-custom-s0",
- "query": "PREDICT COUNT(facts.* WHERE d0.city = 'Paris', 0, 30, days) FOR EACH listings.brands_id",
+ "query": "PREDICT COUNT(facts.* WHERE d0.city = 'Paris', 0, 30, days) FOR EACH brands.brands_id",
  "settings": {
   "depth": "1",
   "diamond": "False",

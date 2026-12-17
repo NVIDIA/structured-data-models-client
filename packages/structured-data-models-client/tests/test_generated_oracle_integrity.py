@@ -32,6 +32,8 @@ def fixture(shape='chain'):
         Relationship('p1', 'p2_id', 'p2', 'p2_id'),
     ]
     entity = 'p2'
+    # The route each query writes, from the entity's key to `facts`.
+    route = (('p2.p2_id', 'p1.p2_id'), ('p1.p1_id', 'facts.p1_id'))
     if shape == 'bridge':
         tables['bridge'] = pd.DataFrame(
             {'bridge_id': [1, 2, 3], 'fid': [1, 1, 2], 'p2_id': [1, 1, 1]}
@@ -40,24 +42,35 @@ def fixture(shape='chain'):
             Relationship('bridge', 'fid', 'facts', 'fid'),
             Relationship('bridge', 'p2_id', 'p2', 'p2_id'),
         ]
-    elif shape == 'shared':
-        tables['cards'] = pd.DataFrame({'cards_id': [1], 'p1_id': [2]})
+        route = (('p2.p2_id', 'bridge.p2_id'), ('bridge.fid', 'facts.fid'))
+    elif shape == 'extension':
+        # A card is keyed by the `p1` row it extends, so the route leaves it
+        # by its key and ends in a step down into it. Card 1's row has no
+        # facts; the facts' row has no card.
+        tables['facts']['p1_id'] = [2, 2]
+        tables['cards'] = pd.DataFrame({'p1_id': [1]})
         links = [links[0], Relationship('cards', 'p1_id', 'p1', 'p1_id')]
         entity = 'cards'
+        route = (('cards.p1_id', 'p1.p1_id'), ('p1.p1_id', 'facts.p1_id'))
     elif shape == 'single':
         links = links[:1]
         entity = 'p1'
+        route = None
+    keys = {t: 'fid' if t == 'facts' else f'{t}_id' for t in tables}
+    if shape == 'extension':
+        keys['cards'] = 'p1_id'
     grown = Grown(
         topology=Topology(),
         tables=tables,
-        keys={t: 'fid' if t == 'facts' else f'{t}_id' for t in tables},
+        keys=keys,
         links=links,
         times={'facts': 'at'},
         stypes={('facts', 'value'): 'numerical'},
-        entity=f'{entity}.{entity}_id',
+        entity=f'{entity}.{keys[entity]}',
         entity_table=entity,
-        indices=tables[entity][f'{entity}_id'].tolist(),
+        indices=tables[entity][keys[entity]].tolist(),
         candidates=None,
+        route=route,
     )
     return Case(grown, Question(), 'frames', 0)
 
@@ -107,9 +120,62 @@ def test_required_links_refuse_incomplete_paths(broken):
 
 
 def test_final_optional_child_absence_keeps_zero():
-    case = fixture('shared')
+    """An entity whose row reaches no fact sums to 0, and a fact whose row
+    has no entity is no missing link.
+
+    Assumptions:
+    - The route's last step goes down into the entity's table.
+    """
+    case = fixture('extension')
     found = oracle.answer(case, context_anchor=ANCHOR)
     assert oracle.label(case, found, 1, ANCHOR) == 0.0
+
+
+@pytest.mark.parametrize(
+    'links,reason',
+    [('none', 'missing-foreign-key'), ('two', 'ambiguous-foreign-key')],
+)
+def test_with_no_path_one_foreign_key_into_the_entity_key_is_needed(
+    links, reason
+):
+    """With no path written, an aggregation has no answer where no
+    foreign key of its table points at the entity's key, or two do.
+
+    Assumptions:
+    - `none`: the entity is `p2`, two links up from `facts`.
+    - `two`: `facts.ship_p1_id` also points at `p1`'s key.
+    """
+    if links == 'none':
+        case = fixture()
+        case.grown.route = None
+    else:
+        case = fixture('single')
+        case.grown.tables['facts']['ship_p1_id'] = [2, 2]
+        case.grown.links.append(
+            Relationship('facts', 'ship_p1_id', 'p1', 'p1_id')
+        )
+    with pytest.raises(oracle.NoAnswer) as error:
+        oracle.answer(case, context_anchor=ANCHOR)
+    assert error.value.reason == reason
+
+
+def test_a_column_read_across_one_of_two_links_has_no_answer():
+    """A filter on `p1`, which two links of `facts` point at, has no
+    answer, though the path written follows one of them.
+
+    Assumptions:
+    - The path written is `facts.p1_id`.
+    """
+    case = fixture('single')
+    tables = case.grown.tables
+    tables['p1']['city'] = ['Paris', 'Lyon']
+    tables['facts']['ship_p1_id'] = [2, 2]
+    case.grown.links.append(Relationship('facts', 'ship_p1_id', 'p1', 'p1_id'))
+    case.grown.route = (('p1.p1_id', 'facts.p1_id'),)
+    case.question = replace(case.question, filter='linked-role')
+    with pytest.raises(oracle.NoAnswer) as error:
+        oracle.answer(case, context_anchor=ANCHOR)
+    assert error.value.reason == 'ambiguous-foreign-key'
 
 
 def test_single_hop_preserves_permissive_unlinked_rows():

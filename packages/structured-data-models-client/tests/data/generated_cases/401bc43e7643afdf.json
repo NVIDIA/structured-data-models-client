@@ -162,7 +162,7 @@
   ]
  ],
  "name": "d2_bridge_plain_text_entity-key_time-text_star1-snow_diamond_hub_orphan-rank-float-numerical-nulls-0..30-where-number-postgres-s0",
- "query": "PREDICT LIST_DISTINCT(facts.d0_id WHERE facts.amount > 15, 0, 30, days) RANK TOP 2 FOR EACH promos.promos_id",
+ "query": "PREDICT LIST_DISTINCT(facts_promos.promos_id -> facts_promos.fid -> facts.fid -> facts.d0_id WHERE facts.amount > 15, 0, 30, days) RANK TOP 2 FOR EACH promos.promos_id",
  "settings": {
   "depth": "2",
   "diamond": "True",

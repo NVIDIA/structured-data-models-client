@@ -81,6 +81,7 @@
    "part"
   ]
  },
+ "known": "Waits for a link to a column that is not a primary key to be allowed as a step of a written route.",
  "links": [
   [
    "facts",

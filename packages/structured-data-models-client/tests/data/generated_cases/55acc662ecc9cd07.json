@@ -84,7 +84,7 @@
   ]
  ],
  "name": "d2_up_value_int_entity-link_time-yyyymmdd_star1_hub-count-bool-numerical-nulls-0..30-where-linked-number-frames-s0",
- "query": "PREDICT COUNT(facts.* WHERE d0.rank > 3, 0, 30, days) FOR EACH p1.p2_id",
+ "query": "PREDICT COUNT(facts.* WHERE d0.rank > 3, 0, 30, days) FOR EACH p2.p2_id",
  "settings": {
   "depth": "2",
   "diamond": "False",

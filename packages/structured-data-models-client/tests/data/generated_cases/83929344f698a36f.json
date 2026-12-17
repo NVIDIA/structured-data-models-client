@@ -105,7 +105,7 @@
   ]
  ],
  "name": "d3_bridge_plain_uuid_entity-value_time-date_star2-count-decimal-numerical-nulls-0..30-where-text-sqlite-s0",
- "query": "PREDICT COUNT(facts.* WHERE facts.status = 'paid', 0, 30, days) FOR EACH promos.city",
+ "query": "PREDICT COUNT(facts_promos.promos_id -> facts_promos.fid -> facts.fid -> facts.* WHERE facts.status = 'paid', 0, 30, days) FOR EACH promos.city",
  "settings": {
   "depth": "3",
   "diamond": "False",

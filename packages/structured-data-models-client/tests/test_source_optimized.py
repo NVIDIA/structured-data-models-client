@@ -442,6 +442,14 @@ def test_sql_and_non_sql_totals_agree(backend, tmp_path):
 def test_whole_path_follows_climb_and_keeps_shared_parent_totals(
     enabled, broken
 ):
+    """Each user's total is its group's events, summed along the written
+    path that climbs twice; a source with path totals reads them in one
+    request.
+
+    Assumptions:
+    - `user_groups` is keyed by `uid`, so a user's first hop reaches one
+      row; user 5's group is null when `broken`.
+    """
     source, _ = fixture(paths=enabled, extra=True)
     source.tables['groups'] = pa.table({'gid': [0, 1, 2]})
     # These facts point directly to groups, whose keys are only 0..2.
@@ -452,21 +460,32 @@ def test_whole_path_follows_climb_and_keeps_shared_parent_totals(
             events['uid'], value_set=source.tables['groups']['gid']
         )
     )
-    source.tables['users'] = source.tables['users'].append_column(
-        'gid', pa.array([0, 0, 1, 1, 2, None if broken else 2])
+    source.tables['user_groups'] = pa.table(
+        {
+            'uid': range(6),
+            'gid': pa.array([0, 0, 1, 1, 2, None if broken else 2]),
+        }
     )
     schema = Schema.from_source(
         source,
-        primary_keys={'users': 'uid', 'groups': 'gid', 'events': 'eid'},
+        primary_keys={
+            'users': 'uid',
+            'user_groups': 'uid',
+            'groups': 'gid',
+            'events': 'eid',
+        },
         time_columns={'events': 'day'},
         relationships=[
-            Relationship('users', 'gid', 'groups', 'gid'),
+            Relationship('users', 'uid', 'user_groups', 'uid'),
+            Relationship('user_groups', 'gid', 'groups', 'gid'),
             Relationship('events', 'uid', 'groups', 'gid'),
         ],
     )
     source.requests.clear()
     result = PredictiveQuery(
-        'PREDICT SUM(events.amount, 0, 30, days) FOR EACH users.uid', schema
+        'PREDICT SUM(user_groups.uid -> user_groups.gid -> groups.gid -> '
+        'events.uid -> events.amount, 0, 30, days) FOR EACH users.uid',
+        schema,
     ).labels(20, anchor_time=ANCHOR)
     assert result.set_index('ENTITY').TARGET.to_dict() == {
         i: 6 for i in range(5 if broken else 6)
@@ -476,6 +495,6 @@ def test_whole_path_follows_climb_and_keeps_shared_parent_totals(
     if enabled:
         assert paths[0].climb == 2
         assert [(h.table.table, h.key, h.column) for h in paths[0].hops] == [
-            ('users', 'uid', 'gid'),
+            ('user_groups', 'uid', 'gid'),
             ('groups', 'gid', 'gid'),
         ]

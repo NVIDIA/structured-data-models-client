@@ -93,7 +93,7 @@
   ]
  ],
  "name": "d3_up_role_int_entity-value_time-text_star2-avg-int-numerical-nulls-0..30-where-text-frames-s0",
- "query": "PREDICT AVG(facts.value WHERE facts.status = 'paid', 0, 30, days) FOR EACH p3.city",
+ "query": "PREDICT AVG(p2.p3_id -> p2.p2_id -> p1.p2_id -> p1.p1_id -> facts.p1_id -> facts.value WHERE facts.status = 'paid', 0, 30, days) FOR EACH p3.city",
  "settings": {
   "depth": "3",
   "diamond": "False",
@@ -159,8 +159,5 @@
  ],
  "times": {
   "facts": "at"
- },
- "via": [
-  "facts.p1_id"
- ]
+ }
 }

@@ -4,13 +4,12 @@
  "context_anchor_time": "2024-03-01",
  "expected": {
   "code": "INVALID_REQUEST",
-  "one_of": [],
-  "refusal": "required-links",
-  "says": [
-   "required links",
-   "requested target windows",
-   "Repair missing parents or bridge entries"
-  ]
+  "one_of": [
+   "foreign keys to",
+   "Multiple relationships join"
+  ],
+  "refusal": "ambiguous-foreign-key",
+  "says": []
  },
  "indices": [
   {
@@ -74,7 +73,7 @@
   ]
  ],
  "name": "d2_up_role_int_entity-key_time-timestamp-sum-float-numerical-nulls-0..30-where-linked-role-frames-s0",
- "query": "PREDICT SUM(facts.value WHERE p1.city = 'Paris', 0, 30, days) FOR EACH p2.p2_id",
+ "query": "PREDICT SUM(p1.p2_id -> p1.p1_id -> facts.p1_id -> facts.value WHERE p1.city = 'Paris', 0, 30, days) FOR EACH p2.p2_id",
  "settings": {
   "depth": "2",
   "diamond": "False",
@@ -125,8 +124,5 @@
  ],
  "times": {
   "facts": "at"
- },
- "via": [
-  "facts.p1_id"
- ]
+ }
 }

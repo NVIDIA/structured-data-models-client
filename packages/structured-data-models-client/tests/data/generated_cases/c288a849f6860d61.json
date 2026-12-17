@@ -70,7 +70,7 @@
   ]
  ],
  "name": "d1_keyless-bridge_plain_int_entity-key_time-timestamp-sum-float-numerical-nulls-0..30-frames-s0",
- "query": "PREDICT SUM(facts.value, 0, 30, days) FOR EACH promos.promos_id",
+ "query": "PREDICT SUM(facts_promos.promos_id -> facts_promos.fid -> facts.fid -> facts.value, 0, 30, days) FOR EACH promos.promos_id",
  "settings": {
   "depth": "1",
   "diamond": "False",

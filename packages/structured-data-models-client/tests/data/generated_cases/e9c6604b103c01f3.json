@@ -3,47 +3,13 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
-  "labels": [
-   {
-    "2023-12-02": [
-     [{"type": "int", "value": 1}, {"type": "float", "value": 0.0}],
-     [{"type": "int", "value": 2}, {"type": "float", "value": 0.0}],
-     [{"type": "int", "value": 3}, {"type": "float", "value": 0.0}],
-     [{"type": "int", "value": 4}, {"type": "float", "value": 0.0}],
-     [{"type": "int", "value": 5}, {"type": "float", "value": 0.0}],
-     [{"type": "int", "value": 6}, {"type": "float", "value": 0.0}],
-     [{"type": "int", "value": 7}, {"type": "float", "value": 0.0}]
-    ],
-    "2024-01-01": [
-     [{"type": "int", "value": 1}, {"type": "float", "value": 0.0}],
-     [{"type": "int", "value": 2}, {"type": "float", "value": 0.0}],
-     [{"type": "int", "value": 3}, {"type": "float", "value": 0.0}],
-     [{"type": "int", "value": 4}, {"type": "float", "value": 0.0}],
-     [{"type": "int", "value": 5}, {"type": "float", "value": 0.0}],
-     [{"type": "int", "value": 6}, {"type": "float", "value": 38.0}],
-     [{"type": "int", "value": 7}, {"type": "float", "value": 0.0}]
-    ],
-    "2024-01-31": [
-     [{"type": "int", "value": 1}, {"type": "float", "value": 0.0}],
-     [{"type": "int", "value": 2}, {"type": "float", "value": 0.0}],
-     [{"type": "int", "value": 3}, {"type": "float", "value": 0.0}],
-     [{"type": "int", "value": 4}, {"type": "float", "value": 0.0}],
-     [{"type": "int", "value": 5}, {"type": "float", "value": 0.0}],
-     [{"type": "int", "value": 6}, {"type": "float", "value": 66.5}],
-     [{"type": "int", "value": 7}, {"type": "float", "value": 0.0}]
-    ],
-    "2024-03-01": [
-     [{"type": "int", "value": 1}, {"type": "float", "value": 0.0}],
-     [{"type": "int", "value": 2}, {"type": "float", "value": 0.0}],
-     [{"type": "int", "value": 3}, {"type": "float", "value": 0.0}],
-     [{"type": "int", "value": 4}, {"type": "float", "value": 0.0}],
-     [{"type": "int", "value": 5}, {"type": "float", "value": 0.0}],
-     [{"type": "int", "value": 6}, {"type": "float", "value": 56.5}],
-     [{"type": "int", "value": 7}, {"type": "float", "value": 0.0}]
-    ]
-   }
+  "code": "INVALID_REQUEST",
+  "one_of": [
+   "foreign keys to",
+   "Multiple relationships join"
   ],
-  "task": "regression"
+  "refusal": "ambiguous-foreign-key",
+  "says": []
  },
  "indices": [
   {
@@ -98,7 +64,7 @@
   ]
  ],
  "name": "d1_up_role_int_entity-key_time-timestamp-sum-float-numerical-nulls-0..30-where-linked-role-frames-s0",
- "query": "PREDICT SUM(facts.value WHERE p1.city = 'Paris', 0, 30, days) FOR EACH p1.p1_id",
+ "query": "PREDICT SUM(facts.p1_id -> facts.value WHERE p1.city = 'Paris', 0, 30, days) FOR EACH p1.p1_id",
  "settings": {
   "depth": "1",
   "diamond": "False",
@@ -144,8 +110,5 @@
  ],
  "times": {
   "facts": "at"
- },
- "via": [
-  "facts.p1_id"
- ]
+ }
 }

@@ -3,15 +3,12 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
-  "labels": [
-   {
-    "2024-03-01": [
-     [{"type": "str", "value": "Lyon"}, {"type": "float", "value": 30.0}],
-     [{"type": "str", "value": "Paris"}, {"type": "float", "value": -0.0}]
-    ]
-   }
-  ],
-  "task": "multiclass_classification"
+  "code": "INVALID_REQUEST",
+  "one_of": [],
+  "refusal": "missing-foreign-key",
+  "says": [
+   "No foreign key of table"
+  ]
  },
  "indices": [
   {

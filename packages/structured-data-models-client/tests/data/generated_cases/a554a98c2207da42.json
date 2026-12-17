@@ -107,7 +107,7 @@
   ]
  ],
  "name": "d2_up_plain_uuid_entity-key_time-timestamp_star1_diamond_hub_self-link-count-float-numerical-whole-10..40-where-linked-text-sqlite-s0",
- "query": "PREDICT COUNT(facts.* WHERE d0.city = 'Paris', 10, 40, days) FOR EACH p2.p2_id",
+ "query": "PREDICT COUNT(p1.p2_id -> p1.p1_id -> facts.p1_id -> facts.* WHERE d0.city = 'Paris', 10, 40, days) FOR EACH p2.p2_id",
  "settings": {
   "depth": "2",
   "diamond": "True",

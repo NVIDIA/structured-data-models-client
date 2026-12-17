@@ -69,7 +69,7 @@
   ]
  ],
  "name": "d1_two-turn_plain_int_entity-key_time-timestamp-binary-float-numerical-whole-0..30-where-key-postgres-s0",
- "query": "PREDICT SUM(facts.value WHERE facts.fid > 20, 0, 30, days) > 20 FOR EACH brands.brands_id",
+ "query": "PREDICT SUM(listings.brands_id -> listings.p1_id -> p1.p1_id -> facts.p1_id -> facts.value WHERE facts.fid > 20, 0, 30, days) > 20 FOR EACH brands.brands_id",
  "settings": {
   "depth": "1",
   "diamond": "False",

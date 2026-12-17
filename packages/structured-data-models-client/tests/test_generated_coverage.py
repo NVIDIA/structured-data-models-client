@@ -87,12 +87,28 @@ class Known:
     refused: Callable[[str], bool] = lambda reason: False
 
 
+#: The oracle's rules that read the aggregation's route.
+ROUTED = ('required-links', 'required-links-or-no-context', 'no-context')
+
 #: What the generator found and is not fixed yet; the first entry that
 #: applies marks the case. Strict: a case that starts passing fails the
 #: run until its entry is removed, so the list never outlives the fix. A
 #: plan item is owner-approved behaviour not built yet
 #: (`generated-coverage.md`, Order 3).
-KNOWN: list[Known] = []
+KNOWN: list[Known] = [
+    Known(
+        applies=lambda case: case.grown.waits == 'not-a-key',
+        why='Waits for a link to a column that is not a primary key to be '
+        'allowed as a step of a written route.',
+        refused=lambda reason: reason in ROUTED,
+    ),
+    Known(
+        applies=lambda case: case.grown.waits == 'several-columns',
+        why='Waits for a route of two or more links to cross a link of '
+        'several columns.',
+        refused=lambda reason: reason in ROUTED,
+    ),
+]
 
 
 def known(case: Case) -> str | None:
@@ -377,8 +393,6 @@ def _saved_input(case: Case) -> dict[str, Any]:
         'anchor_time': str(PREDICT_AT.date()),
         'context_anchor_time': str(CONTEXT_AT.date()),
     }
-    if case.via:
-        out['via'] = case.via
     return out
 
 
