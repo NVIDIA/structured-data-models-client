@@ -695,6 +695,7 @@ mod tests {
                 .collect(),
             primary_key: Some("id".into()),
             time_column: None,
+            later_time_columns: Vec::new(),
             end_time_column: None,
         }
     }

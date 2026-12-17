@@ -231,7 +231,7 @@ pub fn assemble_converted(
     mut description: SourceDescription,
     choices: Vec<TimeChoice>,
     primary_keys: &BTreeMap<String, ops::Given<Option<Vec<String>>>>,
-    time_columns: &BTreeMap<String, ops::Given<Option<String>>>,
+    time_columns: &BTreeMap<String, ops::Given<Option<ops::TimeColumns>>>,
     relationships: Option<&[Link]>,
 ) -> Result<Assembled, CoreError> {
     apply_described_keys_and_times(&mut description.tables, primary_keys, time_columns)?;
@@ -262,7 +262,7 @@ pub fn assemble_frames(
     mut description: SourceDescription,
     choices: Vec<TimeChoice>,
     primary_keys: &BTreeMap<String, ops::Given<Option<Vec<String>>>>,
-    time_columns: &BTreeMap<String, ops::Given<Option<String>>>,
+    time_columns: &BTreeMap<String, ops::Given<Option<ops::TimeColumns>>>,
     relationships: Option<&[Link]>,
 ) -> Result<Assembled, CoreError> {
     if description.tables.len() != choices.len() {
@@ -565,6 +565,7 @@ fn described_table(table: InferredTable, duplicates: Option<Scalar>) -> Describe
             .collect(),
         primary_key: table.primary_key,
         time_column: table.time_column,
+        later_time_columns: table.later_time_columns,
         end_time_column: None,
         time_column_inferred: None,
         duplicate_keys: duplicates,
@@ -696,7 +697,7 @@ fn named_link(refused: CoreError, link: &[ColumnRef]) -> CoreError {
 pub fn apply_keys_and_times(
     tables: &mut [InferredTable],
     primary_keys: &BTreeMap<String, ops::Given<Option<Vec<String>>>>,
-    time_columns: &BTreeMap<String, ops::Given<Option<String>>>,
+    time_columns: &BTreeMap<String, ops::Given<Option<ops::TimeColumns>>>,
 ) -> Result<(), CoreError> {
     if primary_keys.is_empty() && time_columns.is_empty() {
         return Ok(());
@@ -710,6 +711,7 @@ pub fn apply_keys_and_times(
     for (table, updated) in tables.iter_mut().zip(described) {
         table.primary_key = updated.primary_key;
         table.time_column = updated.time_column;
+        table.later_time_columns = updated.later_time_columns;
         for (column, updated) in table.columns.iter_mut().zip(updated.columns) {
             column.stype = updated.stype;
             column.stype_before_key = updated.stype_before_key;
@@ -721,7 +723,7 @@ pub fn apply_keys_and_times(
 fn apply_described_keys_and_times(
     tables: &mut [DescribedTable],
     primary_keys: &BTreeMap<String, ops::Given<Option<Vec<String>>>>,
-    time_columns: &BTreeMap<String, ops::Given<Option<String>>>,
+    time_columns: &BTreeMap<String, ops::Given<Option<ops::TimeColumns>>>,
 ) -> Result<(), CoreError> {
     let find =
         |tables: &mut [DescribedTable], name: &str, field: &str| -> Result<usize, CoreError> {
@@ -831,10 +833,18 @@ fn apply_described_keys_and_times(
             }
             ops::Given::Value(None) => {
                 table.time_column = None;
+                table.later_time_columns.clear();
                 continue;
             }
-            ops::Given::Value(Some(column)) => column,
+            ops::Given::Value(Some(columns)) => columns.names(),
         };
+        let Some((column, later)) = column.split_first() else {
+            // A list naming no column names no time column.
+            table.time_column = None;
+            table.later_time_columns.clear();
+            continue;
+        };
+        later_time_columns(table, name, column, later)?;
         // A time read through a link names no column of the table: its path
         // is resolved once the links are (`sdm_schema::derive`,
         // [`time_paths`]).
@@ -873,6 +883,42 @@ fn apply_described_keys_and_times(
         timed.stype = Stype::Timestamp;
         table.time_column = Some(column.clone());
     }
+    Ok(())
+}
+
+/// The time columns `table` names after `first`, each read as a timestamp;
+/// a name given twice is taken once.
+fn later_time_columns(
+    table: &mut DescribedTable,
+    name: &str,
+    first: &str,
+    later: &[String],
+) -> Result<(), CoreError> {
+    let mut held: Vec<String> = Vec::new();
+    for column in later {
+        if column == first || held.contains(column) {
+            continue;
+        }
+        let Some(at) = table.columns.iter().position(|c| c.name == *column) else {
+            let columns: Vec<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
+            return Err(no_column(name, column, "time_columns", &columns));
+        };
+        let timed = &mut table.columns[at];
+        if timed.timestamp_format.is_none()
+            && !matches!(timed.dtype, Dtype::Date | Dtype::Time | Dtype::String)
+        {
+            return Err(meaning_not_carried(
+                name,
+                column,
+                timed.dtype.wire_name(),
+                "timestamp",
+                "time_columns",
+            ));
+        }
+        timed.stype = Stype::Timestamp;
+        held.push(column.clone());
+    }
+    table.later_time_columns = held;
     Ok(())
 }
 

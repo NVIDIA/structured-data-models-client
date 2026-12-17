@@ -56,6 +56,7 @@ fn table(name: &str) -> Table {
         ],
         primary_key: Some("eid".into()),
         time_column: Some("ts".into()),
+        later_time_columns: Vec::new(),
         end_time_column: None,
     }
 }

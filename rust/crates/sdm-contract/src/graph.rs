@@ -63,6 +63,8 @@ pub struct GraphTable {
     /// The key's columns, in the key's order: none, one, or several.
     pub key: Vec<String>,
     pub time_column: Option<String>,
+    /// The table's other declared time columns, in order.
+    pub later_time_columns: Vec<String>,
     pub end_time_column: Option<String>,
 }
 

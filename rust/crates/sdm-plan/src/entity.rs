@@ -188,6 +188,7 @@ pub(crate) fn entity(graph: &SchemaGraph, column: &ColumnRef) -> Entity {
             columns,
             key: vec![table.key.clone()],
             time_column: timed.then(|| names::VALUE_FIRST.to_owned()),
+            later_time_columns: Vec::new(),
             end_time_column: None,
         });
         values.push(table.name.clone());
@@ -226,6 +227,7 @@ mod tests {
             columns,
             key: vec![key.to_owned()],
             time_column: time.map(str::to_owned),
+            later_time_columns: Vec::new(),
             end_time_column: None,
         }
     }

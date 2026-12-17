@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sdm_contract::ops::{
     ColumnRef, DescribedColumn, DescribedTable, Dtype, Given, SchemaEdit, SourceDescription, Stype,
+    TimeColumns,
 };
 use sdm_contract::{ColumnType, CoreError, Detail, ErrorCode, Scalar};
 use sdm_schema::edit::{self, Edited};
@@ -94,6 +95,7 @@ fn shop() -> SourceDescription {
                 columns: users,
                 primary_key: vec!["user_id".into()],
                 time_column: Some("signup".into()),
+                later_time_columns: Vec::new(),
                 end_time_column: None,
                 time_column_inferred: None,
                 duplicate_keys: Some(Scalar::UInt64(0)),
@@ -105,6 +107,7 @@ fn shop() -> SourceDescription {
                 columns: orders,
                 primary_key: vec!["order_id".into()],
                 time_column: Some("ts".into()),
+                later_time_columns: Vec::new(),
                 end_time_column: None,
                 time_column_inferred: None,
                 duplicate_keys: Some(Scalar::UInt64(0)),
@@ -154,7 +157,7 @@ fn key(table: &str, key: Option<&[&str]>) -> SchemaEdit {
 fn time(table: &str, column: Option<&str>) -> SchemaEdit {
     SchemaEdit::TimeColumn {
         table: table.into(),
-        column: Given::Value(column.map(Into::into)),
+        column: Given::Value(column.map(|name| TimeColumns::One(name.into()))),
     }
 }
 

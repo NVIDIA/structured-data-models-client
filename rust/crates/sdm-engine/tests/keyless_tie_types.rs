@@ -41,6 +41,7 @@ fn keyless_ties_preserve_types_without_reinterpreting_keyed_tables() {
         ],
         primary_key: None,
         time_column: Some("at".into()),
+        later_time_columns: Vec::new(),
         end_time_column: None,
     };
     let terms = tie_break(&table, "number", NullOrder::Last).unwrap().0;

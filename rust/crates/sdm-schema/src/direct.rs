@@ -243,6 +243,7 @@ pub fn infer_with_time(
         columns,
         primary_key,
         time_column: time.column.clone(),
+        later_time_columns: Vec::new(),
         time: time.clone(),
         left_out: vec![],
         unread_times: vec![],

@@ -10,10 +10,11 @@
 //! check that holds the schema `materialize` is handed, each refusal
 //! seeded.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use sdm_contract::ops::{
     ColumnRef, DescribedColumn, DescribedTable, Dtype, Given as Written, SourceDescription, Stype,
+    TimeColumns,
 };
 use sdm_contract::{
     Code, ColumnType, CoreWarning, Detail, ErrorCode, Scalar, Sentence, WarningCode,
@@ -161,6 +162,7 @@ fn table(name: &str, columns: Vec<InferredColumn>, key: Option<&str>) -> Inferre
         primary_key: key.map(Into::into).into_iter().collect(),
         time: TimeChoice::default(),
         time_column: None,
+        later_time_columns: Vec::new(),
         unique: Vec::new(),
         declared,
     }
@@ -705,7 +707,10 @@ fn keys_and_time_columns_named_are_applied_and_checked() {
             .collect();
         let times = times
             .iter()
-            .map(|(t, c)| ((*t).to_owned(), Written::Value(c.map(str::to_owned))))
+            .map(|(t, c)| {
+                let column = c.map(|name| TimeColumns::One(name.to_owned()));
+                ((*t).to_owned(), Written::Value(column))
+            })
             .collect();
         assemble::apply_keys_and_times(&mut tables, &keys, &times).map(|()| tables)
     };
@@ -783,6 +788,66 @@ fn keys_and_time_columns_named_are_applied_and_checked() {
     // A float among them is taken, as the reference's `from_source` takes
     // one (its engine refuses it only as it folds the key).
     assert!(named(&[("orders", &["order_id", "price"])], &[]).is_ok());
+}
+
+/// Orders holding `placed`, a date, and `shipped`, text, after their key,
+/// user and price; and users.
+fn shipped_orders() -> Vec<InferredTable> {
+    let mut tables = vec![orders(Dtype::Int), users()];
+    tables[0]
+        .columns
+        .push(column("placed", Dtype::Date, Stype::Timestamp));
+    tables[0]
+        .columns
+        .push(column("shipped", Dtype::String, Stype::Text));
+    tables
+}
+
+/// [`shipped_orders`] with the time columns `names` named on orders.
+fn timed(names: &[&str]) -> Result<Vec<InferredTable>, sdm_contract::CoreError> {
+    let mut tables = shipped_orders();
+    let names = names.iter().map(|name| (*name).to_owned()).collect();
+    let times = BTreeMap::from([(
+        "orders".to_owned(),
+        Written::Value(Some(TimeColumns::Several(names))),
+    )]);
+    assemble::apply_keys_and_times(&mut tables, &BTreeMap::new(), &times).map(|()| tables)
+}
+
+/// Time columns named as a list: the first is the table's time, the others
+/// its later time columns in order, each read as a timestamp; a name given
+/// twice is taken once.
+///
+/// Assumptions:
+/// - Orders hold `placed`, a date, and `shipped`, text not yet read as a
+///   time.
+#[test]
+fn time_columns_named_as_a_list_take_the_first_as_the_time() {
+    let tables = timed(&["placed", "shipped", "shipped"]).unwrap();
+    assert_eq!(tables[0].time_column.as_deref(), Some("placed"));
+    assert_eq!(tables[0].later_time_columns, ["shipped"]);
+    assert_eq!(tables[0].columns[4].stype, Stype::Timestamp);
+}
+
+/// A later time column the table lacks, or one that cannot hold a time, is
+/// refused, naming the field.
+///
+/// Assumptions:
+/// - Orders hold no `nowhere`, and their `price` is a float.
+#[test]
+fn a_later_time_column_that_cannot_hold_a_time_is_refused() {
+    for (later, sentence) in [
+        ("nowhere", Sentence::NoColumn),
+        ("price", Sentence::MeaningNotCarried),
+    ] {
+        let error = timed(&["placed", later]).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert_eq!(error.sentence, sentence);
+        assert_eq!(
+            error.fields.get("field"),
+            Some(&Detail::text("time_columns"))
+        );
+    }
 }
 
 /// The relationships a caller gives are the schema's, in place of

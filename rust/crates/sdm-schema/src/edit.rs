@@ -23,7 +23,7 @@
 //! edited by its data type, as the reference's setters edit any column.
 
 use sdm_contract::ops::{
-    ColumnRef, DescribedTable, Dtype, Given, SchemaEdit, SourceDescription, Stype,
+    ColumnRef, DescribedTable, Dtype, Given, SchemaEdit, SourceDescription, Stype, TimeColumns,
 };
 use sdm_contract::{CoreError, CoreWarning, Detail, Scalar, Sentence};
 
@@ -405,12 +405,12 @@ fn primary_key(
 fn time_column(
     description: &mut SourceDescription,
     table: &str,
-    column: &Given<Option<String>>,
+    column: &Given<Option<TimeColumns>>,
     supports: Supports<'_>,
     types: &HostTypes,
 ) -> Result<Option<ColumnRef>, CoreError> {
     let at = table_at(description, table, "time_column")?;
-    let name = match column {
+    let names = match column {
         Given::Unreadable | Given::Spelled(_) => {
             return Err(time_column_not_a_name(
                 table,
@@ -419,12 +419,33 @@ fn time_column(
                 &columns_of(&description.tables[at]),
             ));
         }
-        Given::Value(None) => {
-            description.tables[at].time_column = None;
-            return Ok(None);
-        }
-        Given::Value(Some(name)) => name,
+        Given::Value(None) => &[][..],
+        Given::Value(Some(columns)) => columns.names(),
     };
+    let Some((name, later)) = names.split_first() else {
+        description.tables[at].time_column = None;
+        description.tables[at].later_time_columns.clear();
+        return Ok(None);
+    };
+    // Each later one a column of the table read as a time; a name given
+    // twice is taken once.
+    let mut held: Vec<String> = Vec::new();
+    for column in later {
+        if column == name || held.contains(column) {
+            continue;
+        }
+        assign(
+            description,
+            at,
+            column,
+            Stype::Timestamp,
+            supports,
+            "time_column",
+            types,
+        )?;
+        held.push(column.clone());
+    }
+    description.tables[at].later_time_columns = held;
     // A path up the table's links, its time read through them
     // (`sdm_schema::derive`).
     if description.tables[at]

@@ -58,6 +58,7 @@ fn table(name: &str, columns: Vec<DescribedColumn>, key: &[&str]) -> DescribedTa
         columns,
         primary_key: key.iter().map(|k| (*k).to_owned()).collect(),
         time_column: None,
+        later_time_columns: Vec::new(),
         end_time_column: None,
         time_column_inferred: None,
         duplicate_keys: None,

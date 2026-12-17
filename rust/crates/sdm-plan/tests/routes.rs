@@ -56,6 +56,7 @@ fn shape(tables: &[(&str, &str, Option<&str>, &[&str])], links: &[&str]) -> Sche
                     columns: all,
                     key: vec![(*key).into()],
                     time_column: time.map(Into::into),
+                    later_time_columns: Vec::new(),
                     end_time_column: None,
                 }
             })
@@ -335,7 +336,7 @@ fn hop(start: &str, end: &str) -> JoinHop {
 /// - The expected paths are the ones the search itself made for these
 ///   routes before it stopped handing paths out.
 #[test]
-fn a_written_route_is_the_path_the_search_finds_for_it() {
+fn a_written_route_is_a_candidate_and_reads_into_its_path() {
     let managers = shape(
         &[("employees", "employee_id", Some("at"), &["manager_id"])],
         &["employees.manager_id->employees.employee_id"],

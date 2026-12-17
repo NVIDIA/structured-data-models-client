@@ -716,6 +716,26 @@ pub struct DescribeSource {
     pub check_keys: bool,
 }
 
+/// A table's time columns as the caller declares them: one name, or a list
+/// whose first says when a row is known and whose others are blanked
+/// while after an example's cut-off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum TimeColumns {
+    One(String),
+    Several(Vec<String>),
+}
+
+impl TimeColumns {
+    /// The names, the first one first.
+    pub fn names(&self) -> &[String] {
+        match self {
+            TimeColumns::One(name) => std::slice::from_ref(name),
+            TimeColumns::Several(names) => names,
+        }
+    }
+}
+
 /// The tables a source is described by, and what the caller declared of
 /// them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -733,10 +753,11 @@ pub struct SourceSpec {
     /// sequence of names (the conformance rule on [`Given`]), which the
     /// core refuses.
     pub primary_keys: BTreeMap<String, Given<Option<Vec<String>>>>,
-    /// Declared time columns, by the schema's name of the table: a name,
-    /// `null` saying the table has none, as the caller's `None` does
-    ///, or `unreadable` for a value that is not a name.
-    pub time_columns: BTreeMap<String, Given<Option<String>>>,
+    /// Declared time columns, by the schema's name of the table: a name or
+    /// a list of names ([`TimeColumns`]), `null` saying the table has none,
+    /// as the caller's `None` does, or `unreadable` for a value that is not
+    /// a name.
+    pub time_columns: BTreeMap<String, Given<Option<TimeColumns>>>,
     /// The relationships given, each `[foreign key, referenced key]` by the
     /// schema's names, in place of the declared and inferred ones; an empty
     /// list says there are none. Left out, they are the source's declared
@@ -834,6 +855,10 @@ pub struct DescribedTable {
     pub columns: Vec<DescribedColumn>,
     pub primary_key: Vec<String>,
     pub time_column: Option<String>,
+    /// The table's other declared time columns, in order, each blanked on a
+    /// row while after its example's cut-off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub later_time_columns: Vec<String>,
     /// Optional exclusive end of sampled entity validity. Null cells mean no end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_time_column: Option<String>,
@@ -1059,6 +1084,9 @@ pub struct HeldTable {
     pub columns: Vec<HeldColumn>,
     pub primary_key: Vec<String>,
     pub time_column: Option<String>,
+    /// The table's other declared time columns ([`DescribedTable::later_time_columns`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub later_time_columns: Vec<String>,
     /// Optional exclusive end of sampled entity validity. Null cells mean no end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_time_column: Option<String>,
@@ -1189,11 +1217,11 @@ pub enum SchemaEdit {
         table: String,
         key: Given<Option<Vec<String>>>,
     },
-    /// A table's time column set (`schema[table].time_column = column`),
-    /// or cleared (`null`).
+    /// A table's time columns set (`schema[table].time_column = column`),
+    /// one name or a list ([`TimeColumns`]), or cleared (`null`).
     TimeColumn {
         table: String,
-        column: Given<Option<String>>,
+        column: Given<Option<TimeColumns>>,
     },
     EndTimeColumn {
         table: String,

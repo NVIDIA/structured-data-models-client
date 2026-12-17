@@ -384,6 +384,15 @@ impl Snapshot {
                         .collect::<Vec<_>>())
                 })
                 .transpose()?;
+            // A later time column is typed as the first one is.
+            for column in &table.later_time_columns {
+                if !matches!(
+                    named(&rows, column)?.data_type(),
+                    DataType::Timestamp(TimeUnit::Nanosecond, None)
+                ) {
+                    return Err(crate::not_yet("frame_time_type"));
+                }
+            }
             let identity = identities.remove(&table.name);
             if identity.as_ref().is_some_and(|identity| {
                 identity.values.len() != rows.num_rows() || identity.values.null_count() != 0

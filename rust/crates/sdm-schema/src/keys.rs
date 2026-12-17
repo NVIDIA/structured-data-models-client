@@ -343,6 +343,7 @@ pub fn hold_frame(
         primary_key: table.primary_key.clone(),
         time: Default::default(),
         time_column: table.time_column.clone(),
+        later_time_columns: Vec::new(),
         unique: vec![],
         declared: Default::default(),
     };

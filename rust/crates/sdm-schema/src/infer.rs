@@ -264,6 +264,8 @@ pub struct InferredTable {
     /// The table's time column: inference's choice until the caller names
     /// one (`crate::assemble::apply_keys_and_times`).
     pub time_column: Option<String>,
+    /// The table's other time columns the caller names, in order.
+    pub later_time_columns: Vec<String>,
     /// The column sets the catalog declares a primary or unique key over
     /// that the source enforces, refusing to repeat them
     /// ([`CatalogKey::enforced`]).
@@ -984,6 +986,7 @@ fn preview_with(
             primary_key: key,
             time: TimeChoice::default(),
             time_column: None,
+            later_time_columns: Vec::new(),
             unique,
             declared: keyed.declared.clone(),
         },

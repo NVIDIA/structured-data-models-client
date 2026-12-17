@@ -30,6 +30,7 @@ fn shop() -> SchemaGraph {
         name: "items".into(),
         key: vec!["item_id".into()],
         time_column: Some("created_at".into()),
+        later_time_columns: Vec::new(),
         end_time_column: None,
         columns: [
             ("item_id", Dtype::Int, Stype::Id),
@@ -175,7 +176,7 @@ fn implicit_ancestor_and_descendant_conjunction_is_ambiguous() {
 /// Assumptions:
 /// - Users have many orders, and orders many items.
 #[test]
-fn related_row_disjunction_keeps_its_existing_meaning() {
+fn an_entity_filter_joining_related_rows_by_or_is_refused() {
     check(
         &shop(),
         &format!("{TARGET} WHERE orders.status = 'paid' OR items.sku = 'X'"),

@@ -30,6 +30,7 @@ fn snapshot() -> (Graph, Snapshot) {
                 columns: vec![],
                 primary_key: Some("id".to_owned()),
                 time_column: None,
+                later_time_columns: Vec::new(),
 
                 end_time_column: None,
             })

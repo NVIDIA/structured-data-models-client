@@ -12,6 +12,7 @@ use sdm_contract::data::{DataRequest, ProviderChoice, ProviderError};
 use sdm_contract::facts::PlatformFacts;
 use sdm_contract::ops::{
     DescribeSource, Given, NamedTable, Operation, OperationResult, SourceDescription, SourceSpec,
+    TimeColumns,
 };
 use sdm_contract::run::StartRun;
 use sdm_contract::{CONTRACT_VERSION, ColumnType, ErrorCode, HostFacts, Scalar, Step, Unit};
@@ -1059,6 +1060,7 @@ fn held(description: &SourceDescription) -> sdm_contract::ops::HeldSchema {
                     .collect(),
                 primary_key: table.primary_key.clone(),
                 time_column: table.time_column.clone(),
+                later_time_columns: table.later_time_columns.clone(),
                 end_time_column: table.end_time_column.clone(),
                 duplicate_keys: None,
             })
@@ -1475,7 +1477,10 @@ fn a_views_caller_overrides_use_common_key_time_and_relationship_rules() {
             ..source_spec()
         },
         SourceSpec {
-            time_columns: BTreeMap::from([("orders".into(), Given::Value(Some("absent".into())))]),
+            time_columns: BTreeMap::from([(
+                "orders".into(),
+                Given::Value(Some(TimeColumns::One("absent".into()))),
+            )]),
             ..source_spec()
         },
     ] {

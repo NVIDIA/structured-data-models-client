@@ -1970,6 +1970,13 @@
             "null"
           ]
         },
+        "later_time_columns": {
+          "description": "The table's other declared time columns ([`DescribedTable::later_time_columns`]).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "end_time_column": {
           "description": "Optional exclusive end of sampled entity validity. Null cells mean no end.",
           "type": [
@@ -8401,9 +8408,13 @@
           "type": "object",
           "properties": {
             "value": {
-              "type": [
-                "string",
-                "null"
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TimeColumns"
+                },
+                {
+                  "type": "null"
+                }
               ]
             }
           },
@@ -8423,6 +8434,20 @@
             "spelled"
           ],
           "additionalProperties": false
+        }
+      ]
+    },
+    "TimeColumns": {
+      "description": "A table's time columns as the caller declares them: one name, or a list\nwhose first says when a row is known and whose others are blanked\nwhile after an example's cut-off.",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       ]
     },
@@ -11669,7 +11694,7 @@
           }
         },
         "time_columns": {
-          "description": "Declared time columns, by the schema's name of the table: a name,\n`null` saying the table has none, as the caller's `None` does\n, or `unreadable` for a value that is not a name.",
+          "description": "Declared time columns, by the schema's name of the table: a name or\na list of names ([`TimeColumns`]), `null` saying the table has none,\nas the caller's `None` does, or `unreadable` for a value that is not\na name.",
           "type": "object",
           "additionalProperties": {
             "$ref": "#/$defs/Given3"
@@ -11795,6 +11820,13 @@
             "string",
             "null"
           ]
+        },
+        "later_time_columns": {
+          "description": "The table's other declared time columns, in order, each blanked on a\nrow while after its example's cut-off.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "end_time_column": {
           "description": "Optional exclusive end of sampled entity validity. Null cells mean no end.",
@@ -12055,7 +12087,7 @@
           ]
         },
         {
-          "description": "A table's time column set (`schema[table].time_column = column`),\nor cleared (`null`).",
+          "description": "A table's time columns set (`schema[table].time_column = column`),\none name or a list ([`TimeColumns`]), or cleared (`null`).",
           "type": "object",
           "properties": {
             "table": {
@@ -12083,7 +12115,7 @@
               "type": "string"
             },
             "column": {
-              "$ref": "#/$defs/Given3"
+              "$ref": "#/$defs/Given5"
             },
             "edit": {
               "type": "string",
@@ -12152,7 +12184,7 @@
             "links": {
               "type": "array",
               "items": {
-                "$ref": "#/$defs/Given5"
+                "$ref": "#/$defs/Given6"
               }
             },
             "edit": {
@@ -12204,6 +12236,44 @@
       ]
     },
     "Given5": {
+      "description": "A value a caller gave an edit or `describe_source`: the value, as the\ncontract writes it, or a value of the host's own no contract type holds\n(a key named by a number, a set of names, a relationship that is not\none), which the core refuses as the reference refuses it.\n\nThe conformance rule every host holds to: the host's\nnull or none is `{\"value\": null}`; text is the value; a finite, ordered\ncollection read once without error, every member non-null text, is a\nlist of those texts; a collection with a null, non-text or nested\nmember, a collection with no order, a mapping, binary data, a number, a\nboolean, a temporal value or anything else is `unreadable`. Text the\nhost cannot encode as UTF-8 is the host's encoding refusal, and an\nerror raised while reading a collection is the caller's, never\n`unreadable`. Whether a value is valid (an empty key, a column the\ntable lacks) is the core's call, never the host's.\n\nA value no contract type holds may instead be given `{\"spelled\":\n\"<text>\"}`, the text the host's language shows it as (in Python, its\n`repr`): the core takes it as `unreadable` and names it in its refusal\n(`given`), as the reference names it, a value of the caller's own call\n.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "unreadable"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "value": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "spelled": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "spelled"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Given6": {
       "description": "A value a caller gave an edit or `describe_source`: the value, as the\ncontract writes it, or a value of the host's own no contract type holds\n(a key named by a number, a set of names, a relationship that is not\none), which the core refuses as the reference refuses it.\n\nThe conformance rule every host holds to: the host's\nnull or none is `{\"value\": null}`; text is the value; a finite, ordered\ncollection read once without error, every member non-null text, is a\nlist of those texts; a collection with a null, non-text or nested\nmember, a collection with no order, a mapping, binary data, a number, a\nboolean, a temporal value or anything else is `unreadable`. Text the\nhost cannot encode as UTF-8 is the host's encoding refusal, and an\nerror raised while reading a collection is the caller's, never\n`unreadable`. Whether a value is valid (an empty key, a column the\ntable lacks) is the core's call, never the host's.\n\nA value no contract type holds may instead be given `{\"spelled\":\n\"<text>\"}`, the text the host's language shows it as (in Python, its\n`repr`): the core takes it as `unreadable` and names it in its refusal\n(`given`), as the reference names it, a value of the caller's own call\n.",
       "oneOf": [
         {

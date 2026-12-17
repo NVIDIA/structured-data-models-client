@@ -234,6 +234,7 @@ mod tests {
                         .collect(),
                     primary_key: vec!["id".into()],
                     time_column: (*name == "items").then(|| "at".into()),
+                    later_time_columns: Vec::new(),
                     end_time_column: None,
                     time_column_inferred: None,
                     duplicate_keys: None,
@@ -388,6 +389,7 @@ mod tests {
                             columns: vec![],
                             primary_key: Some("id".into()),
                             time_column: (name == "items").then(|| "at".into()),
+                            later_time_columns: Vec::new(),
                             end_time_column: None,
                         })
                         .collect(),

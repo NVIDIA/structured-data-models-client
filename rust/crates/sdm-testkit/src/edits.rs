@@ -119,7 +119,7 @@ impl SchemaEdit {
             },
             SchemaEdit::SetTimeColumn { table, column } => ops::SchemaEdit::TimeColumn {
                 table: table.clone(),
-                column: Given::Value(Some(column.clone())),
+                column: Given::Value(Some(ops::TimeColumns::One(column.clone()))),
             },
             SchemaEdit::SetStype {
                 table,
@@ -187,6 +187,7 @@ pub fn held(described: &SourceDescription) -> HeldSchema {
                     .collect(),
                 primary_key: table.primary_key.clone(),
                 time_column: table.time_column.clone(),
+                later_time_columns: table.later_time_columns.clone(),
                 end_time_column: table.end_time_column.clone(),
                 duplicate_keys: table.duplicate_keys.clone(),
             })
@@ -225,6 +226,7 @@ pub fn described(held: &HeldSchema) -> Option<SourceDescription> {
             columns,
             primary_key: table.primary_key.clone(),
             time_column: table.time_column.clone(),
+            later_time_columns: table.later_time_columns.clone(),
             end_time_column: table.end_time_column.clone(),
             time_column_inferred: None,
             duplicate_keys: table.duplicate_keys.clone(),

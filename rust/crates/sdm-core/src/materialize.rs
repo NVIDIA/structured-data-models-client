@@ -1289,47 +1289,54 @@ pub(crate) fn aliased<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a Arra
     })
 }
 
-/// Hide future end dates only in owned model-input columns, per sampled copy.
+/// Hide future end dates and later times only in owned model-input
+/// columns, per sampled copy.
 pub(crate) fn mask_future_end_times(
     graph: &Graph,
     walked: &mut crate::subgraph::Walked,
     anchors: &[i64],
 ) -> Result<(), CoreError> {
     for table in &mut walked.tables {
-        let Some(end) = graph
-            .table(&table.name)
-            .and_then(|t| t.end_time_column.as_ref())
-        else {
+        let Some(described) = graph.table(&table.name) else {
             continue;
         };
-        let Some((_, sdm_request::payload::SampledColumn::Arrow(values))) =
-            table.columns.iter_mut().find(|(name, _)| name == end)
-        else {
-            continue;
-        };
-        let times = times_ns(values, end)?;
-        let indices = times
+        for end in described
+            .end_time_column
             .iter()
-            .enumerate()
-            .map(|(row, value)| {
-                let batch = table
-                    .batch
-                    .get(row)
-                    .ok_or_else(|| internal("end-time rows misaligned"))?;
-                let anchor = anchors
-                    .get(*batch)
-                    .ok_or_else(|| internal("end-time anchor absent"))?;
-                Ok::<_, CoreError>(if value.is_some_and(|value| value > *anchor) {
-                    None
-                } else {
-                    Some(row as u64)
+            .chain(&described.later_time_columns)
+        {
+            let Some((_, sdm_request::payload::SampledColumn::Arrow(values))) =
+                table.columns.iter_mut().find(|(name, _)| name == end)
+            else {
+                continue;
+            };
+            let times = times_ns(values, end)?;
+            let indices = times
+                .iter()
+                .enumerate()
+                .map(|(row, value)| {
+                    let batch = table
+                        .batch
+                        .get(row)
+                        .ok_or_else(|| internal("end-time rows misaligned"))?;
+                    let anchor = anchors
+                        .get(*batch)
+                        .ok_or_else(|| internal("end-time anchor absent"))?;
+                    Ok::<_, CoreError>(if value.is_some_and(|value| value > *anchor) {
+                        None
+                    } else {
+                        Some(row as u64)
+                    })
                 })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if indices.iter().any(Option::is_none) {
-            *values =
-                arrow_select::take::take(values, &arrow_array::UInt64Array::from(indices), None)
-                    .map_err(|_| internal("end-time mask failed"))?;
+                .collect::<Result<Vec<_>, _>>()?;
+            if indices.iter().any(Option::is_none) {
+                *values = arrow_select::take::take(
+                    values,
+                    &arrow_array::UInt64Array::from(indices),
+                    None,
+                )
+                .map_err(|_| internal("end-time mask failed"))?;
+            }
         }
     }
     Ok(())

@@ -474,6 +474,7 @@ pub(super) fn add(
             columns,
             primary_key: Some(table.key.clone()),
             time_column: timed.then(|| FIRST.to_owned()),
+            later_time_columns: Vec::new(),
             end_time_column: None,
         });
         for linked in &table.columns {

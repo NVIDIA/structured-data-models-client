@@ -418,6 +418,7 @@ pub fn observe(input: SchemaObservation) -> Result<(ObservedSchema, Vec<CoreWarn
                 columns,
                 primary_key: primary_key.into_iter().collect(),
                 time_column: time_column.clone(),
+                later_time_columns: Vec::new(),
                 time: TimeChoice {
                     column: time_column,
                     ..TimeChoice::default()

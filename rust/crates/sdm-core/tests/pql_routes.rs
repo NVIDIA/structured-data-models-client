@@ -47,6 +47,7 @@ fn schema(keys: usize, plain: bool) -> SchemaGraph {
                 name: "users".into(),
                 key: vec!["user_id".into()],
                 time_column: None,
+                later_time_columns: Vec::new(),
                 end_time_column: None,
                 columns: vec![column("user_id", Dtype::Int, Stype::Id)],
             },
@@ -54,6 +55,7 @@ fn schema(keys: usize, plain: bool) -> SchemaGraph {
                 name: "events".into(),
                 key: vec!["event_id".into()],
                 time_column: Some("at".into()),
+                later_time_columns: Vec::new(),
                 end_time_column: None,
                 columns: events,
             },
@@ -181,6 +183,7 @@ fn branded() -> SchemaGraph {
         name: "brands".into(),
         key: vec!["brand_id".into()],
         time_column: None,
+        later_time_columns: Vec::new(),
         end_time_column: None,
         columns: vec![
             column("brand_id", Dtype::Int, Stype::Id),

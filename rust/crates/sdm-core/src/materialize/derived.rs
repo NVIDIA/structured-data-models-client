@@ -1519,6 +1519,7 @@ mod parent_cache_tests {
                     columns: vec![column("day"), column("clock")],
                     primary_key: None,
                     time_column: Some("clock".into()),
+                    later_time_columns: Vec::new(),
                     end_time_column: None,
                 };
                 let rows = RecordBatch::try_from_iter([(
@@ -1618,6 +1619,7 @@ mod parent_cache_tests {
                     .collect(),
                 primary_key: Some("id".into()),
                 time_column: None,
+                later_time_columns: Vec::new(),
                 end_time_column: None,
             };
             asker.hold(

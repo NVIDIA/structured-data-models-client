@@ -64,6 +64,7 @@ pub fn from_held(held: &HeldSchema) -> Result<SchemaGraph, CoreError> {
                 .collect(),
             key: table.primary_key.clone(),
             time_column: table.time_column.clone(),
+            later_time_columns: table.later_time_columns.clone(),
             end_time_column: table.end_time_column.clone(),
         })
         .collect();
@@ -120,6 +121,7 @@ pub fn from_description(description: &SourceDescription) -> Result<SchemaGraph, 
                     .collect(),
                 key: table.primary_key.clone(),
                 time_column: table.time_column.clone(),
+                later_time_columns: table.later_time_columns.clone(),
                 end_time_column: table.end_time_column.clone(),
             })
             .collect(),

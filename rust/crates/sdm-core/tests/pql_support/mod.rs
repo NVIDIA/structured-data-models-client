@@ -56,6 +56,7 @@ pub fn table(
         name: name.into(),
         key: vec![key.into()],
         time_column: time.map(str::to_owned),
+        later_time_columns: Vec::new(),
         end_time_column: None,
         columns: columns
             .iter()

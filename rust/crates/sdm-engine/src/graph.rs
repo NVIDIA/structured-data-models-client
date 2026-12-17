@@ -28,6 +28,9 @@ pub struct Table {
     pub columns: Vec<DescribedColumn>,
     pub primary_key: Option<String>,
     pub time_column: Option<String>,
+    /// The table's other declared time columns, each blanked on a sampled
+    /// row while after its example's anchor.
+    pub later_time_columns: Vec<String>,
     pub end_time_column: Option<String>,
 }
 
@@ -88,7 +91,7 @@ impl Graph {
                 columns: table.columns.clone(),
                 primary_key,
                 time_column: table.time_column.clone(),
-
+                later_time_columns: table.later_time_columns.clone(),
                 end_time_column: table.end_time_column.clone(),
             });
         }
@@ -210,7 +213,7 @@ impl NativeGraph {
                 columns: table.columns.clone(),
                 primary_key,
                 time_column: table.time_column.clone(),
-
+                later_time_columns: table.later_time_columns.clone(),
                 end_time_column: table.end_time_column.clone(),
             });
         }
