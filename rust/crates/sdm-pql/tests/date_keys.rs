@@ -22,6 +22,11 @@ fn training() -> (Mode, Permits) {
     (Mode::Training, Permits::default())
 }
 
+/// Inference, as the default model permits.
+fn inference() -> (Mode, Permits) {
+    (Mode::Inference, Permits::default())
+}
+
 /// Inference for a model that refuses filters on keys and references to
 /// them.
 fn strict() -> (Mode, Permits) {
@@ -304,6 +309,110 @@ fn a_value_s_route_leaves_by_the_date_key() {
                 hop(&values_key, "balances.account_id"),
                 hop("balances.snapshot", "events.snapshot"),
             ]
+        );
+    }
+}
+
+/// What IDs written `ids` give for the entity, a key marked a value, and
+/// unmarked, for inference.
+fn named(ids: &str) -> [Result<Vec<&'static str>, Vec<&'static str>>; 2] {
+    let text = format!("PREDICT balances.balance FOR balances.snapshot {ids}");
+    [true, false].map(|marked| outcome(&text, marked, inference()))
+}
+
+/// A list of IDs of the entity, a key marked a value, may be text, as
+/// before the key came as its own column. Unmarked, text is refused as the
+/// date column's.
+///
+/// Assumptions:
+/// - Entity IDs are named for inference.
+/// - Balances are keyed by the date `snapshot`.
+#[test]
+fn a_list_of_ids_of_a_date_key_may_be_text() {
+    assert_eq!(
+        named("IN ('2024-01-02', '2024-01-04')"),
+        [Ok(vec![]), Err(vec!["PQL_TYPE_ARRAY_ELEMENT_MISMATCH"])]
+    );
+}
+
+/// One ID of the entity, a key marked a value, may be text, as before the
+/// key came as its own column. Unmarked, text is refused as the date
+/// column's.
+///
+/// Assumptions:
+/// - Entity IDs are named for inference.
+#[test]
+fn one_id_of_a_date_key_may_be_text() {
+    assert_eq!(
+        named("= '2024-01-02'"),
+        [Ok(vec![]), Err(vec!["PQL_TYPE_CONSTANT_MISMATCH"])]
+    );
+}
+
+/// A list of IDs of the entity, a key marked a value, may be text beside
+/// an entity filter, as before. Unmarked, text is refused as the date
+/// column's.
+///
+/// Assumptions:
+/// - Entity IDs are named for inference.
+#[test]
+fn ids_of_a_date_key_may_be_text_beside_a_filter() {
+    assert_eq!(
+        named("IN ('2024-01-02', '2024-01-04') WHERE balances.balance > 1"),
+        [Ok(vec![]), Err(vec!["PQL_TYPE_ARRAY_ELEMENT_MISMATCH"])]
+    );
+}
+
+/// IDs of the entity, a key marked a value, written as dates are refused,
+/// as before the key came as its own column: its IDs are text. Unmarked,
+/// they are a date column's, which accepts them.
+///
+/// Assumptions:
+/// - Entity IDs are named for inference.
+#[test]
+fn ids_of_a_date_key_written_as_dates_are_refused() {
+    for (ids, marked) in [
+        (
+            "IN (2024-01-02, 2024-01-04)",
+            "PQL_TYPE_ARRAY_ELEMENT_MISMATCH",
+        ),
+        ("= 2024-01-02", "PQL_TYPE_CONSTANT_MISMATCH"),
+    ] {
+        assert_eq!(named(ids), [Err(vec![marked]), Ok(vec![])], "{ids}");
+    }
+}
+
+/// A list of IDs of a key marked a value is read one way: text and dates
+/// together are refused, as before the key came as its own column.
+///
+/// Assumptions:
+/// - Entity IDs are named for inference.
+#[test]
+fn ids_of_a_date_key_mixing_text_and_dates_are_refused() {
+    let text = "PREDICT balances.balance FOR balances.snapshot IN ('2024-01-02', 2024-01-04)";
+    assert_eq!(
+        outcome(text, true, inference()),
+        Err(vec!["PQL_TYPE_ARRAY_ELEMENT_MISMATCH"])
+    );
+}
+
+/// Text names IDs alone: a filter on a key marked a value, or on the column
+/// linked to it, compares dates and refuses text, as before.
+///
+/// Assumptions:
+/// - Balances are keyed by the date `snapshot`; events link to it.
+#[test]
+fn a_filter_on_a_date_key_still_refuses_text() {
+    for text in [
+        "PREDICT COUNT(events.*, 0, 30, days) FOR EACH balances.snapshot \
+         WHERE balances.snapshot = '2024-01-02'",
+        "PREDICT COUNT(events.* WHERE events.snapshot = '2024-01-02', 0, 30, days) \
+         FOR EACH balances.snapshot",
+    ] {
+        assert_eq!(
+            outcome(text, true, training()),
+            Err(vec!["PQL_TYPE_CONSTANT_MISMATCH"]),
+            "{text}"
         );
     }
 }
