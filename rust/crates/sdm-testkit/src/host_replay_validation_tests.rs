@@ -262,7 +262,7 @@ fn an_earlier_edit_refusal_is_not_masked_by_unconvertible_later_options() {
     case.input.materialize.indices_as = Some(crate::case::IndicesAs::Decimal);
     let edit = SchemaEdit::SetPrimaryKey {
         table: "orders".into(),
-        column: "missing".into(),
+        column: vec!["missing".into()],
     };
     let (observed, complete) = replayed(&case, &[edit], false);
     complete.unwrap();

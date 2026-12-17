@@ -901,6 +901,9 @@ sentences! {
     LinkNoKey = "link_no_key", E::InvalidRequest;
     LinkCompositeKey = "link_composite_key", E::InvalidRequest;
     LinkTypes = "link_types", E::InvalidRequest;
+    LinkSeveralNotTheKey = "link_several_not_the_key", E::InvalidRequest;
+    LinkSeveralNoKey = "link_several_no_key", E::InvalidRequest;
+    LinkSeveralTypes = "link_several_types", E::InvalidRequest;
     PrimaryKeyAsForeignKey = "primary_key_as_foreign_key", E::InvalidRequest;
     EdgeKeyTypes = "edge_key_types", E::InvalidRequest;
     ColumnNotInSource = "column_not_in_source", E::InvalidRequest;
@@ -1102,7 +1105,6 @@ sentences! {
     ReservedNames = "reserved_names", E::InvalidRequest;
     SchemaRefinement = "schema_refinement", E::InvalidRequest;
     RelationshipTargetRepeated = "relationship_target_repeated", E::InvalidRequest;
-    TargetPathIncomplete = "target_path_incomplete", E::InvalidRequest;
     RelationshipUnlinked = "relationship_unlinked", E::InvalidRequest;
     RelationshipUnlinkedAllowed = "relationship_unlinked_allowed", W::FrameSchema;
     SchemaLinkUnread = "schema_link_unread", E::InvalidRequest;

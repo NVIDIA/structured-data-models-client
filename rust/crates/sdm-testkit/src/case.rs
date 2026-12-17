@@ -406,16 +406,18 @@ impl<'de> Deserialize<'de> for Name {
     }
 }
 
-/// A relationship passed to `Schema.from_source`: `source_table.source_column`
-/// refers to `target_table.target_column`. Read only from an object
-/// ([`object_only`]), never from a list of its fields.
+/// A relationship passed to `Schema.from_source`: the columns of
+/// `source_table` refer to those of `target_table`, pair by pair. Read only
+/// from an object ([`object_only`]), never from a list of its fields: one
+/// pair as `source_column` and `target_column`, or two or more as
+/// `columns`, each source column naming the target column it refers to.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "Object")]
 pub struct Relationship {
     pub source_table: Name,
-    pub source_column: Name,
     pub target_table: Name,
-    pub target_column: Name,
+    /// Each source column and the target column it refers to, as written.
+    pub columns: Vec<(Name, Name)>,
 }
 
 /// One edit to the schema `Schema.from_source` returned (from
@@ -428,8 +430,9 @@ pub enum Edit {
     ClearTimeColumn { table: Name },
     /// `del schema[table][column]`.
     DeleteColumn { table: Name, column: Name },
-    /// `schema[table].primary_key = column`.
-    SetPrimaryKey { table: Name, column: Name },
+    /// `schema[table].primary_key = column`: one column, or two or more
+    /// in order.
+    SetPrimaryKey { table: Name, column: Vec<Name> },
     /// `schema[table].time_column = column`.
     SetTimeColumn { table: Name, column: Name },
     /// `schema[table][column].stype = stype`.
@@ -456,11 +459,28 @@ fn object_only<T: serde::de::DeserializeOwned>(object: Object) -> Result<T, Stri
 impl TryFrom<Object> for Relationship {
     type Error = String;
     fn try_from(object: Object) -> Result<Relationship, String> {
-        object_only::<RelationshipFields>(object).map(|f| Relationship {
-            source_table: f.source_table,
-            source_column: f.source_column,
-            target_table: f.target_table,
-            target_column: f.target_column,
+        if !object.0.contains_key("columns") {
+            return object_only::<RelationshipFields>(object).map(|f| Relationship {
+                source_table: f.source_table,
+                target_table: f.target_table,
+                columns: vec![(f.source_column, f.target_column)],
+            });
+        }
+        let pairs = object_only::<PairFields>(object)?;
+        if pairs.columns.len() < 2 {
+            return Err("a relationship's columns pair fewer than two".to_owned());
+        }
+        let mut columns = Vec::with_capacity(pairs.columns.len());
+        for (source, target) in pairs.columns {
+            let source: Name =
+                serde_json::from_value(Value::String(source)).map_err(|error| error.to_string())?;
+            let target: Name = serde_json::from_value(target).map_err(|error| error.to_string())?;
+            columns.push((source, target));
+        }
+        Ok(Relationship {
+            source_table: pairs.source_table,
+            target_table: pairs.target_table,
+            columns,
         })
     }
 }
@@ -499,6 +519,15 @@ struct RelationshipFields {
     target_column: Name,
 }
 
+/// [`Relationship`]'s fields of two or more pairs, read from an object.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairFields {
+    source_table: Name,
+    columns: serde_json::Map<String, Value>,
+    target_table: Name,
+}
+
 /// [`Edit`]'s fields, read from an object.
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -512,7 +541,8 @@ enum EditFields {
     },
     SetPrimaryKey {
         table: Name,
-        column: Name,
+        #[serde(deserialize_with = "key_columns")]
+        column: Vec<Name>,
     },
     SetTimeColumn {
         table: Name,
@@ -526,6 +556,23 @@ enum EditFields {
     SetRelationships {
         relationships: Vec<Relationship>,
     },
+}
+
+/// A key an edit names: one column, or a list of two or more.
+fn key_columns<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Name>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Key {
+        One(Name),
+        Several(Vec<Name>),
+    }
+    match Key::deserialize(deserializer)? {
+        Key::One(column) => Ok(vec![column]),
+        Key::Several(columns) if columns.len() >= 2 => Ok(columns),
+        Key::Several(_) => Err(D::Error::custom(
+            "a key as a list names fewer than two columns",
+        )),
+    }
 }
 
 /// An optional field the case schema does not let be null: absent is

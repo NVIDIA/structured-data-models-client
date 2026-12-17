@@ -378,16 +378,6 @@ fn written_back(pql: &str) -> String {
     sdm_host::normalized_query(pql).unwrap_or_else(|| pql.to_owned())
 }
 
-/// The schema this host holds ([`edits::held`]) with what inference
-/// recorded of it, as the Python host sends `validate_query` the schema it
-/// holds: the core reads the query's graph from it.
-fn held_for_query(description: &SourceDescription) -> HeldSchema {
-    HeldSchema {
-        inference: description.inference.clone(),
-        ..edits::held(description)
-    }
-}
-
 /// The days since 1970-01-01 of `date`, written `YYYY-MM-DD` (Howard
 /// Hinnant's `days_from_civil`); `None` for any other text or a day the
 /// month does not hold.
@@ -1165,7 +1155,7 @@ fn describe_on(
     {
         Some(ValidateQueryInput {
             profile: json!({"name": "RELATIONAL", "model": null}),
-            schema: serde_json::to_value(held_for_query(&schema))?,
+            schema: serde_json::to_value(edits::held(&schema))?,
         })
     } else {
         None
@@ -1175,7 +1165,7 @@ fn describe_on(
         let given = if off_duckdb {
             described = ValidateQueryInput {
                 profile: validating.profile.clone(),
-                schema: serde_json::to_value(held_for_query(&schema))?,
+                schema: serde_json::to_value(edits::held(&schema))?,
             };
             &described
         } else {

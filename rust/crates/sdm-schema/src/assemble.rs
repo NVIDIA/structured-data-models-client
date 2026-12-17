@@ -313,6 +313,8 @@ fn assemble_described(
     // warning names.
     let mut composite: Vec<Link> = Vec::new();
     let mut whole: Vec<Link> = Vec::new();
+    // Those the caller stated as pairs, which need no word either.
+    let mut stated: Vec<Link> = Vec::new();
     fn keep(
         described: &[DescribedTable],
         link: &[ColumnRef],
@@ -378,7 +380,11 @@ fn assemble_described(
         }
         for link in given {
             if fold::is_composite(link) {
-                keep(&described, link, &mut composite, &mut warnings);
+                let kept = checked_pairs(&described, link, &HostTypes::default())?;
+                if !composite.contains(&kept) {
+                    composite.push(kept.clone());
+                }
+                stated.push(kept);
                 continue;
             }
             if let Some((link, said)) = fold::whole_key(&described, link) {
@@ -393,9 +399,8 @@ fn assemble_described(
             checked(&described, link, &HostTypes::default())?;
             kept.push(link.clone());
         }
-        // A link of several columns the source declares is kept too: a
-        // caller's relationships name one column a side, so they cannot
-        // state it, and giving them is no word on it (`composite-keys.md`).
+        // A link of several columns the source declares is kept beside
+        // the given ones.
         for link in declared.iter().filter(|link| fold::is_composite(link)) {
             keep(&described, link, &mut composite, &mut warnings);
         }
@@ -474,7 +479,7 @@ fn assemble_described(
     };
     let unsaid: Vec<Link> = composite
         .iter()
-        .filter(|link| !whole.contains(link))
+        .filter(|link| !whole.contains(link) && !stated.contains(link))
         .cloned()
         .collect();
     warnings.extend(fold::read(&unsaid));
@@ -603,32 +608,7 @@ pub(crate) fn checked(
         Err(why) => why,
     };
     let refused = match why {
-        // The first end the schema does not hold, in the reference's order
-        // (`_require_column` of the source, then of the target), named as
-        // `_require_column` names it.
-        Unjoinable::Missing => link
-            .iter()
-            .find_map(|end| {
-                let Some(table) = tables.iter().find(|t| t.name == end.table) else {
-                    return Some(no_table(
-                        &end.table,
-                        field,
-                        tables.iter().map(|t| t.name.as_str()),
-                    ));
-                };
-                (!table.columns.iter().any(|c| c.name == end.column)).then(|| {
-                    let columns: Vec<&str> =
-                        table.columns.iter().map(|c| c.name.as_str()).collect();
-                    no_column(&end.table, &end.column, field, &columns)
-                })
-            })
-            .unwrap_or_else(|| {
-                invalid(
-                    Sentence::LinkUnheld,
-                    "a relationship given names a table or column the schema does not hold",
-                    field,
-                )
-            }),
+        Unjoinable::Missing => unheld(tables, link, field),
         // What the target's key is (`_require_joinable`): several columns,
         // or one or none other than the column named.
         Unjoinable::NotTheKey => {
@@ -668,6 +648,105 @@ pub(crate) fn checked(
         }
     };
     Err(named_link(refused, link))
+}
+
+/// The refusal of a relationship given naming a table or column the
+/// schema does not hold: the first such end, in the reference's order
+/// (`_require_column` of the source, then of the target), named as
+/// `_require_column` names it.
+fn unheld(tables: &[DescribedTable], link: &[ColumnRef], field: &str) -> CoreError {
+    link.iter()
+        .find_map(|end| {
+            let Some(table) = tables.iter().find(|t| t.name == end.table) else {
+                return Some(no_table(
+                    &end.table,
+                    field,
+                    tables.iter().map(|t| t.name.as_str()),
+                ));
+            };
+            (!table.columns.iter().any(|c| c.name == end.column)).then(|| {
+                let columns: Vec<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
+                no_column(&end.table, &end.column, field, &columns)
+            })
+        })
+        .unwrap_or_else(|| {
+            invalid(
+                Sentence::LinkUnheld,
+                "a relationship given names a table or column the schema does not hold",
+                field,
+            )
+        })
+}
+
+/// A link of several columns given, as the schema keeps it: its pairs in
+/// its target key's order ([`fold::joined`]). Refused where it does not
+/// join, as a link of one column is ([`checked`]), the refusal naming it.
+pub(crate) fn checked_pairs(
+    tables: &[DescribedTable],
+    link: &[ColumnRef],
+    types: &HostTypes,
+) -> Result<Link, CoreError> {
+    let field = "relationships";
+    let (foreign, referenced) = fold::ends(link);
+    // Each end is columns of one table.
+    if [foreign, referenced]
+        .iter()
+        .any(|end| end.iter().any(|c| c.table != end[0].table))
+    {
+        return Err(invalid(
+            Sentence::NotARelationship,
+            "a relationship given is not a relationship",
+            field,
+        ));
+    }
+    let target = &referenced[0].table;
+    let texts = |names: &[String]| Detail::List(names.iter().cloned().map(Scalar::Utf8).collect());
+    let refused = match fold::joined(tables, link) {
+        Ok(kept) => return Ok(kept),
+        Err(fold::Unsettled::Missing) => unheld(tables, link, field),
+        Err(fold::Unsettled::NoKey) => invalid(
+            Sentence::LinkSeveralNoKey,
+            "a link of several columns given points at a table with no primary key",
+            field,
+        )
+        .with_field("reason", Detail::text("no_key"))
+        .with_field("target_table", Detail::text(target)),
+        Err(fold::Unsettled::NotTheKey) => {
+            let key = tables
+                .iter()
+                .find(|t| &t.name == target)
+                .map_or(&[][..], |t| t.primary_key.as_slice());
+            let columns: Vec<String> = referenced.iter().map(|c| c.column.clone()).collect();
+            invalid(
+                Sentence::LinkSeveralNotTheKey,
+                "a link of several columns given does not point at its table's primary key",
+                field,
+            )
+            .with_field("reason", Detail::text("not_the_key"))
+            .with_field("target_table", Detail::text(target))
+            .with_field("columns", texts(&columns))
+            .with_field("key", texts(key))
+        }
+        Err(fold::Unsettled::Types { ordered, at }) => {
+            let (foreign, referenced) = fold::ends(&ordered);
+            let (source, target) = (&foreign[at], &referenced[at]);
+            let dtype =
+                |at: &ColumnRef| column(tables, at).map_or("unsupported", |c| named(types, at, c));
+            invalid(
+                Sentence::LinkSeveralTypes,
+                "a link of several columns given pairs two kinds of value that cannot match",
+                field,
+            )
+            .with_field("reason", Detail::text("types"))
+            .with_field("source_table", Detail::text(&source.table))
+            .with_field("source_column", Detail::text(&source.column))
+            .with_field("target_table", Detail::text(&target.table))
+            .with_field("target_column", Detail::text(&target.column))
+            .with_field("source_dtype", Detail::text(dtype(source)))
+            .with_field("target_dtype", Detail::text(dtype(target)))
+        }
+    };
+    Err(refused.with_field("link", Detail::text(fold::link_text(link))))
 }
 
 /// `refused` naming `link` by its four names, when it has both ends.

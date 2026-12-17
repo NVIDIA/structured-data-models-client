@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/101",
+  "$id": "sdm-contract/102",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -378,18 +378,6 @@
         "CheckColumn.input": {
           "$ref": "#/$defs/CheckColumn"
         },
-        "CompositeLinksByName.input": {
-          "$ref": "#/$defs/HeldSchema"
-        },
-        "DirectValue.composite_links": {
-          "type": "array",
-          "items": {
-            "type": "array",
-            "items": {
-              "$ref": "#/$defs/ColumnRef"
-            }
-          }
-        },
         "CheckDirectOption.input": {
           "$ref": "#/$defs/DirectOptionObservation"
         },
@@ -732,8 +720,6 @@
         "DirectValue.native_layout",
         "CheckDirectCell.input",
         "CheckColumn.input",
-        "CompositeLinksByName.input",
-        "DirectValue.composite_links",
         "CheckDirectOption.input",
         "ObserveDirectDtype.input",
         "AssembleFrameSchema.input",
@@ -11690,7 +11676,7 @@
           }
         },
         "relationships": {
-          "description": "The relationships given, each `[foreign key, referenced key]` by the\nschema's names, in place of the declared and inferred ones; an empty\nlist says there are none. Left out, they are the source's declared\nforeign keys and the links inferred by name.",
+          "description": "The relationships given, each `[foreign key, referenced key]` by the\nschema's names, or for a link of several columns its `n` foreign\ncolumns, then the `n` columns they point at, pair `i` aligned. They\nreplace the declared and inferred links of one column; an empty list\nsays there are none. A link of several columns the source declares\nstays beside them. Left out, they are the source's declared foreign\nkeys and the links inferred by name.",
           "type": [
             "array",
             "null"
@@ -11983,6 +11969,7 @@
           ]
         },
         {
+          "description": "A link added: `[foreign key, referenced key]`, or for a link of\nseveral columns its `n` foreign columns, then the `n` columns they\npoint at, pair `i` aligned.",
           "type": "object",
           "properties": {
             "link": {
@@ -12003,6 +11990,7 @@
           ]
         },
         {
+          "description": "A link removed, written as [`SchemaEdit::AddLink`] writes it; a link\nof several columns with its pairs in any order.",
           "type": "object",
           "properties": {
             "link": {
@@ -12172,7 +12160,7 @@
           ]
         },
         {
-          "description": "The relationships replaced (`schema.relationships = links`), or\nedited as a list, as the list stands after the edit; each\n`[foreign key, referenced key]`.",
+          "description": "The relationships replaced (`schema.relationships = links`), or\nedited as a list, as the list stands after the edit; each written as\n[`SchemaEdit::AddLink`] writes it. The links of several columns the\nschema holds stay.",
           "type": "object",
           "properties": {
             "links": {
@@ -14900,24 +14888,6 @@
           ]
         },
         {
-          "description": "The links between keys of several columns a schema's tables make\nby their columns' names alone (`composite-keys.md`, point 6): a\n[`HeldSchema`] in, the links as [`SchemaInference::composite_links`]\nholds them out.",
-          "type": "object",
-          "properties": {
-            "input": {
-              "$ref": "#/$defs/AttachmentId"
-            },
-            "op": {
-              "type": "string",
-              "const": "composite_links_by_name"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "op",
-            "input"
-          ]
-        },
-        {
           "description": "An input-sized direct value, carried as typed JSON bytes.",
           "type": "object",
           "properties": {
@@ -17247,6 +17217,9 @@
         "link_no_key",
         "link_composite_key",
         "link_types",
+        "link_several_not_the_key",
+        "link_several_no_key",
+        "link_several_types",
         "primary_key_as_foreign_key",
         "edge_key_types",
         "column_not_in_source",
@@ -17448,7 +17421,6 @@
         "reserved_names",
         "schema_refinement",
         "relationship_target_repeated",
-        "target_path_incomplete",
         "relationship_unlinked",
         "relationship_unlinked_allowed",
         "schema_link_unread",

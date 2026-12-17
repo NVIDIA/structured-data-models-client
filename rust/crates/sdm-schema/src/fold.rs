@@ -40,6 +40,15 @@ pub fn ends(link: &[ColumnRef]) -> (&[ColumnRef], &[ColumnRef]) {
     link.split_at(link.len() / 2)
 }
 
+/// Whether two composite links pair the same columns, in any order.
+pub fn same_pairs(a: &[ColumnRef], b: &[ColumnRef]) -> bool {
+    fn pairs(link: &[ColumnRef]) -> BTreeSet<(&ColumnRef, &ColumnRef)> {
+        let (foreign, referenced) = ends(link);
+        foreign.iter().zip(referenced).collect()
+    }
+    a.len() == b.len() && pairs(a) == pairs(b)
+}
+
 /// `link` as a person reads it: `lines (a, b) -> offers (a, b)`, or
 /// `lines.a -> offers.a` for a link of one column.
 pub fn link_text(link: &[ColumnRef]) -> String {
@@ -132,49 +141,93 @@ fn texts<S: AsRef<str>>(values: &[S]) -> Detail {
     )
 }
 
+/// Why a composite link does not join its target ([`joined`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unsettled {
+    /// A table or column it names is not the schema's.
+    Missing,
+    /// Its target has no primary key.
+    NoKey,
+    /// It points at other columns than its target's primary key.
+    NotTheKey,
+    /// Pair `at` of `ordered`, the link in its target key's order, holds
+    /// values that cannot match.
+    Types { ordered: Link, at: usize },
+}
+
 /// `link`, a composite link, as the schema keeps it: its pairs in the
-/// order of the referenced table's primary key; or the warning it is left
-/// out with, where it refers to other columns than that key or a pair's
-/// values cannot match; or neither, where it names a table or column the
-/// schema does not hold.
-pub fn settled(tables: &[DescribedTable], link: &[ColumnRef]) -> Result<Link, Option<CoreWarning>> {
+/// order of the referenced table's primary key; or why it does not join.
+pub fn joined(tables: &[DescribedTable], link: &[ColumnRef]) -> Result<Link, Unsettled> {
     ordered(tables, link, true)
 }
 
-/// [`settled`], its pairs' types checked or, for a link the schema kept
+/// [`joined`], for a link the schema finds rather than one it is given:
+/// the warning it is left out with, where it points at other columns than
+/// its target's key or a pair's values cannot match; or none, where it
+/// names a table or column the schema does not hold or its target has no
+/// key, whose own warning says why (`composite-key-fixes.md`, rule 7).
+pub fn settled(tables: &[DescribedTable], link: &[ColumnRef]) -> Result<Link, Option<CoreWarning>> {
+    joined(tables, link).map_err(|why| match why {
+        Unsettled::Missing | Unsettled::NoKey => None,
+        Unsettled::NotTheKey => {
+            let (_, referenced) = ends(link);
+            let target = &referenced[0].table;
+            let key = table(tables, target).map_or(&[][..], |t| t.primary_key.as_slice());
+            Some(warning(
+                Sentence::CompositeLinkNotTheKey,
+                "a link of several columns refers to other columns than its table's primary key",
+                vec![
+                    ("link", Detail::text(link_text(link))),
+                    ("target_table", Detail::text(target)),
+                    ("columns", texts(&column_names(referenced))),
+                    ("key", texts(key)),
+                ],
+            ))
+        }
+        Unsettled::Types { ordered, at } => {
+            let (foreign, referenced) = ends(&ordered);
+            let (source, target) = (&foreign[at], &referenced[at]);
+            let dtype =
+                |at: &ColumnRef| column(tables, at).map_or("unsupported", |c| c.dtype.wire_name());
+            Some(warning(
+                Sentence::CompositeLinkTypes,
+                "a link of several columns pairs two columns whose values cannot match",
+                vec![
+                    ("link", Detail::text(link_text(&ordered))),
+                    ("source_table", Detail::text(&source.table)),
+                    ("source_column", Detail::text(&source.column)),
+                    ("target_table", Detail::text(&target.table)),
+                    ("target_column", Detail::text(&target.column)),
+                    ("source_dtype", Detail::text(dtype(source))),
+                    ("target_dtype", Detail::text(dtype(target))),
+                ],
+            ))
+        }
+    })
+}
+
+/// [`joined`], its pairs' types checked or, for a link the schema kept
 /// already, whose types were checked as it was kept, not again: a schema
 /// handed back may name a type no data type has.
 fn ordered(
     tables: &[DescribedTable],
     link: &[ColumnRef],
     check_types: bool,
-) -> Result<Link, Option<CoreWarning>> {
+) -> Result<Link, Unsettled> {
     let (foreign, referenced) = ends(link);
     if link.iter().any(|end| column(tables, end).is_none()) {
-        return Err(None);
+        return Err(Unsettled::Missing);
     }
-    let target = table(tables, &referenced[0].table).ok_or(None)?;
+    let target = table(tables, &referenced[0].table).ok_or(Unsettled::Missing)?;
     let key = &target.primary_key;
     if key.is_empty() {
-        // The target's key was left out, which its own warning says by its
-        // columns and why; this link adds no word naming an empty key
-        // (`composite-key-fixes.md`, rule 7).
-        return Err(None);
+        return Err(Unsettled::NoKey);
     }
     let wanted: BTreeSet<&str> = referenced.iter().map(|c| c.column.as_str()).collect();
     if key.len() != referenced.len()
         || wanted != key.iter().map(String::as_str).collect::<BTreeSet<_>>()
     {
-        return Err(Some(warning(
-            Sentence::CompositeLinkNotTheKey,
-            "a link of several columns refers to other columns than its table's primary key",
-            vec![
-                ("link", Detail::text(link_text(link))),
-                ("target_table", Detail::text(&target.name)),
-                ("columns", texts(&column_names(referenced))),
-                ("key", texts(key)),
-            ],
-        )));
+        return Err(Unsettled::NotTheKey);
     }
     let mut ordered_foreign = Vec::with_capacity(key.len());
     let mut ordered_referenced = Vec::with_capacity(key.len());
@@ -182,7 +235,7 @@ fn ordered(
         let at = referenced
             .iter()
             .position(|c| &c.column == part)
-            .ok_or(None)?;
+            .ok_or(Unsettled::NotTheKey)?;
         ordered_foreign.push(foreign[at].clone());
         ordered_referenced.push(referenced[at].clone());
     }
@@ -194,24 +247,15 @@ fn ordered(
         return Ok(ordered);
     }
     let (foreign, referenced) = ends(&ordered);
-    for (source, target) in foreign.iter().zip(referenced) {
+    for (at, (source, target)) in foreign.iter().zip(referenced).enumerate() {
         let (Some(a), Some(b)) = (column(tables, source), column(tables, target)) else {
-            return Err(None);
+            return Err(Unsettled::Missing);
         };
         if !alike(kind(a), kind(b)) {
-            return Err(Some(warning(
-                Sentence::CompositeLinkTypes,
-                "a link of several columns pairs two columns whose values cannot match",
-                vec![
-                    ("link", Detail::text(link_text(&ordered))),
-                    ("source_table", Detail::text(&source.table)),
-                    ("source_column", Detail::text(&source.column)),
-                    ("target_table", Detail::text(&target.table)),
-                    ("target_column", Detail::text(&target.column)),
-                    ("source_dtype", Detail::text(a.dtype.wire_name())),
-                    ("target_dtype", Detail::text(b.dtype.wire_name())),
-                ],
-            )));
+            return Err(Unsettled::Types {
+                ordered: ordered.clone(),
+                at,
+            });
         }
     }
     Ok(ordered)

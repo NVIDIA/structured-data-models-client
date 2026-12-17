@@ -72,11 +72,6 @@ pub enum Operation {
     CheckDirectShape(crate::direct::DirectInput),
     CheckDirectCell(crate::direct::DirectInput),
     CheckColumn(crate::direct::DirectInput),
-    /// The links between keys of several columns a schema's tables make
-    /// by their columns' names alone (`composite-keys.md`, point 6): a
-    /// [`HeldSchema`] in, the links as [`SchemaInference::composite_links`]
-    /// holds them out.
-    CompositeLinksByName(crate::direct::DirectInput),
     CheckDirectOption(crate::direct::DirectInput),
     CheckDirectResponseField(crate::direct::DirectInput),
     RestoreDirectResponse(crate::direct::DirectInput),
@@ -169,7 +164,6 @@ impl Operation {
             Operation::CheckDirectShape(_) => "check_direct_shape",
             Operation::CheckDirectCell(_) => "check_direct_cell",
             Operation::CheckColumn(_) => "check_column",
-            Operation::CompositeLinksByName(_) => "composite_links_by_name",
             Operation::CheckDirectOption(_) => "check_direct_option",
             Operation::CheckDirectResponseField(_) => "check_direct_response_field",
             Operation::RestoreDirectResponse(_) => "restore_direct_response",
@@ -353,7 +347,6 @@ impl Operation {
             | Operation::FeatureImportance(v)
             | Operation::PlanResultMerge(v)
             | Operation::CheckColumn(v)
-            | Operation::CompositeLinksByName(v)
             | Operation::CheckDirectOption(v)
             | Operation::CheckDirectResponseField(v)
             | Operation::RestoreDirectResponse(v)
@@ -763,9 +756,12 @@ pub struct SourceSpec {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub unique_columns: BTreeMap<String, Given<Option<Vec<String>>>>,
     /// The relationships given, each `[foreign key, referenced key]` by the
-    /// schema's names, in place of the declared and inferred ones; an empty
-    /// list says there are none. Left out, they are the source's declared
-    /// foreign keys and the links inferred by name.
+    /// schema's names, or for a link of several columns its `n` foreign
+    /// columns, then the `n` columns they point at, pair `i` aligned. They
+    /// replace the declared and inferred links of one column; an empty list
+    /// says there are none. A link of several columns the source declares
+    /// stays beside them. Left out, they are the source's declared foreign
+    /// keys and the links inferred by name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relationships: Option<Vec<Vec<ColumnRef>>>,
 }
@@ -1200,9 +1196,14 @@ pub enum SchemaEdit {
     RemoveTable {
         table: String,
     },
+    /// A link added: `[foreign key, referenced key]`, or for a link of
+    /// several columns its `n` foreign columns, then the `n` columns they
+    /// point at, pair `i` aligned.
     AddLink {
         link: Vec<ColumnRef>,
     },
+    /// A link removed, written as [`SchemaEdit::AddLink`] writes it; a link
+    /// of several columns with its pairs in any order.
     RemoveLink {
         link: Vec<ColumnRef>,
     },
@@ -1242,8 +1243,9 @@ pub enum SchemaEdit {
         column: Given<String>,
     },
     /// The relationships replaced (`schema.relationships = links`), or
-    /// edited as a list, as the list stands after the edit; each
-    /// `[foreign key, referenced key]`.
+    /// edited as a list, as the list stands after the edit; each written as
+    /// [`SchemaEdit::AddLink`] writes it. The links of several columns the
+    /// schema holds stay.
     Relationships {
         links: Vec<Given<Vec<ColumnRef>>>,
     },
@@ -2168,10 +2170,6 @@ pub struct Attachments {
     pub checkdirectcell_input: crate::direct::cell::DirectCellInput,
     #[schemars(rename = "CheckColumn.input")]
     pub checkcolumn_input: CheckColumn,
-    #[schemars(rename = "CompositeLinksByName.input")]
-    pub compositelinksbyname_input: HeldSchema,
-    #[schemars(rename = "DirectValue.composite_links")]
-    pub directvalue_composite_links: Vec<Vec<ColumnRef>>,
     #[schemars(rename = "CheckDirectOption.input")]
     pub checkdirectoption_input: crate::direct::DirectOptionObservation,
     #[schemars(rename = "ObserveDirectDtype.input")]

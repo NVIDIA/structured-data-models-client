@@ -28,9 +28,9 @@ use sdm_contract::ops::{
 use sdm_contract::{CoreError, CoreWarning, Detail, Scalar, Sentence};
 
 use crate::assemble::{
-    HostTypes, Link, can_identify_part, checked, empty_key, invalid, key_cannot_identify,
-    key_not_names, mark_keys, meaning_not_carried, name_each_other, no_column, no_table, once,
-    read_exact_numbers, sorted_names, time_column_not_a_name, two_ways, with_given,
+    HostTypes, Link, can_identify_part, checked, checked_pairs, empty_key, invalid,
+    key_cannot_identify, key_not_names, mark_keys, meaning_not_carried, name_each_other, no_column,
+    no_table, once, read_exact_numbers, sorted_names, time_column_not_a_name, two_ways, with_given,
 };
 
 /// The meanings a caller may assign a column, by the text it gives
@@ -96,6 +96,13 @@ pub fn edit(
             state.times.remove(table);
         }
         SchemaEdit::AddLink { link } => {
+            if crate::fold::is_composite(link) {
+                let kept = checked_pairs(&description.tables, link, types)?;
+                if !state.composite_links.contains(&kept) {
+                    state.composite_links.push(kept);
+                }
+                return finish(description, state, old_links, edit, declared, warnings);
+            }
             if let Some((whole, said)) = crate::fold::whole_key(&description.tables, link) {
                 match crate::fold::settled(&description.tables, &whole) {
                     Ok(kept) => {
@@ -133,14 +140,28 @@ pub fn edit(
             }
         }
         SchemaEdit::RemoveLink { link } => {
-            let Some(at) = description.links.iter().position(|old| old == link) else {
-                return Err(CoreError::new(
+            let absent = || {
+                CoreError::new(
                     Sentence::SchemaRefinement,
                     "the relationship is not present",
                 )
-                .with_field("reason", Detail::text("the relationship is not present")));
+                .with_field("reason", Detail::text("the relationship is not present"))
             };
-            description.links.remove(at);
+            if crate::fold::is_composite(link) {
+                let at = state
+                    .composite_links
+                    .iter()
+                    .position(|old| crate::fold::same_pairs(old, link))
+                    .ok_or_else(absent)?;
+                state.composite_links.remove(at);
+            } else {
+                let at = description
+                    .links
+                    .iter()
+                    .position(|old| old == link)
+                    .ok_or_else(absent)?;
+                description.links.remove(at);
+            }
         }
         SchemaEdit::Check {} => {
             mark_keys(&mut description);
@@ -784,6 +805,10 @@ fn relationships(
                 None => refused(Sentence::NotARelationship),
             });
         };
+        if crate::fold::is_composite(link) {
+            composite.push(checked_pairs(&description.tables, link, types)?);
+            continue;
+        }
         // A link to one column of a key of several, its table holding the
         // others, is the link of the whole key (`composite-keys.md`, point 7).
         if let Some((whole, said)) = crate::fold::whole_key(&description.tables, link) {

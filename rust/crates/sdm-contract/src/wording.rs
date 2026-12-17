@@ -581,6 +581,15 @@ pub fn template(sentence: Sentence) -> Template {
         S::LinkTypes => said(
             r#"{source_table}.{source_column} -> {target_table}.{target_column} joins {source_dtype!r} to {target_dtype!r}, which cannot match. Give both columns the same kind of value"#,
         ),
+        S::LinkSeveralNotTheKey => said(
+            r#"{link} does not join: it points at {columns!l} of {target_table!r}, and the primary key of {target_table!r} is {key!l}. A link of several columns points at the whole primary key of its target, so name the key's columns or remove the relationship"#,
+        ),
+        S::LinkSeveralNoKey => said(
+            r#"{link} does not join: {target_table!r} has no primary key. A link of several columns points at the whole primary key of its target, so give {target_table!r} that key or remove the relationship"#,
+        ),
+        S::LinkSeveralTypes => said(
+            r#"{link} does not join: {source_table}.{source_column} holds {source_dtype!r} and {target_table}.{target_column} holds {target_dtype!r}, which cannot match. Give both columns the same kind of value"#,
+        ),
         S::PrimaryKeyAsForeignKey => said(
             r#"Cannot treat the primary key of table '{source_table}' as a foreign key. Remove either the primary key or the link before proceeding."#,
         ),
@@ -1153,9 +1162,6 @@ pub fn template(sentence: Sentence) -> Template {
         ),
         S::RelationshipUnlinked => said(
             "{source} has {missing:,} missing and {unmatched:,} unmatched keys for {target}. Fix these rows or explicitly allow them to remain unlinked. Unlinked rows contribute to no linked total.",
-        ),
-        S::TargetPathIncomplete => said(
-            "The selected path from {table} to {entity} has {missing:,} missing or unmatched required links from {source} to {target} in the requested target windows. These links do not reach the entity. Repair missing parents or bridge entries before calculating complete totals.",
         ),
         S::RelationshipUnlinkedAllowed => said(
             "{source} has {missing:,} missing and {unmatched:,} unmatched keys for {target}. These rows remain unlinked and contribute to no linked total.",
