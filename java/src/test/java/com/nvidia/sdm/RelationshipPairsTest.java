@@ -151,6 +151,19 @@ class RelationshipPairsTest {
   }
 
   /**
+   * A declared link of pairs has the origin {@code declared}.
+   *
+   * <p>Assumptions: the link of pairs is the shop's only link.
+   */
+  @ParameterizedTest @ValueSource(strings = {"frames", "duckdb"})
+  void aDeclaredLinkOfPairsHasTheOriginDeclared(String route) throws Exception {
+    try (Connection connection = shop()) {
+      Schema schema = described(route, connection, List.of(PAIRS));
+      assertEquals(List.of(new RelationshipOrigin(PAIRS, "declared")), schema.linkOrigins());
+    }
+  }
+
+  /**
    * {@code withoutRelationship} removes a link of pairs and {@code withRelationship} adds it back,
    * each on a new schema; added with its pairs in another order, it is read back in the key's order.
    *

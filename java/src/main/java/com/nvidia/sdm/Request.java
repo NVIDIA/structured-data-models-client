@@ -108,6 +108,16 @@ public final class Request {
   public RequestSplit predict() { return new RequestSplit(this, "predict"); }
 
   boolean direct() { return direct != null; }
+
+  /** The task the model is asked, such as {@code regression}: as the first call writes it, or the Tabular route's. */
+  String taskKind() {
+    if (direct()) return (String) direct.get("task");
+    try {
+      return String.valueOf(((Map<?, ?>) ((Map<?, ?>) Json.read(payloads.get(0))).get("task")).get("kind"));
+    } catch (Json.JsonException e) {
+      throw new StructuredDataException("the core wrote a payload this host cannot read", "INTERNAL_ERROR", Map.of(), e);
+    }
+  }
   Map<String, Object> directInput() { return direct; }
   byte[] contextData() { return contextData; }
   byte[] predictData() { return predictData; }

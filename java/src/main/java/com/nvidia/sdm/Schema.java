@@ -541,15 +541,10 @@ public final class Schema {
     for (List<Object> link : links(relationships)) {
       links.add(FromSourceOptions.given(link));
     }
-    // The core keeps a stored link of several columns the list leaves out: each is removed first.
-    Schema schema = this;
-    for (Relationship held : this.relationships) {
-      if (held.columns().size() > 1 && !relationships.contains(held)) schema = schema.withoutRelationship(held);
-    }
     Map<String, Object> edit = new LinkedHashMap<>();
     edit.put("edit", "relationships");
     edit.put("links", links);
-    return schema.edited(edit);
+    return edited(edit);
   }
 
   /** This schema with {@code relationship} added after its relationships. */

@@ -107,6 +107,28 @@ public final class PredictiveQuery {
     }
   }
 
+  /**
+   * Score a model on rows of this query's past whose answer is known, as Python's {@code
+   * accuracy_report}: hold back the options' {@code heldBack} such rows, a random sample drawn with
+   * their seed, hide their answers from the model as any prediction does, predict them with {@code
+   * client}, and compare. A yes/no or class prediction scores the share predicted right; a number,
+   * the mean absolute error.
+   *
+   * <p>A query with a time window is scored at one past date: the latest whose window is complete,
+   * or the options' anchor time. Gathering, predicting and scoring is one call, with one model call
+   * per 10,000 held-back rows. A forecast and a ranking are refused before any source is read.
+   *
+   * @throws StructuredDataException {@code UNSUPPORTED_REQUEST} for a forecast or a ranking; {@code
+   *     INVALID_REQUEST} where no row has a known answer, or holding back the rows leaves none for
+   *     the model to learn from
+   */
+  public AccuracyReport accuracyReport(SdmClient client, Schema schema, AccuracyOptions options) {
+    Objects.requireNonNull(client, "client");
+    Objects.requireNonNull(schema, "schema");
+    Objects.requireNonNull(options, "options");
+    return new HeldBack(this, client, schema, options).report();
+  }
+
   static org.apache.arrow.vector.table.Table labelTable(Host.Finished finished) {
     if (!"labels".equals(finished.result().get("op"))) throw new StructuredDataException(
         "unexpected labels result", "INTERNAL_ERROR", Map.of(), null);

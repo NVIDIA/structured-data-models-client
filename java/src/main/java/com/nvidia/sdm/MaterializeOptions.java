@@ -98,6 +98,21 @@ public final class MaterializeOptions {
     return options;
   }
 
+  /** These options asked of {@code model} for the rows {@code indices}, at {@code anchorTime} where not null. */
+  MaterializeOptions forRows(String model, List<Object> indices, Object anchorTime) {
+    Builder copy = new Builder().model(model);
+    copy.task = task;
+    copy.candidates = candidates;
+    copy.indices = new ArrayList<>(indices);
+    copy.contextIndices = contextIndices;
+    copy.anchorTime = anchorTime;
+    copy.numContextSamples = numContextSamples;
+    copy.contextAnchorTime = contextAnchorTime;
+    copy.contextAnchorGiven = contextAnchorGiven;
+    copy.options.putAll(options);
+    return copy.build();
+  }
+
   /** Builds {@link MaterializeOptions}. */
   public static final class Builder {
     private String model;

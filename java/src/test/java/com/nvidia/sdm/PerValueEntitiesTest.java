@@ -503,20 +503,52 @@ class PerValueEntitiesTest {
 
   // --- columns of other types ---------------------------------------------------------------------
 
+  /** The shop with the float score declared categorical, so its values name groups. */
+  static Schema scoresNameGroups() {
+    return shop().withStype("customers", "score", "categorical");
+  }
+
+  /**
+   * {@code FOR EACH customers.score} is refused while the score is read as numerical, naming the
+   * column and its type and saying to declare its semantic type.
+   *
+   * <p>Assumptions: the score holds floats, inferred numerical.
+   */
+  @Test void aColumnOfNumbersIsRefusedUntilDeclaredToNameGroups() {
+    var refused = assertThrows(StructuredDataException.class, () -> PredictiveQuery.parse(
+        SUM_PER + "customers.score").labels(shop(), LabelsOptions.builder(10).anchorTime(ANCHOR).build()));
+    String said = refused.getMessage();
+    assertEquals("PQL_SCHEMA_GROUP_COLUMN_TYPE", refused.details().get("reason"), said);
+    assertTrue(said.contains("but customers.score is numerical."), said);
+    assertTrue(said.contains("Declare its semantic type as one of these where its values name groups."), said);
+  }
+
+  /**
+   * Each value of a float, a timestamp or a boolean column is an entity, and adds up its members'
+   * amounts.
+   *
+   * <p>Assumptions: the float score is declared categorical, as it is otherwise read as numerical,
+   * which {@code FOR EACH} refuses; the timestamp and the boolean keep their inferred types.
+   */
   @ParameterizedTest
   @ValueSource(strings = {"score", "born", "vip"})
   void aFloatTimestampOrBooleanColumnIsAValueEntity(String column) throws Exception {
     Object first = table("customers").get(column).get(0);
-    var labels = labels(materialize(SUM_PER + "customers." + column, shop(),
-        List.of(first)));
+    var labels = labels(materialize(SUM_PER + "customers." + column,
+        column.equals("score") ? scoresNameGroups() : shop(), List.of(first)));
     assertEquals(valuesAt(ANCHOR, column, everyone()), atAnchor(labels, column));
     var want = expectedSums(labels, column, everyone());
     assertEquals(want, values(labels));
     assertTrue(want.stream().anyMatch(v -> v > 0), "nothing was reached");
   }
 
+  /**
+   * -0.0 and 0.0 of the score are one value, written 0.0.
+   *
+   * <p>Assumptions: the score is declared categorical, so its values name groups.
+   */
   @Test void minusZeroAndZeroAreOneValue() throws Exception {
-    var labels = labels(materialize(SUM_PER + "customers.score", shop(), List.of(0.0)));
+    var labels = labels(materialize(SUM_PER + "customers.score", scoresNameGroups(), List.of(0.0)));
     var zeros = labels.stream().filter(l -> l.anchor().equals(ANCHOR) && ((Number) l.entity()).doubleValue() == 0.0)
         .toList();
     assertEquals(1, zeros.size(), labels::toString);

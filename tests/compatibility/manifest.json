@@ -6360,11 +6360,18 @@
           "PredictiveQuery.accuracy_report",
           "AccuracyReport"
         ],
-        "java": []
+        "java": [
+          "PredictiveQuery.accuracyReport",
+          "AccuracyReport",
+          "AccuracyOptions"
+        ]
       },
       "tests": {
         "python": [
           "packages/structured-data-models-client/tests/test_accuracy_report.py"
+        ],
+        "java": [
+          "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java"
         ]
       },
       "gate": "local",
@@ -10045,6 +10052,300 @@
       }
     },
     "java": {
+      "com.nvidia.sdm.AccuracyOptions": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#aClassQueryScoresTheSharePredictedRight",
+            "behavior": "AccuracyOptions name the model scored and how many rows to hold back."
+          }
+        ]
+      },
+      "com.nvidia.sdm.AccuracyOptions#public static com.nvidia.sdm.AccuracyOptions$Builder builder(java.lang.String);": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#aClassQueryScoresTheSharePredictedRight",
+            "behavior": "builder(model) takes the relational model."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#theTabularRouteScoresASingleTable",
+            "behavior": "builder(model) takes the Tabular model, which scores a single table."
+          }
+        ]
+      },
+      "com.nvidia.sdm.AccuracyOptions$Builder": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#moreRowsAskedThanHaveAnswersHoldsBackThemAll",
+            "behavior": "The builder holds the options of one report."
+          }
+        ]
+      },
+      "com.nvidia.sdm.AccuracyOptions$Builder#public com.nvidia.sdm.AccuracyOptions build();": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#heldBackMustBeAPositiveWholeNumber",
+            "behavior": "build() refuses fewer than one row held back, INVALID_REQUEST, before anything is read."
+          }
+        ]
+      },
+      "com.nvidia.sdm.AccuracyOptions$Builder#public com.nvidia.sdm.AccuracyOptions$Builder anchorTime(java.time.LocalDate);": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#aWindowedQueryIsScoredAtTheAnchorTimeGiven",
+            "behavior": "A date scores a windowed query at the start of that day, as the same time given."
+          }
+        ]
+      },
+      "com.nvidia.sdm.AccuracyOptions$Builder#public com.nvidia.sdm.AccuracyOptions$Builder anchorTime(java.time.LocalDateTime);": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#aWindowedQueryIsScoredAtTheAnchorTimeGiven",
+            "behavior": "The rows are held back and predicted at the anchor time given."
+          }
+        ]
+      },
+      "com.nvidia.sdm.AccuracyOptions$Builder#public com.nvidia.sdm.AccuracyOptions$Builder heldBack(int);": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#moreRowsAskedThanHaveAnswersHoldsBackThemAll",
+            "behavior": "Asking for more rows than have a known answer holds back every one that has."
+          }
+        ]
+      },
+      "com.nvidia.sdm.AccuracyOptions$Builder#public com.nvidia.sdm.AccuracyOptions$Builder materialize(com.nvidia.sdm.MaterializeOptions);": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#eachModelCallIsCounted",
+            "behavior": "rowsPerCall given in the materialize options gives one model call per that many rows."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#theMaterializeOptionsLeaveTheRowsTheirAnchorAndTheModelToTheReport",
+            "behavior": "Materialize options naming the rows, an anchor time or a model are refused."
+          }
+        ]
+      },
+      "com.nvidia.sdm.AccuracyOptions$Builder#public com.nvidia.sdm.AccuracyOptions$Builder randomSeed(long);": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#oneSeedHoldsBackTheSameRowsAndAnotherSeedOthers",
+            "behavior": "One seed holds back the same rows; another seed other rows."
+          }
+        ]
+      },
+      "com.nvidia.sdm.AccuracyReport": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#aClassQueryScoresTheSharePredictedRight",
+            "behavior": "A report of how well the model predicted the held-back rows."
+          }
+        ]
+      },
+      "com.nvidia.sdm.AccuracyReport#public com.nvidia.sdm.AccuracyReport(double, java.lang.String, int, java.time.LocalDateTime, int, java.util.List<com.nvidia.sdm.AccuracyReport$Row>);": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#aClassQueryScoresTheSharePredictedRight",
+            "behavior": "A report holds the score, the metric, the rows held back, the anchor time, the model calls and one row per held-back entity."
+          }
+        ]
+      },
+      "com.nvidia.sdm.AccuracyReport#public double score();": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#aClassQueryScoresTheSharePredictedRight",
+            "behavior": "A class prediction scores the share predicted right."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#aNumberQueryScoresTheMeanAbsoluteError",
+            "behavior": "A number scores the mean absolute error."
+          }
+        ]
+      },
+      "com.nvidia.sdm.AccuracyReport#public final boolean equals(java.lang.Object);": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#oneSeedHoldsBackTheSameRowsAndAnotherSeedOthers",
+            "behavior": "Reports from one seed are equal."
+          }
+        ]
+      },
+      "com.nvidia.sdm.AccuracyReport#public final int hashCode();": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#oneSeedHoldsBackTheSameRowsAndAnotherSeedOthers",
+            "behavior": "Reports from one seed hash alike."
+          }
+        ]
+      },
+      "com.nvidia.sdm.AccuracyReport#public final java.lang.String toString();": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#oneSeedHoldsBackTheSameRowsAndAnotherSeedOthers",
+            "behavior": "The report's text names its metric."
+          }
+        ]
+      },
+      "com.nvidia.sdm.AccuracyReport#public int heldBack();": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#moreRowsAskedThanHaveAnswersHoldsBackThemAll",
+            "behavior": "heldBack() is the number of rows actually held back."
+          }
+        ]
+      },
+      "com.nvidia.sdm.AccuracyReport#public int modelCalls();": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#eachModelCallIsCounted",
+            "behavior": "modelCalls() is the number of calls the model answered."
+          }
+        ]
+      },
+      "com.nvidia.sdm.AccuracyReport#public java.lang.String metric();": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#aClassQueryScoresTheSharePredictedRight",
+            "behavior": "metric() is 'share correct' for a class."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#aNumberQueryScoresTheMeanAbsoluteError",
+            "behavior": "metric() is 'mean absolute error' for a number."
+          }
+        ]
+      },
+      "com.nvidia.sdm.AccuracyReport#public java.time.LocalDateTime anchorTime();": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#aWindowedQueryIsScoredAtTheLatestCompleteWindow",
+            "behavior": "anchorTime() is the latest date whose window is complete, where none is given."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#aClassQueryScoresTheSharePredictedRight",
+            "behavior": "anchorTime() is null for a query with no window."
+          }
+        ]
+      },
+      "com.nvidia.sdm.AccuracyReport#public java.util.List<com.nvidia.sdm.AccuracyReport$Row> rows();": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#aClassQueryScoresTheSharePredictedRight",
+            "behavior": "rows() holds one row per held-back entity, in the order drawn."
+          }
+        ]
+      },
+      "com.nvidia.sdm.AccuracyReport#public static final java.lang.String MEAN_ABSOLUTE_ERROR = \"mean absolute error\";": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#aNumberQueryScoresTheMeanAbsoluteError",
+            "behavior": "The metric of a number."
+          }
+        ]
+      },
+      "com.nvidia.sdm.AccuracyReport#public static final java.lang.String SHARE_CORRECT = \"share correct\";": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#aClassQueryScoresTheSharePredictedRight",
+            "behavior": "The metric of a yes/no or class prediction."
+          }
+        ]
+      },
+      "com.nvidia.sdm.AccuracyReport$Row": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#aClassQueryScoresTheSharePredictedRight",
+            "behavior": "A row is one held-back entity."
+          }
+        ]
+      },
+      "com.nvidia.sdm.AccuracyReport$Row#public com.nvidia.sdm.AccuracyReport$Row(java.lang.Object, java.lang.Object, java.lang.Object);": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#aClassQueryScoresTheSharePredictedRight",
+            "behavior": "A row holds the entity, its known answer and the prediction."
+          }
+        ]
+      },
+      "com.nvidia.sdm.AccuracyReport$Row#public final boolean equals(java.lang.Object);": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#oneSeedHoldsBackTheSameRowsAndAnotherSeedOthers",
+            "behavior": "Rows from one seed are equal."
+          }
+        ]
+      },
+      "com.nvidia.sdm.AccuracyReport$Row#public final int hashCode();": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#oneSeedHoldsBackTheSameRowsAndAnotherSeedOthers",
+            "behavior": "Rows from one seed hash alike."
+          }
+        ]
+      },
+      "com.nvidia.sdm.AccuracyReport$Row#public final java.lang.String toString();": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#oneSeedHoldsBackTheSameRowsAndAnotherSeedOthers",
+            "behavior": "A report's text writes its rows."
+          }
+        ]
+      },
+      "com.nvidia.sdm.AccuracyReport$Row#public java.lang.Object actual();": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#aClassQueryScoresTheSharePredictedRight",
+            "behavior": "actual() is the entity's known answer."
+          }
+        ]
+      },
+      "com.nvidia.sdm.AccuracyReport$Row#public java.lang.Object id();": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#aClassQueryScoresTheSharePredictedRight",
+            "behavior": "id() is the held-back entity's key."
+          }
+        ]
+      },
+      "com.nvidia.sdm.AccuracyReport$Row#public java.lang.Object predicted();": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#aClassQueryScoresTheSharePredictedRight",
+            "behavior": "predicted() is the model's answer."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#heldBackAnswersNeverReachTheModel",
+            "behavior": "The same rows with other answers in the data get the same predictions."
+          }
+        ]
+      },
       "com.nvidia.sdm.ClientOptions": {
         "capability": "direct-dtypes-options"
       },
@@ -11388,6 +11689,27 @@
       },
       "com.nvidia.sdm.PredictiveQuery": {
         "capability": "direct-dtypes-options"
+      },
+      "com.nvidia.sdm.PredictiveQuery#public com.nvidia.sdm.AccuracyReport accuracyReport(com.nvidia.sdm.SdmClient, com.nvidia.sdm.Schema, com.nvidia.sdm.AccuracyOptions);": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#aClassQueryScoresTheSharePredictedRight",
+            "behavior": "Holds back rows with a known answer, predicts them and scores the share predicted right."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#heldBackAnswersNeverReachTheModel",
+            "behavior": "A held-back answer never reaches the model."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#aForecastAndARankingAreRefusedBeforeAnyRead",
+            "behavior": "A forecast and a ranking are refused before any read or call."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/AccuracyReportTest.java#holdingBackEveryKnownAnswerIsRefusedBeforeAnyCall",
+            "behavior": "Holding back every known answer is refused before any call, saying to hold back fewer."
+          }
+        ]
       },
       "com.nvidia.sdm.PredictiveQuery#public com.nvidia.sdm.Request materialize(com.nvidia.sdm.RelationalMaterializer, com.nvidia.sdm.MaterializeOptions);": {
         "capability": "direct-dtypes-options"
@@ -12770,11 +13092,6 @@
       "capability": "schema-notebook-display",
       "language": "java",
       "reason": "Automatic notebook display and BytesIO export are Python-specific; Java provides equivalent source, HTML and explicit file exports."
-    },
-    {
-      "capability": "accuracy-report",
-      "language": "java",
-      "reason": "The Java client mirrors the accuracy report in its own pass; until then it has no such API."
     }
   ],
   "contract_changes": [
@@ -13763,7 +14080,7 @@
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_inventory",
-      "reason": "Removes PredictiveQuery(via=) and PredictiveQuery(window_on=). Migration: write the path in the aggregation, such as COUNT(orders.ship_date_id -> orders.*, 0, 30, days), and the date after its window, such as COUNT(sales.*, 0, 30, days ON sales.shipped_at). The PredictiveQuery assertion states ON, in a test of a table's two dates. Schema.from_data and Schema.from_source take a list of time columns for a table; Table.later_time_columns and SourceTable.later_time_columns name its later ones. Schema.with_unique_relationship and its allow_unlinked modes are removed: a link points at a key or at a column declared unique, which Schema.from_data and Schema.from_source take as unique_columns and Schema.with_unique_columns sets or clears; Table.unique_columns and SourceTable.unique_columns name them. Java: PredictiveQuery.via(List), via(), windowOn(String) and windowOn() are removed; the path and ON are written in the query text, and Request.readFrom refuses a snapshot that saved query_via or query_window_on. Java: removes Schema.withUniqueRelationship; adds Schema.withUniqueColumns, FromSourceOptions.Builder.uniqueColumns and Table.uniqueColumns, each with an assertion in UniqueRelationshipTest. Migration: declare the column unique, then add the link as an ordinary relationship. Relationship gains the pairs form, and Relationship.target_column, now optional, is listed; a list given as a primary key or as an entity of several columns is refused saying to write a tuple. Java: Relationship gains the pairs form, Relationship.of(sourceTable, Map<String, String> columns, targetTable), with the record's own constructor of the same parts and columns(), each with an assertion in RelationshipPairsTest; sourceColumn() and targetColumn() answer for a link of one column and throw IllegalStateException for several. Schema.relationships() lists a link of several columns, and withRelationships leaves out a stored one the list does not name. Adds sdm_client.AccuracyReport and sdm_client.PredictiveQuery.accuracy_report, with assertions in test_accuracy_report.py."
+      "reason": "Removes PredictiveQuery(via=) and PredictiveQuery(window_on=). Migration: write the path in the aggregation, such as COUNT(orders.ship_date_id -> orders.*, 0, 30, days), and the date after its window, such as COUNT(sales.*, 0, 30, days ON sales.shipped_at). The PredictiveQuery assertion states ON, in a test of a table's two dates. Schema.from_data and Schema.from_source take a list of time columns for a table; Table.later_time_columns and SourceTable.later_time_columns name its later ones. Schema.with_unique_relationship and its allow_unlinked modes are removed: a link points at a key or at a column declared unique, which Schema.from_data and Schema.from_source take as unique_columns and Schema.with_unique_columns sets or clears; Table.unique_columns and SourceTable.unique_columns name them. Java: PredictiveQuery.via(List), via(), windowOn(String) and windowOn() are removed; the path and ON are written in the query text, and Request.readFrom refuses a snapshot that saved query_via or query_window_on. Java: removes Schema.withUniqueRelationship; adds Schema.withUniqueColumns, FromSourceOptions.Builder.uniqueColumns and Table.uniqueColumns, each with an assertion in UniqueRelationshipTest. Migration: declare the column unique, then add the link as an ordinary relationship. Relationship gains the pairs form, and Relationship.target_column, now optional, is listed; a list given as a primary key or as an entity of several columns is refused saying to write a tuple. Java: Relationship gains the pairs form, Relationship.of(sourceTable, Map<String, String> columns, targetTable), with the record's own constructor of the same parts and columns(), each with an assertion in RelationshipPairsTest; sourceColumn() and targetColumn() answer for a link of one column and throw IllegalStateException for several. Schema.relationships() lists a link of several columns, and withRelationships leaves out a stored one the list does not name. Adds sdm_client.AccuracyReport and sdm_client.PredictiveQuery.accuracy_report, with assertions in test_accuracy_report.py. Java: adds PredictiveQuery.accuracyReport, AccuracyReport and its Row, and AccuracyOptions and its builder, each with an assertion in AccuracyReportTest."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
@@ -13793,12 +14110,12 @@
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_contracts/accuracy-report",
-      "reason": "New: PredictiveQuery.accuracy_report holds back rows whose answer is known, predicts them with their answers hidden, and scores them: share correct or mean absolute error. Python only so far; test_accuracy_report.py checks it."
+      "reason": "New: PredictiveQuery.accuracy_report holds back rows whose answer is known, predicts them with their answers hidden, and scores them: share correct or mean absolute error. Python only so far; test_accuracy_report.py checks it. Java: PredictiveQuery.accuracyReport(client, schema, AccuracyOptions) mirrors it with the same defaults, refusals and comparison; the group names PredictiveQuery.accuracyReport, AccuracyReport and AccuracyOptions, and lists AccuracyReportTest, the Python cases counted by hand."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_exceptions",
-      "reason": "accuracy-report has no Java API yet; the Java client mirrors it in its own pass and removes this exception."
+      "reason": "accuracy-report has no Java API yet; the Java client mirrors it in its own pass and removes this exception. Java: the accuracy-report exception is removed, as the Java client now has the report."
     }
   ],
   "capabilities": [

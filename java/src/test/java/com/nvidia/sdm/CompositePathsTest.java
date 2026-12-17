@@ -59,13 +59,20 @@ class CompositePathsTest {
 
   /**
    * Stores, their budgets keyed by store and month, customers and sales, in a new DuckDB: the
-   * schema over them on each route, and the client's labels.
+   * schema over them on each route, and the client's labels. A staffed shop adds staff, each working
+   * at one store and making every other sale: a second route from a store to its sales.
    */
   static final class Shop implements AutoCloseable {
     final Connection connection;
     final Times times;
+    final List<String> tables = new ArrayList<>(List.of("Stores", "Budget", "Customers", "Sales"));
+    final List<Relationship> links = new ArrayList<>(LINKS);
 
     Shop(Times times) throws Exception {
+      this(times, false);
+    }
+
+    Shop(Times times, boolean staffed) throws Exception {
       this.times = times;
       connection = DriverManager.getConnection("jdbc:duckdb:");
       try (var sql = connection.createStatement()) {
@@ -81,28 +88,40 @@ class CompositePathsTest {
             + "(5, 'S1', 2, 3, 1, -5), (6, 'S2', 1, 3, 2, 20), (7, 'S1', NULL, 1, 9, 3), (8, 'S2', 9, 2, 6, 4), "
             + "(9, 'S1', 1, 2, 11, 25), (10, 'S2', 2, 1, 13, 15), (11, 'S1', 1, 3, 17, -100), "
             + "(12, 'S2', 2, 3, 19, -60), (13, 'S2', 2, 1, 8, 28)) t(SaleKey, StoreKey, \"Month\", CustomerKey, Amount, day)");
+        if (staffed) {
+          sql.execute("CREATE TABLE Staff AS SELECT StaffKey::BIGINT StaffKey, StoreKey "
+              + "FROM (VALUES (1, 'S2'), (2, 'S3')) t(StaffKey, StoreKey)");
+          sql.execute("ALTER TABLE Sales ADD COLUMN StaffKey BIGINT");
+          sql.execute("UPDATE Sales SET StaffKey = 1 + (SaleKey - 1) % 2");
+          tables.add("Staff");
+          links.add(new Relationship("Staff", "StoreKey", "Stores", "StoreKey"));
+          links.add(new Relationship("Sales", "StaffKey", "Staff", "StaffKey"));
+        }
       }
     }
 
     /** The shop's schema on {@code route}: keyed, timed and linked as declared, nothing inferred. */
     Schema schema(String route) throws Exception {
       if (route.equals("duckdb")) {
-        return Schema.fromSource(DuckDbSource.of(connection), FromSourceOptions.builder()
+        var options = FromSourceOptions.builder()
             .primaryKey("Stores", "StoreKey").primaryKey("Budget", "StoreKey", "Month")
             .primaryKey("Customers", "CustomerKey").primaryKey("Sales", "SaleKey")
-            .timeColumn(times.table(), times.column()).noTimeColumn(times.untimed()).relationships(LINKS).build());
+            .timeColumn(times.table(), times.column()).noTimeColumn(times.untimed()).relationships(links);
+        if (tables.contains("Staff")) options.primaryKey("Staff", "StaffKey");
+        return Schema.fromSource(DuckDbSource.of(connection), options.build());
       }
       try (RootAllocator allocator = new RootAllocator()) {
-        Map<String, Table> tables = new LinkedHashMap<>();
+        Map<String, Table> read = new LinkedHashMap<>();
         try {
-          for (String name : List.of("Stores", "Budget", "Customers", "Sales"))
-            tables.put(name, Readers.readTable(connection, name, allocator));
-          return Schema.fromData(tables).withPrimaryKey("Stores", "StoreKey")
+          for (String name : tables) read.put(name, Readers.readTable(connection, name, allocator));
+          Schema schema = Schema.fromData(read).withPrimaryKey("Stores", "StoreKey")
               .withPrimaryKey("Budget", "StoreKey", "Month").withPrimaryKey("Customers", "CustomerKey")
               .withPrimaryKey("Sales", "SaleKey").withTimeColumn(times.table(), times.column())
-              .withoutTimeColumn(times.untimed()).withRelationships(LINKS);
+              .withoutTimeColumn(times.untimed());
+          if (tables.contains("Staff")) schema = schema.withPrimaryKey("Staff", "StaffKey");
+          return schema.withRelationships(links);
         } finally {
-          tables.values().forEach(Table::close);
+          read.values().forEach(Table::close);
         }
       }
     }
@@ -268,22 +287,41 @@ class CompositePathsTest {
     }
   }
 
+  /** Sales summed for each store, no path written. */
+  static final String PER_STORE = "PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Stores.StoreKey";
+
   /**
-   * Sales summed for each store with no path written are refused; the refusal lists the route
-   * through budgets, the hop of several columns written as tuples, and that route pasted in place of
-   * the column labels each store by its budgets' sales.
+   * Sales summed for each store with no path written follow the one route, through budgets, and
+   * label each store as that route written does: by its budgets' sales.
    *
    * <p>Assumptions: no link joins sales and stores; one route runs through budgets.
    */
   @ParameterizedTest @ValueSource(strings = {"frames", "duckdb"})
-  void theRouteARefusalListsRunsWhenPasted(String route) throws Exception {
+  void theOneRouteRunsWithNoPathWritten(String route) throws Exception {
     try (Shop shop = new Shop(SALES_DATED)) {
-      String query = "PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Stores.StoreKey";
-      var refusal = shop.refusal(query, route);
+      assertEquals(SUM_BY_STORE, shop.labels(PER_STORE, route));
+      assertEquals(SUM_BY_STORE, shop.labels(
+          PER_STORE.replace("Sales.Amount", THROUGH_BUDGETS + " -> Sales.Amount"), route));
+    }
+  }
+
+  /**
+   * Sales summed for each store with no path written are refused where two routes reach them; the
+   * refusal lists both, the route through budgets with the hop of several columns written as tuples,
+   * and that route pasted in place of the column labels each store by its budgets' sales.
+   *
+   * <p>Assumptions: no link joins sales and stores; one route runs through budgets, the other
+   * through the staff who made each sale.
+   */
+  @ParameterizedTest @ValueSource(strings = {"frames", "duckdb"})
+  void theRouteARefusalListsRunsWhenPasted(String route) throws Exception {
+    try (Shop shop = new Shop(SALES_DATED, true)) {
+      var refusal = shop.refusal(PER_STORE, route);
       assertEquals("PQL_JOIN_MISSING_FOREIGN_KEY", refusal.details().get("reason"), refusal.getMessage());
-      List<String> routes = listed(refusal, "Sales.Amount");
-      assertEquals(List.of(THROUGH_BUDGETS + " -> Sales.Amount"), routes);
-      assertEquals(SUM_BY_STORE, shop.labels(query.replace("Sales.Amount", routes.get(0)), route));
+      String throughBudgets = THROUGH_BUDGETS + " -> Sales.Amount";
+      assertEquals(Set.of(throughBudgets, "Staff.StoreKey -> Staff.StaffKey -> Sales.StaffKey -> Sales.Amount"),
+          Set.copyOf(listed(refusal, "Sales.Amount")));
+      assertEquals(SUM_BY_STORE, shop.labels(PER_STORE.replace("Sales.Amount", throughBudgets), route));
     }
   }
 }

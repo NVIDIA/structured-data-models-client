@@ -47,9 +47,10 @@ import org.junit.jupiter.params.provider.ValueSource;
  * caller's own {@link Source} and in-memory tables, which are given the link as its column
  * pairs. {@code relationships()} lists the link of two columns as its pairs, beside the links of
  * one column, and never a hidden name; the schema prints it by its real columns and compares it
- * in {@code equals}. A count of lines for each seller, a route of two links over the link of two
- * columns, is refused with no path written, naming the route; written, it counts each seller's
- * lines. {@code FOR EACH offers.offer_id} is one prediction per distinct offer id. The
+ * in {@code equals}. A count of lines for each seller crosses the link of two columns and one more,
+ * the one route between them, and follows that route with no path written as with it written.
+ * {@code FOR EACH offers.offer_id}, the offer id declared an ID, is one prediction per distinct
+ * offer id. No link of two columns is inferred from names. The
  * same fixture as the Python test of the same name; the design is {@code
  * docs/development/designs/composite-keys.md}.
  */
@@ -77,6 +78,11 @@ class CompositeKeysTest {
 
   /** Lines reach a seller only through the offer their two columns name. */
   static final String THROUGH_OFFERS = "PREDICT COUNT(lines.*, 0, 30, days) FOR EACH sellers.seller_id";
+  /** The route from a seller to its lines through offers, its hop of two columns written as tuples. */
+  static final String THROUGH_OFFERS_ROUTE =
+      "offers.seller_id -> offers.(offer_id, product_id) -> lines.(offer_id, product_id) -> lines.*";
+  /** {@link #THROUGH_OFFERS} with the path of its one route written. */
+  static final String THROUGH_OFFERS_WRITTEN = THROUGH_OFFERS.replace("lines.*", THROUGH_OFFERS_ROUTE);
   static final String OFFERS_PER_PRODUCT =
       "PREDICT SUM(offers.price, 0, 30, days) FOR EACH products.product_id";
   static final String FOR_EACH_OFFER = "PREDICT COUNT(lines.*, 0, 30, days) FOR EACH offers.offer_id";
@@ -417,13 +423,14 @@ class CompositeKeysTest {
     var offers = tables().get("offers").columns();
     var lines = tables().get("lines").columns();
     List<long[]> rows = new ArrayList<>(); // entity, day, value * 1000
-    if (query.equals(FOR_EACH_OFFER)) {
-      // Per offer id, a line counts toward the offer id of the offer its two columns name.
+    if (query.equals(FOR_EACH_OFFER) || query.equals(THROUGH_OFFERS)) {
+      // A line counts toward the offer id, or the seller, of the offer its two columns name.
+      String entity = query.equals(FOR_EACH_OFFER) ? "offer_id" : "seller_id";
       for (int i = 0; i < LINES; i++) {
         for (int j = 0; j < offers.get("offer_id").size(); j++) {
           if (offers.get("offer_id").get(j).equals(lines.get("offer_id").get(i))
               && offers.get("product_id").get(j).equals(lines.get("product_id").get(i)))
-            rows.add(new long[] {(Long) offers.get("offer_id").get(j), (Integer) lines.get("sold").get(i), 1000});
+            rows.add(new long[] {(Long) offers.get(entity).get(j), (Integer) lines.get("sold").get(i), 1000});
         }
       }
     } else {
@@ -451,12 +458,23 @@ class CompositeKeysTest {
   }
 
   /**
-   * The refusal of {@link #THROUGH_OFFERS}: it crosses two links, the link of two columns among
-   * them, and writes no path.
+   * The refusal of {@link #THROUGH_OFFERS} where no route reaches the lines: without the link of two
+   * columns, no link joins lines to offers.
    */
   static void assertThroughOffersIsRefused(Schema schema) {
     var error = assertThrows(StructuredDataException.class, () -> contextLabels(THROUGH_OFFERS, schema));
     assertEquals("PQL_JOIN_MISSING_FOREIGN_KEY", error.details().get("reason"), error.getMessage());
+  }
+
+  /**
+   * {@link #THROUGH_OFFERS} writes no path: lines reach a seller across the link of two columns and
+   * the link of offers to sellers, the one route between them, and are counted as with that route
+   * written, and as computed directly.
+   */
+  static void assertThroughOffersFollowsItsOneRoute(Schema schema) throws Exception {
+    var labels = contextLabels(THROUGH_OFFERS, schema);
+    assertEquals(labels, contextLabels(THROUGH_OFFERS_WRITTEN, schema));
+    assertLabelsMatch(THROUGH_OFFERS, schema);
   }
 
   /** What {@code action} wrote to the warnings' log, which the tests' SLF4J binding writes to stderr. */
@@ -494,9 +512,12 @@ class CompositeKeysTest {
     assertFalse(said.get(0).contains("__kumo"), said::toString);
   }
 
-  /** {@code FOR EACH offers.offer_id}: one label per distinct offer id, as computed directly. */
+  /**
+   * {@code FOR EACH offers.offer_id}: one label per distinct offer id, as computed directly. The
+   * offer id is declared an ID, so its values name groups.
+   */
   static void assertPerOfferId(Schema schema) throws Exception {
-    var labels = contextLabels(FOR_EACH_OFFER, schema);
+    var labels = contextLabels(FOR_EACH_OFFER, schema.withStype("offers", "offer_id", "ID"));
     assertFalse(labels.isEmpty(), "no context rows");
     assertTrue(labels.stream().allMatch(l -> l.entity() >= 0 && l.entity() < OFFER_IDS), labels::toString);
     assertTrue(labels.stream().map(Label::entity).distinct().count() > 1, labels::toString);
@@ -552,12 +573,12 @@ class CompositeKeysTest {
   @Test void duckDbLabelsThroughATableKeyedByTwoColumns() throws Exception {
     try (Connection connection = duckdb(DDL, true)) {
       Schema schema = Schema.fromSource(DuckDbSource.of(connection), timed());
-      assertThroughOffersIsRefused(schema);
+      assertThroughOffersFollowsItsOneRoute(schema);
       assertLabelsMatch(OFFERS_PER_PRODUCT, schema);
       // Rebuilt from its own relationships, it keeps the link of two columns.
       Schema rebuilt = schema.withRelationships(schema.relationships());
       assertKeptAndLinked(rebuilt);
-      assertThroughOffersIsRefused(rebuilt);
+      assertThroughOffersFollowsItsOneRoute(rebuilt);
       assertEqualityHoldsTheLink(schema);
     }
   }
@@ -596,21 +617,28 @@ class CompositeKeysTest {
     var said = warnings(() -> got.add(Schema.fromSource(new CompositeSource(false), timed())));
     assertKeptAndLinked(got.get(0));
     assertSaidOnce(said);
-    assertThroughOffersIsRefused(got.get(0));
+    assertThroughOffersFollowsItsOneRoute(got.get(0));
   }
 
-  /** Relationships given name one column a side, so the source's link of two columns is kept. */
-  @Test void relationshipsGivenKeepTheDeclaredLinkOfTwoColumns() throws Exception {
+  /**
+   * Relationships given replace the catalog's: given the links of one column alone, the source's
+   * link of two columns is left out, and no route reaches the lines from a seller.
+   *
+   * <p>Assumptions: the source's catalog declares the link of two columns.
+   */
+  @Test void relationshipsGivenReplaceTheCatalogsLinkOfTwoColumns() throws Exception {
     var options = FromSourceOptions.builder().timeColumn("offers", "listed").timeColumn("lines", "sold")
         .relationships(List.of(OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS)).build();
     Schema schema = Schema.fromSource(new CompositeSource(), options);
-    assertKeptAndLinked(schema);
+    assertEquals(KEY, schema.table("offers").primaryKey());
+    assertEquals(List.of(OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS), schema.relationships());
+    assertFalse(schema.linkReport().toText().contains(COMPOSITE_LINK), schema.linkReport()::toText);
     assertThroughOffersIsRefused(schema);
   }
 
   @Test void aCustomSourceLabelsThroughATableKeyedByTwoColumns() throws Exception {
     Schema schema = Schema.fromSource(new CompositeSource(), timed());
-    assertThroughOffersIsRefused(schema);
+    assertThroughOffersFollowsItsOneRoute(schema);
     assertLabelsMatch(OFFERS_PER_PRODUCT, schema);
   }
 
@@ -622,33 +650,45 @@ class CompositeKeysTest {
 
   /**
    * In memory, the link of two columns given as its pairs is kept, listed and printed, and the
-   * schema's equality holds it; a count of lines per seller across it is refused.
+   * schema's equality holds it; a count of lines per seller follows it and one more link, its one
+   * route, as written.
    *
    * <p>Assumptions: the tables are given every link, the link of two columns as its pairs.
    */
   @Test void inMemoryTheLinkOfTwoColumnsGivenAsPairsIsKept() throws Exception {
     Schema schema = frames(LINKS);
     assertKeptAndLinked(schema);
-    assertThroughOffersIsRefused(schema);
+    assertThroughOffersFollowsItsOneRoute(schema);
     assertEqualityHoldsTheLink(schema);
   }
 
   /**
-   * {@code lines.offer_id -> offers.offer_id} names one column of a key of two. {@code lines}
-   * holds both, so the best answer is the link of both, said in a warning naming the key and
-   * listed as its pairs.
+   * Given the links of one column alone, no link of two columns is inferred from the names the
+   * tables share, so no route reaches the lines from a seller.
    *
-   * <p>Assumptions: the links of one column are given beside it.
+   * <p>Assumptions: lines and offers share the names offer_id and product_id, the key of offers.
    */
-  @Test void inMemoryALinkToOneColumnOfTheKeyIsReadAsTheWholeKey() throws Exception {
-    List<Schema> got = new ArrayList<>();
-    var said = warnings(() -> got.add(frames(List.of(
-        new Relationship("lines", "offer_id", "offers", "offer_id"), OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS))));
-    assertTrue(said.stream().anyMatch(l -> l.contains("offers") && l.contains("offer_id") && l.contains("product_id")),
-        said::toString);
-    assertEquals(LINKS, got.get(0).relationships());
-    assertKeptAndLinked(got.get(0));
-    assertThroughOffersIsRefused(got.get(0));
+  @Test void inMemoryNoLinkOfTwoColumnsIsInferredFromTheNames() throws Exception {
+    Schema schema = frames(List.of(OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS));
+    assertEquals(KEY, schema.table("offers").primaryKey());
+    assertEquals(List.of(OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS), schema.relationships());
+    assertThroughOffersIsRefused(schema);
+  }
+
+  /**
+   * {@code lines.offer_id -> offers.offer_id} names one column of a key of two: it is refused,
+   * naming the key and saying to give the link as pairs.
+   *
+   * <p>Assumptions: the column is not declared unique.
+   */
+  @Test void inMemoryALinkToOneColumnOfTheKeyIsRefused() throws Exception {
+    Schema schema = frames(List.of(OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS));
+    var refused = assertThrows(StructuredDataException.class, () -> schema.withRelationships(List.of(
+        new Relationship("lines", "offer_id", "offers", "offer_id"), OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS)));
+    assertEquals("composite_key", refused.details().get("reason"), refused.getMessage());
+    assertTrue(refused.getMessage().contains("points at one column of the primary key of \"offers\""),
+        refused.getMessage());
+    assertTrue(refused.getMessage().contains("give the relationship as pairs"), refused.getMessage());
   }
 
   /**
@@ -661,34 +701,41 @@ class CompositeKeysTest {
     assertPerOfferId(frames(LINKS));
   }
 
-  // --- the written route -----------------------------------------------------------------------
+  /**
+   * A number that is one column of the key names no groups until its semantic type says so: {@code
+   * FOR EACH offers.offer_id} is refused, naming the column and its type.
+   *
+   * <p>Assumptions: in memory, {@code offers.offer_id} keeps its inferred numerical type.
+   */
+  @Test void inMemoryOneColumnOfTheKeyNamesGroupsOnlyAsAGroupType() throws Exception {
+    Schema schema = frames(LINKS);
+    var refused = assertThrows(StructuredDataException.class, () -> contextLabels(FOR_EACH_OFFER, schema));
+    assertEquals("PQL_SCHEMA_GROUP_COLUMN_TYPE", refused.details().get("reason"), refused.getMessage());
+    assertTrue(refused.getMessage().contains("offers.offer_id is numerical"), refused.getMessage());
+  }
 
-  /** The route from a seller to its lines through offers, its hop of two columns written as tuples. */
-  static final String THROUGH_OFFERS_ROUTE =
-      "offers.seller_id -> offers.(offer_id, product_id) -> lines.(offer_id, product_id) -> lines.*";
+  // --- the one route ---------------------------------------------------------------------------
 
   /**
-   * {@link #THROUGH_OFFERS} writes no path, so it is refused naming the route through offers; that
-   * route pasted in counts each seller's lines. The window holds the 30 lines sold on days 5, 15 and
-   * 25 (lines 2-7, 14-19, 26-31, 38-43 and 50-55). Line i names offer (i % 6, i / 6 % 4), sold by
-   * seller (i % 6 + i / 6 % 4) % 3: seller 0 has lines 3, 16, 18, 27, 40, 42 and 51, 7 in all;
-   * seller 1 has 12; seller 2 has 11; seller 3 has no offers.
+   * A count of lines per seller labels alike with no path written and with the path of its one route
+   * written. The window holds the 30 lines sold on days 5, 15 and 25 (lines 2-7, 14-19, 26-31, 38-43
+   * and 50-55). Line i names offer (i % 6, i / 6 % 4), sold by seller (i % 6 + i / 6 % 4) % 3:
+   * seller 0 has lines 3, 16, 18, 27, 40, 42 and 51, 7 in all; seller 1 has 12; seller 2 has 11;
+   * seller 3 has no offers.
    *
    * <p>Assumptions: lines reach offers only by the link of two columns; every line names an offer.
    */
   @ParameterizedTest @ValueSource(strings = {"duckdb", "custom", "frames"})
-  void aWrittenRouteThroughOffersCountsEachSellersLines(String route) throws Exception {
+  void aCountPerSellerFollowsItsOneRouteWrittenOrNot(String route) throws Exception {
     try (Connection connection = duckdb(DDL, true)) {
       Schema schema = switch (route) {
         case "duckdb" -> Schema.fromSource(DuckDbSource.of(connection), timed());
         case "custom" -> Schema.fromSource(new CompositeSource(), timed());
         default -> frames(LINKS);
       };
-      var refusal = assertThrows(StructuredDataException.class, () -> contextLabels(THROUGH_OFFERS, schema));
-      List<String> routes = CompositePathsTest.listed(refusal, "lines.*");
-      assertEquals(List.of(THROUGH_OFFERS_ROUTE), routes);
-      var counted = PartialSourceJourneyTest.Labelled.of(schema, THROUGH_OFFERS.replace("lines.*", routes.get(0)));
-      assertEquals(Map.of(0L, 7.0, 1L, 12.0, 2L, 11.0, 3L, 0.0), counted.numbers());
+      for (String query : List.of(THROUGH_OFFERS, THROUGH_OFFERS_WRITTEN))
+        assertEquals(Map.of(0L, 7.0, 1L, 12.0, 2L, 11.0, 3L, 0.0),
+            PartialSourceJourneyTest.Labelled.of(schema, query).numbers(), query);
     }
   }
 }
