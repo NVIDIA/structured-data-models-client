@@ -553,29 +553,29 @@ fn listing_a_unique_column_a_link_points_at_is_refused() {
     assert_eq!(code, "PQL_TARGET_AGGREGATION_ON_PRIMARY_KEY");
 }
 
-/// `FOR EACH` a unique column predicts for each of its values, as for any
-/// column that is not the key: the route leaves its table as any route
-/// does.
+/// `FOR EACH` a unique column is no entity for its values: each value is
+/// one row, and the refusal names the table's key instead.
 ///
 /// Assumptions:
 /// - The caller joined the table of `products.product_code`'s values in and
-///   predicts for them.
+///   predicts for them; products are keyed by `product_key`.
 #[test]
-fn for_each_a_unique_column_predicts_for_each_value() {
+fn for_each_a_unique_column_is_refused() {
     let schema = schema();
     let (joined, values) = with_values(&schema, "products.product_code");
-    let key = format!("{}.{}", values.name, values.key);
     let text = "PREDICT SUM(sales.amount, 0, 30, days) FOR EACH products.product_code";
-    let validated = paths::accepted(
+    let refusals = paths::refusals(
         paths::resolved(text, &schema, &joined, vec![values], &Stated::new()),
         text,
     );
-    assert_eq!(
-        join_of(&validated.query.target_ast).2,
-        [
-            hop(&key, "products.product_code"),
-            hop("products.product_code", "sales.product_code"),
-        ]
+    let codes: Vec<_> = refusals.iter().map(|r| r.0).collect();
+    assert_eq!(codes, ["PQL_SCHEMA_GROUP_UNIQUE_COLUMN"]);
+    assert!(
+        refusals[0]
+            .1
+            .ends_with("FOR EACH products.product_key predicts for each row."),
+        "{}",
+        refusals[0].1
     );
 }
 

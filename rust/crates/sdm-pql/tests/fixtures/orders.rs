@@ -9,9 +9,10 @@ use sdm_pql::schema::SchemaDefinition;
 use crate::fixtures::{link, table};
 
 /// Customers; their dated orders, with a text category, a text ID, a
-/// boolean, a date, free text, a category and an ID held as numbers, and a
-/// number declared unique, which returns link to; the orders' dated lines,
-/// with a text category, a text ID and a boolean.
+/// boolean, a date, free text, a category and an ID held as integers, an ID
+/// held as a float, a float and an integer amount, a list, a text ID
+/// declared unique, and an integer declared unique, which returns link to;
+/// the orders' dated lines, with a text category, a text ID and a boolean.
 pub fn schema() -> SchemaDefinition {
     let id = |name| (name, "int", "ID");
     let time = ("t", "time", "timestamp");
@@ -29,10 +30,15 @@ pub fn schema() -> SchemaDefinition {
             ("rating", "int", "categorical"),
             ("store", "int", "ID"),
             ("number", "int", "numerical"),
+            ("ref", "float", "ID"),
+            ("amount", "float", "numerical"),
+            ("qty", "int", "numerical"),
+            ("tags", "stringlist", "multicategorical"),
+            ("serial", "string", "ID"),
             time,
         ],
     );
-    orders.unique_cols = vec!["number".into()];
+    orders.unique_cols = vec!["number".into(), "serial".into()];
     SchemaDefinition {
         tables: vec![
             ("customers".into(), table("cid", None, &[id("cid")])),

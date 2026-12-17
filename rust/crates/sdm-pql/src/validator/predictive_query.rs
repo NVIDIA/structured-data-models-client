@@ -12,7 +12,7 @@ use crate::query::{ParsedQuery, ValidatedQuery};
 use crate::response::{Span, ValidationError, ValidationResponse, ValidationWarning};
 use crate::routes::Routes;
 use crate::schema::{ColumnKey, SchemaDefinition};
-use crate::types::{AggregationType, ProblemType, TaskType};
+use crate::types::{AggregationType, ProblemType, Stype, TaskType};
 
 use super::get_rhs_lp_table;
 use super::join::{JoinFailure, JoinValidator};
@@ -87,6 +87,10 @@ impl<'a> PredictiveQueryValidator<'a> {
             return Ok((None, response));
         }
         self.declared_entity(&mut query);
+        response = response.merge(self.validate_group(&query));
+        if !response.ok() {
+            return Ok((None, response));
+        }
         let types = TypeValidator {
             schema: self.schema,
             allow_array_targets: self.allow_array_targets,
@@ -228,6 +232,76 @@ impl<'a> PredictiveQueryValidator<'a> {
         ) {
             name.col_name.clone_from(first);
         }
+    }
+
+    /// What a query for each value of a column (`value_entity`) needs: a
+    /// column of semantic type ID, categorical or timestamp, not declared
+    /// unique, and a target that aggregates.
+    pub fn validate_group(&self, query: &ParsedQuery) -> ValidationResponse {
+        let mut response = ValidationResponse::default();
+        let (Some(column), Some(table)) = (
+            &self.value_entity,
+            self.value_entity
+                .as_ref()
+                .and_then(|c| self.schema.table(&c.table_name)),
+        ) else {
+            return response;
+        };
+        let at = ast::get_location(&query.entity_column_obj());
+        if table.unique_cols.contains(&column.col_name) {
+            let key = self.schema.key_of(&column.table_name);
+            let instead = if key.columns.is_empty() {
+                String::new()
+            } else {
+                format!(" FOR EACH {} predicts for each row.", key.written())
+            };
+            response.errors.push(ValidationError::new(
+                "Invalid entity",
+                format!(
+                    "{}: {column} is declared unique, so each of its values is one row of {} \
+                     and no group of rows.{instead}",
+                    at.message_start(),
+                    column.table_name
+                ),
+                codes::SCHEMA_GROUP_UNIQUE_COLUMN,
+                Span::at(at),
+            ));
+        }
+        if let Some(stype) = table
+            .cols
+            .iter()
+            .find(|c| c.name == column.col_name)
+            .map(|c| c.stype)
+            && !matches!(stype, Stype::Id | Stype::Categorical | Stype::Timestamp)
+        {
+            response.errors.push(ValidationError::new(
+                "Invalid entity",
+                format!(
+                    "{}: FOR EACH {column} predicts for each value of {column}, which needs a \
+                     column of semantic type ID, categorical or timestamp, but {column} is \
+                     {stype}. Declare its semantic type as one of these where its values name \
+                     groups.",
+                    at.message_start()
+                ),
+                codes::SCHEMA_GROUP_COLUMN_TYPE,
+                Span::at(at),
+            ));
+        }
+        if let Some(read) = plain_column(&query.target_ast) {
+            response.errors.push(ValidationError::new(
+                "Target not aggregated",
+                format!(
+                    "{}: '{}' is a column, not an aggregation. FOR EACH {column} predicts for \
+                     each of the values of {column}, which many rows hold, so the target must \
+                     aggregate them, such as with COUNT, SUM or LAST over a window.",
+                    loc_start(&read),
+                    ast::to_string(&read)
+                ),
+                codes::TARGET_GROUP_NOT_AGGREGATED,
+                span(&read),
+            ));
+        }
+        response
     }
 
     /// A wildcard column only inside `COUNT`.
@@ -626,6 +700,19 @@ fn path_columns(node: &NodeRef, out: &mut Vec<(ColumnKey, Location)>) {
     }
     for child in ast::children(node) {
         path_columns(&child, out);
+    }
+}
+
+/// The first column `node`, a target, reads itself rather than through an
+/// aggregation: the target, or the left side of one of its conditions.
+fn plain_column(node: &NodeRef) -> Option<NodeRef> {
+    match &node.borrow().kind {
+        Kind::Column { .. } => Some(node.clone()),
+        Kind::Condition { target, .. } => plain_column(target),
+        Kind::Logical { left, right, .. } => {
+            plain_column(left).or_else(|| right.as_ref().and_then(plain_column))
+        }
+        _ => None,
     }
 }
 
