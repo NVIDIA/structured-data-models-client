@@ -77,8 +77,15 @@ public final class PredictiveQuery {
   }
 
   /**
-   * Compute historical ENTITY, ANCHOR_TIMESTAMP and TARGET without a model call.
-   * The caller closes the returned owned Arrow table. Link targets are identifier lists;
+   * Compute historical ENTITY, ANCHOR_TIMESTAMP and TARGET without a model call: at most the
+   * options' {@code size} rows, drawn from at most {@code size * maxIterations} candidate
+   * examples. Each label covers the query's window after its anchor. An entity with no label there
+   * is absent, as for an average over a window that holds no row.
+   *
+   * <p>For past totals, call it once per past period, with {@code anchorTime} at the period's start
+   * and {@code size} at least the number of entities.
+   *
+   * <p>The caller closes the returned owned Arrow table. Link targets are identifier lists;
    * forecasts produce successive scalar-target rows for one selected entity.
    * Decimal categories use strings when observed values would collide numerically;
    * an empty output cannot observe such collisions.

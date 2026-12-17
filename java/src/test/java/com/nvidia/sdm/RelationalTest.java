@@ -587,6 +587,10 @@ class RelationalTest {
     final AtomicInteger deletes = new AtomicInteger();
     final AtomicInteger deleteFailures = new AtomicInteger();
     final AtomicInteger scoreCalls = new AtomicInteger();
+    /** Every model call received, session or not. */
+    final AtomicInteger modelCalls = new AtomicInteger();
+    /** How long each model call waits before it is answered. */
+    volatile long delayMillis;
     volatile int failScoreOn;
     boolean gradients;
     final Map<String, Map<String, Object>> sessions = new java.util.concurrent.ConcurrentHashMap<>();
@@ -607,6 +611,8 @@ class RelationalTest {
             created.add(body); String id = "s" + created.size(); sessions.put(id, body);
             answer = Json.write(Map.of("session_id", id));
           } else {
+            modelCalls.incrementAndGet();
+            if (delayMillis > 0) Thread.sleep(delayMillis);
             boolean session = path.contains("/sessions/");
             if (session) {
               scored.add(body);
