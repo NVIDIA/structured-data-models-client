@@ -2,80 +2,74 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+"""A relationship may point at a column declared unique, as at the key.
+
+Only the schema is asked here. A query whose route walks such a link waits
+for the core to join on the unique column.
+"""
+
+import copy
 import pickle
 import warnings
 from contextlib import contextmanager, nullcontext
 
+import duckdb
 import pandas as pd
 import pytest
-from customer_journeys import SOURCES, PartialPartnerSource
+from customer_journeys import PartialPartnerSource
 from generated_sources import arrow, opened
-from test_path_choice import ANCHOR
 
-from sdm_client import (
-    PredictiveQuery,
-    Relationship,
-    Schema,
-    StructuredDataError,
-)
+from sdm_client import DuckDBSource, Relationship, Schema, StructuredDataError
 
+#: A sale's product, by its code: not the key of `Products`.
 LINK = Relationship('Sales', 'ProductCode', 'Products', 'ProductCode')
-QUERY = 'PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Products.ProductKey'
-
-# Every test here follows `LINK`, to a column that is not the key.
-pytestmark = pytest.mark.xfail(
-    strict=True,
-    reason=(
-        'Waits for a link to a column declared unique to be allowed as a '
-        'step of a written route.'
-    ),
-)
+UNIQUE = {'Products': ['ProductCode']}
+KEYS = {'Products': 'ProductKey', 'Sales': 'SaleKey'}
+TIMES = {'Sales': 'OrderDate'}
+SOURCES = ['frames', 'duckdb', 'partial']
 
 
-def shop():
+def shop() -> dict[str, pd.DataFrame]:
+    """30 products, each with its own code; six sales of each code."""
     return {
         'Products': pd.DataFrame(
             {
                 'ProductKey': range(100, 130),
                 'ProductCode': pd.Series(range(30), dtype='Int64'),
-                'Color': ['red', 'blue'] * 15,
+                'Sku': [f's{i}' for i in range(30)],
             }
         ),
         'Sales': pd.DataFrame(
             {
                 'SaleKey': range(180),
+                'ProductKey': list(range(100, 130)) * 6,
                 'ProductCode': pd.Series(list(range(30)) * 6, dtype='Int64'),
                 'Amount': [2.0, 3.0, 5.0, 7.0, 11.0, 13.0] * 30,
-                'OrderDate': pd.to_datetime(
-                    [
-                        '2024-01-01',
-                        '2024-03-01',
-                        '2024-04-01',
-                        '2024-04-02',
-                        '2024-05-01',
-                        '2024-05-02',
-                    ]
-                ).repeat(30),
+                'OrderDate': pd.date_range('2024-01-01', periods=180, freq='D'),
             }
         ),
     }
 
 
 @contextmanager
-def schema_for(source, tables, tmp_path):
+def schema_for(source, tmp_path, links=(LINK,), **declared):
+    """The shop's schema on `source`, with `links` and `declared` options."""
+    tables = shop()
     connection = (
         nullcontext(
-            PartialPartnerSource({name: arrow(t) for name, t in tables.items()})
+            PartialPartnerSource({n: arrow(t) for n, t in tables.items()})
         )
         if source == 'partial'
         else opened(source, tables, tmp_path)
     )
-    with connection as db:
-        options = dict(
-            primary_keys={'Products': 'ProductKey', 'Sales': 'SaleKey'},
-            time_columns={'Sales': 'OrderDate'},
-            relationships=[LINK],
-        )
+    options = dict(
+        primary_keys=KEYS,
+        time_columns=TIMES,
+        relationships=list(links),
+        **declared,
+    )
+    with connection as db, warnings.catch_warnings():
+        warnings.simplefilter('ignore')
         yield (
             Schema.from_data(tables, **options)
             if db is None
@@ -83,252 +77,154 @@ def schema_for(source, tables, tmp_path):
         )
 
 
-def labels(schema, query=QUERY):
-    frame = PredictiveQuery(query, schema).labels(1000, anchor_time=ANCHOR)
-    return {int(row.ENTITY): float(row.TARGET) for row in frame.itertuples()}
+@pytest.mark.parametrize('source', SOURCES)
+def test_a_declared_unique_column_shows_in_the_schema(source, tmp_path):
+    """`unique_columns=` reaches the core, and the table holds it.
+
+    Assumptions:
+    - Only `Products.ProductCode` is declared unique.
+    """
+    with schema_for(source, tmp_path, unique_columns=UNIQUE) as schema:
+        assert schema['Products'].unique_columns == ('ProductCode',)
+        assert schema['Sales'].unique_columns == ()
 
 
-def test_shared_unique_parent_is_checked_once_per_request_and_refreshed():
-    from sdm_client.provider import Scan
+@pytest.mark.parametrize('source', SOURCES)
+def test_a_link_to_a_declared_unique_column_is_kept(source, tmp_path):
+    """A link to a column declared unique is kept when the schema is built.
 
-    class Observed(PartialPartnerSource):
-        def __init__(self, data):
-            super().__init__(data)
-            self.validation_reads = []
+    Assumptions:
+    - `Products` is keyed by `ProductKey`, not by `ProductCode`.
+    """
+    with schema_for(source, tmp_path, unique_columns=UNIQUE) as schema:
+        assert schema.relationships == [LINK]
 
-        def answer(self, request, expected):
-            if (
-                isinstance(request, Scan)
-                and request.table.table == 'Products'
-                and tuple(request.columns) == ('ProductCode',)
-                and not request.filters
-                and request.limit is not None
-                and request.limit > 1000
-            ):
-                self.validation_reads.append(request)
-            return super().answer(request, expected)
 
-    data = shop()
-    data['Returns'] = data['Sales'].copy()
-    source = Observed({name: arrow(table) for name, table in data.items()})
-    other = Relationship('Returns', 'ProductCode', 'Products', 'ProductCode')
-    schema = (
-        Schema.from_source(
-            source,
-            primary_keys={
-                'Products': 'ProductKey',
-                'Sales': 'SaleKey',
-                'Returns': 'SaleKey',
-            },
-            time_columns={'Sales': 'OrderDate', 'Returns': 'OrderDate'},
-            relationships=[LINK, other],
-        )
-        .with_unique_relationship(LINK)
-        .with_unique_relationship(other)
+@pytest.mark.parametrize('source', SOURCES)
+def test_a_link_to_an_undeclared_column_is_refused(source, tmp_path):
+    """Without the declaration, the same link is refused when the schema is
+    built, and the refusal says to declare the column unique.
+
+    Assumptions:
+    - `Products.ProductCode` holds each value once, but is not declared.
+    """
+    with pytest.raises(StructuredDataError) as refused:
+        with schema_for(source, tmp_path):
+            pass
+    assert refused.value.code == 'INVALID_REQUEST'
+    assert refused.value.details['reason'] == 'not_the_key'
+    said = str(refused.value)
+    assert (
+        'Sales.ProductCode -> Products.ProductCode does not join to a '
+        'primary key or a unique column'
+    ) in said
+    assert "Declare 'ProductCode' unique" in said
+
+
+def test_a_unique_constraint_of_the_database_declares_nothing():
+    """A column the database holds UNIQUE is not declared by it: the link
+    is refused until the caller declares the column.
+
+    Assumptions:
+    - DuckDB enforces the `UNIQUE` constraint on `Products.ProductCode`.
+    """
+    connection = duckdb.connect()
+    connection.execute(
+        'CREATE TABLE Products (ProductKey BIGINT PRIMARY KEY, '
+        'ProductCode BIGINT UNIQUE)'
     )
-    source.validation_reads.clear()
-    assert len(labels(schema)) == 30
-    assert len(source.validation_reads) == 1
-    changed = data['Products'].copy()
-    changed.loc[0, 'ProductCode'] = changed.loc[1, 'ProductCode']
-    source.tables['Products'] = arrow(changed)
-    with pytest.raises(StructuredDataError, match='more than one|unique'):
-        labels(schema)
-    assert len(source.validation_reads) == 2
-
-
-@pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
-@pytest.mark.parametrize('broken_downstream', [False, True])
-def test_explicit_unlinked_permission_preserves_required_downstream_path(
-    source, broken_downstream, tmp_path
-):
-    from test_linked_dates import described
-
-    data = shop()
-    data['Products']['CategoryKey'] = [i % 3 for i in range(30)]
-    data['Categories'] = pd.DataFrame({'CategoryKey': range(4)})
-    orphan = data['Sales'].iloc[[120]].copy()
-    orphan['SaleKey'] = 999
-    orphan['ProductCode'] = 999
-    orphan['Amount'] = 999_999.0
-    data['Sales'] = pd.concat([data['Sales'], orphan], ignore_index=True)
-    if broken_downstream:
-        data['Products'].loc[0, 'CategoryKey'] = 999
-    options = dict(
-        primary_keys={
-            'Products': 'ProductKey',
-            'Sales': 'SaleKey',
-            'Categories': 'CategoryKey',
-        },
-        time_columns={'Sales': 'OrderDate'},
-        relationships=[
-            LINK,
-            Relationship(
-                'Products', 'CategoryKey', 'Categories', 'CategoryKey'
-            ),
-        ],
+    connection.execute('INSERT INTO Products VALUES (100, 0), (101, 1)')
+    connection.execute(
+        'CREATE TABLE Sales (SaleKey BIGINT PRIMARY KEY, ProductCode BIGINT)'
     )
-    with described(source, data, options, tmp_path) as schema:
-        strict = schema.with_unique_relationship(LINK, allow_unlinked=True)
-        query = PredictiveQuery(
-            'PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Categories.CategoryKey',
-            strict,
-        )
-        if broken_downstream:
-            with pytest.raises(StructuredDataError, match='reach'):
-                query.labels(100, anchor_time=ANCHOR)
-        else:
-            with pytest.warns(UserWarning, match='unlinked'):
-                got = query.labels(100, anchor_time=ANCHOR)
-            assert got.set_index('ENTITY').TARGET.to_dict() == {
-                0: 90.0,
-                1: 140.0,
-                2: 180.0,
-                3: 0.0,
-            }
+    connection.execute('INSERT INTO Sales VALUES (0, 0), (1, 1)')
+    options = dict(primary_keys=KEYS, time_columns={}, relationships=[LINK])
+    with pytest.raises(StructuredDataError) as refused:
+        Schema.from_source(DuckDBSource(connection), **options)
+    assert refused.value.details['reason'] == 'not_the_key'
+    declared = Schema.from_source(
+        DuckDBSource(connection), unique_columns=UNIQUE, **options
+    )
+    assert declared.relationships == [LINK]
 
 
 @pytest.mark.parametrize('source', SOURCES)
-@pytest.mark.parametrize('codes', ['integer', 'text', 'widened'])
-def test_unique_alternate_key_preserves_product_ids_totals_and_filters(
-    source, codes, tmp_path
-):
-    tables = shop()
-    if codes == 'text':
-        for table in tables.values():
-            table['ProductCode'] = 'p' + table['ProductCode'].astype('string')
-    elif codes == 'widened':
-        tables['Products']['ProductCode'] = tables['Products'][
-            'ProductCode'
-        ].astype('int32')
-        tables['Sales']['ProductCode'] = tables['Sales']['ProductCode'].astype(
-            'float64'
-        )
-    with schema_for(source, tables, tmp_path) as original:
-        strict = original.with_unique_relationship(LINK)
-        expected = {
-            100 + i: 2 * [2.0, 3.0, 5.0, 7.0, 11.0, 13.0][i % 6]
-            for i in range(30)
-        }
-        assert labels(strict) == expected
-        assert strict['Products'].primary_key == 'ProductKey'
-        filtered = QUERY.replace(
-            'Sales.Amount,', "Sales.Amount WHERE Products.Color = 'red',"
-        )
-        assert labels(strict, filtered) == {
-            key: value if key % 2 == 0 else 0.0
-            for key, value in expected.items()
-        }
-        assert labels(original) == expected
+def test_unique_columns_are_declared_on_an_existing_schema(source, tmp_path):
+    """`with_unique_columns` returns a schema that declares the columns, to
+    which the link can then be added; the original declares none.
 
-
-@pytest.mark.parametrize('source', ['frames', 'partial'])
-def test_unique_relationship_is_checked_on_both_materialization_routes(
-    source, tmp_path
-):
-    from sdm_client import RelationalTask
-
-    tables = shop()
-    tables['Sales'].loc[0, 'ProductCode'] = 999
-    with schema_for(source, tables, tmp_path) as original:
-        strict = original.with_unique_relationship(LINK)
-        context = pd.DataFrame(
-            {
-                'ENTITY': [100, 101],
-                'TARGET': [4.0, 6.0],
-                'ANCHOR_TIMESTAMP': [ANCHOR] * 2,
-            }
-        )
-        predict = pd.DataFrame({'ENTITY': [102], 'ANCHOR_TIMESTAMP': [ANCHOR]})
-        for make in (
-            lambda: PredictiveQuery(QUERY, strict).materialize(
-                indices=[100], anchor_time=ANCHOR
-            ),
-            lambda: strict.materialize_examples(
-                RelationalTask('regression', 'Products'), context, predict
-            ),
-        ):
-            with pytest.raises(StructuredDataError, match='1 unmatched'):
-                make()
+    Assumptions:
+    - The schema starts with no relationship.
+    """
+    with schema_for(source, tmp_path, links=()) as original:
+        declared = original.with_unique_columns('Products', ['ProductCode'])
+        linked = declared.with_relationship(LINK)
+        assert declared['Products'].unique_columns == ('ProductCode',)
+        assert linked.relationships == [LINK]
+        assert original['Products'].unique_columns == ()
 
 
 @pytest.mark.parametrize('source', SOURCES)
-@pytest.mark.parametrize(
-    'invalid', ['duplicate', 'missing', 'missing_time', 'unmatched']
-)
-def test_unique_relationship_rejects_ambiguous_or_unlinked_sales(
-    source, invalid, tmp_path
-):
-    tables = shop()
-    if invalid == 'duplicate':
-        tables['Products'].loc[1, 'ProductCode'] = 0
-    else:
-        tables['Sales'].loc[0, 'ProductCode'] = (
-            pd.NA if invalid in ('missing', 'missing_time') else 999
-        )
-        if invalid == 'missing_time':
-            tables['Sales'].loc[0, 'OrderDate'] = pd.NaT
-    with schema_for(source, tables, tmp_path) as original:
-        strict = original.with_unique_relationship(LINK)
-        with pytest.raises(StructuredDataError) as error:
-            labels(strict)
-        assert error.value.code == 'INVALID_REQUEST'
-        assert 'Products.ProductCode' in str(error.value)
-        assert (
-            'more than one row'
-            if invalid == 'duplicate'
-            else 'Sales.ProductCode'
-        ) in str(error.value)
-        assert labels(original)
+def test_an_empty_list_clears_the_unique_columns(source, tmp_path):
+    """An empty list declares no column unique.
+
+    Assumptions:
+    - No relationship points at `Products.ProductCode`.
+    """
+    with schema_for(source, tmp_path, links=(), unique_columns=UNIQUE) as held:
+        cleared = held.with_unique_columns('Products', [])
+        assert cleared['Products'].unique_columns == ()
+        assert held['Products'].unique_columns == ('ProductCode',)
 
 
 @pytest.mark.parametrize('source', SOURCES)
-def test_explicitly_unlinked_sales_are_reported_and_contribute_to_no_product(
-    source, tmp_path
-):
-    tables = shop()
-    tables['Sales'].loc[90, 'ProductCode'] = pd.NA
-    tables['Sales'].loc[91, 'ProductCode'] = 999
-    with schema_for(source, tables, tmp_path) as original:
-        allowed = original.with_unique_relationship(LINK, allow_unlinked=True)
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter('always')
-            actual = labels(allowed)
-        expected = {
-            100 + i: 2 * [2.0, 3.0, 5.0, 7.0, 11.0, 13.0][i % 6]
-            for i in range(30)
-        }
-        expected[100] = 2.0
-        expected[101] = 3.0
-        assert actual == expected
-        notices = [
-            str(w.message)
-            for w in caught
-            if 'contribute to no' in str(w.message)
+def test_clearing_a_unique_column_under_a_link_is_refused(source, tmp_path):
+    """Clearing the declaration a link stands on is refused, and the schema
+    keeps it.
+
+    Assumptions:
+    - `LINK` points at `Products.ProductCode`, declared unique.
+    """
+    with schema_for(source, tmp_path, unique_columns=UNIQUE) as schema:
+        with pytest.raises(StructuredDataError) as refused:
+            schema.with_unique_columns('Products', [])
+        assert refused.value.details['reason'] == 'not_the_key'
+        assert schema['Products'].unique_columns == ('ProductCode',)
+
+
+@pytest.mark.parametrize('source', SOURCES)
+def test_a_key_edit_under_a_link_is_refused(source, tmp_path):
+    """Moving the key off the column a link points at is refused, and the
+    key stays.
+
+    Assumptions:
+    - `Sales.ProductKey` points at the key of `Products`; `Sku` holds each
+      value once and is not declared unique.
+    """
+    by_key = Relationship('Sales', 'ProductKey', 'Products', 'ProductKey')
+    with schema_for(source, tmp_path, links=(by_key,)) as schema:
+        with pytest.raises(StructuredDataError) as refused:
+            schema['Products'].primary_key = 'Sku'
+        assert refused.value.details['reason'] == 'not_the_key'
+        assert schema['Products'].primary_key == 'ProductKey'
+
+
+def test_the_declaration_survives_copies_and_edits(tmp_path):
+    """A copy, a pickle, a snapshot and a schema edit keep the declared
+    unique columns.
+
+    Assumptions:
+    - The schema is built from frames.
+    """
+    with schema_for('frames', tmp_path, unique_columns=UNIQUE) as schema:
+        kept = [
+            copy.copy(schema),
+            copy.deepcopy(schema),
+            pickle.loads(pickle.dumps(schema)),
+            schema.snapshot(),
+            schema.infer_links(),
+            schema.with_relationship(LINK),
         ]
-        assert len(notices) == 1
-        assert '1 missing' in notices[0] and '1 unmatched' in notices[0]
-        assert (
-            'Sales.ProductCode' in notices[0]
-            and 'Products.ProductCode' in notices[0]
-        )
-
-
-def test_unique_relationship_survives_schema_edits_and_serialization(tmp_path):
-    tables = shop()
-    tables['Products'].loc[1, 'ProductCode'] = 0
-    with schema_for('frames', tables, tmp_path) as original:
-        strict = original.with_unique_relationship(LINK)
-        for copy in (
-            strict.snapshot(),
-            pickle.loads(pickle.dumps(strict)),
-            strict.infer_links(),
-            strict.with_relationship(LINK),
-        ):
-            with pytest.raises(StructuredDataError, match='more than one row'):
-                labels(copy)
-        restored = strict.without_relationship(LINK).with_relationship(LINK)
-        assert labels(restored)
-        strict.relationships = []
-        assert labels(strict.with_relationship(LINK))
-        assert original.relationships == [LINK]
+    for held in kept:
+        assert held['Products'].unique_columns == ('ProductCode',)
+        assert LINK in held.relationships

@@ -5,11 +5,10 @@
  "expected": {
   "code": "INVALID_REQUEST",
   "one_of": [],
-  "refusal": "required-links",
+  "refusal": "link-not-the-key",
   "says": [
-   "required links",
-   "requested target windows",
-   "Repair missing parents or bridge entries"
+   "does not join to a primary key or a unique column",
+   "unique"
   ]
  },
  "indices": [
@@ -62,7 +61,6 @@
    "p3_id"
   ]
  },
- "known": "Waits for a link to a column that is not a primary key to be allowed as a step of a written route.",
  "links": [
   [
    "p2",

@@ -5607,7 +5607,7 @@
           "Schema.with_relationship",
           "Schema.without_relationship",
           "Schema.link_origins",
-          "Schema.with_unique_relationship"
+          "Schema.with_unique_columns"
         ],
         "java": [
           "Schema.inferMetadata",
@@ -5621,7 +5621,8 @@
       },
       "tests": {
         "python": [
-          "packages/structured-data-models-client/tests/test_schema_refinement.py"
+          "packages/structured-data-models-client/tests/test_schema_refinement.py",
+          "packages/structured-data-models-client/tests/test_unique_relationships.py"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/SchemaRefinementTest.java",
@@ -6350,7 +6351,7 @@
       }
     }
   ],
-  "public_api_snapshot_sha256": "d093b76ae7743687eabc974316cfcd8fd9c9708a609c2f6b0efbdb0bd62d75d7",
+  "public_api_snapshot_sha256": "ef2fdf54b36192b38437fa6727f1d5a67fe5c359eeb99decca169cfba1153fdf",
   "api_inventory": {
     "python": {
       "sdm_api.Endpoint": {
@@ -7664,6 +7665,19 @@
           }
         ]
       },
+      "sdm_client.Schema.with_unique_columns": {
+        "capability": "schema-refinement",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_unique_relationships.py::test_unique_columns_are_declared_on_an_existing_schema",
+            "behavior": "with_unique_columns returns a schema that declares the columns, to which a link to one can then be added; the original declares none."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_unique_relationships.py::test_clearing_a_unique_column_under_a_link_is_refused",
+            "behavior": "Clearing a unique column a link points at is refused, and the schema keeps the declaration."
+          }
+        ]
+      },
       "sdm_client.Schema.with_source": {
         "capability": "connection-rebinding",
         "assertions": [
@@ -7837,6 +7851,15 @@
           }
         ]
       },
+      "sdm_client.SourceTable.unique_columns": {
+        "capability": "schema-refinement",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_unique_relationships.py::test_a_declared_unique_column_shows_in_the_schema",
+            "behavior": "unique_columns= reaches the core, and a table described in its source holds the columns declared unique."
+          }
+        ]
+      },
       "sdm_client.SourceTable.metadata_report": {
         "capability": "metadata-explanation-reports",
         "assertions": [
@@ -7894,6 +7917,15 @@
           {
             "test": "packages/structured-data-models-client/tests/test_several_time_columns.py::test_a_list_of_time_columns_round_trips_with_its_later_columns",
             "behavior": "A list in time_columns gives a table its later time columns, which hold through description, an edit, pickling and copying, and are sent back to the core."
+          }
+        ]
+      },
+      "sdm_client.Table.unique_columns": {
+        "capability": "schema-refinement",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_unique_relationships.py::test_the_declaration_survives_copies_and_edits",
+            "behavior": "A table of frames holds the columns declared unique through a copy, a pickle, a snapshot and a schema edit."
           }
         ]
       },
@@ -9567,9 +9599,6 @@
       },
       "sdm_connectors.resolve_sql": {
         "capability": "sql-helpers"
-      },
-      "sdm_client.Schema.with_unique_relationship": {
-        "capability": "schema-refinement"
       },
       "sdm_client.provider.Capabilities.derived_times": {
         "capability": "data-providers",
@@ -13541,12 +13570,12 @@
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "public_api_snapshot_sha256",
-      "reason": "PredictiveQuery no longer takes via or window_on: a query writes the path an aggregation follows in its own text, its columns joined by ->, and names the date a window counts by with ON after the window. time_columns takes a list for a table, and its tables gain later_time_columns."
+      "reason": "PredictiveQuery no longer takes via or window_on: a query writes the path an aggregation follows in its own text, its columns joined by ->, and names the date a window counts by with ON after the window. time_columns takes a list for a table, and its tables gain later_time_columns. Schema.from_data and Schema.from_source take unique_columns, a list of columns for a table, and tables gain unique_columns; Schema.with_unique_columns replaces Schema.with_unique_relationship."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_inventory",
-      "reason": "Removes PredictiveQuery(via=) and PredictiveQuery(window_on=). Migration: write the path in the aggregation, such as COUNT(orders.ship_date_id -> orders.*, 0, 30, days), and the date after its window, such as COUNT(sales.*, 0, 30, days ON sales.shipped_at). The PredictiveQuery assertion states ON, in a test of a table's two dates. Schema.from_data and Schema.from_source take a list of time columns for a table; Table.later_time_columns and SourceTable.later_time_columns name its later ones. Schema.with_unique_relationship loses its assertions: a link to a column that is not a key is refused until its replacement, a link to a column declared unique, lands. Java: PredictiveQuery.via(List), via(), windowOn(String) and windowOn() are removed; the path and ON are written in the query text, and Request.readFrom refuses a snapshot that saved query_via or query_window_on."
+      "reason": "Removes PredictiveQuery(via=) and PredictiveQuery(window_on=). Migration: write the path in the aggregation, such as COUNT(orders.ship_date_id -> orders.*, 0, 30, days), and the date after its window, such as COUNT(sales.*, 0, 30, days ON sales.shipped_at). The PredictiveQuery assertion states ON, in a test of a table's two dates. Schema.from_data and Schema.from_source take a list of time columns for a table; Table.later_time_columns and SourceTable.later_time_columns name its later ones. Schema.with_unique_relationship and its allow_unlinked modes are removed: a link points at a key or at a column declared unique, which Schema.from_data and Schema.from_source take as unique_columns and Schema.with_unique_columns sets or clears; Table.unique_columns and SourceTable.unique_columns name them. Java: PredictiveQuery.via(List), via(), windowOn(String) and windowOn() are removed; the path and ON are written in the query text, and Request.readFrom refuses a snapshot that saved query_via or query_window_on."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
@@ -13556,7 +13585,7 @@
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_contracts/schema-refinement",
-      "reason": "The unique-relationship tests leave the group: a link to a column that is not a key is refused until its replacement, a link to a column declared unique, lands. They stay as expected failures until then."
+      "reason": "Python: the group names Schema.with_unique_columns in place of Schema.with_unique_relationship, and test_unique_relationships.py returns to it, rewritten on unique columns: the declaration reaches the schema, a link to a declared column is kept, one to an undeclared column is refused, and clearing a declaration or moving a key under a link is refused. A query over a link to a declared unique column waits for the core's joins on it."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",

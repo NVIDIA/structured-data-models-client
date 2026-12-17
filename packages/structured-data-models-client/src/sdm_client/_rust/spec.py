@@ -68,6 +68,10 @@ def held_schema(schema: Schema) -> dict[str, Any]:
         if later:
             # Sent back every time, or the core drops them.
             held['later_time_columns'] = list(later)
+        unique = getattr(table, 'unique_columns', ())
+        if unique:
+            # Sent back every time, as the later time columns are.
+            held['unique_columns'] = list(unique)
         repeated = getattr(table, 'duplicate_keys', None)
         if repeated is not None:
             held['duplicate_keys'] = codec.integer('u64', int(repeated))

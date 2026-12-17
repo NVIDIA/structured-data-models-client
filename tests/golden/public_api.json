@@ -607,9 +607,9 @@
         ],
         "public_methods": {
           "check_consistent": "(self) -> 'None'",
-          "from_data": "(tables: 'Mapping[str, pd.DataFrame]', *, primary_keys: 'Mapping[str, str | Sequence[str]] | None' = None, time_columns: 'Mapping[str, str | Sequence[str] | None] | None' = None, timestamp_formats: 'Mapping[str, Mapping[str, str]] | None' = None, relationships: 'Sequence[Relationship] | None' = None) -> 'Schema'",
+          "from_data": "(tables: 'Mapping[str, pd.DataFrame]', *, primary_keys: 'Mapping[str, str | Sequence[str]] | None' = None, time_columns: 'Mapping[str, str | Sequence[str] | None] | None' = None, unique_columns: 'Mapping[str, Sequence[str]] | None' = None, timestamp_formats: 'Mapping[str, Mapping[str, str]] | None' = None, relationships: 'Sequence[Relationship] | None' = None) -> 'Schema'",
           "from_relbench": "(name: 'str', *, cache_dir: 'str | Path | None' = None, offline: 'bool' = False) -> 'Schema'",
-          "from_source": "(source: 'Source', tables: 'Mapping[str, str] | None' = None, *, primary_keys: 'Mapping[str, str | Sequence[str]] | None' = None, time_columns: 'Mapping[str, str | Sequence[str] | None] | None' = None, timestamp_formats: 'Mapping[str, Mapping[str, str]] | None' = None, relationships: 'Sequence[Relationship] | None' = None, check_keys: 'bool' = True) -> 'Schema'",
+          "from_source": "(source: 'Source', tables: 'Mapping[str, str] | None' = None, *, primary_keys: 'Mapping[str, str | Sequence[str]] | None' = None, time_columns: 'Mapping[str, str | Sequence[str] | None] | None' = None, unique_columns: 'Mapping[str, Sequence[str]] | None' = None, timestamp_formats: 'Mapping[str, Mapping[str, str]] | None' = None, relationships: 'Sequence[Relationship] | None' = None, check_keys: 'bool' = True) -> 'Schema'",
           "infer_links": "(self) -> 'Schema'",
           "infer_metadata": "(self) -> 'Schema'",
           "link_report": "(self) -> 'LinkReport'",
@@ -625,7 +625,7 @@
           "with_relationship": "(self, relationship: 'Relationship') -> 'Schema'",
           "with_source": "(self, source: 'Source') -> 'Schema'",
           "with_sql_column": "(self, table: 'str', name: 'str', expression: 'str') -> 'Schema'",
-          "with_unique_relationship": "(self, relationship: 'Relationship', *, allow_unlinked: 'bool' = False) -> 'Schema'",
+          "with_unique_columns": "(self, table: 'str', columns: 'Sequence[str]') -> 'Schema'",
           "without_relationship": "(self, relationship: 'Relationship') -> 'Schema'",
           "without_table": "(self, name: 'str') -> 'Schema'"
         },
@@ -671,7 +671,8 @@
           "end_time_column",
           "later_time_columns",
           "primary_key",
-          "time_column"
+          "time_column",
+          "unique_columns"
         ],
         "public_methods": {
           "metadata_report": "(self) -> 'TableMetadata'",
@@ -712,7 +713,8 @@
           "end_time_column",
           "later_time_columns",
           "primary_key",
-          "time_column"
+          "time_column",
+          "unique_columns"
         ],
         "public_methods": {
           "metadata_report": "(self) -> 'TableMetadata'",

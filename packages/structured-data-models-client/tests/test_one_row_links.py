@@ -8,9 +8,9 @@
 A one-to-one table, whose key is also its link to its parent, gives each
 parent at most one row, so a filter on its column reads one value: on the
 parent's row by that link, and inside an aggregation's filter along the
-path written to it. A link to a column that is not its table's key may
-reach several rows, so a filter on that table's column there is refused.
-Every label is checked against pandas, on every kind of source.
+path written to it. A link to a column that is neither its table's key nor
+declared unique is refused when the schema is built. Every label is
+checked against pandas, on every kind of source.
 """
 
 from __future__ import annotations
@@ -87,8 +87,9 @@ def shop() -> dict[str, pd.DataFrame]:
 LINKS = [
     Relationship('sales', 'customer_id', 'customers', 'customer_id'),
     Relationship('customer_details', 'customer_id', 'customers', 'customer_id'),
-    Relationship('sales', 'product_code', 'products', 'product_code'),
 ]
+#: A sale's product, by a code two products share: not a key.
+BY_CODE = Relationship('sales', 'product_code', 'products', 'product_code')
 KEYS = {
     'customers': 'customer_id',
     'customer_details': 'customer_id',
@@ -181,14 +182,15 @@ def test_a_one_to_one_column_filters_an_aggregation(
 
 
 @pytest.mark.parametrize('source', SOURCES)
-def test_a_link_to_a_non_key_column_is_refused_in_a_filter(
+def test_a_link_to_a_non_key_column_is_refused(
     source: str, tmp_path: Path
 ) -> None:
-    """A filter on a column of `products`, which a sale reaches by a
-    product code two products share, is refused.
+    """A link to a product code two products share is refused when the
+    schema is built, before the query is read.
 
     Assumptions:
-    - `sales.product_code` points at `products.product_code`, not the key.
+    - `sales.product_code` points at `products.product_code`, which is
+      neither the key nor declared unique.
     """
     tables = shop()
     with pytest.raises(StructuredDataError) as raised:
@@ -196,12 +198,12 @@ def test_a_link_to_a_non_key_column_is_refused_in_a_filter(
             source,
             tables,
             KEYS,
-            LINKS,
+            [*LINKS, BY_CODE],
             TIMES,
             QUERY.format(filter="products.color = 'red'"),
             tmp_path,
         )
-    assert raised.value.details['reason'] == 'PQL_JOIN_MISSING_FOREIGN_KEY'
+    assert raised.value.details['reason'] == 'not_the_key'
 
 
 @pytest.mark.parametrize('source', SOURCES)

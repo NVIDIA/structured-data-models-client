@@ -700,8 +700,6 @@ class Case:
     printed: tuple[str, ...] = ()
     #: A foreign key part is of another type than the parent's.
     drifts: bool = False
-    #: Scalar exactness controls intentionally leave fractional keys unlinked.
-    allow_unlinked_scalar: bool = False
 
 
 def _cases() -> Iterator[tuple[str, Case]]:
@@ -761,7 +759,6 @@ CASES: dict[str, Case] = {
         ),
         ONE_PART_COUNTS,
         indices=(0, 1, 2),
-        allow_unlinked_scalar=True,
     ),
     'decimal key to int key': Case(
         lambda: keyed_world(
@@ -772,7 +769,6 @@ CASES: dict[str, Case] = {
         ),
         ONE_PART_COUNTS,
         indices=(0, 1),
-        allow_unlinked_scalar=True,
     ),
     'pairs in another order': Case(
         pairs_world,
@@ -889,14 +885,6 @@ def test_each_label_is_the_plain_join(
         skip_where_the_catalog_enforces(route, DANGLING)
     given = case.given(world) if case.given else None
     with opened(world, route, tmp_path, given) as got:
-        if case.allow_unlinked_scalar and got.schema is not None:
-            # These one-column controls test exact matching, including values
-            # that deliberately have no parent. Allow just that edge's gaps;
-            # downstream path validation and the independent join stay intact.
-            got.schema = got.schema.with_unique_relationship(
-                Relationship('children', 'a', 'parents', 'a'),
-                allow_unlinked=True,
-            )
         answer = ask(got, case.query, indices=list(case.indices))
         rows = case.rows
         if '{join}' in rows:

@@ -43,13 +43,15 @@ SETUP = (
 )
 
 
-def _schema() -> Schema:
+def _schema(unique: dict[str, list[str]] | None = None) -> Schema:
     connection = duckdb.connect()
     for statement in SETUP:
         connection.execute(statement)
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
-        schema = Schema.from_source(DuckDBSource(connection))
+        schema = Schema.from_source(
+            DuckDBSource(connection), unique_columns=unique
+        )
     assert _described_on_the_core(schema)
     return schema
 
@@ -158,6 +160,11 @@ SEQUENCES: dict[str, list[Edit]] = {
 }
 
 
+#: Columns a sequence declares unique first: the key edits move the key off
+#: `users.user_id`, which `orders.user_id` points at.
+UNIQUE = {'keys': {'users': ['user_id']}}
+
+
 def _outcome(schema: Schema, edit: Edit) -> Any:
     try:
         with warnings.catch_warnings(record=True) as shown:
@@ -206,7 +213,7 @@ def started(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 def test_each_edit_reaches_the_core_and_updates_the_schema(
     name: str, monkeypatch: pytest.MonkeyPatch, started: list[str]
 ) -> None:
-    schema = _schema()
+    schema = _schema(UNIQUE.get(name))
     started.clear()
     core = _walk(schema, SEQUENCES[name])
     # Every step reached the core, refused or not.

@@ -4,12 +4,12 @@
  "context_anchor_time": "2024-03-01",
  "expected": {
   "code": "INVALID_REQUEST",
-  "one_of": [
-   "required links",
-   "Failed to collect any context examples"
-  ],
-  "refusal": "required-links-or-no-context",
-  "says": []
+  "one_of": [],
+  "refusal": "link-not-the-key",
+  "says": [
+   "does not join to a primary key or a unique column",
+   "unique"
+  ]
  },
  "indices": [
   {
@@ -56,7 +56,6 @@
    "p3_id"
   ]
  },
- "known": "Waits for a link to a column that is not a primary key to be allowed as a step of a written route.",
  "links": [
   [
    "p2",

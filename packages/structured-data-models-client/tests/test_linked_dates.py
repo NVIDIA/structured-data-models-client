@@ -212,9 +212,8 @@ def test_missing_resolved_dates_count_source_facts(
     ]
     assert len(reports) == 1, [str(w.message) for w in caught]
     assert f'{missing_count} of {len(sales)} source row(s)' in reports[0]
-    # The report spells the linked date as a dotted path.
-    spelled = 'OrderDateKey.Date' if hops == 1 else 'OrderDateKey.DateKey.Date'
-    assert spelled in reports[0]
+    # The report names the linked date by its written path.
+    assert LINKED[hops] in reports[0]
     assert 'TIME_VALUES_UNREAD' in reports[0] and '__kumo_' not in reports[0]
 
 
@@ -228,7 +227,7 @@ def test_invalid_linked_text_names_the_fact_time_path(source, tmp_path):
             PredictiveQuery(query(), schema).labels(24, anchor_time=ANCHOR)
     assert caught.value.code == 'INVALID_REQUEST'
     # Frames read the declared date itself; sources read it through the link.
-    named = 'Dates.Date' if source == 'frames' else 'Sales.OrderDateKey.Date'
+    named = 'Dates.Date' if source == 'frames' else LINKED[1]
     assert f'{named} contains values that do not read as a date' in str(
         caught.value
     )
@@ -252,7 +251,7 @@ def test_a_missing_intermediate_link_counts_all_referencing_facts(
     ]
     assert len(reports) == 1
     assert '24 of 576 source row(s)' in reports[0]
-    assert 'Sales.OrderDateKey.DateKey.Date' in reports[0]
+    assert LINKED[2] in reports[0]
 
 
 def canonical(request):

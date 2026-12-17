@@ -482,6 +482,22 @@ def given_time_columns(value: Any) -> Any:
     return given([str.__str__(name) for name in names])
 
 
+def given_names(value: Any) -> Any:
+    r"""A table's unique columns as the contract writes them: a list of
+    names, or ``None``; any other value, a single name included,
+    :func:`spelled`. A list is read once."""
+    if value is None:
+        return given(None)
+    if isinstance(value, (str, bytes, Mapping, AbstractSet)) or not isinstance(
+        value, Iterable
+    ):
+        return spelled(value)
+    names = tuple(value)
+    if not all(isinstance(name, str) for name in names):
+        return spelled(value)
+    return given([str.__str__(name) for name in names])
+
+
 def given_key(value: Any) -> tuple[Any, Any]:
     r"""A key as the contract writes it, and the form the reference keeps
     it in (``_as_key_tuple``: a name, or a tuple of the names, read once)."""

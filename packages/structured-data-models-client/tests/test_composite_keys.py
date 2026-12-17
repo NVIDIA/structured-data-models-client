@@ -83,9 +83,6 @@ OFFERS_PER_PRODUCT = (
     'PREDICT SUM(offers.price, 0, 30, days) FOR EACH products.product_id'
 )
 FOR_EACH_OFFER = 'PREDICT COUNT(lines.*, 0, 30, days) FOR EACH offers.offer_id'
-VISITS_PER_OFFER = (
-    'PREDICT COUNT(visits.*, 0, 30, days) FOR EACH offers.offer_id'
-)
 #: The refusal of a count no path written today can reach.
 MISSING = 'PQL_JOIN_MISSING_FOREIGN_KEY'
 
@@ -569,18 +566,17 @@ def test_a_link_to_one_column_of_the_key_is_read_as_the_whole_key(
     assert refused(THROUGH_OFFERS, schema) == MISSING
 
 
-def test_a_count_over_a_link_to_one_column_of_the_key_is_refused():
+def test_a_link_to_one_column_of_the_key_is_refused():
     """`visits` holds an offer id and no product, so its link points at
-    `offers.offer_id`, one column of the key: not a key. A count of visits
-    per offer id over it is refused.
+    `offers.offer_id`, one column of the key: the schema is refused when it
+    is built, and the refusal says to declare that column unique.
 
     Assumptions:
     - `lines` links to `offers` by both columns of its key.
     """
     tables = {**frames(), 'visits': visits()}
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
-        schema = Schema.from_data(
+    with pytest.raises(StructuredDataError) as refusal:
+        Schema.from_data(
             tables,
             primary_keys={**KEYS, 'visits': 'visit_id'},
             time_columns={**TIMES, 'visits': 'seen'},
@@ -591,9 +587,8 @@ def test_a_count_over_a_link_to_one_column_of_the_key_is_refused():
                 OFFERS_TO_SELLERS,
             ],
         )
-    said = [str(w.message) for w in caught]
-    assert_no_hidden_name(schema, said)
-    assert refused(VISITS_PER_OFFER, schema) == MISSING
+    assert refusal.value.details['reason'] == 'composite_key'
+    assert 'declare that column unique' in str(refusal.value)
 
 
 # --- FOR EACH one column of a key of two -----------------------------------

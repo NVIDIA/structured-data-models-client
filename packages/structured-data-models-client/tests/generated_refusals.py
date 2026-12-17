@@ -182,6 +182,30 @@ REGISTER: list[Refusal] = [
         approved='2026-12-16',
     ),
     Refusal(
+        reason='link-not-the-key',
+        sentence='link_not_the_key',
+        why="A link points at a column that is neither its table's key nor "
+        'declared unique, so one row may reach several. The schema is '
+        'refused as it is built, whatever the query asks.',
+        remedy='Declare the column unique, or remove the relationship.',
+        says=('does not join to a primary key or a unique column', 'unique'),
+        approved='2026-12-16',
+    ),
+    Refusal(
+        reason='link-composite-key',
+        sentence='link_composite_key',
+        why='A link points at one column of a key of several, from a table '
+        "that does not hold the key's other columns. The schema is refused "
+        'as it is built, whatever the query asks.',
+        remedy="Name the referring columns as the key's columns are named, "
+        'or declare that column unique.',
+        says=(
+            'cannot be the target of a relationship',
+            'declare that column unique',
+        ),
+        approved='2026-12-16',
+    ),
+    Refusal(
         reason='many-rows',
         sentence='unresolved',
         why="A column in an aggregation's filter is one value for each row "

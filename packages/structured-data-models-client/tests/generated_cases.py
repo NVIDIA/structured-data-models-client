@@ -591,9 +591,9 @@ class Grown:
     #: query, or where `waits`, the one the query cannot write yet. None
     #: where one foreign key needs no path or no path can be written.
     route: tuple[tuple[str, str], ...] | None = None
-    #: `not-a-key` (a link to a column that is not a key) or
-    #: `several-columns` (a link of several columns in a route of two or
-    #: more), where the route needs what the query cannot write yet.
+    #: `not-a-key` (a link to a column that is not a key, which the schema
+    #: refuses) or `several-columns` (a link of several columns in a route
+    #: of two or more), where the route needs what the query cannot write.
     waits: str | None = None
     #: The path written before a column of another table the question
     #: reads (the static target, or the aggregation's filter), as hops
@@ -647,12 +647,14 @@ def _hops(t: Topology, path: list[str]) -> list[tuple[str, str]] | None:
 
 def _waits(t: Topology, hops: list[tuple[str, str]]) -> str | None:
     """What the route waits for where it crosses `facts`'s first link:
-    `facts.city`, and `listings.p1_id` beside a key of two columns, point
-    at a column that is not a key; `facts`'s link of two columns is
-    crossed with another."""
+    `facts.city`, and `listings.p1_id` beside a key of two columns (where
+    `p1` is the top), point at a column that is not a key, which the schema
+    refuses; `facts`'s link of two columns is crossed with another."""
     if t.reach not in ('up', 'two-turn'):
         return None
-    if t.first == 'value' or (t.first == 'composite' and t.reach == 'two-turn'):
+    if t.first == 'value' or (
+        t.first == 'composite' and t.reach == 'two-turn' and t.depth == 1
+    ):
         return 'not-a-key'
     if t.first == 'composite' and len(hops) > 1:
         return 'several-columns'

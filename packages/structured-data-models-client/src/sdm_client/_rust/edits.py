@@ -191,6 +191,9 @@ def _store(
             tuple(given.get('later_time_columns', ())),
         )
         object.__setattr__(
+            table, '_unique_columns', tuple(given.get('unique_columns', ()))
+        )
+        object.__setattr__(
             table, 'end_time_column', given.get('end_time_column')
         )
         repeated = given.get('duplicate_keys')

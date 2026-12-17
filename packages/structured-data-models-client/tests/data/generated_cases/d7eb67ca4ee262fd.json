@@ -3,7 +3,13 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
-  "task": "multiclass_classification"
+  "code": "INVALID_REQUEST",
+  "one_of": [],
+  "refusal": "link-not-the-key",
+  "says": [
+   "does not join to a primary key or a unique column",
+   "unique"
+  ]
  },
  "indices": [
   {
@@ -43,7 +49,6 @@
    "p1_id"
   ]
  },
- "known": "Waits for a link to a column that is not a primary key to be allowed as a step of a written route.",
  "links": [
   [
    "facts",

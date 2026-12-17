@@ -298,12 +298,32 @@ def test_a_composite_key_naming_a_missing_column_is_refused():
 # --- a relationship has to be one an edge can express -----------------------
 
 
-def test_a_relationship_to_a_column_that_is_not_the_key_is_kept():
-    """It goes through a table of the values the two columns hold, which
-    each request adds (`per-value-entities.md`, issue 5)."""
+def test_a_relationship_to_a_column_that_is_not_the_key_is_refused():
+    """A link to a column that is neither the key nor declared unique is
+    refused when the schema is built.
+
+    Assumptions:
+    - `users.age` holds each value once, but is not declared unique.
+    """
+    link = Relationship('orders', 'user_id', 'users', 'age')
+    with pytest.raises(StructuredDataError) as error:
+        Schema.from_data(
+            {'users': users(), 'orders': orders()}, relationships=[link]
+        )
+    assert error.value.details['reason'] == 'not_the_key'
+
+
+def test_a_relationship_to_a_column_declared_unique_is_kept():
+    """The same link is kept once the column is declared unique.
+
+    Assumptions:
+    - `users` is keyed by `user_id`, not by `age`.
+    """
     link = Relationship('orders', 'user_id', 'users', 'age')
     schema = Schema.from_data(
-        {'users': users(), 'orders': orders()}, relationships=[link]
+        {'users': users(), 'orders': orders()},
+        relationships=[link],
+        unique_columns={'users': ['age']},
     )
     assert schema.relationships == [link]
 
@@ -321,20 +341,22 @@ def test_a_relationship_joining_incomparable_types_is_refused():
     assert 'cannot match' in str(error.value)
 
 
-def test_a_relationship_into_one_column_of_a_composite_key_is_a_value_link():
+def test_a_relationship_into_one_column_of_a_composite_key_is_refused():
     """A link to one column of a key of several, from a table that does not
-    hold the key's other columns, goes through the table of that column's
-    values, as a link to any column that is not a key does
-    (``composite-keys.md``, point 7)."""
+    hold the key's other columns, is refused when the schema is built.
+
+    Assumptions:
+    - `c` holds `a` but not `b`, and `t.a` is not declared unique.
+    """
     frame = pd.DataFrame({'a': [1, 1, 2], 'b': [1, 2, 1], 'v': [1.0, 2.0, 3.0]})
     child = pd.DataFrame({'child_id': [1, 2], 'a': [1, 2]})
-    link = Relationship('c', 'a', 't', 'a')
-    schema = Schema.from_data(
-        {'t': frame, 'c': child},
-        primary_keys={'t': ['a', 'b'], 'c': 'child_id'},
-        relationships=[link],
-    )
-    assert list(schema.relationships) == [link]
+    with pytest.raises(StructuredDataError) as error:
+        Schema.from_data(
+            {'t': frame, 'c': child},
+            primary_keys={'t': ['a', 'b'], 'c': 'child_id'},
+            relationships=[Relationship('c', 'a', 't', 'a')],
+        )
+    assert error.value.details['reason'] == 'composite_key'
 
 
 def test_a_key_column_that_cannot_identify_a_row_is_refused():

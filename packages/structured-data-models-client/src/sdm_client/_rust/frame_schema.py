@@ -153,6 +153,7 @@ def assemble(
     primary_keys: Any = None,
     time_columns: Any = None,
     relationships: Any = None,
+    unique_columns: Any = None,
 ) -> Any:
     """Let Rust settle relationships and time roles, then bind native owners.
 
@@ -204,6 +205,16 @@ def assemble(
                     name: codec.given_time_columns(value)
                     for name, value in (time_columns or {}).items()
                 },
+                **(
+                    {
+                        'unique_columns': {
+                            name: codec.given_names(value)
+                            for name, value in unique_columns.items()
+                        }
+                    }
+                    if unique_columns
+                    else {}
+                ),
                 'relationships': links,
                 'observed': observed,
             },
@@ -269,6 +280,7 @@ def from_data(
     time_columns: Any = None,
     timestamp_formats: Any = None,
     relationships: Any = None,
+    unique_columns: Any = None,
 ) -> Any:
     """Public frame admission followed by core inference and assembly."""
     import pandas as pd
@@ -324,6 +336,7 @@ def from_data(
         primary_keys=primary_keys,
         time_columns=time_columns,
         relationships=relationships,
+        unique_columns=unique_columns,
     )
     direct_schema.categorical_advice(result, direct._native_calls)
     return result

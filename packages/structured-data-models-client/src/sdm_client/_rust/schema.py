@@ -34,6 +34,7 @@ def from_source(
     check_keys: bool,
     columns: Mapping[str, Sequence[str]] | None = None,
     timestamp_formats: Mapping[str, Mapping[str, str]] | None = None,
+    unique_columns: Mapping[str, Sequence[str] | None] | None = None,
 ) -> Schema:
     r"""The schema of the tables named, or of every table, of the DuckDB,
     SQLite or Postgres ``source``, described on the core; of a table
@@ -59,6 +60,7 @@ def from_source(
     for field, by_table in (
         ('primary_keys', primary_keys),
         ('time_columns', time_columns),
+        ('unique_columns', unique_columns),
     ):
         if any(not isinstance(table, str) for table in by_table or {}):
             raise StructuredDataError(
@@ -95,6 +97,11 @@ def from_source(
             for table, named in (time_columns or {}).items()
         },
     }
+    if unique_columns:
+        spec['unique_columns'] = {
+            table: codec.given_names(named)
+            for table, named in unique_columns.items()
+        }
     if relationships is not None:
         given: Any = [codec.given_link(link) for link in relationships]
         spec['relationships'] = given
@@ -223,6 +230,11 @@ def build(cls: type[Schema], source: Any, described: dict[str, Any]) -> Schema:
             table_shape,
             '_later_time_columns',
             tuple(table.get('later_time_columns', ())),
+        )
+        object.__setattr__(
+            table_shape,
+            '_unique_columns',
+            tuple(table.get('unique_columns', ())),
         )
         object.__setattr__(
             table_shape, 'end_time_column', table.get('end_time_column')

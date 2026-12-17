@@ -59,7 +59,7 @@
    "q1_id"
   ]
  },
- "known": "Waits for a link to a column that is not a primary key to be allowed as a step of a written route.",
+ "known": "Waits for a route of two or more links to cross a link of several columns.",
  "links": [
   [
    "p1",

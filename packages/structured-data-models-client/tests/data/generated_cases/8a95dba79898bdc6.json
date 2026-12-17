@@ -34,11 +34,10 @@
  "expected": {
   "code": "INVALID_REQUEST",
   "one_of": [],
-  "refusal": "required-links",
+  "refusal": "link-composite-key",
   "says": [
-   "required links",
-   "requested target windows",
-   "Repair missing parents or bridge entries"
+   "cannot be the target of a relationship",
+   "declare that column unique"
   ]
  },
  "indices": [
@@ -81,7 +80,6 @@
    "part"
   ]
  },
- "known": "Waits for a link to a column that is not a primary key to be allowed as a step of a written route.",
  "links": [
   [
    "facts",

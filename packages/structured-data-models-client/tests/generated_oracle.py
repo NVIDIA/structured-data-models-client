@@ -9,6 +9,10 @@ Written from `docs/development/designs/generated-coverage.md`, section 2,
 and `routes-in-any-direction.md`, points 2 to 5, not from the client's
 search:
 
+- **Links.** A link points at its table's key, or at one column of a key
+  of several from a table that holds every column of it (the whole key).
+  A link to any other column is refused as the schema is built, whatever
+  the query asks.
 - **Routes.** A route is a list of steps from the aggregated table to the
   entity's, each a declared link walked up (child to parent) or down
   (parent to child). A link to a column that repeats in its parent, which
@@ -450,6 +454,28 @@ def _plain(value: Any) -> Any:
     return value
 
 
+def check_links(grown: Any) -> None:
+    """Refuse a schema holding a link to a column that is not its table's
+    key: `link-composite-key` where it is one column of a key of several
+    and the linking table lacks the others, `link-not-the-key` otherwise."""
+    for relationship in grown.links:
+        child, parent = relationship.source_table, relationship.target_table
+        key = grown.keys.get(parent)
+        key_columns = tuple(key) if isinstance(key, list) else (key,)
+        column = relationship.target_column
+        if (column,) == key_columns:
+            continue
+        whole = all(c in grown.tables[child].columns for c in key_columns)
+        if column in key_columns and whole:
+            continue
+        raise NoAnswer(
+            'link-composite-key'
+            if column in key_columns
+            else 'link-not-the-key',
+            f'{child}.{relationship.source_column} -> {parent}.{column}',
+        )
+
+
 # --- the answer ----------------------------------------------------------------
 
 
@@ -486,6 +512,9 @@ def answer(case: Any, *, context_anchor: pd.Timestamp | None = None) -> Answer:
     question = case.question
     grown = case.grown
     tables = grown.tables
+    # The schema refuses its links as it is built, before any meaning is
+    # declared on it.
+    check_links(grown)
     for (table, column), stype in grown.stypes.items():
         dtype = dtype_of(tables[table][column])
         if stype not in MEANINGS[dtype]:

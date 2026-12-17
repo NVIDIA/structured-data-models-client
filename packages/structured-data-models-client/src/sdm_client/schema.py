@@ -359,6 +359,13 @@ class _TableShape:
         blanked on a row while it is after the example's anchor."""
         return getattr(self, '_later_time_columns', ())
 
+    @property
+    def unique_columns(self) -> tuple[str, ...]:
+        r"""The columns declared unique, as ``unique_columns=`` or
+        :meth:`Schema.with_unique_columns` named them. A relationship may
+        point at one, as at the key."""
+        return getattr(self, '_unique_columns', ())
+
     def metadata_report(self) -> TableMetadata:
         """Snapshot existing metadata without reading table rows."""
         key = self.primary_key
@@ -431,6 +438,7 @@ class _TableShape:
             == _as_key_tuple(other.primary_key)
             and self.time_column == other.time_column
             and self.later_time_columns == other.later_time_columns
+            and self.unique_columns == other.unique_columns
             and getattr(self, 'end_time_column', None)
             == getattr(other, 'end_time_column', None)
             and getattr(self, '_calculated_columns', ())
@@ -876,29 +884,27 @@ class Schema:
 
         return link_edit(self, relationship, False)
 
-    def with_unique_relationship(
-        self, relationship: Relationship, *, allow_unlinked: bool = False
-    ) -> Schema:
-        """Add a link whose non-missing target values must be unique.
+    def with_unique_columns(self, table: str, columns: Sequence[str]) -> Schema:
+        """Return a schema declaring these columns of ``table`` unique, in
+        place of those declared before; an empty list clears them.
 
-        Labels and materialization check the current data before sampling.
-        Missing or unmatched source keys fail unless ``allow_unlinked=True``,
-        which reports those rows and excludes them from linked totals.
-        Other relationships keep their existing behavior.
+        A relationship may point at a unique column, as at the key. Clearing
+        a column that a relationship points at is refused.
         """
         from sdm_client._rust import codec
         from sdm_client._rust.refine import changed
+        from sdm_client.errors import StructuredDataError
 
+        if not isinstance(table, str):
+            raise StructuredDataError(
+                'table name must be a string', code='INVALID_REQUEST'
+            )
         return changed(
             self,
             {
-                'edit': 'add_unique_link',
-                'link': codec.given_link(relationship),
-                'allow_unlinked': (
-                    {'value': allow_unlinked}
-                    if isinstance(allow_unlinked, bool)
-                    else 'unreadable'
-                ),
+                'edit': 'unique_columns',
+                'table': table,
+                'columns': codec.given_names(columns),
             },
         )
 
@@ -1116,6 +1122,7 @@ class Schema:
         *,
         primary_keys: Mapping[str, str | Sequence[str]] | None = None,
         time_columns: Mapping[str, str | Sequence[str] | None] | None = None,
+        unique_columns: Mapping[str, Sequence[str]] | None = None,
         timestamp_formats: Mapping[str, Mapping[str, str]] | None = None,
         relationships: Sequence[Relationship] | None = None,
     ) -> Schema:
@@ -1133,6 +1140,8 @@ class Schema:
                 ``None`` says the table has none. A list names several: the
                 first says when a row is known, and each later one is
                 blanked on a row while it is after the example's anchor.
+            unique_columns: The columns of a table declared unique, as a
+                list. A relationship may point at one, as at the key.
             timestamp_formats: Per-table column formats, such as ``%d/%m/%Y``,
                 or explicit Unix epoch units ``s``, ``ms``, ``us``, and ``ns``.
             relationships: Overrides for the inferred relationships. Pass an
@@ -1163,6 +1172,7 @@ class Schema:
             time_columns=time_columns,
             timestamp_formats=_timestamp_formats(timestamp_formats),
             relationships=relationships,
+            unique_columns=unique_columns,
         )
 
     @classmethod
@@ -1191,6 +1201,7 @@ class Schema:
         *,
         primary_keys: Mapping[str, str | Sequence[str]] | None = None,
         time_columns: Mapping[str, str | Sequence[str] | None] | None = None,
+        unique_columns: Mapping[str, Sequence[str]] | None = None,
         timestamp_formats: Mapping[str, Mapping[str, str]] | None = None,
         relationships: Sequence[Relationship] | None = None,
         check_keys: bool = True,
@@ -1259,6 +1270,9 @@ class Schema:
                 says the table has none. A list names several: the first
                 says when a row is known, and each later one is blanked on
                 a row while it is after the example's anchor.
+            unique_columns: The columns of a table declared unique, as a
+                list. A relationship may point at one, as at the key. A
+                source's own unique constraint declares none.
             timestamp_formats: Calendar patterns or Unix epoch units for time
                 columns, keyed by table name and then column name.
             relationships: Replaces the relationships, a semantic model's
@@ -1293,6 +1307,7 @@ class Schema:
             timestamp_formats=_timestamp_formats(timestamp_formats),
             relationships=relationships,
             check_keys=check_keys,
+            unique_columns=unique_columns,
         )
 
     def metadata_report(self) -> MetadataReport:
@@ -1658,6 +1673,7 @@ def _copy_table(table: _T) -> _T:
         'source_name',
         '_calculated_columns',
         '_later_time_columns',
+        '_unique_columns',
     ):
         if hasattr(table, held):
             object.__setattr__(copied, held, getattr(table, held))

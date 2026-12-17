@@ -641,7 +641,6 @@ def targets() -> pd.DataFrame:
 
 
 TO_REGION = Relationship('stores', 'region', 'targets', 'region')
-REGION_SUM = 'PREDICT SUM(targets.amount, 0, 30, days) FOR EACH stores.sid'
 
 
 def region_schema() -> Schema:
@@ -655,28 +654,31 @@ def region_schema() -> Schema:
         )
 
 
-def test_a_sum_over_a_link_to_a_repeated_column_is_refused():
-    """`stores.region -> targets.region` joins two columns that are not
-    keys, so no path from a store's key reaches `targets`: the labels are
-    refused.
+def test_a_link_to_a_repeated_column_is_refused():
+    """`stores.region -> targets.region` points at a column that is neither
+    the key of `targets` nor declared unique: the schema is refused when it
+    is built.
 
     Assumptions:
-    - `targets.region` repeats, and `stores` has no other link.
+    - `targets.region` repeats.
     """
     with pytest.raises(StructuredDataError) as refused:
-        PredictiveQuery(REGION_SUM, region_schema()).labels(
-            10, anchor_time=ANCHOR
-        )
-    assert refused.value.details['reason'] == 'PQL_JOIN_MISSING_FOREIGN_KEY'
+        region_schema()
+    assert refused.value.details['reason'] == 'not_the_key'
 
 
-def test_a_request_over_a_link_to_a_repeated_column_is_refused():
-    """The request for the same sum is refused too, naming the table it
-    sums and the key a path would start from."""
+def test_the_refusal_names_the_link_the_key_and_the_remedy():
+    """The refusal names the link, the key of `targets`, and declaring the
+    column unique.
+
+    Assumptions:
+    - `targets` is keyed by `gid`.
+    """
     with pytest.raises(StructuredDataError) as refused:
-        materialize(REGION_SUM, region_schema(), [3])
+        region_schema()
     said = str(refused.value)
-    assert 'targets' in said and 'stores.sid' in said, said
+    assert 'stores.region -> targets.region' in said, said
+    assert "'gid'" in said and "Declare 'region' unique" in said, said
 
 
 # --- the same values read from a database -------------------------------------

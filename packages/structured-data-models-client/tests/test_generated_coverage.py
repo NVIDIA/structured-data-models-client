@@ -97,12 +97,6 @@ ROUTED = ('required-links', 'required-links-or-no-context', 'no-context')
 #: (`generated-coverage.md`, Order 3).
 KNOWN: list[Known] = [
     Known(
-        applies=lambda case: case.grown.waits == 'not-a-key',
-        why='Waits for a link to a column that is not a primary key to be '
-        'allowed as a step of a written route.',
-        refused=lambda reason: reason in ROUTED,
-    ),
-    Known(
         applies=lambda case: case.grown.waits == 'several-columns',
         why='Waits for a route of two or more links to cross a link of '
         'several columns.',
