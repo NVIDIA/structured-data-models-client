@@ -27,7 +27,7 @@ pub(super) async fn validate(
     plan: &Plan,
 ) -> Result<(), CoreError> {
     let mut parents = BTreeMap::new();
-    for reference in plan.references.iter().filter(|r| r.uses == Use::Read) {
+    for reference in &plan.references {
         for name in reference.path.tables().into_iter().skip(1) {
             let table = graph
                 .table(name)

@@ -5,7 +5,8 @@
 //! A route written in the query, customers to their orders to the orders'
 //! items, read over in-memory frames: its labels, and the rows its model
 //! input holds, against the times of every table on the way. Also the
-//! labels of a route through a link to a timestamp key.
+//! labels of a route through a link to a timestamp key, and of filters on
+//! a column of another table read along its join's hops.
 
 #[allow(
     dead_code,
@@ -18,7 +19,9 @@ use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float64Type, Int64Type};
-use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, TimestampMicrosecondArray};
+use arrow_array::{
+    ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+};
 use arrow_schema::{DataType, Field, Schema};
 use pql_support::{NoZones, facts};
 use sdm_contract::data::AttachmentId;
@@ -345,6 +348,97 @@ fn anchor() -> Scalar {
     }
 }
 
+/// Customers, each with one row of details keyed by them; addresses;
+/// orders of a customer, shipped to and billed to an address, sold on a
+/// channel and placed on their day; items of an order, priced and dated on
+/// their day. Days are counted from the anchor.
+struct Deliveries;
+
+impl Deliveries {
+    fn tables() -> Vec<(&'static str, ArrowData)> {
+        let ints = |values: &[i64]| Arc::new(Int64Array::from(values.to_vec())) as ArrayRef;
+        let texts = |values: &[&str]| Arc::new(StringArray::from(values.to_vec())) as ArrayRef;
+        vec![
+            ("customers", arrow(vec![("customer_id", ints(&[1, 2, 3]))])),
+            (
+                "details",
+                arrow(vec![
+                    ("customer_id", ints(&[1, 2, 3])),
+                    ("tier", texts(&["gold", "silver", "gold"])),
+                ]),
+            ),
+            (
+                "addresses",
+                arrow(vec![
+                    ("address_id", ints(&[10, 11, 12])),
+                    ("region", texts(&["north", "south", "north"])),
+                ]),
+            ),
+            (
+                "orders",
+                arrow(vec![
+                    ("order_id", ints(&[100, 101, 102, 103, 104])),
+                    ("customer_id", ints(&[1, 1, 2, 3, 2])),
+                    ("ship_to", ints(&[10, 11, 12, 11, 11])),
+                    ("bill_to", ints(&[11, 10, 11, 12, 11])),
+                    ("channel", texts(&["web", "store", "web", "web", "store"])),
+                    ("placed", days(&[2, 5, 7, 40, -3])),
+                ]),
+            ),
+            (
+                "items",
+                arrow(vec![
+                    (
+                        "item_id",
+                        ints(&[1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007]),
+                    ),
+                    ("order_id", ints(&[100, 100, 101, 102, 103, 104, 102, 103])),
+                    (
+                        "price",
+                        Arc::new(Float64Array::from(vec![
+                            5.0, 7.0, 11.0, 13.0, 17.0, 19.0, 23.0, 29.0,
+                        ])) as ArrayRef,
+                    ),
+                    ("at", days(&[3, 35, 6, 8, 41, -2, 29, 12])),
+                ]),
+            ),
+        ]
+    }
+
+    /// The frame graph: each table's key, the times of orders and items,
+    /// and every link, `orders` linked twice to `addresses`.
+    fn graph() -> Attachment {
+        let mut schema = described(Self::tables());
+        for table in schema["tables"].as_array_mut().unwrap() {
+            let (key, time) = match table["name"].as_str().unwrap() {
+                "customers" | "details" => ("customer_id", None),
+                "addresses" => ("address_id", None),
+                "orders" => ("order_id", Some("placed")),
+                _ => ("item_id", Some("at")),
+            };
+            table["primary_key"] = serde_json::json!([key]);
+            table["time_column"] = time.map_or(Value::Null, Value::from);
+        }
+        let link = |child: &str, column: &str, parent: &str, key: &str| {
+            serde_json::json!([
+                {"table": child, "column": column},
+                {"table": parent, "column": key}
+            ])
+        };
+        schema["links"] = serde_json::json!([
+            link("details", "customer_id", "customers", "customer_id"),
+            link("orders", "customer_id", "customers", "customer_id"),
+            link("orders", "ship_to", "addresses", "address_id"),
+            link("orders", "bill_to", "addresses", "address_id"),
+            link("items", "order_id", "orders", "order_id"),
+        ]);
+        if let Some(inference) = schema.get_mut("inference") {
+            inference["links"] = serde_json::json!([]);
+        }
+        prepared(Self::tables(), &schema)
+    }
+}
+
 /// Each entity's label at the anchor, by entity, as the labels operation
 /// reads `query` over `graph`.
 fn labels(graph: Attachment, query: &str) -> Vec<(i64, f64)> {
@@ -624,5 +718,85 @@ fn a_written_path_through_a_timestamp_key_labels_each_account() {
     assert_eq!(
         labels(Snapshots::new().graph(), query),
         [(1, 4.0), (2, 1.0), (3, 1.0)]
+    );
+}
+
+/// A filter on a column of another table reads it the same with its path
+/// written as by the one link that reaches it, as the route the planner
+/// chose before did: each customer's items in the 30 days after the anchor
+/// whose order was sold on the web.
+///
+/// Assumptions:
+/// - Items reach orders by one link, so the path need not be written.
+/// - The expected values were counted by hand from [`Deliveries::tables`]:
+///   customer 1's item 1000 (5.0, order 100, web) is in the window, while
+///   1002 (order 101, store) and 1001 (day 35) are not, 5.0; customer 2's
+///   items 1003 and 1006 (order 102, web, 13.0 and 23.0), 36.0, while 1005
+///   (day -2) is not; customer 3's item 1007 (order 103, web), 29.0, while
+///   1004 (day 41) is not.
+/// - The committed code, whose planner chose the route itself, gave these
+///   labels for the query with no path (a run recorded with this change).
+#[test]
+fn a_filter_through_a_written_path_labels_as_its_one_link_did() {
+    let chosen = "PREDICT SUM(orders.customer_id -> orders.order_id -> items.order_id -> \
+                  items.price WHERE orders.channel = 'web', 0, 30, days) \
+                  FOR EACH customers.customer_id";
+    let written = "PREDICT SUM(orders.customer_id -> orders.order_id -> items.order_id -> \
+                   items.price WHERE items.order_id -> orders.order_id -> \
+                   orders.channel = 'web', 0, 30, days) FOR EACH customers.customer_id";
+    let expected = [(1, 5.0), (2, 36.0), (3, 29.0)];
+    assert_eq!(labels(Deliveries::graph(), chosen), expected);
+    assert_eq!(labels(Deliveries::graph(), written), expected);
+}
+
+/// With two links from orders to addresses, each written path reads the
+/// region its own link names: each customer's orders in the 30 days after
+/// the anchor shipped, or billed, to the north.
+///
+/// Assumptions:
+/// - Orders link to addresses by `ship_to` and by `bill_to`, so the path is
+///   written.
+/// - The expected values were counted by hand from [`Deliveries::tables`]:
+///   in the window are orders 100 (customer 1, shipped to 10, north,
+///   billed to 11, south), 101 (customer 1, shipped to 11, south, billed
+///   to 10, north) and 102 (customer 2, shipped to 12, north, billed to 11,
+///   south); 103 (day 40) and 104 (day -3) are not.
+#[test]
+fn each_written_path_between_two_linked_tables_labels_its_own_way() {
+    let query = |link: &str| {
+        format!(
+            "PREDICT COUNT(orders.* WHERE orders.{link} -> addresses.address_id -> \
+             addresses.region = 'north', 0, 30, days) FOR EACH customers.customer_id"
+        )
+    };
+    assert_eq!(
+        labels(Deliveries::graph(), &query("ship_to")),
+        [(1, 1.0), (2, 1.0), (3, 0.0)]
+    );
+    assert_eq!(
+        labels(Deliveries::graph(), &query("bill_to")),
+        [(1, 1.0), (2, 0.0), (3, 0.0)]
+    );
+}
+
+/// A column read up foreign keys and then down a one-to-one link filters
+/// each customer's items by the tier of the customer each item reaches:
+/// items to orders, orders to customers, customers to their details.
+///
+/// Assumptions:
+/// - Details are keyed by their link to customers, one row each.
+/// - The expected values were counted by hand from [`Deliveries::tables`]:
+///   customer 1 (gold) has items 1000 (5.0) and 1002 (11.0) in the window,
+///   16.0; customer 2 (silver), 0.0; customer 3 (gold) has item 1007
+///   (29.0), 29.0.
+#[test]
+fn a_value_read_through_key_and_one_to_one_hops_filters_the_rows() {
+    let query = "PREDICT SUM(orders.customer_id -> orders.order_id -> items.order_id -> \
+                 items.price WHERE items.order_id -> orders.order_id -> \
+                 orders.customer_id -> customers.customer_id -> details.customer_id -> \
+                 details.tier = 'gold', 0, 30, days) FOR EACH customers.customer_id";
+    assert_eq!(
+        labels(Deliveries::graph(), query),
+        [(1, 16.0), (2, 0.0), (3, 29.0)]
     );
 }

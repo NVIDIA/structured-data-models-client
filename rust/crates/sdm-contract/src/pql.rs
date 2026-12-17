@@ -134,13 +134,16 @@ pub enum NodeKind {
         /// aggregation.
         time_column: Option<ColumnRef>,
     },
-    /// `target`, reached from the entity's table through a foreign key.
+    /// `target`, reached through foreign keys: an aggregation from the
+    /// entity's table, a column of another table from the table it is read
+    /// on.
     Join {
         target: Box<PqlNode>,
         lhs_key: ColumnRef,
         rhs_key: ColumnRef,
-        /// The hops from the entity's table to the target's, in that order:
-        /// `lhs_key` is the first hop's start, `rhs_key` the last hop's end.
+        /// The hops from the table the join is read on to the target's, in
+        /// that order: `lhs_key` is the first hop's start, `rhs_key` the
+        /// last hop's end.
         hops: Vec<JoinHop>,
     },
 }

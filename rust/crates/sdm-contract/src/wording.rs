@@ -1246,12 +1246,6 @@ pub fn template(sentence: Sentence) -> Template {
         S::NoUniqueForeignKey => said(
             r#"no single foreign key leads from a table the query aggregates to the entity table, so the query cannot be gathered"#,
         ),
-        S::ReferenceRouteChosen => said(
-            r#"Table '{home}' reaches table '{table}' by more than one route of foreign keys, and {column} is read along {chosen}, since {decided_by}. Routes found: {routes!R}."#,
-        ),
-        S::ReferenceRouteChosenMany => said(
-            r#"Table '{home}' reaches table '{table}' by more than one route of foreign keys, and {column} is read along {chosen}, since {decided_by}. Routes found: {routes!R}; and {more:,} more."#,
-        ),
         S::ReferenceReadAsNow => said(
             r#"{column} is read on each '{home}' row as the '{table}' row it reaches is now, whatever the anchor time, so a value changed after it is seen. To read the value as it was, keep it on '{home}' itself."#,
         ),
@@ -1434,9 +1428,6 @@ pub fn template(sentence: Sentence) -> Template {
         S::ContextCoverageIncomplete => said("Cannot collect complete context windows: {reason}."),
         S::FilterChoseExamples => said(
             r#"the entity filter {condition!r} selects the labelled examples the model learns from, and does not narrow the {entities} rows named for scoring. Those are scored as given, whether or not they satisfy it. Pass only indices that satisfy the condition if that is what you meant."#,
-        ),
-        S::FilterReadAsCount => said(
-            r#"Table '{table}' can hold many rows for each '{home}'. Within the entity filter, {condition} is evaluated as {counted}, counting matching rows up to the anchor time."#,
         ),
         S::ContextAnswersWindowed => said(
             r#"{examples} of the rows sampled as context are the rows being scored, at the same moment, carrying the value being asked for. Rows that carry the answer to the question being asked are not sent as context, so these do not go into it."#,

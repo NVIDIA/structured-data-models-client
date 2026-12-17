@@ -31,7 +31,7 @@ use sdm_contract::ops::{
     ColumnRef, Dtype, PqlDiagnostic, QueryColumns, QueryFacts, QueryValidation, Severity, Span,
     Stype,
 };
-use sdm_contract::plan::{JoinPath, Plan, Use};
+use sdm_contract::plan::{JoinPath, Plan, Reference};
 use sdm_contract::pql::{
     Aggregation, CheckedQuery, ConditionOp, EntityClause, HopKey, JoinHop, LogicalOp, NodeKind,
     NodeType, PqlLiteral, PqlNode, ProblemType, QueryMode, TimeUnit, ValueEntity, Window,
@@ -43,9 +43,6 @@ use sdm_contract::{
 use sdm_engine::time::{Instant, Zones};
 use sdm_pql as parser;
 use sdm_pql::ast::{self, ConstValue, Kind, NodeRef};
-/// How an entity filter's comparisons of rows many of which one entity
-/// reaches are met together, shared with the materializer.
-pub(crate) use sdm_pql::exists;
 use sdm_pql::literal::Literal;
 use sdm_pql::types as t;
 pub(crate) use sdm_pql::validator::problem_type::MAX_TIMEFRAMES;
@@ -123,7 +120,7 @@ impl Validation {
         let features = features(query, self.plan.as_ref(), schema);
         Some(QueryFacts {
             composite_entity: !self.composite_parts.is_empty(),
-            columns: match (&query.entity.kind, &query.target.kind) {
+            columns: match (&query.entity.kind, &through_join(&query.target).kind) {
                 (NodeKind::Column { column: entity }, NodeKind::Column { column: target }) => {
                     schema
                         .table(&target.table)
@@ -460,82 +457,16 @@ fn resolve_here(
         paths.give_back(written);
     }
     let mut found = diagnostics(&validated.validation_response);
-    // Each condition of the entity filter on a column many rows hold for
-    // one entity, read as a count of them (owner decision D5).
-    let mut counted_warnings = Vec::new();
-    for counted in &validated.validation_response.counted {
-        counted_warnings.push(
-            CoreWarning::new(
-                Sentence::FilterReadAsCount,
-                "an entity filter on a column many rows hold for each entity is read as a count",
-            )
-            .with_fields([
-                ("table", Detail::text(names::shown_table(&counted.table))),
-                ("home", Detail::text(names::shown_table(&counted.home))),
-                ("condition", Detail::text(&counted.condition)),
-                ("counted", Detail::text(&counted.counted)),
-            ]),
-        );
-    }
     // The plan, made before the capabilities are checked, which read the
-    // tables its paths pass: each aggregation's from its join's hops.
-    let mut references = references(&query, &routes);
+    // tables its paths pass: each aggregation's and each column of another
+    // table's from its join's hops.
     let joins = aggregations(&query)
         .into_iter()
         .map(|hops| planner.path(hops))
         .collect::<Result<Vec<JoinPath>, CoreError>>()
         .map_err(halted)?;
-    let mut aggregated: Vec<(String, String)> = Vec::new();
-    // A column of a table many of whose rows one entity reaches, in the
-    // entity filter, is read as a count of the rows meeting its condition
-    // up to the anchor (owner decision D5, 3 Dec): its rows follow the path
-    // that count's would. A table with no time column of its own is counted
-    // on the rows of the table its route turns at, where that one has one,
-    // the column read up their links ([`JoinPath::turn`]).
-    let timed = |name: &str| {
-        schema
-            .tables
-            .iter()
-            .any(|t| t.name == name && t.time_column.is_some())
-    };
-    for (home, table, column) in references.clone() {
-        let Some(reference) = planner
-            .reference(&home, &table)
-            .filter(|r| r.uses == Use::Exists)
-        else {
-            continue;
-        };
-        let counted = match reference.path.turn() {
-            Some(turn) if !timed(&table) && timed(turn) => {
-                let read = (turn.to_owned(), table.clone(), column.clone());
-                if !references.contains(&read) {
-                    references.push(read);
-                }
-                turn.to_owned()
-            }
-            _ => table.clone(),
-        };
-        let pair = (counted, home.clone());
-        if !aggregated.contains(&pair) {
-            aggregated.push(pair);
-        }
-    }
-    let mut plan = planner.plan(&joins, &aggregated, &references);
-    // A column of another table reached along parallel links is refused
-    // before any row is read.
-    if let Some(message) = planner.parallel_links_refusal() {
-        found.insert(
-            0,
-            PqlDiagnostic {
-                code: parser::codes::JOIN_AMBIGUOUS_FOREIGN_KEY.to_owned(),
-                message,
-                severity: Severity::Error,
-                span: None,
-                remedy: None,
-            },
-        );
-        return Ok(Validation::refused(found, warnings));
-    }
+    let mut references = references(&query, &planner).map_err(halted)?;
+    let mut plan = planner.plan(&joins, &references);
     // Each target window's clock (`window-clock.md`): where it counts the
     // rows of a table its path reaches going down, the aggregation is
     // counted there, the aggregated table's columns read up.
@@ -544,23 +475,42 @@ fn resolve_here(
         Err(refused) => return Ok(Validation::refused(vec![refused], warnings)),
     };
     if clocks.iter().any(|c| c.counted != c.table) {
+        let mut paths = joins.clone();
         for clock in clocks.iter().filter(|c| c.counted != c.table) {
             let Some(path) = plan.paths.iter().find(|p| p.start == clock.table) else {
                 continue;
             };
-            planner.inherit_clock_path(path, &clock.counted);
-            let pair = (clock.counted.clone(), path.goal.clone());
-            if !aggregated.contains(&pair) {
-                aggregated.push(pair);
-            }
-            for (table, column) in read_up(&query, clock, schema) {
-                let read = (clock.counted.clone(), table, column);
-                if !references.contains(&read) {
-                    references.push(read);
-                }
+            // Each segment is of the aggregation's own path, never searched.
+            let segment = |to: &str| {
+                planner
+                    .segment(path, &clock.counted, to)
+                    .ok_or_else(|| halted(internal("a clock counts a table off its path")))
+            };
+            paths.push(segment(&path.goal)?);
+            let up = segment(&clock.table)?;
+            for (table, column, hops) in read_up(&query, clock, schema) {
+                // A column joined from the aggregated rows is read from the
+                // counted rows up to them, then along its join's hops.
+                let path = if hops.is_empty() {
+                    up.clone()
+                } else {
+                    let read = planner.read_path(&hops).map_err(halted)?;
+                    JoinPath {
+                        start: up.start.clone(),
+                        goal: read.goal.clone(),
+                        steps: [up.steps.clone(), read.steps].concat(),
+                    }
+                };
+                references.push(Reference {
+                    home: clock.counted.clone(),
+                    table,
+                    hops,
+                    path,
+                    columns: vec![column],
+                });
             }
         }
-        plan = planner.plan(&joins, &aggregated, &references);
+        plan = planner.plan(&paths, &references);
     }
     plan.clocks = clocks;
     let refusals = check_capabilities(&features(&query, Some(&plan), schema), profile);
@@ -576,8 +526,6 @@ fn resolve_here(
             ..validated.clone()
         };
         let steps = per_step(&written).map_err(halted)?;
-        let mut warnings = warnings;
-        warnings.extend(counted_warnings);
         return Ok(Validation {
             diagnostics: found,
             composite_parts,
@@ -1044,7 +992,9 @@ impl WrittenPaths<'_> {
         .cloned()
         .collect();
         while let Some(node) = nodes.pop() {
-            if let Kind::Aggregation { path, .. } = &mut node.borrow_mut().kind {
+            if let Kind::Aggregation { path, .. } | Kind::Column { path, .. } =
+                &mut node.borrow_mut().kind
+            {
                 path.iter_mut().for_each(|item| visit(&mut item.column));
             }
             nodes.extend(ast::children(&node));
@@ -1392,16 +1342,48 @@ fn no_clock(table: &str, refused: sdm_contract::plan::NoClock, wildcard: bool) -
     }
 }
 
-/// The columns a query's windows over `clock.table` read, each read up
-/// from the rows it counts (`clock.counted`), as (their table, the
-/// column): the aggregated column, its filter's columns, and the
-/// aggregated table's key, by which each of its rows counts once.
+/// The columns a window over `clock.table` reads, each read up from the
+/// rows it counts (`clock.counted`), as (their table, the column, the hops
+/// of its join from the aggregated rows; none for one of their own): the
+/// aggregated column, its filter's columns read on the aggregated rows,
+/// and the aggregated table's key, by which each of its rows counts once.
 fn read_up(
     query: &CheckedQuery,
     clock: &sdm_contract::plan::Clock,
     schema: &SchemaGraph,
-) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
+) -> Vec<(String, String, Vec<JoinHop>)> {
+    fn own(
+        node: &PqlNode,
+        clock: &sdm_contract::plan::Clock,
+        out: &mut Vec<(String, String, Vec<JoinHop>)>,
+    ) {
+        let read = match &node.kind {
+            NodeKind::Join { target, hops, .. } => match &target.kind {
+                // A column joined from the counted rows is read on them.
+                NodeKind::Column { column }
+                    if hops.first().is_some_and(|h| h.start.table == clock.table) =>
+                {
+                    (column.table.clone(), column.column.clone(), hops.clone())
+                }
+                _ => return,
+            },
+            NodeKind::Column { column }
+                if column.table != clock.counted && column.column != "*" =>
+            {
+                (column.table.clone(), column.column.clone(), Vec::new())
+            }
+            _ => {
+                for child in children(node) {
+                    own(child, clock, out);
+                }
+                return;
+            }
+        };
+        if !out.contains(&read) {
+            out.push(read);
+        }
+    }
+    let mut out = Vec::new();
     for part in [
         Some(&query.target),
         Some(&query.entity),
@@ -1420,22 +1402,12 @@ fn read_up(
             // A static target's history filter can choose a different
             // counted table too. Its predicate's parent columns must be
             // read from those rows, just as a target predicate's are.
-            walk(target, &mut |node| {
-                if let NodeKind::Column { column } = &node.kind
-                    && column.table != clock.counted
-                    && column.column != "*"
-                {
-                    let read = (column.table.clone(), column.column.clone());
-                    if !out.contains(&read) {
-                        out.push(read);
-                    }
-                }
-            });
+            own(target, clock, &mut out);
         });
     }
     if let Some(found) = schema.table(&clock.table) {
         for key in &found.key {
-            let read = (clock.table.clone(), key.clone());
+            let read = (clock.table.clone(), key.clone(), Vec::new());
             if !out.contains(&read) {
                 out.push(read);
             }
@@ -1467,76 +1439,44 @@ fn aggregations(query: &CheckedQuery) -> Vec<&[JoinHop]> {
     joins
 }
 
-/// Each column of another table `query` reads, as (the table it is read
-/// on, the table holding it, the column), in the order the query names
-/// them, outer first: inside an aggregation's filter, read on the rows it
-/// aggregates; elsewhere, on the entity's row (`data-model-design.md`,
-/// 2.5).
-fn references(query: &CheckedQuery, routes: &PlannedRoutes<'_>) -> Vec<(String, String, String)> {
-    fn read(
-        node: &PqlNode,
-        home: Option<&str>,
-        routes: Option<&PlannedRoutes<'_>>,
-        out: &mut Vec<(String, String, String)>,
-    ) {
-        match &node.kind {
-            NodeKind::Join { target, hops, .. }
-                if matches!(target.kind, NodeKind::Aggregation { .. }) =>
+/// Each column of another table `query` reads, in the order the query
+/// names them, outer first, along its join's hops from the table it is
+/// read on: the entity's; inside an aggregation's filter, the rows it
+/// aggregates or counts (`data-model-design.md`, 2.5).
+fn references(
+    query: &CheckedQuery,
+    planner: &sdm_plan::Planner,
+) -> Result<Vec<Reference>, CoreError> {
+    let mut joins = Vec::new();
+    for part in [
+        Some(&query.entity),
+        Some(&query.target),
+        query.assuming.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        walk(part, &mut |node| {
+            if let NodeKind::Join { target, hops, .. } = &node.kind
+                && let NodeKind::Column { column } = &target.kind
             {
-                let NodeKind::Aggregation { target, window, .. } = &target.kind else {
-                    return;
-                };
-                if let NodeKind::Filter { target, condition } = &target.kind
-                    && let Some(aggregated) = aggregated_table(target)
-                {
-                    let counted = routes
-                        .filter(|_| window.is_some())
-                        .and_then(|routes| routes.counted(hops));
-                    read(
-                        condition,
-                        Some(counted.as_deref().unwrap_or(aggregated)),
-                        None,
-                        out,
-                    );
-                }
+                joins.push((column, hops));
             }
-            NodeKind::Aggregation { target, .. } => {
-                if let NodeKind::Filter { target, condition } = &target.kind
-                    && let Some(aggregated) = aggregated_table(target)
-                {
-                    read(condition, Some(aggregated), None, out);
-                }
-            }
-            NodeKind::Column { column } => {
-                if let Some(home) = home
-                    && column.table != home
-                    && column.column != "*"
-                {
-                    out.push((home.to_owned(), column.table.clone(), column.column.clone()));
-                }
-            }
-            _ => {
-                for child in children(node) {
-                    read(child, home, routes, out);
-                }
-            }
-        }
+        });
     }
-    let entity = match &query.entity.kind {
-        NodeKind::Filter { target, .. } => target,
-        _ => &query.entity,
-    };
-    let entity_table = match &entity.kind {
-        NodeKind::Column { column } => Some(column.table.as_str()),
-        _ => None,
-    };
-    let mut out = Vec::new();
-    read(&query.entity, entity_table, None, &mut out);
-    read(&query.target, entity_table, Some(routes), &mut out);
-    if let Some(assuming) = &query.assuming {
-        read(assuming, entity_table, None, &mut out);
-    }
-    out
+    joins
+        .into_iter()
+        .map(|(column, hops)| {
+            let path = planner.read_path(hops)?;
+            Ok(Reference {
+                home: path.start.clone(),
+                table: column.table.clone(),
+                hops: hops.clone(),
+                path,
+                columns: vec![column.column.clone()],
+            })
+        })
+        .collect()
 }
 
 /// The table an aggregation's rows are of: its column's, or the column a
@@ -1656,7 +1596,6 @@ impl PlannedRoutes<'_> {
         if clock.counted == path.start {
             return None;
         }
-        self.planner.inherit_clock_path(&path, &clock.counted);
         Some(clock.counted)
     }
 }
@@ -1691,28 +1630,8 @@ impl parser::Routes for PlannedRoutes<'_> {
         self.counted(&hops.iter().map(join_hop).collect::<Vec<_>>())
     }
 
-    fn up_path(&self, start: &str, goal: &str) -> Vec<String> {
-        self.planner.up_path(start, goal)
-    }
-
     fn most_links(&self) -> usize {
         sdm_plan::MOST_LINKS
-    }
-
-    fn reference(&self, home: &str, table: &str) -> parser::Reached {
-        match self.planner.reference(home, table) {
-            None => parser::Reached::Missing,
-            Some(reference) => match reference.uses {
-                Use::Read => parser::Reached::Read,
-                Use::Exists => parser::Reached::Exists,
-            },
-        }
-    }
-
-    fn turn(&self, home: &str, table: &str) -> Option<String> {
-        self.planner
-            .reference(home, table)
-            .and_then(|r| r.path.turn().map(str::to_owned))
     }
 }
 

@@ -184,8 +184,12 @@ fn lifted(
         Part::Member => {
             member_columns(node, columns);
             let location = Some(ast::get_location(node)).filter(|l| l.data_available);
-            let star =
-                ast::column(ColumnKey::new(&entity.table_name, "*"), location).map_err(built)?;
+            let star = ast::column(
+                ColumnKey::new(&entity.table_name, "*"),
+                Vec::new(),
+                location,
+            )
+            .map_err(built)?;
             let term = ast::copy(node, &|_| None).map_err(built)?;
             let rows = ast::filter(star, term, location).map_err(built)?;
             let window = DateOffsetRange::from_i64(None, 0, TimeUnit::Days).map_err(|message| {
@@ -354,7 +358,7 @@ pub fn split(
         }
         member_filter = Some(member);
     }
-    let column = ast::column(key.clone(), location).map_err(built)?;
+    let column = ast::column(key.clone(), Vec::new(), location).map_err(built)?;
     let entity_ast = match and_all(value_parts)? {
         Some(condition) => ast::filter(column, condition, query.entity_ast.borrow().base.location)
             .map_err(built)?,

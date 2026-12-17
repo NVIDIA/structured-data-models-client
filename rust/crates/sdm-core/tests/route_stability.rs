@@ -230,6 +230,36 @@ fn schemas() -> Vec<(String, SchemaGraph)> {
     out
 }
 
+/// The kind of `path` as the planner ranks route kinds: up, down, one
+/// turn, two turns, then down, up and down; a pass through a table of
+/// values one step up.
+fn kind(path: &JoinPath) -> u8 {
+    let mut runs = path.step_directions();
+    runs.dedup();
+    match runs.as_slice() {
+        [] | [true] => 0,
+        [false] => 1,
+        [true, false] | [false, true] => 2,
+        [true, false, true] => 3,
+        _ => 4,
+    }
+}
+
+/// The routes from `start` to `goal` of the first kind the search lists,
+/// in its order, each read back from its hops.
+fn first_kind(planner: &Planner, start: &str, goal: &str) -> Vec<JoinPath> {
+    let paths: Vec<JoinPath> = planner
+        .candidates(goal, start)
+        .iter()
+        .map(|hops| planner.path(hops).unwrap())
+        .collect();
+    let first = paths.first().map(kind);
+    paths
+        .into_iter()
+        .take_while(|path| Some(kind(path)) == first)
+        .collect()
+}
+
 /// Each (schema, entity, start, goal) and the routes found, as text; an
 /// entity no plan is made for, as such.
 fn found() -> BTreeMap<String, String> {
@@ -246,8 +276,10 @@ fn found() -> BTreeMap<String, String> {
             };
             for start in &graph.tables {
                 for goal in &goals {
-                    let paths: Vec<String> =
-                        planner.routes(&start.name, goal).iter().map(text).collect();
+                    let paths: Vec<String> = first_kind(&planner, &start.name, goal)
+                        .iter()
+                        .map(text)
+                        .collect();
                     out.insert(
                         format!("{name} | {entity} | {} -> {goal}", start.name),
                         paths.join(" ; "),

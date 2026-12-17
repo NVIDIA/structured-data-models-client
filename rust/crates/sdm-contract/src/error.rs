@@ -1136,8 +1136,6 @@ sentences! {
     ExcludedNotAFeature = "excluded_not_a_feature", E::InvalidRequest;
     NullComparedNowhere = "null_compared_nowhere", E::InvalidRequest;
     NoUniqueForeignKey = "no_unique_foreign_key", E::InvalidRequest;
-    ReferenceRouteChosen = "reference_route_chosen", W::RouteChosen;
-    ReferenceRouteChosenMany = "reference_route_chosen_many", W::RouteChosen;
     ReferenceReadAsNow = "reference_read_as_now", W::RouteChosen;
     CompositeLinksRead = "composite_links_read", W::CompositeLinks;
     CompositeLinkWhole = "composite_link_whole", W::CompositeLinks;
@@ -1204,7 +1202,6 @@ sentences! {
     ContextCoverageAdjusted = "context_coverage_adjusted", W::ContextCoverageAdjusted;
     ContextCoverageShortage = "context_coverage_shortage", W::ContextCoverageShortage;
     ContextCoverageIncomplete = "context_coverage_incomplete", E::InvalidRequest;
-    FilterReadAsCount = "filter_read_as_count", W::FilterChoseExamples;
     ContextAnswersWindowed = "context_answers_windowed", W::ContextAnswers;
     ContextAnswersStatic = "context_answers_static", W::ContextAnswers;
     NullKeysLeftOut = "null_keys_left_out", W::NullKeysLeftOut;

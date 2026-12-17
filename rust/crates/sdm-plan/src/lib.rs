@@ -6,47 +6,38 @@
 //! the tables of a column's values the query is answered with, and the path
 //! each aggregation's rows follow to the table they are aggregated for.
 //!
-//! Pure: it reads no rows and writes no SQL. Where a choice among paths
-//! depends on the data, it says what it needs to know and the core answers.
-//! The core is its only caller; the query validator asks it for routes
-//! through the core's adapter, never directly.
+//! Pure: it reads no rows and writes no SQL. Nothing chooses a path: each
+//! comes from a join's hops. The core is its only caller; the query
+//! validator asks it for routes through the core's adapter, never directly.
 
 #![forbid(unsafe_code)]
 
-mod ambiguity;
-mod choose;
 mod clock;
 mod entity;
 mod hops;
 mod order;
 mod search;
 
-use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use sdm_contract::graph::{GraphLink, SchemaGraph};
 use sdm_contract::ops::ColumnRef;
-use sdm_contract::plan::{Choice, EntityPlan, JoinPath, Plan, QueryTable, Reference, Use};
+use sdm_contract::plan::{EntityPlan, JoinPath, Plan, QueryTable, Reference};
 use sdm_contract::pql::{HopKey, JoinHop};
 use sdm_contract::{CoreError, Sentence};
 
-pub use choose::{choose_references, reach_needed};
 pub use clock::clock;
 pub use hops::{End, Hop, hops};
 pub use search::MOST_LINKS;
 
-/// The routes found between two tables, by the two.
-type Found = BTreeMap<(String, String), Vec<JoinPath>>;
-
 /// The plan of one query over one schema: its entity resolved, and the
-/// routes between its tables, each search kept once it is made.
+/// search that lists the routes between its tables.
 pub struct Planner {
     entity: EntityPlan,
     graph: SchemaGraph,
     tables: Vec<QueryTable>,
     values: BTreeSet<String>,
     view: search::View,
-    routes: RefCell<Found>,
 }
 
 impl Planner {
@@ -91,7 +82,6 @@ impl Planner {
             graph: resolved.graph,
             tables: resolved.tables,
             values,
-            routes: RefCell::new(BTreeMap::new()),
         })
     }
 
@@ -117,28 +107,6 @@ impl Planner {
     /// Whether `table` is a table of values [`Planner::graph`] holds.
     pub fn is_value_table(&self, table: &str) -> bool {
         self.values.contains(table)
-    }
-
-    /// Every path by which the rows of `start` reach those of `goal`, of
-    /// the first kind any is, in the order the rules that read the schema
-    /// alone put them.
-    pub fn routes(&self, start: &str, goal: &str) -> Vec<JoinPath> {
-        let key = (start.to_owned(), goal.to_owned());
-        if let Some(found) = self.routes.borrow().get(&key) {
-            return found.clone();
-        }
-        let paths = self.view.entity_routes(start, goal);
-        self.routes.borrow_mut().insert(key, paths.clone());
-        paths
-    }
-
-    /// The refusal of routes found so far that differ only by parallel
-    /// links between the same two tables; none where there are none.
-    pub fn parallel_links_refusal(&self) -> Option<String> {
-        self.routes
-            .borrow()
-            .values()
-            .find_map(|paths| ambiguity::refusal(paths))
     }
 
     /// The path a join node's `hops` make, read from the aggregated table;
@@ -189,6 +157,33 @@ impl Planner {
         )
     }
 
+    /// The path a column join's `hops` make, read from the table the column
+    /// is read on; no search. Each hop leads to one row: a foreign key up to
+    /// its key, or down a link whose child columns are the child's key.
+    pub fn read_path(&self, hops: &[JoinHop]) -> Result<JoinPath, CoreError> {
+        // Read the other way round, the hops are an aggregation's.
+        let reversed: Vec<JoinHop> = hops
+            .iter()
+            .rev()
+            .map(|hop| JoinHop {
+                start: hop.end.clone(),
+                end: hop.start.clone(),
+            })
+            .collect();
+        let path = self.path(&reversed)?;
+        if path
+            .steps
+            .iter()
+            .any(|s| s.through_values || !(s.up || s.keyed))
+        {
+            return Err(CoreError::new(
+                Sentence::Internal,
+                "a hop of a column's join reaches many rows",
+            ));
+        }
+        Ok(path)
+    }
+
     /// Every route the search finds from `table` to `home`, of every kind,
     /// as hops from `home`'s side: what a refusal lists as paths to write.
     pub fn candidates(&self, home: &str, table: &str) -> Vec<Vec<JoinHop>> {
@@ -197,111 +192,53 @@ impl Planner {
         found.iter().map(JoinPath::hops).collect()
     }
 
-    /// A target window counted on an intermediate table follows the same
-    /// links as its original path, both to the entity and to values read
-    /// from the counted rows: each segment is the one route kept between
-    /// its two tables.
-    pub fn inherit_clock_path(&self, path: &JoinPath, counted: &str) {
+    /// The part of `path` between two of the tables it passes, walked from
+    /// `from` to `to`; none where it passes either not.
+    pub fn segment(&self, path: &JoinPath, from: &str, to: &str) -> Option<JoinPath> {
         let tables = path.tables();
-        let Some(at) = tables.iter().position(|table| *table == counted) else {
-            return;
+        let at = |table: &str| tables.iter().position(|t| *t == table);
+        let (a, b) = (at(from)?, at(to)?);
+        let (start, end) = (a.min(b), a.max(b));
+        let segment = JoinPath {
+            start: tables[start].to_owned(),
+            goal: tables[end].to_owned(),
+            steps: path.steps[start..end].to_vec(),
         };
-        let mut routes = self.routes.borrow_mut();
-        for (i, table) in tables.iter().enumerate().filter(|(i, _)| *i != at) {
-            let (start, end) = (i.min(at), i.max(at));
-            let segment = JoinPath {
-                start: tables[start].to_owned(),
-                goal: tables[end].to_owned(),
-                steps: path.steps[start..end].to_vec(),
-            };
-            let segment = if i < at {
-                self.view.reverse(&segment)
-            } else {
-                segment
-            };
-            routes.insert((counted.to_owned(), (*table).to_owned()), vec![segment]);
-        }
-    }
-
-    /// The shortest route of links followed child to parent from `start` to
-    /// `goal`, however long, as the tables it passes; empty where there is
-    /// none. A refusal names it.
-    pub fn up_path(&self, start: &str, goal: &str) -> Vec<String> {
-        self.view.route_between(start, goal)
-    }
-
-    /// How a column of `table` is read on the rows of `home`: along the
-    /// path of the first kind that reaches it, chosen by the rules that
-    /// read the schema alone (OWNER DECISION D1, [`order::decide`]); none
-    /// where no path reaches it.
-    pub fn reference(&self, home: &str, table: &str) -> Option<Reference> {
-        let paths = self.routes(home, table);
-        if paths.is_empty() {
-            return None;
-        }
-        let choice = Choice { paths };
-        let path = order::decide(&choice, None).0.clone();
-        Some(Reference {
-            home: home.to_owned(),
-            table: table.to_owned(),
-            uses: Use::of(&path),
-            path,
-            columns: Vec::new(),
-            found: choice.paths,
+        Some(if a > b {
+            self.view.reverse(&segment)
+        } else {
+            segment
         })
     }
 
-    /// The plan of the checked query whose join nodes' hops make `joins`,
-    /// each once, in the order the query names them, outer first. Then the
-    /// path of each of `aggregations`, (the counted table, the table it is
-    /// counted for), that no path already joins: the first of its routes.
-    /// And each of `references`, (the table a column is read on, the table
-    /// holding it, the column), in the order the query names them, one
-    /// reference for each pair of tables: where the pair is also a path's,
-    /// along that path.
-    pub fn plan(
-        &self,
-        joins: &[JoinPath],
-        aggregations: &[(String, String)],
-        references: &[(String, String, String)],
-    ) -> Plan {
-        let mut paths: Vec<JoinPath> = Vec::new();
-        for path in joins {
-            if !paths.contains(path) {
-                paths.push(path.clone());
-            }
-        }
-        for (start, goal) in aggregations {
-            if paths.iter().any(|p| p.start == *start && p.goal == *goal) {
-                continue;
-            }
-            if let Some(first) = self.routes(start, goal).into_iter().next() {
-                paths.push(first);
+    /// The plan of the checked query: each of `paths` once, in their
+    /// order; and `references`, one for each table read on, table held and
+    /// hops, their columns together, in their order.
+    pub fn plan(&self, paths: &[JoinPath], references: &[Reference]) -> Plan {
+        let mut kept: Vec<JoinPath> = Vec::new();
+        for path in paths {
+            if !kept.contains(path) {
+                kept.push(path.clone());
             }
         }
         let mut read: Vec<Reference> = Vec::new();
-        for (home, table, column) in references {
-            if let Some(held) = read
-                .iter_mut()
-                .find(|r| r.home == *home && r.table == *table)
-            {
-                if !held.columns.contains(column) {
-                    held.columns.push(column.clone());
+        for reference in references {
+            let held = read.iter_mut().find(|r| {
+                r.home == reference.home && r.table == reference.table && r.hops == reference.hops
+            });
+            match held {
+                Some(held) => {
+                    for column in &reference.columns {
+                        if !held.columns.contains(column) {
+                            held.columns.push(column.clone());
+                        }
+                    }
                 }
-                continue;
+                None => read.push(reference.clone()),
             }
-            let Some(mut reference) = self.reference(home, table) else {
-                continue;
-            };
-            if let Some(path) = paths.iter().find(|p| p.start == *home && p.goal == *table) {
-                reference.path = path.clone();
-                reference.uses = Use::of(path);
-            }
-            reference.columns.push(column.clone());
-            read.push(reference);
         }
         Plan {
-            paths,
+            paths: kept,
             tables: self.tables.clone(),
             references: read,
             clocks: Vec::new(),

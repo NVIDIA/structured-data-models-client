@@ -136,7 +136,7 @@ fn expected(kind: &str, training: bool, arrays: bool) -> Vec<Diagnostic> {
 #[test]
 fn array_options_preserve_all_query_and_mode_combinations() {
     let schema = schema();
-    let routes = Stated::new(&schema);
+    let routes = Stated::new();
     let queries = [
         ("timestamps", "orders.ordered_at", ""),
         ("timestamps-ranked", "orders.ordered_at", " RANK TOP 3"),

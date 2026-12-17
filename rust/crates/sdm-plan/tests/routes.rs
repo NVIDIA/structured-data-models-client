@@ -2,11 +2,11 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The routes the planner finds between two tables, in the order the rules
+//! The routes the planner lists between two tables, in the order the rules
 //! that need no data put them (`routes-in-any-direction.md`): up only
 //! first, then down, then one turn, then two, then down, up and down;
 //! within a kind fewest steps, then fewest role links, then by link
-//! columns; never the schema's order.
+//! columns; never the schema's order. And the paths a join's hops make.
 
 use sdm_contract::graph::{GraphColumn, GraphLink, GraphTable, SchemaGraph, SchemaValueTable};
 use sdm_contract::names;
@@ -89,13 +89,40 @@ fn text(path: &JoinPath) -> String {
         .join(" ")
 }
 
+/// The kind of `path` as the planner ranks route kinds: up, down, one
+/// turn, two turns, then down, up and down; a pass through a table of
+/// values one step up.
+fn kind(path: &JoinPath) -> u8 {
+    let mut runs = path.step_directions();
+    runs.dedup();
+    match runs.as_slice() {
+        [] | [true] => 0,
+        [false] => 1,
+        [true, false] | [false, true] => 2,
+        [true, false, true] => 3,
+        _ => 4,
+    }
+}
+
+/// The routes of the first kind a refusal lists from `start` to the
+/// entity's table, each read back from its hops.
 fn routes(graph: &SchemaGraph, entity: &str, start: &str) -> Vec<String> {
     let planner = Planner::new(graph, &at(entity)).unwrap();
     let goal = match planner.entity() {
         EntityPlan::Values(name) => name.clone(),
         _ => at(entity).table,
     };
-    planner.routes(start, &goal).iter().map(text).collect()
+    let paths: Vec<JoinPath> = planner
+        .candidates(&goal, start)
+        .iter()
+        .map(|hops| planner.path(hops).unwrap())
+        .collect();
+    let first = paths.first().map(kind);
+    paths
+        .iter()
+        .take_while(|path| Some(kind(path)) == first)
+        .map(text)
+        .collect()
 }
 
 /// Countries, customers and their cards, merchants and transactions;
@@ -270,23 +297,15 @@ fn a_table_of_values_is_passed_as_one_step_up() {
         found(&["^facts.city vshops.city ^shops.region_id"])
     );
     let planner = Planner::new(&values, &at("regions.region_id")).unwrap();
-    let paths = planner.routes("facts", "regions");
-    assert_eq!(paths[0].steps_len(), 2);
-    assert!(paths[0].steps[0].through_values);
+    let first = planner
+        .path(&planner.candidates("regions", "facts")[0])
+        .unwrap();
+    assert_eq!(first.steps_len(), 2);
+    assert!(first.steps[0].through_values);
     assert_eq!(
         routes(&values, "shops.city", "facts"),
         found(&["^facts.city"])
     );
-}
-
-#[test]
-fn the_upward_path_a_refusal_names_is_the_shortest_however_long() {
-    let planner = Planner::new(&shop(), &at("countries.country_id")).unwrap();
-    assert_eq!(
-        planner.up_path("cards", "countries"),
-        ["cards", "customers", "countries"]
-    );
-    assert!(planner.up_path("countries", "cards").is_empty());
 }
 
 /// The hop from `start` to `end`, each `table.column`.
@@ -304,15 +323,17 @@ fn hop(start: &str, end: &str) -> JoinHop {
     }
 }
 
-/// A route written as hops is read without a search into the very path the
-/// search finds for that route, its directions, tables of values and keyed
-/// steps included: a chain, a bridge, a link from a table to itself, a
-/// route starting from the table of a column's values, and a step down to
-/// a table keyed by its link.
+/// A route written as hops is one the search lists, read without a search
+/// into its path, its directions, tables of values and keyed steps
+/// included: a chain, a bridge, a link from a table to itself, a route
+/// starting from the table of a column's values, and a step down to a
+/// table keyed by its link.
 ///
 /// Assumptions:
 /// - Each route is one the search finds between its two tables.
 /// - `profiles` is keyed by its link to `users`, one row per user.
+/// - The expected paths are the ones the search itself made for these
+///   routes before it stopped handing paths out.
 #[test]
 fn a_written_route_is_the_path_the_search_finds_for_it() {
     let managers = shape(
@@ -331,6 +352,7 @@ fn a_written_route_is_the_path_the_search_finds_for_it() {
         ],
     );
     let city = names::value_table("customers", "city");
+    // Each step as (walked up, through a table of values, keyed).
     let cases = [
         (
             shop(),
@@ -341,6 +363,8 @@ fn a_written_route_is_the_path_the_search_finds_for_it() {
                 hop("countries.country_id", "customers.country_id"),
                 hop("customers.customer_id", "transactions.customer_id"),
             ],
+            "^transactions.customer_id ^customers.country_id",
+            vec![(true, false, false), (true, false, false)],
         ),
         (
             shop(),
@@ -351,6 +375,8 @@ fn a_written_route_is_the_path_the_search_finds_for_it() {
                 hop("promotions.promotion_id", "sale_promotions.promotion_id"),
                 hop("sale_promotions.sale_id", "sales.sale_id"),
             ],
+            "vsale_promotions.sale_id ^sale_promotions.promotion_id",
+            vec![(false, false, false), (true, false, false)],
         ),
         (
             managers,
@@ -358,6 +384,8 @@ fn a_written_route_is_the_path_the_search_finds_for_it() {
             "employees",
             "employees".to_owned(),
             vec![hop("employees.employee_id", "employees.manager_id")],
+            "^employees.manager_id",
+            vec![(true, false, false)],
         ),
         (
             shop(),
@@ -368,6 +396,8 @@ fn a_written_route_is_the_path_the_search_finds_for_it() {
                 hop(&format!("{city}.city"), "customers.city"),
                 hop("customers.customer_id", "transactions.customer_id"),
             ],
+            "^transactions.customer_id ^customers.city",
+            vec![(true, false, false), (true, false, false)],
         ),
         (
             extended,
@@ -378,16 +408,26 @@ fn a_written_route_is_the_path_the_search_finds_for_it() {
                 hop("profiles.user_id", "users.user_id"),
                 hop("users.user_id", "events.user_id"),
             ],
+            "^events.user_id vprofiles.user_id",
+            vec![(true, false, false), (false, false, true)],
         ),
     ];
-    for (graph, entity, start, goal, hops) in cases {
+    for (graph, entity, start, goal, hops, walked, steps) in cases {
         let planner = Planner::new(&graph, &at(entity)).unwrap();
-        let searched = planner
-            .routes(start, &goal)
-            .into_iter()
-            .find(|path| path.hops() == hops)
-            .unwrap_or_else(|| panic!("no route of {start} to {goal} is {hops:?}"));
-        assert_eq!(planner.path(&hops).unwrap(), searched, "{entity}");
+        assert!(
+            planner.candidates(&goal, start).contains(&hops),
+            "no route of {start} to {goal} is {hops:?}"
+        );
+        let path = planner.path(&hops).unwrap();
+        assert_eq!(text(&path), walked, "{entity}");
+        assert_eq!(
+            path.steps
+                .iter()
+                .map(|s| (s.up, s.through_values, s.keyed))
+                .collect::<Vec<_>>(),
+            steps,
+            "{entity}"
+        );
     }
 }
 
@@ -424,4 +464,96 @@ fn candidates_are_every_route_of_every_kind_as_hops() {
             ],
         ]
     );
+}
+
+/// A column join's hops are read from the table the column is read on:
+/// a foreign key up to its key, a link down to a table keyed by it, and a
+/// chain of both, each hop one link.
+///
+/// Assumptions:
+/// - `profiles` is keyed by its link to `users`, one row per user.
+#[test]
+fn a_column_s_hops_are_read_from_the_table_it_is_read_on() {
+    let extended = shape(
+        &[
+            ("users", "user_id", None, &["name"]),
+            ("profiles", "user_id", None, &["city"]),
+            ("events", "event_id", Some("at"), &["user_id", "amount"]),
+        ],
+        &[
+            "events.user_id->users.user_id",
+            "profiles.user_id->users.user_id",
+        ],
+    );
+    let planner = Planner::new(&extended, &at("users.user_id")).unwrap();
+    let cases = [
+        (
+            vec![hop("events.user_id", "users.user_id")],
+            ("events", "users"),
+            "^events.user_id",
+            vec![false],
+        ),
+        (
+            vec![hop("users.user_id", "profiles.user_id")],
+            ("users", "profiles"),
+            "vprofiles.user_id",
+            vec![true],
+        ),
+        (
+            vec![
+                hop("events.user_id", "users.user_id"),
+                hop("users.user_id", "profiles.user_id"),
+            ],
+            ("events", "profiles"),
+            "^events.user_id vprofiles.user_id",
+            vec![false, true],
+        ),
+    ];
+    for (hops, (start, goal), walked, keyed) in cases {
+        let path = planner.read_path(&hops).unwrap();
+        assert_eq!((path.start.as_str(), path.goal.as_str()), (start, goal));
+        assert_eq!(text(&path), walked);
+        assert_eq!(
+            path.steps.iter().map(|s| s.keyed).collect::<Vec<_>>(),
+            keyed
+        );
+    }
+}
+
+/// A column join's hop down to a table not keyed by the link, which
+/// reaches many rows, is the core's own fault.
+///
+/// Assumptions:
+/// - `transactions.customer_id` is not the transactions' key.
+#[test]
+fn a_column_s_hop_to_many_rows_is_refused() {
+    let planner = Planner::new(&shop(), &at("customers.customer_id")).unwrap();
+    let down = [hop("customers.customer_id", "transactions.customer_id")];
+    assert!(planner.read_path(&down).is_err());
+}
+
+/// The part of a path between two of its tables is walked from the first
+/// named to the other, either way along the path; none for a table off it.
+///
+/// Assumptions:
+/// - The path runs from transactions up to customers and up to countries.
+#[test]
+fn a_segment_is_walked_from_the_table_it_starts_at() {
+    let planner = Planner::new(&shop(), &at("countries.country_id")).unwrap();
+    let path = planner
+        .path(&[
+            hop("countries.country_id", "customers.country_id"),
+            hop("customers.customer_id", "transactions.customer_id"),
+        ])
+        .unwrap();
+    let walked = |from: &str, to: &str| planner.segment(&path, from, to).map(|s| text(&s));
+    assert_eq!(
+        walked("transactions", "customers").as_deref(),
+        Some("^transactions.customer_id")
+    );
+    assert_eq!(
+        walked("countries", "transactions").as_deref(),
+        Some("vcustomers.country_id vtransactions.customer_id")
+    );
+    assert_eq!(walked("transactions", "merchants"), None);
 }

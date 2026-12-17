@@ -6,13 +6,13 @@
 //! (`routes-in-any-direction.md`), over the schema with its tables of values
 //! joined in ([`crate::entity`]).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 
 use sdm_contract::graph::GraphLink;
 use sdm_contract::ops::ColumnRef;
 use sdm_contract::plan::JoinPath;
 
-use crate::order::{first_kind, kind};
+use crate::order::kind;
 
 /// The most links a route of an aggregation follows: the client's hop
 /// limit (`num_hops` is at most 6), so a route is never longer than the
@@ -85,54 +85,6 @@ impl View {
             groups.push(vec![link.from.clone(), link.to.clone()]);
         }
         groups
-    }
-
-    /// The shortest route of foreign keys, child to parent, from one table
-    /// to another, as the tables it passes; none where there is none.
-    pub fn route_between(&self, start: &str, goal: &str) -> Vec<String> {
-        let mut points_at: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for group in &self.groups {
-            let tables: BTreeSet<String> = group.iter().map(|c| c.table.clone()).collect();
-            let parents: Vec<&String> = tables
-                .iter()
-                .filter(|t| {
-                    self.pkey(t).is_some_and(|pkey| {
-                        group.contains(&ColumnRef {
-                            table: (*t).clone(),
-                            column: pkey.to_owned(),
-                        })
-                    })
-                })
-                .collect();
-            if parents.len() != 1 {
-                continue;
-            }
-            let parent = parents[0].clone();
-            for child in tables.iter().filter(|t| **t != parent) {
-                points_at
-                    .entry(child.clone())
-                    .or_default()
-                    .insert(parent.clone());
-            }
-        }
-        let mut seen = BTreeSet::from([start.to_string()]);
-        let mut queue = VecDeque::from([vec![start.to_string()]]);
-        while let Some(route) = queue.pop_front() {
-            let last = route.last().cloned().unwrap_or_default();
-            for parent in points_at.get(&last).cloned().unwrap_or_default() {
-                if parent == goal {
-                    let mut found = route.clone();
-                    found.push(parent);
-                    return found;
-                }
-                if seen.insert(parent.clone()) {
-                    let mut next = route.clone();
-                    next.push(parent);
-                    queue.push_back(next);
-                }
-            }
-        }
-        Vec::new()
     }
 
     /// Every link a query may follow, child to parent: each column of a
@@ -217,12 +169,6 @@ impl View {
             link.child_columns.len() == 1
                 && self.pkey(&link.child) == Some(link.child_columns[0].as_str())
         })
-    }
-
-    /// The routes by which the rows of `start` reach those of `goal`, of
-    /// the first kind any is, in the order the rules put them.
-    pub fn entity_routes(&self, start: &str, goal: &str) -> Vec<JoinPath> {
-        first_kind(self.all_routes(start, goal))
     }
 }
 

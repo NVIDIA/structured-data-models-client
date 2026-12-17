@@ -5,10 +5,10 @@
 //! What the crate's tests share: tables and links to build a schema of,
 //! and the routes between its tables as a test states them.
 
+use sdm_pql::Routes;
 use sdm_pql::ast::JoinHop;
-use sdm_pql::schema::{Column, ColumnKey, Link, SchemaDefinition, TableDefinition};
+use sdm_pql::schema::{Column, ColumnKey, Link, TableDefinition};
 use sdm_pql::types::{Dtype, Stype};
-use sdm_pql::{Reached, Routes};
 
 /// A table keyed by `key`, timed by `time`, of columns `(name, dtype,
 /// stype)` as the type names spell them.
@@ -41,27 +41,25 @@ pub fn link(from: &str, to: &str) -> Link {
     }
 }
 
-/// Routes as a test states them: a column is read where one link leads up to
-/// its table; the candidates, and a window's table for its hops, are the test's.
-pub struct Stated<'a> {
-    pub schema: &'a SchemaDefinition,
+/// Routes as a test states them: the candidates, and a window's table for
+/// its hops, are the test's.
+pub struct Stated {
     pub candidates: Vec<Vec<JoinHop>>,
     pub window: fn(&[JoinHop]) -> Option<String>,
 }
 
-impl<'a> Stated<'a> {
+impl Stated {
     /// Routes listing no candidates, whose windows count the aggregated
     /// table's rows.
-    pub fn new(schema: &'a SchemaDefinition) -> Self {
+    pub fn new() -> Self {
         Stated {
-            schema,
             candidates: Vec::new(),
             window: |_| None,
         }
     }
 }
 
-impl Routes for Stated<'_> {
+impl Routes for Stated {
     fn candidates(&self, _: &str, _: &str) -> Vec<Vec<JoinHop>> {
         self.candidates.clone()
     }
@@ -70,20 +68,7 @@ impl Routes for Stated<'_> {
         (self.window)(hops)
     }
 
-    fn up_path(&self, _: &str, _: &str) -> Vec<String> {
-        Vec::new()
-    }
-
     fn most_links(&self) -> usize {
         1
-    }
-
-    fn reference(&self, home: &str, table: &str) -> Reached {
-        let up = self
-            .schema
-            .links
-            .iter()
-            .any(|l| l.from.table_name == home && l.to.table_name == table);
-        if up { Reached::Read } else { Reached::Missing }
     }
 }

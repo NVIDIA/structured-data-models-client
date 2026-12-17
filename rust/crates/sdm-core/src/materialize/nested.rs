@@ -318,7 +318,6 @@ mod tests {
             filter: Some(Box::new(filter)),
             start: Some(Offset::of(0, TimeUnit::Days)),
             end: Offset::of(30, TimeUnit::Days),
-            exists: vec![],
         }
     }
 

@@ -276,17 +276,30 @@ impl Visitor<'_> {
         match target {
             Target::Cond(c) => self.condition(c),
             Target::Aggr(a) => self.aggregation(a),
-            Target::Column(c) => self.column(*c),
+            Target::Column(path, c) => self.column(path, *c),
         }
     }
 
-    fn column(&self, index: usize) -> Visited<NodeRef> {
+    fn column(&self, path: &[usize], index: usize) -> Visited<NodeRef> {
         let name = names::split_column(self.text(index));
         let location = self.interval(Span {
             start: index,
             stop: index,
         });
-        Ok(ast::column(name, location)?)
+        Ok(ast::column(name, self.path(path), location)?)
+    }
+
+    /// The columns of a written path, where each is.
+    fn path(&self, path: &[usize]) -> Vec<ast::PathItem> {
+        path.iter()
+            .map(|&index| ast::PathItem {
+                column: names::split_column(self.text(index)),
+                location: self.interval(Span {
+                    start: index,
+                    stop: index,
+                }),
+            })
+            .collect()
     }
 
     /// The entity, and the entity IDs when the query names some.
@@ -301,7 +314,11 @@ impl Visitor<'_> {
                 let table = names::read_name(self.text(*table).strip_suffix(".(").unwrap_or("")).0;
                 let first = names::read_name(self.text(parts[0])).0;
                 let location = self.interval(*span);
-                let node = ast::column(crate::schema::ColumnKey::new(&table, &first), location)?;
+                let node = ast::column(
+                    crate::schema::ColumnKey::new(&table, &first),
+                    Vec::new(),
+                    location,
+                )?;
                 Ok((
                     match condition {
                         Some(test) => ast::filter(node, self.condition(test)?, location)?,
@@ -310,7 +327,7 @@ impl Visitor<'_> {
                     None,
                 ))
             }
-            Entity::Column(c) => Ok((self.column(*c)?, None)),
+            Entity::Column(c) => Ok((self.column(&[], *c)?, None)),
             Entity::Filtered(f) => Ok((self.filtered(f)?, None)),
             Entity::List {
                 column,
@@ -318,7 +335,7 @@ impl Visitor<'_> {
                 constant,
                 span,
             } => {
-                let entity_col = self.column(*column)?;
+                let entity_col = self.column(&[], *column)?;
                 let op = self.entity_op(*op)?;
                 let ids = self.constant(constant)?;
                 let location = self.interval(*span);
@@ -332,7 +349,7 @@ impl Visitor<'_> {
                 condition,
                 span,
             } => {
-                let entity_col = self.column(*column)?;
+                let entity_col = self.column(&[], *column)?;
                 let op = self.entity_op(*op)?;
                 let ids = self.constant(constant)?;
                 let condition = self.condition(condition)?;
@@ -360,7 +377,7 @@ impl Visitor<'_> {
     }
 
     fn filtered(&self, filtered: &Filtered) -> Visited<NodeRef> {
-        let column = self.column(filtered.column)?;
+        let column = self.column(&[], filtered.column)?;
         let condition = self.condition(&filtered.condition)?;
         let location = self.interval(filtered.span);
         Ok(ast::filter(column, condition, location)?)
@@ -405,7 +422,7 @@ impl Visitor<'_> {
                 let value = self.constant(constant)?;
                 let target = match lhs {
                     CondLhs::Aggr(a) => self.aggregation(a)?,
-                    CondLhs::Column(c) => self.column(*c)?,
+                    CondLhs::Column(path, c) => self.column(path, *c)?,
                 };
                 let op = match rel_op.as_str() {
                     "IS" => "=".to_string(),
@@ -421,20 +438,10 @@ impl Visitor<'_> {
         let kind = AggregationType::parse(&self.text(aggr.aggr).to_uppercase())
             .unwrap_or(AggregationType::Count);
         let target = match &aggr.target {
-            AggrTarget::Column(c) => self.column(*c)?,
+            AggrTarget::Column(c) => self.column(&[], *c)?,
             AggrTarget::Filtered(f) => self.filtered(f)?,
         };
-        let path = aggr
-            .path
-            .iter()
-            .map(|&index| ast::PathItem {
-                column: names::split_column(self.text(index)),
-                location: self.interval(Span {
-                    start: index,
-                    stop: index,
-                }),
-            })
-            .collect();
+        let path = self.path(&aggr.path);
         let location = self.interval(aggr.span);
         let Some((start, end, unit)) = aggr.window else {
             return Ok(ast::aggregation(target, kind, None, path, location)?);

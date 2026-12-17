@@ -268,6 +268,11 @@ impl ModelValidator<'_> {
                     span(node),
                 ));
             }
+            // A column of another table is read through its join.
+            let target = match ast::is_join(&target).then(|| ast::target(&target)) {
+                Some(Some(column)) => column,
+                _ => target,
+            };
             let target_stype = ast::stype(&target);
             let (is_pkey, is_fkey) =
                 ast::column_name(&target).map_or((false, false), |column| self.is_key_col(&column));

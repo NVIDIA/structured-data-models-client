@@ -73,19 +73,18 @@ pub const JOIN_MISSING_FOREIGN_KEY: &str = "PQL_JOIN_MISSING_FOREIGN_KEY";
 pub const JOIN_AMBIGUOUS_FOREIGN_KEY: &str = "PQL_JOIN_AMBIGUOUS_FOREIGN_KEY";
 pub const JOIN_AMBIGUOUS_TARGET_VALUE: &str = "PQL_JOIN_AMBIGUOUS_TARGET_VALUE";
 pub const JOIN_EVENT_COLUMN_IN_ENTITY_FILTER: &str = "PQL_JOIN_EVENT_COLUMN_IN_ENTITY_FILTER";
-/// An entity filter repeating a table many of whose rows one entity
-/// reaches other than side by side in one `AND` or one `OR` with no `NOT`
-/// on them (owner, 4 Dec): no `codes.py` counterpart.
-pub const JOIN_REPEATED_TABLE_NEEDS_COUNT: &str = "PQL_JOIN_REPEATED_TABLE_NEEDS_COUNT";
 /// A hop of a written path that starts but has no end: no `codes.py`
 /// counterpart.
 pub const JOIN_PATH_INCOMPLETE: &str = "PQL_JOIN_PATH_INCOMPLETE";
 /// A hop of a written path that is no link of the schema: no `codes.py`
 /// counterpart.
 pub const JOIN_PATH_NOT_A_LINK: &str = "PQL_JOIN_PATH_NOT_A_LINK";
-/// An aggregated column off the table a written path's last hop ends on:
-/// no `codes.py` counterpart.
+/// A written path off the table it is read on, or a last column off the
+/// table its last hop ends on: no `codes.py` counterpart.
 pub const JOIN_PATH_DISCONNECTED: &str = "PQL_JOIN_PATH_DISCONNECTED";
+/// A hop of a column's written path that reaches many rows: no `codes.py`
+/// counterpart.
+pub const JOIN_PATH_MANY_ROWS: &str = "PQL_JOIN_PATH_MANY_ROWS";
 /// A `via` given with the query that no path of the query can use: a
 /// column that is no link, a link no path uses, or links no single path
 /// uses together (`path-choice.md`): no `codes.py` counterpart.
@@ -184,10 +183,10 @@ pub const ALL: [&str; 96] = [
     JOIN_AMBIGUOUS_FOREIGN_KEY,
     JOIN_AMBIGUOUS_TARGET_VALUE,
     JOIN_EVENT_COLUMN_IN_ENTITY_FILTER,
-    JOIN_REPEATED_TABLE_NEEDS_COUNT,
     JOIN_PATH_INCOMPLETE,
     JOIN_PATH_NOT_A_LINK,
     JOIN_PATH_DISCONNECTED,
+    JOIN_PATH_MANY_ROWS,
     VIA_NOT_USABLE,
     MODEL_FOR_REQUIRES_PRETRAINED,
     MODEL_ENTITY_IDS_REQUIRE_PRETRAINED,

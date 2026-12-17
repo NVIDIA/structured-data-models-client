@@ -545,7 +545,9 @@ fn validate_wildcard_col(node: &NodeRef) -> ValidationResponse {
     for child in ast::children(node) {
         response = response.merge(validate_wildcard_col(&child));
     }
-    if let Kind::Column { name, count_col } = &node.borrow().kind
+    if let Kind::Column {
+        name, count_col, ..
+    } = &node.borrow().kind
         && name.is_wildcard()
         && !count_col
     {
@@ -563,10 +565,10 @@ fn validate_wildcard_col(node: &NodeRef) -> ValidationResponse {
     response
 }
 
-/// The columns each aggregation under `node` writes in its path, with
-/// where: no children of the aggregation, so collected apart.
+/// The columns each aggregation or column under `node` writes in its path,
+/// with where: no children of the node, so collected apart.
 fn path_columns(node: &NodeRef, out: &mut Vec<(ColumnKey, Location)>) {
-    if let Kind::Aggregation { path, .. } = &node.borrow().kind {
+    if let Kind::Aggregation { path, .. } | Kind::Column { path, .. } = &node.borrow().kind {
         out.extend(
             path.iter()
                 .filter_map(|item| Some((item.column.clone(), item.location?))),

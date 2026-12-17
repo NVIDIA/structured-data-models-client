@@ -69,7 +69,6 @@ mod lookups;
 mod nested;
 mod path;
 mod pushdown;
-mod reach;
 mod relationships;
 mod routes;
 pub(crate) mod static_range;
@@ -104,7 +103,7 @@ use sdm_contract::ops::{
 };
 use sdm_contract::ops::{ContextReport, ContextStop};
 use sdm_contract::ops::{Dtype, Stype};
-use sdm_contract::plan::{JoinPath, PathKey, Plan, Use};
+use sdm_contract::plan::{JoinPath, PathKey, Plan};
 use sdm_contract::pql::{
     Aggregation, CheckedQuery, ConditionOp, NodeKind, NodeType, PqlLiteral, PqlNode,
 };
@@ -125,7 +124,6 @@ use sdm_request::options::{self, AskedAnchor, AskedSeed, Kind as Task};
 use sdm_request::payload::{self, Sampled};
 
 use crate::describe::{ask, describe};
-use crate::pql::exists;
 use crate::profiles::{Profile, Rule};
 use crate::run::{ArrowData, Asker, Attachment, Budget, internal};
 
@@ -384,21 +382,6 @@ struct Windowed {
     /// for a window open to the past (`-INF`).
     start: Option<Offset>,
     end: Offset,
-    /// Each "some row" test its filter holds: a column of the aggregated
-    /// rows read as whether some row of another table, many of whose rows
-    /// one aggregated row reaches, meets a condition (`one-row-links.md`).
-    exists: Vec<Exists>,
-}
-
-/// One "some row" test of an aggregation's filter: the hidden column of
-/// the aggregated rows it is read into, the reference whose path reaches
-/// the other table, and the condition some reached row meets, over that
-/// table's own columns.
-#[derive(Debug, Clone)]
-struct Exists {
-    name: String,
-    reference: usize,
-    met: Shape,
 }
 
 /// What a condition tests its operand against.
@@ -581,7 +564,7 @@ fn asked(query: &CheckedQuery, plan: &Plan) -> Result<Asked, CoreError> {
     let (entity, filter) = entity_selection(query)?;
     let operand = |node: &PqlNode| shape(node, &entity.table, plan);
     let choosing = filter
-        .map(|condition| entity_filter_shape(condition, &entity.table, plan))
+        .map(|condition| condition_shape(condition, &|node| shape(node, &entity.table, plan)))
         .into_iter()
         .chain(
             query
@@ -848,6 +831,8 @@ fn shape(node: &PqlNode, entity_table: &str, plan: &Plan) -> Result<Shape, CoreE
             NodeKind::Aggregation { .. } => {
                 aggregation_shape(target, routed(plan, hops)?, entity_table, plan)
             }
+            // A column of another table, read along the join's own hops.
+            NodeKind::Column { .. } => operand(node, entity_table, plan),
             _ => Err(invariant(Invariant::JoinHoldsAnAggregation)),
         },
         // A column of the entity's row, or of a table it reaches up links
@@ -917,8 +902,7 @@ fn aggregation_shape(
             };
             // A column of the aggregated table, or its rows a filter
             // chooses (`execute_filter`).
-            let mut exists = Vec::new();
-            let (column, filter) = aggregation_target(target, plan, &mut exists)?;
+            let (column, filter) = aggregation_target(target, plan)?;
             let window = window.ok_or_else(|| invariant(Invariant::AggregationHasWindow))?;
             // A window counting the rows of a table the path reaches going
             // down, by its clock (`window-clock.md`): each of the
@@ -942,7 +926,6 @@ fn aggregation_shape(
                     filter,
                     start: window.start.map(|start| Offset::of(start, window.unit)),
                     end: Offset::of(window.end, window.unit),
-                    exists,
                 }));
             }
             Ok(Shape::Aggregated(Windowed {
@@ -954,7 +937,6 @@ fn aggregation_shape(
                 filter,
                 start: window.start.map(|start| Offset::of(start, window.unit)),
                 end: Offset::of(window.end, window.unit),
-                exists,
             }))
         }
         _ => Err(invariant(Invariant::JoinHoldsAnAggregation)),
@@ -975,8 +957,7 @@ fn target_shape(node: &PqlNode, entity: &str, plan: &Plan) -> Result<Shape, Core
             ..
         } = &joined.kind
     {
-        let mut exists = Vec::new();
-        let (column, filter) = aggregation_target(target, plan, &mut exists)?;
+        let (column, filter) = aggregation_target(target, plan)?;
         let window = window.ok_or_else(|| assumed(Rule::StaticLinkPrediction))?;
         if let Some(clock) = counted_clock(plan, &column.table) {
             return Ok(Shape::Links(Windowed {
@@ -988,7 +969,6 @@ fn target_shape(node: &PqlNode, entity: &str, plan: &Plan) -> Result<Shape, Core
                 filter,
                 start: window.start.map(|start| Offset::of(start, window.unit)),
                 end: Offset::of(window.end, window.unit),
-                exists,
             }));
         }
         let path = routed(plan, hops)?;
@@ -1001,7 +981,6 @@ fn target_shape(node: &PqlNode, entity: &str, plan: &Plan) -> Result<Shape, Core
             filter,
             start: window.start.map(|start| Offset::of(start, window.unit)),
             end: Offset::of(window.end, window.unit),
-            exists,
         }));
     }
     shape(node, entity, plan)
@@ -1012,7 +991,6 @@ fn target_shape(node: &PqlNode, entity: &str, plan: &Plan) -> Result<Shape, Core
 fn aggregation_target<'a>(
     target: &'a PqlNode,
     plan: &Plan,
-    exists: &mut Vec<Exists>,
 ) -> Result<(&'a ColumnRef, Option<Box<Shape>>), CoreError> {
     let (target, condition) = match &target.kind {
         NodeKind::Filter { target, condition } => (target.as_ref(), Some(condition)),
@@ -1021,7 +999,7 @@ fn aggregation_target<'a>(
     let column = column_of(target).ok_or_else(|| invariant(Invariant::AggregatesAColumn))?;
     let home = counted_clock(plan, &column.table).map_or(&column.table, |clock| &clock.counted);
     let filter = condition
-        .map(|condition| filter_shape(condition, home, plan, exists).map(Box::new))
+        .map(|condition| filter_shape(condition, home, plan).map(Box::new))
         .transpose()?;
     Ok((column, filter))
 }
@@ -1040,11 +1018,9 @@ fn read_up(
     clock: &sdm_contract::plan::Clock,
     column: &str,
 ) -> Result<String, CoreError> {
-    match plan.reference(&clock.counted, &clock.table) {
-        Some((index, reference)) if reference.uses == Use::Read => {
-            Ok(names::reference_column(index, column))
-        }
-        _ => Err(invariant(Invariant::FilterOperandOnItsTable)),
+    match plan.reference(&clock.counted, &clock.table, &[]) {
+        Some((index, _)) => Ok(names::reference_column(index, column)),
+        None => Err(invariant(Invariant::FilterOperandOnItsTable)),
     }
 }
 
@@ -1088,210 +1064,38 @@ fn own_condition(node: &PqlNode, table: &str) -> Result<Shape, CoreError> {
 }
 
 /// A condition's column read on the rows of `home`: one of its own; or a
-/// column of another table its rows reach up links alone, one value for
-/// each row, read along the plan's reference to it ([`Plan::reference`],
-/// [`names::reference_column`]). Validation refuses any other.
+/// column of another table, one value for each row, read along the plan's
+/// reference to it by its join's hops ([`Plan::reference`],
+/// [`names::reference_column`]); an aggregated table's own column read from
+/// the rows its clock counts by none. Validation refuses any other.
 fn operand(node: &PqlNode, home: &str, plan: &Plan) -> Result<Shape, CoreError> {
-    let column = column_of(node)
+    let (column, hops) = match &node.kind {
+        NodeKind::Join { target, hops, .. } => (column_of(target), hops.as_slice()),
+        _ => (column_of(node), &[][..]),
+    };
+    let column = column
         .filter(|c| c.column != "*")
         .ok_or_else(|| invariant(Invariant::FilterOperandOnItsTable))?;
-    if column.table == home {
+    if hops.is_empty() && column.table == home {
         return Ok(Shape::Column(column.column.clone()));
     }
-    match plan.reference(home, &column.table) {
-        Some((index, reference)) if reference.uses == Use::Read => Ok(Shape::Column(
-            names::reference_column(index, &column.column),
-        )),
-        _ => Err(invariant(Invariant::FilterOperandOnItsTable)),
+    match plan.reference(home, &column.table, hops) {
+        Some((index, _)) => Ok(Shape::Column(names::reference_column(
+            index,
+            &column.column,
+        ))),
+        None => Err(invariant(Invariant::FilterOperandOnItsTable)),
     }
 }
 
-/// The entity filter `node` as a [`Shape`], as [`condition_shape`] reads
-/// it, except the comparisons of a table many of whose rows one entity
-/// reaches: read as whether some one such row, up to the example's anchor
-/// time, meets the boolean expression they make together, the count
-/// `COUNT(t.* WHERE <expression>, -INF, 0, days) > 0` the validation warns
-/// it means (owner decision D5, 3 Dec; [`exists::scope`]).
-fn entity_filter_shape(
-    node: &PqlNode,
-    entity_table: &str,
-    plan: &Plan,
-) -> Result<Shape, CoreError> {
-    let key = |leaf: &&PqlNode| counted_on(leaf, entity_table, plan);
-    scoped_shape(&exists::scope(&formula(node), &key), entity_table, plan)
-}
-
-/// `node`, a condition, `NOT`, `AND` or `OR`, as a [`exists::Formula`] of
-/// its conditions.
-fn formula(node: &PqlNode) -> exists::Formula<&PqlNode> {
-    use exists::{Formula, Op};
-    match &node.kind {
-        NodeKind::Logical {
-            op: sdm_contract::pql::LogicalOp::Not,
-            left,
-            right: None,
-        } => Formula::Not(Box::new(formula(left))),
-        NodeKind::Logical {
-            op,
-            left,
-            right: Some(right),
-        } if *op != sdm_contract::pql::LogicalOp::Not => Formula::Both(
-            if *op == sdm_contract::pql::LogicalOp::And {
-                Op::And
-            } else {
-                Op::Or
-            },
-            Box::new(formula(left)),
-            Box::new(formula(right)),
-        ),
-        _ => Formula::Leaf(node),
-    }
-}
-
-/// Where `node` is a condition of the entity filter on a column of a
-/// table many of whose rows one entity of `entity_table` reaches: the
-/// table whose rows it is counted on. That of the table the route turns
-/// at where the plan counts there (a table of no time of its own), the
-/// column read up their links; else the column's own.
-fn counted_on(node: &PqlNode, entity_table: &str, plan: &Plan) -> Option<String> {
-    let NodeKind::Condition { target, .. } = &node.kind else {
-        return None;
-    };
-    let column = column_of(target)?;
-    let (_, reference) = plan
-        .reference(entity_table, &column.table)
-        .filter(|(_, r)| column.table != entity_table && r.uses == Use::Exists)?;
-    let turn = reference.path.turn().filter(|turn| {
-        plan.path(&column.table, entity_table).is_none() && plan.path(turn, entity_table).is_some()
-    });
-    Some(turn.unwrap_or(&column.table).to_owned())
-}
-
-/// `scoped` as a [`Shape`]: each existence a count of the rows meeting
-/// its expression, each operand read on them ([`operand`]), up to the
-/// anchor, above zero.
-fn scoped_shape(
-    scoped: &exists::Scoped<&PqlNode, String>,
-    entity_table: &str,
-    plan: &Plan,
-) -> Result<Shape, CoreError> {
-    use exists::Scoped;
-    Ok(match scoped {
-        Scoped::Leaf(node) => condition_shape(node, &|node| shape(node, entity_table, plan))?,
-        Scoped::Some(counted, met) => Shape::Condition {
-            target: Box::new(Shape::Aggregated(Windowed {
-                aggregation: Some(labels::Aggregation::Count),
-                pick: None,
-                table: counted.clone(),
-                path: planned(plan, counted, entity_table)?,
-                column: None,
-                filter: Some(Box::new(met_shape(met, counted, plan)?)),
-                start: None,
-                end: Offset::of(0, sdm_contract::pql::TimeUnit::Days),
-                exists: Vec::new(),
-            })),
-            test: Test::Compare(labels::RelOp::Gt, Some(labels::Constant::Int(0))),
-        },
-        Scoped::Not(inner) => Shape::Not(Box::new(scoped_shape(inner, entity_table, plan)?)),
-        Scoped::Both(op, left, right) => Shape::Both {
-            op: bool_op(*op),
-            left: Box::new(scoped_shape(left, entity_table, plan)?),
-            right: Box::new(scoped_shape(right, entity_table, plan)?),
-        },
+/// An aggregation's filter `node` over the rows of `home` as a [`Shape`],
+/// each operand a column of `home`'s rows ([`operand`]) or an aggregation
+/// of its own.
+fn filter_shape(node: &PqlNode, home: &str, plan: &Plan) -> Result<Shape, CoreError> {
+    condition_shape(node, &|node| match &node.kind {
+        NodeKind::Aggregation { .. } | NodeKind::Join { .. } => shape(node, home, plan),
+        _ => operand(node, home, plan),
     })
-}
-
-/// `met`, the expression some row of `counted` meets, as a filter of
-/// those rows.
-fn met_shape(
-    met: &exists::Formula<&PqlNode>,
-    counted: &str,
-    plan: &Plan,
-) -> Result<Shape, CoreError> {
-    use exists::Formula;
-    Ok(match met {
-        Formula::Leaf(node) => condition_shape(node, &|target| operand(target, counted, plan))?,
-        Formula::Not(inner) => Shape::Not(Box::new(met_shape(inner, counted, plan)?)),
-        Formula::Both(op, left, right) => Shape::Both {
-            op: bool_op(*op),
-            left: Box::new(met_shape(left, counted, plan)?),
-            right: Box::new(met_shape(right, counted, plan)?),
-        },
-    })
-}
-
-/// An aggregation's filter `node` over the rows of `home` as a [`Shape`]:
-/// each comparison of a table many of whose rows one row of `home`
-/// reaches read as whether some reached row meets it, the comparisons of
-/// one such table side by side in one `AND` met by one row together
-/// ([`exists::scope`], as the entity filter reads them); each such test
-/// a hidden column of `home`'s rows, recorded in `found`
-/// (`one-row-links.md`).
-fn filter_shape(
-    node: &PqlNode,
-    home: &str,
-    plan: &Plan,
-    found: &mut Vec<Exists>,
-) -> Result<Shape, CoreError> {
-    let key = |leaf: &&PqlNode| -> Option<usize> {
-        let NodeKind::Condition { target, .. } = &leaf.kind else {
-            return None;
-        };
-        let column = column_of(target)?;
-        if column.table == home {
-            return None;
-        }
-        plan.reference(home, &column.table)
-            .filter(|(_, r)| r.uses == Use::Exists)
-            .map(|(index, _)| index)
-    };
-    let scoped = exists::scope(&formula(node), &key);
-    filter_scoped(&scoped, home, plan, found)
-}
-
-fn filter_scoped(
-    scoped: &exists::Scoped<&PqlNode, usize>,
-    home: &str,
-    plan: &Plan,
-    found: &mut Vec<Exists>,
-) -> Result<Shape, CoreError> {
-    use exists::Scoped;
-    Ok(match scoped {
-        Scoped::Leaf(node) => condition_shape(node, &|node| match &node.kind {
-            NodeKind::Aggregation { .. } | NodeKind::Join { .. } => shape(node, home, plan),
-            _ => operand(node, home, plan),
-        })?,
-        Scoped::Some(reference, met) => {
-            let table = &plan
-                .references
-                .get(*reference)
-                .ok_or_else(|| internal("a filter's test names no reference"))?
-                .table;
-            let name = names::reference_column(*reference, &format!("some{}", found.len()));
-            found.push(Exists {
-                name: name.clone(),
-                reference: *reference,
-                met: met_shape(met, table, plan)?,
-            });
-            Shape::Condition {
-                target: Box::new(Shape::Column(name)),
-                test: Test::Compare(labels::RelOp::Eq, Some(labels::Constant::Bool(true))),
-            }
-        }
-        Scoped::Not(inner) => Shape::Not(Box::new(filter_scoped(inner, home, plan, found)?)),
-        Scoped::Both(op, left, right) => Shape::Both {
-            op: bool_op(*op),
-            left: Box::new(filter_scoped(left, home, plan, found)?),
-            right: Box::new(filter_scoped(right, home, plan, found)?),
-        },
-    })
-}
-
-fn bool_op(op: exists::Op) -> labels::BoolOp {
-    match op {
-        exists::Op::And => labels::BoolOp::And,
-        exists::Op::Or => labels::BoolOp::Or,
-    }
 }
 
 /// A condition, `NOT`, `AND` or `OR` as a [`Shape`], each condition's
@@ -4364,7 +4168,7 @@ pub(crate) async fn one(
     // Literal warnings belong to validate_query: a public call validates its query
     // before it materializes it (`PredictiveQuery._resolve`), so this run,
     // which reads the same literals, does not give it again.
-    let (Some(validated), Some(source_query), Some(mut plan)) =
+    let (Some(validated), Some(source_query), Some(plan)) =
         (validation.query, validation.text, validation.plan)
     else {
         return Err(unresolved(&query.text, &validation.diagnostics));
@@ -4462,7 +4266,7 @@ pub(crate) async fn one(
         }
         Err(err) => return Err(err),
     };
-    let mut asked = asked(&validated, &plan)?;
+    let asked = asked(&validated, &plan)?;
     let mut original_indices = indices.clone();
     let indices = if validation.composite_parts.is_empty() {
         indices
@@ -4551,9 +4355,9 @@ pub(crate) async fn one(
             sampler_metadata(&mut memo, &graph).await?;
         }
     }
-    // The path a column read on another table follows, where it reaches
-    // that table by more than one.
-    routes::choose(asker, frames.as_ref(), &graph, &mut asked, &mut plan).await?;
+    for warning in routes::read_as_now(&asked, &plan) {
+        asker.warn(warning);
+    }
     lookups::validate(asker, lookup_frames.as_ref(), &graph, &plan).await?;
     // A static target read along a reference is its table's column.
     let two_whole = match (&frames, &asked.target) {
@@ -6608,12 +6412,6 @@ pub(crate) struct Extension<'g> {
     tables: Vec<&'g Table>,
     /// The column read where the path ends.
     column: String,
-    /// For a "some row" test ([`Exists`]): the condition some row reached
-    /// meets, read into a boolean column named `name`.
-    met: Option<Shape>,
-    /// For a "some row" test: the table each step reaches, none for a
-    /// table of values, which no source holds.
-    reached: Vec<Option<&'g Table>>,
 }
 
 impl Extension<'_> {
@@ -6694,42 +6492,7 @@ fn extension<'g>(
         tables,
         path,
         column,
-        met: None,
-        reached: Vec::new(),
     }))
-}
-
-/// The read of `test`, a "some row" test of an aggregation's filter,
-/// along its reference's path.
-fn exists_extension<'g>(
-    graph: &'g Graph,
-    plan: &Plan,
-    test: &Exists,
-) -> Result<Extension<'g>, CoreError> {
-    let reference = plan
-        .references
-        .get(test.reference)
-        .ok_or_else(|| internal("a filter's test names no reference"))?;
-    let path = reference.path.clone();
-    let first = path
-        .steps
-        .first()
-        .ok_or_else(|| internal("a reference follows no link"))?;
-    let reached = path
-        .tables()
-        .into_iter()
-        .skip(1)
-        .map(|table| graph.table(table))
-        .collect();
-    Ok(Extension {
-        name: test.name.clone(),
-        start: link_column(first)?,
-        tables: Vec::new(),
-        path,
-        column: test.name.clone(),
-        met: Some(test.met.clone()),
-        reached,
-    })
 }
 
 /// The reads along references of `plan` that `columns`, the columns
@@ -6912,9 +6675,6 @@ fn fetches<'g>(
         if let Some(filter) = &windowed.filter {
             filter.entity_columns(&mut columns);
         }
-        for test in &windowed.exists {
-            columns.remove(&test.name);
-        }
         if nested::has_counts(windowed) {
             let table = graph
                 .table(&windowed.table)
@@ -6926,12 +6686,7 @@ fn fetches<'g>(
         // which the aggregated table's read holds. Each aggregation's in
         // its order, after those of the aggregations before it on the same
         // path.
-        let mut references = extensions(graph, plan, &mut columns)?;
-        for test in &windowed.exists {
-            let read = exists_extension(graph, plan, test)?;
-            columns.insert(read.start.clone());
-            references.push(read);
-        }
+        let references = extensions(graph, plan, &mut columns)?;
         match out.iter_mut().find(|f| f.key() == key) {
             Some(fetch) => {
                 fetch.start = earliest(fetch.start, windowed.start);
@@ -7674,16 +7429,6 @@ async fn extended(
     let mut fields: Vec<arrow_schema::FieldRef> = rows.schema().fields().iter().cloned().collect();
     let mut columns = rows.columns().to_vec();
     for read in reads {
-        if let Some(met) = &read.met {
-            let values = some_row(asker, times, read, met, named(&rows, &read.start)?).await?;
-            fields.push(Arc::new(arrow_schema::Field::new(
-                &read.name,
-                DataType::Boolean,
-                false,
-            )));
-            columns.push(values);
-            continue;
-        }
         let mut values = Arc::clone(named(&rows, &read.start)?);
         for (at, table) in read.tables.iter().enumerate() {
             let column = match read.path.steps.get(at + 1) {
@@ -7719,77 +7464,6 @@ async fn extended(
     }
     RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns)
         .map_err(|_| internal("rows with a column read along a path do not align"))
-}
-
-/// For each of the rows whose column `read.start` holds `start`, whether
-/// some row its reference's path reaches meets `met` (SQL `EXISTS`): one
-/// read for each step, by the keys held there, each (row, key) pair kept
-/// once; a table of values costs no read. Plain true or false: a row
-/// reaching no row, or none meeting `met`, is false. The rows reached are
-/// read as they are now (`one-row-links.md`).
-async fn some_row(
-    asker: &Asker,
-    times: &Times,
-    read: &Extension<'_>,
-    met: &Shape,
-    start: &ArrayRef,
-) -> Result<ArrayRef, CoreError> {
-    let rows = start.len();
-    let (mut keys, which) = distinct_keys(start)?;
-    let mut pairs: Vec<(usize, usize)> = which
-        .iter()
-        .enumerate()
-        .filter_map(|(row, key)| key.map(|key| (row, key)))
-        .collect();
-    let last = read.path.steps.len() - 1;
-    for (at, step) in read.path.steps.iter().enumerate() {
-        let by = (!step.up).then_some(&step.link);
-        if at < last && step.up && step.through_values {
-            // A table of values: the value held is its key.
-            continue;
-        }
-        let table = read.reached[at]
-            .ok_or_else(|| internal("a table of a reference is not in the graph"))?;
-        if at < last {
-            let column = link_column(&read.path.steps[at + 1])?;
-            let (batch, of) = step_batch(
-                asker,
-                times,
-                table,
-                by,
-                &keys,
-                std::slice::from_ref(&column),
-            )
-            .await?;
-            (keys, pairs) = paired_with_limit(
-                &pairs,
-                named(&batch, &column)?,
-                &of,
-                Some((&table.name, &column, route_key_limit(asker)?)),
-            )?;
-            continue;
-        }
-        let mut wanted = BTreeSet::new();
-        met.entity_columns(&mut wanted);
-        let wanted: Vec<String> = wanted.into_iter().collect();
-        let (batch, of) = step_batch(asker, times, table, by, &keys, &wanted).await?;
-        let truth = labels::truth(&row_condition(met, &batch)?)?;
-        let mut key_holds = vec![false; keys.len()];
-        for (row, key) in of.iter().enumerate() {
-            if let Some(key) = key
-                && truth.values[row]
-                && truth.mask[row]
-            {
-                key_holds[*key] = true;
-            }
-        }
-        let mut held = vec![false; rows];
-        for (row, key) in pairs.iter() {
-            held[*row] |= key_holds[*key];
-        }
-        return Ok(Arc::new(arrow_array::BooleanArray::from(held)));
-    }
-    Err(internal("a reference follows no link"))
 }
 
 /// The keys of the aggregated table's joining column that `fetch`'s route
@@ -7956,129 +7630,6 @@ async fn step_rows(
     let rows = times.read(asker, table, rows)?;
     let found = Arc::clone(named(&rows, column)?);
     Ok((found, batch.into_iter().map(Some).collect()))
-}
-
-/// The `columns` of each row of `table` the keys held reach, and, for
-/// each, the position of its key, as [`step_rows`] reads one column.
-async fn step_batch(
-    asker: &Asker,
-    times: &Times,
-    table: &Table,
-    by: Option<&GraphLink>,
-    keys: &ArrayRef,
-    columns: &[String],
-) -> Result<(RecordBatch, Vec<Option<usize>>), CoreError> {
-    let names: Vec<&str> = columns.iter().map(String::as_str).collect();
-    let (rows, batch) = match (&times.frames, by) {
-        // A step down from a table of values, which the frames do not
-        // hold: the child's rows whose link column holds a key.
-        (Some(frames), Some(edge)) if names::is_value_table(&edge.parent) => holding(
-            &frames.admitted(&table.name)?,
-            edge.column()?,
-            keys,
-            columns,
-        )?,
-        (Some(frames), Some(edge)) => frames.linked(edge, keys, columns)?,
-        (Some(frames), None) => frames.keyed(table, keys, columns)?,
-        (None, Some(edge)) => {
-            let rows = keyed_rows(asker, table, edge.column()?, &names, keys).await?;
-            let batch = batches(&rows, keys.len())?;
-            (rows, batch)
-        }
-        (None, None) => {
-            let rows = keyed_rows(asker, table, &graph_key(table)?, &names, keys).await?;
-            let batch = batches(&rows, keys.len())?;
-            (rows, batch)
-        }
-    };
-    let rows = times.read(asker, table, rows)?;
-    Ok((rows, batch.into_iter().map(Some).collect()))
-}
-
-/// The `columns` of the rows of `rows` whose `column` holds one of
-/// `keys`, each with its key's position; a null holds none.
-fn holding(
-    rows: &RecordBatch,
-    column: &str,
-    keys: &ArrayRef,
-    columns: &[String],
-) -> Result<(RecordBatch, Vec<usize>), CoreError> {
-    let held = named(rows, column)?;
-    let field = arrow_row::SortField::new(keys.data_type().clone());
-    let converter = arrow_row::RowConverter::new(vec![field])
-        .map_err(|_| internal("keys could not be compared"))?;
-    let held = arrow_cast::cast(held, keys.data_type())
-        .map_err(|_| internal("a link column could not be read as its keys"))?;
-    // Match the frame key index's numeric equality: either sign of zero
-    // names one value, and NaN payloads name one value. Keep nulls missing;
-    // these are join keys, not COUNT_DISTINCT inputs.
-    let canonical = |array: &ArrayRef| -> ArrayRef {
-        match array.data_type() {
-            DataType::Float64 => Arc::new(arrow_array::Float64Array::from_iter(
-                array.as_primitive::<Float64Type>().iter().map(|value| {
-                    value.map(|value| {
-                        if value.is_nan() {
-                            f64::NAN
-                        } else {
-                            value + 0.0
-                        }
-                    })
-                }),
-            )),
-            DataType::Float32 => Arc::new(arrow_array::Float32Array::from_iter(
-                array.as_primitive::<Float32Type>().iter().map(|value| {
-                    value.map(|value| {
-                        if value.is_nan() {
-                            f32::NAN
-                        } else {
-                            value + 0.0
-                        }
-                    })
-                }),
-            )),
-            _ => Arc::clone(array),
-        }
-    };
-    let wanted = converter
-        .convert_columns(&[canonical(keys)])
-        .map_err(|_| internal("keys could not be compared"))?;
-    let have = converter
-        .convert_columns(&[canonical(&held)])
-        .map_err(|_| internal("keys could not be compared"))?;
-    let mut at: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
-    for key in 0..keys.len() {
-        if keys.is_valid(key) {
-            at.entry(wanted.row(key).as_ref().to_vec()).or_insert(key);
-        }
-    }
-    let mut picked = Vec::new();
-    let mut batch = Vec::new();
-    for row in 0..held.len() {
-        if held.is_valid(row)
-            && let Some(&key) = at.get(have.row(row).as_ref())
-        {
-            picked.push(u32::try_from(row).map_err(|_| internal("too many rows"))?);
-            batch.push(key);
-        }
-    }
-    let indices = UInt32Array::from(picked);
-    let mut fields = Vec::with_capacity(columns.len());
-    let mut arrays = Vec::with_capacity(columns.len());
-    for name in columns {
-        let array = named(rows, name)?;
-        fields.push(arrow_schema::Field::new(
-            name,
-            array.data_type().clone(),
-            true,
-        ));
-        arrays.push(
-            arrow_select::take::take(array.as_ref(), &indices, None)
-                .map_err(|_| internal("rows could not be taken"))?,
-        );
-    }
-    let out = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), arrays)
-        .map_err(|_| internal("rows taken do not align"))?;
-    Ok((out, batch))
 }
 
 /// The pairs `pairs` reach through a step: each (entity, key) to each value
@@ -8926,38 +8477,6 @@ async fn walk_examples(
 mod tests {
 
     #[test]
-    fn dated_value_hops_match_both_signs_of_floating_zero() {
-        for values in [
-            Arc::new(arrow_array::Float64Array::from(vec![
-                Some(-0.0),
-                Some(0.0),
-                Some(1.0),
-                Some(f64::NAN),
-                Some(f64::from_bits(f64::NAN.to_bits() + 1)),
-                None,
-                Some(1.0 + f64::EPSILON),
-            ])) as ArrayRef,
-            Arc::new(arrow_array::Float32Array::from(vec![
-                Some(-0.0),
-                Some(0.0),
-                Some(1.0),
-                Some(f32::NAN),
-                Some(f32::from_bits(f32::NAN.to_bits() + 1)),
-                None,
-                Some(1.0 + f32::EPSILON),
-            ])) as ArrayRef,
-        ] {
-            let rows = RecordBatch::try_from_iter([("value", values.clone())]).unwrap();
-            for (key, expected) in [(0, 2), (1, 2), (2, 1), (3, 2), (5, 0), (6, 1)] {
-                let keys = values.slice(key, 1);
-                let (held, batches) = holding(&rows, "value", &keys, &["value".into()]).unwrap();
-                assert_eq!(held.num_rows(), expected);
-                assert_eq!(batches, vec![0; expected]);
-            }
-        }
-    }
-
-    #[test]
     fn label_chunks_bound_shared_memberships_before_building_groups() {
         use arrow_array::{Float64Array, Int64Array, StringArray, TimestampNanosecondArray};
         use sdm_contract::facts::{MemoryFact, MemoryReading};
@@ -9161,7 +8680,6 @@ mod tests {
                 filter: None,
                 start: None,
                 end: Offset::of(0, TimeUnit::Days),
-                exists: vec![],
             };
             let answer = aggregate(&window, &fetched, &[2], 1, "anchor_time").unwrap();
             assert_eq!(answer.values, vec![4.0]);
@@ -9338,7 +8856,6 @@ mod tests {
                 filter: None,
                 start: Some(Offset::of(0, TimeUnit::Days)),
                 end: Offset::of(30, TimeUnit::Days),
-                exists: Vec::new(),
             })),
             test: Test::Compare(op, Some(labels::Constant::Int(0))),
         }

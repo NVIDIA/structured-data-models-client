@@ -2,22 +2,17 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Joins: the route each aggregation across tables follows, inserted into
-//! the tree as `Join` nodes (`validator/join_validator.py`), and each
-//! column of another table a query reads, checked to be reached by a
-//! route the caller chooses (`data-model-design.md`, 2.5).
-
-use std::collections::BTreeSet;
+//! Joins: the route each aggregation across tables follows, and each column
+//! of another table a query reads, inserted into the tree as `Join` nodes
+//! (`validator/join_validator.py`).
 
 use crate::ast::{self, HopKey, JoinHop, Kind, Location, NodeRef, PathItem};
 use crate::codes;
-use crate::exists::{self, Formula, Scoped};
 use crate::names;
 use crate::query::ParsedQuery;
-use crate::response::{Counted, Span, ValidationError, ValidationResponse};
-use crate::routes::{Reached, Routes};
-use crate::schema::{ColumnKey, SchemaDefinition};
-use crate::types::BoolOp;
+use crate::response::{Span, ValidationError, ValidationResponse};
+use crate::routes::Routes;
+use crate::schema::{ColumnKey, Link, SchemaDefinition};
 
 /// A join could not be built: the merge of two windows overflowed, which
 /// Python raises rather than reports.
@@ -31,17 +26,6 @@ pub struct JoinValidator<'a> {
     /// The column `FOR EACH` names, where the entity is a table of its
     /// values: a route for each value leaves that column's table by its key.
     value_entity: Option<ColumnKey>,
-    /// The entity filter, as the query writes it, and what its refusal of
-    /// a column many rows hold offers instead: the filter moved into the
-    /// target's aggregation, where that means the same; and whether a
-    /// count of the rows meeting it, before the anchor, can stand for it.
-    entity_filter: Option<String>,
-    target_filter_example: Option<String>,
-    entity_filter_tables: BTreeSet<String>,
-    entity_filter_is_row_level: bool,
-    allow_temporal_entity_filter: bool,
-    /// The target, where it is a condition, as the query writes it.
-    target_condition: Option<String>,
 }
 
 /// Where a column of another table is read, one value for each row: on
@@ -78,48 +62,18 @@ impl<'a> JoinValidator<'a> {
             schema,
             routes,
             value_entity,
-            entity_filter: None,
-            target_filter_example: None,
-            entity_filter_tables: BTreeSet::new(),
-            entity_filter_is_row_level: false,
-            allow_temporal_entity_filter: false,
-            target_condition: None,
         }
     }
 
-    /// Puts a `Join` wherever an aggregation reaches across a foreign key,
-    /// and reports the references no route resolves.
+    /// Puts a `Join` wherever an aggregation, or a column of another table,
+    /// is read across links, and reports what no route resolves.
     pub fn infer_and_validate_joins(
         &mut self,
         query: &mut ParsedQuery,
     ) -> Result<ValidationResponse, JoinFailure> {
         let entity_table = query.entity_table();
-        let entity_condition = match &query.entity_ast.borrow().kind {
-            Kind::Filter { condition, .. } => Some(condition.clone()),
-            _ => None,
-        };
-        self.entity_filter = entity_condition.as_ref().map(ast::to_string);
-        self.entity_filter_tables = entity_condition
-            .as_ref()
-            .map(|c| {
-                ast::all_query_columns(c)
-                    .into_iter()
-                    .map(|c| c.table_name)
-                    .collect()
-            })
-            .unwrap_or_default();
-        self.entity_filter_is_row_level = entity_condition
-            .as_ref()
-            .is_some_and(|c| !contains_aggregation(c));
-        self.allow_temporal_entity_filter = query.target_timeframe().is_some();
-        self.target_filter_example = self.get_target_filter_example(query);
-        self.target_condition = matches!(query.target_ast.borrow().kind, Kind::Condition { .. })
-            .then(|| ast::to_string(&query.target_ast));
-        let (entity_ast, mut entity_response) =
+        let (entity_ast, entity_response) =
             self.infer_joins(&query.entity_ast, &entity_table, Context::EntityFilter)?;
-        if let Kind::Filter { condition, .. } = &entity_ast.borrow().kind {
-            entity_response = entity_response.merge(self.counted(condition, &entity_table));
-        }
         query.entity_ast = entity_ast;
         let (target_ast, target_response) =
             self.infer_joins(&query.target_ast, &entity_table, Context::Target)?;
@@ -134,269 +88,374 @@ impl<'a> JoinValidator<'a> {
         Ok(response)
     }
 
-    /// The entity filter moved into the target's aggregation, when that
-    /// means the same.
-    fn get_target_filter_example(&self, query: &ParsedQuery) -> Option<String> {
-        let condition = match &query.entity_ast.borrow().kind {
-            Kind::Filter { condition, .. } => condition.clone(),
-            _ => return None,
+    /// `column`, read on the rows of `home`, joined by the hops of its written
+    /// path, else by the one link reaching its table; bare where it is home's.
+    fn column_join(
+        &self,
+        column: &NodeRef,
+        home: &str,
+        context: Context,
+        condition: Option<&NodeRef>,
+    ) -> Joined {
+        let (name, path) = match &column.borrow().kind {
+            Kind::Column { name, path, .. } => (name.clone(), path.clone()),
+            _ => return Ok((column.clone(), ValidationResponse::default())),
         };
-        let target_column = match &query.target_ast.borrow().kind {
-            Kind::Aggregation { target, .. } => ast::column_name(target)?,
-            _ => return None,
-        };
-        if contains_aggregation(&condition) {
-            return None;
+        if path.is_empty() && name.table_name == home {
+            return Ok((column.clone(), ValidationResponse::default()));
         }
-        let tables: BTreeSet<String> = ast::all_query_columns(&condition)
-            .into_iter()
-            .map(|c| c.table_name)
-            .collect();
-        if tables != BTreeSet::from([target_column.table_name.clone()]) {
-            return None;
-        }
-        // The column as the query's text writes it, quoted where it must be.
-        let target_column = crate::names::fqn(&target_column);
-        let filtered = format!("{target_column} WHERE {}", ast::to_string(&condition));
-        Some(ast::to_string(&query.target_ast).replacen(&target_column, &filtered, 1))
-    }
-
-    /// Where `target`, the column a condition of the entity filter on the
-    /// entity's rows of `home` tests, is of a table that holds many rows
-    /// for each entity, and the target has a window: the table whose rows
-    /// the condition is counted on (owner decision D5, 3 Dec), that one
-    /// where it has a time column, else the table the route to it turns at
-    /// going down and then up ([`Routes::turn`]), where that one has, each
-    /// reading the column up its links. None otherwise, where the column is
-    /// one value or is refused.
-    fn counted_on(&self, target: &NodeRef, home: &str) -> Option<String> {
-        let table = ast::column_name(target)?.table_name;
-        if table == home
-            || !self.allow_temporal_entity_filter
-            || self.routes.reference(home, &table) != Reached::Exists
-        {
-            return None;
-        }
-        let timed = |name: &str| {
-            self.schema
-                .table(name)
-                .is_some_and(|t| t.time_col.is_some())
-        };
-        if timed(&table) {
-            Some(table)
+        let hops = if path.is_empty() {
+            self.column_key(column, &name, home, context, condition)
         } else {
-            self.routes.turn(home, &table).filter(|turn| timed(turn))
-        }
-    }
-
-    /// The counts `condition`, the entity filter on the rows of `home`,
-    /// is read as: one for each comparison of a table many of whose rows
-    /// an entity reaches, the comparisons of one table side by side in one
-    /// `AND` held by some one of its rows together ([`exists::scope`]),
-    /// each as [`Counted`]. Refused where it repeats such a table in any
-    /// other way ([`exists::repeated`]).
-    fn counted(&self, condition: &NodeRef, home: &str) -> ValidationResponse {
-        let key = |leaf: &NodeRef| match &leaf.borrow().kind {
-            Kind::Condition { target, .. } => self.counted_on(target, home),
-            _ => None,
+            self.column_path(column, &name, &path, home, context, condition)
         };
-        let formula = formula(condition);
-        if let Some((outer, inner)) = ambiguous_chain(&formula, &key, self.routes, home) {
-            return ValidationResponse::error(ValidationError::new(
-                "Ambiguous related-row filter",
-                format!(
-                    "{}: Conditions on '{outer}' and '{inner}' do not specify whether they must match within the same '{outer}' row. Use nested COUNT for the same-row condition, or separate explicit COUNT expressions for independent matches.",
-                    loc_start(condition)
-                ),
-                codes::JOIN_EVENT_COLUMN_IN_ENTITY_FILTER,
-                span(condition),
-            ));
-        }
-        if let Some(table) = exists::repeated(&formula, &key).into_iter().next() {
-            return repeated_table(condition, &formula, &table, home, &|leaf| {
-                key(leaf).as_ref() == Some(&table)
-            });
-        }
-        let mut found = Vec::new();
-        each_existence(
-            &exists::scope(&formula, &key),
-            false,
-            &mut |table, met, negated| {
-                let written = written(met);
-                let counted = counted_text(table, &written);
-                found.push(Counted {
-                    counted: if negated {
-                        format!("NOT ({counted})")
-                    } else {
-                        counted
-                    },
-                    condition: if negated {
-                        format!("NOT ({written})")
-                    } else {
-                        written
-                    },
-                    table: table.to_owned(),
-                    home: home.to_owned(),
-                });
-            },
-        );
-        ValidationResponse {
-            counted: found,
-            ..ValidationResponse::default()
+        match hops {
+            Ok(hops) => {
+                let joined = ast::join(column.clone(), hops)
+                    .map_err(|e| JoinFailure(e.message().to_string()))?;
+                Ok((joined, ValidationResponse::default()))
+            }
+            Err(refused) => Ok((column.clone(), refused)),
         }
     }
 
-    /// The refusal of `node`, a column of `table`, which holds many rows
-    /// for each row of `home`, in the entity filter: no one value to
-    /// compare for each entity, as before. It offers the
-    /// filter moved into the target's aggregation, where that means the
-    /// same, and a count of the rows meeting it before the anchor.
-    fn event_column(&self, node: &NodeRef, table: &str, home: &str) -> ValidationResponse {
-        let node_fqn = ast::fqn(node);
-        let condition = self
-            .entity_filter
-            .clone()
-            .unwrap_or_else(|| ast::to_string(node));
-        let mut fixes = Vec::new();
-        if let Some(example) = &self.target_filter_example {
-            fixes.push(format!(
-                "To filter events used by the prediction target, use '{example}'."
-            ));
+    /// The one hop from `home` that reaches `name`'s table in one row;
+    /// refused where there are several, or none.
+    fn column_key(
+        &self,
+        column: &NodeRef,
+        name: &ColumnKey,
+        home: &str,
+        context: Context,
+        condition: Option<&NodeRef>,
+    ) -> Result<Vec<JoinHop>, ValidationResponse> {
+        let hops = self.direct(home, &name.table_name);
+        match hops.len() {
+            1 => Ok(hops),
+            0 => Err(self.no_column_key(column, name, home, context, condition)),
+            _ => Err(self.several_column_keys(column, name, home, &hops)),
         }
-        if self.allow_temporal_entity_filter
-            && self.entity_filter.is_some()
-            && self.entity_filter_is_row_level
-            && self.entity_filter_tables == BTreeSet::from([table.to_string()])
-            && self
-                .schema
-                .table(table)
-                .is_some_and(|t| t.time_col.is_some())
-        {
-            fixes.push(format!(
-                "To select entities that have matching events, use \
-                 'COUNT({table}.* WHERE {condition}, -INF, 0) > 0'."
-            ));
-        }
+    }
+
+    /// The hops from `home` to `table`'s key that reach one row, sorted by
+    /// foreign key: `home`'s keys to it, and a one-to-one key pointing back.
+    fn direct(&self, home: &str, table: &str) -> Vec<JoinHop> {
+        let key = self.key_of(table);
+        let mut links: Vec<&Link> = self
+            .schema
+            .links
+            .iter()
+            .filter(|l| {
+                (l.from.table_name == home && l.to == key)
+                    || (l.from == key && l.to.table_name == home)
+            })
+            .collect();
+        links.sort_by_cached_key(|l| l.from.to_string());
+        links
+            .into_iter()
+            .map(|l| {
+                let (start, end) = if l.from.table_name == home {
+                    (&l.from, &l.to)
+                } else {
+                    (&l.to, &l.from)
+                };
+                JoinHop {
+                    start: hop_key(start),
+                    end: hop_key(end),
+                }
+            })
+            .collect()
+    }
+
+    /// The refusal of `column`, whose table `home` reaches in one row by
+    /// several links: each is listed as a path to write.
+    fn several_column_keys(
+        &self,
+        column: &NodeRef,
+        name: &ColumnKey,
+        home: &str,
+        hops: &[JoinHop],
+    ) -> ValidationResponse {
+        let read = names::fqn(name);
+        let written: Vec<String> = hops
+            .iter()
+            .filter_map(|hop| self.column_items(std::slice::from_ref(hop)))
+            .map(|items| format!("'{}'", path_text(&items, &read)))
+            .collect();
         let mut message = format!(
-            "{}: The entity filter condition '{condition}' references event column \
-             '{node_fqn}' directly. Table '{table}' can contain multiple rows for each \
-             '{home}', so there is no single value to compare for each entity. Move this \
-             condition inside an aggregation.",
-            loc_start(node)
+            "{}: Encountered an error when processing '{}'. Table {home} reaches table {} by \
+             {} links, so the query must write the one it follows.",
+            loc_start(column),
+            ast::to_string(column),
+            name.table_name,
+            hops.len()
         );
-        if !fixes.is_empty() {
-            message.push(' ');
-            message.push_str(&fixes.join(" "));
+        if !written.is_empty() {
+            message.push_str(&format!(
+                " Write one of these in place of '{read}': {}.",
+                written.join(", ")
+            ));
         }
         ValidationResponse::error(ValidationError::new(
-            "Invalid entity filter",
+            "Ambiguous link between tables",
             message,
-            codes::JOIN_EVENT_COLUMN_IN_ENTITY_FILTER,
-            None,
+            codes::JOIN_AMBIGUOUS_FOREIGN_KEY,
+            span(column),
         ))
     }
 
-    /// A column `node` of `table` read on the rows of `home`, by the path
-    /// the caller chooses (`data-model-design.md`, 2.5): one value where
-    /// every step goes up. Refused where no path within the links a query
-    /// follows reaches it; and, as before, where one row may reach many.
-    fn reference(
+    /// No one-row link from `home` reaches `column`'s table: list the routes
+    /// the query can write, else refuse as many rows or as no route.
+    fn no_column_key(
         &self,
-        node: &NodeRef,
+        column: &NodeRef,
+        name: &ColumnKey,
         home: &str,
-        table: &str,
         context: Context,
+        condition: Option<&NodeRef>,
     ) -> ValidationResponse {
-        match (self.routes.reference(home, table), context) {
-            (Reached::Read, _) => ValidationResponse::default(),
-            (Reached::Exists, Context::EntityFilter) => self.event_column(node, table, home),
-            (Reached::Exists, Context::Target | Context::Assuming)
-                if crate::names::is_value_table(home)
-                    && let Some(turn) = self.routes.turn(home, table) =>
-            {
-                self.value_target(node, home, table, &turn)
-            }
-            // A filter of an aggregation's rows holds where some reached
-            // row meets it (SQL `EXISTS`, owner decision B2;
-            // `one-row-links.md`).
-            (Reached::Exists, Context::Aggregation) => ValidationResponse::default(),
-            (Reached::Exists, Context::Target | Context::Assuming) => {
-                let column = ast::column_name(node)
-                    .map(|c| c.col_name)
-                    .unwrap_or_default();
-                let node_fqn = ast::fqn(node);
-                ValidationResponse::error(ValidationError::new(
-                    format!("Couldn't pick a unique {node_fqn} for each {home}"),
-                    format!(
-                        "{}: Encountered an error, we have found multiple '{column}' values in \
-                         the '{table}' table for a single '{home}'. To fix this, you have two \
-                         options:\n1. Aggregate the values: If your '{table}' table has a \
-                         'created at' column, use an aggregation function to reduce them to one \
-                         value. For example: PREDICT LAST({node_fqn}, 0, 30, days).\n2. Rewrite \
-                         your query: If you are writing a static node prediction predictive \
-                         query, make sure that you either use the same table to define your \
-                         target and entity, or you have a foreign key from the entity pointing \
-                         to the target table, not the other way around.",
-                        loc_start(node)
-                    ),
-                    codes::JOIN_AMBIGUOUS_TARGET_VALUE,
-                    span(node),
-                ))
-            }
-            (Reached::Missing, _) => {
-                let most = self.routes.most_links();
-                let through = self.routes.up_path(home, table);
-                let mut explanation = format!(
-                    "Table {home} reaches table {table} by no route of foreign keys within \
-                     {most} links."
+        let table = &name.table_name;
+        let read = names::fqn(name);
+        let routes = self.routes.candidates(home, table);
+        let written: Vec<String> = routes
+            .iter()
+            .filter_map(|hops| self.column_items(hops))
+            .map(|items| format!("'{}'", path_text(&items, &read)))
+            .collect();
+        if !written.is_empty() {
+            return missing(
+                column,
+                &format!(
+                    "No foreign key of table {home} points at table {table}'s key, so the query \
+                     must write the path it follows. Write one of these in place of '{read}': {}.",
+                    written.join(", ")
+                ),
+            );
+        }
+        let many = routes
+            .iter()
+            .flatten()
+            .any(|hop| hop_columns(hop).is_some_and(|(start, end)| !self.one_row(&start, &end)));
+        if many {
+            return self.many_rows(column, name, home, context, condition);
+        }
+        missing(
+            column,
+            &format!(
+                "No foreign key of table {home} points at table {table}'s key, and no path from \
+                 it to table {table} within {} links can be written.",
+                self.routes.most_links()
+            ),
+        )
+    }
+
+    /// The refusal of `column`, of a table one row of `home` reaches many
+    /// rows of, in the words of the context it is read in.
+    fn many_rows(
+        &self,
+        column: &NodeRef,
+        name: &ColumnKey,
+        home: &str,
+        context: Context,
+        condition: Option<&NodeRef>,
+    ) -> ValidationResponse {
+        let table = &name.table_name;
+        let fqn = ast::fqn(column);
+        let rewrite = self.rewrite(name, &[], home, context, condition);
+        match context {
+            Context::EntityFilter => {
+                let text = condition.map_or_else(|| ast::to_string(column), ast::to_string);
+                let mut message = format!(
+                    "{}: The entity filter condition '{text}' references event column '{fqn}' \
+                     directly. Table '{table}' can contain multiple rows for each '{home}', so \
+                     there is no single value to compare for each entity. Move this condition \
+                     inside an aggregation.",
+                    loc_start(column)
                 );
-                if !through.is_empty() {
-                    explanation.push_str(&format!(
-                        " It reaches it only through {}. Carry {table}'s key on {home} as \
-                         well, or a column of {} instead.",
-                        through.join(" -> "),
-                        through[1]
+                if let Some(rewrite) = rewrite {
+                    message.push_str(&format!(
+                        " To select entities that have matching events, use '{rewrite}'."
                     ));
                 }
-                missing(node, &explanation)
+                ValidationResponse::error(ValidationError::new(
+                    "Invalid entity filter",
+                    message,
+                    codes::JOIN_EVENT_COLUMN_IN_ENTITY_FILTER,
+                    span(column),
+                ))
             }
+            Context::Target | Context::Assuming => {
+                let fix = match rewrite {
+                    Some(rewrite) => format!(
+                        "To fix this, you have two options:\n1. Aggregate the values: If your \
+                         '{table}' table has a 'created at' column, use an aggregation function \
+                         to reduce them to one value. For example: {rewrite}.\n2. Rewrite your \
+                         query: "
+                    ),
+                    None => "To fix this, rewrite your query: ".to_string(),
+                };
+                ValidationResponse::error(ValidationError::new(
+                    format!("Couldn't pick a unique {fqn} for each {home}"),
+                    format!(
+                        "{}: Encountered an error, we have found multiple '{}' values in the \
+                         '{table}' table for a single '{home}'. {fix}If you are writing a static \
+                         node prediction predictive query, make sure that you either use the same \
+                         table to define your target and entity, or you have a foreign key from \
+                         the entity pointing to the target table, not the other way around.",
+                        loc_start(column),
+                        name.col_name
+                    ),
+                    codes::JOIN_AMBIGUOUS_TARGET_VALUE,
+                    span(column),
+                ))
+            }
+            Context::Aggregation => missing(
+                column,
+                &format!(
+                    "Table {table} holds many rows for one row of table {home}, so '{fqn}' has no \
+                     single value there."
+                ),
+            ),
         }
     }
 
-    /// The refusal of `node`, a column of `table` as the target of a
-    /// query over the values of a column (`home`), each of which reaches
-    /// many rows of `table` through the rows of `turn`: no one value to
-    /// predict for each. It names the count of those rows to write instead.
-    fn value_target(
+    /// The hops of `column`'s written `path` from `home`: its first item starts
+    /// hop 1, and each hop must reach one row.
+    fn column_path(
         &self,
-        node: &NodeRef,
+        column: &NodeRef,
+        name: &ColumnKey,
+        path: &[PathItem],
         home: &str,
-        table: &str,
-        turn: &str,
-    ) -> ValidationResponse {
-        let node_fqn = ast::fqn(node);
-        let column = ast::column_name(node)
-            .map(|c| c.col_name)
-            .unwrap_or_default();
-        let turn = crate::names::quote_name(turn);
-        let example = match &self.target_condition {
-            Some(condition) => {
-                format!("PREDICT COUNT({turn}.* WHERE {condition}, 0, 30, days) > 0")
+        context: Context,
+        condition: Option<&NodeRef>,
+    ) -> Result<Vec<JoinHop>, ValidationResponse> {
+        let first = &path[0];
+        if first.column.table_name != home {
+            return Err(invalid_path(
+                first.location,
+                codes::JOIN_PATH_DISCONNECTED,
+                format!(
+                    "{} is not on table {home}, where the column is read.",
+                    first.column
+                ),
+            ));
+        }
+        if path.len() == 1 {
+            return Err(incomplete(first));
+        }
+        let hops = self.written(Some(column), first, &path[1..], &name.table_name)?;
+        for (hop, location) in &hops {
+            let Some((start, end)) = hop_columns(hop) else {
+                continue;
+            };
+            if self.one_row(&start, &end) {
+                continue;
             }
-            None => format!("PREDICT COUNT({turn}.* WHERE {node_fqn} = <value>, 0, 30, days) > 0"),
+            let mut message = format!(
+                "The hop from {start} to {end} reaches many rows of table {} for one row of \
+                 table {}.",
+                end.table_name, start.table_name
+            );
+            match self.rewrite(name, path, home, context, condition) {
+                Some(rewrite) if context == Context::EntityFilter => message.push_str(&format!(
+                    " Write the condition as a count over those rows instead, for example \
+                     '{rewrite}'."
+                )),
+                Some(rewrite) => message.push_str(&format!(
+                    " Aggregate the values instead, for example '{rewrite}'."
+                )),
+                None => {}
+            }
+            return Err(invalid_path(*location, codes::JOIN_PATH_MANY_ROWS, message));
+        }
+        Ok(hops.into_iter().map(|(hop, _)| hop).collect())
+    }
+
+    /// What runs in place of `name`, many rows away from `home`: a count of
+    /// the rows meeting `condition` in the entity filter, else their last value.
+    fn rewrite(
+        &self,
+        name: &ColumnKey,
+        path: &[PathItem],
+        home: &str,
+        context: Context,
+        condition: Option<&NodeRef>,
+    ) -> Option<String> {
+        let table = &name.table_name;
+        // An aggregation leaves `home` by its key, written or not.
+        let route: String = match path.split_first() {
+            None if self.counts(home, table) => String::new(),
+            Some((first, rest)) if first.column == self.key_of(home) && self.timed(table) => rest
+                .iter()
+                .map(|item| format!("{} -> ", names::fqn(&item.column)))
+                .collect(),
+            _ => return None,
         };
-        ValidationResponse::error(ValidationError::new(
-            format!("Couldn't pick a unique {node_fqn} for each {home}"),
-            format!(
-                "{}: Encountered an error, we have found multiple '{column}' values in the \
-                 '{table}' table for a single '{home}': each reaches many rows of '{table}' \
-                 through its rows of {turn}. Predict over those rows instead, for example: \
-                 {example}.",
-                loc_start(node)
-            ),
-            codes::JOIN_AMBIGUOUS_TARGET_VALUE,
-            span(node),
-        ))
+        match (context, condition) {
+            (Context::EntityFilter, Some(condition)) => Some(format!(
+                "COUNT({route}{}.* WHERE {}, -INF, 0) > 0",
+                names::quote_name(table),
+                without_path(condition, path)
+            )),
+            (Context::Target | Context::Assuming, _) => Some(format!(
+                "PREDICT LAST({route}{}, 0, 30, days)",
+                names::fqn(name)
+            )),
+            _ => None,
+        }
+    }
+
+    /// Whether an aggregation of `table` for the rows of `home`, with no path,
+    /// runs: `table` has a time column, and one key reaches it.
+    fn counts(&self, home: &str, table: &str) -> bool {
+        if !self.timed(table) {
+            return false;
+        }
+        let home = match &self.value_entity {
+            // A table of values reaches its column's table with no key.
+            Some(entity) if self.schema.is_value_table(home) => {
+                if table == entity.table_name {
+                    return true;
+                }
+                entity.table_name.as_str()
+            }
+            _ => home,
+        };
+        self.keys_to(&self.key_of(home), table).len() == 1
+    }
+
+    /// Whether `table` has a time column.
+    fn timed(&self, table: &str) -> bool {
+        self.schema
+            .table(table)
+            .is_some_and(|t| t.time_col.is_some())
+    }
+
+    /// Whether the hop from `start` to `end` reaches at most one row: from a
+    /// foreign key to its key, or down to a one-to-one table's key.
+    fn one_row(&self, start: &ColumnKey, end: &ColumnKey) -> bool {
+        self.schema.links.iter().any(|l| {
+            (l.from == *start && l.to == *end)
+                || (l.from == *end && l.to == *start && self.key_of(&end.table_name) == *end)
+        })
+    }
+
+    /// `hops` as a column's path: each start not just reached, and each end;
+    /// none where a hop reaches many rows or a side can't be written.
+    fn column_items(&self, hops: &[JoinHop]) -> Option<Vec<ColumnKey>> {
+        let mut items: Vec<ColumnKey> = Vec::new();
+        for hop in hops {
+            let (start, end) = (self.one_column(&hop.start)?, self.one_column(&hop.end)?);
+            if !self.one_row(&start, &end) {
+                return None;
+            }
+            if items.last() != Some(&start) {
+                items.push(start);
+            }
+            items.push(end);
+        }
+        (!items.is_empty()).then_some(items)
     }
 
     /// The hops `node`, aggregating `table` for `source_table`'s rows, follows:
@@ -430,7 +489,12 @@ impl<'a> JoinValidator<'a> {
         if path.is_empty() {
             hops.push(self.one_key(node, &key, table)?);
         } else {
-            hops.extend(self.written(node, &key, &path, table)?);
+            let key = PathItem {
+                column: key,
+                location: None,
+            };
+            let written = self.written(aggregated_column(node).as_ref(), &key, &path, table)?;
+            hops.extend(written.into_iter().map(|(hop, _)| hop));
         }
         Ok(hops)
     }
@@ -441,6 +505,16 @@ impl<'a> JoinValidator<'a> {
         ColumnKey::new(table, &key.unwrap_or_default())
     }
 
+    /// The foreign keys of `table` that point at `key`.
+    fn keys_to(&self, key: &ColumnKey, table: &str) -> Vec<&ColumnKey> {
+        self.schema
+            .links
+            .iter()
+            .filter(|l| l.to == *key && l.from.table_name == table)
+            .map(|l| &l.from)
+            .collect()
+    }
+
     /// The hop from `key` to the one foreign key of `table` that points at
     /// it; refused where there are several, or none.
     fn one_key(
@@ -449,14 +523,7 @@ impl<'a> JoinValidator<'a> {
         key: &ColumnKey,
         table: &str,
     ) -> Result<JoinHop, ValidationResponse> {
-        let keys: Vec<&ColumnKey> = self
-            .schema
-            .links
-            .iter()
-            .filter(|l| l.to == *key && l.from.table_name == table)
-            .map(|l| &l.from)
-            .collect();
-        match keys.as_slice() {
+        match self.keys_to(key, table).as_slice() {
             [one] => Ok(JoinHop {
                 start: hop_key(key),
                 end: hop_key(one),
@@ -572,37 +639,33 @@ impl<'a> JoinValidator<'a> {
     /// an item on the table just reached starts a hop, the next item ends it.
     fn written(
         &self,
-        node: &NodeRef,
-        key: &ColumnKey,
+        last: Option<&NodeRef>,
+        key: &PathItem,
         path: &[PathItem],
         table: &str,
-    ) -> Result<Vec<JoinHop>, ValidationResponse> {
+    ) -> Result<Vec<(JoinHop, Option<Location>)>, ValidationResponse> {
         let mut hops = Vec::new();
-        let mut at = key.clone();
+        let mut at = key.column.clone();
         let mut items = path.iter();
         while let Some(item) = items.next() {
             let start =
                 (!hops.is_empty() && item.column.table_name == at.table_name).then_some(item);
             let end = match start {
-                Some(start) => items.next().ok_or_else(|| {
-                    invalid_path(
-                        start.location,
-                        codes::JOIN_PATH_INCOMPLETE,
-                        format!(
-                            "The hop starting at {} has no end. Write the column it links to \
-                             after it.",
-                            start.column
-                        ),
-                    )
-                })?,
+                Some(start) => items.next().ok_or_else(|| incomplete(start))?,
                 None => item,
             };
             let from = start.map_or_else(|| at.clone(), |s| s.column.clone());
+            // A start is written where it begins a hop, or as a column's first item.
+            let written_start = match start {
+                Some(start) => start.location,
+                None if hops.is_empty() => key.location,
+                None => None,
+            };
+            let location = match (written_start, end.location) {
+                (Some(s), Some(e)) => Some(Location::merge(s, e)),
+                (s, e) => e.or(s),
+            };
             if !self.is_link(&from, &end.column) {
-                let location = match (start.and_then(|s| s.location), end.location) {
-                    (Some(s), Some(e)) => Some(Location::merge(s, e)),
-                    (s, e) => e.or(s),
-                };
                 return Err(invalid_path(
                     location,
                     codes::JOIN_PATH_NOT_A_LINK,
@@ -613,20 +676,20 @@ impl<'a> JoinValidator<'a> {
                     ),
                 ));
             }
-            hops.push(JoinHop {
+            let hop = JoinHop {
                 start: hop_key(&from),
                 end: hop_key(&end.column),
-            });
+            };
+            hops.push((hop, location));
             at.clone_from(&end.column);
         }
         if table != at.table_name {
-            let column = aggregated_column(node);
             return Err(invalid_path(
-                column.as_ref().map(ast::get_location),
+                last.map(ast::get_location),
                 codes::JOIN_PATH_DISCONNECTED,
                 format!(
                     "{} is not on table {}, where the last hop ends.",
-                    column.as_ref().map(ast::fqn).unwrap_or_default(),
+                    last.map(ast::fqn).unwrap_or_default(),
                     at.table_name
                 ),
             ));
@@ -643,9 +706,8 @@ impl<'a> JoinValidator<'a> {
     }
 
     /// `_infer_joins`: makes `node` reachable from `source_table`, the
-    /// table whose rows it is read on: an aggregation by the `Join` of its
-    /// route; a column of another table by a route the caller chooses,
-    /// read as `context` allows ([`Self::reference`]).
+    /// table whose rows it is read on: an aggregation or a column of another
+    /// table by the `Join` of its route, refused as `context` words it.
     fn infer_joins(&self, node: &NodeRef, source_table: &str, context: Context) -> Joined {
         enum Shape {
             Column,
@@ -663,15 +725,7 @@ impl<'a> JoinValidator<'a> {
         };
         let mut response = ValidationResponse::default();
         match shape {
-            Shape::Column => {
-                let col_table = ast::column_name(node)
-                    .map(|c| c.table_name)
-                    .unwrap_or_default();
-                if source_table != col_table {
-                    let response = self.reference(node, source_table, &col_table, context);
-                    return Ok((node.clone(), response));
-                }
-            }
+            Shape::Column => return self.column_join(node, source_table, context, None),
             Shape::Aggregation(target) => {
                 let target_table = ast::get_target_column_name(node)
                     .map(|c| c.table_name)
@@ -710,15 +764,11 @@ impl<'a> JoinValidator<'a> {
                 return Ok((joined, response));
             }
             Shape::Condition(target) => {
-                // Read as a count, each with the comparisons of its rows
-                // beside it ([`Self::counted`]).
-                if context == Context::EntityFilter
-                    && self.counted_on(&target, source_table).is_some()
-                {
-                    return Ok((node.clone(), response));
-                }
-                let (new_target, target_response) =
-                    self.infer_joins(&target, source_table, context)?;
+                let (new_target, target_response) = if ast::is_column(&target) {
+                    self.column_join(&target, source_table, context, Some(node))?
+                } else {
+                    self.infer_joins(&target, source_table, context)?
+                };
                 if let Kind::Condition { target, .. } = &mut node.borrow_mut().kind {
                     *target = new_target;
                 }
@@ -748,43 +798,13 @@ impl<'a> JoinValidator<'a> {
                         )),
                     ));
                 }
-                let (new_target, target_response) =
-                    self.infer_joins(&target, source_table, context)?;
-                if !ast::is_column(&new_target) {
-                    return Err(JoinFailure(
-                        "a filter's column must be on the table it filters".to_string(),
-                    ));
-                }
-                if let Kind::Filter { target, .. } = &mut node.borrow_mut().kind {
-                    *target = new_target;
-                }
-                response = response.merge(target_response);
-                // Comparisons of one table many of whose rows an aggregated
-                // row reaches are met by one row only side by side in one
-                // AND or one OR with no NOT on them.
+                // The filter's own column, the aggregated or the entity's, is
+                // read as it stands, under a window clock too.
                 let filter_home = if context == Context::Aggregation {
                     source_table
                 } else {
                     &target_table
                 };
-                let key = |leaf: &NodeRef| match &leaf.borrow().kind {
-                    Kind::Condition { target, .. } => ast::column_name(target)
-                        .map(|c| c.table_name)
-                        .filter(|table| {
-                            table != filter_home
-                                && self.routes.reference(filter_home, table) == Reached::Exists
-                        }),
-                    _ => None,
-                };
-                let shaped = formula(&condition);
-                if context == Context::Aggregation
-                    && let Some(table) = exists::repeated(&shaped, &key).into_iter().next()
-                {
-                    return Ok((
-                        node.clone(),
-                        repeated_in_filter(&condition, &table, filter_home),
-                    ));
-                }
                 let (new_condition, condition_response) =
                     self.infer_joins(&condition, filter_home, context)?;
                 if let Kind::Filter { condition, .. } = &mut node.borrow_mut().kind {
@@ -864,236 +884,41 @@ fn missing(node: &NodeRef, explanation: &str) -> ValidationResponse {
     ))
 }
 
-/// Implicit comparisons along one event chain do not bind to one shared row.
-fn ambiguous_chain(
-    formula: &Formula<NodeRef>,
-    key: &dyn Fn(&NodeRef) -> Option<String>,
-    routes: &dyn Routes,
-    home: &str,
-) -> Option<(String, String)> {
-    fn tables(
-        formula: &Formula<NodeRef>,
-        key: &dyn Fn(&NodeRef) -> Option<String>,
-        out: &mut BTreeSet<String>,
-    ) {
-        match formula {
-            Formula::Leaf(node) => {
-                out.extend(key(node));
-            }
-            Formula::Not(inner) => tables(inner, key, out),
-            Formula::Both(_, left, right) => {
-                tables(left, key, out);
-                tables(right, key, out);
-            }
-        }
-    }
-    match formula {
-        Formula::Leaf(_) => None,
-        Formula::Not(inner) => ambiguous_chain(inner, key, routes, home),
-        Formula::Both(op, left, right) => {
-            if *op == exists::Op::And {
-                let mut a = BTreeSet::new();
-                let mut b = BTreeSet::new();
-                tables(left, key, &mut a);
-                tables(right, key, &mut b);
-                for left in &a {
-                    for right in &b {
-                        if left != right {
-                            if routes.up_path(right, home).contains(left) {
-                                return Some((left.clone(), right.clone()));
-                            }
-                            if routes.up_path(left, home).contains(right) {
-                                return Some((right.clone(), left.clone()));
-                            }
-                        }
-                    }
-                }
-            }
-            ambiguous_chain(left, key, routes, home)
-                .or_else(|| ambiguous_chain(right, key, routes, home))
-        }
-    }
-}
-
 /// Whether the subtree holds an aggregation.
 pub fn contains_aggregation(node: &NodeRef) -> bool {
     ast::is_aggregation(node) || ast::children(node).iter().any(contains_aggregation)
 }
 
-/// `condition` as a [`Formula`] of its comparisons and whatever else it
-/// joins by `AND`, `OR` and `NOT`.
-fn formula(condition: &NodeRef) -> Formula<NodeRef> {
-    match &condition.borrow().kind {
-        Kind::Logical {
-            left,
-            op: BoolOp::Not,
-            right: None,
-        } => Formula::Not(Box::new(formula(left))),
-        Kind::Logical {
-            left,
-            op,
-            right: Some(right),
-        } if *op != BoolOp::Not => Formula::Both(
-            if *op == BoolOp::And {
-                exists::Op::And
-            } else {
-                exists::Op::Or
-            },
-            Box::new(formula(left)),
-            Box::new(formula(right)),
-        ),
-        _ => Formula::Leaf(condition.clone()),
+/// The one column on each side of `hop`; none where a side has several.
+fn hop_columns(hop: &JoinHop) -> Option<(ColumnKey, ColumnKey)> {
+    match (hop.start.columns.as_slice(), hop.end.columns.as_slice()) {
+        ([start], [end]) => Some((
+            ColumnKey::new(&hop.start.table, start),
+            ColumnKey::new(&hop.end.table, end),
+        )),
+        _ => None,
     }
 }
 
-/// Each existence of `scoped`, in order, with the table it counts.
-fn each_existence(
-    scoped: &Scoped<NodeRef, String>,
-    negated: bool,
-    found: &mut dyn FnMut(&str, &Formula<NodeRef>, bool),
-) {
-    match scoped {
-        Scoped::Leaf(_) => {}
-        Scoped::Some(table, met) => found(table, met, negated),
-        Scoped::Not(inner) => each_existence(inner, !negated, found),
-        Scoped::Both(_, left, right) => {
-            each_existence(left, negated, found);
-            each_existence(right, negated, found);
-        }
-    }
-}
-
-/// The `PQL_JOIN_REPEATED_TABLE_NEEDS_COUNT` refusal of `condition`, an
-/// aggregation's filter on the rows of `home`, which compares `table`'s
-/// rows, many for each row of `home`, other than side by side in one `AND`
-/// or one `OR` with no `NOT` on them.
-fn repeated_in_filter(condition: &NodeRef, table: &str, home: &str) -> ValidationResponse {
-    let shown = crate::names::quote_name(table);
-    ValidationResponse::error(ValidationError::new(
-        "Invalid filter",
+/// The refusal of a hop starting at `start` with nothing written to end it.
+fn incomplete(start: &PathItem) -> ValidationResponse {
+    invalid_path(
+        start.location,
+        codes::JOIN_PATH_INCOMPLETE,
         format!(
-            "{}: The filter '{}' compares rows of table '{shown}' more than once, other than \
-             side by side in one AND or one OR with no NOT on them. Table '{shown}' can hold \
-             many rows for each '{home}' row, so it is not plain whether one row must meet \
-             these comparisons together or each may be met by a row of its own. Write the \
-             comparisons one row must meet together side by side in one AND.",
-            loc_start(condition),
-            ast::to_string(condition)
+            "The hop starting at {} has no end. Write the column it links to after it.",
+            start.column
         ),
-        codes::JOIN_REPEATED_TABLE_NEEDS_COUNT,
-        span(condition),
-    ))
-}
-
-/// `formula` as the query's text writes it ([`ast::to_string`]).
-fn written(formula: &Formula<NodeRef>) -> String {
-    written_with(formula, &|node| ast::to_string(node))
-}
-
-/// `formula` as the query's text writes it, each leaf written by `leaf`.
-fn written_with(formula: &Formula<NodeRef>, leaf: &dyn Fn(&NodeRef) -> String) -> String {
-    match formula {
-        Formula::Leaf(node) => leaf(node),
-        Formula::Not(inner) => format!("NOT ({})", written_with(inner, leaf)),
-        Formula::Both(op, left, right) => format!(
-            "({}) {} ({})",
-            written_with(left, leaf),
-            match op {
-                exists::Op::And => "AND",
-                exists::Op::Or => "OR",
-            },
-            written_with(right, leaf)
-        ),
-    }
-}
-
-/// `COUNT(<table>.* WHERE <condition>, -INF, 0, days) > 0`.
-fn counted_text(table: &str, condition: &str) -> String {
-    format!(
-        "COUNT({}.* WHERE {condition}, -INF, 0, days) > 0",
-        crate::names::quote_name(table)
     )
 }
 
-/// The `PQL_JOIN_REPEATED_TABLE_NEEDS_COUNT` refusal of `condition`, the
-/// entity filter, which compares `table`'s rows, many for each row of
-/// `home`, at the leaves `mine` names, other than side by side in one
-/// `AND` or one `OR` with no `NOT` on them: whether one row meets them
-/// together or each its own is not plain. It shows both rewrites: the
-/// smallest part holding them all as one count, and each as a count.
-fn repeated_table(
-    condition: &NodeRef,
-    formula: &Formula<NodeRef>,
-    table: &str,
-    home: &str,
-    mine: &dyn Fn(&NodeRef) -> bool,
-) -> ValidationResponse {
-    fn holds(formula: &Formula<NodeRef>, mine: &dyn Fn(&NodeRef) -> bool) -> usize {
-        match formula {
-            Formula::Leaf(node) => usize::from(mine(node)),
-            Formula::Not(inner) => holds(inner, mine),
-            Formula::Both(_, left, right) => holds(left, mine) + holds(right, mine),
-        }
-    }
-    /// `formula` with the smallest part holding all `all` of the leaves
-    /// `mine` names written as one count.
-    fn one_row(
-        formula: &Formula<NodeRef>,
-        all: usize,
-        table: &str,
-        mine: &dyn Fn(&NodeRef) -> bool,
-    ) -> String {
-        match formula {
-            Formula::Not(inner) if holds(inner, mine) == all => {
-                format!("NOT ({})", one_row(inner, all, table, mine))
-            }
-            Formula::Both(op, left, right)
-                if holds(left, mine) == all || holds(right, mine) == all =>
-            {
-                let side = |part: &Formula<NodeRef>| {
-                    if holds(part, mine) == all {
-                        one_row(part, all, table, mine)
-                    } else {
-                        written(part)
-                    }
-                };
-                format!(
-                    "({}) {} ({})",
-                    side(left),
-                    match op {
-                        exists::Op::And => "AND",
-                        exists::Op::Or => "OR",
-                    },
-                    side(right)
-                )
-            }
-            _ if holds(formula, mine) == all => counted_text(table, &written(formula)),
-            _ => written(formula),
-        }
-    }
-    let together = one_row(formula, holds(formula, mine), table, mine);
-    let apart = written_with(formula, &|node| {
-        let text = ast::to_string(node);
-        if mine(node) {
-            counted_text(table, &text)
-        } else {
-            text
-        }
-    });
-    let shown = crate::names::quote_name(table);
-    ValidationResponse::error(ValidationError::new(
-        "Invalid entity filter",
-        format!(
-            "{}: The entity filter condition '{}' compares rows of table '{shown}' more than \
-             once, other than side by side in one AND or one OR with no NOT on them. Table \
-             '{shown}' can hold many rows for each '{home}', so it is not plain whether one \
-             row must meet these comparisons together or each may be met by a row of its own. \
-             For one row meeting them together, use '{together}'. For each met by any row, \
-             use '{apart}'.",
-            loc_start(condition),
-            ast::to_string(condition)
-        ),
-        codes::JOIN_REPEATED_TABLE_NEEDS_COUNT,
-        span(condition),
-    ))
+/// `condition` as the query writes it, its column's `path` left out.
+fn without_path(condition: &NodeRef, path: &[PathItem]) -> String {
+    let text = ast::to_string(condition);
+    let prefix: String = path
+        .iter()
+        .map(|item| format!("{} -> ", names::fqn(&item.column)))
+        .collect();
+    text.strip_prefix(&prefix)
+        .map_or_else(|| text.clone(), str::to_owned)
 }

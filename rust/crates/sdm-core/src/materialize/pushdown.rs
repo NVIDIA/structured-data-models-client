@@ -26,9 +26,9 @@
 //! meet in the labels and not in SQL, or a negated membership, is not
 //! written.
 //!
-//! A column of a table the entity's row reaches up its links (a reference
-//! read, [`Use::Read`]) is written as the entity's row reaching a row of
-//! that table meeting the condition, nested along the links
+//! A column of a table the entity's row reaches along its join's hops (a
+//! reference read, one row each) is written as the entity's row reaching a
+//! row of that table meeting the condition, nested along the links
 //! ([`Filter::HasRows`]). It is not written negated: an entity whose link
 //! is null or names no row reads a null there, which meets the negation,
 //! and reaches no row to check.
@@ -62,7 +62,7 @@ impl Reach<'_> {
             return None;
         };
         let reference = self.plan.references.get(index)?;
-        if reference.home != home.name || reference.uses != Use::Read {
+        if reference.home != home.name {
             return None;
         }
         let reached = self.graph.table(&reference.table)?;

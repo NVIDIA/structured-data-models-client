@@ -37,7 +37,8 @@ pub struct Prog {
 pub enum Target {
     Cond(Cond),
     Aggr(Aggr),
-    Column(usize),
+    /// The columns written before the column, then the column.
+    Column(Vec<usize>, usize),
 }
 
 #[derive(Debug, Default)]
@@ -101,7 +102,8 @@ pub struct Aggr {
 #[derive(Debug)]
 pub enum CondLhs {
     Aggr(Aggr),
-    Column(usize),
+    /// The columns written before the column, then the column.
+    Column(Vec<usize>, usize),
 }
 
 #[derive(Debug)]
@@ -382,6 +384,18 @@ impl Parser<'_> {
         }
     }
 
+    /// A column, and the columns written before it, each followed by `->`.
+    fn column_path(&mut self) -> Parsed<(Vec<usize>, usize)> {
+        let mut path = Vec::new();
+        let mut column = self.column()?;
+        while self.tokens[column].kind == Kind::FqnColumn && self.at(Kind::Arrow) {
+            path.push(column);
+            self.pos += 1;
+            column = self.column()?;
+        }
+        Ok((path, column))
+    }
+
     fn target(&mut self) -> Parsed<Target> {
         match self.peek() {
             Some(Kind::Not | Kind::Open) => Ok(Target::Cond(self.condition(0)?)),
@@ -395,12 +409,12 @@ impl Parser<'_> {
                 }
             }
             Some(Kind::FqnColumn | Kind::WildcardColumn) => {
-                let column = self.column()?;
+                let (path, column) = self.column_path()?;
                 if self.at(Kind::RelOp) {
-                    let first = self.rel_rest(CondLhs::Column(column))?;
+                    let first = self.rel_rest(CondLhs::Column(path, column))?;
                     Ok(Target::Cond(self.condition_loop(first, 0)?))
                 } else {
-                    Ok(Target::Column(column))
+                    Ok(Target::Column(path, column))
                 }
             }
             _ => Err(self.error("a target after PREDICT: a column, an aggregation or a condition")),
@@ -489,13 +503,7 @@ impl Parser<'_> {
         let aggr = self.pos;
         self.pos += 1;
         self.expect(Kind::Open, "'(' after the aggregation's name")?;
-        let mut path = Vec::new();
-        let mut column = self.column()?;
-        while self.tokens[column].kind == Kind::FqnColumn && self.at(Kind::Arrow) {
-            path.push(column);
-            self.pos += 1;
-            column = self.column()?;
-        }
+        let (path, column) = self.column_path()?;
         let target = if self.at(Kind::Where) {
             AggrTarget::Filtered(self.filtered(column)?)
         } else {
@@ -540,7 +548,7 @@ impl Parser<'_> {
     fn rel_rest(&mut self, lhs: CondLhs) -> Parsed<Cond> {
         let start = match &lhs {
             CondLhs::Aggr(a) => a.span.start,
-            CondLhs::Column(c) => *c,
+            CondLhs::Column(path, c) => path.first().copied().unwrap_or(*c),
         };
         let op = self.expect(Kind::RelOp, "an operator such as =, >, IN or LIKE")?;
         let constant = self.constant()?;
@@ -549,7 +557,7 @@ impl Parser<'_> {
                 target: AggrTarget::Filtered(filtered),
                 ..
             }) => filtered.condition.height() + 1,
-            CondLhs::Aggr(_) | CondLhs::Column(_) => 0,
+            CondLhs::Aggr(_) | CondLhs::Column(..) => 0,
         };
         // A comparison is one level; a filtered aggregation's condition and
         // a nested array's levels are below it.
@@ -574,8 +582,8 @@ impl Parser<'_> {
                 self.rel_rest(CondLhs::Aggr(aggr))?
             }
             Some(Kind::FqnColumn | Kind::WildcardColumn) => {
-                let column = self.column()?;
-                self.rel_rest(CondLhs::Column(column))?
+                let (path, column) = self.column_path()?;
+                self.rel_rest(CondLhs::Column(path, column))?
             }
             Some(Kind::Not) => {
                 let start = self.pos;

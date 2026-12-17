@@ -465,7 +465,7 @@
           ]
         },
         {
-          "description": "`target`, reached from the entity's table through a foreign key.",
+          "description": "`target`, reached through foreign keys: an aggregation from the\nentity's table, a column of another table from the table it is read\non.",
           "type": "object",
           "properties": {
             "target": {
@@ -478,7 +478,7 @@
               "$ref": "#/$defs/ColumnRef"
             },
             "hops": {
-              "description": "The hops from the entity's table to the target's, in that order:\n`lhs_key` is the first hop's start, `rhs_key` the last hop's end.",
+              "description": "The hops from the table the join is read on to the target's, in\nthat order: `lhs_key` is the first hop's start, `rhs_key` the\nlast hop's end.",
               "type": "array",
               "items": {
                 "$ref": "#/$defs/JoinHop"

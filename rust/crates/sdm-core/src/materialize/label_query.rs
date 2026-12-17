@@ -220,15 +220,17 @@ pub(crate) async fn extract(
         target_query.problem_type = None;
         target_query.num_forecasts = 1;
     }
-    let mut plan = validation
+    let plan = validation
         .plan
         .clone()
         .ok_or_else(|| internal("an accepted query has no plan"))?;
     let value_tables = values::tables(&plan.tables, validated.value_entity.as_ref());
     let pushdown = frames.is_none() && asker.capabilities()?.grouped_relations;
     let grouped = values::add(&mut graph, &value_tables, pushdown)?;
-    let mut asked = asked(&target_query, &plan)?;
-    super::routes::choose(asker, frames.as_ref(), &graph, &mut asked, &mut plan).await?;
+    let asked = asked(&target_query, &plan)?;
+    for warning in super::routes::read_as_now(&asked, &plan) {
+        asker.warn(warning);
+    }
     super::lookups::validate(asker, inputs.frames.as_ref(), &graph, &plan).await?;
     let entity = graph
         .table(&asked.entity_table)

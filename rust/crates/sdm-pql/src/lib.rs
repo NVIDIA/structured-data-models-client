@@ -21,7 +21,6 @@ pub mod conversions;
 pub mod dates;
 pub mod dor;
 pub mod escapes;
-pub mod exists;
 pub mod float_repr;
 pub mod lexer;
 pub mod literal;
@@ -46,5 +45,5 @@ pub use api::{
 pub use profiles::{Mode, Permits};
 pub use query::{ParsedQuery, ValidatedQuery};
 pub use response::{Span, ValidationError, ValidationResponse, ValidationWarning};
-pub use routes::{Reached, Routes};
+pub use routes::Routes;
 pub use schema::SchemaDefinition;

@@ -19,14 +19,14 @@ use crate::pql::{HopKey, JoinHop};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     /// The path of each join node's hops, once for each distinct hops, in
-    /// the order the query names the aggregations, outer first; then the
-    /// path of each other pair a column of another table or a clock adds.
+    /// the order the query names the aggregations, outer first; then each
+    /// segment a window counted on another table adds.
     pub paths: Vec<JoinPath>,
     /// The tables of a column's values the query is answered with.
     pub tables: Vec<QueryTable>,
     /// Each column of another table the query reads outside an
-    /// aggregation's own rows, one for each pair of the table it is read
-    /// on and the table holding it, in the order the query names them
+    /// aggregation's own rows, one for each table it is read on, table
+    /// holding it and join's hops, in the order the query names them
     /// (`data-model-design.md`, 2.5).
     pub references: Vec<Reference>,
     /// The clock of each windowed aggregation of the target, in the order
@@ -88,29 +88,19 @@ impl Plan {
         self.paths.iter().find(|p| p.hops() == hops)
     }
 
-    /// The reference read on the rows of `home` for a column of `table`,
-    /// and its place among [`Plan::references`].
-    pub fn reference(&self, home: &str, table: &str) -> Option<(usize, &Reference)> {
+    /// The reference read on the rows of `home` for a column of `table`
+    /// along `hops`, and its place among [`Plan::references`].
+    pub fn reference(
+        &self,
+        home: &str,
+        table: &str,
+        hops: &[JoinHop],
+    ) -> Option<(usize, &Reference)> {
         self.references
             .iter()
             .enumerate()
-            .find(|(_, r)| r.home == home && r.table == table)
+            .find(|(_, r)| r.home == home && r.table == table && r.hops == hops)
     }
-}
-
-/// How a column of another table is read on the rows of the table it is
-/// asked of (`data-model-design.md`, 2.1 and 2.5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Use {
-    /// Every step of the path reaches at most one row: up a link (not
-    /// through a table of values), or down a link to a child whose key it
-    /// is (a one-to-one table); so the column has one value, null where a
-    /// link on the way is null or dangling.
-    Read,
-    /// The path walks a link down to a child not keyed by it, or through
-    /// a table of values: a row may reach many, so the column has no one
-    /// value; read as whether some row reached meets a condition.
-    Exists,
 }
 
 /// A column of `table` read on the rows of `home`: the aggregated table,
@@ -119,42 +109,16 @@ pub enum Use {
 pub struct Reference {
     pub home: String,
     pub table: String,
-    /// The path from `home` to `table`, chosen by the rules that read the
-    /// schema alone; where the two are an aggregation's pair, the path
-    /// the aggregation follows.
+    /// The hops of the column's join, from the table it is read on; none
+    /// for an aggregated table's own column read from the rows its clock
+    /// counts.
+    pub hops: Vec<JoinHop>,
+    /// The path from `home` to `table`: the hops, read from `home`; where a
+    /// window counts another table's rows, its path from them first.
     pub path: JoinPath,
-    pub uses: Use,
     /// The columns of `table` the query reads through it, in the order it
     /// names them.
     pub columns: Vec<String>,
-    /// Every path of the kind chosen, in the order the rules put them,
-    /// which a warning lists where there is more than one.
-    pub found: Vec<JoinPath>,
-}
-
-impl Use {
-    /// How a column at the end of `path` is read: one value where every
-    /// step reaches at most one row, a step up a link (not into a table of
-    /// values) or down a link to a child keyed by it.
-    pub fn of(path: &JoinPath) -> Use {
-        if path
-            .steps
-            .iter()
-            .all(|s| (s.up && !s.through_values) || (!s.up && s.keyed))
-        {
-            Use::Read
-        } else {
-            Use::Exists
-        }
-    }
-}
-
-/// The paths between one pair of tables a run chooses among, in the order
-/// the rules that need no data put them: the first is the one the plan
-/// holds until a run chooses.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Choice {
-    pub paths: Vec<JoinPath>,
 }
 
 /// The path an aggregated table's rows follow to another table's: its

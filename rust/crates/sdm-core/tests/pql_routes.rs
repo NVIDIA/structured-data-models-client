@@ -161,8 +161,9 @@ fn one_route_offers_no_choice() {
     assert_eq!(followed(&validation), ["k00"]);
 }
 
-#[test]
-fn a_static_filter_clock_keeps_its_predicates_parent_reference() {
+/// Schema 1 without reviews, its products dated and linked to their
+/// brands.
+fn branded() -> SchemaGraph {
     let mut graph = named_schema("schema-1");
     graph.tables.retain(|table| table.name != "reviews");
     graph.links.retain(|link| link.child != "reviews");
@@ -189,18 +190,39 @@ fn a_static_filter_clock_keeps_its_predicates_parent_reference() {
     graph
         .links
         .push(GraphLink::one("products", "brand_id", "brands", "brand_id"));
+    graph
+}
+
+/// A static target whose entity filter counts products bought, by the
+/// orders' time, of a brand of one country.
+const BRANDED: &str = "PREDICT users.age FOR EACH users.user_id WHERE COUNT(orders.user_id -> \
+                       orders.product_id -> products.product_id -> products.* WHERE \
+                       brands.country = 'US', -INF, 0, days) > 0";
+
+#[test]
+fn a_static_filter_clock_keeps_its_predicates_parent_reference() {
+    let graph = branded();
     let validation = resolve(
-        Question { window_on: Some("orders".into()), ..Question::text(
-            "PREDICT users.age FOR EACH users.user_id WHERE COUNT(orders.user_id -> orders.product_id -> products.product_id -> products.* WHERE brands.country = 'US', -INF, 0, days) > 0"
-        ) },
-        &graph, &profile("RELATIONAL"), &facts(), &NoZones,
-    ).unwrap();
+        Question {
+            window_on: Some("orders".into()),
+            ..Question::text(BRANDED)
+        },
+        &graph,
+        &profile("RELATIONAL"),
+        &facts(),
+        &NoZones,
+    )
+    .unwrap();
     assert!(validation.query.is_some(), "{:?}", validation.diagnostics);
     assert!(
         validation
             .plan
             .unwrap()
-            .reference("orders", "brands")
+            .reference(
+                "orders",
+                "brands",
+                &[hop(("products", "brand_id"), ("brands", "brand_id"))]
+            )
             .is_some(),
         "the predicate must be readable from the rows its clock counts"
     );
@@ -406,9 +428,14 @@ fn candidate_questions_inherit_the_selected_event_and_its_clock() {
             plan.path(event, "users").unwrap().tables(),
             [event, "users"]
         );
-        let (_, category) = plan.reference(event, "products").unwrap();
+        let (_, category) = plan
+            .reference(
+                event,
+                "products",
+                &[hop((event, "product_id"), ("products", "product_id"))],
+            )
+            .unwrap();
         assert_eq!(category.path.tables(), [event, "products"]);
-        assert_eq!(category.uses, sdm_contract::plan::Use::Read);
     }
 }
 
@@ -712,4 +739,60 @@ fn query_facts_name_a_timestamp_key_entity_as_written() {
     let columns = facts.columns.expect("both columns are named");
     assert_eq!(columns.entity, at("balances", "snapshot"));
     assert_eq!(columns.target, at("balances", "balance"));
+}
+
+/// A column of another table in an aggregation's filter is read along its
+/// join's hops from the aggregated rows: the plan's reference to it is the
+/// path those hops make, nothing searched.
+///
+/// Assumptions:
+/// - Orders reach products by one link, `orders.product_id`.
+#[test]
+fn a_filter_column_is_read_along_its_join_s_hops() {
+    let schema = named_schema("schema-1");
+    let validation = resolved(
+        "PREDICT SUM(orders.amount WHERE products.category = 'a', 0, 30, days) \
+         FOR EACH users.user_id",
+        &schema,
+    );
+    let plan = validation.plan.as_ref().expect("planned");
+    let hops = [hop(("orders", "product_id"), ("products", "product_id"))];
+    let (_, reference) = plan
+        .reference("orders", "products", &hops)
+        .expect("a reference by the join's hops");
+    let planner = sdm_plan::Planner::new(&schema, &at("users", "user_id")).unwrap();
+    assert_eq!(reference.path, planner.read_path(&hops).unwrap());
+    assert_eq!(reference.path.tables(), ["orders", "products"]);
+}
+
+/// A window counting another table's rows reads its filter's column of a
+/// third table from those rows: up the aggregation's own path to the
+/// aggregated table, then along the column's join's hops.
+///
+/// Assumptions:
+/// - `window_on` names orders, so the window over products counts orders.
+/// - Products reach brands by one link, `products.brand_id`.
+#[test]
+fn a_counted_window_reads_its_filter_column_from_the_counted_rows() {
+    let validation = resolve(
+        Question {
+            window_on: Some("orders".into()),
+            ..Question::text(BRANDED)
+        },
+        &branded(),
+        &profile("RELATIONAL"),
+        &facts(),
+        &NoZones,
+    )
+    .unwrap();
+    let plan = validation.plan.expect("planned");
+    let (_, brand) = plan
+        .reference(
+            "orders",
+            "brands",
+            &[hop(("products", "brand_id"), ("brands", "brand_id"))],
+        )
+        .expect("a reference from the counted rows");
+    assert_eq!(brand.path.tables(), ["orders", "products", "brands"]);
+    assert_eq!(brand.path.up(), [true, true]);
 }

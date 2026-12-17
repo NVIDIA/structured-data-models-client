@@ -5,20 +5,16 @@
 //! A path written in an aggregation, its columns joined by `->`: how it reads
 //! and prints, the joins built with or without one, and what is refused.
 
-use sdm_pql::ast::{self, HopKey, JoinHop, Kind, NodeRef};
-use sdm_pql::dates::Reader;
-use sdm_pql::schema::{Column, ColumnKey, SchemaDefinition, TableDefinition};
-use sdm_pql::types::Stype;
+use sdm_pql::ast::{self, JoinHop, Kind};
+use sdm_pql::schema::SchemaDefinition;
 use sdm_pql::validator::values::ValueTable;
-use sdm_pql::{Mode, Permits, Resolved, Resolving, Unparsed, ValidatedQuery, parse, resolve};
+use sdm_pql::{Mode, Unparsed, ValidatedQuery, parse};
 
 mod fixtures;
+#[path = "fixtures/paths.rs"]
+mod paths;
 use fixtures::{Stated, link, table};
-
-const READER: Reader = Reader {
-    year: Some(2026),
-    pads_year: false,
-};
+use paths::{READER, Refusal, column, hop, join_of, with_values};
 
 /// Employees and managers, orders with lines, customers and products,
 /// shipments to two addresses, and promotions linked to orders by a bridge.
@@ -121,145 +117,35 @@ fn schema() -> SchemaDefinition {
     }
 }
 
-/// `table.column` as a column.
-fn column(name: &str) -> ColumnKey {
-    let (table, column) = name.split_once('.').unwrap();
-    ColumnKey::new(table, column)
-}
-
-/// The hop from `start` to `end`, each `table.column`.
-fn hop(start: &str, end: &str) -> JoinHop {
-    let side = |name: &str| {
-        let column = column(name);
-        HopKey {
-            table: column.table_name,
-            columns: vec![column.col_name],
-        }
-    };
-    JoinHop {
-        start: side(start),
-        end: side(end),
-    }
-}
-
-/// `schema` with the table of `entity`'s values joined in, named and
-/// linked as the caller joins one, and that table, predicted for.
-fn with_values(schema: &SchemaDefinition, entity: &str) -> (SchemaDefinition, ValueTable) {
-    let held = column(entity);
-    let hex = |text: &str| text.bytes().map(|b| format!("{b:02x}")).collect::<String>();
-    let name = format!(
-        "__kumo_values_{}_{}",
-        hex(&held.table_name),
-        hex(&held.col_name)
-    );
-    let dtype = schema
-        .table(&held.table_name)
-        .and_then(|t| t.cols.iter().find(|c| c.name == held.col_name))
-        .unwrap()
-        .dtype;
-    let mut joined = schema.clone();
-    joined.tables.push((
-        name.clone(),
-        TableDefinition {
-            cols: vec![Column {
-                name: held.col_name.clone(),
-                stype: Stype::Id,
-                dtype,
-            }],
-            pkey: Some(held.col_name.clone()),
-            time_col: None,
-            end_time_col: None,
-            values_of: Some(held.clone()),
-        },
-    ));
-    joined
-        .links
-        .push(link(entity, &format!("{name}.{}", held.col_name)));
-    let values = ValueTable {
-        name,
-        key: held.col_name.clone(),
-        columns: vec![held.clone()],
-        entity: Some(held),
-        member: None,
-        lifted: Vec::new(),
-    };
-    (joined, values)
-}
-
-/// `text` parsed and resolved for training, against `joined` with `tables`.
-fn resolved(
-    text: &str,
-    joined: &SchemaDefinition,
-    tables: Vec<ValueTable>,
-    routes: &Stated,
-) -> Resolved {
-    let parsed = parse(text, Mode::Training, READER).outcome.unwrap();
-    let schema = schema();
-    let resolving = Resolving {
-        schema: &schema,
-        joined,
-        tables,
-        routes,
-    };
-    resolve(parsed, resolving, Mode::Training, Permits::default())
-}
-
+/// `text`, accepted against `joined`, the schema with `tables` joined in.
 fn accepted_with(
     text: &str,
     joined: &SchemaDefinition,
     tables: Vec<ValueTable>,
     routes: &Stated,
 ) -> ValidatedQuery {
-    match resolved(text, joined, tables, routes) {
-        Resolved::Accepted(validated) => validated,
-        Resolved::Refused(response) => panic!("{text} was refused: {:?}", response.errors),
-    }
+    paths::accepted(
+        paths::resolved(text, &schema(), joined, tables, routes),
+        text,
+    )
 }
 
 /// `text`, accepted against the schema.
 fn accepted(text: &str) -> ValidatedQuery {
-    let schema = schema();
-    accepted_with(text, &schema, Vec::new(), &Stated::new(&schema))
+    accepted_with(text, &schema(), Vec::new(), &Stated::new())
 }
 
-/// A refusal's code, message, and the columns its span starts and ends
-/// at, all on row 1.
-type Refusal = (&'static str, String, Option<(usize, usize)>);
-
+/// What `text` is refused with against `joined`.
 fn refused_with(text: &str, joined: &SchemaDefinition, routes: &Stated) -> Vec<Refusal> {
-    let Resolved::Refused(response) = resolved(text, joined, Vec::new(), routes) else {
-        panic!("{text} was accepted");
-    };
-    response
-        .errors
-        .into_iter()
-        .map(|e| {
-            let span = e.span.map(|s| {
-                assert_eq!((s.start_row, s.end_row), (1, 1), "{text}");
-                (s.start_col, s.end_col)
-            });
-            (e.code, e.message, span)
-        })
-        .collect()
+    paths::refusals(
+        paths::resolved(text, &schema(), joined, Vec::new(), routes),
+        text,
+    )
 }
 
 /// What `text` is refused with against the schema.
 fn refused(text: &str) -> Vec<Refusal> {
-    let schema = schema();
-    refused_with(text, &schema, &Stated::new(&schema))
-}
-
-/// The keys and the hops of `node`, a join.
-fn join_of(node: &NodeRef) -> (ColumnKey, ColumnKey, Vec<JoinHop>) {
-    match &node.borrow().kind {
-        Kind::Join {
-            lhs_key,
-            rhs_key,
-            hops,
-            ..
-        } => (lhs_key.clone(), rhs_key.clone(), hops.clone()),
-        _ => panic!("not a join"),
-    }
+    refused_with(text, &schema(), &Stated::new())
 }
 
 /// A query with a written path prints back as written, parsed and once
@@ -394,7 +280,7 @@ fn a_start_with_no_end_is_refused_at_it() {
 #[test]
 fn a_listed_route_turning_at_a_table_names_its_column_once() {
     let schema = schema();
-    let mut routes = Stated::new(&schema);
+    let mut routes = Stated::new();
     routes.candidates = vec![turning()];
     let text = "PREDICT SUM(order_lines.amount, 0, 365, days) FOR EACH promotions.promotion_id";
     let got = refused_with(text, &schema, &routes);
@@ -548,7 +434,7 @@ fn several_keys_are_listed_in_one_order() {
     reversed.links.swap(bill, ship);
     let text = "PREDICT COUNT(shipments.*, 0, 30, days) FOR EACH addresses.address_id";
     let messages = |schema: &SchemaDefinition| -> Vec<String> {
-        let refusals = refused_with(text, schema, &Stated::new(schema));
+        let refusals = refused_with(text, schema, &Stated::new());
         refusals.into_iter().map(|e| e.1).collect()
     };
     assert_eq!(messages(&reversed), messages(&declared));
@@ -567,7 +453,7 @@ fn several_keys_are_listed_in_one_order() {
 fn no_key_lists_the_routes_that_can_be_written() {
     let (joined, values) = with_values(&schema(), "orders.status");
     let value = format!("{}.status", values.name);
-    let mut routes = Stated::new(&joined);
+    let mut routes = Stated::new();
     routes.candidates = vec![
         vec![
             hop("promotions.promotion_id", "order_promotions.promotion_id"),
@@ -690,7 +576,7 @@ fn a_window_counts_on_the_table_named_for_its_hops() {
         (*hops == route).then(|| "orders".to_owned())
     }
     let schema = schema();
-    let mut routes = Stated::new(&schema);
+    let mut routes = Stated::new();
     routes.window = counted;
     accepted_with(
         "PREDICT COUNT(orders.customer_id -> orders.product_id -> products.product_id -> \
@@ -718,7 +604,7 @@ fn a_value_s_own_table_joins_by_the_step_alone() {
         let (joined, values) = with_values(&schema(), entity);
         let key = format!("{}.{}", values.name, values.key);
         let text = format!("PREDICT COUNT({aggregated}.*, 0, 30, days) FOR EACH {entity}");
-        let validated = accepted_with(&text, &joined, vec![values], &Stated::new(&joined));
+        let validated = accepted_with(&text, &joined, vec![values], &Stated::new());
         assert_eq!(
             join_of(&validated.query.target_ast),
             (column(&key), column(entity), vec![hop(&key, entity)]),
@@ -742,7 +628,7 @@ fn a_value_s_route_leaves_its_table_by_the_key() {
         "PREDICT SUM(orders.amount, 0, 30, days) FOR EACH customers.city",
         &joined,
         vec![values],
-        &Stated::new(&joined),
+        &Stated::new(),
     );
     assert_eq!(
         join_of(&validated.query.target_ast),

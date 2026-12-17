@@ -237,6 +237,9 @@ pub enum Kind {
         name: ColumnKey,
         /// Whether a `COUNT` aggregates this column (`_count_col`).
         count_col: bool,
+        /// The columns written before this one, its first a column of the
+        /// table it is read on; empty where none is written. Not children.
+        path: Vec<PathItem>,
     },
     Constant {
         value: ConstValue,
@@ -337,12 +340,13 @@ fn base_at(location: Option<Location>) -> Base {
 /// `Column(fqn=..., location=...)`: the table and the column held apart,
 /// so neither is split on a dot, where the reference splits
 /// `fqn` and refuses one that is not two parts.
-pub fn column(name: ColumnKey, location: Option<Location>) -> Built {
+pub fn column(name: ColumnKey, path: Vec<PathItem>, location: Option<Location>) -> Built {
     finish(wrap(
         base_at(location),
         Kind::Column {
             name,
             count_col: false,
+            path,
         },
     ))
 }
@@ -591,7 +595,11 @@ pub fn copy(node: &NodeRef, rename: &dyn Fn(&ColumnKey) -> Option<ColumnKey>) ->
     let n = node.borrow();
     let location = n.base.location;
     match &n.kind {
-        Kind::Column { name, .. } => column(rename(name).unwrap_or_else(|| name.clone()), location),
+        Kind::Column { name, path, .. } => column(
+            rename(name).unwrap_or_else(|| name.clone()),
+            path.clone(),
+            location,
+        ),
         Kind::Constant {
             value,
             time,
@@ -837,7 +845,12 @@ pub fn maybe_bold(text: &str, rich: bool) -> String {
 pub fn render(node: &NodeRef, rich: bool) -> String {
     let n = node.borrow();
     match &n.kind {
-        Kind::Column { name, .. } => names::fqn(name),
+        Kind::Column { name, path, .. } => {
+            let mut written: Vec<String> =
+                path.iter().map(|item| names::fqn(&item.column)).collect();
+            written.push(names::fqn(name));
+            written.join(" -> ")
+        }
         Kind::Constant { value, .. } => match value {
             ConstValue::Text(text) => text.clone(),
             ConstValue::List(items) => format!(
@@ -1124,6 +1137,7 @@ mod tests {
         let (table, column_name) = name.split_once('.').unwrap();
         column(
             ColumnKey::new(table, column_name),
+            Vec::new(),
             Some(Location::new(1, 0, 1, 0)),
         )
         .unwrap()
@@ -1162,7 +1176,7 @@ mod tests {
             get_target_column_name(&count),
             Some(ColumnKey::new("t", "*"))
         );
-        let dotted = column(ColumnKey::new("a", "b.c"), None).unwrap();
+        let dotted = column(ColumnKey::new("a", "b.c"), Vec::new(), None).unwrap();
         assert_eq!(to_string(&dotted), "a.`b.c`");
         assert_eq!(fqn(&dotted), "a.b.c");
     }

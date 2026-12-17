@@ -413,123 +413,67 @@ fn aggregations_answered_since_step_8_are_accepted() {
     }
 }
 
-/// The comparisons an entity filter makes of the rows of one table many
-/// of which one entity reaches (`sdm_pql::exists`, owner, 4 Dec): side by
-/// side in one `AND` they are met by one row, which the validation says as
-/// one count; in one `OR`, and a single one under `NOT`, each is a count
-/// of its own; a comparison of the entity's own row stays outside the
-/// count; a table of no time, counted on the rows its route turns at, is
-/// met by the same row as their own comparisons; and another table's rows
-/// are met apart.
+/// The entity's rows reached in many, read in the entity filter, refuse
+/// each comparison of them, quoting the count of its rows that would run.
+///
+/// Assumptions:
+/// - Users have many orders, and orders a time column.
 #[test]
-fn comparisons_of_one_table_side_by_side_are_one_count_in_the_entity_filter() {
-    let head = "PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id WHERE ";
-    for (filter, want) in [
-        (
-            "orders.status = 'paid' AND orders.amount > 100",
-            vec![
-                "COUNT(orders.* WHERE (orders.status = 'paid') AND (orders.amount > 100), -INF, 0, days) > 0",
-            ],
-        ),
-        (
-            "users.age > 30 OR orders.status = 'paid' OR orders.amount > 100",
-            vec![
-                "COUNT(orders.* WHERE orders.status = 'paid', -INF, 0, days) > 0",
-                "COUNT(orders.* WHERE orders.amount > 100, -INF, 0, days) > 0",
-            ],
-        ),
-        (
-            "NOT orders.status = 'paid' AND users.age > 30",
-            vec!["NOT (COUNT(orders.* WHERE orders.status = 'paid', -INF, 0, days) > 0)"],
-        ),
-        (
-            "orders.status = 'paid' AND users.age > 30 AND orders.amount > 100",
-            vec![
-                "COUNT(orders.* WHERE (orders.status = 'paid') AND (orders.amount > 100), -INF, 0, days) > 0",
-            ],
-        ),
-        (
-            "products.category = 'a' AND orders.amount > 100 AND reviews.rating > 3",
-            vec![
-                "COUNT(orders.* WHERE (products.category = 'a') AND (orders.amount > 100), -INF, 0, days) > 0",
-                "COUNT(reviews.* WHERE reviews.rating > 3, -INF, 0, days) > 0",
-            ],
-        ),
-    ] {
-        let text = format!("{head}{filter}");
-        let got = resolve(
-            &text,
-            &schema("schema-1"),
-            &profile("RELATIONAL"),
-            &facts(),
-            &NoZones,
-        )
-        .unwrap();
-        assert!(got.query.is_some(), "{text}: {:?}", got.diagnostics);
-        let said: Vec<_> = got
-            .warnings
-            .iter()
-            .filter(|w| w.sentence == sdm_contract::Sentence::FilterReadAsCount)
-            .map(|w| w.fields["counted"].clone())
-            .collect();
-        let want: Vec<_> = want.into_iter().map(sdm_contract::Detail::text).collect();
-        assert_eq!(said, want, "{text}");
+fn an_entity_filter_on_many_rows_is_refused_with_its_count() {
+    let text = "PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id \
+                WHERE orders.status = 'paid' AND orders.amount > 100";
+    let got = resolve(
+        text,
+        &schema("schema-1"),
+        &profile("RELATIONAL"),
+        &facts(),
+        &NoZones,
+    )
+    .unwrap();
+    assert!(got.query.is_none(), "{text}");
+    let said: Vec<_> = got
+        .diagnostics
+        .iter()
+        .map(|d| (d.code.as_str(), &d.message))
+        .collect();
+    assert_eq!(said.len(), 2, "{said:?}");
+    for ((code, message), count) in said.into_iter().zip([
+        "use 'COUNT(orders.* WHERE orders.status = 'paid', -INF, 0) > 0'.",
+        "use 'COUNT(orders.* WHERE orders.amount > 100, -INF, 0) > 0'.",
+    ]) {
+        assert_eq!(code, "PQL_JOIN_EVENT_COLUMN_IN_ENTITY_FILTER");
+        assert!(message.ends_with(count), "{message}");
     }
 }
 
-/// Any other repeat of such a table is refused, by its own code, naming
-/// both rewrites: one count for one row, a count for each.
+/// Where no count of the rows would run, the refusal quotes none.
+///
+/// Assumptions:
+/// - Users reach products through orders, many to a user.
 #[test]
-fn any_other_repeat_of_one_table_is_refused_with_both_rewrites() {
-    let head = "PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id WHERE ";
-    for (filter, together, apart) in [
-        (
-            "orders.amount > 100 AND NOT orders.status = 'paid'",
-            "COUNT(orders.* WHERE (orders.amount > 100) AND (NOT (orders.status = 'paid')), -INF, 0, days) > 0",
-            "(COUNT(orders.* WHERE orders.amount > 100, -INF, 0, days) > 0) AND (NOT (COUNT(orders.* WHERE orders.status = 'paid', -INF, 0, days) > 0))",
-        ),
-        (
-            "NOT (orders.status = 'paid' AND orders.amount > 100)",
-            "NOT (COUNT(orders.* WHERE (orders.status = 'paid') AND (orders.amount > 100), -INF, 0, days) > 0)",
-            "NOT ((COUNT(orders.* WHERE orders.status = 'paid', -INF, 0, days) > 0) AND (COUNT(orders.* WHERE orders.amount > 100, -INF, 0, days) > 0))",
-        ),
-        (
-            "NOT orders.status = 'paid' AND NOT orders.amount > 100",
-            "COUNT(orders.* WHERE (NOT (orders.status = 'paid')) AND (NOT (orders.amount > 100)), -INF, 0, days) > 0",
-            "(NOT (COUNT(orders.* WHERE orders.status = 'paid', -INF, 0, days) > 0)) AND (NOT (COUNT(orders.* WHERE orders.amount > 100, -INF, 0, days) > 0))",
-        ),
-        (
-            "orders.amount > 100 AND (orders.status = 'paid' OR users.age > 30)",
-            "COUNT(orders.* WHERE (orders.amount > 100) AND ((orders.status = 'paid') OR (users.age > 30)), -INF, 0, days) > 0",
-            "(COUNT(orders.* WHERE orders.amount > 100, -INF, 0, days) > 0) AND ((COUNT(orders.* WHERE orders.status = 'paid', -INF, 0, days) > 0) OR (users.age > 30))",
-        ),
-    ] {
-        let text = format!("{head}{filter}");
-        let got = resolve(
-            &text,
-            &schema("schema-1"),
-            &profile("RELATIONAL"),
-            &facts(),
-            &NoZones,
-        )
-        .unwrap();
-        assert!(got.query.is_none(), "{text}");
-        let refusal = got
-            .diagnostics
-            .iter()
-            .find(|d| d.code == "PQL_JOIN_REPEATED_TABLE_NEEDS_COUNT")
-            .unwrap_or_else(|| panic!("{text}: {:?}", got.diagnostics));
-        assert!(
-            refusal.message.contains(&format!("use '{together}'")),
-            "{}",
-            refusal.message
-        );
-        assert!(
-            refusal.message.contains(&format!("use '{apart}'")),
-            "{}",
-            refusal.message
-        );
-    }
+fn an_entity_filter_on_many_rows_with_no_count_is_refused_without_one() {
+    let text = "PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id \
+                WHERE products.category = 'a'";
+    let got = resolve(
+        text,
+        &schema("schema-1"),
+        &profile("RELATIONAL"),
+        &facts(),
+        &NoZones,
+    )
+    .unwrap();
+    assert!(got.query.is_none(), "{text}");
+    let [refusal] = got.diagnostics.as_slice() else {
+        panic!("{:?}", got.diagnostics);
+    };
+    assert_eq!(refusal.code, "PQL_JOIN_EVENT_COLUMN_IN_ENTITY_FILTER");
+    assert!(
+        refusal
+            .message
+            .ends_with("Move this condition inside an aggregation."),
+        "{}",
+        refusal.message
+    );
 }
 
 /// Any number of entity IDs is a query: the list's length bounds nothing,
@@ -776,22 +720,37 @@ fn accepted_queries_resolve_columns_windows_and_model_options() {
     assert!(parts.iter().any(
         |n| matches!(n, NodeKind::Constant { literal: PqlLiteral::Int { value } } if value == "0")
     ));
-    // A column of a table the entity's row reaches up a link is read on
-    // it, as a static target, with no `Join`: only aggregations are
-    // joined.
+    // A column of a table the entity's row reaches up a link, as a static
+    // target, is joined by that link's hop.
     let parent = accepted(
         "PREDICT users.age FOR EACH orders.order_id",
         "schema-1",
         "RELATIONAL",
     );
+    let NodeKind::Join { target, hops, .. } = &parent.target.kind else {
+        panic!("the target is not joined: {:?}", parent.target.kind);
+    };
     assert!(
-        !nodes(&parent.target)
-            .iter()
-            .any(|n| matches!(n, NodeKind::Join { .. }))
+        matches!(&target.kind, NodeKind::Column { column } if column.table == "users" && column.column == "age")
+    );
+    assert_eq!(
+        hops.iter()
+            .map(|h| (
+                h.start.table.as_str(),
+                h.start.columns.join(","),
+                h.end.table.as_str(),
+                h.end.columns.join(",")
+            ))
+            .collect::<Vec<_>>(),
+        [(
+            "orders",
+            "user_id".to_owned(),
+            "users",
+            "user_id".to_owned()
+        )]
     );
     // A column many rows hold for one entity, in the entity filter, is
-    // read as some such row up to the anchor meeting it, and the
-    // validation says which count that is (owner decision D5).
+    // refused, quoting the count of its rows that would run.
     let text =
         "PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id WHERE orders.amount > 1";
     let counted = resolve(
@@ -802,15 +761,17 @@ fn accepted_queries_resolve_columns_windows_and_model_options() {
         &NoZones,
     )
     .unwrap();
-    assert!(counted.query.is_some(), "{:?}", counted.diagnostics);
-    let said = counted
-        .warnings
-        .iter()
-        .find(|w| w.sentence == sdm_contract::Sentence::FilterReadAsCount)
-        .expect("warned");
-    assert_eq!(
-        said.fields["counted"],
-        sdm_contract::Detail::text("COUNT(orders.* WHERE orders.amount > 1, -INF, 0, days) > 0")
+    assert!(counted.query.is_none(), "{text}");
+    let [refusal] = counted.diagnostics.as_slice() else {
+        panic!("{:?}", counted.diagnostics);
+    };
+    assert_eq!(refusal.code, "PQL_JOIN_EVENT_COLUMN_IN_ENTITY_FILTER");
+    assert!(
+        refusal
+            .message
+            .ends_with("use 'COUNT(orders.* WHERE orders.amount > 1, -INF, 0) > 0'."),
+        "{}",
+        refusal.message
     );
     for (which, model, target, entity, mode) in [
         (

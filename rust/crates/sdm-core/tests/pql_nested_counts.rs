@@ -169,11 +169,16 @@ fn implicit_ancestor_and_descendant_conjunction_is_ambiguous() {
     );
 }
 
+/// An entity filter on columns many rows hold for each entity, joined by
+/// `OR`, is refused: no single value of them is read for an entity.
+///
+/// Assumptions:
+/// - Users have many orders, and orders many items.
 #[test]
 fn related_row_disjunction_keeps_its_existing_meaning() {
     check(
         &shop(),
         &format!("{TARGET} WHERE orders.status = 'paid' OR items.sku = 'X'"),
-        None,
+        Some("PQL_JOIN_EVENT_COLUMN_IN_ENTITY_FILTER"),
     );
 }
