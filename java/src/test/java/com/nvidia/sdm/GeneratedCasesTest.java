@@ -180,8 +180,10 @@ class GeneratedCasesTest {
           for (String table : tables.keySet()) given.table(table);
           for (var key : ((Map<String, List<Object>>) held.get("keys")).entrySet())
             given.primaryKey(key.getKey(), key.getValue().toArray(String[]::new));
+          // A null time says the table has none.
           for (var time : ((Map<String, Object>) held.get("times")).entrySet())
-            given.timeColumn(time.getKey(), (String) time.getValue());
+            if (time.getValue() == null) given.noTimeColumn(time.getKey());
+            else given.timeColumn(time.getKey(), (String) time.getValue());
           source = new TablesSource(tables);
           schema = Schema.fromSource(source, given.build());
         } else {
@@ -189,7 +191,8 @@ class GeneratedCasesTest {
           for (var key : ((Map<String, List<Object>>) held.get("keys")).entrySet())
             schema = schema.withPrimaryKey(key.getKey(), key.getValue().toArray(String[]::new));
           for (var time : ((Map<String, Object>) held.get("times")).entrySet())
-            schema = schema.withTimeColumn(time.getKey(), (String) time.getValue());
+            schema = time.getValue() == null ? schema.withoutTimeColumn(time.getKey())
+                : schema.withTimeColumn(time.getKey(), (String) time.getValue());
         }
         List<Relationship> links = new ArrayList<>();
         for (List<Object> link : (List<List<Object>>) held.get("links"))
