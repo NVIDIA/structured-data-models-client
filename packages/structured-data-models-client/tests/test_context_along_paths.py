@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import math
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import duckdb
@@ -31,6 +31,7 @@ import pandas as pd
 import pytest
 from generated_sources import InMemorySource
 from sql_source import Engine, SqlSource
+from test_per_value_entities import assert_no_groups
 
 from sdm_client import (
     DuckDBSource,
@@ -62,6 +63,8 @@ class Shape:
     indices: tuple[Any, ...]
     #: Each context example's label, from `ctx(entity, anchor)`.
     oracle: str
+    #: Semantic types declared: table, column and type.
+    stypes: tuple[tuple[str, str, str], ...] = ()
 
 
 SHAPES = {
@@ -134,7 +137,8 @@ SHAPES = {
         """,
     ),
     # facts -> customers, FOR EACH customers.city: a city's facts are its
-    # customers'.
+    # customers'. The integer city is declared categorical, so its values
+    # name groups.
     "a column's values": Shape(
         tables=(
             'CREATE TABLE customers AS SELECT c AS id, c % 3000 AS city '
@@ -154,6 +158,7 @@ SHAPES = {
              AND f.at > x.anchor AND f.at <= x.anchor + {WINDOW}
             GROUP BY ALL
         """,
+        stypes=(('customers', 'city', 'categorical'),),
     ),
 }
 
@@ -203,7 +208,8 @@ def _source(kind: str, connection: Any) -> Any:
     )
 
 
-def _materialized(shape: Shape, source: Any) -> Any:
+def _schema(shape: Shape, source: Any) -> Schema:
+    """The shape's schema on `source`, with its declared semantic types."""
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         schema = Schema.from_source(
@@ -212,6 +218,15 @@ def _materialized(shape: Shape, source: Any) -> Any:
             time_columns=shape.times,
             relationships=list(shape.links),
         )
+    for table, column, stype in shape.stypes:
+        schema[table][column].stype = stype
+    return schema
+
+
+def _materialized(shape: Shape, source: Any) -> Any:
+    schema = _schema(shape, source)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
         return PredictiveQuery(shape.query, schema).materialize(
             indices=list(shape.indices),
             anchor_time=ANCHOR,
@@ -274,6 +289,22 @@ def test_the_context_is_full_and_every_label_is_the_path_s(
         # A sample drawn in memory cannot check another table's rows: it is
         # drawn over every anchor, and filled from the entities that answer.
         assert part.filtered_at_source is False
+
+
+def test_integers_are_refused_until_declared_to_name_groups() -> None:
+    """`FOR EACH customers.city` is refused while the integer city is read
+    as numerical, saying to declare its semantic type.
+
+    Assumptions:
+    - DuckDB holds `city` as a BIGINT, inferred numerical.
+    """
+    shape = replace(SHAPES["a column's values"], stypes=())
+    connection = _connection(shape)
+    try:
+        schema = _schema(shape, _source('duckdb', connection))
+        assert_no_groups(shape.query, schema, 'customers.city', 'numerical')
+    finally:
+        connection.close()
 
 
 def test_a_source_of_your_own_is_sent_the_check_nested_along_the_path() -> None:

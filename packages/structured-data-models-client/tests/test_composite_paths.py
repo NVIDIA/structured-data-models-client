@@ -76,6 +76,8 @@ SALES = [
 THROUGH_BUDGETS = (
     'Budget.StoreKey -> Budget.(StoreKey, Month) -> Sales.(StoreKey, Month)'
 )
+#: Sales summed for each store, no path written.
+PER_STORE = 'PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Stores.StoreKey'
 
 
 class Shop:
@@ -85,6 +87,8 @@ class Shop:
 
     def __init__(self, times: dict[str, str | None]) -> None:
         self.times = times
+        self.keys: dict[str, Any] = dict(KEYS)
+        self.links = list(LINKS)
         budget = pd.DataFrame(
             BUDGETS, columns=['StoreKey', 'Month', 'Kind', 'Opened']
         )
@@ -119,9 +123,9 @@ class Shop:
             # is under test.
             warnings.simplefilter('ignore')
             options: dict[str, Any] = dict(
-                primary_keys=KEYS,
+                primary_keys=self.keys,
                 time_columns=self.times,
-                relationships=LINKS,
+                relationships=self.links,
             )
             schema = (
                 Schema.from_data(self.tables, **options)
@@ -171,6 +175,27 @@ class Shop:
             customer: float(sums.get(customer, 0.0))
             for customer in self.tables['Customers']['CustomerKey']
         }
+
+
+class StaffedShop(Shop):
+    """The shop with staff, each working at one store and making every
+    other sale: a second route from a store to its sales, beside the one
+    through its budgets."""
+
+    def __init__(self, times: dict[str, str | None]) -> None:
+        super().__init__(times)
+        sales = self.tables['Sales']
+        self.tables['Staff'] = pd.DataFrame(
+            {'StaffKey': [1, 2], 'StoreKey': ['S2', 'S3']}
+        )
+        self.tables['Sales'] = sales.assign(
+            StaffKey=[1 + i % 2 for i in range(len(sales))]
+        )
+        self.keys['Staff'] = 'StaffKey'
+        self.links += [
+            Relationship('Staff', 'StoreKey', 'Stores', 'StoreKey'),
+            Relationship('Sales', 'StaffKey', 'Staff', 'StaffKey'),
+        ]
 
 
 def listed(refusal: StructuredDataError, item: str) -> list[str]:
@@ -361,22 +386,51 @@ def test_a_misshapen_key_is_a_syntax_error(
 
 
 @pytest.mark.parametrize('source', SOURCES)
-def test_the_route_a_refusal_lists_runs_when_pasted(
+def test_the_one_route_runs_with_no_path_written(
     source: str, tmp_path: Path
 ) -> None:
-    """Sales summed for each store with no path written are refused; the
-    refusal lists the route through budgets, the hop of several columns
-    written as tuples, and that route pasted in place of the column
-    labels each store by its budgets' sales.
+    """Sales summed for each store with no path written follow the one
+    route, through budgets, and label each store as that route written
+    does: by its budgets' sales.
 
     Assumptions:
     - No link joins sales and stores; one route runs through budgets.
     """
     shop = Shop(SALES_DATED)
-    query = 'PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Stores.StoreKey'
-    refusal = shop.refusal(query, source, tmp_path)
+    written = PER_STORE.replace(
+        'Sales.Amount', f'{THROUGH_BUDGETS} -> Sales.Amount'
+    )
+    got = shop.labels(PER_STORE, source, tmp_path)
+    assert got == shop.labels(written, source, tmp_path)
+    assert got == shop.by_store('SUM')
+
+
+@pytest.mark.parametrize('source', SOURCES)
+def test_the_route_a_refusal_lists_runs_when_pasted(
+    source: str, tmp_path: Path
+) -> None:
+    """Sales summed for each store with no path written are refused where
+    two routes reach them; the refusal lists both, the route through
+    budgets with the hop of several columns written as tuples, and that
+    route pasted in place of the column labels each store by its budgets'
+    sales.
+
+    Assumptions:
+    - No link joins sales and stores; one route runs through budgets, the
+      other through the staff who made each sale.
+    - No staff works at S1, so the route through staff gives S1 no sales.
+    """
+    shop = StaffedShop(SALES_DATED)
+    refusal = shop.refusal(PER_STORE, source, tmp_path)
     assert refusal.details['reason'] == 'PQL_JOIN_MISSING_FOREIGN_KEY'
     routes = listed(refusal, 'Sales.Amount')
-    assert routes == [f'{THROUGH_BUDGETS} -> Sales.Amount']
-    pasted = query.replace('Sales.Amount', routes[0])
+    through_budgets = f'{THROUGH_BUDGETS} -> Sales.Amount'
+    assert sorted(routes) == sorted(
+        [
+            through_budgets,
+            'Staff.StoreKey -> Staff.StaffKey -> Sales.StaffKey -> '
+            'Sales.Amount',
+        ]
+    )
+    pasted = PER_STORE.replace('Sales.Amount', through_budgets)
     assert shop.labels(pasted, source, tmp_path) == shop.by_store('SUM')

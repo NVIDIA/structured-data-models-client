@@ -23,6 +23,7 @@ import pyarrow as pa
 import pytest
 import scale_shapes
 from generated_sources import InMemorySource, opened
+from test_per_value_entities import assert_no_groups
 
 from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
 from sdm_client.errors import StructuredDataError
@@ -42,6 +43,9 @@ duckdb = pytest.importorskip('duckdb')
 ROWS = 100_000
 PREDICT_AT = pd.Timestamp('2024-01-01')
 CONTEXT_AT = pd.Timestamp('2023-10-01')
+#: The column a shape groups by, declared categorical so its values name
+#: groups: frames read the 200 countries as text, which `FOR EACH` refuses.
+DECLARED = {'per value': {('customers', 'country'): 'categorical'}}
 
 
 @pytest.fixture(scope='module')
@@ -114,9 +118,14 @@ class NotNullOnlySource(InMemorySource):
         return super().answer(request, expected)
 
 
-def labelled(shape: str, tables: dict[str, Any], db: Any, query: str) -> Any:
-    """The context's examples and labels `query` gathers on `db` (frames
-    where None)."""
+def schema_of(
+    shape: str,
+    tables: dict[str, Any],
+    db: Any,
+    stypes: dict[tuple[str, str], str] | None = None,
+) -> Schema:
+    """The shape's schema on `db` (frames where None), with `stypes`, by
+    table and column, declared."""
     held = scale_shapes.SHAPES[shape]
     given = {
         'primary_keys': held['keys'],
@@ -130,6 +139,24 @@ def labelled(shape: str, tables: dict[str, Any], db: Any, query: str) -> Any:
             if db is None
             else Schema.from_source(db, **given)
         )
+    for (table, column), stype in (stypes or {}).items():
+        schema[table][column].stype = stype
+    return schema
+
+
+def labelled(
+    shape: str,
+    tables: dict[str, Any],
+    db: Any,
+    query: str,
+    stypes: dict[tuple[str, str], str] | None = None,
+) -> Any:
+    """The context's examples and labels `query` gathers on `db` (frames
+    where None), with `stypes` declared."""
+    held = scale_shapes.SHAPES[shape]
+    schema = schema_of(shape, tables, db, stypes)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
         request = PredictiveQuery(query, schema).materialize(
             indices=[held['predict']],
             model=KumoRelational(),
@@ -193,13 +220,39 @@ def test_each_label_is_the_direct_computation_on_duckdb(
 def test_a_window_open_to_the_past_labels_alike_on_every_source(
     database, shape, source, tmp_path
 ):
+    """With an entity filter over all of the past, each label is the direct
+    computation, on every source.
+
+    Assumptions:
+    - The countries `per value` groups by are declared categorical.
+    """
     target = 'SUM(facts.amount, 0, 30, days)'
     tables = frames(database, shape)
     with opened(source, tables, tmp_path) as db:
         got = labelled(
-            shape, tables, db, scale_shapes.query(shape, target, True)
+            shape,
+            tables,
+            db,
+            scale_shapes.query(shape, target, True),
+            DECLARED.get(shape),
         )
     check(database, shape, target, got)
+
+
+def test_text_is_refused_until_declared_to_name_groups(database):
+    """On frames, `FOR EACH customers.country` is refused while the
+    countries are read as text, saying to declare its semantic type.
+
+    Assumptions:
+    - Frames infer the 200 countries, held as strings, as text.
+    """
+    shape = 'per value'
+    assert_no_groups(
+        scale_shapes.query(shape, 'COUNT(facts.*, 0, 30, days)', False),
+        schema_of(shape, frames(database, shape), None),
+        'customers.country',
+        'text',
+    )
 
 
 @pytest.mark.parametrize('shape', scale_shapes.ANSWERED)

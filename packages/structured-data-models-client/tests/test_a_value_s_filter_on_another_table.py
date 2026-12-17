@@ -7,7 +7,8 @@ filter or static target names a column of another table.
 
 Each value reaches many `users` rows, through its `orders`, so a column of
 `users` has no one value for it: the entity filter `WHERE users.segment =
-'a'` and the static target `users.age > 30` are refused. The count
+'a'` is refused. The static target `users.age > 30` is refused too, as is
+any target for each value that aggregates nothing. The count
 `COUNT(orders.* WHERE users.segment = 'a', -INF, 0, days) > 0` reads the
 segment on each order by its one link to `users`, and keeps the same
 examples on every source.
@@ -70,12 +71,13 @@ def test_a_value_s_count_of_orders_on_another_table_answers_alike(
 
 
 def test_a_value_s_target_on_another_table_is_refused_by_its_code() -> None:
-    """A static target on a column of `users` for each item is refused.
+    """A static target on a column of `users` for each item is refused:
+    the target aggregates nothing.
 
     Assumptions:
-    - Each item reaches many users through its orders.
+    - `users.age > 30` reads a column, not an aggregation.
     """
-    assert refused_with(TARGET) == 'PQL_JOIN_AMBIGUOUS_TARGET_VALUE'
+    assert refused_with(TARGET) == 'PQL_TARGET_GROUP_NOT_AGGREGATED'
 
 
 @pytest.mark.parametrize('source', SOURCES)
@@ -86,7 +88,7 @@ def test_a_value_s_target_on_another_table_is_refused(
     values it is asked for and no internal name.
 
     Assumptions:
-    - Each item reaches many users through its orders.
+    - `users.age > 30` reads a column, not an aggregation.
     """
     got = asked(TARGET, source, tmp_path, indices=['x'])
 

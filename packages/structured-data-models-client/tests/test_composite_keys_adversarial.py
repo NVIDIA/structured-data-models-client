@@ -65,15 +65,11 @@ OFFSETS = [-55, -25, 5, 15]
 DESCRIBED = [r for r in ROUTES if r[1] == 'describe']
 GIVEN = [r for r in ROUTES if r[1] == 'user']
 
-#: Parked features, refused until they land.
-SEVERAL_COLUMNS = (
-    'Waits for a route of two or more links to cross a link of several columns.'
-)
+#: A parked feature, refused until it lands.
 NOT_A_KEY = (
     'Waits for a link to a column that is not a primary key to be allowed '
     'as a step of a written route.'
 )
-WAITS = pytest.mark.xfail(strict=True, reason=SEVERAL_COLUMNS)
 
 
 def on(routes: Sequence[tuple[str, str]]) -> pytest.MarkDecorator:
@@ -705,6 +701,9 @@ class Case:
     printed: tuple[str, ...] = ()
     #: A foreign key part is of another type than the parent's.
     drifts: bool = False
+    #: Semantic types declared once the schema is described: (table,
+    #: column, type).
+    stypes: tuple[tuple[str, str, str], ...] = ()
     #: The child rows reported as reaching no parent: (missing, unmatched).
     unlinked: tuple[int, int] | None = None
 
@@ -817,6 +816,8 @@ CASES: dict[str, Case] = {
         ROWS.format(entity='a', value='1.0'),
         indices=[1],
         entities=[1, 2, 3],
+        # A number names groups once it is declared to.
+        stypes=(('parents', 'a', 'ID'),),
     ),
     'a part is a link of its own': Case(
         stores_world,
@@ -866,20 +867,13 @@ CASES: dict[str, Case] = {
 }
 
 
-#: Cases left parked, their path not written: the link of several columns
-#: they cross is found by its names, not given.
-PARKED = frozenset({'relationships given'})
-
-
 def _label_cases() -> Iterator[Any]:
     for name, case in CASES.items():
-        marks = WAITS if name in PARKED else ()
         for source, declared in case.routes:
             yield pytest.param(
                 name,
                 (source, declared),
                 id=f'{name}-{source}-{declared}',
-                marks=marks,
             )
 
 
@@ -903,6 +897,8 @@ def test_each_label_is_the_plain_join(
     if '{path}' in query:
         query = query.format(path=world.path(*case.path))
     with opened(world, route, tmp_path, given) as got:
+        for table_name, column, stype in case.stypes:
+            got.schema[table_name][column].stype = stype
         answer = ask(got, query, indices=list(case.indices))
         rows = case.rows
         if '{join}' in rows:
@@ -991,6 +987,24 @@ def test_an_entity_filter_through_the_key(
             assert before.any(), (entity, anchor)
 
 
+def test_one_part_names_groups_only_once_declared_to(tmp_path: Path) -> None:
+    """A number that is one part of a key names no groups until its
+    semantic type says so: `FOR EACH parents.a` is refused on frames.
+
+    Assumptions:
+    - On frames, `parents.a` keeps its inferred numerical type.
+    """
+    keys = [(1, 1), (1, 2), (2, 1)]
+    world = keyed_world(keys, keys, [INT, INT])
+    with opened(world, ('frames', 'user'), tmp_path) as got:
+        answer = ask(
+            got, 'PREDICT COUNT(children.*, 0, 30, days) FOR EACH parents.a'
+        )
+    assert answer.error is not None
+    assert answer.error.details['reason'] == 'PQL_SCHEMA_GROUP_COLUMN_TYPE'
+    assert 'parents.a is numerical' in str(answer.error)
+
+
 @on(ROUTES)
 def test_for_in_names_values_of_one_part(
     route: tuple[str, str], tmp_path: Path
@@ -1025,14 +1039,28 @@ def test_a_parent_s_column_read_for_each_child(
         assert not wrong, f'(cid, got, want): {wrong[:10]}'
 
 
-@WAITS
-@on(ROUTES)
+@pytest.mark.parametrize(
+    'route',
+    [
+        pytest.param(
+            r,
+            id=f'{r[0]}-{r[1]}',
+        )
+        for r in ROUTES
+    ],
+)
 def test_a_link_to_one_part_when_the_child_holds_both(
     route: tuple[str, str], tmp_path: Path
 ) -> None:
     """`children.a -> parents.a` names one part of `(a, b)`; `children`
     holds `b` too, so it is read as the whole key, with a warning naming
-    `parents` and its key (design point 7)."""
+    `parents` and its key (design point 7). The count per group follows
+    its one route across that link, as the plain join does.
+
+    Assumptions:
+    - The caller names the link to one part; a catalog naming it waits.
+    - The count writes no path.
+    """
     skip_where_the_catalog_enforces(route, DANGLING)
     world = part_world('int')
     given = None

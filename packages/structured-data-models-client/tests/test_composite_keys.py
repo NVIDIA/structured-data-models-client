@@ -10,7 +10,8 @@ declares, reads the foreign key of two columns as a link, and folds both of
 its ends into one hidden column inside the core only. A query along that
 link alone has the answer a direct computation gives, on every route:
 DuckDB, SQLite, frames in memory and a caller's own source. A count of
-lines per seller crosses it and one more link, and is refused.
+lines per seller crosses it and one more link, the one route between them,
+and follows that route as if it were written.
 
 `schema.relationships` lists the link of two columns as its column pairs,
 beside the links of one column, and never holds a hidden name; the schema
@@ -82,11 +83,17 @@ TIMES = {'offers': 'listed', 'lines': 'sold'}
 THROUGH_OFFERS = (
     'PREDICT COUNT(lines.*, 0, 30, days) FOR EACH sellers.seller_id'
 )
+#: `THROUGH_OFFERS` with the path of its one route written.
+THROUGH_OFFERS_WRITTEN = (
+    'PREDICT COUNT(offers.seller_id -> offers.(offer_id, product_id) -> '
+    'lines.(offer_id, product_id) -> lines.*, 0, 30, days) '
+    'FOR EACH sellers.seller_id'
+)
 OFFERS_PER_PRODUCT = (
     'PREDICT SUM(offers.price, 0, 30, days) FOR EACH products.product_id'
 )
 FOR_EACH_OFFER = 'PREDICT COUNT(lines.*, 0, 30, days) FOR EACH offers.offer_id'
-#: The refusal of a count no path written today can reach.
+#: The refusal of a count no route reaches.
 MISSING = 'PQL_JOIN_MISSING_FOREIGN_KEY'
 
 
@@ -345,12 +352,17 @@ def context_labels(query: str, schema: Schema) -> pd.DataFrame:
 
 def expected(labels: pd.DataFrame, query: str) -> list[float]:
     """Each context row's label, computed directly: a line counts toward
-    the offer id of the offer its two columns name, at its own time; an
-    offer toward its own product."""
+    the offer id, or the seller, of the offer its two columns name, at its
+    own time; an offer toward its own product."""
     if query == FOR_EACH_OFFER:
         rows = lines().merge(offers(), on=list(KEY), suffixes=('', '_offer'))
         rows = rows.assign(
             value=1.0, time=rows['sold'], entity=rows['offer_id']
+        )
+    elif query == THROUGH_OFFERS:
+        rows = lines().merge(offers(), on=list(KEY))
+        rows = rows.assign(
+            value=1.0, time=rows['sold'], entity=rows['seller_id']
         )
     else:
         rows = offers().assign(
@@ -385,6 +397,19 @@ def assert_labels_match(query: str, schema: Schema) -> None:
     assert labels.label.tolist() == want, labels
     # Something was reached, or the comparison above proves nothing.
     assert any(want)
+
+
+def assert_follows_the_one_route(
+    schema: Schema, written: str = THROUGH_OFFERS_WRITTEN
+) -> None:
+    """Lines counted per seller with no path written label as `written`,
+    the path of their one route, does, and as computed directly."""
+    labels = context_labels(THROUGH_OFFERS, schema)
+    pd.testing.assert_frame_equal(labels, context_labels(written, schema))
+    assert len(labels), 'no context rows'
+    assert labels.label.tolist() == expected(labels, THROUGH_OFFERS), labels
+    # Something was reached, or the comparisons above prove nothing.
+    assert labels.label.any()
 
 
 def links_printed(schema: Schema) -> list[str]:
@@ -447,7 +472,11 @@ def test_relationships_given_keep_the_declared_link_of_two_columns(
 ):
     """Relationships given of one column a side leave out the link of two
     columns: the source's declaration of it is kept. A count of lines per
-    seller crosses it and one more link: refused."""
+    seller follows it and one more link, its one route, as written.
+
+    Assumptions:
+    - The source's catalog declares the link of two columns.
+    """
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         schema = Schema.from_source(
@@ -457,7 +486,7 @@ def test_relationships_given_keep_the_declared_link_of_two_columns(
         )
     assert schema['offers'].primary_key == KEY
     assert COMPOSITE_LINK in links_printed(schema)
-    assert refused(THROUGH_OFFERS, schema) == MISSING
+    assert_follows_the_one_route(schema)
 
 
 @pytest.mark.parametrize('route', ROUTES)
@@ -470,17 +499,19 @@ def test_a_rebuilt_schema_uses_only_its_declared_relationships(
 
     Assumptions:
     - The schema lists the link of two columns as its column pairs.
-    - A count of lines per seller crosses that link and one more, which is
-      refused either way.
+    - A count of lines per seller crosses that link and one more: rebuilt
+      with them, it follows that one route as written; rebuilt from none,
+      no route reaches the lines, and it is refused.
     """
     schema, _ = described(route, tmp_path)
     links = list(schema.relationships) if keep_links else []
     rebuilt = Schema(schema.tables, links, source=schema.source)
     assert list(rebuilt.relationships) == links
     assert (COMPOSITE_LINK in links_printed(rebuilt)) == keep_links
-    with pytest.raises(StructuredDataError) as refused:
-        PredictiveQuery(THROUGH_OFFERS, rebuilt).labels(10, anchor_time=ANCHOR)
-    assert refused.value.details['reason'] == 'PQL_JOIN_MISSING_FOREIGN_KEY'
+    if keep_links:
+        assert_follows_the_one_route(rebuilt)
+    else:
+        assert refused(THROUGH_OFFERS, rebuilt) == MISSING
 
 
 @pytest.mark.parametrize('source', ['custom', 'partner', 'partial'])
@@ -504,7 +535,12 @@ def test_declared_non_sql_schema_does_not_infer_compound_links(
 
 def test_a_copied_or_pickled_schema_keeps_the_link_of_two_columns(tmp_path):
     """A copy keeps the link of two columns; a count of lines per seller
-    across it and one more link is refused on each copy alike."""
+    follows it and one more link, its one route, on each copy alike, as
+    written.
+
+    Assumptions:
+    - The frames are given the link of two columns as its column pairs.
+    """
     import copy
     import pickle
 
@@ -516,7 +552,7 @@ def test_a_copied_or_pickled_schema_keeps_the_link_of_two_columns(tmp_path):
     ):
         assert list(kept.relationships) == list(schema.relationships)
         assert COMPOSITE_LINK in links_printed(kept)
-        assert refused(THROUGH_OFFERS, kept) == MISSING
+        assert_follows_the_one_route(kept)
 
 
 # --- labels through a table keyed by two columns ---------------------------
@@ -532,18 +568,18 @@ def test_labels_through_a_table_keyed_by_two_columns(route, query, tmp_path):
 
 
 @pytest.mark.parametrize('route', ROUTES)
-def test_lines_counted_per_seller_across_the_key_of_two_are_refused(
+def test_lines_per_seller_follow_the_one_route_across_the_key_of_two(
     route, tmp_path
 ):
     """Lines reach a seller across the link of two columns and the link of
-    offers to sellers: a route of two links over a link of several
-    columns, which a written path cannot name.
+    offers to sellers, the one route between them: with no path written,
+    they are counted along it as with it written, and as computed directly.
 
     Assumptions:
     - No foreign key of `lines` points at the sellers' key.
     """
     schema, _ = described(route, tmp_path)
-    assert refused(THROUGH_OFFERS, schema) == MISSING
+    assert_follows_the_one_route(schema)
 
 
 # --- a link to one column of a key of two ----------------------------------
@@ -556,8 +592,12 @@ def test_a_link_to_one_column_of_the_key_is_read_as_the_whole_key(
     """`lines.offer_id -> offers.offer_id` names one column of a key of
     two. `lines` holds both, so the best answer is the link of both, said
     in a warning naming the key and listed as its column pairs; not a
-    refusal. A count of lines per seller across it and one more link is
-    refused."""
+    refusal. A count of lines per seller follows it and one more link, its
+    one route, as written.
+
+    Assumptions:
+    - The relationships given name `lines.offer_id` alone.
+    """
     named = [
         Relationship('lines', 'offer_id', 'offers', 'offer_id'),
         OFFERS_TO_PRODUCTS,
@@ -591,7 +631,7 @@ def test_a_link_to_one_column_of_the_key_is_read_as_the_whole_key(
     ]
     assert COMPOSITE_LINK in links_printed(schema)
     assert_no_hidden_name(schema, said)
-    assert refused(THROUGH_OFFERS, schema) == MISSING
+    assert_follows_the_one_route(schema)
 
 
 def test_a_link_to_one_column_of_the_key_is_refused():
@@ -631,13 +671,30 @@ def test_for_each_one_column_of_the_key_predicts_per_value(route, tmp_path):
     Assumptions:
     - A middle table's time plays no part: line 4, sold March 16, counts
       though its offer (4, 0) is listed April 10, after the window.
+    - `offers.offer_id` is declared an ID, so its values name groups.
     """
     schema, _ = described(route, tmp_path)
+    schema['offers']['offer_id'].stype = 'ID'
     labels = context_labels(FOR_EACH_OFFER, schema)
     assert set(labels.entity) <= set(range(OFFER_IDS))
     assert len(set(labels.entity)) > 1
     assert labels.label.tolist() == expected(labels, FOR_EACH_OFFER)
     assert labels.label.any()
+
+
+def test_one_column_of_the_key_names_groups_only_as_a_group_type(tmp_path):
+    """A number that is one column of a key names no groups until its
+    semantic type says so: `FOR EACH offers.offer_id` is refused, naming
+    the column and its type.
+
+    Assumptions:
+    - On frames, `offers.offer_id` keeps its inferred numerical type.
+    """
+    schema, _ = described('frames', tmp_path)
+    with pytest.raises(StructuredDataError) as refused:
+        PredictiveQuery(FOR_EACH_OFFER, schema).labels(10, anchor_time=ANCHOR)
+    assert refused.value.details['reason'] == 'PQL_SCHEMA_GROUP_COLUMN_TYPE'
+    assert 'offers.offer_id is numerical' in str(refused.value)
 
 
 # --- every part of a key folds exactly -------------------------------------
@@ -705,7 +762,12 @@ def typed_source(kind: str, tmp_path: Path) -> DuckDBSource:
 def test_every_part_of_a_key_is_kept(route, kind, tmp_path):
     """A float, a date, a timestamp or a decimal with a fraction as one
     part of the key: the key and its link are kept. A count of lines per
-    seller across the link and one more is refused."""
+    seller follows the link and one more, its one route, as written.
+
+    Assumptions:
+    - Each product's `part` is its own, so the lines reach the offers they
+      reach by `product_id`, and count as in the untyped fixture.
+    """
     keys = {'sellers': 'seller_id', 'offers': ('offer_id', 'part')}
     keys['lines'] = 'line_id'
     with warnings.catch_warnings(record=True) as caught:
@@ -733,7 +795,9 @@ def test_every_part_of_a_key_is_kept(route, kind, tmp_path):
     assert 'lines (offer_id, part) -> offers (offer_id, part)' in links_printed(
         schema
     ), said
-    assert refused(THROUGH_OFFERS, schema) == MISSING
+    assert_follows_the_one_route(
+        schema, THROUGH_OFFERS_WRITTEN.replace('product_id', 'part')
+    )
 
 
 @pytest.mark.parametrize('route', ['duckdb', 'sqlite'])
@@ -792,9 +856,20 @@ def snapshots() -> dict[str, pd.DataFrame]:
 def test_the_time_column_can_be_one_part_of_the_key():
     """`snapshots` is keyed by `(account_id, snapshot_date)`, whose second
     column is also its time column: it orders the rows as ever, and events
-    link to the snapshot they name. A count of events per region crosses
-    that link and one more: refused."""
+    link to the snapshot they name. A count of events per region follows
+    that link and one more, its one route, as written, and as counted
+    directly.
+
+    Assumptions:
+    - Events count at their own time; a snapshot's time plays no part.
+    """
     query = 'PREDICT COUNT(events.*, 0, 30, days) FOR EACH regions.region_id'
+    written = (
+        'PREDICT COUNT(snapshots.region_id -> '
+        'snapshots.(account_id, snapshot_date) -> '
+        'events.(account_id, snapshot_date) -> events.*, 0, 30, days) '
+        'FOR EACH regions.region_id'
+    )
     tables = snapshots()
     schema = Schema.from_data(
         tables,
@@ -819,18 +894,42 @@ def test_the_time_column_can_be_one_part_of_the_key():
         'events (account_id, snapshot_date) -> '
         'snapshots (account_id, snapshot_date)' in links_printed(schema)
     )
-    assert refused(query, schema) == MISSING
+    labels = context_labels(query, schema)
+    pd.testing.assert_frame_equal(labels, context_labels(written, schema))
+    rows = tables['events'].merge(
+        tables['snapshots'], on=['account_id', 'snapshot_date']
+    )
+    want = [
+        float(
+            (
+                (rows['region_id'] == entity)
+                & (rows['ts'] > anchor)
+                & (rows['ts'] <= anchor + WINDOW)
+            ).sum()
+        )
+        for entity, anchor in zip(labels.entity, labels.anchor, strict=True)
+    ]
+    assert len(labels)
+    assert labels.label.tolist() == want
+    assert any(want)
 
 
 # --- a window read through a key of several columns, on stored text --------
 
 
-def test_a_count_through_a_key_of_two_columns_is_refused_on_both_databases(
+def test_a_count_through_a_key_of_two_columns_is_alike_on_both_databases(
     tmp_path,
 ):
-    """A count of lines per seller crosses the link of two columns and one
-    more: refused alike on SQLite, which stores its times as text, and on
-    DuckDB."""
+    """A count of lines per seller follows the link of two columns and one
+    more, its one route: alike on SQLite, which stores its times as text,
+    and on DuckDB, as written, and as counted by hand.
+
+    Assumptions:
+    - Line 3, of seller 1, is sold February 1: on the window's upper bound
+      at January 2, so counted; on its lower bound at February 1, so not.
+    - Lines 1 and 2, of sellers 1 and 2, are sold March 1; line 4, of
+      seller 2, January 1, before both windows.
+    """
     dbapi = pytest.importorskip('adbc_driver_sqlite.dbapi')
     ddl = (
         'CREATE TABLE sellers (seller_id INTEGER PRIMARY KEY, region TEXT)',
@@ -844,7 +943,11 @@ def test_a_count_through_a_key_of_two_columns_is_refused_on_both_databases(
         'INSERT INTO offers VALUES (1, 1, 1, 1.0), (1, 2, 2, 2.0)',
     )
     days = ['2025-03-01', '2025-03-01', '2025-02-01', '2025-01-01']
-    query = 'PREDICT COUNT(lines.*, 0, 30, days) FOR EACH sellers.seller_id'
+    # Each seller's lines in the 30 days after each anchor.
+    by_hand = {
+        pd.Timestamp('2025-01-02'): {1: 1.0, 2: 0.0},
+        pd.Timestamp('2025-02-01'): {1: 1.0, 2: 1.0},
+    }
     path = tmp_path / 'stored.sqlite'
     with sqlite3.connect(path) as connection:
         for statement in ddl:
@@ -867,7 +970,13 @@ def test_a_count_through_a_key_of_two_columns_is_refused_on_both_databases(
         with warnings.catch_warnings():
             warnings.simplefilter('ignore')
             schema = Schema.from_source(source)
-        assert refused(query, schema) == MISSING
+            for anchor, want in by_hand.items():
+                for query in (THROUGH_OFFERS, THROUGH_OFFERS_WRITTEN):
+                    got = PredictiveQuery(query, schema).labels(
+                        10, anchor_time=anchor
+                    )
+                    labels = dict(zip(got.ENTITY, got.TARGET, strict=True))
+                    assert labels == want, (query, anchor)
 
 
 @pytest.mark.parametrize('column', ['a', 'b'])
@@ -875,7 +984,8 @@ def test_a_tabular_question_reads_a_composite_key_as_one(column: str) -> None:
     r"""A tabular request over a table keyed by several columns resolves
     its query against the key folded into one column, as the query was
     validated, not against the key's first column: a query naming one part
-    of the key as its entity is refused alike for every part."""
+    of the key as its entity is refused alike for every part, its target a
+    column that is not aggregated for the groups the part names."""
     from sdm_client.models import KumoTabular
 
     frame = pd.DataFrame(
@@ -889,7 +999,8 @@ def test_a_tabular_question_reads_a_composite_key_as_one(column: str) -> None:
         PredictiveQuery(f'PREDICT t.y FOR EACH t.{column}', schema).materialize(
             indices=[1], model=KumoTabular()
         )
-    assert f"for a single 'values of t.{column}'" in str(refused.value)
+    assert "'t.y' is a column, not an aggregation" in str(refused.value)
+    assert f'FOR EACH t.{column} predicts' in str(refused.value)
 
 
 def test_a_column_named_as_a_folded_key_is_refused_not_read_as_the_key() -> (

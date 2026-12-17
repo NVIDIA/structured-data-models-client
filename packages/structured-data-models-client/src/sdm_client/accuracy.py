@@ -100,12 +100,17 @@ class _HeldBack:
                 code='INVALID_REQUEST',
             )
         anchor = pd.Timestamp(drawn.ANCHOR_TIMESTAMP.iloc[0])
-        request: Any = self._query.materialize(
-            indices=list(drawn.ENTITY),
-            model=self._model,
-            **({'anchor_time': anchor} if windowed else {}),
-            **self._options,
-        )
+        try:
+            request: Any = self._query.materialize(
+                indices=list(drawn.ENTITY),
+                model=self._model,
+                **({'anchor_time': anchor} if windowed else {}),
+                **self._options,
+            )
+        except StructuredDataError as error:
+            if windowed or error._sentence not in _NO_CONTEXT:
+                raise
+            raise _too_many(held_back, len(drawn)) from error
         result = self._client.predict(request, model=self._model)
         predicted = {item.id: item.prediction for item in result.items}
         rows = pd.DataFrame(
@@ -172,6 +177,31 @@ class _HeldBack:
             )
         ]
         return SHARE_CORRECT, sum(right) / len(right)
+
+
+#: The core's sentences for a request left with no context row.
+_NO_CONTEXT = ('no_context_rows', 'direct_empty')
+
+
+def _too_many(held_back: int, drawn: int) -> StructuredDataError:
+    r"""The refusal of a ``held_back`` that leaves the model no row with a
+    known answer to learn from. ``drawn`` short of ``held_back`` is every
+    such row, so their number is known."""
+    known = (
+        f'; {drawn} rows have a known answer, so hold back fewer than {drawn}'
+        if drawn < held_back
+        else ''
+    )
+    return StructuredDataError(
+        f'holding back {held_back} rows leaves no row with a known answer for '
+        f'the model to learn from: pass a smaller held_back{known}',
+        code='INVALID_REQUEST',
+        details={
+            'field': 'held_back',
+            'held_back': held_back,
+            'known': drawn if drawn < held_back else None,
+        },
+    )
 
 
 def _class(value: Any) -> str:

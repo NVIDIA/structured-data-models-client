@@ -111,6 +111,11 @@
    "facts",
    "value",
    "categorical"
+  ],
+  [
+   "p1",
+   "p1_id",
+   "ID"
   ]
  ],
  "tables": [

@@ -407,3 +407,72 @@ def test_held_back_must_be_a_positive_whole_number(tmp_path):
             )
     assert refused.value.code == 'INVALID_REQUEST'
     assert 'held_back is 0' in str(refused.value)
+
+
+#: The refusal of a held_back that leaves the model nothing to learn from.
+TOO_MANY = (
+    '[INVALID_REQUEST] holding back {} rows leaves no row with a known '
+    'answer for the model to learn from: pass a smaller held_back'
+)
+
+
+@pytest.mark.parametrize(
+    'held_back, said',
+    [
+        (
+            100,
+            TOO_MANY.format(100)
+            + '; 24 rows have a known answer, so hold back fewer than 24',
+        ),
+        (24, TOO_MANY.format(24)),
+    ],
+    ids=['more-than-known', 'all-known'],
+)
+def test_holding_back_every_known_answer_is_refused_before_any_call(
+    held_back, said, tmp_path, requests_mock
+):
+    """A query with no window whose rows with a known answer are all held
+    back leaves no context: it is refused before any model call, saying to
+    hold back fewer, and how many rows have an answer where that is known.
+
+    Assumptions:
+    - All 24 customers have a preference.
+    - Asking for 100 draws all 24, so their number is known; asking for 24
+      draws 24 and cannot tell whether more exist.
+    """
+    with (
+        described('frames', purchases(), tmp_path) as schema,
+        SDMClient(URL, max_retries=0) as client,
+    ):
+        with pytest.raises(StructuredDataError) as refused:
+            PredictiveQuery(PREFERENCE, schema).accuracy_report(
+                client, model=KumoRelational(), held_back=held_back
+            )
+    assert str(refused.value) == said
+    assert not requests_mock.called
+
+
+def test_the_tabular_route_refuses_holding_back_every_known_answer(
+    requests_mock,
+):
+    """The Tabular route refuses the same way.
+
+    Assumptions:
+    - All 24 customers of the single table have a preference.
+    """
+    customers = purchases()['Customers'].assign(
+        Score=[float(k % 5) for k in range(24)]
+    )
+    schema = Schema.from_data(
+        {'Customers': customers}, primary_keys={'Customers': 'CustomerKey'}
+    )
+    with SDMClient(URL, max_retries=0) as client:
+        with pytest.raises(StructuredDataError) as refused:
+            PredictiveQuery(PREFERENCE, schema).accuracy_report(
+                client, model=KumoTabular(), held_back=100
+            )
+    assert str(refused.value) == (
+        TOO_MANY.format(100)
+        + '; 24 rows have a known answer, so hold back fewer than 24'
+    )
+    assert not requests_mock.called

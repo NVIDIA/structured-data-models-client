@@ -209,14 +209,11 @@ def test_a_column_read_across_one_of_two_links_follows_its_written_path():
     assert oracle.label(case, found, 1, ANCHOR) == 20.0
 
 
-@pytest.mark.parametrize(
-    'linked,reason',
-    [(True, 'linked-target'), (False, 'missing-foreign-key')],
-)
-def test_a_column_read_for_each_value_has_no_answer(linked, reason):
+@pytest.mark.parametrize('linked', [True, False])
+def test_a_column_read_for_each_value_has_no_answer(linked):
     """A column of `d0` read for each kind of fact has no answer, though
-    each fact links up to `d0`: a kind holds many facts. Refused as many
-    rows where facts link to `d0`, else as no foreign key.
+    each fact links up to `d0`: a kind holds many facts. Refused as a
+    column that is not aggregated, whether or not facts link to `d0`.
 
     Assumptions:
     - The table of the kinds leads only down to the facts holding them.
@@ -234,7 +231,7 @@ def test_a_column_read_for_each_value_has_no_answer(linked, reason):
     case.question = replace(case.question, target='linked-static')
     with pytest.raises(oracle.NoAnswer) as error:
         oracle.answer(case, context_anchor=ANCHOR)
-    assert error.value.reason == reason
+    assert error.value.reason == 'group-not-aggregated'
 
 
 def test_single_hop_preserves_permissive_unlinked_rows():

@@ -403,6 +403,11 @@
    "facts",
    "value",
    "ID"
+  ],
+  [
+   "p1",
+   "p1_id",
+   "ID"
   ]
  ],
  "tables": [

@@ -19,7 +19,10 @@ search:
   either way it is one step up.
 - **An aggregation's route** is the path the query writes (the case's
   `route`); with none written, the one link from the aggregated table to
-  the key of the entity's table. No such link, or two, has no answer.
+  the key of the entity's table. Two such links have no answer. With no
+  such link, the language follows the one route that can be followed; the
+  shapes drawn here with no such link (a table beside or below `facts`)
+  have no such route either, so they have no answer.
   Where the entity is the values of a column, the route reaches its
   table, and each row counts toward its value.
 - **A column of another table** is read on the rows of its home: the
@@ -541,6 +544,15 @@ def answer(case: Any, *, context_anchor: pd.Timestamp | None = None) -> Answer:
     # A column read for each value of a column is read on their table.
     values = home_column if grown.topology.entity == 'value' else None
     static_read = {'linked-static': 'd0', 'parent-static': 'countries'}
+    # A value, or one column of a key of several, names a group of rows: a
+    # column read for it must be aggregated (owner, 17 Dec).
+    if target in static_read and grown.topology.entity in (
+        'value',
+        'composite',
+    ):
+        raise NoAnswer(
+            'group-not-aggregated', f'{target} for each value of {grown.entity}'
+        )
     if target in static_read:
         read = static_read[target]
         read_route(case, home, read, 'target', grown.read, values)
@@ -558,9 +570,11 @@ def answer(case: Any, *, context_anchor: pd.Timestamp | None = None) -> Answer:
         stype == 'numerical' or (stype == 'categorical' and numbers)
     ):
         raise NoAnswer('aggregate', f'{target} of a {stype} column')
-    # The least and greatest value of any column a model predicts: a number,
-    # a category or an ID (`aggregation-types.md`).
-    if target in ('MIN', 'MAX') and stype not in PREDICTABLE:
+    # The least and greatest value of a number, also one declared a
+    # category or an ID; never of text or a yes/no (owner, 17 Dec).
+    if target in ('MIN', 'MAX') and not (
+        stype == 'numerical' or (stype in ('categorical', 'ID') and numbers)
+    ):
         raise NoAnswer('aggregate', f'{target} of a {stype} column')
     # A distinct count is a count whatever its column holds.
     if target in ('FIRST', 'LAST', 'static') and (stype not in PREDICTABLE):

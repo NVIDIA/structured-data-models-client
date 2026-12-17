@@ -146,6 +146,11 @@
    "facts",
    "value",
    "numerical"
+  ],
+  [
+   "p1",
+   "p1_id",
+   "ID"
   ]
  ],
  "tables": [

@@ -2,16 +2,16 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Which columns an aggregation takes (`aggregation-types.md`): a count of
-any column, `MIN` and `MAX` of a category, an ID or a time by value, any of
-them inside a condition, and a ranking of any column. One table of cases,
-each label checked against pandas on every source."""
+"""Which columns an aggregation takes (`aggregation-types.md`). A count
+takes any column. `MIN` and `MAX` take a number, also one declared an ID,
+with a warning. They take a time inside a condition, and no category
+anywhere. A ranking takes any column. One table of cases, each label
+checked against pandas on every source."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import pandas as pd
 import pyarrow as pa
@@ -30,9 +30,19 @@ from customer_journeys import (
     materialized,
     purchases,
 )
-from test_composite_keys_adversarial import ANCHOR, GIVEN, ask, on, opened
+from test_composite_keys_adversarial import (
+    ANCHOR,
+    GIVEN,
+    Opened,
+    ask,
+    on,
+    opened,
+)
 
-from sdm_client import PredictiveQuery
+from sdm_client import PredictiveQuery, StructuredDataError
+from sdm_client._rust import codec, results
+from sdm_client._rust.run import run
+from sdm_client._rust.spec import held_schema
 
 DAY = pd.Timedelta(days=1)
 
@@ -319,45 +329,100 @@ def present(values: pd.Series) -> int:
     return int(values.notna().sum())
 
 
-def by_bytes(pick: Callable[[list[str]], str]) -> Callable[[pd.Series], Any]:
-    return lambda values: pick(sorted(values.dropna(), key=str.encode))
+class Core:
+    """What the core says of queries over an opened world's schema."""
+
+    def __init__(self, got: Opened) -> None:
+        self.schema = got.schema
+
+    def refused(self, query: str) -> tuple[str, str]:
+        """The code and words of the refusal of `query`. Labels carry the
+        code; a materialized request's refusal does not."""
+        with pytest.raises(StructuredDataError) as refused:
+            PredictiveQuery(query, self.schema).labels(4, anchor_time=ANCHOR)
+        return str(refused.value.details['reason']), str(refused.value)
+
+    def warnings(self, query: str) -> list[str]:
+        """The codes of the warnings validating `query` gives. The client
+        does not show them."""
+        validated = results.expect(
+            run(
+                {
+                    'op': 'validate_query',
+                    'query': 1,
+                    'schema': 2,
+                    'profile': {'name': 'RELATIONAL', 'model': None},
+                },
+                {
+                    1: codec.attachment(codec.question(query)),
+                    2: codec.attachment(held_schema(self.schema)),
+                },
+            ).result,
+            results.Validated,
+        )
+        return [
+            d.code for d in validated.diagnostics if d.severity == 'warning'
+        ]
 
 
-# name, target, stype set on a column, task (or None: refused), fold of the
-# window's rows of the target column for the oracle.
-CASES: list[tuple[str, str, tuple[str, str] | None, str | None, Any]] = [
-    (
+#: The refusal of `MIN` or `MAX` of a category, wherever it is written.
+UNSUPPORTED = (
+    'PQL_MODEL_UNSUPPORTED_AGGREGATION_COLUMN',
+    'Aggregations of categorical columns are not supported in the '
+    'foundation model queries.',
+)
+
+
+class Case(NamedTuple):
+    """An aggregation as the target, answered or refused on every source."""
+
+    name: str
+    target: str
+    #: A column of `orders` and the semantic type declared of it.
+    stype: tuple[str, str] | None
+    #: The task, or None where the query is refused.
+    task: str | None
+    #: A column, and the fold of its rows in the window: the oracle.
+    oracle: Any = None
+    #: The code and words of the refusal, where checked.
+    refusal: tuple[str, str] | None = None
+    #: The code of a warning the core gives.
+    warning: str | None = None
+
+
+CASES = [
+    Case(
         'count of text',
         'COUNT(orders.note, 0, 30, days)',
         None,
         'regression',
         ('note', present),
     ),
-    (
+    Case(
         'max of category',
         'MAX(orders.cat, 0, 30, days)',
         ('cat', 'categorical'),
-        'multiclass_classification',
-        ('cat', by_bytes(lambda v: v[-1])),
+        None,
+        refusal=UNSUPPORTED,
     ),
-    (
+    Case(
         'min of category',
         'MIN(orders.cat, 0, 30, days)',
         ('cat', 'categorical'),
-        'multiclass_classification',
-        ('cat', by_bytes(lambda v: v[0])),
+        None,
+        refusal=UNSUPPORTED,
     ),
-    (
+    Case(
         'max of an ID number',
         'MAX(orders.code, 0, 30, days)',
         ('code', 'ID'),
         'multiclass_classification',
         ('code', pd.Series.max),
+        warning='PQL_TYPE_AGGREGATION_WANTS_NUMERIC_TEXT_OR_TIME',
     ),
-    (
+    Case(
         'min of a time is not predicted',
         'MIN(orders.ship, 0, 30, days)',
-        None,
         None,
         None,
     ),
@@ -365,27 +430,36 @@ CASES: list[tuple[str, str, tuple[str, str] | None, str | None, Any]] = [
 
 
 @on(GIVEN)
-@pytest.mark.parametrize('case', CASES, ids=[c[0] for c in CASES])
+@pytest.mark.parametrize('case', CASES, ids=[c.name for c in CASES])
 def test_each_aggregation_type(
-    case: tuple[Any, ...], route: tuple[str, str], tmp_path: Path
+    case: Case, route: tuple[str, str], tmp_path: Path
 ) -> None:
-    _, target, stype, task, oracle = case
+    """Each case is refused, or answered with its task and the labels
+    pandas computes. Where a case names a refusal or a warning, the core
+    gives it.
+
+    Assumptions:
+    - `orders.cat` holds text; `orders.code` holds integers.
+    """
+    query = f'PREDICT {case.target} FOR EACH customers.cid'
     with opened(world(), route, tmp_path) as got:
-        if stype is not None:
-            got.schema['orders'][stype[0]].stype = stype[1]
-        answer = ask(
-            got,
-            f'PREDICT {target} FOR EACH customers.cid',
-            indices=[0, 1],
-        )
-        if task is None:
+        if case.stype is not None:
+            got.schema['orders'][case.stype[0]].stype = case.stype[1]
+        answer = ask(got, query, indices=[0, 1])
+        if case.task is None:
             assert answer.error is not None
+            if case.refusal is not None:
+                code, said = Core(got).refused(query)
+                assert code == case.refusal[0], said
+                assert case.refusal[1] in said, said
             return
         assert answer.error is None, answer.error
+        if case.warning is not None:
+            assert case.warning in Core(got).warnings(query)
         for payload in answer.request.payloads:
-            assert payload['task']['kind'] == task
+            assert payload['task']['kind'] == case.task
         orders = got.oracle('SELECT * FROM orders')
-        column, fold = oracle
+        column, fold = case.oracle
         for _, row in answer.labels().iterrows():
             rows = orders[
                 (orders['cid'] == row['entity'])
@@ -396,24 +470,29 @@ def test_each_aggregation_type(
 
 
 @on(GIVEN)
-def test_min_and_max_of_any_column_inside_a_condition(
+def test_min_and_max_inside_a_condition_take_no_category(
     route: tuple[str, str], tmp_path: Path
 ) -> None:
-    """In an entity filter nothing is predicted: `MAX` of a category, a
-    `COUNT` of text and `MIN` of a time each choose the examples."""
+    """In an entity filter nothing is predicted: a `COUNT` of text and
+    `MIN` of a time each choose the examples. `MAX` of a category is
+    refused there, as it is as the target.
+
+    Assumptions:
+    - `orders.cat` holds text, read as a category.
+    """
+    each = 'PREDICT COUNT(orders.*, 0, 30, days) FOR EACH customers.cid WHERE '
     with opened(world(), route, tmp_path) as got:
         for where in (
-            "MAX(orders.cat, -INF, 0, days) = 'c'",
             'COUNT(orders.note, -INF, 0, days) > 3',
             'MIN(orders.ship, -INF, 0, days) < 2024-01-01',
         ):
-            answer = ask(
-                got,
-                'PREDICT COUNT(orders.*, 0, 30, days) '
-                f'FOR EACH customers.cid WHERE {where}',
-                indices=[0, 1],
-            )
+            answer = ask(got, each + where, indices=[0, 1])
             assert answer.error is None, (where, answer.error)
+        code, said = Core(got).refused(
+            each + "MAX(orders.cat, -INF, 0, days) = 'c'"
+        )
+    assert code == UNSUPPORTED[0], said
+    assert UNSUPPORTED[1] in said, said
 
 
 @on(GIVEN)

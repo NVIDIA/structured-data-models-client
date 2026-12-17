@@ -118,6 +118,17 @@ REGISTER: list[Refusal] = [
         approved='2026-12-02',
     ),
     Refusal(
+        reason='group-not-aggregated',
+        sentence='unresolved',
+        why='FOR EACH a value, or one column of a key of several, predicts '
+        'for each group of rows holding it; a plain column is one value for '
+        'each row, not one for the group.',
+        remedy='Aggregate the column over a window, such as COUNT, SUM or '
+        'LAST.',
+        says=('is a column, not an aggregation',),
+        approved='2026-12-17',
+    ),
+    Refusal(
         reason='event-column',
         sentence='unresolved',
         why='The entity filter compares one value for each entity; a column '

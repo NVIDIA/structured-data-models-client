@@ -193,6 +193,12 @@ def test_a_filter_count_by_another_table_s_date_is_refused(source, tmp_path):
 
 @pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
 def test_dated_value_routes_keep_both_signs_of_zero(source, tmp_path):
+    """For each value of `score`, -0.0 and 0.0 are one value, whose label
+    adds up the amounts of both.
+
+    Assumptions:
+    - `score` is declared categorical, so its values name groups.
+    """
     import test_per_value_entities as fixture
 
     data = {
@@ -222,12 +228,40 @@ def test_dated_value_routes_keep_both_signs_of_zero(source, tmp_path):
             if db is None
             else Schema.from_source(db, **given)
         )
+        schema['customers']['score'].stype = 'categorical'
         request, _ = fixture.materialize(
             fixture.SUM_PER_CITY + 'customers.score', schema, [1.5]
         )
     labels = fixture.labels_of(request)
     assert labels.label.tolist() == fixture.expected(labels, 'score')
     assert labels.loc[labels.entity == 0.0, 'label'].tolist() == [148.0]
+
+
+def test_a_custom_source_s_score_is_refused_until_declared_to_name_groups():
+    """On a custom source, `FOR EACH customers.score` is refused while the
+    score is read as numerical, saying to declare its semantic type.
+
+    Assumptions:
+    - The source infers the float `score` numerical.
+    """
+    import test_per_value_entities as fixture
+
+    tables = {
+        'customers': pa.Table.from_pandas(fixture.customers()),
+        'transactions': pa.Table.from_pandas(fixture.transactions()),
+    }
+    schema = Schema.from_source(
+        PartialPartnerSource(tables),
+        primary_keys=fixture.KEYS,
+        time_columns=fixture.TIMES,
+        relationships=[fixture.LINK],
+    )
+    fixture.assert_no_groups(
+        fixture.SUM_PER_CITY + 'customers.score',
+        schema,
+        'customers.score',
+        'numerical',
+    )
 
 
 @pytest.mark.parametrize(

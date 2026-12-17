@@ -141,24 +141,35 @@ def test_related_labels_filters_and_hidden_answers(source, tmp_path):
                 assert 'TARGET' not in instance or instance.TARGET.isna().all()
 
 
-def test_a_region_keyed_by_two_columns_is_refused_as_a_target():
-    """A region whose key has two columns cannot be read as a target: with
-    no path there is none to write, and the written one names no link.
+def test_a_region_keyed_by_two_columns_is_read_along_its_one_route():
+    """A region whose key has two columns is read as a target along the
+    one route to it, with no path written, as with the path written over
+    both columns; a path written over one of them names no link.
 
     Assumptions:
     - Regions are keyed by `Tenant` and `RegionKey`; References point at
-      them by both.
+      them by both, to the region of the same position.
+    - Customers 19 to 23 miss a link or reach a region with no name.
     """
     data, options = world(composite=True)
     schema = Schema.from_data(data, **options)
     bare = 'PREDICT Regions.RegionName FOR EACH Customers.CustomerKey'
-    for query, reason in [
-        (bare, 'PQL_JOIN_MISSING_FOREIGN_KEY'),
-        (TARGET, 'PQL_JOIN_PATH_NOT_A_LINK'),
-    ]:
-        with pytest.raises(StructuredDataError) as error:
-            PredictiveQuery(query, schema).labels(100)
-        assert error.value.details['reason'] == reason, query
+    written = (
+        'PREDICT Customers.ReferenceKey -> References.ReferenceKey -> '
+        'References.(Tenant, RegionKey) -> Regions.(Tenant, RegionKey) -> '
+        'Regions.RegionName FOR EACH Customers.CustomerKey'
+    )
+    labels = [
+        PredictiveQuery(query, schema).labels(100) for query in (bare, written)
+    ]
+    for got in labels:
+        assert dict(zip(got.ENTITY, got.TARGET, strict=True)) == {
+            i: ['north', 'south', 'west'][i % 3] for i in range(19)
+        }
+    pd.testing.assert_frame_equal(*labels)
+    with pytest.raises(StructuredDataError) as error:
+        PredictiveQuery(TARGET, schema).labels(100)
+    assert error.value.details['reason'] == 'PQL_JOIN_PATH_NOT_A_LINK'
 
 
 @pytest.mark.parametrize('source', SOURCES)

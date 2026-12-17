@@ -12,6 +12,9 @@ added up per city. The graph the model sees gains a table of the values, with
 a size feature that counts only the members it may see, and a link from each
 member to its value.
 
+The column's semantic type must be an ID, a category or a time. A column
+read as another, such as numerical, is refused until declared one of these.
+
 A `WHERE` on another customer column filters which members count; one on the
 value or on an aggregate filters which values are predicted. A link that
 points at a column that is not unique (issue 5) goes through the same table of
@@ -261,11 +264,20 @@ ALL_CITIES = sorted({c for c in CITIES if c is not None})
 def test_sales_alone_preserves_repeated_purchases_per_customer(
     source, tmp_path
 ):
+    """Each value of `Sales.CustomerKey` adds up its sales, repeated
+    purchases included.
+
+    Assumptions:
+    - `Sales` alone is given, so `CustomerKey` links nothing.
+    - `CustomerKey` is declared categorical, as the sources other than
+      frames infer it. Frames infer it numerical, which `FOR EACH` refuses.
+    """
     tables = {'Sales': purchases()['Sales']}
     asked = list(reversed(range(24)))
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
         with described(source, tables, tmp_path) as schema:
+            schema['Sales']['CustomerKey'].stype = 'categorical'
             request = materialized(
                 CUSTOMER_SUM + 'Sales.CustomerKey', schema, asked
             )
@@ -520,11 +532,62 @@ def normal(column: str, value: Any) -> Any:
     return float(value)
 
 
-@pytest.mark.parametrize('column', ['score', 'born', 'vip'])
-def test_a_float_timestamp_or_boolean_column_is_a_value_entity(column):
+def assert_no_groups(
+    query: str, described: Schema, column: str, stype: str
+) -> None:
+    """`query`, for each value of `column`, is refused: the refusal names
+    `column` and its semantic type `stype`, and says to declare its
+    semantic type. Labels carry the code; a materialized request's refusal
+    does not."""
+    with pytest.raises(StructuredDataError) as refused:
+        PredictiveQuery(query, described).labels(10, anchor_time=ANCHOR)
+    said = str(refused.value)
+    reason = refused.value.details['reason']
+    assert reason == 'PQL_SCHEMA_GROUP_COLUMN_TYPE', said
+    assert f'but {column} is {stype}.' in said, said
+    assert (
+        'Declare its semantic type as one of these where its values name '
+        'groups.'
+    ) in said, said
+
+
+def test_a_column_of_numbers_is_refused_until_declared_to_name_groups():
+    """`FOR EACH customers.score` is refused while the score is read as
+    numerical, saying to declare its semantic type.
+
+    Assumptions:
+    - `score` holds floats, inferred numerical.
+    """
+    assert_no_groups(
+        f'{SUM_PER_CITY}customers.score',
+        schema(),
+        'customers.score',
+        'numerical',
+    )
+
+
+@pytest.mark.parametrize(
+    'column, declared',
+    [('score', 'categorical'), ('born', None), ('vip', None)],
+    ids=['score', 'born', 'vip'],
+)
+def test_a_float_timestamp_or_boolean_column_is_a_value_entity(
+    column, declared
+):
+    """Each value of a float, a timestamp or a boolean column is an entity,
+    and adds up its members' amounts.
+
+    Assumptions:
+    - The float `score` is declared categorical: it is otherwise read as
+      numerical, which `FOR EACH` refuses.
+    - The timestamp and the boolean keep their inferred types.
+    """
+    described = schema()
+    if declared is not None:
+        described['customers'][column].stype = declared
     request, _ = materialize(
         f'{SUM_PER_CITY}customers.{column}',
-        schema(),
+        described,
         customers()[column].tolist()[:1],
     )
     labels = labels_of(request)
@@ -536,7 +599,14 @@ def test_a_float_timestamp_or_boolean_column_is_a_value_entity(column):
 
 
 def test_minus_zero_and_zero_are_one_value():
-    request, _ = materialize(f'{SUM_PER_CITY}customers.score', schema(), [0.0])
+    """-0.0 and 0.0 of `score` are one value, written 0.0.
+
+    Assumptions:
+    - `score` is declared categorical, so its values name groups.
+    """
+    described = schema()
+    described['customers']['score'].stype = 'categorical'
+    request, _ = materialize(f'{SUM_PER_CITY}customers.score', described, [0.0])
     labels = labels_of(request)
     zeros = labels[(labels.anchor == ANCHOR) & (labels.entity == 0.0)]
     assert len(zeros) == 1, labels
@@ -887,6 +957,12 @@ def test_missing_values_name_original_numeric_strings_and_bound_the_message(
     field,
     tmp_path,
 ):
+    """Values asked for that no row holds are refused by their text as
+    given, the first five named and the rest counted.
+
+    Assumptions:
+    - `score` is declared categorical, so its values name groups.
+    """
     ids = ['0099.0', '0078.00', '064.0', '0123', '0909.0', '0811.0', '0701.00']
     options = {'context_indices': ids} if field == 'context_indices' else {}
     from test_linked_dates import described as describe_tables
@@ -896,6 +972,7 @@ def test_missing_values_name_original_numeric_strings_and_bound_the_message(
         relationships=[LINK], primary_keys=KEYS, time_columns=TIMES
     )
     with describe_tables(source, data, options_schema, tmp_path) as held:
+        held['customers']['score'].stype = 'categorical'
         with pytest.raises(StructuredDataError) as raised:
             materialize(
                 SUM_PER_CITY + 'customers.score',

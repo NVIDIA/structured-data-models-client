@@ -5,9 +5,9 @@
  "expected": {
   "code": "INVALID_REQUEST",
   "one_of": [],
-  "refusal": "linked-target",
+  "refusal": "group-not-aggregated",
   "says": [
-   "we have found multiple"
+   "is a column, not an aggregation"
   ]
  },
  "indices": [
@@ -111,6 +111,11 @@
    "facts",
    "value",
    "categorical"
+  ],
+  [
+   "p1",
+   "p1_id",
+   "ID"
   ]
  ],
  "tables": [
