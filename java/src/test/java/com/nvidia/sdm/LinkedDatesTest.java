@@ -132,7 +132,8 @@ class LinkedDatesTest {
         } finally { System.setErr(old); }
         String warning = output.toString(StandardCharsets.UTF_8);
         assertTrue(warning.contains("24 of 576 source row(s)"), warning);
-        assertTrue(warning.contains("Sales.OrderDateKey.DateKey.Date"), warning);
+        assertTrue(warning.contains("Sales.OrderDateKey -> DateReferences.ReferenceKey -> DateReferences.DateKey "
+            + "-> Dates.DateKey -> Dates.Date"), warning);
       }
     }
   }

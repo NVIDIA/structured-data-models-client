@@ -36,7 +36,7 @@ import org.junit.jupiter.params.provider.ValueSource;
  * gains a table of the values, with a size feature that counts only the members the model may see.
  * A {@code WHERE} on another customer column filters which members count; one on the value or on
  * an aggregate filters which values are predicted. A link to a column that is not unique (issue 5)
- * goes through the same table of values. The same fixture as the Python test {@code
+ * is refused as the schema is built. The same fixture as the Python test {@code
  * test_per_value_entities.py}; the design is {@code docs/development/designs/per-value-entities.md}.
  */
 @SuppressWarnings("unchecked")
@@ -560,30 +560,34 @@ class PerValueEntitiesTest {
     for (String word : List.of("PARIS", "Atlantis", "'Paris'", "'paris'")) assertTrue(message.contains(word), message);
   }
 
-  // --- a link to a column that is not unique (issue 5) ------------------------------------------
+  // --- a link to a column that is not unique (issue 5): refused --------------------------------
 
   static final String TARGETS_PER_STORE = "PREDICT SUM(targets.amount, 0, 30, days) FOR EACH stores.sid";
 
-  /** Today's refusal of {@link #TARGETS_PER_STORE}: no foreign key of targets points at the stores' key. */
+  /**
+   * Today's refusal of {@link #TARGETS_PER_STORE}: the link {@code stores.region -> targets.region}
+   * points at a column that repeats, neither a key nor declared unique, and is refused as the schema
+   * is built.
+   */
   static void assertTargetsPerStoreIsRefused() {
     var error = assertThrows(StructuredDataException.class, () -> materialize(TARGETS_PER_STORE,
         schema(List.of("stores", "targets"), List.of(TO_REGION)), List.of(3L)));
-    assertEquals("PQL_JOIN_MISSING_FOREIGN_KEY", error.details().get("reason"), error.getMessage());
+    assertEquals("not_the_key", error.details().get("reason"), error.getMessage());
   }
 
   /**
-   * Each store's targets, through the region it shares with them, wait for a link to a column that
-   * is not a key to be a step of a route; until then the sum is refused.
+   * Each store's targets, through the region it shares with them, cannot be asked: a link to a
+   * column that repeats is refused as the schema is built.
    *
-   * <p>Assumptions: {@code stores.region -> targets.region} links to a column that is not the key.
+   * <p>Assumptions: {@code targets.region} repeats, so it cannot be declared unique.
    */
   @Test void aLinkToARepeatedColumnCountsEachRowOnce() {
     assertTargetsPerStoreIsRefused();
   }
 
   /**
-   * The table of region values, from both sides of the link, waits as the test above does; until
-   * then the request is refused.
+   * No table of region values is built from both sides of the link: the link is refused as the test
+   * above shows.
    *
    * <p>Assumptions: as above.
    */

@@ -459,6 +459,10 @@
                   <exclude>com.nvidia.sdm.PredictiveQuery#windowOn(java.lang.String)</exclude>
                   <!-- Removed with windowOn(String): its getter. -->
                   <exclude>com.nvidia.sdm.PredictiveQuery#windowOn()</exclude>
+                  <!-- Removed: the core has no unique-link edit; withUniqueColumns declares the column a link points at. -->
+                  <exclude>com.nvidia.sdm.Schema#withUniqueRelationship(com.nvidia.sdm.Relationship)</exclude>
+                  <!-- Removed with it: the mode that let unmatched source rows through. -->
+                  <exclude>com.nvidia.sdm.Schema#withUniqueRelationship(com.nvidia.sdm.Relationship,boolean)</exclude>
                 </excludes>
               </parameter>
             </configuration>

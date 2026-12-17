@@ -135,25 +135,29 @@ class PartialSourceJourneyTest {
     }
   }
 
-  /** Today's refusal of a sum over the link to {@code Products.ProductCode}, a column that is not the key. */
-  static void assertRefusedOverTheUniqueLink(Schema unique) {
-    var error = assertThrows(StructuredDataException.class, () -> labels(unique, SUM + "Products.ProductKey"));
-    assertEquals("PQL_JOIN_MISSING_FOREIGN_KEY", error.details().get("reason"), error.getMessage());
+  /** Sales reach a product by its code, a column of Products declared unique, in place of its key. */
+  static Schema byCode(Schema schema) {
+    return schema.withoutRelationship(PRODUCT_KEY).withUniqueColumns("Products", "ProductCode")
+        .withRelationship(PRODUCT_CODE);
   }
 
   /**
-   * First and last resolve ties by the order date. A duplicate or unmatched code is refused by the
-   * unique link's own check. The sums over that link wait for a link to a column declared unique to
-   * be a hop of a route; until then each is refused.
+   * Sums over a link to a column declared unique are each product's own sales; first and last resolve
+   * ties by the order date. A repeated code stops the run, naming the column; a code no product holds
+   * reaches no product.
    *
-   * <p>Assumptions: {@code Sales.ProductCode} links to {@code Products.ProductCode}, which is not the
-   * key; the duplicate and unmatched variants break that column.
+   * <p>Assumptions: product i holds code 'P' || i; the duplicate variant gives product 2 the code 'P1',
+   * and the unmatched variant gives customer 0's sales a code no product holds.
    */
   @ParameterizedTest @ValueSource(booleans = {false, true})
   void alternateKeysValidateAndFirstLastResolveTies(boolean partial) throws Exception {
     try (var fixture = new Fixture(partial, "")) {
-      assertRefusedOverTheUniqueLink(fixture.schema.withoutRelationship(PRODUCT_KEY)
-          .withRelationship(PRODUCT_CODE).withUniqueRelationship(PRODUCT_CODE, true));
+      var totals = labels(byCode(fixture.schema), SUM + "Products.ProductKey");
+      assertEquals(42, totals.size());
+      // The unassigned customer purchase still belongs to product 1, so it contributes 999.
+      assertEquals(1155.0, ((Number) totals.get(1L)).doubleValue());
+      assertEquals(156.0, ((Number) totals.get(2L)).doubleValue());
+      assertEquals(390.0, ((Number) totals.get(6L)).doubleValue());
       for (String operation : List.of("FIRST", "LAST")) {
         var found = labels(fixture.schema, "PREDICT " + operation
             + "(Sales.ProductKey, 0, 30, days ON " + ORDER_DATE + ") FOR EACH Customers.CustomerKey");
@@ -162,15 +166,13 @@ class PartialSourceJourneyTest {
           assertEquals(operation.equals("FIRST") ? 1L : 6L, ((Number) value).longValue());
       }
     }
-    for (String variant : List.of("duplicate", "unmatched")) {
-      try (var fixture = new Fixture(partial, variant)) {
-        var unique = fixture.schema.withoutRelationship(PRODUCT_KEY)
-            .withRelationship(PRODUCT_CODE).withUniqueRelationship(PRODUCT_CODE);
-        var error = assertThrows(StructuredDataException.class,
-            () -> labels(unique, SUM + "Products.ProductKey"));
-        assertTrue(error.getMessage().contains(variant.equals("duplicate") ? "more than one row" : "unmatched"), error::getMessage);
-        if (variant.equals("unmatched")) assertRefusedOverTheUniqueLink(unique.withUniqueRelationship(PRODUCT_CODE, true));
-      }
+    try (var fixture = new Fixture(partial, "duplicate")) {
+      var error = assertThrows(StructuredDataException.class,
+          () -> labels(byCode(fixture.schema), SUM + "Products.ProductKey"));
+      assertTrue(error.getMessage().contains("Products.ProductCode"), error::getMessage);
+    }
+    try (var fixture = new Fixture(partial, "unmatched")) {
+      assertEquals(42, labels(byCode(fixture.schema), SUM + "Products.ProductKey").size());
     }
   }
 

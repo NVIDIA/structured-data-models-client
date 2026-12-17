@@ -385,7 +385,7 @@ public final class Schema {
     List<Table> changed = new ArrayList<>(tables);
     changed.set(changed.indexOf(table), new Table(table.name(), table.sourceName(), columns,
         table.primaryKey(), table.timeColumn().orElse(null), table.endTimeColumn().orElse(null),
-        table.duplicateKeysOrNull(), table.calculatedColumns()));
+        table.duplicateKeysOrNull(), table.calculatedColumns(), table.uniqueColumns()));
     Schema result = new Schema(changed, relationships, source, conversionNotes);
     result.data = data;
     result.inference = inference;
@@ -407,6 +407,21 @@ public final class Schema {
     edit.put("edit", "primary_key");
     edit.put("table", table);
     edit.put("key", FromSourceOptions.given(null));
+    return edited(edit);
+  }
+
+  /**
+   * This schema with {@code columns} of {@code table} declared unique, in place of those declared
+   * before; none clears them. A relationship may point at a unique column, as at the key.
+   *
+   * @throws StructuredDataException {@code INVALID_REQUEST} when clearing a column a relationship
+   *     points at, or naming a column the table does not hold
+   */
+  public Schema withUniqueColumns(String table, String... columns) {
+    Map<String, Object> edit = new LinkedHashMap<>();
+    edit.put("edit", "unique_columns");
+    edit.put("table", table);
+    edit.put("columns", FromSourceOptions.given(List.of(columns)));
     return edited(edit);
   }
 
@@ -551,22 +566,6 @@ public final class Schema {
     return edited(Map.of("edit", "add_link", "link", links(List.of(relationship)).get(0)));
   }
 
-  /** Add a link with unique target values and no missing or unmatched source keys. */
-  public Schema withUniqueRelationship(Relationship relationship) {
-    return withUniqueRelationship(relationship, false);
-  }
-
-  /** Add a link whose non-missing target values must be unique.
-   * Labels and materialization validate current data before sampling.
-   * Allowed unlinked rows are reported and contribute to no linked total.
-   */
-  public Schema withUniqueRelationship(Relationship relationship, boolean allowUnlinked) {
-    if (relationship == null) throw new StructuredDataException(
-        "relationship is required", "INVALID_REQUEST", Map.of(), null);
-    return edited(Map.of("edit", "add_unique_link", "link", links(List.of(relationship)).get(0),
-        "allow_unlinked", FromSourceOptions.given(allowUnlinked)));
-  }
-
   /**
    * This schema as it stands, which a later edit cannot reach: the schema itself, since a schema
    * never changes; as Python's {@code snapshot()}.
@@ -647,6 +646,7 @@ public final class Schema {
       held.put("columns", columns);
       held.put("calculated_columns", table.calculatedColumns());
       held.put("primary_key", table.primaryKey());
+      if (!table.uniqueColumns().isEmpty()) held.put("unique_columns", table.uniqueColumns());
       held.put("time_column", table.timeColumn().orElse(null));
       held.put("end_time_column", table.endTimeColumn().orElse(null));
       if (table.duplicateKeysOrNull() != null) {
@@ -789,7 +789,8 @@ public final class Schema {
         (String) table.get("time_column"),
         (String) table.get("end_time_column"),
         duplicates,
-        (List<Map<String, Object>>) table.getOrDefault("calculated_columns", List.of()));
+        (List<Map<String, Object>>) table.getOrDefault("calculated_columns", List.of()),
+        (List<String>) table.getOrDefault("unique_columns", List.of()));
   }
 
   @SuppressWarnings("unchecked")

@@ -5616,7 +5616,7 @@
           "Schema.withRelationship",
           "Schema.withoutRelationship",
           "Schema.linkOrigins",
-          "Schema.withUniqueRelationship"
+          "Schema.withUniqueColumns"
         ]
       },
       "tests": {
@@ -10830,6 +10830,15 @@
           }
         ]
       },
+      "com.nvidia.sdm.FromSourceOptions$Builder#public com.nvidia.sdm.FromSourceOptions$Builder uniqueColumns(java.lang.String, java.lang.String...);": {
+        "capability": "schema-refinement",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/UniqueRelationshipTest.java#onlyTheCallersDeclarationLetsALinkPointAtAColumn",
+            "behavior": "Only a column the caller declares unique lets a link point at it; a database's own UNIQUE constraint does not."
+          }
+        ]
+      },
       "com.nvidia.sdm.GradientExplanations": {
         "capability": "gradient-explanations"
       },
@@ -11788,21 +11797,12 @@
           }
         ]
       },
-      "com.nvidia.sdm.Schema#public com.nvidia.sdm.Schema withUniqueRelationship(com.nvidia.sdm.Relationship);": {
+      "com.nvidia.sdm.Schema#public com.nvidia.sdm.Schema withUniqueColumns(java.lang.String, java.lang.String...);": {
         "capability": "schema-refinement",
         "assertions": [
           {
             "test": "java/src/test/java/com/nvidia/sdm/UniqueRelationshipTest.java#validatesCurrentRowsAndPreservesExplicitPolicy",
-            "behavior": "Validates current alternate-key uniqueness and unlinked rows, supports explicit opt-out for unmatched rows and retains primary IDs."
-          }
-        ]
-      },
-      "com.nvidia.sdm.Schema#public com.nvidia.sdm.Schema withUniqueRelationship(com.nvidia.sdm.Relationship, boolean);": {
-        "capability": "schema-refinement",
-        "assertions": [
-          {
-            "test": "java/src/test/java/com/nvidia/sdm/UniqueRelationshipTest.java#validatesCurrentRowsAndPreservesExplicitPolicy",
-            "behavior": "Validates current alternate-key uniqueness and unlinked rows, supports explicit opt-out for unmatched rows and retains primary IDs."
+            "behavior": "withUniqueColumns returns a schema that declares the columns; a link to a declared column is kept and the request runs, and a repeated value in it stops the run."
           }
         ]
       },
@@ -12082,6 +12082,15 @@
       },
       "com.nvidia.sdm.Table#public java.util.List<java.lang.String> primaryKey();": {
         "capability": "schema-edits"
+      },
+      "com.nvidia.sdm.Table#public java.util.List<java.lang.String> uniqueColumns();": {
+        "capability": "schema-refinement",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/UniqueRelationshipTest.java#frameSnapshotRetainsConstraintAndRejectsInvalidDeclaration",
+            "behavior": "A table's unique columns survive a snapshot, and a column the table does not hold is refused."
+          }
+        ]
       },
       "com.nvidia.sdm.Table#public java.util.Optional<java.lang.String> endTimeColumn();": {
         "capability": "end-time"
@@ -13575,7 +13584,7 @@
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_inventory",
-      "reason": "Removes PredictiveQuery(via=) and PredictiveQuery(window_on=). Migration: write the path in the aggregation, such as COUNT(orders.ship_date_id -> orders.*, 0, 30, days), and the date after its window, such as COUNT(sales.*, 0, 30, days ON sales.shipped_at). The PredictiveQuery assertion states ON, in a test of a table's two dates. Schema.from_data and Schema.from_source take a list of time columns for a table; Table.later_time_columns and SourceTable.later_time_columns name its later ones. Schema.with_unique_relationship and its allow_unlinked modes are removed: a link points at a key or at a column declared unique, which Schema.from_data and Schema.from_source take as unique_columns and Schema.with_unique_columns sets or clears; Table.unique_columns and SourceTable.unique_columns name them. Java: PredictiveQuery.via(List), via(), windowOn(String) and windowOn() are removed; the path and ON are written in the query text, and Request.readFrom refuses a snapshot that saved query_via or query_window_on."
+      "reason": "Removes PredictiveQuery(via=) and PredictiveQuery(window_on=). Migration: write the path in the aggregation, such as COUNT(orders.ship_date_id -> orders.*, 0, 30, days), and the date after its window, such as COUNT(sales.*, 0, 30, days ON sales.shipped_at). The PredictiveQuery assertion states ON, in a test of a table's two dates. Schema.from_data and Schema.from_source take a list of time columns for a table; Table.later_time_columns and SourceTable.later_time_columns name its later ones. Schema.with_unique_relationship and its allow_unlinked modes are removed: a link points at a key or at a column declared unique, which Schema.from_data and Schema.from_source take as unique_columns and Schema.with_unique_columns sets or clears; Table.unique_columns and SourceTable.unique_columns name them. Java: PredictiveQuery.via(List), via(), windowOn(String) and windowOn() are removed; the path and ON are written in the query text, and Request.readFrom refuses a snapshot that saved query_via or query_window_on. Java: removes Schema.withUniqueRelationship; adds Schema.withUniqueColumns, FromSourceOptions.Builder.uniqueColumns and Table.uniqueColumns, each with an assertion in UniqueRelationshipTest. Migration: declare the column unique, then add the link as an ordinary relationship."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
@@ -13585,7 +13594,7 @@
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_contracts/schema-refinement",
-      "reason": "Python: the group names Schema.with_unique_columns in place of Schema.with_unique_relationship, and test_unique_relationships.py returns to it, rewritten on unique columns: the declaration reaches the schema, a link to a declared column is kept, one to an undeclared column is refused, and clearing a declaration or moving a key under a link is refused. A query over a link to a declared unique column waits for the core's joins on it."
+      "reason": "Python: the group names Schema.with_unique_columns in place of Schema.with_unique_relationship, and test_unique_relationships.py returns to it, rewritten on unique columns: the declaration reaches the schema, a link to a declared column is kept, one to an undeclared column is refused, and clearing a declaration or moving a key under a link is refused. A query over a link to a declared unique column waits for the core's joins on it. Java: the group names Schema.withUniqueColumns in place of Schema.withUniqueRelationship, and UniqueRelationshipTest is rewritten on unique columns in the same way; there a query over a link to a declared unique column runs, and a repeated value in the column stops the run."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",

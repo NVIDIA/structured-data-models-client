@@ -12,8 +12,9 @@ import java.util.OptionalLong;
 /**
  * One table of a schema, as Python's {@code SourceTable}: its name in the schema, the name its
  * source holds it under, its columns in order, its primary key (its columns, empty for none), its
- * time column, and, where keys were checked, how many rows share a key value. A table is plain
- * data: change one with the schema's edits ({@link Schema#withPrimaryKey} and the rest).
+ * time column, the columns declared unique, and, where keys were checked, how many rows share a
+ * key value. A table is plain data: change one with the schema's edits ({@link
+ * Schema#withPrimaryKey} and the rest).
  */
 public final class Table {
   private final String name;
@@ -24,6 +25,7 @@ public final class Table {
   private final String endTimeColumn;
   private final Long duplicateKeys;
   private final List<java.util.Map<String, Object>> calculatedColumns;
+  private final List<String> uniqueColumns;
 
   Table(String name, String sourceName, List<Column> columns, List<String> primaryKey, String timeColumn, Long duplicateKeys) {
     this(name, sourceName, columns, primaryKey, timeColumn, null, duplicateKeys);
@@ -41,7 +43,14 @@ public final class Table {
   }
 
   Table(String name, String sourceName, List<Column> columns, List<String> primaryKey, String timeColumn, String endTimeColumn, Long duplicateKeys, List<java.util.Map<String, Object>> calculatedColumns) {
+    this(name, sourceName, columns, primaryKey, timeColumn, endTimeColumn, duplicateKeys, calculatedColumns, List.of());
+  }
+
+  Table(String name, String sourceName, List<Column> columns, List<String> primaryKey, String timeColumn,
+      String endTimeColumn, Long duplicateKeys, List<java.util.Map<String, Object>> calculatedColumns,
+      List<String> uniqueColumns) {
     this.calculatedColumns = calculatedColumns.stream().map(java.util.Map::copyOf).toList();
+    this.uniqueColumns = List.copyOf(uniqueColumns);
     this.name = Objects.requireNonNull(name, "name");
     this.sourceName = sourceName;
     this.columns = List.copyOf(columns);
@@ -96,6 +105,11 @@ public final class Table {
     return primaryKey;
   }
 
+  /** The columns declared unique, in order; a relationship may point at one, as at the key. */
+  public List<String> uniqueColumns() {
+    return uniqueColumns;
+  }
+
   /** Its exclusive end-time column, when declared. */
   public Optional<String> endTimeColumn() { return Optional.ofNullable(endTimeColumn); }
 
@@ -121,6 +135,7 @@ public final class Table {
         && Objects.equals(sourceName, table.sourceName)
         && columns.equals(table.columns)
         && primaryKey.equals(table.primaryKey)
+        && uniqueColumns.equals(table.uniqueColumns)
         && Objects.equals(timeColumn, table.timeColumn)
         && Objects.equals(endTimeColumn, table.endTimeColumn)
         && Objects.equals(duplicateKeys, table.duplicateKeys);
@@ -128,7 +143,8 @@ public final class Table {
 
   @Override
   public int hashCode() {
-    return Objects.hash(name, sourceName, columns, primaryKey, timeColumn, endTimeColumn, duplicateKeys, calculatedColumns);
+    return Objects.hash(name, sourceName, columns, primaryKey, uniqueColumns, timeColumn, endTimeColumn, duplicateKeys,
+        calculatedColumns);
   }
 
   @Override

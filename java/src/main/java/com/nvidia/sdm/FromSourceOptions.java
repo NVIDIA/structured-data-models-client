@@ -15,7 +15,8 @@ import java.util.Objects;
  * What {@link Schema#fromSource(Source, FromSourceOptions)} is told beside its source, as Python's
  * {@code Schema.from_source} takes it: the tables to describe (each by the name the schema gives
  * it and the name the source holds it under; none named, every table the source holds), the
- * primary keys and time columns the caller declares, the relationships in place of the declared
+ * primary keys, unique columns and time columns the caller declares, the relationships in place of
+ * the declared
  * and inferred ones, and whether keys are checked against every row. The core takes or refuses
  * each, by name; this holds them as given.
  *
@@ -30,6 +31,7 @@ import java.util.Objects;
 public final class FromSourceOptions {
   private final Map<String, String> tables;
   private final Map<String, List<String>> primaryKeys;
+  private final Map<String, List<String>> uniqueColumns;
   private final Map<String, String> timeColumns;
   private final Map<String, Map<String, String>> timestampFormats;
   private final List<Relationship> relationships;
@@ -40,6 +42,7 @@ public final class FromSourceOptions {
     builder.timestampFormats.forEach((table, formats) -> timestampFormats.put(table, Map.copyOf(formats)));
     this.tables = new LinkedHashMap<>(builder.tables);
     this.primaryKeys = new LinkedHashMap<>(builder.primaryKeys);
+    this.uniqueColumns = new LinkedHashMap<>(builder.uniqueColumns);
     this.timeColumns = new LinkedHashMap<>(builder.timeColumns);
     this.relationships = builder.relationships == null ? null : List.copyOf(builder.relationships);
     this.checkKeys = builder.checkKeys;
@@ -72,6 +75,11 @@ public final class FromSourceOptions {
     if (!timestampFormats.isEmpty()) spec.put("timestamp_formats", timestampFormats);
     spec.put("tables", named);
     spec.put("primary_keys", keys);
+    if (!uniqueColumns.isEmpty()) {
+      Map<String, Object> unique = new LinkedHashMap<>();
+      uniqueColumns.forEach((table, columns) -> unique.put(table, given(columns)));
+      spec.put("unique_columns", unique);
+    }
     spec.put("time_columns", times);
     if (relationships != null) {
       spec.put("relationships", Schema.links(relationships));
@@ -103,6 +111,7 @@ public final class FromSourceOptions {
   public static final class Builder {
     private final Map<String, String> tables = new LinkedHashMap<>();
     private final Map<String, List<String>> primaryKeys = new LinkedHashMap<>();
+    private final Map<String, List<String>> uniqueColumns = new LinkedHashMap<>();
     private final Map<String, String> timeColumns = new LinkedHashMap<>();
     private final Map<String, Map<String, String>> timestampFormats = new LinkedHashMap<>();
     private List<Relationship> relationships;
@@ -124,6 +133,15 @@ public final class FromSourceOptions {
     /** Declares {@code table}'s primary key: its column, or its columns in order. */
     public Builder primaryKey(String table, String... columns) {
       primaryKeys.put(Objects.requireNonNull(table, "table"), List.copyOf(Arrays.asList(columns)));
+      return this;
+    }
+
+    /**
+     * Declares {@code columns} of {@code table} unique, in order; a relationship may point at one,
+     * as at the key. A source's own unique constraint declares none.
+     */
+    public Builder uniqueColumns(String table, String... columns) {
+      uniqueColumns.put(Objects.requireNonNull(table, "table"), List.copyOf(Arrays.asList(columns)));
       return this;
     }
 

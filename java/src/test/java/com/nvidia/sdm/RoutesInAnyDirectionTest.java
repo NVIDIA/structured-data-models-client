@@ -25,8 +25,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
- * Written routes that step down a link as well as up: many-to-many through a bridge table, and a link to a
- * repeated column inside a longer route. An entity's label aggregates the set of sales the route joins to it, each
+ * Written routes that step down a link as well as up: many-to-many through a bridge table; a link to a repeated
+ * column, inside a longer route, is refused. An entity's label aggregates the set of sales the route joins to it, each
  * once (owner, 1 Dec). A table with no key in the middle of a route, a bridge or a child two turns take, is joined
  * by its links alone, on frames and on DuckDB and SQLite. The same cases as {@code test_routes_in_any_direction.py};
  * the design is {@code routes-in-any-direction.md}.
@@ -326,17 +326,17 @@ class RoutesInAnyDirectionTest {
   }
 
   /**
-   * A link to a repeated column, {@code sales.city -> shops.city}, as a step of a longer route waits for a link to
-   * a column that is not a key to be a hop; until then the written route is refused.
+   * A link to a repeated column, {@code sales.city -> shops.city}, cannot be a step of a longer route: it points at
+   * neither a key nor a column declared unique, and is refused as the schema is built.
    *
-   * <p>Assumptions: {@code shops.city} is not the key of shops; each region's sales are those of its shops' cities.
+   * <p>Assumptions: {@code shops.city} repeats (two shops in Paris), so it cannot be declared unique.
    */
   @Test void aLinkToARepeatedColumnIsAStepOfALongerRoute() throws Exception {
     Shape shape = repeatedColumnInAChain();
     var error = assertThrows(StructuredDataException.class, () -> PredictiveQuery.parse(query(shape))
         .materialize(schema(shape), MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL)
             .indices(shape.indices()).anchorTime(ANCHOR.plusDays(60)).contextAnchorTime(ANCHOR).build()));
-    assertEquals("PQL_JOIN_PATH_NOT_A_LINK", error.details().get("reason"), error.getMessage());
+    assertEquals("not_the_key", error.details().get("reason"), error.getMessage());
   }
 
   @ParameterizedTest @ValueSource(strings = {"frames", "duckdb", "sqlite"})
