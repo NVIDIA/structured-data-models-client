@@ -4,7 +4,8 @@
 
 //! The report of the rows each link a route follows leaves unlinked: the
 //! same counts on frames, DuckDB's SQL, SQLite and the minimal non-SQL
-//! provider (`sdm_testkit::memory`), for the same rows.
+//! provider (`sdm_testkit::memory`), for the same rows; a link to a key of
+//! one date counted as well; and each link counted once a run.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -364,4 +365,109 @@ fn a_link_every_row_of_which_matches_is_not_reported() {
             "{source}"
         );
     }
+}
+
+/// `base.binary`, its tables replaced by accounts; balances, one a day for
+/// 120 days, keyed by their date, which is also their time; and events,
+/// each naming a balance by that date, asked each account's events in 30
+/// days along the route through its balances. Event 300 names no date and
+/// event 301 a date no balance holds.
+fn dated() -> Case {
+    let path = repository().join("contract/cases/s1/base.binary.json");
+    let mut given = case::load(&[path]).unwrap().remove(0).case;
+    given.input.setup = Some(vec![
+        "DROP TABLE orders".into(),
+        "DROP TABLE users".into(),
+        "CREATE TABLE accounts AS SELECT i::BIGINT AS account_id FROM range(1, 4) t(i)".into(),
+        "CREATE TABLE balances AS SELECT (DATE '2023-12-01' + INTERVAL (i) DAY)::DATE AS \
+         snapshot, (i % 3 + 1)::BIGINT AS account_id FROM range(0, 120) t(i)"
+            .into(),
+        "CREATE TABLE events AS SELECT i::BIGINT AS eid, (DATE '2023-12-01' + INTERVAL (i % \
+         120) DAY)::DATE AS snapshot, TIMESTAMP '2023-12-01 05:00:00' + INTERVAL (i % 120) DAY \
+         AS seen FROM range(0, 300) t(i)"
+            .into(),
+        "INSERT INTO events VALUES (300, NULL, TIMESTAMP '2024-02-01 05:00:00'), (301, DATE \
+         '2025-01-01', TIMESTAMP '2024-02-02 05:00:00')"
+            .into(),
+    ]);
+    given.input.pql = "PREDICT COUNT(balances.account_id -> balances.snapshot -> \
+                       events.snapshot -> events.*, 0, 30, days) FOR EACH accounts.account_id"
+        .into();
+    let core = given.core.as_mut().unwrap();
+    core.describe_source.as_mut().unwrap().source = json!({
+        "tables": [],
+        "primary_keys": {
+            "accounts": {"value": ["account_id"]},
+            "balances": {"value": ["snapshot"]},
+            "events": {"value": ["eid"]}
+        },
+        "time_columns": {
+            "accounts": {"value": null},
+            "balances": {"value": "snapshot"},
+            "events": {"value": "seen"}
+        },
+        "relationships": [
+            [{"table": "balances", "column": "account_id"}, {"table": "accounts", "column": "account_id"}],
+            [{"table": "events", "column": "snapshot"}, {"table": "balances", "column": "snapshot"}]
+        ]
+    });
+    core.materialize.as_mut().unwrap().indices =
+        vec![json!({"t": "i64", "v": "1"}), json!({"t": "i64", "v": "2"})];
+    given
+}
+
+/// A link to a key of one date, which the run folds into a hidden column,
+/// is counted and named by its own columns, once, on DuckDB, which counts
+/// a link's rows itself, and on SQLite, whose columns are read whole; the
+/// run answers.
+///
+/// Assumptions:
+/// - Every event but 300 (no date) and 301 (a date no balance holds)
+///   names a balance; every balance names an account.
+#[test]
+fn a_link_to_a_date_key_is_counted_and_the_run_answers() {
+    let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
+    let given = dated();
+    let duckdb = host::run(&given, &bases).unwrap();
+    let sqlite = host::run_sqlite(&given, &bases, &repository()).unwrap();
+    for (source, observed) in [("duckdb", duckdb), ("sqlite", sqlite)] {
+        assert_eq!(
+            observed.answer.outcome().0,
+            "success",
+            "{source}: {:?}",
+            observed.answer
+        );
+        assert_eq!(
+            reported(&observed.warnings),
+            [[
+                json!("events.snapshot"),
+                json!("balances.snapshot"),
+                json!("1"),
+                json!("1")
+            ]],
+            "{source}: {:?}",
+            observed.warnings
+        );
+    }
+}
+
+/// A forecast's steps follow the same link, whose rows are counted once in
+/// the run.
+///
+/// Assumptions:
+/// - `forecast.steps-3` asks three steps along one link, orders to users,
+///   on DuckDB, which counts it with three counts of rows (empty, present,
+///   matched); the run counts rows for nothing else.
+#[test]
+fn a_forecast_counts_a_link_s_rows_once() {
+    let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
+    let path = repository().join("contract/cases/s1/forecast.steps-3.json");
+    let given = case::load(&[path]).unwrap().remove(0).case;
+    let observed = host::run(&given, &bases).unwrap();
+    let counts = observed
+        .fetches
+        .iter()
+        .filter(|fetch| fetch["request"]["request"] == "count_rows")
+        .count();
+    assert_eq!(counts, 3, "{:?}", observed.answer);
 }

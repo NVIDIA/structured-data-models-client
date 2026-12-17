@@ -28,6 +28,10 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema};
 use pql_support::{NoZones, facts};
 use sdm_contract::data::AttachmentId;
+use sdm_contract::examples::{
+    ExampleCall, ExampleKind, ExampleSource, MaterializeExamples, RelationalTask,
+};
+use sdm_contract::facts::{MemoryFact, MemoryReading};
 use sdm_contract::frames::{DescribeFrameTables, FrameCall, MaterializeFrames, PrepareFrameGraph};
 use sdm_contract::labels::{LabelsCall, LabelsFrames};
 use sdm_contract::ops::{
@@ -496,7 +500,12 @@ impl Deliveries {
 /// Each entity's label at the anchor, by entity, as the labels operation
 /// reads `query` over `graph`.
 fn labels(graph: Attachment, query: &str) -> Vec<(i64, f64)> {
-    let mut run = labels_run(graph, query);
+    labels_of(&mut labels_run(graph, query))
+}
+
+/// Each entity's label at the anchor, by entity, as `run`, a labels
+/// operation started, answers them.
+fn labels_of(run: &mut Run) -> Vec<(i64, f64)> {
     let step = run.next().unwrap();
     let Step::Done {
         result: OperationResult::Labels(rows),
@@ -556,26 +565,59 @@ fn unlinked(graph: Attachment, query: &str) -> Vec<(String, String, u64, u64)> {
     let mut run = labels_run(graph, query);
     let step = run.next().unwrap();
     assert!(matches!(step, Step::Done { .. }), "{step:?}");
-    let text = |detail: &sdm_contract::Detail| match detail {
-        sdm_contract::Detail::Scalar(Scalar::Utf8(text)) => text.clone(),
-        other => panic!("not a text: {other:?}"),
-    };
-    let number = |detail: &sdm_contract::Detail| match detail {
-        sdm_contract::Detail::Scalar(Scalar::UInt64(n)) => *n,
-        other => panic!("not a count: {other:?}"),
-    };
-    run.take_warnings()
-        .into_iter()
-        .filter(|w| w.sentence == Sentence::RelationshipUnlinkedAllowed)
-        .map(|w| {
-            (
-                text(&w.fields["source"]),
-                text(&w.fields["target"]),
-                number(&w.fields["missing"]),
-                number(&w.fields["unmatched"]),
-            )
-        })
-        .collect()
+    Reports(run.take_warnings()).unlinked()
+}
+
+/// The warnings a run gave, read for its report of unlinked rows.
+struct Reports(Vec<CoreWarning>);
+
+impl Reports {
+    fn text(detail: &sdm_contract::Detail) -> String {
+        match detail {
+            sdm_contract::Detail::Scalar(Scalar::Utf8(text)) => text.clone(),
+            other => panic!("not a text: {other:?}"),
+        }
+    }
+
+    fn number(detail: &sdm_contract::Detail) -> u64 {
+        match detail {
+            sdm_contract::Detail::Scalar(Scalar::UInt64(n)) => *n,
+            other => panic!("not a count: {other:?}"),
+        }
+    }
+
+    /// The links reported with their rows' counts, as `(source, target,
+    /// missing, unmatched)`.
+    fn unlinked(&self) -> Vec<(String, String, u64, u64)> {
+        self.0
+            .iter()
+            .filter(|w| w.sentence == Sentence::RelationshipUnlinkedAllowed)
+            .map(|w| {
+                (
+                    Self::text(&w.fields["source"]),
+                    Self::text(&w.fields["target"]),
+                    Self::number(&w.fields["missing"]),
+                    Self::number(&w.fields["unmatched"]),
+                )
+            })
+            .collect()
+    }
+
+    /// The links said uncounted, as `(source, target, limit, most)`.
+    fn uncounted(&self) -> Vec<(String, String, String, u64)> {
+        self.0
+            .iter()
+            .filter(|w| w.sentence == Sentence::RelationshipUnlinkedUncounted)
+            .map(|w| {
+                (
+                    Self::text(&w.fields["source"]),
+                    Self::text(&w.fields["target"]),
+                    Self::text(&w.fields["limit"]),
+                    Self::number(&w.fields["most"]),
+                )
+            })
+            .collect()
+    }
 }
 
 /// The payload of the request asked for customers 1 to 3 at the anchor
@@ -2515,4 +2557,136 @@ fn a_repeated_order_key_stops_a_route_through_orders() {
             "{refused:?}"
         );
     }
+}
+
+/// The labels of the shop's route, its items' report of unlinked rows and
+/// of rows not counted, the run held to `memory` bytes: 2,000 more items
+/// name order 77, which no order holds.
+fn held_to_memory(memory: u64) -> (Vec<(i64, f64)>, Reports) {
+    let mut shop = Shop::new();
+    shop.items
+        .extend((0..2000).map(|item| (1000 + item, 77, 1.0, 5)));
+    let schema = shop.schema(true);
+    let mut run = labels_run(shop.graph(&schema), QUERY).held_to(Some(MemoryFact {
+        available: memory,
+        read_from: MemoryReading::Cgroup,
+    }));
+    let labels = labels_of(&mut run);
+    (labels, Reports(run.take_warnings()))
+}
+
+/// Where reading a link's columns whole fits the memory the run may take,
+/// its unlinked rows are counted.
+///
+/// Assumptions:
+/// - Ten million bytes hold the items' and the orders' `order_id` whole.
+/// - The labels are those of `a_written_route_labels_each_entity_along_it`:
+///   the 2,000 items name no order of a customer.
+#[test]
+fn a_link_s_rows_are_counted_within_the_memory_left() {
+    let (labels, reports) = held_to_memory(10_000_000);
+    assert_eq!(labels, [(1, 8.0), (2, 2.0), (3, 13.0)]);
+    assert_eq!(
+        reports.unlinked(),
+        [("items.order_id".into(), "orders.order_id".into(), 0, 2000)]
+    );
+    assert!(reports.uncounted().is_empty());
+}
+
+/// Where reading a link's columns whole would pass the memory the run may
+/// take, its rows are said uncounted, naming the limit, and the run
+/// answers with the same labels.
+///
+/// Assumptions:
+/// - 100,000 bytes do not hold the 2,008 items' `order_id` as the report
+///   reads it, and hold everything else the run reads.
+#[test]
+fn a_link_s_rows_past_the_memory_left_are_said_uncounted() {
+    let (labels, reports) = held_to_memory(100_000);
+    assert_eq!(labels, [(1, 8.0), (2, 2.0), (3, 13.0)]);
+    assert!(reports.unlinked().is_empty());
+    assert_eq!(
+        reports.uncounted(),
+        [(
+            "items.order_id".into(),
+            "orders.order_id".into(),
+            "max_bytes".into(),
+            100_000
+        )]
+    );
+}
+
+/// The examples route, given each product's label, started over `graph`:
+/// products 1 and 2 as context, product 3 to predict, at the anchor.
+fn examples_run(graph: Attachment) -> Run {
+    let call = ExampleCall {
+        rows_per_call: None,
+        task: RelationalTask {
+            kind: ExampleKind::Regression,
+            entity_table: "products".into(),
+            link_target_table: None,
+            step_size_ns: None,
+            num_forecasts: None,
+        },
+        num_neighbors: None,
+        random_seed: 7u128.into(),
+    };
+    let at = |n: usize| Arc::new(TimestampMicrosecondArray::from(vec![ANCHOR_US; n])) as ArrayRef;
+    let context = arrow(vec![
+        ("ENTITY", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
+        ("TARGET", Arc::new(Float64Array::from(vec![4.0, 6.0]))),
+        ("ANCHOR_TIMESTAMP", at(2)),
+    ]);
+    let predict = arrow(vec![
+        ("ENTITY", Arc::new(Int64Array::from(vec![3])) as ArrayRef),
+        ("ANCHOR_TIMESTAMP", at(1)),
+    ]);
+    start(
+        Operation::MaterializeExamples(MaterializeExamples {
+            source: ExampleSource::Frames {
+                graph: AttachmentId(1),
+            },
+            input: AttachmentId(2),
+            context: AttachmentId(3),
+            predict: AttachmentId(4),
+            inference: None,
+        }),
+        [
+            (AttachmentId(1), graph),
+            (AttachmentId(2), bytes(&call)),
+            (AttachmentId(3), Attachment::Arrow(context)),
+            (AttachmentId(4), Attachment::Arrow(predict)),
+        ]
+        .into(),
+    )
+}
+
+/// The examples route stops on a value a link to a unique column points
+/// at that more than one row holds, as `materialize` does: the walk
+/// follows that link.
+///
+/// Assumptions:
+/// - Sales name products by their unique code; the walk from products
+///   reaches sales through it.
+/// - With each code held once, the route answers.
+/// - Product 4 holds code 102, as product 2 does: one extra row.
+#[test]
+fn a_repeated_unique_value_stops_the_examples_route() {
+    let step = examples_run(Codes::new().graph()).next();
+    assert!(matches!(step, Ok(Step::Done { .. })), "{step:?}");
+    let mut codes = Codes::new();
+    codes.products[3].1 = 102;
+    let refused = examples_run(codes.graph()).next().unwrap_err();
+    assert_eq!(
+        (
+            refused.sentence,
+            refused.fields.get("target"),
+            refused.fields.get("duplicates")
+        ),
+        (
+            Sentence::RelationshipTargetRepeated,
+            Some(&sdm_contract::Detail::text("products.product_code")),
+            Some(&sdm_contract::Detail::Scalar(Scalar::UInt64(1)))
+        )
+    );
 }

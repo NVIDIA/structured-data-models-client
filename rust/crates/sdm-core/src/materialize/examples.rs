@@ -333,6 +333,10 @@ async fn run(
             .collect()
     });
     let hops = options::neighbors(&asked, mode)?;
+    // Each column declared unique that a link the walk may follow points
+    // at holds each value once, as `materialize` checks it.
+    let walked = walkable(&graph, &entity.name, hops.len());
+    lookups::validate(&asker, frames.as_ref(), &graph, &[], &walked, &[]).await?;
     let lookback = if frames.is_some() {
         vec![]
     } else {

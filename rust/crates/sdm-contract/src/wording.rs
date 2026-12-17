@@ -1166,6 +1166,9 @@ pub fn template(sentence: Sentence) -> Template {
         S::RelationshipUnlinkedAllowed => said(
             "{source} has {missing:,} missing and {unmatched:,} unmatched keys for {target}. These rows remain unlinked and contribute to no linked total.",
         ),
+        S::RelationshipUnlinkedUncounted => said(
+            "The rows of {source} that link to no row of {target} were not counted: reading them would pass {limit} ({most:,}). Such rows contribute to no linked total.",
+        ),
         S::SchemaLinkUnread => said(
             r#"a relationship of the schema cannot be sampled: it does not join a foreign key to its table's primary key"#,
         ),

@@ -199,6 +199,9 @@ struct Shared {
     repeated_keys: BTreeMap<(Relation, Vec<String>), ArrowData>,
     schema_keys: BTreeMap<Relation, Vec<String>>,
     counted_keys: BTreeMap<(Relation, Vec<String>), crate::fallback::KeySummary>,
+    /// The links whose unlinked rows the run has counted, by the names its
+    /// report gives them ([`Asker::first_count`]).
+    counted_links: BTreeSet<(String, String)>,
 }
 
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -1083,6 +1086,15 @@ impl Asker {
         if !shared.warnings.contains(&warning) {
             shared.warnings.push(warning);
         }
+    }
+
+    /// Whether the rows `source` leaves unlinked from `target` are yet to
+    /// be counted in this run, marking them counted: a call made of parts,
+    /// such as a forecast's steps, counts them once.
+    pub fn first_count(&self, source: &str, target: &str) -> bool {
+        lock(&self.shared)
+            .counted_links
+            .insert((source.to_owned(), target.to_owned()))
     }
 
     /// Keeps `memo` as what the run leaves the host, in place of any kept

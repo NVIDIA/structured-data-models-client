@@ -113,74 +113,194 @@ pub(super) async fn keys(
 /// whose link is empty (null or NaN) or names no row of its parent: they
 /// link to nothing and count for no entity. A source that checks a link's
 /// rows itself counts them; any other's columns are read whole ([`keys`]).
-/// A link of several columns is [`super::composite::warn_unlinked`]'s.
+/// A link whose columns would pass a read limit is said uncounted, and the
+/// run goes on. Each link is counted once a run. A link of several columns
+/// is [`super::composite::warn_unlinked`]'s.
 pub(super) async fn warn_unlinked(
     asker: &Asker,
     schema: &SourceDescription,
     frames: Option<&FrameGraph>,
     links: &[&GraphLink],
 ) -> Result<(), CoreError> {
-    let counts = frames.is_none() && asker.capabilities()?.filters.contains(&FilterKind::HasRows);
-    let mut held_bytes = 0_u64;
+    let mut report = Report {
+        asker,
+        schema,
+        frames,
+        counts: frames.is_none() && asker.capabilities()?.filters.contains(&FilterKind::HasRows),
+        held_bytes: 0,
+    };
+    for link in followed(schema, links) {
+        if asker.first_count(&link.source, &link.target) {
+            report.say(&link).await?;
+        }
+    }
+    Ok(())
+}
+
+/// A link a route follows, as the report reads and names it.
+struct Followed<'a> {
+    link: &'a GraphLink,
+    child: &'a DescribedTable,
+    parent: &'a DescribedTable,
+    /// The child's column and the parent's, as the run reads them.
+    fkey: &'a str,
+    to: &'a str,
+    /// The same as a person names them: a key of one date the run folds
+    /// into a hidden column (`date-keys.md`) by the column it holds.
+    source: String,
+    target: String,
+    /// Whether an end is such a hidden column, which no source filters on.
+    folded: bool,
+}
+
+/// The links of `links` the report counts, each once by the names it
+/// gives them: one folded from a date key before its twin by the written
+/// columns, so the run's own join is counted.
+fn followed<'a>(schema: &'a SourceDescription, links: &[&'a GraphLink]) -> Vec<Followed<'a>> {
+    let table = |name: &str| schema.tables.iter().find(|t| t.name == name);
+    let written = |table: &DescribedTable, column: &str| {
+        crate::folding::folded_from(column, table.columns.iter().map(|c| c.name.as_str()))
+            .unwrap_or_else(|| column.to_owned())
+    };
+    let mut followed: Vec<Followed<'a>> = Vec::new();
     for link in links {
         let Some((fkey, to)) = link.single() else {
+            continue;
+        };
+        // A table of values the run adds holds no rows of a source.
+        let (Some(child), Some(parent)) = (table(&link.child), table(&link.parent)) else {
             continue;
         };
         if names::decode(fkey).is_some() || names::decode(to).is_some() {
             continue;
         }
-        let table = |name: &str| schema.tables.iter().find(|t| t.name == name);
-        // A table of values the run adds holds no rows of a source.
-        let (Some(child), Some(parent)) = (table(&link.child), table(&link.parent)) else {
-            continue;
-        };
+        let (source, target) = (written(child, fkey), written(parent, to));
+        followed.push(Followed {
+            link,
+            child,
+            parent,
+            fkey,
+            to,
+            folded: source != fkey || target != to,
+            source: format!("{}.{source}", link.child),
+            target: format!("{}.{target}", link.parent),
+        });
+    }
+    followed.sort_by_key(|link| !link.folded);
+    let mut named = BTreeSet::new();
+    followed.retain(|link| named.insert((link.source.clone(), link.target.clone())));
+    followed
+}
+
+/// What the report reads by, and what it holds of the columns read whole.
+struct Report<'a> {
+    asker: &'a Asker,
+    schema: &'a SourceDescription,
+    frames: Option<&'a FrameGraph>,
+    /// Whether the source counts a link's rows itself.
+    counts: bool,
+    held_bytes: u64,
+}
+
+impl Report<'_> {
+    /// Says `link`'s empty and unmatched rows, none where there are none,
+    /// or that they were not counted within a read limit.
+    async fn say(&mut self, link: &Followed<'_>) -> Result<(), CoreError> {
         // A source counts NaN as a value: a float link is read whole, where
         // NaN is empty as a null is ([`sdm_engine::fold`]).
-        let float = child
+        let float = link
+            .child
             .columns
             .iter()
-            .find(|c| c.name == fkey)
+            .find(|c| c.name == link.fkey)
             .is_some_and(|c| matches!(c.received, ColumnType::Float32 | ColumnType::Float64));
-        let (missing, unmatched) = if counts && !float {
-            counted(asker, child, parent, fkey, to).await?
+        let (missing, unmatched) = if self.counts && !float && !link.folded {
+            counted(self.asker, link.child, link.parent, link.fkey, link.to).await?
         } else {
-            let column = |table: &str, column: &str| ColumnRef {
-                table: table.to_owned(),
-                column: column.to_owned(),
-            };
-            let target = [column(&link.parent, to)];
-            let targets: BTreeSet<String> = keys(asker, schema, frames, &target, held_bytes)
-                .await?
-                .iter()
-                .flatten()
-                .map(str::to_owned)
-                .collect();
-            held_bytes = held_bytes
-                .saturating_add(targets.iter().map(|key| key.len() as u64 + 64).sum::<u64>());
-            let source = [column(&link.child, fkey)];
-            let values = keys(asker, schema, frames, &source, held_bytes).await?;
-            let unmatched = values
-                .iter()
-                .flatten()
-                .filter(|value| !targets.contains(*value))
-                .count();
-            (values.null_count(), unmatched)
+            match self.whole(link).await {
+                Ok(counts) => counts,
+                Err(error) => {
+                    let Some((limit, most)) = past_limit(&error) else {
+                        return Err(error);
+                    };
+                    self.asker.warn(
+                        CoreWarning::new(
+                            Sentence::RelationshipUnlinkedUncounted,
+                            "a link's unlinked rows were not counted within a read limit",
+                        )
+                        .with_field("source", Detail::text(&link.source))
+                        .with_field("target", Detail::text(&link.target))
+                        .with_field("limit", limit)
+                        .with_field("most", most),
+                    );
+                    return Ok(());
+                }
+            }
         };
-        if missing + unmatched == 0 {
-            continue;
+        if missing + unmatched > 0 {
+            self.asker.warn(
+                CoreWarning::new(
+                    Sentence::RelationshipUnlinkedAllowed,
+                    "empty or unmatched link values remain unlinked",
+                )
+                .with_field("source", Detail::text(&link.source))
+                .with_field("target", Detail::text(&link.target))
+                .with_field("missing", count(missing))
+                .with_field("unmatched", count(unmatched)),
+            );
         }
-        asker.warn(
-            CoreWarning::new(
-                Sentence::RelationshipUnlinkedAllowed,
-                "empty or unmatched link values remain unlinked",
-            )
-            .with_field("source", Detail::text(format!("{}.{fkey}", link.child)))
-            .with_field("target", Detail::text(format!("{}.{to}", link.parent)))
-            .with_field("missing", count(missing))
-            .with_field("unmatched", count(unmatched)),
-        );
+        Ok(())
     }
-    Ok(())
+
+    /// `link`'s empty and unmatched rows, both its columns read whole.
+    async fn whole(&mut self, link: &Followed<'_>) -> Result<(usize, usize), CoreError> {
+        let column = |table: &str, column: &str| ColumnRef {
+            table: table.to_owned(),
+            column: column.to_owned(),
+        };
+        let target = [column(&link.link.parent, link.to)];
+        let targets: BTreeSet<String> = keys(
+            self.asker,
+            self.schema,
+            self.frames,
+            &target,
+            self.held_bytes,
+        )
+        .await?
+        .iter()
+        .flatten()
+        .map(str::to_owned)
+        .collect();
+        self.held_bytes = self
+            .held_bytes
+            .saturating_add(targets.iter().map(|key| key.len() as u64 + 64).sum::<u64>());
+        let source = [column(&link.link.child, link.fkey)];
+        let values = keys(
+            self.asker,
+            self.schema,
+            self.frames,
+            &source,
+            self.held_bytes,
+        )
+        .await?;
+        let unmatched = values
+            .iter()
+            .flatten()
+            .filter(|value| !targets.contains(*value))
+            .count();
+        Ok((values.null_count(), unmatched))
+    }
+}
+
+/// The limit a column read whole would pass ([`limit`]), and its most.
+fn past_limit(error: &CoreError) -> Option<(Detail, Detail)> {
+    if error.fields.get("rule") != Some(&Detail::text("relationship_validation_limit")) {
+        return None;
+    }
+    Some((
+        error.fields.get("limit")?.clone(),
+        error.fields.get("most")?.clone(),
+    ))
 }
 
 /// How many of `child`'s rows leave their link `fkey` empty, and how many
