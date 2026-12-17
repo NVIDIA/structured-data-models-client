@@ -5540,9 +5540,9 @@ pub(crate) async fn one(
         // A table of values' rows are its members' values.
         return Err(values::members_named(refused, &graph, &entity.name));
     }
-    // A first draw as large as asked for (the table holds more), which
-    // still gave too few: drawn again or not.
-    if (report.draws > 1 || kept.len() >= draw_size) && gathered < wanted_examples / 2 {
+    let short = gathered < wanted_examples.div_ceil(2);
+    let full_draw = report.draws > 1 || kept.len() >= draw_size;
+    if short && full_draw {
         // The reference warns of it once in a process: given on every run
         // that meets it, and once in a process by the host
         // ([`ONCE_PER_PROCESS`]).
@@ -5557,8 +5557,11 @@ pub(crate) async fn one(
                 "fewer than half the context examples asked for were collected",
             )
         });
-        // Where the last draw's rows were lost, and why no draw followed,
-        // given on every run that meets it.
+    }
+    // A selective filter can exhaust the source on the first draw.
+    // Report an explicit shortfall without suggesting more iterations.
+    let filtered_request = asked_examples.is_some() && validation.entity_filter.is_some();
+    if short && (full_draw || filtered_request) {
         let (sentence, limit) = match report.stopped {
             ContextStop::RowBudget => (Sentence::ContextShortRowBudget, Some(MOST_DRAWN)),
             ContextStop::TimeLimit => (Sentence::ContextShortTimeLimit, None),
