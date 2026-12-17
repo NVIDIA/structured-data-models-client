@@ -908,7 +908,6 @@ async fn answered(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<Arrow
 
 /// A row chosen by its canonical encoded order. Copies hold only one row,
 /// never a slice retaining a source page.
-#[derive(Clone)]
 struct Picked {
     key: Vec<u8>,
     row: Scanned,
@@ -920,36 +919,6 @@ impl Picked {
             .saturating_add(crate::memory::batch_bytes(&self.row.batch)?)
             .saturating_add(64))
     }
-}
-
-/// Keep an extremum and charge its retained storage before the next page.
-fn pick_extreme(
-    held: &mut Held<'_>,
-    current: &mut Option<Picked>,
-    scanned: &Scanned,
-    key: &[u8],
-    at: usize,
-    minimum: bool,
-) -> Result<(), CoreError> {
-    if current.as_ref().is_some_and(|old| {
-        if minimum {
-            old.key.as_slice() <= key
-        } else {
-            old.key.as_slice() >= key
-        }
-    }) {
-        return Ok(());
-    }
-    let picked = Picked {
-        key: key.to_vec(),
-        row: scanned.one(position(at))?,
-    };
-    if let Some(old) = current {
-        held.bytes = held.bytes.saturating_sub(old.bytes()?);
-    }
-    held.reserve(picked.bytes()?)?;
-    *current = Some(picked);
-    Ok(())
 }
 
 /// A lexicographic pivot between two distinct encoded rows. Choosing the
@@ -981,10 +950,197 @@ fn midpoint(low: &[u8], high: &[u8]) -> Vec<u8> {
     }
 }
 
-/// Preserve the registered sorted-row PCG permutation exactly. The first
-/// scan counts rows; only the rank permutation (charged to max_bytes) is
-/// shuffled. Subsequent bounded scans locate those ranks by simultaneous
-/// ordered pivots, retaining extrema and selected rows, never the table.
+// An ordered prefix narrows a rank without retaining its row. Equal
+// prefixes still need the full Arrow ordering, including duplicate rows.
+type Prefix = [u8; 16];
+
+fn prefix(key: &[u8]) -> Prefix {
+    let mut bytes = Prefix::default();
+    let len = key.len().min(bytes.len());
+    bytes[..len].copy_from_slice(&key[..len]);
+    bytes
+}
+
+/// Keep only the first and last row in a partition. A singleton needs
+/// just one copy. Several sampled ranks can share the same bounds.
+#[derive(Default)]
+struct Bucket {
+    count: usize,
+    low: Option<Arc<Picked>>,
+    high: Option<Arc<Picked>>,
+}
+
+impl Bucket {
+    fn include(
+        &mut self,
+        held: &mut Held<'_>,
+        scanned: &Scanned,
+        rows: &Rows,
+        at: usize,
+    ) -> Result<(), CoreError> {
+        let row = rows.row(at);
+        let key = row.as_ref();
+        let slot = match &self.low {
+            None => &mut self.low,
+            Some(low) if key < low.key.as_slice() => {
+                if self.high.is_none() {
+                    self.high = self.low.take();
+                }
+                &mut self.low
+            }
+            Some(low) if key > self.high.as_ref().unwrap_or(low).key.as_slice() => &mut self.high,
+            _ => return Ok(()),
+        };
+        if let Some(old) = slot.take() {
+            held.bytes -= old.bytes()?;
+        }
+        let picked = Picked {
+            key: key.to_vec(),
+            row: scanned.one(position(at))?,
+        };
+        held.reserve(picked.bytes()?)?;
+        *slot = Some(Arc::new(picked));
+        Ok(())
+    }
+
+    // Copy at most two rows per page even for sorted input.
+    fn include_page(
+        &mut self,
+        held: &mut Held<'_>,
+        scanned: &Scanned,
+        rows: &Rows,
+    ) -> Result<(), CoreError> {
+        let count = scanned.batch.num_rows();
+        if count == 0 {
+            return Ok(());
+        }
+        let mut low = 0;
+        let mut high = 0;
+        for at in 1..count {
+            if rows.row(at) < rows.row(low) {
+                low = at;
+            }
+            if rows.row(at) > rows.row(high) {
+                high = at;
+            }
+        }
+        self.include(held, scanned, rows, low)?;
+        if high != low {
+            self.include(held, scanned, rows, high)?;
+        }
+        self.count += count;
+        Ok(())
+    }
+
+    fn bounds(&self) -> Option<(&Arc<Picked>, &Arc<Picked>)> {
+        let low = self.low.as_ref()?;
+        Some((low, self.high.as_ref().unwrap_or(low)))
+    }
+}
+
+fn prefix_bytes(capacity: usize) -> u64 {
+    (capacity as u64).saturating_mul(size_of::<Prefix>() as u64)
+}
+
+/// Keep the optional index small enough to coexist with the rank
+/// permutation and the live page. Drop it if either needs the space.
+fn index_page(
+    held: &mut Held<'_>,
+    prefixes: &mut Option<Vec<Prefix>>,
+    rows: &Rows,
+) -> Result<(), CoreError> {
+    let Some(index) = prefixes else { return Ok(()) };
+    let count = index.len() + rows.num_rows();
+    if count > index.capacity() {
+        let limit = usize_of(held.limits.max_bytes / 4) / size_of::<Prefix>();
+        let next = count.next_power_of_two().min(limit);
+        let current = prefix_bytes(index.capacity());
+        if next < count || prefix_bytes(next) > held.limits.max_bytes - held.bytes {
+            held.bytes -= current;
+            *prefixes = None;
+            return Ok(());
+        }
+        held.reserve(prefix_bytes(next) - current)?;
+        index.reserve_exact(next - index.len());
+    }
+    index.extend(rows.iter().map(|row| prefix(row.as_ref())));
+    Ok(())
+}
+
+struct Selection {
+    rank: usize,
+    low: Arc<Picked>,
+    high: Arc<Picked>,
+}
+
+fn draw_ranks(
+    held: &mut Held<'_>,
+    base: u64,
+    range: Bucket,
+    mut prefixes: Option<Vec<Prefix>>,
+    n: u64,
+    seed: u128,
+) -> Result<(Vec<Selection>, Option<Vec<Prefix>>), CoreError> {
+    let total = range.count;
+    let permutation_bytes = (total as u64).saturating_mul(size_of::<usize>() as u64);
+    let selected = total.min(usize_of(n));
+    let index_bytes = prefixes.as_ref().map_or(0, |p| prefix_bytes(p.capacity()));
+    let indexed_work = permutation_bytes.saturating_add(prefix_bytes(selected));
+    if range
+        .bounds()
+        .is_none_or(|(low, high)| prefix(&low.key) == prefix(&high.key))
+        || indexed_work > held.limits.max_bytes - held.bytes
+    {
+        prefixes = None;
+        held.bytes -= index_bytes;
+    }
+    held.reserve(permutation_bytes)?;
+    let mut drawn: Vec<usize> = (0..total).collect();
+    default_rng(&Entropy::from_u128(seed)).shuffle(&mut drawn);
+    drawn.truncate(usize_of(n));
+    drawn.shrink_to_fit();
+    let indexed = prefixes.map(|mut index| {
+        index.sort_unstable();
+        let mut keys: Vec<Prefix> = drawn.iter().map(|&rank| index[rank]).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    });
+    let rank_bytes = (selected as u64).saturating_mul(size_of::<Selection>() as u64);
+    held.bytes = base;
+    held.reserve(rank_bytes)?;
+    let drawn_bytes = (drawn.capacity() * size_of::<usize>()) as u64;
+    held.reserve(drawn_bytes)?;
+    if let Some(keys) = &indexed {
+        held.reserve(prefix_bytes(keys.capacity()))?;
+    }
+    let mut selections = Vec::with_capacity(selected);
+    if let Some((low, high)) = range.bounds() {
+        held.reserve(low.bytes()?)?;
+        if Arc::ptr_eq(low, high) {
+            // No more passes. Combining equal rows expands them back to
+            // their full multiplicity, even though they share one bound.
+            held.reserve(
+                crate::memory::batch_bytes(&low.row.batch)?.saturating_mul(selected as u64),
+            )?;
+        } else {
+            held.reserve(high.bytes()?)?;
+        }
+        for rank in drawn {
+            selections.push(Selection {
+                rank,
+                low: Arc::clone(low),
+                high: Arc::clone(high),
+            });
+        }
+    }
+    held.bytes -= drawn_bytes;
+    Ok((selections, indexed))
+}
+
+/// Preserve the registered sorted-row PCG permutation. Count the rows and
+/// index short prefixes when space permits. A second scan can then locate
+/// distinct prefixes exactly. Resolve ties and low-memory draws by pivots.
 async fn stream_sample(
     held: &mut Held<'_>,
     table: &Relation,
@@ -1026,73 +1182,67 @@ async fn stream_sample(
         Ok(filters)
     };
     let base = held.bytes;
-    let mut total = 0usize;
-    let mut low = None;
-    let mut high = None;
     let mut empty = None;
-    held.reduce(
-        table,
-        projected.clone(),
-        fresh_filters()?,
-        None,
-        |held, scanned| {
-            if empty.is_none() {
-                empty = Some(scanned.empty());
-            }
-            let rows = ordered_rows(request, "columns", &scanned.columns(&projected)?)?;
-            for at in 0..scanned.batch.num_rows() {
-                let row = rows.row(at);
-                pick_extreme(held, &mut low, &scanned, row.as_ref(), at, true)?;
-                pick_extreme(held, &mut high, &scanned, row.as_ref(), at, false)?;
-            }
-            total += scanned.batch.num_rows();
-            Ok(())
-        },
-    )
-    .await?;
-    // Charge the complete permutation before allocating it; it contains
-    // ranks, not source rows. Its PCG draws match `shuffle(0..total)`.
-    let permutation_bytes = (total as u64).saturating_mul(std::mem::size_of::<usize>() as u64);
-    held.reserve(permutation_bytes)?;
-    let mut drawn: Vec<usize> = (0..total).collect();
-    default_rng(&Entropy::from_u128(seed)).shuffle(&mut drawn);
-    drawn.truncate(usize_of(n));
-    drawn.shrink_to_fit();
-    held.bytes = base;
-    held.reserve((drawn.len() as u64).saturating_mul(std::mem::size_of::<usize>() as u64))?;
-    struct Selection {
-        rank: usize,
-        low: Picked,
-        high: Picked,
-    }
-    let mut selections = Vec::new();
-    if let (Some(low), Some(high)) = (low, high) {
-        for rank in drawn {
-            held.reserve(low.bytes()?.saturating_add(high.bytes()?))?;
-            selections.push(Selection {
-                rank,
-                low: low.clone(),
-                high: high.clone(),
-            });
+    let mut prefixes = Some(Vec::<Prefix>::new());
+    let range = loop {
+        let mut range = Bucket::default();
+        let read = held
+            .reduce(
+                table,
+                projected.clone(),
+                fresh_filters()?,
+                None,
+                |held, scanned| {
+                    if empty.is_none() {
+                        empty = Some(scanned.empty());
+                    }
+                    let rows = ordered_rows(request, "columns", &scanned.columns(&projected)?)?;
+                    range.include_page(held, &scanned, &rows)?;
+                    index_page(held, &mut prefixes, &rows)
+                },
+            )
+            .await;
+        // A later, larger page can displace the optional index. Retry only
+        // that local byte refusal, never a source failure or a row limit.
+        if matches!(&read, Err(Failed::Core(e)) if e.sentence == Sentence::FallbackLimit
+            && e.fields.get("limit") == Some(&Detail::text("max_bytes")))
+            && prefixes.as_ref().is_some_and(|p| !p.is_empty())
+        {
+            prefixes = None;
+            held.bytes = base;
+            continue;
         }
-    }
-    while selections
-        .iter()
-        .any(|selection| selection.low.key != selection.high.key)
-    {
-        let mut pivots: Vec<Vec<u8>> = selections
-            .iter()
-            .filter(|selection| selection.low.key != selection.high.key)
-            .map(|selection| midpoint(&selection.low.key, &selection.high.key))
-            .collect();
-        pivots.sort();
-        pivots.dedup();
-        held.reserve(pivots.iter().map(|pivot| pivot.len() as u64 + 64).sum())?;
-        let mut gaps = vec![0usize; pivots.len() + 1];
-        let mut equal = vec![0usize; pivots.len()];
-        let mut exact: Vec<Option<Picked>> = vec![None; pivots.len()];
-        let mut lows: Vec<Option<Picked>> = vec![None; pivots.len() + 1];
-        let mut highs: Vec<Option<Picked>> = vec![None; pivots.len() + 1];
+        read?;
+        break range;
+    };
+    let total = range.count;
+    let (mut selections, mut indexed) = draw_ranks(held, base, range, prefixes, n, seed)?;
+    let changed = || {
+        refused(
+            request,
+            "table",
+            "the source changed while locating sampled ranks",
+        )
+    };
+    while selections.iter().any(|s| s.low.key != s.high.key) {
+        let keys = indexed.take();
+        let mut pivots = Vec::new();
+        let size = if let Some(keys) = &keys {
+            2 * keys.len() + 1
+        } else {
+            for s in &selections {
+                if s.low.key != s.high.key {
+                    let pivot = midpoint(&s.low.key, &s.high.key);
+                    held.reserve((pivot.len() + size_of::<Vec<u8>>()) as u64)?;
+                    pivots.push(pivot);
+                }
+            }
+            pivots.sort_unstable();
+            pivots.dedup();
+            pivots.len() + 1
+        };
+        held.reserve((size * size_of::<Bucket>()) as u64)?;
+        let mut buckets: Vec<Bucket> = (0..size).map(|_| Bucket::default()).collect();
         held.reduce(
             table,
             projected.clone(),
@@ -1100,113 +1250,71 @@ async fn stream_sample(
             None,
             |held, scanned| {
                 let rows = ordered_rows(request, "columns", &scanned.columns(&projected)?)?;
-                for at in 0..scanned.batch.num_rows() {
-                    let row = rows.row(at);
-                    match pivots.binary_search_by(|pivot| pivot.as_slice().cmp(row.as_ref())) {
-                        Ok(pivot) => {
-                            equal[pivot] += 1;
-                            pick_extreme(
-                                held,
-                                &mut exact[pivot],
-                                &scanned,
-                                row.as_ref(),
-                                at,
-                                true,
-                            )?;
+                for (at, row) in rows.iter().enumerate() {
+                    let key = row.as_ref();
+                    let bucket = if let Some(keys) = &keys {
+                        // Odd buckets hold selected prefixes. Even buckets
+                        // only count intervening rows to check each rank.
+                        match keys.binary_search(&prefix(key)) {
+                            Ok(i) => 2 * i + 1,
+                            Err(i) => {
+                                buckets[2 * i].count += 1;
+                                continue;
+                            }
                         }
-                        Err(gap) => {
-                            gaps[gap] += 1;
-                            pick_extreme(held, &mut lows[gap], &scanned, row.as_ref(), at, true)?;
-                            pick_extreme(held, &mut highs[gap], &scanned, row.as_ref(), at, false)?;
-                        }
-                    }
+                    } else {
+                        pivots.partition_point(|pivot| pivot.as_slice() <= key)
+                    };
+                    buckets[bucket].count += 1;
+                    buckets[bucket].include(held, &scanned, &rows, at)?;
                 }
                 Ok(())
             },
         )
         .await?;
-        if gaps.iter().sum::<usize>() + equal.iter().sum::<usize>() != total {
-            return Err(refused(
-                request,
-                "table",
-                "the source changed while locating sampled ranks",
-            )
-            .into());
-        }
-        let mut below = Vec::with_capacity(pivots.len());
         let mut count = 0;
-        for at in 0..pivots.len() {
-            count += gaps[at];
-            below.push(count);
-            count += equal[at];
+        for bucket in &mut buckets {
+            count += bucket.count;
+            bucket.count = count;
         }
-        for selection in &mut selections {
-            if selection.low.key == selection.high.key {
+        if count != total {
+            return Err(changed().into());
+        }
+        for s in &mut selections {
+            if s.low.key == s.high.key {
                 continue;
             }
-            let pivot = midpoint(&selection.low.key, &selection.high.key);
-            let at = pivots
-                .binary_search(&pivot)
-                .map_err(|_| internal("a sample pivot disappeared"))?;
-            if selection.rank < below[at] {
-                let candidate = (0..=at)
-                    .rev()
-                    .find_map(|gap| {
-                        highs[gap].as_ref().or_else(|| {
-                            gap.checked_sub(1)
-                                .and_then(|previous| exact[previous].as_ref())
-                        })
-                    })
-                    .ok_or_else(|| internal("a sample rank has no upper bound"))?;
-                if candidate.key >= selection.high.key {
-                    return Err(refused(
-                        request,
-                        "table",
-                        "the source changed while locating sampled ranks",
-                    )
-                    .into());
-                }
-                selection.high = candidate.clone();
-            } else if selection.rank < below[at] + equal[at] {
-                let candidate = exact[at]
-                    .as_ref()
-                    .ok_or_else(|| internal("a sample rank has no equal row"))?;
-                selection.low = candidate.clone();
-                selection.high = candidate.clone();
-            } else {
-                let candidate = (at + 1..lows.len())
-                    .find_map(|gap| {
-                        lows[gap]
-                            .as_ref()
-                            .or_else(|| exact.get(gap).and_then(Option::as_ref))
-                    })
-                    .ok_or_else(|| internal("a sample rank has no lower bound"))?;
-                if candidate.key <= selection.low.key {
-                    return Err(refused(
-                        request,
-                        "table",
-                        "the source changed while locating sampled ranks",
-                    )
-                    .into());
-                }
-                selection.low = candidate.clone();
+            let bucket = &buckets[buckets.partition_point(|b| b.count <= s.rank)];
+            let (low, high) = bucket.bounds().ok_or_else(changed)?;
+            // Earlier pivots can be absent from this pass. Intersect
+            // its bounds with the interval already proved for this rank.
+            if low.key > s.high.key
+                || high.key < s.low.key
+                || (keys.is_none() && low.key <= s.low.key && high.key >= s.high.key)
+            {
+                return Err(changed().into());
+            }
+            if low.key > s.low.key {
+                s.low = Arc::clone(low);
+            }
+            if s.low.key == high.key {
+                s.high = Arc::clone(&s.low);
+            } else if high.key < s.high.key {
+                s.high = Arc::clone(high);
             }
         }
-        held.bytes = base + (selections.len() * std::mem::size_of::<usize>()) as u64;
-        for selection in &selections {
-            held.reserve(
-                selection
-                    .low
-                    .bytes()?
-                    .saturating_add(selection.high.bytes()?),
-            )?;
+        held.bytes = base + std::mem::size_of_val(selections.as_slice()) as u64;
+        for s in &selections {
+            held.reserve(s.low.bytes()?)?;
+            if !Arc::ptr_eq(&s.low, &s.high) {
+                held.reserve(s.high.bytes()?)?;
+            }
         }
-        // The bucket extrema are dropped here before another scan begins.
     }
     let scanned = combine(
         selections
             .into_iter()
-            .map(|selection| selection.low.row)
+            .map(|selection| selection.low.row.clone())
             .collect(),
         empty,
     )?;

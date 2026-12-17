@@ -10,11 +10,12 @@ import warnings
 from dataclasses import replace
 from typing import Any
 
+import numpy as np
 import pyarrow as pa
 import pytest
 from generated_sources import InMemorySource
 
-from sdm_client import Schema, StructuredDataError
+from sdm_client import PredictiveQuery, Schema, StructuredDataError
 from sdm_client import provider as p
 
 
@@ -210,3 +211,70 @@ def test_reader_failure_and_early_budget_refusal_release_the_stream() -> None:
         assert raised.value.code == code
         assert source.generated == 64
         assert source.closed == 1
+
+
+@pytest.mark.parametrize('limit', ['max_rows', 'max_bytes'])
+def test_range_limits_cannot_silently_replace_the_table_with_a_preview(
+    limit: str,
+) -> None:
+    source = BatchedSource(
+        {
+            'events': pa.table(
+                {
+                    'id': pa.array(range(2_000), pa.int64()),
+                    'at': pa.array(range(2_000), pa.timestamp('us')),
+                }
+            )
+        },
+        partial=True,
+        max_rows=1_100 if limit == 'max_rows' else 2_000,
+        max_bytes=1_500 if limit == 'max_bytes' else 48_000,
+    )
+    with pytest.raises(StructuredDataError) as error:
+        Schema.from_source(
+            source, primary_keys={'events': 'id'}, check_keys=False
+        )
+    assert error.value.code == 'UNSUPPORTED_REQUEST'
+    assert error.value.details['limit'] == limit
+
+
+def test_sample_reads_two_passes_and_sees_changes_on_the_next_request() -> None:
+    rows = 2_000
+    source = BatchedSource(
+        {
+            'events': pa.table(
+                {
+                    'id': pa.array(range(rows), pa.int64()),
+                    'at': pa.array(range(rows), pa.timestamp('us')),
+                    'amount': pa.array(range(rows), pa.float64()),
+                    'state': ['Open'] * (rows - 1) + ['Closed'],
+                }
+            )
+        },
+        partial=True,
+        extra=True,
+        max_bytes=1_000_000,
+    )
+    schema = Schema.from_source(
+        source, primary_keys={'events': 'id'}, time_columns={'events': 'at'}
+    )
+    query = PredictiveQuery(
+        "PREDICT events.amount FOR EACH events.id WHERE events.state = 'Open'",
+        schema,
+    )
+    # Label extraction draws 50 candidates and chooses five from that draw.
+    draw = np.random.default_rng(42).permutation(rows)[:50]
+    expected = draw[np.random.default_rng(42).permutation(50)[:5]].tolist()
+    for offset in [0, rows]:
+        source.shuffled = offset == 0
+        source.tables['events'] = source.tables['events'].set_column(
+            2, 'amount', pa.array(range(offset, offset + rows), pa.float64())
+        )
+        source.asked.clear()
+        result = query.labels(5)
+        assert result.ENTITY.tolist() == expected
+        assert result.TARGET.tolist() == [i + offset for i in result.ENTITY]
+        scans = [
+            request for request in source.asked if isinstance(request, p.Scan)
+        ]
+        assert sum('amount' in request.columns for request in scans) == 2

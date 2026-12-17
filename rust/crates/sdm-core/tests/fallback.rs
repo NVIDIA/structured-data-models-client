@@ -1209,6 +1209,63 @@ fn paged_samples_match_fixed_numpy_permutations_and_keep_duplicate_rows() {
 }
 
 #[test]
+fn sampled_ranks_use_the_whole_row_even_with_shared_prefixes_and_tight_limits() {
+    let n = 2_048_i64;
+    let mut pairs: Vec<_> = (0..n)
+        .map(|i| (i % 3, format!("long shared prefix {:04}", i % 100)))
+        .collect();
+    let rows = RecordBatch::try_from_iter([
+        (
+            "user",
+            Arc::new(Int64Array::from_iter_values(pairs.iter().map(|p| p.0))) as ArrayRef,
+        ),
+        (
+            "v",
+            Arc::new(StringArray::from_iter_values(pairs.iter().map(|p| &p.1))) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    pairs.sort();
+    // NumPy default_rng(7).permutation(2048)[:5]
+    let expected = [523, 175, 1755, 1305, 1730].map(|rank| pairs[rank].clone());
+    for bytes in [20_000, 1 << 20] {
+        let ran = run_with(
+            host(&[], Some(limits(n as u64, bytes))),
+            sample(5, 7),
+            None,
+            paged(rows.clone(), 32),
+        );
+        let got = ran.answer.unwrap();
+        let actual: Vec<_> = int64(&got, "user")
+            .into_iter()
+            .zip(text(&got, "v"))
+            .map(|(id, v)| (id.unwrap(), v.unwrap()))
+            .collect();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn a_shrinking_source_cannot_return_a_partial_sample() {
+    let first = Cell::new(true);
+    let ran = run_with(
+        host(&[], Some(limits(100, 1 << 20))),
+        sample(3, 7),
+        None,
+        |request| {
+            let rows = if first.replace(false) {
+                table()
+            } else {
+                table().slice(1, 6)
+            };
+            scan_of(rows)(request)
+        },
+    );
+    assert_eq!(ran.asked.len(), 2);
+    assert_eq!(field(refusal(&ran), "field"), Some(&Detail::text("table")));
+}
+
+#[test]
 fn sampled_float_bits_follow_the_registered_total_order() {
     use arrow_array::Float64Array;
     for bits in [
