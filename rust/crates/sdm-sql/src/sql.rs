@@ -628,10 +628,6 @@ pub(crate) struct Sample<'a> {
     pub seed: i128,
     pub projected: String,
     pub filtered: String,
-    /// Whether the filters hold a value filter, which thins the rows more
-    /// than a not-null filter of the key or time does: a dialect sampling
-    /// before its `WHERE` then filters first.
-    pub value_filtered: bool,
     pub key_dtype: Option<Dtype>,
     /// The table's rows, where the core counted them for a dialect sizing
     /// its draw by them (`ProviderCapabilities::sample_rows`).
@@ -889,7 +885,6 @@ pub(crate) fn plan_projected(
                 seed,
                 projected: transferred_columns(d, columns, conversions),
                 filtered: conditions(d, request, filters, "\n")?,
-                value_filtered: filters.iter().any(|f| f.kind().is_some()),
                 key_dtype: *key_dtype,
                 rows: *rows,
             });
