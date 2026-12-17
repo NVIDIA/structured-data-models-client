@@ -34,6 +34,8 @@ import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * A key of several columns, as the database or source declares it.
@@ -46,8 +48,8 @@ import org.junit.jupiter.api.Test;
  * pairs. {@code relationships()} lists the link of two columns as its pairs, beside the links of
  * one column, and never a hidden name; the schema prints it by its real columns and compares it
  * in {@code equals}. A count of lines for each seller, a route of two links over the link of two
- * columns, waits for such routes to be written; until then it is refused. {@code FOR EACH
- * offers.offer_id} is one prediction per distinct offer id. The
+ * columns, is refused with no path written, naming the route; written, it counts each seller's
+ * lines. {@code FOR EACH offers.offer_id} is one prediction per distinct offer id. The
  * same fixture as the Python test of the same name; the design is {@code
  * docs/development/designs/composite-keys.md}.
  */
@@ -449,8 +451,8 @@ class CompositeKeysTest {
   }
 
   /**
-   * Today's refusal of {@link #THROUGH_OFFERS}: a route of two links over the link of two columns
-   * waits for such routes to be written, so the count with no path is refused.
+   * The refusal of {@link #THROUGH_OFFERS}: it crosses two links, the link of two columns among
+   * them, and writes no path.
    */
   static void assertThroughOffersIsRefused(Schema schema) {
     var error = assertThrows(StructuredDataException.class, () -> contextLabels(THROUGH_OFFERS, schema));
@@ -657,5 +659,36 @@ class CompositeKeysTest {
    */
   @Test void inMemoryPredictsForEachOneColumnOfAKeyOfTwoPerValue() throws Exception {
     assertPerOfferId(frames(LINKS));
+  }
+
+  // --- the written route -----------------------------------------------------------------------
+
+  /** The route from a seller to its lines through offers, its hop of two columns written as tuples. */
+  static final String THROUGH_OFFERS_ROUTE =
+      "offers.seller_id -> offers.(offer_id, product_id) -> lines.(offer_id, product_id) -> lines.*";
+
+  /**
+   * {@link #THROUGH_OFFERS} writes no path, so it is refused naming the route through offers; that
+   * route pasted in counts each seller's lines. The window holds the 30 lines sold on days 5, 15 and
+   * 25 (lines 2-7, 14-19, 26-31, 38-43 and 50-55). Line i names offer (i % 6, i / 6 % 4), sold by
+   * seller (i % 6 + i / 6 % 4) % 3: seller 0 has lines 3, 16, 18, 27, 40, 42 and 51, 7 in all;
+   * seller 1 has 12; seller 2 has 11; seller 3 has no offers.
+   *
+   * <p>Assumptions: lines reach offers only by the link of two columns; every line names an offer.
+   */
+  @ParameterizedTest @ValueSource(strings = {"duckdb", "custom", "frames"})
+  void aWrittenRouteThroughOffersCountsEachSellersLines(String route) throws Exception {
+    try (Connection connection = duckdb(DDL, true)) {
+      Schema schema = switch (route) {
+        case "duckdb" -> Schema.fromSource(DuckDbSource.of(connection), timed());
+        case "custom" -> Schema.fromSource(new CompositeSource(), timed());
+        default -> frames(LINKS);
+      };
+      var refusal = assertThrows(StructuredDataException.class, () -> contextLabels(THROUGH_OFFERS, schema));
+      List<String> routes = CompositePathsTest.listed(refusal, "lines.*");
+      assertEquals(List.of(THROUGH_OFFERS_ROUTE), routes);
+      var counted = PartialSourceJourneyTest.Labelled.of(schema, THROUGH_OFFERS.replace("lines.*", routes.get(0)));
+      assertEquals(Map.of(0L, 7.0, 1L, 12.0, 2L, 11.0, 3L, 0.0), counted.numbers());
+    }
   }
 }
