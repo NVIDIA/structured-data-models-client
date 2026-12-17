@@ -53,6 +53,8 @@ TABULAR = 'TABULAR'
 
 if TYPE_CHECKING:
     from sdm_client._rust.results import CoreParts, CoreQuery
+    from sdm_client.accuracy import AccuracyReport
+    from sdm_client.client import SDMClient
 
 
 def _refuse_the_task(task: str, why: str) -> NoReturn:
@@ -146,6 +148,51 @@ class PredictiveQuery:
             anchor_time,
             random_seed,
             max_iterations,
+        )
+
+    def accuracy_report(
+        self,
+        client: SDMClient,
+        *,
+        model: str | Model,
+        held_back: int = 100,
+        random_seed: int = 42,
+        anchor_time: pd.Timestamp | str | None = None,
+        **options: Any,
+    ) -> AccuracyReport:
+        r"""Score ``model`` on rows of this query's past whose answer is known.
+
+        Holds back ``held_back`` such rows, a random sample drawn with
+        ``random_seed``, hides their answers from the model as any prediction
+        does, predicts them, and compares. A yes/no or class prediction
+        scores the share predicted right; a number, the mean absolute error.
+
+        A query with a time window is scored at one past date: the latest
+        whose window is complete, or ``anchor_time``. Gathering, predicting
+        and scoring is one call, with one model call per 10,000 held-back
+        rows. A forecast and a ranking are refused before any source is read.
+
+        Args:
+            client: The client that calls the model.
+            model: A model handle such as ``KumoRelational``, or a model id.
+            held_back: How many rows to hold back. Fewer come back where fewer
+                have a known answer.
+            random_seed: The seed of the sample.
+            anchor_time: The past date to score a windowed query at.
+            **options: What :meth:`materialize` takes besides the rows to
+                predict, such as ``num_context_samples``.
+
+        Returns:
+            An :class:`~sdm_client.accuracy.AccuracyReport`.
+
+        Raises:
+            StructuredDataError: If the query is a forecast or a ranking, or
+                no row has a known answer.
+        """
+        from sdm_client.accuracy import _HeldBack
+
+        return _HeldBack(self, client, model, options).report(
+            held_back, random_seed, anchor_time
         )
 
     def materialize(

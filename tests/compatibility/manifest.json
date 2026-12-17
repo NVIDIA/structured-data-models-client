@@ -6352,9 +6352,54 @@
           "reason": "Focused tests check exact keys and supported amount/date representations, without claiming a new general type-admission rule."
         }
       }
+    },
+    {
+      "id": "accuracy-report",
+      "apis": {
+        "python": [
+          "PredictiveQuery.accuracy_report",
+          "AccuracyReport"
+        ],
+        "java": []
+      },
+      "tests": {
+        "python": [
+          "packages/structured-data-models-client/tests/test_accuracy_report.py"
+        ]
+      },
+      "gate": "local",
+      "note": "Held-back rows with a known answer, a seeded sample at one anchor, are predicted by a scripted endpoint and scored by hand: the share predicted right for a yes/no or class, the mean absolute error for a number. The held-back answers never reach the model; a forecast and a ranking are refused before any read.",
+      "ownership": {
+        "paths": [
+          "packages/structured-data-models-client/src/sdm_client/accuracy.py",
+          "packages/structured-data-models-client/src/sdm_client/query.py"
+        ],
+        "operations": [
+          "validate_query",
+          "labels_frames",
+          "labels_source",
+          "materialize",
+          "materialize_frames",
+          "predict"
+        ]
+      },
+      "scope": {
+        "scenarios": {
+          "refs": [],
+          "reason": "A composition of labels, materialize and predict over an existing schema; the tests use the shop fixture on frames, DuckDB and one Tabular table."
+        },
+        "input_paths": {
+          "refs": [],
+          "reason": "It reads an existing admitted Schema and is not a new input route."
+        },
+        "type_contracts": {
+          "refs": [],
+          "reason": "No new type admission; the answers compared are those labels() returns."
+        }
+      }
     }
   ],
-  "public_api_snapshot_sha256": "ca1eced6ae7e2f7d0950256cc5cf0374d7d91c9492fcaaddc5fb912d43dc1009",
+  "public_api_snapshot_sha256": "c59730801788e8421ff7cd7588456f6f1c4ca0f9a4a578cff9f3d7c57691c148",
   "api_inventory": {
     "python": {
       "sdm_api.Endpoint": {
@@ -9967,6 +10012,36 @@
             "behavior": "Streamed inference preserves ordinary payloads, answers and sampler state across frames, SQL and partial non-SQL Sources."
           }
         ]
+      },
+      "sdm_client.AccuracyReport": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_accuracy_report.py::test_a_class_query_scores_the_share_predicted_right",
+            "behavior": "A query with no window is scored by the share of held-back rows predicted right, with one row per held-back entity: id, actual and predicted."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_accuracy_report.py::test_a_number_query_scores_the_mean_absolute_error",
+            "behavior": "A number is scored by the mean absolute error of the predictions."
+          }
+        ]
+      },
+      "sdm_client.PredictiveQuery.accuracy_report": {
+        "capability": "accuracy-report",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_accuracy_report.py::test_a_windowed_query_is_scored_at_the_latest_complete_window",
+            "behavior": "A windowed query is scored at the latest date whose window is complete, and the model is asked at that date."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_accuracy_report.py::test_held_back_answers_never_reach_the_model",
+            "behavior": "The same held-back rows with other answers in the data send the model the same rows and get the same predictions."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_accuracy_report.py::test_a_forecast_and_a_ranking_are_refused_before_any_read",
+            "behavior": "A forecast and a ranking are refused before any source read or model call."
+          }
+        ]
       }
     },
     "java": {
@@ -12695,6 +12770,11 @@
       "capability": "schema-notebook-display",
       "language": "java",
       "reason": "Automatic notebook display and BytesIO export are Python-specific; Java provides equivalent source, HTML and explicit file exports."
+    },
+    {
+      "capability": "accuracy-report",
+      "language": "java",
+      "reason": "The Java client mirrors the accuracy report in its own pass; until then it has no such API."
     }
   ],
   "contract_changes": [
@@ -13678,12 +13758,12 @@
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "public_api_snapshot_sha256",
-      "reason": "PredictiveQuery no longer takes via or window_on: a query writes the path an aggregation follows in its own text, its columns joined by ->, and names the date a window counts by with ON after the window. time_columns takes a list for a table, and its tables gain later_time_columns. Schema.from_data and Schema.from_source take unique_columns, a list of columns for a table, and tables gain unique_columns; Schema.with_unique_columns replaces Schema.with_unique_relationship. A primary key is a column name or a tuple of names (primary_keys and the tables' primary_key take str | tuple[str, ...]), and Relationship takes column pairs: Relationship(source_table, {source: target, ...}, target_table), its target_column optional."
+      "reason": "PredictiveQuery no longer takes via or window_on: a query writes the path an aggregation follows in its own text, its columns joined by ->, and names the date a window counts by with ON after the window. time_columns takes a list for a table, and its tables gain later_time_columns. Schema.from_data and Schema.from_source take unique_columns, a list of columns for a table, and tables gain unique_columns; Schema.with_unique_columns replaces Schema.with_unique_relationship. A primary key is a column name or a tuple of names (primary_keys and the tables' primary_key take str | tuple[str, ...]), and Relationship takes column pairs: Relationship(source_table, {source: target, ...}, target_table), its target_column optional. PredictiveQuery gains accuracy_report, and AccuracyReport is exported."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_inventory",
-      "reason": "Removes PredictiveQuery(via=) and PredictiveQuery(window_on=). Migration: write the path in the aggregation, such as COUNT(orders.ship_date_id -> orders.*, 0, 30, days), and the date after its window, such as COUNT(sales.*, 0, 30, days ON sales.shipped_at). The PredictiveQuery assertion states ON, in a test of a table's two dates. Schema.from_data and Schema.from_source take a list of time columns for a table; Table.later_time_columns and SourceTable.later_time_columns name its later ones. Schema.with_unique_relationship and its allow_unlinked modes are removed: a link points at a key or at a column declared unique, which Schema.from_data and Schema.from_source take as unique_columns and Schema.with_unique_columns sets or clears; Table.unique_columns and SourceTable.unique_columns name them. Java: PredictiveQuery.via(List), via(), windowOn(String) and windowOn() are removed; the path and ON are written in the query text, and Request.readFrom refuses a snapshot that saved query_via or query_window_on. Java: removes Schema.withUniqueRelationship; adds Schema.withUniqueColumns, FromSourceOptions.Builder.uniqueColumns and Table.uniqueColumns, each with an assertion in UniqueRelationshipTest. Migration: declare the column unique, then add the link as an ordinary relationship. Relationship gains the pairs form, and Relationship.target_column, now optional, is listed; a list given as a primary key or as an entity of several columns is refused saying to write a tuple. Java: Relationship gains the pairs form, Relationship.of(sourceTable, Map<String, String> columns, targetTable), with the record's own constructor of the same parts and columns(), each with an assertion in RelationshipPairsTest; sourceColumn() and targetColumn() answer for a link of one column and throw IllegalStateException for several. Schema.relationships() lists a link of several columns, and withRelationships leaves out a stored one the list does not name."
+      "reason": "Removes PredictiveQuery(via=) and PredictiveQuery(window_on=). Migration: write the path in the aggregation, such as COUNT(orders.ship_date_id -> orders.*, 0, 30, days), and the date after its window, such as COUNT(sales.*, 0, 30, days ON sales.shipped_at). The PredictiveQuery assertion states ON, in a test of a table's two dates. Schema.from_data and Schema.from_source take a list of time columns for a table; Table.later_time_columns and SourceTable.later_time_columns name its later ones. Schema.with_unique_relationship and its allow_unlinked modes are removed: a link points at a key or at a column declared unique, which Schema.from_data and Schema.from_source take as unique_columns and Schema.with_unique_columns sets or clears; Table.unique_columns and SourceTable.unique_columns name them. Java: PredictiveQuery.via(List), via(), windowOn(String) and windowOn() are removed; the path and ON are written in the query text, and Request.readFrom refuses a snapshot that saved query_via or query_window_on. Java: removes Schema.withUniqueRelationship; adds Schema.withUniqueColumns, FromSourceOptions.Builder.uniqueColumns and Table.uniqueColumns, each with an assertion in UniqueRelationshipTest. Migration: declare the column unique, then add the link as an ordinary relationship. Relationship gains the pairs form, and Relationship.target_column, now optional, is listed; a list given as a primary key or as an entity of several columns is refused saying to write a tuple. Java: Relationship gains the pairs form, Relationship.of(sourceTable, Map<String, String> columns, targetTable), with the record's own constructor of the same parts and columns(), each with an assertion in RelationshipPairsTest; sourceColumn() and targetColumn() answer for a link of one column and throw IllegalStateException for several. Schema.relationships() lists a link of several columns, and withRelationships leaves out a stored one the list does not name. Adds sdm_client.AccuracyReport and sdm_client.PredictiveQuery.accuracy_report, with assertions in test_accuracy_report.py."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
@@ -13709,6 +13789,16 @@
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_contracts/window-clock",
       "reason": "ON in the query names the date a window counts by, in place of window_on, and a table may declare several time columns. The group lists the ON and later-time-column tests; test_window_on_picks_the_order_date becomes test_timed_products_are_not_counted_by_their_order_date, since counting timed products by their order's date is refused now. The planner's clock, rust/crates/sdm-plan/src/clock.rs, is deleted and leaves the owners; the query's date check, sdm-pql's time_range.rs, joins them. test_a_written_link_predicts_for_the_table_it_points_at and test_timed_products_are_counted_by_their_own_time stay, renamed earlier for the written path and the middle-table rule. On the Java side, PredictiveQuery.windowOn is removed and the group names PredictiveQuery; twoClocksAreRefusedUntilWindowOnPicksOne becomes timedProductsAreCountedByTheirOwnTime, timedProductsAreNotCountedByTheirOrderDate and onPicksTheProductCreationDate."
+    },
+    {
+      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "record": "api_contracts/accuracy-report",
+      "reason": "New: PredictiveQuery.accuracy_report holds back rows whose answer is known, predicts them with their answers hidden, and scores them: share correct or mean absolute error. Python only so far; test_accuracy_report.py checks it."
+    },
+    {
+      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "record": "api_exceptions",
+      "reason": "accuracy-report has no Java API yet; the Java client mirrors it in its own pass and removes this exception."
     }
   ],
   "capabilities": [

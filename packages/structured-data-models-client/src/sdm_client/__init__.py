@@ -20,6 +20,7 @@ defaults to what the schema's shape implies.
 """
 
 from sdm_client._version import __version__
+from sdm_client.accuracy import AccuracyReport
 from sdm_client.base import ModelCapabilities
 from sdm_client.client import FittedModel, SDMClient
 from sdm_client.context_report import ContextDraw, ContextReport
@@ -73,6 +74,7 @@ from sdm_client.static_range import StaticRangeTarget
 from sdm_client.summaries import ExplanationSummarizer
 
 __all__ = [
+    'AccuracyReport',
     'InferenceConfig',
     'ExplanationSummarizer',
     'RelationalTask',
