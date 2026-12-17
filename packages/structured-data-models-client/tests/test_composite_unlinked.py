@@ -51,9 +51,13 @@ def world():
         ),
     }
     options = dict(
-        primary_keys={'Budget': ['StoreKey', 'Month'], 'Sales': 'SaleKey'},
+        primary_keys={'Budget': ('StoreKey', 'Month'), 'Sales': 'SaleKey'},
         time_columns={'Sales': 'At'},
-        relationships=[Relationship('Sales', 'StoreKey', 'Budget', 'StoreKey')],
+        relationships=[
+            Relationship(
+                'Sales', {'StoreKey': 'StoreKey', 'Month': 'Month'}, 'Budget'
+            )
+        ],
     )
     return data, options
 

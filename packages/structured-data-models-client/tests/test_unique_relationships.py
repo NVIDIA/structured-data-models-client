@@ -435,6 +435,39 @@ def test_a_code_two_products_share_stops_the_run(source, tmp_path):
 
 
 @pytest.mark.parametrize('source', EVERY_SOURCE)
+def test_a_code_two_products_share_stops_both_routes_alike(source, tmp_path):
+    """A code two products hold stops `materialize_examples`, whose walk
+    follows the link, as it stops `materialize`: the same refusal, naming
+    the column.
+
+    Assumptions:
+    - Product 101 also holds code 0, which sales name.
+    - The examples' products reach their sales through the link.
+    """
+    tables = shop()
+    tables['Products'].loc[1, 'ProductCode'] = 0
+    context = pd.DataFrame(
+        {'ENTITY': [100, 101], 'TARGET': [4.0, 6.0], 'ANCHOR_TIMESTAMP': ANCHOR}
+    )
+    predict = pd.DataFrame({'ENTITY': [102], 'ANCHOR_TIMESTAMP': [ANCHOR]})
+    with schema_for(
+        source, tmp_path, tables=tables, unique_columns=UNIQUE
+    ) as schema:
+        with pytest.raises(StructuredDataError) as drawn:
+            PredictiveQuery(QUERY, schema).materialize(
+                indices=[100], anchor_time=ANCHOR
+            )
+        with pytest.raises(StructuredDataError) as given:
+            schema.materialize_examples(
+                RelationalTask('regression', 'Products'), context, predict
+            )
+    assert given.value.code == drawn.value.code == 'INVALID_REQUEST'
+    assert str(given.value) == str(drawn.value)
+    assert 'Products.ProductCode' in str(given.value)
+    assert 'more than one row' in str(given.value)
+
+
+@pytest.mark.parametrize('source', EVERY_SOURCE)
 @pytest.mark.parametrize(
     'unlinked_sale,counts',
     [('missing', (1, 0)), ('missing_time', (1, 0)), ('unmatched', (0, 1))],
@@ -485,6 +518,45 @@ def test_unique_relationship_survives_schema_edits_and_serialization(tmp_path):
         ):
             with pytest.raises(StructuredDataError, match='more than one row'):
                 labelled(copied)
+
+
+def test_sales_too_many_to_count_are_said_uncounted_and_the_run_goes_on(
+    monkeypatch, tmp_path
+):
+    """Where reading the sales' codes would pass the memory the run may
+    use, the report says they were not counted, in one `SDMWarning`, and
+    every product keeps its label.
+
+    Assumptions:
+    - The run may use 8,000 bytes: enough for each lookup, too little to
+      read the sales' codes whole.
+    - Sale 0 names code 999; dated 2024-01-01, it is outside the window.
+    """
+    from sdm_client._rust import facts
+
+    tables = shop()
+    tables['Sales'].loc[0, 'ProductCode'] = 999
+    monkeypatch.setattr(
+        facts, 'memory', lambda: {'available': 8000, 'read_from': 'meminfo'}
+    )
+    with schema_for(
+        'frames', tmp_path, tables=tables, unique_columns=UNIQUE
+    ) as schema:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            frame = PredictiveQuery(QUERY, schema).labels(
+                1000, anchor_time=ANCHOR
+            )
+    labels = {int(row.ENTITY): float(row.TARGET) for row in frame.itertuples()}
+    said = [w for w in caught if 'not counted' in str(w.message)]
+    assert labels == EXPECTED
+    assert unlinked(caught) == []
+    assert [w.category for w in said] == [SDMWarning]
+    assert str(said[0].message) == (
+        '[FRAME_SCHEMA] The rows of Sales.ProductCode that link to no row of '
+        'Products.ProductCode were not counted: reading them would pass '
+        'max_bytes (8,000). Such rows contribute to no linked total.'
+    )
 
 
 def test_the_report_of_unlinked_sales_is_one_warning(tmp_path):

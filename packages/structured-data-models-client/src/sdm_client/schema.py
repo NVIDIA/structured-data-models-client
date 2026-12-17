@@ -37,7 +37,6 @@ import functools
 import io
 import warnings
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
@@ -347,7 +346,7 @@ class _TableShape:
 
     name: str
     columns: dict[str, Column]
-    primary_key: str | Sequence[str] | None
+    primary_key: str | tuple[str, ...] | None
     time_column: str | None
     end_time_column: str | None
     duplicate_keys: int | None
@@ -540,7 +539,7 @@ class Table(_TableShape):
     name: str
     data: pd.DataFrame
     columns: dict[str, Column]
-    primary_key: str | Sequence[str] | None = None
+    primary_key: str | tuple[str, ...] | None = None
     time_column: str | None = None
     end_time_column: str | None = None
     #: How many rows repeat a primary key value another row already used.
@@ -600,7 +599,7 @@ class SourceTable(_TableShape):
     name: str
     source_name: str
     columns: dict[str, Column]
-    primary_key: str | Sequence[str] | None = None
+    primary_key: str | tuple[str, ...] | None = None
     time_column: str | None = None
     end_time_column: str | None = None
     #: How many rows repeat a primary key value another row already used, as
@@ -664,23 +663,96 @@ class SourceTable(_TableShape):
         )
 
 
+class ColumnPairs(Mapping[str, str]):
+    r"""A relationship's column pairs, each column of the source to the
+    column of the target it names, in the order given. Read-only; equal to
+    the same pairs in any order."""
+
+    __slots__ = ('_pairs',)
+    _pairs: tuple[tuple[str, str], ...]
+
+    def __init__(self, pairs: Iterable[tuple[str, str]]) -> None:
+        object.__setattr__(self, '_pairs', tuple(pairs))
+
+    def __setattr__(self, key: str, value: Any) -> None:
+        raise AttributeError('column pairs cannot be changed')
+
+    def __getitem__(self, source: str) -> str:
+        for column, target in self._pairs:
+            if column == source:
+                return target
+        raise KeyError(source)
+
+    def __iter__(self) -> Iterator[str]:
+        return (column for column, _ in self._pairs)
+
+    def __len__(self) -> int:
+        return len(self._pairs)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Mapping):
+            return NotImplemented
+        return set(self.items()) == set(other.items())
+
+    def __hash__(self) -> int:
+        return hash(frozenset(self._pairs))
+
+    def __repr__(self) -> str:
+        return repr(dict(self._pairs))
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (ColumnPairs, (self._pairs,))
+
+
 @dataclass(frozen=True)
 class Relationship:
     r"""A foreign key: ``source_table.source_column`` points at a table's key.
 
     Directed from the many side to the one side, which is the direction a join
     reads and the direction the wire envelope carries.
+
+    One column a side takes four arguments:
+    ``Relationship('Sales', 'StoreKey', 'Stores', 'StoreKey')``. A link of
+    several columns pairs each source column with the target column it
+    names, and takes three:
+    ``Relationship('Sales', {'StoreKey': 'StoreKey', 'Month': 'Month'},
+    'Budget')``. Its ``source_column`` then holds the pairs, read-only, and
+    two relationships with the same pairs in another order are equal.
     """
 
     source_table: str
-    source_column: str
+    source_column: str | Mapping[str, str]
     target_table: str
-    target_column: str
+    target_column: str | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.source_column, Mapping) and not isinstance(
+            self.source_column, ColumnPairs
+        ):
+            object.__setattr__(
+                self, 'source_column', ColumnPairs(self.source_column.items())
+            )
+
+    def _ends(self) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
+        r"""Each end's columns, pair by pair; None for a shape no
+        relationship takes."""
+        column, target = self.source_column, self.target_column
+        if isinstance(column, str) and isinstance(target, str):
+            return (column,), (target,)
+        if isinstance(column, ColumnPairs) and target is None:
+            return tuple(column), tuple(column.values())
+        return None
 
     def __repr__(self) -> str:
+        ends = self._ends()
+        if ends is None or not isinstance(self.source_column, ColumnPairs):
+            return (
+                f'{self.source_table}.{self.source_column} -> '
+                f'{self.target_table}.{self.target_column}'
+            )
         return (
-            f'{self.source_table}.{self.source_column} -> '
-            f'{self.target_table}.{self.target_column}'
+            f'{self.source_table}.{_columns_text(ends[0])} -> '
+            f'{self.target_table}.{_columns_text(ends[1])}'
         )
 
 
@@ -1120,7 +1192,7 @@ class Schema:
         cls,
         tables: Mapping[str, pd.DataFrame],
         *,
-        primary_keys: Mapping[str, str | Sequence[str]] | None = None,
+        primary_keys: Mapping[str, str | tuple[str, ...]] | None = None,
         time_columns: Mapping[str, str | Sequence[str] | None] | None = None,
         unique_columns: Mapping[str, Sequence[str]] | None = None,
         timestamp_formats: Mapping[str, Mapping[str, str]] | None = None,
@@ -1131,11 +1203,10 @@ class Schema:
         Args:
             tables: Frames by table name. The name matters: a predictive query
                 names columns through it.
-            primary_keys: Overrides for the inferred key of a table. A
-                sequence of column names declares a composite key, which the
-                setter has always taken; the annotation said otherwise and so
-                pushed anyone with one onto the assignment route, which until
-                recently validated nothing.
+            primary_keys: Overrides for the inferred key of a table: a
+                column's name, or a tuple of names for a key of several
+                columns, such as ``('StoreKey', 'Month')``. A list names
+                several separate things, so it is refused as a key.
             time_columns: Overrides for the inferred time column of a table.
                 ``None`` says the table has none. A list names several: the
                 first says when a row is known, and each later one is
@@ -1199,7 +1270,7 @@ class Schema:
         source: Source,
         tables: Mapping[str, str] | None = None,
         *,
-        primary_keys: Mapping[str, str | Sequence[str]] | None = None,
+        primary_keys: Mapping[str, str | tuple[str, ...]] | None = None,
         time_columns: Mapping[str, str | Sequence[str] | None] | None = None,
         unique_columns: Mapping[str, Sequence[str]] | None = None,
         timestamp_formats: Mapping[str, Mapping[str, str]] | None = None,
@@ -1265,7 +1336,9 @@ class Schema:
                 source. Left out, every table the source describes is taken,
                 under its own name: every table in the namespace, or every
                 table of the semantic model.
-            primary_keys: Overrides for a table's key.
+            primary_keys: Overrides for a table's key: a column's name, or
+                a tuple of names for a key of several columns. A list is
+                refused as a key.
             time_columns: Overrides for a table's time column. ``None``
                 says the table has none. A list names several: the first
                 says when a row is known, and each later one is blanked on
@@ -1319,32 +1392,24 @@ class Schema:
     def link_report(self) -> LinkReport:
         """Snapshot existing directed relationships.
 
-        A link between keys of several columns, which ``relationships`` does
-        not list, follows them, each end's columns written ``(a, b)``.
+        A link of several columns writes each end's columns ``(a, b)``.
         """
-        composite = []
-        for link in composite_links_of(self):
-            half = len(link) // 2
-            composite.append(
-                LinkMetadata(
-                    link[0]['table'],
-                    _columns_text(end['column'] for end in link[:half]),
-                    link[half]['table'],
-                    _columns_text(end['column'] for end in link[half:]),
-                )
+        made = []
+        for r in self.relationships:
+            ends = r._ends()
+            sources, targets = ends or (
+                (str(r.source_column),),
+                (str(r.target_column),),
             )
-        return LinkReport(
-            tuple(
+            made.append(
                 LinkMetadata(
                     r.source_table,
-                    r.source_column,
+                    sources[0] if len(sources) == 1 else _columns_text(sources),
                     r.target_table,
-                    r.target_column,
+                    targets[0] if len(targets) == 1 else _columns_text(targets),
                 )
-                for r in self.relationships
             )
-            + tuple(composite)
-        )
+        return LinkReport(tuple(made))
 
     def print_metadata(self) -> None:
         """Print existing schema metadata locally."""
@@ -1420,6 +1485,10 @@ class Schema:
                 if column in table.columns
             }
         for link in self.relationships:
+            # As the core marks them: a link of several columns leaves its
+            # columns' meanings alone.
+            if not isinstance(link.source_column, str):
+                continue
             source = self._tables.get(link.source_table)
             if source is not None and link.source_column in source.columns:
                 keys[link.source_table].add(link.source_column)
@@ -1579,34 +1648,18 @@ def _described_on_the_core(schema: Any) -> bool:
 
 
 def _as_key_tuple(key: Any) -> tuple[str, ...]:
-    r"""A primary key as the tuple of column names it is.
+    r"""A primary key as the tuple of column names it is: one name, or a
+    tuple of them. A list, or any other collection, names several separate
+    things, and is refused saying to write a tuple."""
+    from sdm_client._rust.codec import key_not_a_tuple
 
-    A single name, or any ordered iterable of them, including a `pd.Index`,
-    which is what `frame.columns` is and so the most natural way to name a
-    composite key from the data it came from. `pd.Index` is not a
-    `collections.abc.Sequence`, so asking that question rejected it.
-
-    A set is not one of them. A composite key's columns are in an order, and
-    a set has none, so the key it named would differ between runs.
-    """
     if key is None:
         return ()
     if isinstance(key, str):
         return (key,)
-    if isinstance(key, (bytes, Mapping, AbstractSet)) or not isinstance(
-        key, Iterable
-    ):
-        raise StructuredDataError(
-            f'a primary key names a column or a sequence of them, got {key!r}',
-            code='INVALID_REQUEST',
-        )
-    names = list(key)
-    if not all(isinstance(name, str) for name in names):
-        raise StructuredDataError(
-            f'a primary key names a column or a sequence of them, got {key!r}',
-            code='INVALID_REQUEST',
-        )
-    return tuple(names)
+    if isinstance(key, tuple) and all(isinstance(name, str) for name in key):
+        return key
+    raise key_not_a_tuple(key)
 
 
 def _timestamp_formats(
@@ -1937,15 +1990,48 @@ STYPES = frozenset(
 
 
 def links_of(schema: Schema) -> list[list[dict[str, str]]]:
-    r"""``schema``'s relationships as the contract writes links, each
-    ``[foreign key, referenced key]``."""
+    r"""``schema``'s relationships of one column a side as the contract
+    writes links, each ``[foreign key, referenced key]``. A link of several
+    columns is held in the schema's inference."""
     return [
         [
             {'table': link.source_table, 'column': link.source_column},
-            {'table': link.target_table, 'column': link.target_column},
+            {'table': link.target_table, 'column': str(link.target_column)},
         ]
         for link in schema.relationships
+        if isinstance(link.source_column, str)
     ]
+
+
+def relationships_of(described: Mapping[str, Any]) -> list[Relationship]:
+    r"""The relationships of a schema the core described: its links of one
+    column a side, then those of several columns, each as its column pairs
+    in the target key's order."""
+    made = [
+        Relationship(
+            foreign['table'],
+            foreign['column'],
+            target['table'],
+            target['column'],
+        )
+        for foreign, target in described.get('links', ())
+    ]
+    inference = described.get('inference') or {}
+    for link in inference.get('composite_links', ()):
+        half = len(link) // 2
+        made.append(
+            Relationship(
+                link[0]['table'],
+                {
+                    source['column']: target['column']
+                    for source, target in zip(
+                        link[:half], link[half:], strict=True
+                    )
+                },
+                link[half]['table'],
+            )
+        )
+    return made
 
 
 def _columns_text(columns: Iterable[str]) -> str:

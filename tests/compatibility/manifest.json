@@ -3919,7 +3919,8 @@
           "packages/structured-data-models-client/tests/test_standalone_schema_core.py::test_standalone_table_constructors_preserve_end_time_role",
           "packages/structured-data-models-client/tests/test_data_providers.py::test_a_lookup_asked_in_parts_is_answered_as_one",
           "packages/structured-data-models-client/tests/test_timestamp_formats.py::test_column_timestamp_format_can_be_set_and_cleared",
-          "packages/structured-data-models-client/tests/test_timestamp_formats.py::test_clearing_epoch_format_restores_integer_calendar_default"
+          "packages/structured-data-models-client/tests/test_timestamp_formats.py::test_clearing_epoch_format_restores_integer_calendar_default",
+          "packages/structured-data-models-client/tests/test_relationship_pairs.py"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/SchemaTest.java#theShopIsDescribedAsTheReferenceDescribesIt",
@@ -6352,7 +6353,7 @@
       }
     }
   ],
-  "public_api_snapshot_sha256": "ef2fdf54b36192b38437fa6727f1d5a67fe5c359eeb99decca169cfba1153fdf",
+  "public_api_snapshot_sha256": "ca1eced6ae7e2f7d0950256cc5cf0374d7d91c9492fcaaddc5fb912d43dc1009",
   "api_inventory": {
     "python": {
       "sdm_api.Endpoint": {
@@ -7288,7 +7289,26 @@
         ]
       },
       "sdm_client.Relationship": {
-        "capability": "schema-edits"
+        "capability": "schema-edits",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_relationship_pairs.py::test_pairs_in_another_order_are_the_same_relationship",
+            "behavior": "A link of several columns is declared as column pairs; two relationships with the same pairs in another order are equal and hash alike."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_relationship_pairs.py::test_a_link_not_written_as_pairs_is_refused_saying_how",
+            "behavior": "Two parallel lists, one pair, or pairs beside a target column are refused, saying how to write the link."
+          }
+        ]
+      },
+      "sdm_client.Relationship.target_column": {
+        "capability": "schema-edits",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_relationship_pairs.py::test_pairs_are_read_only_and_kept_in_the_order_given",
+            "behavior": "A link of pairs holds its pairs, read-only, as its source_column, and has no target_column."
+          }
+        ]
       },
       "sdm_client.RelationshipOrigin": {
         "capability": "schema-refinement",
@@ -13580,17 +13600,22 @@
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "public_api_snapshot_sha256",
-      "reason": "PredictiveQuery no longer takes via or window_on: a query writes the path an aggregation follows in its own text, its columns joined by ->, and names the date a window counts by with ON after the window. time_columns takes a list for a table, and its tables gain later_time_columns. Schema.from_data and Schema.from_source take unique_columns, a list of columns for a table, and tables gain unique_columns; Schema.with_unique_columns replaces Schema.with_unique_relationship."
+      "reason": "PredictiveQuery no longer takes via or window_on: a query writes the path an aggregation follows in its own text, its columns joined by ->, and names the date a window counts by with ON after the window. time_columns takes a list for a table, and its tables gain later_time_columns. Schema.from_data and Schema.from_source take unique_columns, a list of columns for a table, and tables gain unique_columns; Schema.with_unique_columns replaces Schema.with_unique_relationship. A primary key is a column name or a tuple of names (primary_keys and the tables' primary_key take str | tuple[str, ...]), and Relationship takes column pairs: Relationship(source_table, {source: target, ...}, target_table), its target_column optional."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_inventory",
-      "reason": "Removes PredictiveQuery(via=) and PredictiveQuery(window_on=). Migration: write the path in the aggregation, such as COUNT(orders.ship_date_id -> orders.*, 0, 30, days), and the date after its window, such as COUNT(sales.*, 0, 30, days ON sales.shipped_at). The PredictiveQuery assertion states ON, in a test of a table's two dates. Schema.from_data and Schema.from_source take a list of time columns for a table; Table.later_time_columns and SourceTable.later_time_columns name its later ones. Schema.with_unique_relationship and its allow_unlinked modes are removed: a link points at a key or at a column declared unique, which Schema.from_data and Schema.from_source take as unique_columns and Schema.with_unique_columns sets or clears; Table.unique_columns and SourceTable.unique_columns name them. Java: PredictiveQuery.via(List), via(), windowOn(String) and windowOn() are removed; the path and ON are written in the query text, and Request.readFrom refuses a snapshot that saved query_via or query_window_on. Java: removes Schema.withUniqueRelationship; adds Schema.withUniqueColumns, FromSourceOptions.Builder.uniqueColumns and Table.uniqueColumns, each with an assertion in UniqueRelationshipTest. Migration: declare the column unique, then add the link as an ordinary relationship."
+      "reason": "Removes PredictiveQuery(via=) and PredictiveQuery(window_on=). Migration: write the path in the aggregation, such as COUNT(orders.ship_date_id -> orders.*, 0, 30, days), and the date after its window, such as COUNT(sales.*, 0, 30, days ON sales.shipped_at). The PredictiveQuery assertion states ON, in a test of a table's two dates. Schema.from_data and Schema.from_source take a list of time columns for a table; Table.later_time_columns and SourceTable.later_time_columns name its later ones. Schema.with_unique_relationship and its allow_unlinked modes are removed: a link points at a key or at a column declared unique, which Schema.from_data and Schema.from_source take as unique_columns and Schema.with_unique_columns sets or clears; Table.unique_columns and SourceTable.unique_columns name them. Java: PredictiveQuery.via(List), via(), windowOn(String) and windowOn() are removed; the path and ON are written in the query text, and Request.readFrom refuses a snapshot that saved query_via or query_window_on. Java: removes Schema.withUniqueRelationship; adds Schema.withUniqueColumns, FromSourceOptions.Builder.uniqueColumns and Table.uniqueColumns, each with an assertion in UniqueRelationshipTest. Migration: declare the column unique, then add the link as an ordinary relationship. Relationship gains the pairs form, and Relationship.target_column, now optional, is listed; a list given as a primary key or as an entity of several columns is refused saying to write a tuple."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_contracts/path-choice",
       "reason": "The Python side moves from via to a path written in the query, and the engine files that check a written path join the owners; a test it lists is renamed for the written path. The planner files that chose a route, choose.rs and ambiguity.rs, are deleted and leave the owners. On the Java side, PredictiveQuery.via is removed and the group names PredictiveQuery; PathChoiceTest writes the path, via_picks_the_bill_to_path and via_picks_the_other_path becoming a_written_link_picks_the_bill_to_path and a_written_link_picks_the_other_path."
+    },
+    {
+      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "record": "api_contracts/schema-edits",
+      "reason": "Python: a key of several columns is a tuple, and a list given as a key is refused saying to write one; a link of several columns is a Relationship of column pairs, Relationship(source_table, {source: target, ...}, target_table), listed with the relationships, compared regardless of pair order, and refused when written as two parallel lists. The group lists test_relationship_pairs.py."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",

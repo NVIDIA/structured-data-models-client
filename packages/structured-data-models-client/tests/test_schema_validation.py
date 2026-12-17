@@ -58,7 +58,7 @@ def test_a_time_column_that_is_not_a_column_is_refused_at_assignment():
 
 def test_an_empty_composite_key_is_refused():
     with pytest.raises(StructuredDataError) as error:
-        schema()['users'].primary_key = []
+        schema()['users'].primary_key = ()
     assert 'empty primary key' in str(error.value)
 
 
@@ -176,10 +176,10 @@ def test_a_composite_key_is_checked_across_its_columns():
         {'a': [1, 1, 2, 2], 'b': [1, 2, 1, 2], 'v': [1.0, 2.0, 3.0, 4.0]}
     )
     built = Schema.from_data({'t': frame}, relationships=[])
-    built['t'].primary_key = ['a', 'b']
+    built['t'].primary_key = ('a', 'b')
     assert built['t'].primary_key == ('a', 'b')
     with pytest.raises(StructuredDataError):
-        built['t'].primary_key = ['a']
+        built['t'].primary_key = 'a'
 
 
 def test_an_empty_table_has_no_key_to_check():
@@ -274,7 +274,7 @@ def test_assigning_a_key_records_and_reports_what_it_tolerated():
 def test_a_composite_key_marks_every_column_it_names():
     frame = pd.DataFrame({'a': [1, 1, 2], 'b': [1, 2, 1], 'v': [1.0, 2.0, 3.0]})
     built = Schema.from_data({'t': frame}, relationships=[])
-    built['t'].primary_key = ['a', 'b']
+    built['t'].primary_key = ('a', 'b')
     assert built['t']['a'].stype == 'ID'
     assert built['t']['b'].stype == 'ID'
 
@@ -282,7 +282,7 @@ def test_a_composite_key_marks_every_column_it_names():
 def test_the_constructor_takes_a_composite_key_as_the_setter_does():
     frame = pd.DataFrame({'a': [1, 1, 2], 'b': [1, 2, 1], 'v': [1.0, 2.0, 3.0]})
     built = Schema.from_data(
-        {'t': frame}, primary_keys={'t': ['a', 'b']}, relationships=[]
+        {'t': frame}, primary_keys={'t': ('a', 'b')}, relationships=[]
     )
     assert built['t'].primary_key == ('a', 'b')
 
@@ -291,7 +291,7 @@ def test_a_composite_key_naming_a_missing_column_is_refused():
     frame = pd.DataFrame({'a': [1, 2], 'v': [1.0, 2.0]})
     with pytest.raises(StructuredDataError):
         Schema.from_data(
-            {'t': frame}, primary_keys={'t': ['a', 'nope']}, relationships=[]
+            {'t': frame}, primary_keys={'t': ('a', 'nope')}, relationships=[]
         )
 
 
@@ -353,7 +353,7 @@ def test_a_relationship_into_one_column_of_a_composite_key_is_refused():
     with pytest.raises(StructuredDataError) as error:
         Schema.from_data(
             {'t': frame, 'c': child},
-            primary_keys={'t': ['a', 'b'], 'c': 'child_id'},
+            primary_keys={'t': ('a', 'b'), 'c': 'child_id'},
             relationships=[Relationship('c', 'a', 't', 'a')],
         )
     assert error.value.details['reason'] == 'composite_key'

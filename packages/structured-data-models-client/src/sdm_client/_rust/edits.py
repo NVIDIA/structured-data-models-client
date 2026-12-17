@@ -175,6 +175,7 @@ def _store(
     else:
         schema._own_tables()
     object.__setattr__(schema, '_inference', answer.get('inference'))
+    _settle_several(schema, answer)
     answered = {table['name']: table for table in answer['tables']}
     for gone in set(schema.tables) - set(answered):
         del schema._tables[gone]
@@ -245,6 +246,26 @@ def _store(
         object.__setattr__(chosen, 'stype_declared', True)
 
 
+def _settle_several(schema: Any, answer: dict[str, Any]) -> None:
+    r"""The links of several columns ``schema`` lists, as the answer holds
+    them: an edit of a key can find one by its names, or leave one out.
+    The links of one column stay as listed."""
+    from sdm_client.schema import relationships_of
+
+    held = vars(schema).get('relationships')
+    if held is None:
+        return
+    several = relationships_of({'inference': answer.get('inference')})
+    kept = [
+        link
+        for link in held
+        if isinstance(link.source_column, str) or link in several
+    ]
+    kept += [link for link in several if link not in kept]
+    list.clear(held)
+    list.extend(held, kept)
+
+
 def column(column: Any, stype: Any) -> bool:
     r"""``column.stype = stype``, made on the core when ``column`` is a
     core-built schema's; whether it was."""
@@ -283,7 +304,7 @@ def table(table: Any, key: str, value: Any) -> bool:
         return False
     schema, name = holding
     if key == 'primary_key':
-        written, form = _key(value)
+        written, form = _key(value, name)
         _made(schema, {'edit': 'primary_key', 'table': name, 'key': written})
         # The key as the caller gave it, which the answer names.
         object.__setattr__(table, 'primary_key', form)
@@ -319,22 +340,22 @@ def relationships(schema: Any, links: Any, into: Any = None) -> None:
     (``into``, the list), made on the core. Each relationship the answer
     holds is the caller's own object where the caller gave one equal to
     it."""
-    from sdm_client.schema import Relationship, _Links
+    from sdm_client._rust.codec import given_link
+    from sdm_client.schema import _Links, relationships_of
 
     given = list(links)
-    answer = _made(
-        schema,
-        {'edit': 'relationships', 'links': [_link(link) for link in given]},
-    )
-    settled = []
-    for foreign, referenced in answer['links']:
-        made = Relationship(
-            foreign['table'],
-            foreign['column'],
-            referenced['table'],
-            referenced['column'],
-        )
-        settled.append(next((link for link in given if link == made), made))
+    sent = [_link(link) for link in given]
+    # The core keeps a stored link of several columns the list leaves out,
+    # so each one left out is removed by itself first.
+    stored = {'inference': getattr(schema, '_inference', None) or {}}
+    for held in relationships_of(stored):
+        if held not in given:
+            _made(schema, {'edit': 'remove_link', 'link': given_link(held)})
+    answer = _made(schema, {'edit': 'relationships', 'links': sent})
+    settled = [
+        next((link for link in given if link == made), made)
+        for made in relationships_of(answer)
+    ]
     if into is None:
         object.__setattr__(schema, 'relationships', _Links(settled, schema))
     else:

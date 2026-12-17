@@ -143,9 +143,14 @@ def _indices(indices: Sequence[Any]) -> Any:
     entity that does not cast; this host decides nothing of it."""
     import pyarrow as pa
 
+    from sdm_client._rust.codec import id_not_a_tuple
+
     values = list(indices)
-    if any(isinstance(row, (tuple, list)) for row in values):
-        if not all(isinstance(row, (tuple, list)) for row in values):
+    for row in values:
+        if isinstance(row, list):
+            raise id_not_a_tuple(row, 'indices')
+    if any(isinstance(row, tuple) for row in values):
+        if not all(isinstance(row, tuple) for row in values):
             raise StructuredDataError(
                 'indices mix scalar and tuple identities',
                 code='INVALID_REQUEST',

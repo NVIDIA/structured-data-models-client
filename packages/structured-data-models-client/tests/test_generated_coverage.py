@@ -29,7 +29,7 @@ import json
 import os
 import re
 import warnings
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from pathlib import Path
@@ -44,7 +44,7 @@ from generated_cases import ANCHOR, Case, cases
 from generated_refusals import entry
 from generated_sources import arrow, opened, stored
 
-from sdm_client import KumoRelational, PredictiveQuery, Schema
+from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
 from sdm_client.errors import StructuredDataError
 
 SAVED = Path(__file__).parent / 'data' / 'generated_cases'
@@ -378,6 +378,20 @@ def _typed(value: Any) -> Any:
     return {'type': oracle._kind(value), 'value': value}
 
 
+def _saved_link(link: Relationship) -> list[Any]:
+    """A link as its file holds it: `[source_table, source_column,
+    target_table, target_column]`, or for a link of several columns
+    `[source_table, {source: target, ...}, target_table]`."""
+    if isinstance(link.source_column, Mapping):
+        return [link.source_table, dict(link.source_column), link.target_table]
+    return [
+        link.source_table,
+        link.source_column,
+        link.target_table,
+        link.target_column,
+    ]
+
+
 def _saved_input(case: Case) -> dict[str, Any]:
     grown = case.grown
     out: dict[str, Any] = {
@@ -386,13 +400,11 @@ def _saved_input(case: Case) -> dict[str, Any]:
         'settings': {k: str(v) for k, v in case.settings().items()},
         'tables': sorted(grown.tables),
         'keys': {
-            t: k if isinstance(k, list) else [k] for t, k in grown.keys.items()
+            t: list(k) if isinstance(k, tuple) else [k]
+            for t, k in grown.keys.items()
         },
         'times': grown.times,
-        'links': [
-            [r.source_table, r.source_column, r.target_table, r.target_column]
-            for r in grown.links
-        ],
+        'links': [_saved_link(r) for r in grown.links],
         'stypes': [[t, c, s] for (t, c), s in grown.stypes.items()],
         'indices': [_typed(i) for i in grown.indices],
         'candidates': None
@@ -536,7 +548,7 @@ def test_saved_cases_keep_distinct_inputs(changed):
         )
     else:
         options = {
-            'keys': {**grown.keys, 'facts': ['fid', 'flag']},
+            'keys': {**grown.keys, 'facts': ('fid', 'flag')},
             'times': {},
             'links': grown.links[:-1],
             'stypes': {('facts', 'value'): 'categorical'},

@@ -1084,19 +1084,27 @@ def test_two_links_of_two_columns_to_one_table(
 
 
 @on(ROUTES)
-def test_the_link_is_printed_by_its_real_columns_and_never_listed(
+def test_the_link_is_printed_and_listed_by_its_real_columns(
     route: tuple[str, str], tmp_path: Path
 ) -> None:
+    """The link of three columns is printed by its real columns and listed
+    among the relationships as its column pairs. Building the schema names
+    it in a warning where the catalog declares it, not where the caller
+    gives it.
+
+    Assumptions:
+    - The caller gives the link as column pairs (`World.given`).
+    """
     with opened(part_world('three parts'), route, tmp_path) as got:
         assert got.schema is not None, got.error
         printed = got.schema.link_report().to_text()
         assert 'children (a, b, c) -> parents (a, b, c)' in printed, printed
-        relationships = got.schema.relationships
-        assert all(isinstance(r.source_column, str) for r in relationships)
-        assert [(r.source_table, r.target_table) for r in relationships] == [
-            ('parents', 'groups')
-        ], relationships
-        assert any('children (a, b, c)' in t for t in got.said), got.said
+        assert got.schema.relationships == [
+            Relationship('parents', 'gid', 'groups', 'gid'),
+            Relationship('children', {'a': 'a', 'b': 'b', 'c': 'c'}, 'parents'),
+        ], got.schema.relationships
+        said = any('children (a, b, c)' in t for t in got.said)
+        assert said == (route[1] == 'describe'), got.said
         assert_nothing_hidden(got)
 
 
@@ -1155,7 +1163,9 @@ def test_parts_whose_types_cannot_meet_drop_the_link_with_a_warning(
         [INT, INT],
         child_types=[INT, TEXT],
     )
-    with opened(world, route, tmp_path) as got:
+    # The caller leaves the link to be found by its names.
+    given = world.given(pairs=False) if route[1] == 'user' else None
+    with opened(world, route, tmp_path, given) as got:
         said = ' '.join(got.said)
         assert 'children' in said and 'parents' in said, got.said
         assert '.b' in said or '(a, b)' in said, got.said

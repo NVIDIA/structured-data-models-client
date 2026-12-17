@@ -96,7 +96,7 @@ SEQUENCES: dict[str, list[Edit]] = {
         lambda s: setattr(s['users'], 'primary_key', 'age'),
         lambda s: setattr(s['users'], 'primary_key', None),
         lambda s: setattr(s['users'], 'primary_key', ('user_id',)),
-        lambda s: setattr(s['users'], 'primary_key', ['user_id', 'age']),
+        lambda s: setattr(s['users'], 'primary_key', ('user_id', 'age')),
         lambda s: setattr(s['users'], 'primary_key', 'user_id'),
     ],
     'time columns': [
@@ -138,7 +138,7 @@ SEQUENCES: dict[str, list[Edit]] = {
     ],
     'refused': [
         lambda s: setattr(s['users'], 'primary_key', 'nope'),
-        lambda s: setattr(s['orders'], 'primary_key', []),
+        lambda s: setattr(s['orders'], 'primary_key', ()),
         lambda s: setattr(s['orders'], 'primary_key', {'order_id'}),
         lambda s: setattr(s['orders'], 'primary_key', 7),
         lambda s: setattr(s['users'], 'time_column', 'nope'),

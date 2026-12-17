@@ -408,7 +408,7 @@ def test_complete_tuple_context_keys_keep_both_identity_parts(source, tmp_path):
         else opened(source, {'Budget': data}, tmp_path)
     )
     with connection as db:
-        options = dict(primary_keys={'Budget': ['StoreKey', 'Month']})
+        options = dict(primary_keys={'Budget': ('StoreKey', 'Month')})
         schema = (
             Schema.from_data({'Budget': data}, **options)
             if db is None

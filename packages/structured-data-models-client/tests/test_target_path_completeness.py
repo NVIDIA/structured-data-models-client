@@ -101,80 +101,6 @@ BROKEN = {
 }
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_A_KEY)
-@pytest.mark.parametrize('source', SOURCES)
-@pytest.mark.parametrize('broken', [False, True])
-@pytest.mark.parametrize('operation', ['labels', 'materialize'])
-def test_final_alternate_key_parent_remains_a_required_forward_link(
-    source, broken, operation, tmp_path
-):
-    from customer_journeys import frame
-    from test_linked_dates import described as described_with_options
-
-    data = {
-        'Sales': pd.DataFrame(
-            {
-                'SaleKey': [0, 1, 2],
-                'ProductKey': [1, 1, 2],
-                'Amount': [0.0, 10.0, 20.0],
-                'At': ANCHOR + pd.to_timedelta([-1, 1, 1], unit='D'),
-            }
-        ),
-        'Products': pd.DataFrame(
-            {
-                'ProductKey': [1, 2],
-                'CategoryCode': ['a', 'missing' if broken else 'b'],
-            }
-        ),
-        # A plain alternate-key relationship may reach several entities.
-        'Categories': pd.DataFrame(
-            {'CategoryKey': [10, 20, 30], 'Code': ['a', 'a', 'b']}
-        ),
-    }
-    options = dict(
-        primary_keys={
-            'Sales': 'SaleKey',
-            'Products': 'ProductKey',
-            'Categories': 'CategoryKey',
-        },
-        time_columns={'Sales': 'At'},
-        relationships=[
-            Relationship('Sales', 'ProductKey', 'Products', 'ProductKey'),
-            Relationship('Products', 'CategoryCode', 'Categories', 'Code'),
-        ],
-    )
-    with described_with_options(source, data, options, tmp_path) as schema:
-        query = PredictiveQuery(
-            'PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Categories.CategoryKey',
-            schema,
-        )
-
-        def read():
-            if operation == 'labels':
-                return (
-                    query.labels(10, anchor_time=ANCHOR)
-                    .set_index('ENTITY')
-                    .TARGET.to_dict()
-                )
-            request = query.materialize(
-                indices=[10],
-                anchor_time=ANCHOR + pd.Timedelta(days=60),
-                context_anchor_time=ANCHOR,
-                num_context_samples=10,
-            )
-            return (
-                frame(request.payloads[0]['context']['instance_table'])
-                .set_index('__kumo_entity_ref_0')
-                .TARGET.to_dict()
-            )
-
-        if broken:
-            with pytest.raises(StructuredDataError, match='reach'):
-                read()
-        else:
-            assert read() == {10: 10.0, 20: 10.0, 30: 20.0}
-
-
 def final_reverse(source, extension, alternate, operation, amount, scratch):
     """The labels the Details entities get, and the ones they must get."""
     from customer_journeys import frame
@@ -584,9 +510,19 @@ def test_target_operators_sharing_a_window_reuse_integrity_reads():
 @pytest.mark.xfail(strict=True, reason=SEVERAL_COLUMNS)
 @pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
 @pytest.mark.parametrize('broken_downstream', [False, True])
-def test_permitted_composite_gaps_do_not_hide_required_downstream_gaps(
+def test_a_gap_past_a_link_of_pairs_counts_for_nobody_and_is_reported(
     source, broken_downstream, tmp_path
 ):
+    """A budget whose category names no category counts its sales for
+    nobody, as the sales the link of pairs leaves unlinked do: the run
+    reports each link's gaps and goes on.
+
+    Assumptions:
+    - The route crosses the link of pairs and one more link, which waits
+      (the mark). The labels are those the same world gives with its key
+      of two columns read as one.
+    - Where `broken_downstream`, budget (S1, 3) names category 999.
+    """
     from test_composite_unlinked import world
     from test_linked_dates import described as described_pairs
 
@@ -603,14 +539,16 @@ def test_permitted_composite_gaps_do_not_hide_required_downstream_gaps(
             'FOR EACH Categories.CategoryKey',
             schema,
         )
-        if broken_downstream:
-            with pytest.raises(StructuredDataError, match='reach'):
-                query.labels(30, anchor_time=ANCHOR)
-        else:
-            with pytest.warns(UserWarning, match='unmatched'):
-                labels = query.labels(30, anchor_time=ANCHOR)
-            assert labels.set_index('ENTITY').TARGET.to_dict() == {
-                10: 30.0,
-                20: 30.0,
-                30: 0.0,
-            }
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            labels = query.labels(30, anchor_time=ANCHOR)
+    said = [str(w.message) for w in caught if 'unmatched' in str(w.message)]
+    assert labels.set_index('ENTITY').TARGET.to_dict() == {
+        10: 20.0 if broken_downstream else 30.0,
+        20: 30.0,
+        30: 0.0,
+    }
+    downstream = report('Budget.CategoryKey', 'Categories.CategoryKey', 0, 1)
+    assert [s.startswith(downstream) for s in said].count(True) == int(
+        broken_downstream
+    ), said

@@ -18,6 +18,7 @@ from sdm_client import (
     KumoTabular,
     PredictionResult,
     PredictiveQuery,
+    Relationship,
     Request,
     Schema,
     SDMClient,
@@ -66,7 +67,7 @@ def test_labels_and_scored_ids_identify_the_whole_budget(
         else opened(source, tables, tmp_path)
     )
     with opened_db as db:
-        keys = {'Budget': ['StoreKey', 'Month']}
+        keys = {'Budget': ('StoreKey', 'Month')}
         schema = (
             Schema.from_source(db, primary_keys=keys)
             if db is not None
@@ -125,7 +126,7 @@ def test_labels_and_scored_ids_identify_the_whole_budget(
 )
 def test_only_the_declared_order_is_a_tuple_entity(name):
     schema = Schema.from_data(
-        {'Budget': budgets()}, primary_keys={'Budget': ['StoreKey', 'Month']}
+        {'Budget': budgets()}, primary_keys={'Budget': ('StoreKey', 'Month')}
     )
     with pytest.raises(StructuredDataError):
         PredictiveQuery(
@@ -138,7 +139,7 @@ def test_composite_sales_join_needs_both_parts_and_the_right_window(
     source, tmp_path
 ):
     budget = budgets()
-    keys = {'Budget': ['StoreKey', 'Month'], 'Sales': 'SaleKey'}
+    keys = {'Budget': ('StoreKey', 'Month'), 'Sales': 'SaleKey'}
     anchor = pd.Timestamp('2024-06-01')
     sales = pd.DataFrame(
         [
@@ -167,7 +168,17 @@ def test_composite_sales_join_needs_both_parts_and_the_right_window(
         else opened(source, tables, tmp_path)
     )
     with opened_db as db:
-        given = dict(primary_keys=keys, time_columns={'Sales': 'Purchased'})
+        given = dict(
+            primary_keys=keys,
+            time_columns={'Sales': 'Purchased'},
+            relationships=[
+                Relationship(
+                    'Sales',
+                    {'StoreKey': 'StoreKey', 'Month': 'Month'},
+                    'Budget',
+                )
+            ],
+        )
         schema = (
             Schema.from_data(tables, **given)
             if db is None
@@ -197,7 +208,7 @@ def test_explicit_tuple_refuses_even_a_rare_duplicate(source):
         columns=['StoreKey', 'Month', 'Target'],
     )
     data = pd.concat([budget, budget.iloc[:1]], ignore_index=True)
-    given = {'primary_keys': {'Budget': ['StoreKey', 'Month']}}
+    given = {'primary_keys': {'Budget': ('StoreKey', 'Month')}}
     if source == 'partial':
         schema = Schema.from_source(
             PartialPartnerSource({'Budget': arrow(data)}),
@@ -220,7 +231,7 @@ def test_missing_tuple_parts_are_excluded_and_timed_ids_keep_nanos(
     data['Month'] = [base + pd.Timedelta(hours=v) for v in data.Month]
     data.loc[0, 'StoreKey'] = None
     given = {
-        'primary_keys': {'Budget': ['StoreKey', 'Month']},
+        'primary_keys': {'Budget': ('StoreKey', 'Month')},
         'time_columns': {'Budget': 'Month'},
     }
     db = PartialPartnerSource({'Budget': arrow(data)})
@@ -296,7 +307,7 @@ def test_wide_and_decimal_tuple_keys_survive_scoring(
     data['Wide'] = pd.Series([2**63 + i for i in range(len(data))], dtype=dtype)
     data['Month'] = [Decimal('0.001') * i for i in range(len(data))]
     cols = ['StoreKey', 'Wide', 'Month']
-    keys = {'Budget': cols}
+    keys = {'Budget': tuple(cols)}
     schema = (
         Schema.from_data({'Budget': data}, primary_keys=keys)
         if source == 'frames'
@@ -344,7 +355,7 @@ def test_merge_preserves_composite_and_scalar_id_types(requests_mock):
         result = PredictionResult.merge(
             [
                 client.predict(
-                    request(['Wide', 'Rate'], '(Wide, Rate)', [pair]),
+                    request(('Wide', 'Rate'), '(Wide, Rate)', [pair]),
                     model=KumoRelational(),
                 ),
                 client.predict(
@@ -368,7 +379,7 @@ def test_tuple_entity_keeps_the_wire_limit_for_an_unrelated_unsigned_feature():
     )
     source = PartialPartnerSource({'Budget': arrow(data)})
     schema = Schema.from_source(
-        source, primary_keys={'Budget': ['StoreKey', 'Month']}
+        source, primary_keys={'Budget': ('StoreKey', 'Month')}
     )
     with pytest.raises(
         StructuredDataError, match='Unrelated.*outside the range int64'

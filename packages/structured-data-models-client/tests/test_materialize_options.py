@@ -304,10 +304,10 @@ def test_entities_that_do_not_cast_are_the_caller_s_error_on_the_core(
 @pytest.mark.parametrize(
     ('tables', 'key'),
     [
-        (None, ['user_id']),
+        (None, ('user_id',)),
         ({'users': 'users', 'orders': 'orders'}, ('user_id',)),
     ],
-    ids=['every-table-list', 'tables-named-tuple'],
+    ids=['every-table-tuple', 'tables-named-tuple'],
 )
 def test_a_key_of_one_column_as_a_sequence_is_pinned_on_both_routes(
     tables: Any, key: Any

@@ -394,10 +394,11 @@ def test_partial_unique_index_refreshes_facts_once(
     gather: list[list[str]] = []
     got = _on_the_core(monkeypatch, 'partial-unique', locate, gather)
     assert locate == [7]
-    # Eleven description reads, then seven refresh and ten gather reads.
+    # Eleven description reads, then seven refresh and ten gather reads,
+    # and the unlinked-rows report's two reads of the link's columns.
     # Four scoped clock-bearing reads are replayed after text-time inference;
     # the sampler and root lookup still read once, with no extra refresh.
-    assert got['statements'] == {'from_source': 11, 'materialize': 17}
+    assert got['statements'] == {'from_source': 11, 'materialize': 19}
     assert len(gather) == 1
     _text_clock_replays(gather[0])
     _relational_request(got)
@@ -412,22 +413,28 @@ def test_each_materialize_refreshes_facts_and_keeps_results_stable(
     assert locate == [6, 6]
     # Each table's index read is its keys' statement this run, read once.
     # Text-clock inference replays four scoped gathers, not the catalog.
-    assert got['statements'] == {'from_source': 10, 'materialize': 16}
+    # Each call reads the link's columns for the unlinked-rows report.
+    assert got['statements'] == {'from_source': 10, 'materialize': 18}
     assert len(gather) == 2
     for queries in gather:
         _text_clock_replays(queries)
     _relational_request(got)
     assert len(got['repeated']) == 1
     # Both calls refresh source facts; the index checks stay cached.
-    assert got['repeated'][0]['statements'] == 16
+    assert got['repeated'][0]['statements'] == 18
     assert got['repeated'][0]['payloads'] == got['payloads']
 
 
 def _text_clock_replays(queries: list[str]) -> None:
-    """The four extra reads replay the clock-bearing scopes, exactly once."""
-    assert len(queries) == 10
+    """The four extra reads replay the clock-bearing scopes, exactly once;
+    the unlinked-rows report then reads the link's two columns."""
+    assert len(queries) == 12
+    assert queries[-2:] == [
+        'SELECT "user_id" FROM "users"',
+        'SELECT "user_id" FROM "orders"',
+    ]
     assert Counter(
-        query.split('\n', 1)[0] for query in queries if '"orders"' in query
+        query.split('\n', 1)[0] for query in queries[:-2] if '"orders"' in query
     ) == {
         'SELECT "ts" FROM "orders"': 2,
         'SELECT "ts" FROM "orders" WHERE "ts" IS NOT NULL': 2,

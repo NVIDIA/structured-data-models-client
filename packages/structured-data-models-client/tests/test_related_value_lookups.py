@@ -63,14 +63,19 @@ def world(composite=False):
         'References': 'ReferenceKey',
         'Regions': 'RegionKey',
     }
-    region_key = 'RegionKey'
+    to_region = Relationship('References', 'RegionKey', 'Regions', 'RegionKey')
     if composite:
         for name in ('References', 'Regions'):
             data[name]['Tenant'] = pd.Series(
                 [i % 2 for i in range(240)], dtype='Int64'
             )
             data[name]['RegionKey'] = data[name].RegionKey // 2
-        keys['Regions'] = ['Tenant', 'RegionKey']
+        keys['Regions'] = ('Tenant', 'RegionKey')
+        to_region = Relationship(
+            'References',
+            {'Tenant': 'Tenant', 'RegionKey': 'RegionKey'},
+            'Regions',
+        )
     return data, dict(
         primary_keys=keys,
         time_columns={'Sales': 'PurchasedAt'},
@@ -80,7 +85,7 @@ def world(composite=False):
             Relationship(
                 'Customers', 'ReferenceKey', 'References', 'ReferenceKey'
             ),
-            Relationship('References', region_key, 'Regions', region_key),
+            to_region,
         ],
     )
 

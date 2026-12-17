@@ -325,7 +325,7 @@ def test_the_leak_warning_needs_every_part_of_a_composite_key() -> None:
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         schema = Schema.from_data(
-            {'instance': context}, primary_keys={'instance': ['tenant', 'id']}
+            {'instance': context}, primary_keys={'instance': ('tenant', 'id')}
         )
 
     def heard_for(predict: pd.DataFrame) -> list[str]:
@@ -424,7 +424,7 @@ def test_the_leak_warning_compares_keys_as_the_wire_spells_them() -> None:
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         schema = Schema.from_data(
-            {'instance': context}, primary_keys={'instance': ['tenant', 'id']}
+            {'instance': context}, primary_keys={'instance': ('tenant', 'id')}
         )
 
     def heard_for(predict: pd.DataFrame) -> tuple[list[str], set]:

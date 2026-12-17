@@ -432,6 +432,11 @@ class PredictiveQuery:
                     f'{type(indices).__name__}',
                     code='INVALID_REQUEST',
                 )
+            from sdm_client._rust.codec import id_not_a_tuple
+
+            for value in indices:
+                if isinstance(value, list):
+                    raise id_not_a_tuple(value, 'indices')
             unusable = [value for value in indices if not _is_hashable(value)]
             if unusable:
                 kinds = sorted({type(v).__name__ for v in unusable})

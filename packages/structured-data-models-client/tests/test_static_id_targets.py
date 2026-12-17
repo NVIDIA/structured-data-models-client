@@ -199,10 +199,14 @@ def test_category_target_removes_combined_links(source, category, tmp_path):
         options = dict(
             primary_keys={
                 'Products': 'ProductKey',
-                'Categories': [category, 'Region'],
+                'Categories': (category, 'Region'),
             },
             relationships=[
-                Relationship('Products', category, 'Categories', category)
+                Relationship(
+                    'Products',
+                    {category: category, 'Region': 'Region'},
+                    'Categories',
+                )
             ],
         )
         schema = (
@@ -242,7 +246,7 @@ def test_a_primary_key_component_cannot_be_its_own_answer():
     )
     schema = Schema.from_data(
         {'Products': products},
-        primary_keys={'Products': ['ProductKey', 'CategoryKey']},
+        primary_keys={'Products': ('ProductKey', 'CategoryKey')},
     )
     with pytest.raises(StructuredDataError, match='primary key|primary-key'):
         PredictiveQuery(

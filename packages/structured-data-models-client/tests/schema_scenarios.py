@@ -884,7 +884,7 @@ _key_scenario(
     'stated.composite-repeating-past-the-tolerance',
     'a stated composite key past the tolerance is refused',
     lambda: USERS,
-    ['country', 'age'],
+    ('country', 'age'),
 )
 _key_scenario(
     'stated.composite-repeating-once',
@@ -897,7 +897,7 @@ _key_scenario(
         ],
         ignore_index=True,
     ),
-    ['user_id', 'line'],
+    ('user_id', 'line'),
 )
 _key_scenario(
     'stated.repeating-past-the-tolerance.unchecked',

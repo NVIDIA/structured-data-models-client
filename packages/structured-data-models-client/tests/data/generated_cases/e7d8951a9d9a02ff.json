@@ -104,9 +104,11 @@
   ],
   [
    "facts",
-   "p1_id",
-   "p1",
-   "p1_id"
+   {
+    "p1_id": "p1_id",
+    "part": "part"
+   },
+   "p1"
   ],
   [
    "facts",

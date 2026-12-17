@@ -214,13 +214,12 @@ def test_a_bounded_chain_read_refuses_partial_totals(budget):
     )
     with pytest.raises(StructuredDataError) as error:
         PredictiveQuery(QUERY, schema).labels(4, anchor_time=ANCHOR)
-    # The run stops at its first bounded read, before any total: the count
-    # of the links' unmatched rows, or the parents' key counts.
+    # The run stops at its first bounded read, before any total: the
+    # parents' key counts, or where they fit, the chain's neighbors. A count
+    # of a link's unlinked rows past the limit is said uncounted, not a stop.
     assert error.value.code == 'UNSUPPORTED_REQUEST'
-    assert error.value.details['rule'] in {
-        'fallback_limit',
-        'relationship_validation_limit',
-    }
-    if error.value.details['rule'] == 'fallback_limit':
-        assert error.value.details['request'] == 'key_counts'
+    assert error.value.details['rule'] == 'fallback_limit'
+    assert error.value.details['request'] == (
+        'neighbors' if budget == 'rows' else 'key_counts'
+    )
     assert error.value.details['limit'] == f'max_{budget}'

@@ -226,7 +226,7 @@ def test_item_lists_keep_positions_missing_entries_and_availability(
         primary_keys={
             'Orders': 'OrderKey',
             'ItemLists': 'OrderKey',
-            'Items': ['OrderKey', 'Position'],
+            'Items': ('OrderKey', 'Position'),
             'Products': 'ProductKey',
         },
         time_columns={
@@ -342,7 +342,7 @@ def test_list_expansion_does_not_round_large_product_ids(
     assert pd.isna(items.ProductKey.iloc[1])
     assert str(items.ProductKey.dtype) == dtype
     options = dict(
-        primary_keys={'Items': ['OrderKey', 'Position']},
+        primary_keys={'Items': ('OrderKey', 'Position')},
         time_columns={'Items': 'AvailableAt'},
         relationships=[],
     )

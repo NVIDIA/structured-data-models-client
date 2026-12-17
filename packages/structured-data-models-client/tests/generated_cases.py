@@ -35,7 +35,7 @@ from __future__ import annotations
 import itertools
 import os
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal
 from typing import Any
@@ -618,6 +618,13 @@ def written(route: tuple[tuple[str, str], ...]) -> tuple[str, ...]:
     return tuple(items)
 
 
+def _targets(link: Relationship) -> tuple[str, ...]:
+    """The columns `link` points at: its one, or each pair's."""
+    if isinstance(link.source_column, Mapping):
+        return tuple(link.source_column.values())
+    return (str(link.target_column),)
+
+
 def _hops(t: Topology, path: list[str]) -> list[tuple[str, str]] | None:
     """The route the topology implies from the entity's key to `facts`:
     the p-chain, through `facts.p1_id` where two links lead to `p1`. None
@@ -846,7 +853,7 @@ def grow(topology: Topology, question: Question, seed: int) -> Grown:
         )
         doubled['part'] = doubled['part'].astype('Int64')
         tables[first] = doubled
-        keys[first] = [f'{first}_id', 'part']
+        keys[first] = (f'{first}_id', 'part')
         rows = doubled.iloc[:-1]
         picks = [int(rng.integers(len(rows))) for _ in range(FACTS)]
         facts[f'{first}_id'] = pd.Series(
@@ -863,9 +870,15 @@ def grow(topology: Topology, question: Question, seed: int) -> Grown:
             ],
             dtype='Int64',
         )
-        # Declared by one column of the key: read as the whole key, since
-        # `facts` holds both (`composite-keys.md`).
-        links.append(Relationship('facts', f'{first}_id', first, f'{first}_id'))
+        # A link to the key of two columns declares both pairs, the self
+        # link as well, in its place.
+        whole = {f'{first}_id': f'{first}_id', 'part': 'part'}
+        links.append(Relationship('facts', whole, first))
+        if t.self_link:
+            at = links.index(Relationship('p1', 'prev_p1_id', 'p1', 'p1_id'))
+            links[at] = Relationship(
+                'p1', {'prev_p1_id': 'p1_id', 'part': 'part'}, 'p1'
+            )
     elif t.first == 'value':
         # `facts.city` links to `first.city`, which repeats there.
         facts['city'] = pd.Series(
@@ -985,12 +998,13 @@ def grow(topology: Topology, question: Question, seed: int) -> Grown:
     if hops is not None and (question.windowed or question.filter == 'entity'):
         waits = _waits(t, hops)
         key = keys[entity_table]
+        key_columns = set(key if isinstance(key, tuple) else [key])
         into = [
             r
             for r in links
             if r.source_table == 'facts'
             and r.target_table == entity_table
-            and r.target_column in (key if isinstance(key, list) else [key])
+            and set(_targets(r)) <= key_columns
         ]
         if (
             waits

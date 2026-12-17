@@ -287,7 +287,7 @@ def test_stored_clock_scan_is_bounded_before_parsing(composite, limit):
         db,
         primary_keys={
             'Customers': 'CustomerKey',
-            'Sales': ['SaleKey', 'ProductKey'] if composite else 'SaleKey',
+            'Sales': ('SaleKey', 'ProductKey') if composite else 'SaleKey',
         },
         time_columns={'Sales': 'PurchasedAt'},
         relationships=[

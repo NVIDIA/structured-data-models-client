@@ -329,24 +329,55 @@ def test_editing_a_shallow_copy_leaves_the_original_alone() -> None:
     assert original['orders']['price'].stype != 'categorical'
 
 
-@pytest.mark.parametrize(
-    'named',
-    [['tenant', 'id'], ('tenant', 'id'), pd.Index(['tenant', 'id'])],
-    ids=['list', 'tuple', 'Index'],
-)
-def test_a_composite_key_can_be_named_the_way_the_frame_names_it(named) -> None:
-    """`frame.columns` is a `pd.Index`, which is the most natural way to name a
-    composite key from the data it came from and is not a
-    `collections.abc.Sequence`, so asking that question rejected it."""
+def _keyed_by_id() -> Schema:
+    r"""A table `t` keyed by `id`, which also holds `tenant`."""
     frame = pd.DataFrame({'tenant': [1, 1], 'id': [1, 2], 'v': [0.1, 0.2]})
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
-        schema = Schema.from_data({'t': frame}, primary_keys={'t': 'id'})
+        return Schema.from_data({'t': frame}, primary_keys={'t': 'id'})
 
-    schema['t'].primary_key = named
+
+def test_a_composite_key_named_as_a_tuple_types_each_column() -> None:
+    """A key of several columns written as a tuple of its names types each
+    column it names as an identifier.
+
+    Assumptions:
+    - `t` holds both columns named.
+    """
+    schema = _keyed_by_id()
+
+    schema['t'].primary_key = ('tenant', 'id')
 
     assert schema['t']['tenant'].stype == 'ID'
     assert schema['t']['id'].stype == 'ID'
+
+
+@pytest.mark.parametrize(
+    'named',
+    [['tenant', 'id'], pd.Index(['tenant', 'id'])],
+    ids=['list', 'Index'],
+)
+def test_a_composite_key_named_as_a_list_or_an_index_is_refused(
+    named,
+) -> None:
+    """A list, and `frame.columns` (a `pd.Index`), name several separate
+    things, so neither is taken as a key; the refusal says to write a tuple
+    of the same names.
+
+    Assumptions:
+    - `t` holds both columns named.
+    """
+    schema = _keyed_by_id()
+
+    with pytest.raises(StructuredDataError) as caught:
+        schema['t'].primary_key = named
+
+    assert str(caught.value) == (
+        f"[INVALID_REQUEST] the primary key of 't' is {named!r}: a key of "
+        'several columns is written as a tuple, and a key of one column as '
+        "its name, such as ('tenant', 'id'). A list names several separate "
+        'things, so it is not a key'
+    )
 
 
 @pytest.mark.parametrize('named', [{'a', 'b'}, {'a': 1}, 42, b'ab'])
@@ -393,19 +424,21 @@ class _ReadableOnce:
     ],
     ids=['generator', 'one-shot-iterable'],
 )
-def test_a_key_is_read_once_and_what_was_read_is_kept(named) -> None:
-    """A key is consulted many times after it is set: to check it, to type
-    its columns, and to copy the table. An iterable that empties on the
-    first read arrived as "was given an empty primary key" about a key that
-    named two columns."""
+def test_a_key_set_from_an_iterable_is_refused_and_the_key_stays(named) -> None:
+    """A generator or a one-shot iterable is not a tuple, so it is refused
+    as a key, saying to write a tuple, and the table keeps its key.
+
+    Assumptions:
+    - `orders` is keyed by `order_id` and holds `alt_id`.
+    """
     schema = with_alt([])
 
-    schema['orders'].primary_key = named()
+    with pytest.raises(StructuredDataError) as caught:
+        schema['orders'].primary_key = named()
 
-    assert schema['orders'].primary_key == ('order_id', 'alt_id')
-    assert schema['orders']['order_id'].stype == 'ID'
-    assert schema['orders']['alt_id'].stype == 'ID'
-    assert schema.snapshot()['orders'].primary_key == ('order_id', 'alt_id')
+    assert caught.value.details['reason'] == 'key_not_a_tuple'
+    assert schema['orders'].primary_key == 'order_id'
+    assert schema.snapshot()['orders'].primary_key == 'order_id'
 
 
 @pytest.mark.parametrize(
@@ -416,19 +449,22 @@ def test_a_key_is_read_once_and_what_was_read_is_kept(named) -> None:
     ],
     ids=['generator', 'one-shot-iterable'],
 )
-def test_the_constructor_reads_a_key_once_as_the_setter_does(named) -> None:
-    """`from_data` read the key to check its columns exist and then handed the
-    original along, emptying it exactly as the setter used to."""
+def test_the_constructor_refuses_a_key_from_an_iterable_as_the_setter_does(
+    named,
+) -> None:
+    """`from_data` refuses a generator or a one-shot iterable as a key, as
+    the setter does, saying to write a tuple.
+
+    Assumptions:
+    - `t` holds both columns named.
+    """
     frame = pd.DataFrame(
         {'tenant': [1, 1, 2], 'id': [1, 2, 1], 'v': [1.0, 2.0, 3.0]}
     )
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore')
-        schema = Schema.from_data({'t': frame}, primary_keys={'t': named()})
+    with pytest.raises(StructuredDataError) as caught:
+        Schema.from_data({'t': frame}, primary_keys={'t': named()})
 
-    assert schema['t'].primary_key == ('tenant', 'id')
-    assert schema['t']['tenant'].stype == 'ID'
-    assert schema['t']['id'].stype == 'ID'
+    assert caught.value.details['reason'] == 'key_not_a_tuple'
 
 
 def test_a_single_name_is_kept_as_the_name_it_is() -> None:

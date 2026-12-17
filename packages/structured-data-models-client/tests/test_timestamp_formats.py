@@ -556,7 +556,7 @@ def test_formatted_composite_key_component_keeps_numeric_identity(
         source,
         {'events': data},
         tmp_path,
-        primary_keys={'events': ['store', 'epoch']},
+        primary_keys={'events': ('store', 'epoch')},
         time_columns={'events': 'epoch'},
         timestamp_formats={'events': {'epoch': 's'}},
     ) as schema:

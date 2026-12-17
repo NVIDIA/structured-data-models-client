@@ -9,10 +9,9 @@ Written from `docs/development/designs/generated-coverage.md`, section 2,
 and `routes-in-any-direction.md`, points 2 to 5, not from the client's
 search:
 
-- **Links.** A link points at its table's key, or at one column of a key
-  of several from a table that holds every column of it (the whole key).
-  A link to any other column is refused as the schema is built, whatever
-  the query asks.
+- **Links.** A link points at its table's key; a link to a key of several
+  columns names a pair for each. A link to any other column is refused as
+  the schema is built, whatever the query asks.
 - **Routes.** A route is a list of steps from the aggregated table to the
   entity's, each a declared link walked up (child to parent) or down
   (parent to child). A link to a column that repeats in its parent, which
@@ -79,7 +78,7 @@ from __future__ import annotations
 
 import itertools
 import math
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
@@ -129,27 +128,30 @@ class Link:
         return f'{self.child}.{", ".join(self.child_columns)}'
 
 
+def key_of(grown: Any, table: str) -> tuple[str, ...]:
+    """The columns of `table`'s key: a name, or a tuple of names."""
+    key = grown.keys.get(table)
+    return key if isinstance(key, tuple) else (key,)
+
+
 def links_of(grown: Any) -> list[Link]:
-    """The declared links; one naming a column of a key of several, from a
-    table holding every column of it, is read as the whole key: the column
-    named for its key column, the key's own names for the others."""
+    """The declared links; a link of pairs is read in its parent's key
+    order."""
     out = []
     for relationship in grown.links:
         child, parent = relationship.source_table, relationship.target_table
-        key = grown.keys.get(parent)
-        key_columns = tuple(key) if isinstance(key, list) else (key,)
-        if (
-            len(key_columns) > 1
-            and relationship.target_column in key_columns
-            and all(c in grown.tables[child].columns for c in key_columns)
-        ):
-            named = tuple(
-                relationship.source_column
-                if column == relationship.target_column
-                else column
-                for column in key_columns
+        key_columns = key_of(grown, parent)
+        if isinstance(relationship.source_column, Mapping):
+            named = {t: s for s, t in relationship.source_column.items()}
+            out.append(
+                Link(
+                    child,
+                    tuple(named[column] for column in key_columns),
+                    parent,
+                    key_columns,
+                    False,
+                )
             )
-            out.append(Link(child, named, parent, key_columns, False))
             continue
         column = relationship.target_column
         held = grown.tables[parent][column].dropna()
@@ -296,8 +298,7 @@ def aggregation_route(grown: Any, links: Sequence[Link], target: str) -> Route:
     if grown.route is not None:
         return along(grown.route, links)
     table = grown.entity.split('.')[0]
-    key = grown.keys.get(table)
-    key_columns = tuple(key) if isinstance(key, list) else (key,)
+    key_columns = key_of(grown, table)
     counted = 'd0' if target == 'rank-linked' else 'facts'
     into = [
         link
@@ -329,8 +330,7 @@ MANY_ROWS = {
 
 def up_links(grown: Any, home: str, table: str) -> list[Link]:
     """The links of `home` up to `table`'s key."""
-    key = grown.keys.get(table)
-    key_columns = tuple(key) if isinstance(key, list) else (key,)
+    key_columns = key_of(grown, table)
     return [
         link
         for link in links_of(grown)
@@ -464,18 +464,17 @@ def _plain(value: Any) -> Any:
 
 
 def check_links(grown: Any) -> None:
-    """Refuse a schema holding a link to a column that is not its table's
-    key: `link-composite-key` where it is one column of a key of several
-    and the linking table lacks the others, `link-not-the-key` otherwise."""
+    """Refuse a schema holding a link of one column to a column that is
+    not its table's key: `link-composite-key` where it is one column of a
+    key of several, `link-not-the-key` otherwise. A link of pairs names
+    the whole key."""
     for relationship in grown.links:
+        if isinstance(relationship.source_column, Mapping):
+            continue
         child, parent = relationship.source_table, relationship.target_table
-        key = grown.keys.get(parent)
-        key_columns = tuple(key) if isinstance(key, list) else (key,)
+        key_columns = key_of(grown, parent)
         column = relationship.target_column
         if (column,) == key_columns:
-            continue
-        whole = all(c in grown.tables[child].columns for c in key_columns)
-        if column in key_columns and whole:
             continue
         raise NoAnswer(
             'link-composite-key'

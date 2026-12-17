@@ -89,7 +89,7 @@ def from_source(
             for name, named in (tables or {}).items()
         ],
         'primary_keys': {
-            table: codec.given_key(key)[0]
+            table: codec.given_key(key, table, 'primary_keys')[0]
             for table, key in (primary_keys or {}).items()
         },
         'time_columns': {
@@ -165,7 +165,7 @@ def build(cls: type[Schema], source: Any, described: dict[str, Any]) -> Schema:
     from sdm_client._rust.results import SourceFacts
     from sdm_client.core.warnings import SDMWarning
     from sdm_client.materializers.sources import wire_dtype
-    from sdm_client.schema import Column, Relationship, SourceTable
+    from sdm_client.schema import Column, SourceTable, relationships_of
 
     built: dict[str, SourceTable] = {}
     for table in described['tables']:
@@ -248,15 +248,7 @@ def build(cls: type[Schema], source: Any, described: dict[str, Any]) -> Schema:
             else int(codec.decode_scalar(duplicates)),
         )
         built[name] = table_shape
-    links = [
-        Relationship(
-            source_table=foreign['table'],
-            source_column=foreign['column'],
-            target_table=referenced['table'],
-            target_column=referenced['column'],
-        )
-        for foreign, referenced in described['links']
-    ]
+    links = relationships_of(described)
     # The core gave the schema's warnings as it assembled it; building the
     # object repeats none of them.
     with warnings.catch_warnings():

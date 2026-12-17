@@ -195,6 +195,37 @@
     "source": {"type": "string", "minLength": 1}
   },
   "$defs": {
+    "relationship": {
+      "description": "A Relationship: one column a side, or a link of several columns as pairs, each source column naming the target column it points at.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["source_table", "source_column", "target_table", "target_column"],
+          "properties": {
+            "source_table": {"type": "string", "minLength": 1},
+            "source_column": {"type": "string", "minLength": 1},
+            "target_table": {"type": "string", "minLength": 1},
+            "target_column": {"type": "string", "minLength": 1}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["source_table", "columns", "target_table"],
+          "properties": {
+            "source_table": {"type": "string", "minLength": 1},
+            "columns": {
+              "type": "object",
+              "minProperties": 2,
+              "propertyNames": {"minLength": 1},
+              "additionalProperties": {"type": "string", "minLength": 1}
+            },
+            "target_table": {"type": "string", "minLength": 1}
+          }
+        }
+      ]
+    },
     "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]*$"},
     "name": {"type": "string", "pattern": "^[a-z][a-z0-9_-]*$"},
     "warehouse": {"enum": ["databricks-sql", "databricks-spark", "snowflake", "lakebase"]},
@@ -231,19 +262,9 @@
         "time_columns": {"type": "object"},
         "unique_columns": {"type": "object"},
         "relationships": {
-          "description": "Each a Relationship(source_table, source_column, target_table, target_column) passed in.",
+          "description": "Each a Relationship passed in: Relationship(source_table, source_column, target_table, target_column), or for several columns Relationship(source_table, columns, target_table).",
           "type": "array",
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["source_table", "source_column", "target_table", "target_column"],
-            "properties": {
-              "source_table": {"type": "string", "minLength": 1},
-              "source_column": {"type": "string", "minLength": 1},
-              "target_table": {"type": "string", "minLength": 1},
-              "target_column": {"type": "string", "minLength": 1}
-            }
-          }
+          "items": {"$ref": "#/$defs/relationship"}
         }
       }
     },
@@ -279,7 +300,13 @@
             "properties": {
               "op": {"const": "set_primary_key"},
               "table": {"type": "string", "minLength": 1},
-              "column": {"type": "string", "minLength": 1}
+              "column": {
+                "description": "One column's name, or a key of several columns as a list, passed as a tuple.",
+                "oneOf": [
+                  {"type": "string", "minLength": 1},
+                  {"type": "array", "minItems": 2, "items": {"type": "string", "minLength": 1}}
+                ]
+              }
             }
           },
           {
@@ -311,17 +338,7 @@
               "op": {"const": "set_relationships"},
               "relationships": {
                 "type": "array",
-                "items": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": ["source_table", "source_column", "target_table", "target_column"],
-                  "properties": {
-                    "source_table": {"type": "string", "minLength": 1},
-                    "source_column": {"type": "string", "minLength": 1},
-                    "target_table": {"type": "string", "minLength": 1},
-                    "target_column": {"type": "string", "minLength": 1}
-                  }
-                }
+                "items": {"$ref": "#/$defs/relationship"}
               }
             }
           }

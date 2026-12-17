@@ -365,6 +365,11 @@ def refused(
 
 NOT_NAMES = refused(KEY_NOT_NAMES)
 NOT_A_NAME = refused(TIME_NOT_A_NAME)
+#: A key given as a collection other than a tuple, refused by the host.
+NOT_A_TUPLE = refused(
+    {'field': 'primary_keys', 'table': 'orders', 'reason': 'key_not_a_tuple'},
+    where='host',
+)
 REF_REFUSED = (SDE, 'INVALID_REQUEST')
 REF_OK = ('success',)
 
@@ -406,14 +411,8 @@ ROWS = [
         ('success', INFERRED),
         REF_OK,
     ),
-    key(
-        'k.list',
-        lambda: ['order_id'],
-        V(['order_id']),
-        ('success', INFERRED),
-        REF_OK,
-    ),
-    key('k.nested', lambda: [['order_id']], U, NOT_NAMES, REF_REFUSED),
+    key('k.list', lambda: ['order_id'], None, NOT_A_TUPLE, REF_REFUSED),
+    key('k.nested', lambda: (['order_id'],), U, NOT_NAMES, REF_REFUSED),
     key('k.set', lambda: {'order_id'}, U, NOT_NAMES, REF_REFUSED),
     key(
         'k.frozenset',
@@ -426,33 +425,33 @@ ROWS = [
     key(
         'k.generator',
         lambda: _names('order_id'),
-        V(['order_id']),
-        ('success', INFERRED),
-        REF_OK,
+        None,
+        NOT_A_TUPLE,
+        REF_REFUSED,
     ),
     key(
         'k.pd-index',
         lambda: pd.Index(['order_id']),
-        V(['order_id']),
-        ('success', INFERRED),
-        REF_OK,
+        None,
+        NOT_A_TUPLE,
+        REF_REFUSED,
     ),
     key(
         'k.np-array',
         lambda: np.array(['order_id']),
-        V(['order_id']),
-        ('success', INFERRED),
-        REF_OK,
+        None,
+        NOT_A_TUPLE,
+        REF_REFUSED,
     ),
     key('k.bytes', lambda: b'order_id', U, NOT_NAMES, REF_REFUSED),
     key(
         'k.bytearray', lambda: bytearray(b'order_id'), U, NOT_NAMES, REF_REFUSED
     ),
-    key('k.empty', lambda: [], V([]), refused(EMPTY_KEY), REF_REFUSED),
+    key('k.empty', lambda: (), V([]), refused(EMPTY_KEY), REF_REFUSED),
     # D3 (P1B-73, the owner's): a column named twice, refused by name.
     key(
         'k.twice',
-        lambda: ['order_id', 'order_id'],
+        lambda: ('order_id', 'order_id'),
         V(['order_id', 'order_id']),
         refused(
             {
@@ -468,24 +467,17 @@ ROWS = [
     key(
         'k.twice-generator',
         lambda: _names('order_id', 'user_id', 'order_id'),
-        V(['order_id', 'user_id', 'order_id']),
-        refused(
-            {
-                'field': 'primary_keys',
-                'table': 'orders',
-                'column': 'order_id',
-                'rule': 'key_column_twice',
-            }
-        ),
-        REF_OK,
+        None,
+        NOT_A_TUPLE,
+        REF_REFUSED,
         owner='D3',
     ),
-    key('k.member-int', lambda: ['order_id', 3], U, NOT_NAMES, REF_REFUSED),
-    key('k.member-nan', lambda: [NAN], U, NOT_NAMES, REF_REFUSED),
-    key('k.member-none', lambda: ['order_id', None], U, NOT_NAMES, REF_REFUSED),
+    key('k.member-int', lambda: ('order_id', 3), U, NOT_NAMES, REF_REFUSED),
+    key('k.member-nan', lambda: (NAN,), U, NOT_NAMES, REF_REFUSED),
+    key('k.member-none', lambda: ('order_id', None), U, NOT_NAMES, REF_REFUSED),
     key(
         'k.member-np-str',
-        lambda: [np.str_('order_id')],
+        lambda: (np.str_('order_id'),),
         V(['order_id']),
         ('success', INFERRED),
         REF_OK,
@@ -502,7 +494,7 @@ ROWS = [
     ),
     key(
         'k.composite',
-        lambda: ['order_id', 'user_id'],
+        lambda: ('order_id', 'user_id'),
         V(['order_id', 'user_id']),
         # lifted composite_key: described as the reference describes
         # it, the key the two columns in order.
@@ -662,7 +654,7 @@ ROWS = [
     ),
     key(
         'm.key-member-surrogate',
-        lambda: ['\ud800'],
+        lambda: ('\ud800',),
         None,
         refused({}, where='host'),
         REF_REFUSED,
@@ -730,19 +722,27 @@ def test_the_core_route_writes_and_answers_each_value_as_the_table_says(
 # --- reading the caller's iterables ---------------------------------------------------
 
 
-def test_a_key_s_iterable_is_read_once(
+def test_a_key_s_iterable_is_refused_unread(
     monkeypatch: pytest.MonkeyPatch, spy: Spy
 ) -> None:
+    """A key's iterable is not a tuple, so the host refuses it without
+    reading it, and starts no run.
+
+    Assumptions:
+    - `orders` holds `order_id`.
+    """
+
     def check() -> None:
         value = Counted(['order_id'])
         got = observe(monkeypatch, spy, {'primary_keys': {'orders': value}})
-        assert got['outcome'] == 'success', got
-        assert got['written']['primary_keys'] == {'orders': V(['order_id'])}
-        assert value.read == 1, f'read {value.read} times'
+        assert got['outcome'] == 'refusal', got
+        assert got['fields'] == NOT_A_TUPLE[3], got
+        assert got['starts'] == 0, got
+        assert value.read == 0, f'read {value.read} times'
         generator = _names('order_id')
         got = observe(monkeypatch, spy, {'primary_keys': {'orders': generator}})
-        assert got['outcome'] == 'success', got
-        assert list(generator) == []
+        assert got['outcome'] == 'refusal', got
+        assert list(generator) == ['order_id']
 
     check()
 
@@ -755,11 +755,11 @@ def test_the_iterable_is_read_before_the_run_starts(
     def check() -> None:
 
         spy.events.clear()
-        value = Counted(['order_id'], spy)
+        value = Counted(['ts'], spy)
         with warnings.catch_warnings():
             warnings.simplefilter('ignore')
             Schema.from_source(
-                DuckDBSource(_connection()), primary_keys={'orders': value}
+                DuckDBSource(_connection()), time_columns={'orders': value}
             )
         assert spy.events.count('iter') == 1, spy.events
         assert spy.events.index('iter') < spy.events.index('start'), spy.events
@@ -802,7 +802,9 @@ def call_raising(
     return {'raised': raised, 'read': value.read, 'starts': spy.starts}
 
 
-@pytest.mark.parametrize('field', ['primary_keys', 'time_columns'])
+# A key's iterable is refused unread (above), so only a time column's is
+# read.
+@pytest.mark.parametrize('field', ['time_columns'])
 @pytest.mark.parametrize(
     'error',
     [
@@ -997,7 +999,7 @@ ORDER = [
         id='the-tables-in-name-order',
     ),
     pytest.param(
-        {'primary_keys': {'orders': ['order_id', 'nope']}},
+        {'primary_keys': {'orders': ('order_id', 'nope')}},
         no_column('primary_keys'),
         id='a-missing-column-before-a-composite-key',
     ),
@@ -1027,7 +1029,7 @@ SETTER = [
     pytest.param('primary_key', np.bool_(True), id='key-np-bool'),
     pytest.param('primary_key', b'order_id', id='key-bytes'),
     pytest.param('primary_key', DATE, id='key-date'),
-    pytest.param('primary_key', [NAN], id='key-member-nan'),
+    pytest.param('primary_key', (NAN,), id='key-member-nan'),
     pytest.param('time_column', {'ts'}, id='time-set'),
     pytest.param('time_column', np.int64(3), id='time-np-int'),
     pytest.param('time_column', STAMP, id='time-timestamp'),

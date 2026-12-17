@@ -160,7 +160,7 @@ def assemble(
     Public input validation and key-quality observations precede this step.
     No table data or public column owner is copied during result binding.
     """
-    from sdm_client.schema import Relationship, _Links
+    from sdm_client.schema import _Links, relationships_of
 
     held: dict[str, Any] = {'tables': [], 'links': []}
     for table in built.values():
@@ -172,7 +172,8 @@ def assemble(
     )
     # Read iterable key declarations once, before observations and encoding.
     keys = {
-        name: codec.given_key(key) for name, key in (primary_keys or {}).items()
+        name: codec.given_key(key, name, 'primary_keys')
+        for name, key in (primary_keys or {}).items()
     }
     counts = {}
     for name, (_, key) in keys.items():
@@ -252,21 +253,7 @@ def assemble(
         ('_core_origin', 'frames'),
         ('_engine_tables', None),
         ('_conversion_notes', ()),
-        (
-            'relationships',
-            _Links(
-                [
-                    Relationship(
-                        source_table=left['table'],
-                        source_column=left['column'],
-                        target_table=right['table'],
-                        target_column=right['column'],
-                    )
-                    for left, right in description['links']
-                ],
-                result,
-            ),
-        ),
+        ('relationships', _Links(relationships_of(description), result)),
     ):
         object.__setattr__(result, name, value)
     return result
@@ -286,7 +273,6 @@ def from_data(
     import pandas as pd
 
     from sdm_client.errors import StructuredDataError
-    from sdm_client.schema import Relationship
 
     if not tables:
         raise StructuredDataError(
@@ -306,14 +292,7 @@ def from_data(
     if relationships is not None:
         relationships = list(relationships)
         for link in relationships:
-            if not isinstance(link, Relationship):
-                raise StructuredDataError(
-                    f'a relationship must be a Relationship, got '
-                    f'{type(link).__name__}. Build one with '
-                    'Relationship(source_table, source_column, '
-                    'target_table, target_column)',
-                    code='INVALID_REQUEST',
-                )
+            codec.given_link(link)
     built, times = infer_tables(tables)
     if timestamp_formats:
         for table, formats in timestamp_formats.items():

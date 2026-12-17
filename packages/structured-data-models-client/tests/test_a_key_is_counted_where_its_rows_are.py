@@ -280,7 +280,7 @@ CASES = {
         'user_id',
     ),
     'a named key missing a value': (_missing_one(), 'user_id'),
-    'a named composite key repeating': (USERS, ['country', 'age']),
+    'a named composite key repeating': (USERS, ('country', 'age')),
 }
 
 
@@ -367,7 +367,7 @@ def test_a_composite_key_is_counted_as_one_value(build: Build) -> None:
         schema = Schema.from_source(
             build(repeated),
             TABLES,
-            primary_keys={'users': ['user_id', 'line']},
+            primary_keys={'users': ('user_id', 'line')},
         )
 
     assert schema['users'].primary_key == ('user_id', 'line')

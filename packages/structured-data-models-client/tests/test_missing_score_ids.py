@@ -93,7 +93,7 @@ def test_missing_scoring_ids_keep_the_original_identity(source, kind, tmp_path):
         parts = ['2030-03-02']
     elif kind == 'tuple':
         data['Store'] = [f'S-{i}' for i in range(20)]
-        field = ['Store', 'CustomerKey']
+        field = ('Store', 'CustomerKey')
         missing = ('other-store', 9007199254740993)
         parts = list(map(str, missing))
     elif kind == 'decimal':

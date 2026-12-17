@@ -503,9 +503,11 @@
       "Relationship": {
         "bases": [],
         "kind": "class",
-        "public_attributes": [],
+        "public_attributes": [
+          "target_column"
+        ],
         "public_methods": {},
-        "signature": "(source_table: 'str', source_column: 'str', target_table: 'str', target_column: 'str') -> None"
+        "signature": "(source_table: 'str', source_column: 'str | Mapping[str, str]', target_table: 'str', target_column: 'str | None' = None) -> None"
       },
       "RelationshipOrigin": {
         "bases": [
@@ -607,9 +609,9 @@
         ],
         "public_methods": {
           "check_consistent": "(self) -> 'None'",
-          "from_data": "(tables: 'Mapping[str, pd.DataFrame]', *, primary_keys: 'Mapping[str, str | Sequence[str]] | None' = None, time_columns: 'Mapping[str, str | Sequence[str] | None] | None' = None, unique_columns: 'Mapping[str, Sequence[str]] | None' = None, timestamp_formats: 'Mapping[str, Mapping[str, str]] | None' = None, relationships: 'Sequence[Relationship] | None' = None) -> 'Schema'",
+          "from_data": "(tables: 'Mapping[str, pd.DataFrame]', *, primary_keys: 'Mapping[str, str | tuple[str, ...]] | None' = None, time_columns: 'Mapping[str, str | Sequence[str] | None] | None' = None, unique_columns: 'Mapping[str, Sequence[str]] | None' = None, timestamp_formats: 'Mapping[str, Mapping[str, str]] | None' = None, relationships: 'Sequence[Relationship] | None' = None) -> 'Schema'",
           "from_relbench": "(name: 'str', *, cache_dir: 'str | Path | None' = None, offline: 'bool' = False) -> 'Schema'",
-          "from_source": "(source: 'Source', tables: 'Mapping[str, str] | None' = None, *, primary_keys: 'Mapping[str, str | Sequence[str]] | None' = None, time_columns: 'Mapping[str, str | Sequence[str] | None] | None' = None, unique_columns: 'Mapping[str, Sequence[str]] | None' = None, timestamp_formats: 'Mapping[str, Mapping[str, str]] | None' = None, relationships: 'Sequence[Relationship] | None' = None, check_keys: 'bool' = True) -> 'Schema'",
+          "from_source": "(source: 'Source', tables: 'Mapping[str, str] | None' = None, *, primary_keys: 'Mapping[str, str | tuple[str, ...]] | None' = None, time_columns: 'Mapping[str, str | Sequence[str] | None] | None' = None, unique_columns: 'Mapping[str, Sequence[str]] | None' = None, timestamp_formats: 'Mapping[str, Mapping[str, str]] | None' = None, relationships: 'Sequence[Relationship] | None' = None, check_keys: 'bool' = True) -> 'Schema'",
           "infer_links": "(self) -> 'Schema'",
           "infer_metadata": "(self) -> 'Schema'",
           "link_report": "(self) -> 'LinkReport'",
@@ -678,7 +680,7 @@
           "metadata_report": "(self) -> 'TableMetadata'",
           "print_metadata": "(self) -> 'None'"
         },
-        "signature": "(name: 'str', source_name: 'str', columns: 'dict[str, Column]', primary_key: 'str | Sequence[str] | None' = None, time_column: 'str | None' = None, end_time_column: 'str | None' = None) -> None"
+        "signature": "(name: 'str', source_name: 'str', columns: 'dict[str, Column]', primary_key: 'str | tuple[str, ...] | None' = None, time_column: 'str | None' = None, end_time_column: 'str | None' = None) -> None"
       },
       "Split": {
         "bases": [],
@@ -720,7 +722,7 @@
           "metadata_report": "(self) -> 'TableMetadata'",
           "print_metadata": "(self) -> 'None'"
         },
-        "signature": "(name: 'str', data: 'pd.DataFrame', columns: 'dict[str, Column]', primary_key: 'str | Sequence[str] | None' = None, time_column: 'str | None' = None, end_time_column: 'str | None' = None) -> None"
+        "signature": "(name: 'str', data: 'pd.DataFrame', columns: 'dict[str, Column]', primary_key: 'str | tuple[str, ...] | None' = None, time_column: 'str | None' = None, end_time_column: 'str | None' = None) -> None"
       },
       "TableMetadata": {
         "bases": [
