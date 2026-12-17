@@ -23,7 +23,8 @@ use crate::order::kind;
 pub const MOST_LINKS: usize = 6;
 
 /// One link followed from a child table up to its parent: `from`, a column
-/// of the child, holds values of the parent's key `to`.
+/// of the child, holds values of `to`, the parent's key or a column of it
+/// declared unique.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Link {
     pub from: ColumnRef,
@@ -87,16 +88,24 @@ impl View {
         groups
     }
 
-    /// Every link a query may follow, child to parent: each column of a
-    /// group whose one key is the parent's, other than that key; and, from
-    /// `start` to `goal`, each column of a group holding `goal`'s key, a
-    /// group holding more than one key included.
+    /// Every link a query may follow, child to parent: a link to a column
+    /// declared unique, as declared; each column of a group whose one key
+    /// is the parent's, other than that key; and, from `start` to `goal`,
+    /// each column of a group holding `goal`'s key, a group holding more
+    /// than one key included.
     fn links(&self, start: &str, goal: &str) -> Vec<Link> {
         let mut links: Vec<Link> = Vec::new();
         for group in &self.groups {
             let parents: Vec<ColumnRef> =
                 group.iter().filter(|c| self.is_key(c)).cloned().collect();
-            if let [parent] = parents.as_slice() {
+            if let [from, to] = group.as_slice()
+                && !self.is_key(to)
+            {
+                links.push(Link {
+                    from: from.clone(),
+                    to: to.clone(),
+                });
+            } else if let [parent] = parents.as_slice() {
                 for column in group.iter().filter(|c| *c != parent) {
                     links.push(Link {
                         from: column.clone(),

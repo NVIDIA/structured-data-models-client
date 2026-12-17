@@ -59,7 +59,8 @@ fn spelled(steps: &[Step], column: &str) -> String {
 }
 
 /// Every path up from `table` within [`MOST_STEPS`] links, through
-/// single-column links to a parent's key, no table twice.
+/// single-column links to a parent's key or a column of it declared
+/// unique, no table twice.
 fn paths(description: &SourceDescription, table: &str) -> Vec<Vec<Step>> {
     let mut out = Vec::new();
     let mut stack: Vec<(String, Vec<Step>)> = vec![(table.to_owned(), Vec::new())];
@@ -77,11 +78,12 @@ fn paths(description: &SourceDescription, table: &str) -> Vec<Vec<Step>> {
             {
                 continue;
             }
-            let keyed = description
-                .tables
-                .iter()
-                .any(|t| t.name == parent.table && t.primary_key == [parent.column.clone()]);
-            if !keyed {
+            let one_row = description.tables.iter().any(|t| {
+                t.name == parent.table
+                    && (t.primary_key == [parent.column.clone()]
+                        || t.unique_columns.contains(&parent.column))
+            });
+            if !one_row {
                 continue;
             }
             let mut next = steps.clone();

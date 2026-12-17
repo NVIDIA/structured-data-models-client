@@ -65,6 +65,10 @@ struct Visit {
     /// Each row's number, by its key and example (the reference's
     /// `Mapper`), for a table with a key.
     nodes: BTreeMap<(Key, usize), usize>,
+    /// Each row's number, by a column declared unique that a link points
+    /// at, its value there and the example: how a row reached one way is
+    /// found again through that link.
+    values: BTreeMap<(String, Key, usize), usize>,
     /// The rows reached at each hop, the entity's first; a hop past the
     /// end reached none.
     counts: Vec<usize>,
@@ -79,6 +83,7 @@ impl Visit {
             frames: Vec::new(),
             batches: Vec::new(),
             nodes: BTreeMap::new(),
+            values: BTreeMap::new(),
             counts: Vec::new(),
             offset: 0,
         }
@@ -100,6 +105,45 @@ impl Visit {
     fn rows(&self) -> usize {
         self.counts.iter().sum()
     }
+
+    /// Numbers each row of `frame`, rows of `table` reached for `examples`
+    /// as `numbers`, by its value of each column a link points at that is
+    /// not the key ([`linked_unique`]).
+    fn index_values(
+        &mut self,
+        graph: &Graph,
+        table: &Table,
+        frame: &RecordBatch,
+        numbers: &[usize],
+        examples: &[usize],
+    ) -> Result<(), CoreError> {
+        for column in linked_unique(graph, table) {
+            let values = key_values(table, column, named(frame, column)?)?;
+            for ((value, &number), &example) in values.into_iter().zip(numbers).zip(examples) {
+                if let Some(value) = value {
+                    self.values
+                        .entry((column.to_owned(), value, example))
+                        .or_insert(number);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The columns of `table` a link points at that are not its key: columns
+/// declared unique.
+fn linked_unique<'g>(graph: &'g Graph, table: &Table) -> Vec<&'g str> {
+    let mut columns = Vec::new();
+    for edge in graph.edges.iter().filter(|e| e.parent == table.name) {
+        if let Some((_, to)) = edge.single()
+            && table.primary_key.as_deref() != Some(to)
+            && !columns.contains(&to)
+        {
+            columns.push(to);
+        }
+    }
+    columns
 }
 
 /// The rows of one foreign key, as the reference keeps an edge type: for a
@@ -298,6 +342,10 @@ pub(crate) fn sample_columns(
     if let Some(key) = &table.primary_key {
         names.insert(key.clone());
     }
+    // A column a link points at is read as the key is, to find rows by it.
+    for column in linked_unique(graph, table) {
+        names.insert(column.to_owned());
+    }
     // A parent lookup still needs its clock to cut future rows, even when
     // the caller excludes that feature or it is a hidden parsed copy.
     if let Some(time) = &table.time_column {
@@ -378,6 +426,8 @@ impl Walk<'_> {
                 let value = value.ok_or_else(|| internal("an entity's key is null"))?;
                 entity.nodes.insert((value, row), row);
             }
+            let rows: Vec<usize> = (0..examples).collect();
+            entity.index_values(self.graph, self.entity, &entity_rows, &rows, &rows)?;
             entity.frames.push(entity_rows);
             entity.batches.push((0..examples).collect());
             entity.add_reached(0, examples);
@@ -447,29 +497,42 @@ impl Walk<'_> {
         visit.offset = end;
 
         // The foreign keys: each key not yet reached for its example looked
-        // up in the table it refers to.
-        for (fkey, dst) in self.graph.foreign_keys(name) {
+        // up in the table it refers to, by the column it points at, its key
+        // or a column declared unique.
+        for link in self.graph.edges.iter().filter(|e| e.child == name) {
+            let (fkey, to) = link
+                .single()
+                .ok_or_else(|| internal("a link of several columns reached the walk"))?;
+            let dst = link.parent.as_str();
             let dst_table = table_named(self.graph, dst)?;
-            // Read as the key it refers to is read: by the numbers it writes
-            // where that key is a column of numbers handed over as their
-            // text, as text where that key is other text, and else by its
-            // own column; so a spelling never tells a row apart from the
-            // row it refers to.
+            let keyed = dst_table.primary_key.as_deref() == Some(to);
+            // Read as the column it refers to is read: by the numbers it
+            // writes where that column holds numbers handed over as their
+            // text, as text where it holds other text, and else by its own
+            // column; so a spelling never tells a row apart from the row it
+            // refers to.
             let fkeys = named(&frame, fkey)?;
-            let values = match dst_table.primary_key.as_deref() {
-                Some(dst_key) if exact_text(dst_table, dst_key) => keys::read_numbers(fkeys)?,
-                Some(dst_key)
-                    if dst_table
-                        .column(dst_key)
-                        .is_some_and(|c| c.received == ColumnType::Utf8) =>
-                {
-                    keys::read(fkeys)?
-                }
-                _ => key_values(table, fkey, fkeys)?,
+            let values = if exact_text(dst_table, to) {
+                keys::read_numbers(fkeys)?
+            } else if dst_table
+                .column(to)
+                .is_some_and(|c| c.received == ColumnType::Utf8)
+            {
+                keys::read(fkeys)?
+            } else {
+                key_values(table, fkey, fkeys)?
             };
             let found = |visits: &[Visit], key: &Option<Key>, example: usize| {
                 let at = visits.iter().position(|v| v.name == dst)?;
-                visits[at].nodes.get(&(key.clone()?, example)).copied()
+                let key = key.clone()?;
+                if keyed {
+                    visits[at].nodes.get(&(key, example)).copied()
+                } else {
+                    visits[at]
+                        .values
+                        .get(&(to.to_owned(), key, example))
+                        .copied()
+                }
             };
             let mut row: Vec<Option<usize>> = values
                 .iter()
@@ -502,21 +565,18 @@ impl Walk<'_> {
                 }
                 let seeds = take_array(named(&frame, fkey)?, &first_row)?;
                 let columns = sample_columns(self.graph, dst_table, self.excluded);
+                let seeds = key_set(self.asker, sample::seeds(seeds, vec![])?)?;
+                // A column declared unique names one row, read as a link's
+                // column is.
+                let request = if keyed {
+                    sample::by_pkey(dst_table, columns.clone(), seeds, false)?
+                } else {
+                    sample::by_link(dst_table, to, columns.clone(), seeds)
+                };
                 let answer = self.times.read(
                     self.asker,
                     dst_table,
-                    one_batch(
-                        &ask(
-                            self.asker,
-                            sample::by_pkey(
-                                dst_table,
-                                columns.clone(),
-                                key_set(self.asker, sample::seeds(seeds, vec![])?)?,
-                                false,
-                            )?,
-                        )
-                        .await?,
-                    )?,
+                    one_batch(&ask(self.asker, request).await?)?,
                 )?;
                 if answer.num_rows() > 0 {
                     let positions = batches(&answer, distinct.len())?;
@@ -562,26 +622,28 @@ impl Walk<'_> {
                         }
                     }
                     let added = take(&project(&answer, &columns)?, &taken)?;
-                    let dst_key = dst_table
-                        .primary_key
-                        .as_deref()
-                        .ok_or_else(|| internal("a table referred to has no key"))?;
-                    let added_keys = key_values(dst_table, dst_key, named(&added, dst_key)?)?;
                     let dst_at = reach(visits, dst);
                     let dst_visit = &mut visits[dst_at];
                     let known = dst_visit.rows();
-                    for (added_row, (key, &example)) in
-                        added_keys.into_iter().zip(&examples).enumerate()
-                    {
-                        let key = key.ok_or_else(|| internal("a key looked up is null"))?;
-                        if dst_visit
-                            .nodes
-                            .insert((key, example), known + added_row)
-                            .is_some()
+                    // A row of a table with no key, found by a column
+                    // declared unique, is reached anew.
+                    if let Some(dst_key) = dst_table.primary_key.as_deref() {
+                        let added_keys = key_values(dst_table, dst_key, named(&added, dst_key)?)?;
+                        for (added_row, (key, &example)) in
+                            added_keys.into_iter().zip(&examples).enumerate()
                         {
-                            return Err(internal("a row looked up was already reached"));
+                            let key = key.ok_or_else(|| internal("a key looked up is null"))?;
+                            if dst_visit
+                                .nodes
+                                .insert((key, example), known + added_row)
+                                .is_some()
+                            {
+                                return Err(internal("a row looked up was already reached"));
+                            }
                         }
                     }
+                    let numbers: Vec<usize> = (known..known + examples.len()).collect();
+                    dst_visit.index_values(self.graph, dst_table, &added, &numbers, &examples)?;
                     dst_visit.add_reached(hop + 1, examples.len());
                     dst_visit.frames.push(added);
                     dst_visit.batches.push(examples);
@@ -604,24 +666,26 @@ impl Walk<'_> {
         }
 
         // The tables referring to this one: their latest rows up to each
-        // row's anchor, asked together.
-        let referring: Vec<(String, String)> = self
+        // row's anchor, asked together, each by the column its link points
+        // at, the key or a column declared unique.
+        let referring: Vec<(String, String, String)> = self
             .graph
-            .referring(name)
-            .into_iter()
-            .map(|(src, fkey)| (src.to_owned(), fkey.to_owned()))
-            .collect();
+            .edges
+            .iter()
+            .filter(|e| e.parent == name)
+            .map(|e| match e.single() {
+                Some((fkey, to)) => Ok((e.child.clone(), fkey.to_owned(), to.to_owned())),
+                None => Err(internal("a link of several columns reached the walk")),
+            })
+            .collect::<Result<_, _>>()?;
         if referring.is_empty() {
             return Ok(());
         }
-        let Some(pkey_column) = table.primary_key.as_deref() else {
-            return Err(internal("a table referred to has no key"));
-        };
         // A missing anchor travels as a null bound (`sample::seeds`): the
         // source reaches no row of a timed table for it.
         let times: Vec<i64> = batch.iter().map(|&b| self.anchors[b]).collect();
         let mut requests = Vec::with_capacity(referring.len());
-        for (src, fkey) in &referring {
+        for (src, fkey, to) in &referring {
             let src_table = table_named(self.graph, src)?;
             // Where the provider looks back as the reference's warehouse
             // samplers do, each seed's window starts that far before its
@@ -664,7 +728,7 @@ impl Walk<'_> {
                     .collect::<Result<Vec<_>, CoreError>>()?;
                 seed_times.push((sample::SEED_START, starts));
             }
-            let seeds = sample::seeds(Arc::clone(named(&frame, pkey_column)?), seed_times)?;
+            let seeds = sample::seeds(Arc::clone(named(&frame, to)?), seed_times)?;
             let mut request = sample::by_fkey_limit(
                 src_table,
                 fkey,
@@ -692,7 +756,7 @@ impl Walk<'_> {
         // is then asked after its own, in order.
         let answers = if self.asker.compares_stored_times() {
             let mut answers = Vec::with_capacity(requests.len());
-            for ((src, _), request) in referring.iter().zip(requests) {
+            for ((src, _, _), request) in referring.iter().zip(requests) {
                 let src_table = table_named(self.graph, src)?;
                 let request = self.times.windowed(self.asker, src_table, request).await?;
                 answers.push(ask(self.asker, request).await?);
@@ -701,7 +765,7 @@ impl Walk<'_> {
         } else {
             ask_all_vec(self.asker, requests).await?
         };
-        for ((src, fkey), answer) in referring.iter().zip(answers) {
+        for ((src, fkey, _), answer) in referring.iter().zip(answers) {
             let src_table = table_named(self.graph, src)?;
             let answer = self
                 .times
@@ -744,8 +808,11 @@ impl Walk<'_> {
                 ),
             };
             let kept_examples: Vec<usize> = kept.iter().map(|&i| examples[i]).collect();
+            let kept_rows = take(&fetched, &kept)?;
+            let numbers: Vec<usize> = kept.iter().map(|&i| rows[i]).collect();
+            src_visit.index_values(self.graph, src_table, &kept_rows, &numbers, &kept_examples)?;
             src_visit.add_reached(hop + 1, kept.len());
-            src_visit.frames.push(take(&fetched, &kept)?);
+            src_visit.frames.push(kept_rows);
             src_visit.batches.push(kept_examples);
             edge(edges, src, fkey, name, false).extend(rows, cols);
         }

@@ -4385,7 +4385,14 @@ pub(crate) async fn one(
     for warning in routes::read_as_now(&asked, &plan) {
         asker.warn(warning);
     }
-    lookups::validate(asker, lookup_frames.as_ref(), &graph, &plan).await?;
+    lookups::validate(
+        asker,
+        lookup_frames.as_ref(),
+        &graph,
+        &plan.references,
+        &routed_links(&plan),
+    )
+    .await?;
     // A static target read along a reference is its table's column.
     let two_whole = match (&frames, &asked.target) {
         (Some(frame), Shape::Column(column)) if asked.task == Task::Regression => {
@@ -5370,8 +5377,13 @@ pub(crate) async fn one(
             let mut statics = BTreeMap::new();
             for column in read {
                 let (distinct, which) = distinct_keys(&keys)?;
+                let by_key = HopRead {
+                    table: entity,
+                    by: None,
+                    from: graph_key(entity)?,
+                };
                 let (found, of) =
-                    step_rows(asker, &read_times, entity, None, &distinct, &column).await?;
+                    step_rows(asker, &read_times, &by_key, &distinct, &column).await?;
                 let mut row_of_key: Vec<Option<u32>> = vec![None; distinct.len()];
                 for (row, key) in of.iter().enumerate() {
                     if let Some(key) = key {
@@ -5554,6 +5566,10 @@ pub(crate) async fn one(
         Some(built) => values::hops(asker, built, walk_hops, deferred.neighbors.is_some()),
         None => walk_hops,
     };
+    // Each column declared unique that a link the walk may follow points
+    // at holds each value once.
+    let walked = walkable(&graph, &entity.name, walk_hops.len());
+    lookups::validate(asker, lookup_frames.as_ref(), &graph, &[], &walked).await?;
     let lookback = if frames.is_none() {
         lookbacks(&mut memo, &read_times, &graph).await?
     } else {
@@ -6492,6 +6508,61 @@ fn link_column(step: &sdm_contract::plan::PathStep) -> Result<String, CoreError>
     Ok(if step.up { child } else { parent }.to_owned())
 }
 
+/// The column `step` joins on at the table it reaches: the column its link
+/// points at, walked up; the link's own column, walked down.
+fn reached_column(step: &sdm_contract::plan::PathStep) -> Result<String, CoreError> {
+    let (child, parent) = step
+        .link
+        .single()
+        .ok_or_else(|| internal("a link of several columns was read as a link of one"))?;
+    Ok(if step.up { parent } else { child }.to_owned())
+}
+
+/// The links `plan`'s routes follow: each step of its paths and of its
+/// references' paths, once.
+fn routed_links(plan: &Plan) -> Vec<&GraphLink> {
+    let mut links: Vec<&GraphLink> = Vec::new();
+    let paths = plan
+        .paths
+        .iter()
+        .chain(plan.references.iter().map(|r| &r.path));
+    for step in paths.flat_map(|path| &path.steps) {
+        if !links.contains(&&step.link) {
+            links.push(&step.link);
+        }
+    }
+    links
+}
+
+/// The links a walk of `hops` hops from `entity` may follow: each with an
+/// end fewer than `hops` links from `entity`.
+fn walkable<'g>(graph: &'g Graph, entity: &str, hops: usize) -> Vec<&'g GraphLink> {
+    let mut reached: BTreeSet<&str> = BTreeSet::from([entity]);
+    let mut frontier: Vec<&str> = vec![entity];
+    let mut links: Vec<&GraphLink> = Vec::new();
+    for _ in 0..hops {
+        let mut next = Vec::new();
+        for edge in &graph.edges {
+            for (at, other) in [(&edge.child, &edge.parent), (&edge.parent, &edge.child)] {
+                if !frontier.contains(&at.as_str()) {
+                    continue;
+                }
+                if !links.contains(&edge) {
+                    links.push(edge);
+                }
+                if reached.insert(other.as_str()) {
+                    next.push(other.as_str());
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    links
+}
+
 /// The read along a reference of `plan` that the column `name` of its
 /// home's rows names ([`names::decode`]); none for a column of the home's
 /// own.
@@ -6623,10 +6694,7 @@ impl Fetch<'_> {
             let by = self.path.steps[step]
                 .up
                 .then_some(&self.path.steps[step].link);
-            let from = match by {
-                Some(link) => link.column()?.to_owned(),
-                None => graph_key(table)?,
-            };
+            let from = link_column(&self.path.steps[step])?;
             let read = HopRead { table, by, from };
             hops.push(Hop {
                 read,
@@ -6640,7 +6708,7 @@ impl Fetch<'_> {
                 read: HopRead {
                     table,
                     by: None,
-                    from: graph_key(table)?,
+                    from: link_column(&self.path.steps[0])?,
                 },
                 to: self.joined(0, true)?,
                 climbing: true,
@@ -6651,13 +6719,13 @@ impl Fetch<'_> {
 
     /// The column a step of the route joins on at the table on its
     /// aggregated side (`near`) or on its entity's side: a link's own
-    /// column at its child, the key it points at at its parent.
+    /// column at its child, the column it points at at its parent.
     fn joined(&self, step: usize, near: bool) -> Result<String, CoreError> {
-        let child_side = self.path.steps[step].up == near;
-        if child_side {
-            Ok(self.path.steps[step].link.column()?.to_owned())
+        let step = &self.path.steps[step];
+        if near {
+            link_column(step)
         } else {
-            graph_key(self.tables[if near { step } else { step + 1 }])
+            reached_column(step)
         }
     }
 }
@@ -7487,12 +7555,17 @@ async fn extended(
                 None => read.column.clone(),
             };
             let (keys, which) = distinct_keys(&values)?;
-            let (found, of) = step_rows(asker, times, table, None, &keys, &column).await?;
+            let hop = HopRead {
+                table,
+                by: None,
+                from: reached_column(&read.path.steps[at])?,
+            };
+            let (found, of) = step_rows(asker, times, &hop, &keys, &column).await?;
             let mut row_of_key: Vec<Option<u32>> = vec![None; keys.len()];
             for (row, key) in of.iter().enumerate() {
                 if let Some(key) = key {
                     if row_of_key[*key].is_some() {
-                        return Err(lookups::repeated(table, &graph_key(table)?, 1));
+                        return Err(lookups::repeated(table, &hop.from, 1));
                     }
                     row_of_key[*key] = u32::try_from(row).ok();
                 }
@@ -7574,7 +7647,7 @@ async fn walk(
             grouped = Some(turned(&mut pairs, examples, current.len()));
         }
         let read = &hop.read;
-        let (found, of) = step_rows(asker, times, read.table, read.by, &current, &hop.to).await?;
+        let (found, of) = step_rows(asker, times, read, &current, &hop.to).await?;
         let table = read.table.name.as_str();
         (current, pairs) = paired_with_limit(
             &pairs,
@@ -7637,24 +7710,25 @@ fn unreach(pairs: &[(usize, usize)], unreached: &mut [bool]) {
     }
 }
 
-/// The value of `column` of each row of `table` the keys held reach, and,
-/// for each, the position of its key: the rows whose link `by` names one of
-/// `keys` (a step down to a child), or, with none, the rows keyed by them
-/// (a step up to a parent). A key naming no row reaches nothing.
+/// The value of `column` of each row of `read`'s table the keys held reach,
+/// and, for each, the position of its key: the rows whose link `by` names
+/// one of `keys` (a step down to a child), or, with none, the rows whose
+/// column `from` holds them (a step up to a parent, by its key or a column
+/// declared unique). A key naming no row reaches nothing.
 async fn step_rows(
     asker: &Asker,
     times: &Times,
-    table: &Table,
-    by: Option<&GraphLink>,
+    read: &HopRead<'_>,
     keys: &ArrayRef,
     column: &str,
 ) -> Result<(ArrayRef, Vec<Option<usize>>), CoreError> {
+    let table = read.table;
     let columns = vec![column.to_owned()];
-    let (rows, batch) = match (&times.frames, by) {
+    let (rows, batch) = match (&times.frames, read.by) {
         (Some(frames), Some(edge)) => frames.linked(edge, keys, &columns)?,
-        (Some(frames), None) => frames.keyed(table, keys, &columns)?,
-        (None, Some(edge)) => {
-            let rows = keyed_rows(asker, table, edge.column()?, &[column], keys).await?;
+        (Some(frames), None) => frames.keyed(table, &read.from, keys, &columns)?,
+        (None, Some(_)) => {
+            let rows = keyed_rows(asker, table, &read.from, &[column], keys).await?;
             let batch = batches(&rows, keys.len())?;
             (rows, batch)
         }
@@ -7662,9 +7736,15 @@ async fn step_rows(
             // A step up to a parent: one row per key, by a lookup of the
             // table's key; where a key the source does not enforce unique
             // is held by more than one row, every row holding it instead.
-            let rows = match looked_up_rows(asker, table, column, keys).await? {
+            // A column declared unique is read as a link's column is.
+            let looked_up = if table.primary_key.as_deref() == Some(read.from.as_str()) {
+                looked_up_rows(asker, table, column, keys).await?
+            } else {
+                None
+            };
+            let rows = match looked_up {
                 Some(rows) => rows,
-                None => keyed_rows(asker, table, &graph_key(table)?, &[column], keys).await?,
+                None => keyed_rows(asker, table, &read.from, &[column], keys).await?,
             };
             let batch = batches(&rows, keys.len())?;
             (rows, batch)

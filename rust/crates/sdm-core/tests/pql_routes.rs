@@ -778,14 +778,15 @@ fn a_counted_window_reads_its_filter_column_from_the_counted_rows() {
     assert_eq!(brand.path.up(), [true, true]);
 }
 
-/// A query whose route follows a link to a column declared unique is not
-/// answered yet, by name: no read joins on such a column.
+/// A query whose route follows a link to a column declared unique is
+/// planned along that link, walked up from the aggregated table to the
+/// column it points at.
 ///
 /// Assumptions:
 /// - Sales link to `products.code`, which products declare unique; their
 ///   key is `product_id`.
 #[test]
-fn a_route_through_a_link_to_a_unique_column_is_not_answered_yet() {
+fn a_route_through_a_link_to_a_unique_column_is_planned_along_it() {
     let mut products = table(
         "products",
         "product_id",
@@ -811,18 +812,17 @@ fn a_route_through_a_link_to_a_unique_column_is_not_answered_yet() {
         links: vec![link(("sales", "code"), ("products", "code"))],
         ..SchemaGraph::default()
     });
-    let error = resolve(
+    let validation = resolved(
         "PREDICT COUNT(sales.*, 0, 30, days) FOR EACH products.product_id",
         &schema,
-        &profile("RELATIONAL"),
-        &facts(),
-        &NoZones,
-    )
-    .unwrap_err();
-    assert_eq!(error.sentence, sdm_contract::Sentence::NotYetMaterialize);
+    );
+    let plan = validation.plan.as_ref().expect("planned");
+    let path = &plan.paths[0];
+    assert_eq!(path.tables(), ["sales", "products"]);
+    assert_eq!(path.up(), [true]);
     assert_eq!(
-        error.fields.get("rule"),
-        Some(&sdm_contract::Detail::text("link_to_a_unique_column"))
+        path.steps[0].link,
+        link(("sales", "code"), ("products", "code"))
     );
 }
 

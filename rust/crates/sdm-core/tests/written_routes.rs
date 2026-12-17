@@ -496,22 +496,7 @@ impl Deliveries {
 /// Each entity's label at the anchor, by entity, as the labels operation
 /// reads `query` over `graph`.
 fn labels(graph: Attachment, query: &str) -> Vec<(i64, f64)> {
-    let call = LabelsCall {
-        query: Question::text(query),
-        size: 10,
-        max_iterations: 1,
-        anchor_time: Some(anchor()),
-        anchor_entity: false,
-        seed: Some(7u128.into()),
-        unseeded: false,
-    };
-    let mut run = start(
-        Operation::LabelsFrames(LabelsFrames {
-            graph: AttachmentId(1),
-            input: AttachmentId(2),
-        }),
-        [(AttachmentId(1), graph), (AttachmentId(2), bytes(&call))].into(),
-    );
+    let mut run = labels_run(graph, query);
     let step = run.next().unwrap();
     let Step::Done {
         result: OperationResult::Labels(rows),
@@ -538,6 +523,31 @@ fn labels(graph: Attachment, query: &str) -> Vec<(i64, f64)> {
         .collect();
     out.sort_by_key(|(entity, _)| *entity);
     out
+}
+
+/// The labels operation reading `query` over `graph` at the anchor, started.
+fn labels_run(graph: Attachment, query: &str) -> Run {
+    let call = LabelsCall {
+        query: Question::text(query),
+        size: 10,
+        max_iterations: 1,
+        anchor_time: Some(anchor()),
+        anchor_entity: false,
+        seed: Some(7u128.into()),
+        unseeded: false,
+    };
+    start(
+        Operation::LabelsFrames(LabelsFrames {
+            graph: AttachmentId(1),
+            input: AttachmentId(2),
+        }),
+        [(AttachmentId(1), graph), (AttachmentId(2), bytes(&call))].into(),
+    )
+}
+
+/// The refusal of the labels operation reading `query` over `graph`.
+fn refusal(graph: Attachment, query: &str) -> sdm_contract::CoreError {
+    labels_run(graph, query).next().unwrap_err()
 }
 
 /// The payload of the request asked for customers 1 to 3 at the anchor
@@ -1965,5 +1975,302 @@ fn a_missing_linked_date_is_reported_by_its_written_path() {
             sdm_contract::Detail::text("oid -> orders.oid -> orders.placed"),
             sdm_contract::Detail::Scalar(Scalar::UInt64(1))
         )]
+    );
+}
+
+/// A sale: its key, its code, its customer, the product code it names (none
+/// for an empty one), the product key it names, its amount, and its day.
+type Sale = (i64, i64, i64, Option<i64>, i64, f64, i64);
+
+/// Customers 1 to 3; products keyed by `product_key`, each with a unique
+/// `product_code` and a price; sales, each of a customer, dated on its day,
+/// with a unique `sale_code`, naming a product by its code and, where
+/// `by_key`, a product by its key too, not always the same one; sale lines,
+/// with no time, each of a sale by its code and of a product by its key.
+struct Codes {
+    products: Vec<(i64, i64, f64)>,
+    sales: Vec<Sale>,
+    lines: Vec<(i64, i64, i64)>,
+    by_key: bool,
+}
+
+impl Codes {
+    fn new() -> Codes {
+        Codes {
+            products: vec![(1, 101, 3.0), (2, 102, 7.0), (3, 103, 9.0), (4, 104, 2.0)],
+            sales: vec![
+                (10, 900, 1, Some(101), 1, 5.0, 2),
+                (11, 901, 1, Some(102), 3, 4.0, 10),
+                (12, 902, 2, Some(101), 1, 6.0, 20),
+                (13, 903, 2, Some(103), 3, 8.0, 40),
+                (14, 904, 3, Some(104), 2, 1.0, -5),
+                (15, 905, 3, Some(102), 4, 2.0, 25),
+                (16, 906, 1, Some(103), 3, 3.0, -50),
+                (17, 907, 2, Some(104), 4, 9.0, -70),
+            ],
+            lines: vec![
+                (1000, 900, 1),
+                (1001, 900, 2),
+                (1002, 901, 2),
+                (1003, 903, 3),
+                (1004, 905, 4),
+                (1005, 906, 1),
+            ],
+            by_key: false,
+        }
+    }
+
+    fn tables(&self) -> Vec<(&'static str, ArrowData)> {
+        let ints = |values: Vec<i64>| Arc::new(Int64Array::from(values)) as ArrayRef;
+        let sales = &self.sales;
+        let mut sold = vec![
+            ("sale_key", ints(sales.iter().map(|s| s.0).collect())),
+            ("sale_code", ints(sales.iter().map(|s| s.1).collect())),
+            ("customer_key", ints(sales.iter().map(|s| s.2).collect())),
+            (
+                "product_code",
+                Arc::new(Int64Array::from(
+                    sales.iter().map(|s| s.3).collect::<Vec<_>>(),
+                )) as ArrayRef,
+            ),
+            (
+                "amount",
+                Arc::new(Float64Array::from(
+                    sales.iter().map(|s| s.5).collect::<Vec<_>>(),
+                )) as ArrayRef,
+            ),
+            (
+                "sold_at",
+                days(&sales.iter().map(|s| s.6).collect::<Vec<_>>()),
+            ),
+        ];
+        if self.by_key {
+            sold.push(("product_key", ints(sales.iter().map(|s| s.4).collect())));
+        }
+        vec![
+            (
+                "customers",
+                arrow(vec![("customer_key", ints(vec![1, 2, 3]))]),
+            ),
+            (
+                "products",
+                arrow(vec![
+                    (
+                        "product_key",
+                        ints(self.products.iter().map(|p| p.0).collect()),
+                    ),
+                    (
+                        "product_code",
+                        ints(self.products.iter().map(|p| p.1).collect()),
+                    ),
+                    (
+                        "price",
+                        Arc::new(Float64Array::from(
+                            self.products.iter().map(|p| p.2).collect::<Vec<_>>(),
+                        )) as ArrayRef,
+                    ),
+                ]),
+            ),
+            ("sales", arrow(sold)),
+            (
+                "sale_lines",
+                arrow(vec![
+                    ("line_key", ints(self.lines.iter().map(|l| l.0).collect())),
+                    ("sale_code", ints(self.lines.iter().map(|l| l.1).collect())),
+                    (
+                        "product_key",
+                        ints(self.lines.iter().map(|l| l.2).collect()),
+                    ),
+                ]),
+            ),
+        ]
+    }
+
+    /// The frame graph: each table's key, the sales' time, each code
+    /// declared unique, and the links: sales to customers, to products by
+    /// code and, where `by_key`, by key; lines to sales by code and to
+    /// products by key.
+    fn graph(&self) -> Attachment {
+        let mut schema = described(self.tables());
+        for table in schema["tables"].as_array_mut().unwrap() {
+            let (key, time, unique) = match table["name"].as_str().unwrap() {
+                "customers" => ("customer_key", None, None),
+                "products" => ("product_key", None, Some("product_code")),
+                "sales" => ("sale_key", Some("sold_at"), Some("sale_code")),
+                _ => ("line_key", None, None),
+            };
+            table["primary_key"] = serde_json::json!([key]);
+            table["time_column"] = time.map_or(Value::Null, Value::from);
+            if let Some(unique) = unique {
+                table["unique_columns"] = serde_json::json!([unique]);
+            }
+        }
+        let link = |child: &str, column: &str, parent: &str| {
+            serde_json::json!([
+                {"table": child, "column": column},
+                {"table": parent, "column": column}
+            ])
+        };
+        let mut links = vec![
+            link("sales", "customer_key", "customers"),
+            link("sales", "product_code", "products"),
+            link("sale_lines", "sale_code", "sales"),
+            link("sale_lines", "product_key", "products"),
+        ];
+        if self.by_key {
+            links.push(link("sales", "product_key", "products"));
+        }
+        schema["links"] = Value::from(links);
+        if let Some(inference) = schema.get_mut("inference") {
+            inference["links"] = serde_json::json!([]);
+        }
+        prepared(self.tables(), &schema)
+    }
+}
+
+/// Each product's sales in the 30 days after the anchor, through the link
+/// of sales to the product's unique code.
+const SOLD: &str = "PREDICT SUM(sales.amount, 0, 30, days) FOR EACH products.product_key";
+
+/// A link to a column declared unique labels each entity by the rows whose
+/// link holds its value of that column, with no path or the path written.
+///
+/// Assumptions:
+/// - Sales name products only by code.
+/// - Hand count, the 30 days after the anchor: sales 10 (day 2, 5.0) and
+///   12 (day 20, 6.0) name code 101, so product 1 has 11.0; sales 11 (day
+///   10, 4.0) and 15 (day 25, 2.0) name 102, so product 2 has 6.0; sale 13
+///   (code 103) falls on day 40 and 14 (code 104) on day -5, so products 3
+///   and 4 have 0.0.
+#[test]
+fn a_link_to_a_unique_column_labels_by_its_values() {
+    for query in [
+        SOLD,
+        "PREDICT SUM(products.product_code -> sales.product_code -> sales.amount, 0, 30, \
+         days) FOR EACH products.product_key",
+    ] {
+        assert_eq!(
+            labels(Codes::new().graph(), query),
+            [(1, 11.0), (2, 6.0), (3, 0.0), (4, 0.0)],
+            "{query}"
+        );
+    }
+}
+
+/// A column of the table a link to a unique column reaches is read on the
+/// one row it names, in an aggregation's filter, with no path or the path
+/// written.
+///
+/// Assumptions:
+/// - Sales name products only by code; products 2 and 3 cost more than 5.
+/// - Hand count, the 30 days after the anchor: customer 1's sales 10 (code
+///   101, price 3) and 11 (code 102, price 7) give 4.0; customer 2's sale
+///   12 (code 101) gives none, 13 falling on day 40; customer 3's sale 15
+///   (code 102) gives 2.0.
+#[test]
+fn a_column_up_a_unique_link_is_read_on_the_row_it_names() {
+    for filter in [
+        "products.price > 5",
+        "sales.product_code -> products.product_code -> products.price > 5",
+    ] {
+        let query = format!(
+            "PREDICT SUM(sales.amount WHERE {filter}, 0, 30, days) FOR EACH \
+             customers.customer_key"
+        );
+        assert_eq!(
+            labels(Codes::new().graph(), &query),
+            [(1, 4.0), (2, 0.0), (3, 2.0)],
+            "{filter}"
+        );
+    }
+}
+
+/// A window over a table with no date counts its rows by the date of the
+/// row a link to a unique column reaches, with no path or the path written.
+///
+/// Assumptions:
+/// - Sale lines have no time; each names one sale by its unique code, and
+///   one product by its key.
+/// - Hand count, the 30 days after the anchor: lines 1000 (sale 10, day 2,
+///   product 1), 1001 (sale 10, product 2), 1002 (sale 11, day 10, product
+///   2) and 1004 (sale 15, day 25, product 4) fall in them; 1003 (sale 13,
+///   day 40) and 1005 (sale 16, day -50) do not.
+#[test]
+fn an_on_date_up_a_unique_link_dates_each_row() {
+    for on in [
+        "sales.sold_at",
+        "sale_lines.sale_code -> sales.sale_code -> sales.sold_at",
+    ] {
+        let query = format!(
+            "PREDICT COUNT(sale_lines.*, 0, 30, days ON {on}) FOR EACH products.product_key"
+        );
+        assert_eq!(
+            labels(Codes::new().graph(), &query),
+            [(1, 1.0), (2, 2.0), (3, 0.0), (4, 1.0)],
+            "{on}"
+        );
+    }
+}
+
+/// A key link and a link to a unique column between the same two tables
+/// need a path: with none the query is refused, and each written path
+/// labels by its own link.
+///
+/// Assumptions:
+/// - Sales name a product by code and a product by key, not always the
+///   same one.
+/// - Hand count, the 30 days after the anchor, sales 10 (5.0), 11 (4.0),
+///   12 (6.0) and 15 (2.0): by code 101, 102, 101 and 102, so product 1 has
+///   11.0 and product 2 6.0; by key 1, 3, 1 and 4, so product 1 has 11.0,
+///   product 3 4.0 and product 4 2.0.
+#[test]
+fn a_key_link_and_a_unique_link_are_each_followed_by_their_path() {
+    let codes = Codes {
+        by_key: true,
+        ..Codes::new()
+    };
+    let refused = refusal(codes.graph(), SOLD);
+    assert_eq!(
+        refused.fields.get("reason"),
+        Some(&sdm_contract::Detail::text(
+            "PQL_JOIN_AMBIGUOUS_FOREIGN_KEY"
+        )),
+        "{refused:?}"
+    );
+    for (path, expected) in [
+        (
+            "products.product_code -> sales.product_code -> sales.amount",
+            [(1, 11.0), (2, 6.0), (3, 0.0), (4, 0.0)],
+        ),
+        (
+            "sales.product_key -> sales.amount",
+            [(1, 11.0), (2, 0.0), (3, 4.0), (4, 2.0)],
+        ),
+    ] {
+        let query = format!("PREDICT SUM({path}, 0, 30, days) FOR EACH products.product_key");
+        assert_eq!(labels(codes.graph(), &query), expected, "{path}");
+    }
+}
+
+/// A value a link to a unique column points at, held by more than one row,
+/// stops the run, which names the column and how many rows repeat.
+///
+/// Assumptions:
+/// - Product 4 holds code 102, as product 2 does: one extra row.
+#[test]
+fn a_repeated_unique_value_stops_the_run() {
+    let mut codes = Codes::new();
+    codes.products[3].1 = 102;
+    let refused = refusal(codes.graph(), SOLD);
+    assert_eq!(refused.sentence, Sentence::RelationshipTargetRepeated);
+    assert_eq!(
+        (
+            refused.fields.get("target"),
+            refused.fields.get("duplicates")
+        ),
+        (
+            Some(&sdm_contract::Detail::text("products.product_code")),
+            Some(&sdm_contract::Detail::Scalar(Scalar::UInt64(1)))
+        )
     );
 }

@@ -277,7 +277,8 @@ impl FrameGraph {
             .as_deref()
             .ok_or_else(|| internal("temporal frame has no time column"))?;
         // The route leaves the aggregated table up its link, or down a
-        // link pointing at it, where the table is read by its own key.
+        // link pointing at it, where the table is read by the column that
+        // link points at.
         let first = &fetch.path.steps[0];
         let selected = if first.up {
             self.0
@@ -286,6 +287,7 @@ impl FrameGraph {
         } else {
             self.0.snapshot.temporal_keyed_rows(
                 &fetch.table.name,
+                &super::link_column(first)?,
                 time,
                 keys,
                 &windows,
@@ -301,15 +303,20 @@ impl FrameGraph {
     /// One unwindowed step along a chain of links: the rows of `edge.child`
     /// each of `keys` reaches, `columns` of them, each with its key's
     /// position.
-    /// The rows of `table` keyed by each of `keys`, `columns` of them,
-    /// each with its key's position; a key naming no row reaches nothing.
+    /// The rows of `table` whose `column`, its key or a column a link points
+    /// at, holds each of `keys`, `columns` of them, each with its key's
+    /// position; a key naming no row reaches nothing.
     pub(super) fn keyed(
         &self,
         table: &Table,
+        column: &str,
         keys: &ArrayRef,
         columns: &[String],
     ) -> Result<(RecordBatch, Vec<usize>), CoreError> {
-        let selected = self.0.snapshot.keyed_rows(&table.name, keys, columns)?;
+        let selected = self
+            .0
+            .snapshot
+            .keyed_rows(&table.name, column, keys, columns)?;
         Ok((selected.rows, selected.batch))
     }
     pub(super) fn linked(

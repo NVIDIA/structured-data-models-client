@@ -230,7 +230,14 @@ pub(crate) async fn extract(
     for warning in super::routes::read_as_now(&asked, &plan) {
         asker.warn(warning);
     }
-    super::lookups::validate(asker, inputs.frames.as_ref(), &graph, &plan).await?;
+    super::lookups::validate(
+        asker,
+        inputs.frames.as_ref(),
+        &graph,
+        &plan.references,
+        &super::routed_links(&plan),
+    )
+    .await?;
     let entity = graph
         .table(&asked.entity_table)
         .ok_or_else(|| internal("labels entity absent"))?;

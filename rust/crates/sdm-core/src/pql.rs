@@ -449,9 +449,6 @@ fn resolve_here(
         }
     };
     let query = checked_query(&validated).map_err(halted)?;
-    if walks_a_unique_link(&query, schema) {
-        return Err(halted(sdm_engine::not_yet("link_to_a_unique_column")));
-    }
     // The checked query keeps the hidden columns; every text written back
     // shows the query as written.
     for written in std::iter::once(&validated.query).chain(validated.asked.as_deref()) {
@@ -1338,39 +1335,6 @@ fn linked_date(
     }
     written.push(names::derived_time_written(column).unwrap_or_else(|| column.to_owned()));
     Ok(Some(written.join(".")))
-}
-
-/// Whether a hop of `query` follows a link to a column declared unique, not
-/// the key, which no read joins on yet.
-fn walks_a_unique_link(query: &CheckedQuery, schema: &SchemaGraph) -> bool {
-    let unique = |child: &HopKey, parent: &HopKey| {
-        schema.links.iter().any(|l| {
-            l.child == child.table
-                && l.child_columns == child.columns
-                && l.parent == parent.table
-                && l.parent_columns == parent.columns
-        }) && schema
-            .table(&parent.table)
-            .is_some_and(|t| t.key != parent.columns)
-    };
-    let mut found = false;
-    for part in [
-        Some(&query.target),
-        Some(&query.entity),
-        query.assuming.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        walk(part, &mut |node| {
-            if let NodeKind::Join { hops, .. } = &node.kind {
-                found |= hops
-                    .iter()
-                    .any(|hop| unique(&hop.start, &hop.end) || unique(&hop.end, &hop.start));
-            }
-        });
-    }
-    found
 }
 
 /// Whether `time`, `table`'s time column, is a date the run reads through

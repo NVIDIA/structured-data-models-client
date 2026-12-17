@@ -383,6 +383,9 @@ pub struct FromSource {
     pub primary_keys: Option<serde_json::Map<String, Value>>,
     #[serde(default, deserialize_with = "present")]
     pub time_columns: Option<serde_json::Map<String, Value>>,
+    /// The columns declared unique, by table.
+    #[serde(default, deserialize_with = "present")]
+    pub unique_columns: Option<serde_json::Map<String, Value>>,
     /// The relationships passed in.
     #[serde(default, deserialize_with = "present")]
     pub relationships: Option<Vec<Relationship>>,
@@ -627,6 +630,7 @@ fn some_from_source<'de, D: Deserializer<'de>>(
     if from_source.tables.is_none()
         && from_source.primary_keys.is_none()
         && from_source.time_columns.is_none()
+        && from_source.unique_columns.is_none()
         && from_source.relationships.is_none()
     {
         return Err(D::Error::custom("input.from_source names no argument"));

@@ -103,6 +103,9 @@ struct Table {
     rows: RecordBatch,
     valid: Vec<usize>,
     index: BTreeMap<Key, usize>,
+    /// Each column declared unique that a link points at: the row each
+    /// value names, as `index` holds the key's.
+    unique: BTreeMap<String, BTreeMap<Key, usize>>,
     missing_time: BTreeSet<Key>,
     /// Original instants in nanoseconds; cuts use their floor seconds.
     time: Option<Vec<Option<i64>>>,
@@ -111,6 +114,36 @@ struct Table {
     bounds: Option<(Option<i64>, Option<i64>)>,
     key_encoding: Option<StringEncoding>,
     strings: BTreeMap<String, StringEncoding>,
+}
+
+/// The row each value of a column names, and how those values are encoded.
+type ValueIndex<'a> = (&'a BTreeMap<Key, usize>, Option<StringEncoding>);
+
+impl Table {
+    /// The row each value of `column` names, the table's `key` or a column
+    /// a link points at, and how those values are encoded.
+    fn index_of(&self, key: Option<&str>, column: &str) -> Result<ValueIndex<'_>, CoreError> {
+        if key == Some(column) {
+            return Ok((&self.index, self.key_encoding));
+        }
+        self.unique
+            .get(column)
+            .map(|index| (index, self.strings.get(column).copied()))
+            .ok_or_else(|| invalid("a frame read joins on a column no link points at"))
+    }
+}
+
+/// The column `edge` points at: its parent's key or a column declared
+/// unique.
+fn pointed(edge: &GraphLink) -> Result<&str, CoreError> {
+    edge.single()
+        .map(|(_, to)| to)
+        .ok_or_else(|| invalid("a frame relationship is of several columns"))
+}
+
+/// `table`'s key in `graph`.
+fn key_of<'g>(graph: &'g Graph, table: &str) -> Option<&'g str> {
+    graph.table(table).and_then(|t| t.primary_key.as_deref())
 }
 
 struct Adjacency {
@@ -518,6 +551,7 @@ impl Snapshot {
                     rows,
                     valid,
                     index,
+                    unique: BTreeMap::new(),
                     missing_time,
                     time,
                     later,
@@ -536,6 +570,26 @@ impl Snapshot {
         if !input.is_empty() {
             return Err(invalid("a snapshot binds an undescribed frame"));
         }
+        // Each column a link points at that is not its table's key, indexed
+        // by value; a repeated value keeps its first row, which a run
+        // refuses before it reads one.
+        for edge in &graph.edges {
+            let to = pointed(edge)?;
+            let parent = tables
+                .get_mut(&edge.parent)
+                .ok_or_else(|| invalid("frame link parent is absent"))?;
+            if key_of(graph, &edge.parent) == Some(to) || parent.unique.contains_key(to) {
+                continue;
+            }
+            let values = encoded_keys(named(&parent.rows, to)?, parent.strings.get(to).copied())?;
+            let mut index = BTreeMap::new();
+            for &row in &parent.valid {
+                if let Some(value) = &values[row] {
+                    index.entry(value.clone()).or_insert(row);
+                }
+            }
+            parent.unique.insert(to.to_owned(), index);
+        }
         let mut adjacency = Vec::new();
         for edge in &graph.edges {
             let src = &tables[&edge.child];
@@ -544,13 +598,14 @@ impl Snapshot {
                 named(&src.rows, edge.column()?)?,
                 src.strings.get(edge.column()?).copied(),
             )?;
+            let (index, _) = dst.index_of(key_of(graph, &edge.parent), pointed(edge)?)?;
             let mut forward = vec![Vec::new(); dst.rows.num_rows()];
             let mut reverse = vec![Vec::new(); src.rows.num_rows()];
             // DF-1: stable grouping by destination, preserving source row
             // order within each neighborhood, independently of Torch.
             for &row in &src.valid {
                 if let Some(key) = &keys[row]
-                    && let Some(&at) = dst.index.get(key)
+                    && let Some(&at) = index.get(key)
                 {
                     forward[at].push(row);
                     reverse[row].push(at);
@@ -1030,7 +1085,22 @@ impl Snapshot {
             .tables
             .get(&edge.parent)
             .ok_or_else(|| invalid("frame label entity is absent"))?;
-        let entities = self.entity_rows_encoded(&edge.parent, &[(keys, entity.key_encoding)])?;
+        let to = pointed(edge)?;
+        let entities = if key_of(&self.graph, &edge.parent) == Some(to) {
+            self.entity_rows_encoded(&edge.parent, &[(keys, entity.key_encoding)])?
+        } else {
+            // Read by a column declared unique: each value is a row's own.
+            let (_, (index, encoding)) = self.indexed(&edge.parent, to)?;
+            encoded_keys(keys, encoding)?
+                .iter()
+                .map(|key| {
+                    key.as_ref()
+                        .and_then(|key| index.get(key))
+                        .copied()
+                        .ok_or_else(|| invalid("frame label read names a value no row holds"))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        };
         let mut selected = Vec::new();
         let mut seen = BTreeSet::new();
         if edge.child == edge.parent {
@@ -1078,27 +1148,36 @@ impl Snapshot {
         })
     }
 
-    /// The rows of `table` keyed by each of `keys`, `columns` of them, each
-    /// with the position of its key: one step down a route walked from the
-    /// entity's side, which reads the parent a child's foreign key names.
-    /// A key naming no row, and a null, reach nothing.
-    pub fn keyed_rows(
-        &self,
-        table: &str,
-        keys: &ArrayRef,
-        columns: &[String],
-    ) -> Result<WalkedTable, CoreError> {
+    /// The table `table`, the row each value of its `column` names (its key
+    /// or a column a link points at), and how those values are encoded.
+    fn indexed(&self, table: &str, column: &str) -> Result<(&Table, ValueIndex<'_>), CoreError> {
         let held = self
             .tables
             .get(table)
             .ok_or_else(|| invalid("frame keyed read names an absent table"))?;
-        let wanted = encoded_keys(keys, held.key_encoding)?;
+        Ok((held, held.index_of(key_of(&self.graph, table), column)?))
+    }
+
+    /// The rows of `table` whose `column`, its key or a column a link points
+    /// at, holds each of `keys`, `columns` of them, each with the position of
+    /// its key: one step down a route walked from the entity's side, which
+    /// reads the parent a child's foreign key names. A key naming no row,
+    /// and a null, reach nothing.
+    pub fn keyed_rows(
+        &self,
+        table: &str,
+        column: &str,
+        keys: &ArrayRef,
+        columns: &[String],
+    ) -> Result<WalkedTable, CoreError> {
+        let (held, (index, encoding)) = self.indexed(table, column)?;
+        let wanted = encoded_keys(keys, encoding)?;
         let selected: Vec<(usize, usize)> = wanted
             .iter()
             .enumerate()
             .filter_map(|(batch, key)| {
                 key.as_ref()
-                    .and_then(|key| held.index.get(key))
+                    .and_then(|key| index.get(key))
                     .map(|&row| (batch, row))
             })
             .collect();
@@ -1111,14 +1190,16 @@ impl Snapshot {
         })
     }
 
-    /// The rows of `table` keyed by each of `keys` whose time falls in
-    /// that key's window, `columns` of them, each with the position of its
-    /// key: the aggregated table read by its own key, where a route leaves
-    /// it down a link pointing at it (through a bridge table). A key
-    /// naming no row, a null, and a row with no time reach nothing.
+    /// The rows of `table` whose `column` holds each of `keys` and whose
+    /// time falls in that key's window, `columns` of them, each with the
+    /// position of its key: the aggregated table read by the column a link
+    /// pointing at it joins, where a route leaves it down that link
+    /// (through a bridge table). A key naming no row, a null, and a row with
+    /// no time reach nothing.
     pub fn temporal_keyed_rows(
         &self,
         table: &str,
+        column: &str,
         date: &str,
         keys: &ArrayRef,
         windows: &[TemporalWindow],
@@ -1127,15 +1208,12 @@ impl Snapshot {
         if windows.len() != keys.len() {
             return Err(invalid("frame label windows do not align with entity keys"));
         }
-        let held = self
-            .tables
-            .get(table)
-            .ok_or_else(|| invalid("frame keyed read names an absent table"))?;
+        let (held, (index, encoding)) = self.indexed(table, column)?;
         let (time, _) = self.dates(table, date)?;
-        let wanted = encoded_keys(keys, held.key_encoding)?;
+        let wanted = encoded_keys(keys, encoding)?;
         let mut selected = Vec::new();
         for (batch, (key, window)) in wanted.iter().zip(windows).enumerate() {
-            let Some(&row) = key.as_ref().and_then(|key| held.index.get(key)) else {
+            let Some(&row) = key.as_ref().and_then(|key| index.get(key)) else {
                 continue;
             };
             let Some(at) = time[row] else {
@@ -1211,14 +1289,11 @@ impl Snapshot {
             .find(|adjacency| !adjacency.reversed && adjacency.edge == *edge)
             .ok_or_else(|| invalid("frame link read names an absent relationship"))?;
         let source = &self.tables[&edge.child];
-        let parent = self
-            .tables
-            .get(&edge.parent)
-            .ok_or_else(|| invalid("frame link parent is absent"))?;
-        let wanted = encoded_keys(keys, parent.key_encoding)?;
+        let (_, (index, encoding)) = self.indexed(&edge.parent, pointed(edge)?)?;
+        let wanted = encoded_keys(keys, encoding)?;
         let mut selected = Vec::new();
         for (batch, key) in wanted.iter().enumerate() {
-            let Some(&row) = key.as_ref().and_then(|key| parent.index.get(key)) else {
+            let Some(&row) = key.as_ref().and_then(|key| index.get(key)) else {
                 continue;
             };
             selected.extend(adjacency.groups[row].iter().map(|&child| (batch, child)));

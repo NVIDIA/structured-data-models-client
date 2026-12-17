@@ -20,19 +20,36 @@ pub(super) fn repeated(table: &Table, key: &str, duplicates: u64) -> CoreError {
     .with_field("duplicates", Detail::Scalar(Scalar::UInt64(duplicates)))
 }
 
+/// Refuses a run whose reads would look up a repeated value: each table one
+/// of `references` reaches, by the column its step joins on there; and each
+/// column declared unique that one of `links` points at.
 pub(super) async fn validate(
     asker: &Asker,
     frames: Option<&frames::FrameGraph>,
     graph: &Graph,
-    plan: &Plan,
+    references: &[sdm_contract::plan::Reference],
+    links: &[&GraphLink],
 ) -> Result<(), CoreError> {
     let mut parents = BTreeMap::new();
-    for reference in &plan.references {
-        for name in reference.path.tables().into_iter().skip(1) {
+    for reference in references {
+        let tables = reference.path.tables().into_iter().skip(1);
+        for (name, step) in tables.zip(&reference.path.steps) {
             let table = graph
                 .table(name)
                 .ok_or_else(|| internal("lookup table absent"))?;
-            parents.insert(name, (table, graph_key(table)?));
+            let column = reached_column(step)?;
+            parents.insert((name.to_owned(), column.clone()), (table, column));
+        }
+    }
+    for link in links {
+        let (_, to) = link
+            .single()
+            .ok_or_else(|| internal("a link of several columns was read as a link of one"))?;
+        let table = graph
+            .table(&link.parent)
+            .ok_or_else(|| internal("lookup table absent"))?;
+        if table.primary_key.as_deref() != Some(to) {
+            parents.insert((link.parent.clone(), to.to_owned()), (table, to.to_owned()));
         }
     }
     if parents.is_empty() {
