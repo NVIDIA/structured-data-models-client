@@ -267,8 +267,15 @@ class AggregationAlongAChainTest {
     assertTrue(labels.stream().filter(l -> l.entity() == TERRITORIES - 1).allMatch(l -> l.label() == 0.0));
   }
 
-  /** The last detail has no order and the last order no territory: their amounts belong to nobody. */
-  @Test void aNullKeyOnTheRequiredTargetPathIsRejected() throws Exception {
+  /**
+   * The last detail has no order and the last order no territory. Their amounts are in the window
+   * and count for nobody: each territory gets what it reaches, and the run reports the two links
+   * once each.
+   *
+   * <p>Assumptions: the tables keep their unlinked rows; {@link #expected} drops a row whose key is
+   * empty on the way.
+   */
+  @Test void aNullKeyOnTheRequiredTargetPathCountsForNobody() throws Exception {
     var d = table("details");
     double unowned = 0;
     for (int row = 0; row < DETAILS; row++) {
@@ -278,12 +285,14 @@ class AggregationAlongAChainTest {
       if (order == null || (Long) order == ORDERS - 1) unowned += (Double) d.get("amount").get(row);
     }
     assertTrue(unowned > 0, "the fixture lost its unowned rows in the window");
-    var query = PredictiveQuery.parse(
+    var labelled = PartialSourceJourneyTest.Labelled.of(schema(TWO_HOPS, null, true),
         "PREDICT SUM(" + TWO_PATH + "details.amount, 0, 30, days) FOR EACH territories.tid");
-    var built = schema(TWO_HOPS, null, true);
-    var error = assertThrows(StructuredDataException.class,
-        () -> query.labels(built, LabelsOptions.builder(10).anchorTime(ANCHOR).build()));
-    assertTrue(error.getMessage().contains("required links"), error.getMessage());
+    List<Label> labels = new ArrayList<>();
+    labelled.numbers().forEach((entity, label) -> labels.add(new Label(entity, 0, label)));
+    assertEveryEntityAtTheAnchor(labels);
+    assertEquals(expected(labels, TWO_HOPS, true, "details"), values(labels));
+    assertEquals(List.of(PartialSourceJourneyTest.Labelled.report("details.oid", "orders.oid", 1, 0),
+        PartialSourceJourneyTest.Labelled.report("orders.tid", "territories.tid", 1, 0)), labelled.reports());
   }
 
   @Test void threeLinksCountWhatEachEntityReaches() throws Exception {

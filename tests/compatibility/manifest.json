@@ -3933,7 +3933,8 @@
           "java/src/test/java/com/nvidia/sdm/DirectOptionsTest.java#nativeInferenceChecksRejectLossyIntegersBeforeSending",
           "java/src/test/java/com/nvidia/sdm/DirectOptionsTest.java#explicitTaskOverridesPqlInferenceForBothScoringPaths",
           "java/src/test/java/com/nvidia/sdm/DirectOptionsTest.java#frameKeyEditsCheckActualRowsAndPreserveOriginalSchema",
-          "java/src/test/java/com/nvidia/sdm/TimestampFormatsTest.java"
+          "java/src/test/java/com/nvidia/sdm/TimestampFormatsTest.java",
+          "java/src/test/java/com/nvidia/sdm/RelationshipPairsTest.java"
         ]
       },
       "gate": "local",
@@ -11559,6 +11560,15 @@
       "com.nvidia.sdm.Relationship#public com.nvidia.sdm.Relationship(java.lang.String, java.lang.String, java.lang.String, java.lang.String);": {
         "capability": "schema-edits"
       },
+      "com.nvidia.sdm.Relationship#public com.nvidia.sdm.Relationship(java.lang.String, java.util.Map<java.lang.String, java.lang.String>, java.lang.String);": {
+        "capability": "schema-edits",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RelationshipPairsTest.java#pairsInAnotherOrderAreTheSameRelationship",
+            "behavior": "The record's constructor of a table, its column pairs and the target table builds the link Relationship.of builds; two relationships with the same pairs in another order are equal and hash alike."
+          }
+        ]
+      },
       "com.nvidia.sdm.Relationship#public final boolean equals(java.lang.Object);": {
         "capability": "schema-edits"
       },
@@ -11569,16 +11579,62 @@
         "capability": "schema-edits"
       },
       "com.nvidia.sdm.Relationship#public java.lang.String sourceColumn();": {
-        "capability": "schema-edits"
+        "capability": "schema-edits",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RelationshipPairsTest.java#aLinkOfOneColumnIsOnePair",
+            "behavior": "sourceColumn() answers the column of a link of one column."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RelationshipPairsTest.java#thePairsAreReadOnlyAndKeptInTheOrderGiven",
+            "behavior": "sourceColumn() of a link of several columns throws IllegalStateException."
+          }
+        ]
       },
       "com.nvidia.sdm.Relationship#public java.lang.String sourceTable();": {
         "capability": "schema-edits"
       },
       "com.nvidia.sdm.Relationship#public java.lang.String targetColumn();": {
-        "capability": "schema-edits"
+        "capability": "schema-edits",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RelationshipPairsTest.java#aLinkOfOneColumnIsOnePair",
+            "behavior": "targetColumn() answers the column a link of one column points at."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RelationshipPairsTest.java#thePairsAreReadOnlyAndKeptInTheOrderGiven",
+            "behavior": "targetColumn() of a link of several columns throws IllegalStateException."
+          }
+        ]
       },
       "com.nvidia.sdm.Relationship#public java.lang.String targetTable();": {
         "capability": "schema-edits"
+      },
+      "com.nvidia.sdm.Relationship#public java.util.Map<java.lang.String, java.lang.String> columns();": {
+        "capability": "schema-edits",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RelationshipPairsTest.java#thePairsAreReadOnlyAndKeptInTheOrderGiven",
+            "behavior": "columns() holds the pairs, read-only, in the order given."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RelationshipPairsTest.java#aLinkOfOneColumnIsOnePair",
+            "behavior": "columns() of a link of one column holds its one pair."
+          }
+        ]
+      },
+      "com.nvidia.sdm.Relationship#public static com.nvidia.sdm.Relationship of(java.lang.String, java.util.Map<java.lang.String, java.lang.String>, java.lang.String);": {
+        "capability": "schema-edits",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RelationshipPairsTest.java#aDeclaredLinkOfPairsIsKeptListedAndDrawn",
+            "behavior": "A link of several columns declared with Relationship.of is kept on frames and on DuckDB, listed in relationships(), written by its columns in linkReport() and toString(), and drawn as one edge."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RelationshipPairsTest.java#aRelationshipOfNoPairIsRefused",
+            "behavior": "Relationship.of with no pair is refused with IllegalArgumentException."
+          }
+        ]
       },
       "com.nvidia.sdm.RelationshipOrigin": {
         "capability": "schema-refinement"
@@ -11792,10 +11848,22 @@
         "capability": "schema-edits"
       },
       "com.nvidia.sdm.Schema#public com.nvidia.sdm.Schema withRelationship(com.nvidia.sdm.Relationship);": {
-        "capability": "schema-edits"
+        "capability": "schema-edits",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RelationshipPairsTest.java#aLinkOfPairsIsRemovedAndAddedAgain",
+            "behavior": "withRelationship adds a link of several columns, its pairs in any order."
+          }
+        ]
       },
       "com.nvidia.sdm.Schema#public com.nvidia.sdm.Schema withRelationships(java.util.List<com.nvidia.sdm.Relationship>);": {
-        "capability": "schema-edits"
+        "capability": "schema-edits",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RelationshipPairsTest.java#relationshipsSetWithoutALinkOfPairsLeaveItOut",
+            "behavior": "withRelationships leaves out a stored link of several columns the list does not name."
+          }
+        ]
       },
       "com.nvidia.sdm.Schema#public com.nvidia.sdm.Schema withSource(com.nvidia.sdm.Source);": {
         "capability": "connection-rebinding"
@@ -11870,7 +11938,17 @@
         "capability": "schema-edits"
       },
       "com.nvidia.sdm.Schema#public java.util.List<com.nvidia.sdm.Relationship> relationships();": {
-        "capability": "schema-edits"
+        "capability": "schema-edits",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RelationshipPairsTest.java#aLinkOfPairsIsRemovedAndAddedAgain",
+            "behavior": "relationships() lists a link of several columns as its pairs, in the order of the key it points at."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RelationshipPairsTest.java#anEditThatLeavesOutALinkOfPairsTakesItFromTheList",
+            "behavior": "An edit that leaves out a link of several columns takes it from relationships()."
+          }
+        ]
       },
       "com.nvidia.sdm.Schema#public java.util.List<com.nvidia.sdm.RelationshipOrigin> linkOrigins();": {
         "capability": "schema-refinement"
@@ -13605,7 +13683,7 @@
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_inventory",
-      "reason": "Removes PredictiveQuery(via=) and PredictiveQuery(window_on=). Migration: write the path in the aggregation, such as COUNT(orders.ship_date_id -> orders.*, 0, 30, days), and the date after its window, such as COUNT(sales.*, 0, 30, days ON sales.shipped_at). The PredictiveQuery assertion states ON, in a test of a table's two dates. Schema.from_data and Schema.from_source take a list of time columns for a table; Table.later_time_columns and SourceTable.later_time_columns name its later ones. Schema.with_unique_relationship and its allow_unlinked modes are removed: a link points at a key or at a column declared unique, which Schema.from_data and Schema.from_source take as unique_columns and Schema.with_unique_columns sets or clears; Table.unique_columns and SourceTable.unique_columns name them. Java: PredictiveQuery.via(List), via(), windowOn(String) and windowOn() are removed; the path and ON are written in the query text, and Request.readFrom refuses a snapshot that saved query_via or query_window_on. Java: removes Schema.withUniqueRelationship; adds Schema.withUniqueColumns, FromSourceOptions.Builder.uniqueColumns and Table.uniqueColumns, each with an assertion in UniqueRelationshipTest. Migration: declare the column unique, then add the link as an ordinary relationship. Relationship gains the pairs form, and Relationship.target_column, now optional, is listed; a list given as a primary key or as an entity of several columns is refused saying to write a tuple."
+      "reason": "Removes PredictiveQuery(via=) and PredictiveQuery(window_on=). Migration: write the path in the aggregation, such as COUNT(orders.ship_date_id -> orders.*, 0, 30, days), and the date after its window, such as COUNT(sales.*, 0, 30, days ON sales.shipped_at). The PredictiveQuery assertion states ON, in a test of a table's two dates. Schema.from_data and Schema.from_source take a list of time columns for a table; Table.later_time_columns and SourceTable.later_time_columns name its later ones. Schema.with_unique_relationship and its allow_unlinked modes are removed: a link points at a key or at a column declared unique, which Schema.from_data and Schema.from_source take as unique_columns and Schema.with_unique_columns sets or clears; Table.unique_columns and SourceTable.unique_columns name them. Java: PredictiveQuery.via(List), via(), windowOn(String) and windowOn() are removed; the path and ON are written in the query text, and Request.readFrom refuses a snapshot that saved query_via or query_window_on. Java: removes Schema.withUniqueRelationship; adds Schema.withUniqueColumns, FromSourceOptions.Builder.uniqueColumns and Table.uniqueColumns, each with an assertion in UniqueRelationshipTest. Migration: declare the column unique, then add the link as an ordinary relationship. Relationship gains the pairs form, and Relationship.target_column, now optional, is listed; a list given as a primary key or as an entity of several columns is refused saying to write a tuple. Java: Relationship gains the pairs form, Relationship.of(sourceTable, Map<String, String> columns, targetTable), with the record's own constructor of the same parts and columns(), each with an assertion in RelationshipPairsTest; sourceColumn() and targetColumn() answer for a link of one column and throw IllegalStateException for several. Schema.relationships() lists a link of several columns, and withRelationships leaves out a stored one the list does not name."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
@@ -13615,7 +13693,7 @@
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_contracts/schema-edits",
-      "reason": "Python: a key of several columns is a tuple, and a list given as a key is refused saying to write one; a link of several columns is a Relationship of column pairs, Relationship(source_table, {source: target, ...}, target_table), listed with the relationships, compared regardless of pair order, and refused when written as two parallel lists. The group lists test_relationship_pairs.py."
+      "reason": "Python: a key of several columns is a tuple, and a list given as a key is refused saying to write one; a link of several columns is a Relationship of column pairs, Relationship(source_table, {source: target, ...}, target_table), listed with the relationships, compared regardless of pair order, and refused when written as two parallel lists. The group lists test_relationship_pairs.py. Java: the group lists RelationshipPairsTest: a link of several columns is Relationship.of(sourceTable, Map<String, String> columns, targetTable), listed with the relationships, compared regardless of pair order, kept on frames and on DuckDB, removed and added back, and left out by withRelationships when the list does not name it."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",

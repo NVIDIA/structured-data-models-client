@@ -42,10 +42,10 @@ import org.junit.jupiter.api.Test;
  * by both columns together. The client keeps the key the catalog declares, reads the foreign key
  * of two columns as a link, and folds both of its ends into one hidden column inside the core
  * only. A query of offers then has the answer a direct computation gives, over DuckDB, a
- * caller's own {@link Source} and in-memory tables. {@code relationships()} stays a list
- * of single-column {@link Relationship}s and never holds the link of two columns or a hidden
- * name: the schema keeps that link privately, prints it by its real columns and compares it in
- * {@code equals}. A count of lines for each seller, a route of two links over the link of two
+ * caller's own {@link Source} and in-memory tables, which are given the link as its column
+ * pairs. {@code relationships()} lists the link of two columns as its pairs, beside the links of
+ * one column, and never a hidden name; the schema prints it by its real columns and compares it
+ * in {@code equals}. A count of lines for each seller, a route of two links over the link of two
  * columns, waits for such routes to be written; until then it is refused. {@code FOR EACH
  * offers.offer_id} is one prediction per distinct offer id. The
  * same fixture as the Python test of the same name; the design is {@code
@@ -67,6 +67,11 @@ class CompositeKeysTest {
       new Relationship("offers", "product_id", "products", "product_id");
   static final Relationship OFFERS_TO_SELLERS =
       new Relationship("offers", "seller_id", "sellers", "seller_id");
+  /** The link of two columns, as its column pairs. */
+  static final Relationship LINES_TO_OFFERS =
+      Relationship.of("lines", Map.of("offer_id", "offer_id", "product_id", "product_id"), "offers");
+  /** Every link of the fixture, as frames are given them. */
+  static final List<Relationship> LINKS = List.of(OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS, LINES_TO_OFFERS);
 
   /** Lines reach a seller only through the offer their two columns name. */
   static final String THROUGH_OFFERS = "PREDICT COUNT(lines.*, 0, 30, days) FOR EACH sellers.seller_id";
@@ -339,6 +344,7 @@ class CompositeKeysTest {
 
   // --- in memory -------------------------------------------------------------------------------
 
+  /** The fixture in memory, given its keys, time columns and {@code links}. */
   static Schema frames(List<Relationship> links) {
     try (RootAllocator allocator = new RootAllocator()) {
       Map<String, org.apache.arrow.vector.table.Table> tables = new LinkedHashMap<>();
@@ -371,7 +377,7 @@ class CompositeKeysTest {
           schema = schema.withPrimaryKey(name, KEYS.get(name).toArray(String[]::new));
           if (TIMES.containsKey(name)) schema = schema.withTimeColumn(name, TIMES.get(name));
         }
-        return links == null ? schema : schema.withRelationships(links);
+        return schema.withRelationships(links);
       } catch (Exception e) {
         throw new IllegalStateException(e);
       } finally {
@@ -464,15 +470,15 @@ class CompositeKeysTest {
     return written.toString(StandardCharsets.UTF_8).lines().filter(l -> !l.isBlank()).toList();
   }
 
-  /** The keys kept, the link of two columns kept apart from the relationships and printed. */
+  /** The keys kept, the link of two columns listed as its pairs and printed. */
   static void assertKeptAndLinked(Schema schema) {
     assertEquals(KEY, schema.table("offers").primaryKey());
     assertEquals(List.of("seller_id"), schema.table("sellers").primaryKey());
     assertEquals(List.of("line_id"), schema.table("lines").primaryKey());
     var links = schema.relationships();
-    // Only the declared links of one column: lines.product_id is part of the link of two columns,
-    // so no name guesses a link of its own to products.
-    assertEquals(Set.of(OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS), Set.copyOf(links), links::toString);
+    // Only the declared links: lines.product_id is part of the link of two columns, so no name
+    // guesses a link of its own to products.
+    assertEquals(Set.copyOf(LINKS), Set.copyOf(links), links::toString);
     assertTrue(links.stream().noneMatch(l -> l.toString().contains("__kumo")), links::toString);
     assertTrue(schema.linkReport().toText().lines().anyMatch(COMPOSITE_LINK::equals),
         schema.linkReport()::toText);
@@ -503,25 +509,25 @@ class CompositeKeysTest {
   }
 
   /** Equal to itself rebuilt, and to nothing that lacks the link of two columns. */
-  @SuppressWarnings("unchecked")
   static void assertEqualityHoldsTheLink(Schema schema) {
     Schema rebuilt = schema.withRelationships(schema.relationships());
     assertEquals(schema, rebuilt);
     assertEquals(schema.hashCode(), rebuilt.hashCode());
-    Map<String, Object> held = new LinkedHashMap<>(schema.toHeld());
-    Map<String, Object> inference = new LinkedHashMap<>((Map<String, Object>) held.get("inference"));
-    inference.remove("composite_links");
-    held.put("inference", inference);
-    Schema without = Schema.held(held, schema.source());
+    Schema without = schema.withoutRelationship(LINES_TO_OFFERS);
     assertEquals(schema.tables(), without.tables());
-    assertEquals(schema.relationships(), without.relationships());
+    assertEquals(Set.of(OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS), Set.copyOf(without.relationships()));
     assertNotEquals(schema, without);
   }
 
   // --- DuckDB ----------------------------------------------------------------------------------
 
+  /**
+   * Each prediction of an offer carries both columns of its key, in the key's order.
+   *
+   * <p>Assumptions: the tables are in memory, given every link; the endpoint is a local stand-in.
+   */
   @Test void predictionsForCompleteOfferKeysReturnBothComponents() throws Exception {
-    Schema schema = frames(null);
+    Schema schema = frames(LINKS);
     List<Object> selected = List.of(List.of(4L, 2L), List.of(2L, 3L));
     Request request = PredictiveQuery.parse("PREDICT offers.price FOR EACH offers.(offer_id, product_id)")
         .materialize(schema, MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL)
@@ -612,8 +618,14 @@ class CompositeKeysTest {
 
   // --- in memory -------------------------------------------------------------------------------
 
-  @Test void inMemoryTheLinkOfTwoColumnsIsInferredFromTheNames() throws Exception {
-    Schema schema = frames(null);
+  /**
+   * In memory, the link of two columns given as its pairs is kept, listed and printed, and the
+   * schema's equality holds it; a count of lines per seller across it is refused.
+   *
+   * <p>Assumptions: the tables are given every link, the link of two columns as its pairs.
+   */
+  @Test void inMemoryTheLinkOfTwoColumnsGivenAsPairsIsKept() throws Exception {
+    Schema schema = frames(LINKS);
     assertKeptAndLinked(schema);
     assertThroughOffersIsRefused(schema);
     assertEqualityHoldsTheLink(schema);
@@ -621,7 +633,10 @@ class CompositeKeysTest {
 
   /**
    * {@code lines.offer_id -> offers.offer_id} names one column of a key of two. {@code lines}
-   * holds both, so the best answer is the link of both, said in a warning naming the key.
+   * holds both, so the best answer is the link of both, said in a warning naming the key and
+   * listed as its pairs.
+   *
+   * <p>Assumptions: the links of one column are given beside it.
    */
   @Test void inMemoryALinkToOneColumnOfTheKeyIsReadAsTheWholeKey() throws Exception {
     List<Schema> got = new ArrayList<>();
@@ -629,12 +644,18 @@ class CompositeKeysTest {
         new Relationship("lines", "offer_id", "offers", "offer_id"), OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS))));
     assertTrue(said.stream().anyMatch(l -> l.contains("offers") && l.contains("offer_id") && l.contains("product_id")),
         said::toString);
-    assertEquals(List.of(OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS), got.get(0).relationships());
+    assertEquals(LINKS, got.get(0).relationships());
     assertKeptAndLinked(got.get(0));
     assertThroughOffersIsRefused(got.get(0));
   }
 
+  /**
+   * In memory, {@code FOR EACH offers.offer_id} is one label per distinct offer id, as computed
+   * directly.
+   *
+   * <p>Assumptions: the tables are given every link, the link of two columns as its pairs.
+   */
   @Test void inMemoryPredictsForEachOneColumnOfAKeyOfTwoPerValue() throws Exception {
-    assertPerOfferId(frames(null));
+    assertPerOfferId(frames(LINKS));
   }
 }

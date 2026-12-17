@@ -194,10 +194,13 @@ class GeneratedCasesTest {
             schema = time.getValue() == null ? schema.withoutTimeColumn(time.getKey())
                 : schema.withTimeColumn(time.getKey(), (String) time.getValue());
         }
+        // A link is saved as its four names, or as its table, its column pairs and the target table.
         List<Relationship> links = new ArrayList<>();
         for (List<Object> link : (List<List<Object>>) held.get("links"))
-          links.add(new Relationship((String) link.get(0), (String) link.get(1), (String) link.get(2),
-              (String) link.get(3)));
+          links.add(link.get(1) instanceof Map<?, ?> pairs
+              ? Relationship.of((String) link.get(0), (Map<String, String>) pairs, (String) link.get(2))
+              : new Relationship((String) link.get(0), (String) link.get(1), (String) link.get(2),
+                  (String) link.get(3)));
         schema = schema.withRelationships(links);
         for (List<Object> stype : (List<List<Object>>) held.get("stypes"))
           schema = schema.withStype((String) stype.get(0), (String) stype.get(1), (String) stype.get(2));

@@ -114,6 +114,37 @@ class PartialSourceJourneyTest {
     return result;
   }
 
+  /** The labels of a query at {@link #ANCHOR}, and the run's reports of rows that reach no parent. */
+  record Labelled(Map<Long, Object> labels, List<String> reports) {
+    /** A report up to its counts, as {@link #reports} holds it. */
+    static final java.util.regex.Pattern REPORT = java.util.regex.Pattern.compile(
+        "(\\S+) has (\\d+) missing and (\\d+) unmatched keys for (\\S+?)\\. These rows remain unlinked");
+
+    static Labelled of(Schema schema, String query) throws Exception {
+      List<Map<Long, Object>> got = new ArrayList<>();
+      List<String> reports = new ArrayList<>();
+      for (String line : CompositeKeysTest.warnings(() -> got.add(PartialSourceJourneyTest.labels(schema, query)))) {
+        var found = REPORT.matcher(line);
+        while (found.find()) reports.add(report(found.group(1), found.group(4),
+            Integer.parseInt(found.group(2)), Integer.parseInt(found.group(3))));
+      }
+      Collections.sort(reports);
+      return new Labelled(got.get(0), reports);
+    }
+
+    /** The words reporting {@code source}'s rows that reach no row of {@code target}. */
+    static String report(String source, String target, int missing, int unmatched) {
+      return source + " has " + missing + " missing and " + unmatched + " unmatched keys for " + target;
+    }
+
+    /** Each entity's label as a number. */
+    Map<Long, Double> numbers() {
+      Map<Long, Double> out = new TreeMap<>();
+      labels.forEach((entity, label) -> out.put(entity, ((Number) label).doubleValue()));
+      return out;
+    }
+  }
+
   static void assertCustomerTotals(Schema schema, String entity) throws Exception {
     var actual = labels(schema, SUM + entity);
     assertEquals(12, actual.size());
@@ -144,10 +175,10 @@ class PartialSourceJourneyTest {
   /**
    * Sums over a link to a column declared unique are each product's own sales; first and last resolve
    * ties by the order date. A repeated code stops the run, naming the column; a code no product holds
-   * reaches no product.
+   * reaches no product, and the run reports those sales once, with their count.
    *
    * <p>Assumptions: product i holds code 'P' || i; the duplicate variant gives product 2 the code 'P1',
-   * and the unmatched variant gives customer 0's sales a code no product holds.
+   * and the unmatched variant gives customer 0's 37 sales a code no product holds.
    */
   @ParameterizedTest @ValueSource(booleans = {false, true})
   void alternateKeysValidateAndFirstLastResolveTies(boolean partial) throws Exception {
@@ -172,7 +203,10 @@ class PartialSourceJourneyTest {
       assertTrue(error.getMessage().contains("Products.ProductCode"), error::getMessage);
     }
     try (var fixture = new Fixture(partial, "unmatched")) {
-      assertEquals(42, labels(byCode(fixture.schema), SUM + "Products.ProductKey").size());
+      var unmatched = Labelled.of(byCode(fixture.schema), SUM + "Products.ProductKey");
+      assertEquals(42, unmatched.labels().size());
+      assertEquals(List.of(Labelled.report("Sales.ProductCode", "Products.ProductCode", 0, 37)),
+          unmatched.reports());
     }
   }
 

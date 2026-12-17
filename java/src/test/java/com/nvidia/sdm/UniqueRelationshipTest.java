@@ -4,16 +4,95 @@
 package com.nvidia.sdm;
 
 import static org.junit.jupiter.api.Assertions.*;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.table.Table;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 /** A relationship may point at a column declared unique, as at the key, and at nothing else. */
 class UniqueRelationshipTest {
   static final Relationship LINK = new Relationship("sales", "code", "products", "code");
+  /** Each product's sales in the window, reached by their code. */
+  static final String SUM = "PREDICT SUM(sales.amount, 0, 30, days) FOR EACH products.product_id";
 
   static Request materialize(Schema schema) {
     return PredictiveQuery.parse("PREDICT products.price FOR EACH products.product_id")
         .materialize(schema, MaterializeOptions.builder().indices(List.of(100, 101)).build());
+  }
+
+  /**
+   * 30 products, 100 to 129, product 100 + i holding code i; 180 sales, sale r naming code r % 30
+   * and spending [2, 3, 5, 7, 11, 13][r % 6], 30 a day on Dec 1, Jan 30, Mar 1, Mar 2, Mar 31 and
+   * Apr 1.
+   */
+  static Connection shop() throws Exception {
+    Connection connection = DriverManager.getConnection("jdbc:duckdb:");
+    try (var statement = connection.createStatement()) {
+      statement.execute("CREATE TABLE products AS SELECT (i + 100)::BIGINT AS product_id, i::BIGINT AS code "
+          + "FROM range(30) t(i)");
+      statement.execute("CREATE TABLE sales AS SELECT i::BIGINT AS sale_id, (i % 30)::BIGINT AS code, "
+          + "([2, 3, 5, 7, 11, 13][i % 6 + 1])::DOUBLE AS amount, (['2023-12-01', '2024-01-30', "
+          + "'2024-03-01', '2024-03-02', '2024-03-31', '2024-04-01'][i // 30 + 1])::TIMESTAMP AS at "
+          + "FROM range(180) t(i)");
+    }
+    return connection;
+  }
+
+  /**
+   * Each product's total at {@link PartialSourceJourneyTest#ANCHOR}, Mar 1. The window (Mar 1,
+   * Mar 31] holds sales 90 to 149, so code i has two of them, 90 + i and 120 + i, each spending
+   * [2, 3, 5, 7, 11, 13][i % 6].
+   */
+  static Map<Long, Double> expected() {
+    double[] spent = {2, 3, 5, 7, 11, 13};
+    Map<Long, Double> totals = new TreeMap<>();
+    for (int i = 0; i < 30; i++) totals.put(100L + i, 2 * spent[i % 6]);
+    return totals;
+  }
+
+  /** The shop's schema on {@code route}, its sales linked to products by their code, declared unique. */
+  static Schema described(String route, Connection connection) throws Exception {
+    if (route.equals("duckdb")) {
+      return Schema.fromSource(DuckDbSource.of(connection), FromSourceOptions.builder()
+          .primaryKey("products", "product_id").primaryKey("sales", "sale_id").timeColumn("sales", "at")
+          .uniqueColumns("products", "code").relationships(List.of(LINK)).build());
+    }
+    try (RootAllocator allocator = new RootAllocator()) {
+      Map<String, Table> tables = new LinkedHashMap<>();
+      try {
+        for (String name : List.of("products", "sales")) tables.put(name, Readers.readTable(connection, name, allocator));
+        return Schema.fromData(tables).withPrimaryKey("products", "product_id").withPrimaryKey("sales", "sale_id")
+            .withTimeColumn("sales", "at").withUniqueColumns("products", "code").withRelationships(List.of(LINK));
+      } finally {
+        tables.values().forEach(Table::close);
+      }
+    }
+  }
+
+  /**
+   * A sale with no code, or one naming no product, counts for nobody: every product keeps its label,
+   * and the run reports the sale once, with its count.
+   *
+   * <p>Assumptions: sale 0, dated Dec 1, is outside the window, so {@link #expected} holds.
+   */
+  @ParameterizedTest
+  @CsvSource({"duckdb, NULL, 1, 0", "duckdb, 999, 0, 1", "frames, NULL, 1, 0", "frames, 999, 0, 1"})
+  void anUnlinkedSaleCountsForNobodyAndIsReported(String route, String code, int missing, int unmatched)
+      throws Exception {
+    try (Connection connection = shop(); var statement = connection.createStatement()) {
+      statement.execute("UPDATE sales SET code = " + code + " WHERE sale_id = 0");
+      var labelled = PartialSourceJourneyTest.Labelled.of(described(route, connection), SUM);
+      assertEquals(expected(), labelled.numbers());
+      assertEquals(List.of(PartialSourceJourneyTest.Labelled.report("sales.code", "products.code", missing, unmatched)),
+          labelled.reports());
+    }
   }
 
   /**
