@@ -18,7 +18,9 @@ A `Question` is a target (an aggregation, a class, a static column, a
 ranking, a past window), the column it reads (its data type, its semantic
 type, whether it holds nulls), a window and a filter. An aggregation
 writes the route its topology implies, joined by `->`, unless one foreign
-key of the aggregated table into the entity's key needs no path.
+key of the aggregated table into the entity's key needs no path. A column
+of another table is written after its path where no one link reaches its
+table.
 
 `covering` picks rows of every setting, schema, question and source
 alike, so that every pair of two settings' values appears together at
@@ -288,9 +290,17 @@ class Question:
     def end(self) -> int:
         return 0 if self.target == 'past' else self.window[1]
 
-    def condition(self, promo: str = '1') -> str | None:
+    def condition(
+        self, promo: str = '1', read: tuple[str, ...] = ()
+    ) -> str | None:
         """The aggregation's filter; `promo` a promotion's key as the
-        query writes it."""
+        query writes it, `read` the path written before its column."""
+        column = {
+            'linked-deep': 'd0s.city',
+            'linked-role': 'p1.city',
+        }.get(self.filter)
+        if column is not None:
+            return f"{' -> '.join((*read, column))} = 'Paris'"
         return {
             'none': None,
             'entity': None,
@@ -302,8 +312,6 @@ class Question:
             'key': 'facts.fid > 20',
             'linked-text': "d0.city = 'Paris'",
             'linked-number': 'd0.rank > 3',
-            'linked-deep': "d0s.city = 'Paris'",
-            'linked-role': "p1.city = 'Paris'",
             'linked-down': f'facts_promos.promos_id = {promo}',
         }[self.filter]
 
@@ -313,13 +321,15 @@ class Question:
         entity_table: str,
         promo: str = '1',
         path: tuple[str, ...] = (),
+        read: tuple[str, ...] = (),
     ) -> str:
         """The query; `path` the route written from the entity to `facts`
-        in each aggregation of it, empty where none is written."""
+        in each aggregation of it, `read` the path written before a column
+        of another table it reads; each empty where none is written."""
         if self.target == 'static':
             target = f'{entity_table}.value'
         elif self.target == 'linked-static':
-            target = 'd0.city'
+            target = ' -> '.join((*read, 'd0.city'))
         elif self.target == 'parent-static':
             target = 'countries.city'
         else:
@@ -333,7 +343,7 @@ class Question:
             items = path
             if self.target == 'rank-linked' and path:
                 items = (*path, 'facts.d0_id', 'd0.d0_id')
-            condition = self.condition(promo)
+            condition = self.condition(promo, read)
             inner = ' -> '.join((*items, column))
             inner += f' WHERE {condition}' if condition else ''
             target = f'{aggregation}({inner}, {self.start}, {self.end}, days)'
@@ -572,6 +582,11 @@ class Grown:
     #: `several-columns` (a link of several columns in a route of two or
     #: more), where the route needs what the query cannot write yet.
     waits: str | None = None
+    #: The path written before a column of another table the question
+    #: reads (the static target, or the aggregation's filter), as hops
+    #: `(start, end)` from the table it is read on: where no one link of
+    #: that table reaches the column's table. None where none is written.
+    read: tuple[tuple[str, str], ...] | None = None
 
 
 def written(route: tuple[tuple[str, str], ...]) -> tuple[str, ...]:
@@ -978,6 +993,19 @@ def grow(topology: Topology, question: Question, seed: int) -> Grown:
         if question.target == 'rank-linked'
         else None
     )
+    # `d0s` is two links up from `facts`, `facts` has two links to `p1`, and
+    # `d0` is two links up from `returns`: each column needs a written path.
+    read = None
+    if question.filter == 'linked-deep':
+        read = (('facts.d0_id', 'd0.d0_id'), ('d0.d0s_id', 'd0s.d0s_id'))
+    elif question.filter == 'linked-role':
+        read = ((f'facts.{first}_id', f'{first}.{first}_id'),)
+    elif (
+        question.target == 'linked-static'
+        and t.reach == 'down'
+        and t.entity == 'key'
+    ):
+        read = (('returns.fid', 'facts.fid'), ('facts.d0_id', 'd0.d0_id'))
     return Grown(
         t,
         tables,
@@ -991,6 +1019,7 @@ def grow(topology: Topology, question: Question, seed: int) -> Grown:
         candidates and [_plain(c) for c in candidates],
         route,
         waits,
+        read,
     )
 
 
@@ -1012,8 +1041,14 @@ class Case:
         path = (
             () if grown.route is None or grown.waits else written(grown.route)
         )
+        # A column's path writes the start of its first hop.
+        read = (
+            ()
+            if grown.read is None
+            else (grown.read[0][0], *written(grown.read))
+        )
         return self.question.query(
-            grown.entity, grown.entity_table, self.promo, path
+            grown.entity, grown.entity_table, self.promo, path, read
         )
 
     @property

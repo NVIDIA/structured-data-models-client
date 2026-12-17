@@ -11,7 +11,9 @@ only the orders that reach an address through ship-to. Both links stay in the
 graph the model sees. A self-link reads the same way: a path through
 `employees.manager_id` counts the events of each employee's reports.
 
-With no path written, two links into the entity's key are refused.
+With no path written, two links into the entity's key are refused. So is a
+static target on a table two links reach, which a path written before its
+column reads along one of them.
 
 Each label is checked against a direct computation in pandas, at every anchor
 the context holds. The same fixture as `AmbiguousLinksTest.java`.
@@ -487,12 +489,14 @@ def test_a_table_further_away_is_counted_through_the_written_link():
     assert labels.label.tolist() == expected(labels, 'address', rows, time='at')
 
 
-def test_a_static_target_reached_by_two_links_is_refused():
+def test_a_static_target_reached_by_two_links_requires_and_uses_the_choice():
     """A column of `users` read for each order, across two links from
-    orders to users, is refused: a static target has no path to write.
+    orders to users, is refused with no path written; each written path
+    reads the age of the user its link names.
 
     Assumptions:
     - `orders.buyer` and `orders.seller` both point at `users.user_id`.
+    - Order 1 is asked about; orders 2 and 3 are the context.
     """
     users = pd.DataFrame({'user_id': [1, 2, 3], 'age': [5.0, 6.0, 7.0]})
     orders = pd.DataFrame(
@@ -512,3 +516,20 @@ def test_a_static_target_reached_by_two_links_is_refused():
     with pytest.raises(StructuredDataError) as caught:
         PredictiveQuery(query, schema).labels(10)
     assert caught.value.details['reason'] == 'PQL_JOIN_AMBIGUOUS_FOREIGN_KEY'
+    assert 'buyer' in str(caught.value) and 'seller' in str(caught.value)
+    for column, expected_ages in [
+        ('buyer', {2: 6.0, 3: 7.0}),
+        ('seller', {2: 7.0, 3: 5.0}),
+    ]:
+        written = query.replace(
+            'users.age', f'orders.{column} -> users.user_id -> users.age'
+        )
+        request = PredictiveQuery(written, schema).materialize(
+            indices=[1], model=KumoRelational()
+        )
+        table = request.payloads[0]['context']['instance_table']
+        rows = pd.DataFrame(table['rows'], columns=table['columns'])
+        assert (
+            rows.set_index('__kumo_entity_ref_0').TARGET.to_dict()
+            == expected_ages
+        )

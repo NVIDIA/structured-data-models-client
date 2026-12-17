@@ -79,7 +79,7 @@
   ]
  ],
  "name": "d1_down_composite_text_entity-key_time-yyyymmdd_star1_orphan-linked-static-float-numerical-whole-10..40-where-bool-custom-s0",
- "query": "PREDICT d0.city FOR EACH returns.returns_id",
+ "query": "PREDICT returns.fid -> facts.fid -> facts.d0_id -> d0.d0_id -> d0.city FOR EACH returns.returns_id",
  "settings": {
   "depth": "1",
   "diamond": "False",

@@ -142,14 +142,10 @@ REGISTER: list[Refusal] = [
     Refusal(
         reason='linked-target',
         sentence='unresolved',
-        why='A static target is a column of the entity table; a column of '
-        'another table is reached through a join no model answers.',
+        why='A static target is one value for each entity; a column of a '
+        'table many of whose rows one entity reaches has none.',
         remedy='Aggregate the other table inside a window, or filter on it.',
-        says=(),
-        one_of=(
-            'we have found multiple',
-            'by no route of foreign keys within',
-        ),
+        says=('we have found multiple',),
         approved='2026-12-02',
     ),
     Refusal(
@@ -167,11 +163,12 @@ REGISTER: list[Refusal] = [
         reason='missing-foreign-key',
         sentence='unresolved',
         why='With no path written, an aggregation follows the one foreign '
-        "key of its table that points at the entity's key, and there is "
-        "none. No path can be written that leaves the entity's table by a "
-        'column other than its key.',
-        remedy='Write the path the aggregation follows, or ask for the '
-        'entities of a table the path starts from by its key.',
+        "key of its table that points at the entity's key, and a column of "
+        'another table the one link up to its key; there is none. No path '
+        "can be written that leaves the entity's table by a column other "
+        'than its key, or from the values of a column.',
+        remedy='Write the path the aggregation or the column follows, or '
+        'ask for the entities of a table the path starts from by its key.',
         says=('No foreign key of table',),
         approved='2026-12-16',
     ),
@@ -180,10 +177,19 @@ REGISTER: list[Refusal] = [
         sentence='unresolved',
         why='Two foreign keys join the same two tables, and the query does '
         'not say which one it follows.',
-        remedy='Write the path the aggregation follows. A column of another '
-        'table read across two links has none.',
-        says=(),
-        one_of=('foreign keys to', 'Multiple relationships join'),
+        remedy='Write the path the aggregation or the column follows.',
+        says=('so the query must write the one it follows',),
+        approved='2026-12-16',
+    ),
+    Refusal(
+        reason='many-rows',
+        sentence='unresolved',
+        why="A column in an aggregation's filter is one value for each row "
+        'aggregated; a column of a table many of whose rows one such row '
+        'reaches has none.',
+        remedy='Filter on a column one row holds, or aggregate the other '
+        'table instead.',
+        says=('holds many rows for one row of table',),
         approved='2026-12-16',
     ),
 ]

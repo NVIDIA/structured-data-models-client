@@ -62,38 +62,54 @@ def test_parallel_links_require_a_choice(source, tmp_path):
 
 @pytest.mark.parametrize('source', SOURCES)
 @pytest.mark.parametrize('column', ['OrderDateKey', 'ShipDateKey'])
-def test_a_written_link_controls_labels_but_keeps_both_graph_links(
+def test_a_written_link_controls_labels_and_filters_but_keeps_both_graph_links(
     source, column, tmp_path
 ):
-    """The written link decides the labels; the model input keeps both
-    links. A filter on `Dates`, reached by two links, is refused.
+    """The written link decides the labels, and a filter on `Dates` written
+    along it keeps the weekend's; the model input keeps both links. The
+    filter with no path, `Dates` reached by two links, is refused.
 
     Assumptions:
-    - Both links point at `Dates.DateKey`; the query writes one.
+    - Both links point at `Dates.DateKey`; the query writes one, and the
+      filter the same one.
     """
     data, options = dated_sales()
     written = QUERY.replace('Sales.Amount', f'Sales.{column} -> Sales.Amount')
+    weekend = f'Sales.{column} -> Dates.DateKey -> Dates.Weekend = 1'
     with described(source, data, options, tmp_path) as schema:
-        labels = PredictiveQuery(written, schema).labels(
-            100, anchor_time=ANCHOR
-        )
-        sales = data['Sales']
-        sales = sales[
-            (sales.PurchasedAt > ANCHOR)
-            & (sales.PurchasedAt <= ANCHOR + pd.Timedelta(days=30))
-        ]
-        expected = (
-            sales.groupby(column).Amount.sum().reindex(range(24), fill_value=0)
-        )
-        actual = {
-            entity: label for entity, _, label in labels.itertuples(index=False)
-        }
-        assert actual == expected.to_dict()
-        filtered = written.replace(
+        for filtered in (False, True):
+            text = (
+                written.replace(
+                    'Sales.Amount,', f'Sales.Amount WHERE {weekend},'
+                )
+                if filtered
+                else written
+            )
+            labels = PredictiveQuery(text, schema).labels(
+                100, anchor_time=ANCHOR
+            )
+            sales = data['Sales']
+            sales = sales[
+                (sales.PurchasedAt > ANCHOR)
+                & (sales.PurchasedAt <= ANCHOR + pd.Timedelta(days=30))
+            ]
+            expected = (
+                sales.groupby(column)
+                .Amount.sum()
+                .reindex(range(24), fill_value=0)
+            )
+            if filtered:
+                expected *= data['Dates'].Weekend.to_numpy()
+            actual = {
+                entity: label
+                for entity, _, label in labels.itertuples(index=False)
+            }
+            assert actual == expected.to_dict()
+        bare = written.replace(
             'Sales.Amount,', 'Sales.Amount WHERE Dates.Weekend = 1,'
         )
         with pytest.raises(StructuredDataError) as caught:
-            PredictiveQuery(filtered, schema).labels(100, anchor_time=ANCHOR)
+            PredictiveQuery(bare, schema).labels(100, anchor_time=ANCHOR)
         assert caught.value.details['reason'] == (
             'PQL_JOIN_AMBIGUOUS_FOREIGN_KEY'
         )
@@ -185,6 +201,12 @@ def test_a_written_path_names_every_parallel_step(tmp_path):
 
 @pytest.mark.parametrize('source', ['frames', 'partial'])
 def test_named_self_link_filters_the_reporting_employees(source, tmp_path):
+    """Each manager whose reports above employee 3 have an event by the
+    anchor is labelled with the events of all their reports in the window.
+
+    Assumptions:
+    - `employees.manager_id` points at `employees.employee_id`.
+    """
     from test_ambiguous_links import ANCHOR as anchor
     from test_ambiguous_links import SELF_LINKS, employees, events
 
@@ -197,7 +219,8 @@ def test_named_self_link_filters_the_reporting_employees(source, tmp_path):
     with described(source, data, options, tmp_path) as schema:
         labels = PredictiveQuery(
             'PREDICT COUNT(events.*, 0, 30, days) FOR EACH employees.manager_id '
-            'WHERE events.employee_id > 3',
+            'WHERE COUNT(events.* WHERE events.employee_id > 3, -INF, 0, days) '
+            '> 0',
             schema,
         ).labels(100, anchor_time=anchor)
     rows = data['events'].merge(data['employees'], on='employee_id')

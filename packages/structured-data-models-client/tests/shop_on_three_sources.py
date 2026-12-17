@@ -116,6 +116,24 @@ class Asked:
         )
 
 
+def refused_with(query: str) -> str:
+    """The code the labels of `query` over the shop on frames are refused
+    with."""
+    schema = Schema.from_data(
+        tables(),
+        primary_keys=KEYS,
+        time_columns={'orders': 'at'},
+        relationships=LINKS,
+    )
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            PredictiveQuery(query, schema).labels(10, anchor_time=ANCHOR)
+    except StructuredDataError as error:
+        return str(error.details['reason'])
+    raise AssertionError(f'{query} was answered')
+
+
 def asked(
     query: str,
     source: str,

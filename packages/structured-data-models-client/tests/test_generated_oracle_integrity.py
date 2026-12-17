@@ -178,6 +178,54 @@ def test_a_column_read_across_one_of_two_links_has_no_answer():
     assert error.value.reason == 'ambiguous-foreign-key'
 
 
+def test_a_column_read_across_one_of_two_links_follows_its_written_path():
+    """A filter on `p1` written after `facts.p1_id` reads the city that
+    link reaches: both facts of entity 1 are in Paris.
+
+    Assumptions:
+    - Both facts name `p1` row 1 (Paris) by `p1_id` and row 2 (Lyon) by
+      `ship_p1_id`, inside the window.
+    """
+    case = fixture('single')
+    tables = case.grown.tables
+    tables['p1']['city'] = ['Paris', 'Lyon']
+    tables['facts']['ship_p1_id'] = [2, 2]
+    case.grown.links.append(Relationship('facts', 'ship_p1_id', 'p1', 'p1_id'))
+    case.grown.route = (('p1.p1_id', 'facts.p1_id'),)
+    case.grown.read = (('facts.p1_id', 'p1.p1_id'),)
+    case.question = replace(case.question, filter='linked-role')
+    found = oracle.answer(case, context_anchor=ANCHOR)
+    assert oracle.label(case, found, 1, ANCHOR) == 20.0
+
+
+@pytest.mark.parametrize(
+    'linked,reason',
+    [(True, 'linked-target'), (False, 'missing-foreign-key')],
+)
+def test_a_column_read_for_each_value_has_no_answer(linked, reason):
+    """A column of `d0` read for each kind of fact has no answer, though
+    each fact links up to `d0`: a kind holds many facts. Refused as many
+    rows where facts link to `d0`, else as no foreign key.
+
+    Assumptions:
+    - The table of the kinds leads only down to the facts holding them.
+    """
+    case = fixture('single')
+    tables = case.grown.tables
+    tables['facts']['kind'] = ['a', 'a']
+    tables['d0'] = pd.DataFrame({'d0_id': [1], 'city': ['Rome']})
+    case.grown.keys['d0'] = 'd0_id'
+    if linked:
+        tables['facts']['d0_id'] = [1, 1]
+        case.grown.links.append(Relationship('facts', 'd0_id', 'd0', 'd0_id'))
+    case.grown.entity = 'facts.kind'
+    case.grown.topology = replace(case.grown.topology, entity='value')
+    case.question = replace(case.question, target='linked-static')
+    with pytest.raises(oracle.NoAnswer) as error:
+        oracle.answer(case, context_anchor=ANCHOR)
+    assert error.value.reason == reason
+
+
 def test_single_hop_preserves_permissive_unlinked_rows():
     case = fixture('single')
     case.grown.tables['facts'].loc[0, 'p1_id'] = 99

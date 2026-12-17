@@ -110,7 +110,7 @@
   ]
  ],
  "name": "d1_up_plain_int_entity-key_time-timestamp_star1-snow-sum-float-numerical-nulls-0..30-where-linked-deep-frames-s0",
- "query": "PREDICT SUM(facts.value WHERE d0s.city = 'Paris', 0, 30, days) FOR EACH p1.p1_id",
+ "query": "PREDICT SUM(facts.value WHERE facts.d0_id -> d0.d0_id -> d0.d0s_id -> d0s.d0s_id -> d0s.city = 'Paris', 0, 30, days) FOR EACH p1.p1_id",
  "settings": {
   "depth": "1",
   "diamond": "False",

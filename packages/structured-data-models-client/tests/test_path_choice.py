@@ -3,9 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Two tables joined by more than one link: the query writes the path it
-follows. A filter on a column read across two links has no path to write,
-and is refused. Every label is checked against pandas, on every kind of
-source.
+follows, before the aggregated rows or before a filter's column; with none
+written, it is refused. Every label is checked against pandas, on every
+kind of source.
 """
 
 from __future__ import annotations
@@ -174,9 +174,33 @@ def test_keys_that_name_nothing_do_not_count(source, tmp_path):
 
 
 @pytest.mark.parametrize('source', SOURCES)
+def test_a_filter_follows_the_explicit_path(source, tmp_path):
+    """A filter on `dates` written along `orders.ship_date_id` counts each
+    customer's orders shipped on a weekend.
+
+    Assumptions:
+    - Two links join orders to dates; the filter writes one of them.
+    """
+    labels, _ = date_labels(
+        source,
+        tmp_path,
+        'PREDICT COUNT(orders.* WHERE orders.ship_date_id -> dates.date_id '
+        '-> dates.weekend = 1, 0, 30, days) FOR EACH customers.customer_id',
+    )
+    tables = dated_orders()
+    orders = in_window(tables['orders'], 'ts')
+    weekend = set(
+        tables['dates'].loc[tables['dates']['weekend'] == 1, 'date_id']
+    )
+    hits = orders[orders['ship_date_id'].isin(weekend)]
+    expected = {c: float((hits['customer_id'] == c).sum()) for c in range(25)}
+    assert_labels(labels, expected)
+
+
+@pytest.mark.parametrize('source', SOURCES)
 def test_a_filter_across_two_links_is_refused(source, tmp_path):
-    """A filter on `dates`, which orders reach by two links, is refused:
-    no path can be written for a filter column.
+    """A filter on `dates`, which orders reach by two links, is refused
+    with no path written.
 
     Assumptions:
     - The target reaches customers by one link; only the filter is open.

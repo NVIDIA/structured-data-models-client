@@ -6,10 +6,11 @@
 (`docs/development/designs/one-row-links.md`).
 
 A one-to-one table, whose key is also its link to its parent, gives each
-parent at most one row, so a filter on its column reads one value, inside
-an aggregation's filter too. A link to a column that is not its table's
-key may reach several rows: a filter on it holds where some row reached
-meets it. Every label is checked against pandas, on every kind of source.
+parent at most one row, so a filter on its column reads one value: on the
+parent's row by that link, and inside an aggregation's filter along the
+path written to it. A link to a column that is not its table's key may
+reach several rows, so a filter on that table's column there is refused.
+Every label is checked against pandas, on every kind of source.
 """
 
 from __future__ import annotations
@@ -152,6 +153,12 @@ def expected(tables: dict[str, pd.DataFrame], kept: pd.Series) -> dict:
 def test_a_one_to_one_column_filters_an_aggregation(
     source: str, tmp_path: Path
 ) -> None:
+    """A sale is summed where its customer's details row is gold, read
+    along the path written through the customer.
+
+    Assumptions:
+    - Customers 22 to 29 have no details row.
+    """
     tables = shop()
     gold = set(
         tables['customer_details'].loc[
@@ -164,29 +171,37 @@ def test_a_one_to_one_column_filters_an_aggregation(
         KEYS,
         LINKS,
         TIMES,
-        QUERY.format(filter="customer_details.tier = 'gold'"),
+        QUERY.format(
+            filter='sales.customer_id -> customers.customer_id -> '
+            "customer_details.customer_id -> customer_details.tier = 'gold'"
+        ),
         tmp_path,
     )
     assert labels == expected(tables, tables['sales']['customer_id'].isin(gold))
 
 
 @pytest.mark.parametrize('source', SOURCES)
-def test_a_link_to_a_non_key_column_filters_by_some_row_reached(
+def test_a_link_to_a_non_key_column_is_refused_in_a_filter(
     source: str, tmp_path: Path
 ) -> None:
+    """A filter on a column of `products`, which a sale reaches by a
+    product code two products share, is refused.
+
+    Assumptions:
+    - `sales.product_code` points at `products.product_code`, not the key.
+    """
     tables = shop()
-    products = tables['products']
-    red = set(products.loc[products['color'] == 'red', 'product_code'])
-    labels, _ = labelled(
-        source,
-        tables,
-        KEYS,
-        LINKS,
-        TIMES,
-        QUERY.format(filter="products.color = 'red'"),
-        tmp_path,
-    )
-    assert labels == expected(tables, tables['sales']['product_code'].isin(red))
+    with pytest.raises(StructuredDataError) as raised:
+        labelled(
+            source,
+            tables,
+            KEYS,
+            LINKS,
+            TIMES,
+            QUERY.format(filter="products.color = 'red'"),
+            tmp_path,
+        )
+    assert raised.value.details['reason'] == 'PQL_JOIN_MISSING_FOREIGN_KEY'
 
 
 @pytest.mark.parametrize('source', SOURCES)
@@ -249,43 +264,3 @@ def test_a_one_to_one_column_is_a_static_target(
     assert got == dict(
         zip(details['customer_id'], details['tier'], strict=True)
     )
-
-
-@pytest.mark.parametrize('source', ['frames', 'partner'])
-def test_comparisons_side_by_side_in_an_and_meet_one_row(
-    source: str, tmp_path: Path
-) -> None:
-    """Code 'p0' names a red and a blue product, but no product is both."""
-    tables = shop()
-    labels, _ = labelled(
-        source,
-        tables,
-        KEYS,
-        LINKS,
-        TIMES,
-        QUERY.format(
-            filter="products.color = 'red' AND products.color = 'blue'"
-        ),
-        tmp_path,
-    )
-    assert labels == expected(
-        tables, pd.Series(False, index=tables['sales'].index)
-    )
-
-
-def test_a_table_compared_twice_under_not_is_refused(tmp_path: Path) -> None:
-    tables = shop()
-    with pytest.raises(StructuredDataError) as raised:
-        labelled(
-            'frames',
-            tables,
-            KEYS,
-            LINKS,
-            TIMES,
-            QUERY.format(
-                filter="products.color = 'red' AND NOT products.color = 'blue'"
-            ),
-            tmp_path,
-        )
-    assert raised.value.code == 'INVALID_REQUEST'
-    assert 'compares rows of table' in str(raised.value)

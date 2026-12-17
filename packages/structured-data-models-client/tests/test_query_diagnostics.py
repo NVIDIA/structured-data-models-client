@@ -4,8 +4,6 @@
 
 """Warnings explain the executed condition and errors offer usable corrections."""
 
-import warnings
-
 import pytest
 from customer_journeys import ANCHOR, described, frame, materialized, purchases
 
@@ -14,46 +12,35 @@ from sdm_client.errors import StructuredDataError
 
 
 @pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
-def test_negated_filter_notice_matches_labels_and_context(source, tmp_path):
+def test_a_negated_count_filter_matches_labels_and_context(source, tmp_path):
+    """A negated count of web sales keeps the same customers in the labels
+    and in the context, and its double negation only the web customer.
+
+    Assumptions:
+    - Customer 0's sales are all on the web; every other's in store.
+    """
     data = purchases()
     data['Sales']['Channel'] = [
         'web' if customer == 0 else 'store'
         for customer in data['Sales'].CustomerKey.fillna(-1)
     ]
+    web = "COUNT(Sales.* WHERE Sales.Channel = 'web', -INF, 0, days) > 0"
     with described(source, data, tmp_path) as schema:
-        for condition, ids, counted in [
-            ("NOT (Sales.Channel = 'web')", set(range(1, 24)), 'NOT (COUNT('),
-            ("NOT (NOT (Sales.Channel = 'web'))", {0}, 'COUNT('),
+        for condition, ids in [
+            (f'NOT ({web})', set(range(1, 24))),
+            (f'NOT (NOT ({web}))', {0}),
         ]:
             text = (
                 'PREDICT SUM(Sales.Amount, 0, 30, days) '
                 f'FOR EACH Customers.CustomerKey WHERE {condition}'
             )
-            with warnings.catch_warnings(record=True) as said:
-                warnings.simplefilter('always')
-                labels = PredictiveQuery(text, schema).labels(
-                    100, anchor_time=ANCHOR
-                )
-            notices = [
-                str(w.message)
-                for w in said
-                if 'can hold many rows' in str(w.message)
-            ]
-            assert len(notices) == 1
-            assert counted in notices[0]
-            if len(ids) > 1:
-                assert "NOT (Sales.Channel = 'web')" in notices[0]
+            labels = PredictiveQuery(text, schema).labels(
+                100, anchor_time=ANCHOR
+            )
             assert labels.set_index('ENTITY').TARGET.to_dict() == {
                 customer: (customer + 1) * 13.0 for customer in ids
             }
-            with warnings.catch_warnings(record=True) as said:
-                warnings.simplefilter('always')
-                request = materialized(text, schema, [23])
-            assert [
-                str(w.message)
-                for w in said
-                if 'can hold many rows' in str(w.message)
-            ] == notices
+            request = materialized(text, schema, [23])
             actual = set()
             for payload in request.payloads:
                 actual.update(

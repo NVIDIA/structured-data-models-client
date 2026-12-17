@@ -184,19 +184,18 @@ def test_a_route_across_a_derived_time_asks_what_its_own_asks(
 def test_a_filter_on_rows_timed_yyyymmdd_is_some_such_row(
     source: str, tmp_path: Path
 ) -> None:
-    # The entity filter on a column many orders hold (owner decision D5)
-    # is a count of such orders up to the anchor, read on their time
-    # however it is written.
+    """An entity filter counting the orders of an item up to the anchor
+    keeps the same examples with orders timed by `YYYYMMDD` integers.
+
+    Assumptions:
+    - Every order's `date_id` names the date of its own `at`.
+    """
     query = (
         'PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id '
-        "WHERE orders.item = 'x'"
+        "WHERE COUNT(orders.* WHERE orders.item = 'x', -INF, 0, days) > 0"
     )
     own = asked(query, source, tmp_path)
     got = asked(query, source, tmp_path, times={'orders': 'date_id'})
 
     assert examples(got) == examples(own)
     assert len(examples(own))
-    assert any(
-        'filter_read_as_count' in s or "orders.item = 'x'" in s
-        for s in got.said
-    ), got.said

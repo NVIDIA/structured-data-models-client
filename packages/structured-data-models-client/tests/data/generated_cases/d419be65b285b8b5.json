@@ -5,9 +5,9 @@
  "expected": {
   "code": "INVALID_REQUEST",
   "one_of": [],
-  "refusal": "missing-foreign-key",
+  "refusal": "event-column",
   "says": [
-   "No foreign key of table"
+   "Move this condition inside an aggregation"
   ]
  },
  "indices": [

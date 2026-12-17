@@ -2,7 +2,8 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Scalar related values require unique keys; plural filters retain all matches."""
+"""Scalar related values require unique keys; a filter on a value many
+related rows hold is refused."""
 
 from dataclasses import replace
 
@@ -23,7 +24,12 @@ from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
 from sdm_client.errors import StructuredDataError
 from sdm_client.provider import Fallback, Scan
 
-TARGET = 'PREDICT Regions.RegionName FOR EACH Customers.CustomerKey'
+#: A region two links up from its customer, read along the path written.
+TARGET = (
+    'PREDICT Customers.ReferenceKey -> References.ReferenceKey -> '
+    'References.RegionKey -> Regions.RegionKey -> Regions.RegionName '
+    'FOR EACH Customers.CustomerKey'
+)
 FILTER = (
     "PREDICT SUM(Sales.Amount WHERE Products.Color = 'red', 0, 30, days) "
     'FOR EACH Customers.CustomerKey'
@@ -80,9 +86,15 @@ def world(composite=False):
 
 
 @pytest.mark.parametrize('source', SOURCES)
-@pytest.mark.parametrize('composite', [False, True])
-def test_related_labels_filters_and_hidden_answers(source, composite, tmp_path):
-    data, options = world(composite)
+def test_related_labels_filters_and_hidden_answers(source, tmp_path):
+    """A region read along its written path labels each customer whose
+    links reach one; a product's color filters the sums; the model input
+    holds regions without their names.
+
+    Assumptions:
+    - Customers 19 to 23 miss a link or reach a region with no name.
+    """
+    data, options = world()
     with described(source, data, options, tmp_path) as schema:
         labels = PredictiveQuery(TARGET, schema).labels(100)
         assert dict(zip(labels.ENTITY, labels.TARGET, strict=True)) == {
@@ -124,20 +136,32 @@ def test_related_labels_filters_and_hidden_answers(source, composite, tmp_path):
                 assert 'TARGET' not in instance or instance.TARGET.isna().all()
 
 
+def test_a_region_keyed_by_two_columns_is_refused_as_a_target():
+    """A region whose key has two columns cannot be read as a target: with
+    no path there is none to write, and the written one names no link.
+
+    Assumptions:
+    - Regions are keyed by `Tenant` and `RegionKey`; References point at
+      them by both.
+    """
+    data, options = world(composite=True)
+    schema = Schema.from_data(data, **options)
+    bare = 'PREDICT Regions.RegionName FOR EACH Customers.CustomerKey'
+    for query, reason in [
+        (bare, 'PQL_JOIN_MISSING_FOREIGN_KEY'),
+        (TARGET, 'PQL_JOIN_PATH_NOT_A_LINK'),
+    ]:
+        with pytest.raises(StructuredDataError) as error:
+            PredictiveQuery(query, schema).labels(100)
+        assert error.value.details['reason'] == reason, query
+
+
 @pytest.mark.parametrize('source', SOURCES)
-@pytest.mark.parametrize(
-    'parent,composite',
-    [
-        ('Products', False),
-        ('References', False),
-        ('Regions', False),
-        ('Regions', True),
-    ],
-)
+@pytest.mark.parametrize('parent', ['Products', 'References', 'Regions'])
 def test_scalar_lookup_rejects_rare_duplicate_parent_keys(
-    source, parent, composite, tmp_path
+    source, parent, tmp_path
 ):
-    data, options = world(composite)
+    data, options = world()
     if parent == 'Products':
         data[parent] = pd.concat(
             [
@@ -271,7 +295,13 @@ def test_lookup_validation_respects_frame_memory(monkeypatch):
 
 
 @pytest.mark.parametrize('source', SOURCES)
-def test_plural_filter_keeps_exists_semantics(source, tmp_path):
+def test_a_plural_filter_is_refused(source, tmp_path):
+    """A filter on the color of a product's tags, many for one sale, is
+    refused.
+
+    Assumptions:
+    - Each product has two tags.
+    """
     data, options = world()
     data['Tags'] = pd.DataFrame(
         {
@@ -285,9 +315,8 @@ def test_plural_filter_keeps_exists_semantics(source, tmp_path):
         Relationship('Tags', 'ProductKey', 'Products', 'ProductKey')
     )
     with described(source, data, options, tmp_path) as schema:
-        labels = PredictiveQuery(
-            FILTER.replace('Products.Color', 'Tags.Color'), schema
-        ).labels(100, anchor_time=ANCHOR)
-    assert dict(zip(labels.ENTITY, labels.TARGET, strict=True)) == {
-        i: 13.0 * (i + 1) if i % 3 != 1 else 0.0 for i in range(24)
-    }
+        with pytest.raises(StructuredDataError) as error:
+            PredictiveQuery(
+                FILTER.replace('Products.Color', 'Tags.Color'), schema
+            ).labels(100, anchor_time=ANCHOR)
+    assert error.value.details['reason'] == 'PQL_JOIN_MISSING_FOREIGN_KEY'

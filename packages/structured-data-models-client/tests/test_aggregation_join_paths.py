@@ -418,7 +418,8 @@ def test_a_one_to_one_link_follows_the_declared_direction():
 
 def test_a_column_two_hops_up_is_read_along_the_route():
     """Reading a column is not aggregating rows: a column of a table two
-    links up is read on each entity's row along them, one value each."""
+    links up is read on each entity's row along the path written, one
+    value each."""
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         schema = Schema.from_data(
@@ -428,7 +429,9 @@ def test_a_column_two_hops_up_is_read_along_the_route():
             time_columns={'B': 'b_when', 'C': 'c_when'},
         )
         request = PredictiveQuery(
-            'PREDICT A.a_val FOR EACH C.c_id', schema
+            'PREDICT C.b_id -> B.b_id -> B.a_id -> A.a_id -> A.a_val '
+            'FOR EACH C.c_id',
+            schema,
         ).materialize(indices=[1, 2], model=KumoRelational())
     table = request.payloads[0]['context']['instance_table']
     rows = pd.DataFrame(table['rows'], columns=table['columns'])

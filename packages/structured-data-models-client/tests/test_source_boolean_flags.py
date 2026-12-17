@@ -83,3 +83,54 @@ def test_integer_and_explicit_boolean_flags(source, boolean, tmp_path):
             assert selected.set_index('ENTITY').TARGET.to_dict() == {
                 i: i for i in wanted
             }
+
+
+@pytest.mark.parametrize(
+    'source', ['custom', 'partner', 'sqlite', 'duckdb', 'postgres']
+)
+@pytest.mark.parametrize('declared', [False, True])
+def test_boolean_filter_through_date_relationship(source, declared, tmp_path):
+    """A boolean flag of the date an order ships on, read along the path
+    written, keeps orders whose flag is nonzero; a null keeps none.
+
+    Assumptions:
+    - Two links join orders to dates; the filter writes the ship date's.
+    - `declared` holds the flags as booleans, else as integers read as
+      booleans.
+    """
+    from test_path_choice import ANCHOR, DATE_KEYS, DATE_LINKS, dated_orders
+
+    tables = dated_orders()
+    flags = pd.array([2, -1, None, 0, 1] * 40, dtype='Int64')
+    tables['dates']['weekend'] = flags.astype('boolean') if declared else flags
+    dates = tables['dates'].set_index('date_id').weekend
+    orders = tables['orders']
+    kept = orders[
+        (orders.ts > ANCHOR) & (orders.ts <= ANCHOR + pd.Timedelta(days=30))
+    ]
+    holds = kept.ship_date_id.map(dates).map(
+        lambda v: False if pd.isna(v) else bool(v)
+    )
+    expected = (
+        kept[holds]
+        .groupby('customer_id')
+        .size()
+        .reindex(range(25), fill_value=0)
+        .to_dict()
+    )
+    with opened(source, tables, tmp_path) as backend:
+        schema = Schema.from_source(
+            backend,
+            primary_keys=DATE_KEYS,
+            time_columns={'orders': 'ts'},
+            relationships=DATE_LINKS,
+        )
+        if not declared:
+            schema['dates']['weekend'].dtype = 'bool'
+        labels = PredictiveQuery(
+            'PREDICT COUNT(orders.* WHERE orders.ship_date_id -> '
+            'dates.date_id -> dates.weekend = true, 0, 30, days) '
+            'FOR EACH customers.customer_id',
+            schema,
+        ).labels(100, anchor_time=ANCHOR)
+        assert labels.set_index('ENTITY').TARGET.to_dict() == expected
