@@ -185,7 +185,9 @@ def test_prepared_events_return_predictions_for_the_requested_ids(
             ],
         )
         text = (
-            'PREDICT COUNT(Items.*, 0, 30, days) FOR EACH Customers.CustomerKey'
+            'PREDICT COUNT(Orders.CustomerKey -> Orders.OrderKey -> '
+            'Items.OrderKey -> Items.*, 0, 30, days) '
+            'FOR EACH Customers.CustomerKey'
         )
         clock = 'Items'
         expected = {customer: 12 for customer in range(24)}

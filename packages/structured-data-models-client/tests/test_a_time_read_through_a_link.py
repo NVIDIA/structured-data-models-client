@@ -133,10 +133,12 @@ def test_a_table_is_timed_by_its_key(source: str, tmp_path: Path) -> None:
     'query',
     [
         # Summed by a SQL source in one statement along the route.
-        'PREDICT COUNT(items.*, 0, 30, days) FOR EACH users.user_id',
+        'PREDICT COUNT(orders.user_id -> orders.order_id -> items.order_id '
+        '-> items.*, 0, 30, days) FOR EACH users.user_id',
         # No answer over no rows: the draw's check for rows in the window
         # is nested along the route.
-        'PREDICT AVG(items.price, 0, 30, days) FOR EACH users.user_id',
+        'PREDICT AVG(orders.user_id -> orders.order_id -> items.order_id '
+        '-> items.price, 0, 30, days) FOR EACH users.user_id',
         'PREDICT AVG(orders.amount, 0, 30, days) FOR EACH users.user_id',
     ],
 )

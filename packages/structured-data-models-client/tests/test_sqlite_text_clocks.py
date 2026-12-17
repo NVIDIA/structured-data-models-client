@@ -19,7 +19,7 @@ from customer_journeys import (
     purchases,
 )
 from generated_sources import arrow, opened
-from test_context_time_cut import ANCHOR, world
+from test_context_time_cut import ANCHOR, QUERY, world
 
 from sdm_client import (
     KumoRelational,
@@ -212,10 +212,7 @@ def test_future_parents_are_cut_even_when_the_clock_is_excluded(
             },
             time_columns={'orders': 'order_date'},
         )
-        request = PredictiveQuery(
-            'PREDICT COUNT(orders.*, 0, 30, days) FOR EACH products.product_id',
-            schema,
-        ).materialize(
+        request = PredictiveQuery(QUERY, schema).materialize(
             indices=[0, 1],
             model=KumoRelational(),
             anchor_time=ANCHOR,

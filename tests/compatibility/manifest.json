@@ -5621,8 +5621,7 @@
       },
       "tests": {
         "python": [
-          "packages/structured-data-models-client/tests/test_schema_refinement.py",
-          "packages/structured-data-models-client/tests/test_unique_relationships.py"
+          "packages/structured-data-models-client/tests/test_schema_refinement.py"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/SchemaRefinementTest.java",
@@ -5684,7 +5683,16 @@
           "packages/structured-data-models-client/tests/test_an_unbounded_past_window_filters_the_entities.py",
           "packages/structured-data-models-client/tests/test_missing_channel_filters.py",
           "packages/structured-data-models-client/tests/test_exact_label_sums.py::test_filtered_sums_discard_extra_source_rows_before_adding",
-          "packages/structured-data-models-client/tests/test_target_path_completeness.py"
+          "packages/structured-data-models-client/tests/test_target_path_completeness.py::test_final_reverse_entity_link_does_not_require_a_child_for_every_parent",
+          "packages/structured-data-models-client/tests/test_target_path_completeness.py::test_multi_hop_labels_refuse_incomplete_or_ambiguous_paths",
+          "packages/structured-data-models-client/tests/test_target_path_completeness.py::test_materialization_checks_complete_targets_before_small_graph_samples",
+          "packages/structured-data-models-client/tests/test_target_path_completeness.py::test_outside_window_unlinked_sales_do_not_invalidate_totals",
+          "packages/structured-data-models-client/tests/test_target_path_completeness.py::test_target_where_does_not_waive_required_link_integrity",
+          "packages/structured-data-models-client/tests/test_target_path_completeness.py::test_single_hop_keeps_permissive_unlinked_fact_behavior",
+          "packages/structured-data-models-client/tests/test_target_path_completeness.py::test_missing_grouping_values_do_not_create_a_required_relationship",
+          "packages/structured-data-models-client/tests/test_target_path_completeness.py::test_multi_hop_entity_filter_does_not_inherit_target_integrity",
+          "packages/structured-data-models-client/tests/test_target_path_completeness.py::test_target_path_validation_is_fresh_for_the_next_request",
+          "packages/structured-data-models-client/tests/test_target_path_completeness.py::test_target_operators_sharing_a_window_reuse_integrity_reads"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/LabelsTest.java",
@@ -6202,7 +6210,7 @@
         "python": [
           "packages/structured-data-models-client/tests/test_window_on.py::test_window_on_picks_the_order_date",
           "packages/structured-data-models-client/tests/test_window_on.py::test_two_clocks_on_the_path_are_refused_naming_both",
-          "packages/structured-data-models-client/tests/test_ambiguous_links.py::test_naming_a_link_predicts_for_the_table_it_points_at"
+          "packages/structured-data-models-client/tests/test_ambiguous_links.py::test_a_written_link_predicts_for_the_table_it_points_at"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/WindowOnTest.java#twoClocksAreRefusedUntilWindowOnPicksOne"
@@ -6249,7 +6257,7 @@
       },
       "tests": {
         "python": [
-          "packages/structured-data-models-client/tests/test_ambiguous_links.py::test_naming_a_link_predicts_for_the_table_it_points_at",
+          "packages/structured-data-models-client/tests/test_ambiguous_links.py::test_a_written_link_predicts_for_the_table_it_points_at",
           "packages/structured-data-models-client/tests/test_parallel_link_choice.py",
           "packages/structured-data-models-client/tests/test_path_choice.py"
         ],
@@ -7176,7 +7184,7 @@
             "behavior": "window_on names the table whose time the target window counts by, and labels match a pandas computation on every source."
           },
           {
-            "test": "packages/structured-data-models-client/tests/test_ambiguous_links.py::test_naming_a_link_predicts_for_the_table_it_points_at",
+            "test": "packages/structured-data-models-client/tests/test_ambiguous_links.py::test_a_written_link_predicts_for_the_table_it_points_at",
             "behavior": "A path written in the aggregation follows one of two links into the entity's table; the request predicts for that table and keeps both links."
           }
         ]
@@ -9541,25 +9549,7 @@
         "capability": "sql-helpers"
       },
       "sdm_client.Schema.with_unique_relationship": {
-        "capability": "schema-refinement",
-        "assertions": [
-          {
-            "test": "packages/structured-data-models-client/tests/test_unique_relationships.py::test_unique_alternate_key_preserves_product_ids_totals_and_filters",
-            "behavior": "Unique alternate-key links preserve primary IDs, exact totals and filters across frames, SQL and custom Sources."
-          },
-          {
-            "test": "packages/structured-data-models-client/tests/test_unique_relationships.py::test_unique_relationship_rejects_ambiguous_or_unlinked_sales",
-            "behavior": "Duplicate target values and unlinked source rows fail before sampling without changing ordinary relationships."
-          },
-          {
-            "test": "packages/structured-data-models-client/tests/test_unique_relationships.py::test_explicitly_unlinked_sales_are_reported_and_contribute_to_no_product",
-            "behavior": "Explicitly allowed missing and unmatched source keys are counted and excluded from product totals."
-          },
-          {
-            "test": "packages/structured-data-models-client/tests/test_unique_relationships.py::test_unique_relationship_survives_schema_edits_and_serialization",
-            "behavior": "Constraints survive snapshots, saved schemas and unrelated edits, and are removed with their relationship."
-          }
-        ]
+        "capability": "schema-refinement"
       },
       "sdm_client.provider.Capabilities.derived_times": {
         "capability": "data-providers",
@@ -13572,12 +13562,27 @@
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_inventory",
-      "reason": "Removes PredictiveQuery(via=). Migration: write the path in the aggregation, such as COUNT(orders.ship_date_id -> orders.*, 0, 30, days). The PredictiveQuery assertion states the written path."
+      "reason": "Removes PredictiveQuery(via=). Migration: write the path in the aggregation, such as COUNT(orders.ship_date_id -> orders.*, 0, 30, days). The PredictiveQuery assertion states the written path, in a test renamed for it. Schema.with_unique_relationship loses its assertions: a link to a column that is not a key is refused until its replacement, a link to a column declared unique, lands."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_contracts/path-choice",
-      "reason": "The Python side moves from via to a path written in the query, and the engine files that check a written path join the owners. The Java side keeps via until the Java client follows."
+      "reason": "The Python side moves from via to a path written in the query, and the engine files that check a written path join the owners; a test it lists is renamed for the written path. The Java side keeps via until the Java client follows."
+    },
+    {
+      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "record": "api_contracts/schema-refinement",
+      "reason": "The unique-relationship tests leave the group: a link to a column that is not a key is refused until its replacement, a link to a column declared unique, lands. They stay as expected failures until then."
+    },
+    {
+      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "record": "api_contracts/labels-only",
+      "reason": "The target-path-completeness tests are listed one by one, leaving out three that wait as expected failures: a link to a column that is not a key, and a route of two or more links over a link of several columns, are refused until their replacements land (a link to a column declared unique; hops over links of several columns). The rest write the path they follow."
+    },
+    {
+      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "record": "api_contracts/window-clock",
+      "reason": "A test it lists is renamed for the path the query writes: test_naming_a_link_predicts_for_the_table_it_points_at is now test_a_written_link_predicts_for_the_table_it_points_at."
     }
   ],
   "capabilities": [

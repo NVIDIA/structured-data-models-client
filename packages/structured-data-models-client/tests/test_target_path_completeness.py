@@ -7,13 +7,33 @@
 import pandas as pd
 import pytest
 from customer_journeys import ANCHOR
-from test_chain_aggregation_integrity import LINKS, QUERY, described, tables
+from test_chain_aggregation_integrity import (
+    BRIDGE_QUERY,
+    LINKS,
+    QUERY,
+    described,
+    tables,
+)
 
 from sdm_client import PredictiveQuery, Relationship, StructuredDataError
 
 SOURCES = ['frames', 'duckdb', 'postgres', 'partial']
+#: Parked features, refused until they land.
+NOT_A_KEY = (
+    'Waits for a link to a column that is not a primary key to be allowed '
+    'as a step of a written route.'
+)
+SEVERAL_COLUMNS = (
+    'Waits for a route of two or more links to cross a link of several columns.'
+)
 
 
+def query_for(broken: str) -> str:
+    """The category totals along the route `fixture(broken)` links."""
+    return BRIDGE_QUERY if broken.startswith('bridge') else QUERY
+
+
+@pytest.mark.xfail(strict=True, reason=NOT_A_KEY)
 @pytest.mark.parametrize('source', SOURCES)
 @pytest.mark.parametrize('broken', [False, True])
 @pytest.mark.parametrize('operation', ['labels', 'materialize'])
@@ -87,13 +107,8 @@ def test_final_alternate_key_parent_remains_a_required_forward_link(
             assert read() == {10: 10.0, 20: 10.0, 30: 20.0}
 
 
-@pytest.mark.parametrize('source', SOURCES)
-@pytest.mark.parametrize('extension', [False, True])
-@pytest.mark.parametrize('alternate', [False, True])
-@pytest.mark.parametrize('operation', ['labels', 'materialize'])
-def test_final_reverse_entity_link_does_not_require_a_child_for_every_parent(
-    source, extension, alternate, operation, tmp_path
-):
+def final_reverse(source, extension, alternate, operation, amount, scratch):
+    """The labels the Details entities get, and the ones they must get."""
     from customer_journeys import frame
     from test_linked_dates import described as described_with_options
 
@@ -144,9 +159,9 @@ def test_final_reverse_entity_link_does_not_require_a_child_for_every_parent(
             Relationship('Details', parent_join, 'Products', parent_join),
         ],
     )
-    with described_with_options(source, data, options, tmp_path) as schema:
+    with described_with_options(source, data, options, scratch) as schema:
         query = PredictiveQuery(
-            f'PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Details.{entity_key}',
+            f'PREDICT SUM({amount}, 0, 30, days) FOR EACH Details.{entity_key}',
             schema,
         )
         if operation == 'labels':
@@ -161,6 +176,40 @@ def test_final_reverse_entity_link_does_not_require_a_child_for_every_parent(
             )
             labels = frame(request.payloads[0]['context']['instance_table'])
             actual = labels.set_index('__kumo_entity_ref_0').TARGET.to_dict()
+    return actual, expected
+
+
+@pytest.mark.parametrize('source', SOURCES)
+@pytest.mark.parametrize('operation', ['labels', 'materialize'])
+def test_final_reverse_entity_link_does_not_require_a_child_for_every_parent(
+    source, operation, tmp_path
+):
+    actual, expected = final_reverse(
+        source,
+        extension=True,
+        alternate=False,
+        operation=operation,
+        amount='Products.ProductKey -> Sales.ProductKey -> Sales.Amount',
+        scratch=tmp_path,
+    )
+    assert actual == expected
+
+
+@pytest.mark.xfail(strict=True, reason=NOT_A_KEY)
+@pytest.mark.parametrize('source', SOURCES)
+@pytest.mark.parametrize('extension', [False, True])
+@pytest.mark.parametrize('operation', ['labels', 'materialize'])
+def test_final_reverse_alternate_key_link_does_not_require_a_child(
+    source, extension, operation, tmp_path
+):
+    actual, expected = final_reverse(
+        source,
+        extension=extension,
+        alternate=True,
+        operation=operation,
+        amount='Sales.Amount',
+        scratch=tmp_path,
+    )
     assert actual == expected
 
 
@@ -236,7 +285,9 @@ def test_multi_hop_labels_refuse_incomplete_or_ambiguous_paths(
             links=links,
             check_keys=broken != 'duplicate',
         ) as schema:
-            PredictiveQuery(QUERY, schema).labels(4, anchor_time=ANCHOR)
+            PredictiveQuery(query_for(broken), schema).labels(
+                4, anchor_time=ANCHOR
+            )
     assert raised.value.code == 'INVALID_REQUEST'
     assert any(
         word in str(raised.value).lower()
@@ -251,7 +302,7 @@ def test_materialization_checks_complete_targets_before_small_graph_samples(
     data, links = fixture('bridge')
     with described(source, data, tmp_path, links=links) as schema:
         with pytest.raises(StructuredDataError, match='reach'):
-            PredictiveQuery(QUERY, schema).materialize(
+            PredictiveQuery(BRIDGE_QUERY, schema).materialize(
                 indices=[10],
                 anchor_time=ANCHOR + pd.Timedelta(days=60),
                 context_anchor_time=ANCHOR,
@@ -325,9 +376,15 @@ def test_missing_grouping_values_do_not_create_a_required_relationship(
         else ['a', 'b', None, 'c'],
         dtype='string',
     )
+    amount = 'Sales.Amount'
+    if value_table == 'Categories':
+        amount = (
+            'Products.CategoryKey -> Products.ProductKey -> '
+            'Sales.ProductKey -> Sales.Amount'
+        )
     with described(source, data, tmp_path, links=links) as schema:
         labels = PredictiveQuery(
-            f'PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH {value_table}.Group',
+            f'PREDICT SUM({amount}, 0, 30, days) FOR EACH {value_table}.Group',
             schema,
         ).labels(10, anchor_time=ANCHOR)
     expected = {'a': 39.0, 'b': 39.0}
@@ -348,7 +405,8 @@ def test_multi_hop_entity_filter_does_not_inherit_target_integrity(
     with described(source, data, tmp_path, links=links) as schema:
         labels = PredictiveQuery(
             'PREDICT Categories.Score FOR EACH Categories.CategoryKey '
-            'WHERE COUNT(Sales.*, -30, 0, days) > 0',
+            'WHERE COUNT(Products.CategoryKey -> Products.ProductKey -> '
+            'Sales.ProductKey -> Sales.*, -30, 0, days) > 0',
             schema,
         ).labels(4, anchor_time=ANCHOR)
     assert labels.set_index('ENTITY').TARGET.to_dict() == {
@@ -414,9 +472,11 @@ def test_target_operators_sharing_a_window_reuse_integrity_reads():
         relationships=links,
     )
     source.validation_reads = 0
+    path = 'Products.CategoryKey -> Products.ProductKey -> Sales.ProductKey'
     labels = PredictiveQuery(
-        'PREDICT SUM(Sales.Amount, 0, 30, days) > 0 '
-        'AND COUNT(Sales.*, 0, 30, days) > 0 FOR EACH Categories.CategoryKey',
+        f'PREDICT SUM({path} -> Sales.Amount, 0, 30, days) > 0 '
+        f'AND COUNT({path} -> Sales.*, 0, 30, days) > 0 '
+        'FOR EACH Categories.CategoryKey',
         schema,
     ).labels(1000, anchor_time=ANCHOR)
     assert labels.set_index('ENTITY').TARGET.to_dict() == {
@@ -428,6 +488,7 @@ def test_target_operators_sharing_a_window_reuse_integrity_reads():
     assert source.validation_reads == 1
 
 
+@pytest.mark.xfail(strict=True, reason=SEVERAL_COLUMNS)
 @pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
 @pytest.mark.parametrize('broken_downstream', [False, True])
 def test_permitted_composite_gaps_do_not_hide_required_downstream_gaps(
@@ -444,7 +505,11 @@ def test_permitted_composite_gaps_do_not_hide_required_downstream_gaps(
         Relationship('Budget', 'CategoryKey', 'Categories', 'CategoryKey')
     )
     with described_pairs(source, data, options, tmp_path) as schema:
-        query = PredictiveQuery(QUERY, schema)
+        query = PredictiveQuery(
+            'PREDICT SUM(Sales.Amount, 0, 30, days) '
+            'FOR EACH Categories.CategoryKey',
+            schema,
+        )
         if broken_downstream:
             with pytest.raises(StructuredDataError, match='reach'):
                 query.labels(30, anchor_time=ANCHOR)

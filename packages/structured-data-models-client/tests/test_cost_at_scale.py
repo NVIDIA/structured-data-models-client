@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The cost-at-scale shapes, small: labels over a fact table of 100,000
-rows reached three ways that each multiply what a label read holds (a
-hub, a shared parent, the values of a column; `scale_shapes.py`).
+rows reached two ways that each multiply what a label read holds (a hub
+and the values of a column; `scale_shapes.py`).
 
 Each label is checked against a direct DuckDB computation over the same
 tables: exactly for `COUNT`, an integer `SUM`, `MIN` and `MAX`, and for a
@@ -166,7 +166,7 @@ def check(database: Any, shape: str, target: str, got: Any) -> None:
 
 
 @pytest.mark.parametrize('target', list(scale_shapes.TARGETS))
-@pytest.mark.parametrize('shape', list(scale_shapes.SHAPES))
+@pytest.mark.parametrize('shape', scale_shapes.ANSWERED)
 def test_each_label_is_the_direct_computation_on_duckdb(
     database, shape, target, tmp_path
 ):
@@ -185,7 +185,7 @@ def test_each_label_is_the_direct_computation_on_duckdb(
     ('shape', 'source'),
     [
         (shape, source)
-        for shape in scale_shapes.SHAPES
+        for shape in scale_shapes.ANSWERED
         for source in ['frames', 'duckdb', 'sqlite', 'custom']
         if (shape, source) != ('per value', 'sqlite')
     ],
@@ -202,7 +202,7 @@ def test_a_window_open_to_the_past_labels_alike_on_every_source(
     check(database, shape, target, got)
 
 
-@pytest.mark.parametrize('shape', list(scale_shapes.SHAPES))
+@pytest.mark.parametrize('shape', scale_shapes.ANSWERED)
 def test_a_source_of_its_own_returns_no_fact_outside_the_windows(
     database, shape
 ):
@@ -226,7 +226,7 @@ def test_a_source_of_its_own_returns_no_fact_outside_the_windows(
     assert max(source.keyed) < ROWS, source.keyed
 
 
-@pytest.mark.parametrize('shape', list(scale_shapes.SHAPES))
+@pytest.mark.parametrize('shape', scale_shapes.ANSWERED)
 def test_a_source_applying_only_not_null_is_sent_no_other_filter(
     database, shape
 ):

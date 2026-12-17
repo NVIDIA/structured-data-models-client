@@ -129,7 +129,7 @@ def test_linked_parent_is_checked_again_after_source_mutation(tmp_path):
 def test_a_query_inferred_clock_also_requires_unsanitized_unique_parents(
     source, tmp_path
 ):
-    from test_window_on import KEYS, LINKS, world
+    from test_window_on import ITEMS, KEYS, LINKS, world
 
     data = world()
     duplicate = data['orders'].iloc[[0]].copy()
@@ -142,14 +142,13 @@ def test_a_query_inferred_clock_also_requires_unsanitized_unique_parents(
     )
     with pytest.raises(StructuredDataError, match='unique parent key'):
         with described(source, data, options, tmp_path) as schema:
-            PredictiveQuery(
-                'PREDICT COUNT(order_items.*, 0, 30, days) FOR EACH customers.customer_id',
-                schema,
-            ).labels(24, anchor_time=pd.Timestamp('2024-06-01'))
+            PredictiveQuery(ITEMS, schema).labels(
+                24, anchor_time=pd.Timestamp('2024-06-01')
+            )
 
 
 def test_inferred_clock_validation_respects_available_memory(monkeypatch):
-    from test_window_on import KEYS, LINKS, world
+    from test_window_on import ITEMS, KEYS, LINKS, world
 
     from sdm_client._rust import facts
 
@@ -163,10 +162,9 @@ def test_inferred_clock_validation_respects_available_memory(monkeypatch):
         facts, 'memory', lambda: {'available': 1, 'read_from': 'meminfo'}
     )
     with pytest.raises(StructuredDataError) as caught:
-        PredictiveQuery(
-            'PREDICT COUNT(order_items.*, 0, 30, days) FOR EACH customers.customer_id',
-            schema,
-        ).labels(24, anchor_time=pd.Timestamp('2024-06-01'))
+        PredictiveQuery(ITEMS, schema).labels(
+            24, anchor_time=pd.Timestamp('2024-06-01')
+        )
     assert caught.value.details['rule'] == 'linked_time_validation_limit'
     assert caught.value.details['limit'] == 'max_bytes'
 

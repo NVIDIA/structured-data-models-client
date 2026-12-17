@@ -31,6 +31,11 @@ from product_journeys import CLASSES, PICKED, product_request
 from sdm_client import KumoRelational, PredictiveQuery, SDMClient
 
 URL = os.environ.get('SDM_RELATIONAL_URL')
+#: Each customer's web purchases' categories, along the written path.
+WEB_CATEGORIES = (
+    'Sales.CustomerKey -> Sales.ProductKey -> Products.ProductKey -> '
+    'Products.CategoryKey WHERE Sales.Channel="web"'
+)
 pytestmark = [
     pytest.mark.live_nim,
     pytest.mark.skipif(not URL, reason='set SDM_RELATIONAL_URL'),
@@ -163,7 +168,7 @@ def test_purchase_category_ranking_returns_scored_candidates(tmp_path, client):
 
     with described('partial', shop(), tmp_path) as schema:
         request = PredictiveQuery(
-            'PREDICT LIST_DISTINCT(Products.CategoryKey WHERE Sales.Channel="web", 0, 30, days) '
+            f'PREDICT LIST_DISTINCT({WEB_CATEGORIES}, 0, 30, days) '
             'RANK TOP 2 FOR EACH Customers.CustomerKey',
             schema,
         ).materialize(
@@ -197,7 +202,7 @@ def test_streamed_multilabel_uses_hosted_binary_probabilities(
     with described(source, shop(), tmp_path) as schema:
         result = client.predict_candidates(
             PredictiveQuery(
-                'PREDICT LIST_DISTINCT(Products.CategoryKey WHERE Sales.Channel="web", 0, 30, days) '
+                f'PREDICT LIST_DISTINCT({WEB_CATEGORIES}, 0, 30, days) '
                 'FOR EACH Customers.CustomerKey',
                 schema,
             ),

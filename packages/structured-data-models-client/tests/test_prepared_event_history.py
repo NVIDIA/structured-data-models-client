@@ -579,7 +579,9 @@ def test_separate_shipping_schema_preserves_order_dates_and_pending_orders(
     )
     with described(source, separate, options, tmp_path) as schema:
         request = PredictiveQuery(
-            'PREDICT COUNT(Shipments.*, 0, 30, days) FOR EACH Customers.CustomerKey',
+            'PREDICT COUNT(Orders.CustomerKey -> Orders.SaleKey -> '
+            'Shipments.SaleKey -> Shipments.*, 0, 30, days) '
+            'FOR EACH Customers.CustomerKey',
             schema,
             window_on='Shipments',
         ).materialize(

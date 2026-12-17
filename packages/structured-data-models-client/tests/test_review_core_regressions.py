@@ -174,7 +174,9 @@ def test_static_history_clock_reads_predicate_through_parent_links(
             else Schema.from_source(db, **given)
         )
         query = PredictiveQuery(
-            "PREDICT users.age FOR EACH users.uid WHERE COUNT(products.* WHERE brands.country = 'US', -INF, 0, days) > 0",
+            'PREDICT users.age FOR EACH users.uid WHERE COUNT(orders.uid -> '
+            'orders.pid -> products.pid -> products.* '
+            "WHERE brands.country = 'US', -INF, 0, days) > 0",
             schema,
             window_on='orders',
         )

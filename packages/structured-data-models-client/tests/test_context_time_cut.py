@@ -24,6 +24,11 @@ from test_window_on import SOURCES, _partner
 from sdm_client import KumoRelational, PredictiveQuery, Schema
 
 ANCHOR = pd.Timestamp('2024-06-01')
+#: Each product's orders, along the written route through its items.
+QUERY = (
+    'PREDICT COUNT(order_items.product_id -> order_items.order_id -> '
+    'orders.order_id -> orders.*, 0, 30, days) FOR EACH products.product_id'
+)
 
 
 def world() -> dict[str, pd.DataFrame]:
@@ -82,10 +87,7 @@ def test_no_parent_row_reaches_a_context_after_its_anchor(
             if db is None
             else Schema.from_source(db, **given)
         )
-        request = PredictiveQuery(
-            'PREDICT COUNT(orders.*, 0, 30, days) FOR EACH products.product_id',
-            schema,
-        ).materialize(
+        request = PredictiveQuery(QUERY, schema).materialize(
             indices=[0, 1],
             model=KumoRelational(),
             anchor_time=ANCHOR,

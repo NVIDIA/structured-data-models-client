@@ -4,8 +4,6 @@
 
 """An order's nested item count never reads another order's items."""
 
-import warnings
-
 import pandas as pd
 import pytest
 from customer_journeys import ANCHOR, SOURCES, frame, purchases
@@ -94,10 +92,15 @@ def test_nested_count_matches_items_within_each_paid_order(source, tmp_path):
                 100, anchor_time=ANCHOR
             )
             assert labels.set_index('ENTITY').TARGET.to_dict() == expected
+        reached = INNER.replace(
+            'COUNT(OrderItems.*',
+            'COUNT(Orders.CustomerKey -> Orders.OrderKey -> '
+            'OrderItems.OrderKey -> OrderItems.*',
+        )
         independent = (
             'PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Customers.CustomerKey '
             "WHERE COUNT(Orders.* WHERE Orders.Status = 'paid', -INF, 0) > 0 "
-            f'AND {INNER} > 0'
+            f'AND {reached} > 0'
         )
         labels = PredictiveQuery(independent, schema).labels(
             100, anchor_time=ANCHOR
@@ -362,41 +365,3 @@ def test_nested_count_refuses_an_outer_table_without_row_identity(tmp_path):
         with pytest.raises(StructuredDataError, match='primary key') as error:
             PredictiveQuery(text, schema).labels(100, anchor_time=ANCHOR)
     assert error.value.code != 'INTERNAL_ERROR'
-
-
-@pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
-def test_nested_shared_parent_reports_distinct_broken_outer_rows(
-    source, tmp_path
-):
-    data, options = shop()
-    data['Hubs'] = pd.DataFrame({'HubKey': [1]})
-    data['Orders']['HubKey'] = [
-        999 if key == 13 else 1 for key in data['Orders'].OrderKey
-    ]
-    data['Orders']['OrderDate'] = ANCHOR - pd.Timedelta(days=70)
-    data['OrderItems']['HubKey'] = 1
-    data['OrderItems']['ItemDate'] = ANCHOR - pd.Timedelta(days=70)
-    options['primary_keys']['Hubs'] = 'HubKey'
-    options['relationships'] = options['relationships'][:-1] + [
-        Relationship('Orders', 'HubKey', 'Hubs', 'HubKey'),
-        Relationship('OrderItems', 'HubKey', 'Hubs', 'HubKey'),
-    ]
-    with described(source, data, options, tmp_path) as schema:
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter('always')
-            request = PredictiveQuery(QUERY, schema).materialize(
-                model=KumoRelational(),
-                indices=[1, 2],
-                anchor_time=ANCHOR + pd.Timedelta(days=60),
-                context_anchor_time=ANCHOR,
-                num_context_samples=24,
-            )
-    context = request.context.instance_table
-    assert set(context.__kumo_entity_ref_0) == {0, 1, 2, 3}
-    assert context.__kumo_anchor_time.nunique() > 1
-    notices = [
-        str(w.message) for w in caught if 'ROUTE_CHOSEN' in str(w.message)
-    ]
-    broken = [text for text in notices if "reach no 'Hubs' row" in text]
-    assert len(broken) == 1
-    assert "1 'Orders' rows" in broken[0], broken

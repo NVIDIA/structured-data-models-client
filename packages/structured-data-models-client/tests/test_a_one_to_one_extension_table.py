@@ -153,7 +153,8 @@ def test_a_schema_with_an_extension_table_is_answered(source):
 def test_the_extension_table_is_an_entity(source):
     """Per details row: the sales of the customer it extends."""
     request, _ = materialize(
-        'PREDICT SUM(sales.amount, 0, 30, days) FOR EACH customer_details.customer_id',
+        'PREDICT SUM(customers.customer_id -> sales.customer_id -> '
+        'sales.amount, 0, 30, days) FOR EACH customer_details.customer_id',
         source,
         [0, 1, 2, 3],
     )

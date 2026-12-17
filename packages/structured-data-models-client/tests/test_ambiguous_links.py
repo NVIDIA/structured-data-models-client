@@ -184,7 +184,7 @@ def count_through(column: str) -> str:
 
 
 @pytest.mark.parametrize('column', [SHIP_TO, BILL_TO])
-def test_naming_a_link_counts_the_rows_that_reach_through_it(column):
+def test_a_written_link_counts_the_rows_that_reach_through_it(column):
     """The written link counts the orders that reach each address through
     it alone.
 
@@ -213,7 +213,7 @@ def test_the_two_links_give_different_labels_where_the_data_differ():
 
 
 @pytest.mark.parametrize('column', [SHIP_TO, BILL_TO])
-def test_naming_a_link_predicts_for_the_table_it_points_at(column):
+def test_a_written_link_predicts_for_the_table_it_points_at(column):
     """The entity table is addresses: the task names it, the predicted rows
     are the address keys asked for, and both links stay in the graph.
 
@@ -287,7 +287,7 @@ def test_four_links_require_a_choice_and_list_all_four(order):
 
 
 @pytest.mark.parametrize('column', FOUR)
-def test_each_of_four_links_can_be_named(column):
+def test_each_of_four_links_can_be_written(column):
     """Each of four links, written in the path, counts along itself.
 
     Assumptions:

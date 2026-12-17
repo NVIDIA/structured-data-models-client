@@ -80,17 +80,27 @@ def _short(said: list[str]) -> dict[str, int]:
     }
 
 
+#: The written route from a card to its account's facts.
+TO_FACTS = (
+    'card_accounts.card_id -> card_accounts.account_id -> accounts.id -> '
+    'facts.account_id'
+)
+
+
 def _cards() -> Any:
-    """20,000 cards, a third with no account; one account in 300 has a fact
-    every five days through October and November 2024."""
+    """20,000 cards, a third with no row in `card_accounts`, so no account;
+    one account in 300 has a fact every five days through October and
+    November 2024."""
     connection = duckdb.connect()
     connection.execute(
         'CREATE TABLE accounts AS SELECT a AS id FROM range(6667) t(a)'
     )
     connection.execute(
-        'CREATE TABLE cards AS SELECT c AS id, '
-        'CASE WHEN c % 3 <> 2 THEN c // 3 END AS account_id '
-        'FROM range(20000) t(c)'
+        'CREATE TABLE cards AS SELECT c AS id FROM range(20000) t(c)'
+    )
+    connection.execute(
+        'CREATE TABLE card_accounts AS SELECT c AS card_id, '
+        'c // 3 AS account_id FROM range(20000) t(c) WHERE c % 3 <> 2'
     )
     connection.execute(
         'CREATE TABLE facts AS SELECT row_number() OVER () AS id, '
@@ -109,10 +119,18 @@ def _materialize_cards(kind: str, query: str) -> tuple[Any, list[str]]:
         def call() -> Any:
             schema = Schema.from_source(
                 source,
-                primary_keys={'accounts': 'id', 'cards': 'id', 'facts': 'id'},
+                primary_keys={
+                    'accounts': 'id',
+                    'cards': 'id',
+                    'card_accounts': 'card_id',
+                    'facts': 'id',
+                },
                 time_columns={'facts': 'at'},
                 relationships=[
-                    Relationship('cards', 'account_id', 'accounts', 'id'),
+                    Relationship('cards', 'id', 'card_accounts', 'card_id'),
+                    Relationship(
+                        'card_accounts', 'account_id', 'accounts', 'id'
+                    ),
                     Relationship('facts', 'account_id', 'accounts', 'id'),
                 ],
             )
@@ -138,8 +156,9 @@ def test_a_short_context_counts_the_examples_each_cause_lost(
     # Neither a sum's condition nor its window goes to the source.
     request, said = _materialize_cards(
         kind,
-        'PREDICT SUM(facts.amount, 0, 30, days) FOR EACH cards.id '
-        'WHERE SUM(facts.amount, -30, 0, days) > 3',
+        f'PREDICT SUM({TO_FACTS} -> facts.amount, 0, 30, days) '
+        f'FOR EACH cards.id WHERE SUM({TO_FACTS} -> facts.amount, '
+        '-30, 0, days) > 3',
     )
     [part] = request.context_report.parts
     assert part.stopped == 'time_limit'
@@ -165,12 +184,14 @@ def test_a_short_context_counts_the_examples_each_cause_lost(
 @pytest.mark.parametrize('kind', SOURCES)
 def test_an_average_over_no_rows_is_counted_as_no_answer(kind: str) -> None:
     request, said = _materialize_cards(
-        kind, 'PREDICT AVG(facts.amount, 0, 30, days) FOR EACH cards.id'
+        kind,
+        f'PREDICT AVG({TO_FACTS} -> facts.amount, 0, 30, days) '
+        'FOR EACH cards.id',
     )
     [part] = request.context_report.parts
     if kind == 'duckdb':
-        # The window check went with the draw, along the shared parent:
-        # every card drawn answers, and none was lost.
+        # The window check went with the draw, along the path: every card
+        # drawn answers, and none was lost.
         assert part.filtered_at_source is True
         assert part.kept == part.candidates
         assert not any(s.startswith('[CONTEXT_SHORT]') for s in said)

@@ -8,8 +8,8 @@ An average over no rows has no answer, so an entity with no rows in its
 window gives no context example. When one entity in thirty has rows, a draw
 of every entity keeps a thirtieth of what it reads. The check that the
 entity has rows in the window goes to the source with the sample, along the
-same path the label follows: through a shared parent, a bridge, two turns,
-a bridge and a parent, and to a column's values. A source that can apply it
+same path the label follows: through a bridge, two turns, and to a
+column's values. A source that can apply it
 fills the context in one draw; any other source draws again, larger, and
 gives the same labels.
 
@@ -65,31 +65,6 @@ class Shape:
 
 
 SHAPES = {
-    # facts -> accounts <- cards: a card's facts are its account's.
-    'shared parent': Shape(
-        tables=(
-            'CREATE TABLE accounts AS SELECT a AS id FROM range(2000) t(a)',
-            'CREATE TABLE cards AS SELECT c AS id, c // 3 AS account_id '
-            'FROM range(6000) t(c)',
-            'CREATE TABLE facts AS SELECT row_number() OVER () AS id, '
-            'a AS account_id, ' + EVERY_FIVE_DAYS.format(p='a', n=2000),
-        ),
-        keys={'accounts': 'id', 'cards': 'id', 'facts': 'id'},
-        times={'facts': 'at'},
-        links=(
-            Relationship('cards', 'account_id', 'accounts', 'id'),
-            Relationship('facts', 'account_id', 'accounts', 'id'),
-        ),
-        query='PREDICT AVG(facts.amount, 0, 30, days) FOR EACH cards.id',
-        indices=(0, 90),
-        oracle=f"""
-            SELECT x.entity, x.anchor, AVG(f.amount) AS label
-            FROM ctx x JOIN cards c ON c.id = x.entity
-            JOIN facts f ON f.account_id = c.account_id
-             AND f.at > x.anchor AND f.at <= x.anchor + {WINDOW}
-            GROUP BY ALL
-        """,
-    ),
     # orders <- order_promotions -> promotions, the bridge keyless, each
     # tenth link written twice: an order counts once for its promotion.
     'bridge': Shape(
@@ -109,7 +84,11 @@ SHAPES = {
                 'order_promotions', 'promotion_id', 'promotions', 'id'
             ),
         ),
-        query='PREDICT AVG(orders.amount, 0, 30, days) FOR EACH promotions.id',
+        query=(
+            'PREDICT AVG(order_promotions.promotion_id -> '
+            'order_promotions.order_id -> orders.id -> orders.amount, '
+            '0, 30, days) FOR EACH promotions.id'
+        ),
         indices=(0, 30),
         oracle=f"""
             SELECT x.entity, x.anchor, AVG(o.amount) AS label
@@ -139,7 +118,10 @@ SHAPES = {
             Relationship('stock', 'product_id', 'products', 'id'),
             Relationship('sales', 'product_id', 'products', 'id'),
         ),
-        query='PREDICT AVG(sales.amount, 0, 30, days) FOR EACH shops.id',
+        query=(
+            'PREDICT AVG(stock.shop_id -> stock.product_id -> products.id -> '
+            'sales.product_id -> sales.amount, 0, 30, days) FOR EACH shops.id'
+        ),
         indices=(0, 90),
         oracle=f"""
             SELECT x.entity, x.anchor, AVG(s.amount) AS label
@@ -148,39 +130,6 @@ SHAPES = {
               ON k.shop_id = x.entity
             JOIN sales s ON s.product_id = k.product_id
              AND s.at > x.anchor AND s.at <= x.anchor + {WINDOW}
-            GROUP BY ALL
-        """,
-    ),
-    # orders <- order_promotions -> promotions <- notes: a note's orders
-    # are its promotion's.
-    'down up down': Shape(
-        tables=(
-            'CREATE TABLE promotions AS SELECT p AS id FROM range(2000) t(p)',
-            'CREATE TABLE notes AS SELECT n AS id, n // 3 AS promotion_id '
-            'FROM range(6000) t(n)',
-            'CREATE TABLE orders AS SELECT p * 1000 + k AS id, '
-            + EVERY_FIVE_DAYS.format(p='p', n=2000),
-            'CREATE TABLE order_promotions AS '
-            'SELECT id AS order_id, id // 1000 AS promotion_id FROM orders',
-        ),
-        keys={'promotions': 'id', 'notes': 'id', 'orders': 'id'},
-        times={'orders': 'at'},
-        links=(
-            Relationship('notes', 'promotion_id', 'promotions', 'id'),
-            Relationship('order_promotions', 'order_id', 'orders', 'id'),
-            Relationship(
-                'order_promotions', 'promotion_id', 'promotions', 'id'
-            ),
-        ),
-        query='PREDICT AVG(orders.amount, 0, 30, days) FOR EACH notes.id',
-        indices=(0, 90),
-        oracle=f"""
-            SELECT x.entity, x.anchor, AVG(o.amount) AS label
-            FROM ctx x JOIN notes n ON n.id = x.entity
-            JOIN (SELECT DISTINCT order_id, promotion_id
-                  FROM order_promotions) b ON b.promotion_id = n.promotion_id
-            JOIN orders o ON o.id = b.order_id
-             AND o.at > x.anchor AND o.at <= x.anchor + {WINDOW}
             GROUP BY ALL
         """,
     ),

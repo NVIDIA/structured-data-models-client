@@ -246,19 +246,39 @@ def products_bought(data: dict[str, pd.DataFrame]) -> Any:
     return expected
 
 
+#: The written routes from a customer to its items and their products.
+TO_ITEMS = 'orders.customer_id -> orders.order_id -> order_items.order_id'
+TO_PRODUCTS = f'{TO_ITEMS} -> order_items.product_id -> products.product_id'
 CATEGORIES = (
-    'PREDICT COUNT_DISTINCT(products.category, 0, 30, days) '
+    f'PREDICT COUNT_DISTINCT({TO_PRODUCTS} -> products.category, 0, 30, days) '
     'FOR EACH customers.customer_id'
 )
 PRODUCTS = (
-    'PREDICT COUNT(products.*, 0, 30, days) FOR EACH customers.customer_id'
+    f'PREDICT COUNT({TO_PRODUCTS} -> products.*, 0, 30, days) '
+    'FOR EACH customers.customer_id'
 )
 ITEMS = (
-    'PREDICT COUNT(order_items.*, 0, 30, days) FOR EACH customers.customer_id'
+    f'PREDICT COUNT({TO_ITEMS} -> order_items.*, 0, 30, days) '
+    'FOR EACH customers.customer_id'
 )
-REVIEWS = 'PREDICT COUNT(reviews.*, 0, 30, days) FOR EACH customers.customer_id'
-BRIDGE = 'PREDICT COUNT(order_promotions.*, 0, 30, days) FOR EACH customers.customer_id'
+REVIEWS = (
+    'PREDICT COUNT(orders.customer_id -> orders.order_id -> '
+    'reviews.order_id -> reviews.*, 0, 30, days) '
+    'FOR EACH customers.customer_id'
+)
+BRIDGE = (
+    'PREDICT COUNT(orders.customer_id -> orders.order_id -> '
+    'order_promotions.order_id -> order_promotions.*, 0, 30, days) '
+    'FOR EACH customers.customer_id'
+)
 ORDERS = 'PREDICT COUNT(orders.*, 0, 30, days) FOR EACH customers.customer_id'
+# The texts with no route, kept by the tests of a middle table's time.
+UNWRITTEN_PRODUCTS = (
+    'PREDICT COUNT(products.*, 0, 30, days) FOR EACH customers.customer_id'
+)
+UNWRITTEN_REVIEWS = (
+    'PREDICT COUNT(reviews.*, 0, 30, days) FOR EACH customers.customer_id'
+)
 
 
 @pytest.mark.parametrize('source', SOURCES)
@@ -350,7 +370,7 @@ def test_two_clocks_on_the_path_are_refused_naming_both(
 ) -> None:
     data = world(products_timed=True)
     with pytest.raises(StructuredDataError) as error:
-        labels(PRODUCTS, source, tmp_path, data=data)
+        labels(UNWRITTEN_PRODUCTS, source, tmp_path, data=data)
     text = str(error.value)
     assert 'orders' in text and 'products' in text and 'window_on' in text
 
@@ -395,7 +415,13 @@ def test_window_on_picks_the_product_creation_date(
     assert witness.order_date.gt(pd.Timestamp('2024-12-24')).all()
 
     check(
-        labels(PRODUCTS, source, tmp_path, data=data, window_on='products'),
+        labels(
+            UNWRITTEN_PRODUCTS,
+            source,
+            tmp_path,
+            data=data,
+            window_on='products',
+        ),
         expected,
     )
 
@@ -405,7 +431,7 @@ def test_reviews_and_orders_both_timed_are_refused(
     source: str, tmp_path: Path
 ) -> None:
     with pytest.raises(StructuredDataError) as error:
-        labels(REVIEWS, source, tmp_path)
+        labels(UNWRITTEN_REVIEWS, source, tmp_path)
     text = str(error.value)
     assert 'orders' in text and 'reviews' in text
 

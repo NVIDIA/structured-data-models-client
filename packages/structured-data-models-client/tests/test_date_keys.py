@@ -37,6 +37,11 @@ ZONE = 'America/New_York'
 # 'date', a timestamp in whole seconds, one with microseconds, and one held
 # in a zone with a daylight-saving change.
 KINDS = ['date', 'second', 'micro', 'zoned']
+#: Each account's events, along the written route through its snapshots.
+EVENTS = (
+    'PREDICT COUNT(balances.account_id -> balances.snapshot -> '
+    'events.snapshot -> events.*, 0, 30, days) FOR EACH accounts.account_id'
+)
 
 
 def world(kind: str) -> dict[str, pd.DataFrame]:
@@ -163,12 +168,7 @@ def test_a_link_to_a_date_key_joins_by_the_exact_value(
             ((rows.account_id == account) & in_window(rows.t, anchor)).sum()
         )
 
-    got = labels(
-        'PREDICT COUNT(events.*, 0, 30, days) FOR EACH accounts.account_id',
-        source,
-        tmp_path,
-        data,
-    )
+    got = labels(EVENTS, source, tmp_path, data)
     check(got, expected)
 
 
@@ -288,12 +288,7 @@ def test_a_link_from_text_to_a_date_key_is_refused(
     data = world('date')
     data['events']['snapshot'] = data['events']['snapshot'].astype(str)
     with pytest.raises(StructuredDataError):
-        labels(
-            'PREDICT COUNT(events.*, 0, 30, days) FOR EACH accounts.account_id',
-            source,
-            tmp_path,
-            data,
-        )
+        labels(EVENTS, source, tmp_path, data)
 
 
 @pytest.mark.parametrize('source', SOURCES)

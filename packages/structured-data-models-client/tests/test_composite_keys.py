@@ -86,6 +86,14 @@ FOR_EACH_OFFER = 'PREDICT COUNT(lines.*, 0, 30, days) FOR EACH offers.offer_id'
 VISITS_PER_OFFER = (
     'PREDICT COUNT(visits.*, 0, 30, days) FOR EACH offers.offer_id'
 )
+#: Parked features, refused until they land.
+SEVERAL_COLUMNS = (
+    'Waits for a route of two or more links to cross a link of several columns.'
+)
+NOT_A_KEY = (
+    'Waits for a link to a column that is not a primary key to be allowed '
+    'as a step of a written route.'
+)
 
 
 def _days(n: int) -> pd.Timestamp:
@@ -433,6 +441,7 @@ def test_a_foreign_key_of_two_columns_is_kept_apart_from_relationships(
     assert_no_hidden_name(schema, said)
 
 
+@pytest.mark.xfail(strict=True, reason=SEVERAL_COLUMNS)
 @pytest.mark.parametrize('route', ['duckdb', 'sqlite', 'custom'])
 def test_relationships_given_keep_the_declared_link_of_two_columns(
     route, tmp_path
@@ -463,10 +472,9 @@ def test_a_rebuilt_schema_uses_only_its_declared_relationships(
     rebuilt = Schema(schema.tables, links, source=schema.source)
     assert list(rebuilt.relationships) == links
     assert COMPOSITE_LINK not in links_printed(rebuilt)
-    with pytest.raises(
-        StructuredDataError, match='No configured relationship path connects'
-    ):
+    with pytest.raises(StructuredDataError) as refused:
         PredictiveQuery(THROUGH_OFFERS, rebuilt).labels(10, anchor_time=ANCHOR)
+    assert refused.value.details['reason'] == 'PQL_JOIN_MISSING_FOREIGN_KEY'
 
 
 @pytest.mark.parametrize('source', ['custom', 'partner', 'partial'])
@@ -481,15 +489,14 @@ def test_declared_non_sql_schema_does_not_infer_compound_links(
         assert COMPOSITE_LINK in links_printed(schema)
         rebuilt = Schema(schema.tables, [], source=schema.source)
         assert COMPOSITE_LINK not in links_printed(rebuilt)
-        with pytest.raises(
-            StructuredDataError,
-            match='No configured relationship path connects',
-        ):
+        with pytest.raises(StructuredDataError) as refused:
             PredictiveQuery(THROUGH_OFFERS, rebuilt).labels(
                 10, anchor_time=ANCHOR
             )
+    assert refused.value.details['reason'] == 'PQL_JOIN_MISSING_FOREIGN_KEY'
 
 
+@pytest.mark.xfail(strict=True, reason=SEVERAL_COLUMNS)
 def test_a_copied_or_pickled_schema_keeps_the_link_of_two_columns(tmp_path):
     import copy
     import pickle
@@ -511,8 +518,14 @@ def test_a_copied_or_pickled_schema_keeps_the_link_of_two_columns(tmp_path):
 @pytest.mark.parametrize('route', ROUTES)
 @pytest.mark.parametrize(
     'query',
-    [THROUGH_OFFERS, OFFERS_PER_PRODUCT],
-    ids=['lines through offers', 'offers per product'],
+    [
+        pytest.param(
+            THROUGH_OFFERS,
+            id='lines through offers',
+            marks=pytest.mark.xfail(strict=True, reason=SEVERAL_COLUMNS),
+        ),
+        pytest.param(OFFERS_PER_PRODUCT, id='offers per product'),
+    ],
 )
 def test_labels_through_a_table_keyed_by_two_columns(route, query, tmp_path):
     schema, _ = described(route, tmp_path)
@@ -522,6 +535,7 @@ def test_labels_through_a_table_keyed_by_two_columns(route, query, tmp_path):
 # --- a link to one column of a key of two ----------------------------------
 
 
+@pytest.mark.xfail(strict=True, reason=SEVERAL_COLUMNS)
 @pytest.mark.parametrize('route', ['frames', 'duckdb'])
 def test_a_link_to_one_column_of_the_key_is_read_as_the_whole_key(
     route, tmp_path
@@ -561,6 +575,7 @@ def test_a_link_to_one_column_of_the_key_is_read_as_the_whole_key(
     assert_labels_match(THROUGH_OFFERS, schema)
 
 
+@pytest.mark.xfail(strict=True, reason=NOT_A_KEY)
 def test_a_link_to_one_column_of_the_key_without_the_other_is_a_value():
     """`visits` holds an offer id and no product, so its link to
     `offers.offer_id` goes through the table of the offer ids' values, as a
@@ -687,6 +702,7 @@ def typed_expected(labels: pd.DataFrame, kind: str) -> list[float]:
     return answers
 
 
+@pytest.mark.xfail(strict=True, reason=SEVERAL_COLUMNS)
 @pytest.mark.parametrize('route', ['duckdb', 'frames'])
 @pytest.mark.parametrize('kind', sorted(PARTS))
 def test_every_part_of_a_key_folds_exactly(route, kind, tmp_path):
@@ -768,6 +784,7 @@ def snapshots() -> dict[str, pd.DataFrame]:
     return {'regions': regions, 'snapshots': snaps, 'events': events}
 
 
+@pytest.mark.xfail(strict=True, reason=SEVERAL_COLUMNS)
 def test_the_time_column_can_be_one_part_of_the_key():
     """`snapshots` is keyed by `(account_id, snapshot_date)`, whose second
     column is also its time column: it orders the rows as ever, and events
@@ -811,6 +828,7 @@ def test_the_time_column_can_be_one_part_of_the_key():
 # --- a window read through a key of several columns, on stored text --------
 
 
+@pytest.mark.xfail(strict=True, reason=SEVERAL_COLUMNS)
 def test_a_window_through_a_key_of_two_columns_reads_stored_text_times_as_times(
     tmp_path,
 ):

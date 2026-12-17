@@ -44,7 +44,7 @@ def held_to(monkeypatch: Any, available: int) -> None:
     )
 
 
-@pytest.mark.parametrize('shape', list(scale_shapes.SHAPES))
+@pytest.mark.parametrize('shape', scale_shapes.ANSWERED)
 def test_rows_past_the_memory_are_read_in_parts_with_the_same_labels(
     database, shape, tmp_path, monkeypatch
 ):
@@ -54,7 +54,7 @@ def test_rows_past_the_memory_are_read_in_parts_with_the_same_labels(
     with opened('duckdb', tables, tmp_path) as db:
         whole = labelled(shape, tables, db, query)
         # Two megabytes: less than the facts the examples' windows hold
-        # together, more than those of any one entity or shared parent.
+        # together, more than those of any one entity.
         held_to(monkeypatch, 2_000_000)
         parts = labelled(shape, tables, db, query)
     pd.testing.assert_frame_equal(parts, whole)
@@ -82,4 +82,4 @@ def test_rows_of_one_entity_past_the_memory_are_refused_naming_the_step(
     said = str(refused.value)
     assert 'facts.country_id' in said, said
     assert '1,000 bytes' in said, said
-    assert 'FOR EACH' in said and 'WHERE' in said, said
+    assert 'WHERE' in said, said

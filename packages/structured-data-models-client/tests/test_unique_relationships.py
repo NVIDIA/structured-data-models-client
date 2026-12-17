@@ -22,6 +22,15 @@ from sdm_client import (
 LINK = Relationship('Sales', 'ProductCode', 'Products', 'ProductCode')
 QUERY = 'PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Products.ProductKey'
 
+# Every test here follows `LINK`, to a column that is not the key.
+pytestmark = pytest.mark.xfail(
+    strict=True,
+    reason=(
+        'Waits for a link to a column declared unique to be allowed as a '
+        'step of a written route.'
+    ),
+)
+
 
 def shop():
     return {

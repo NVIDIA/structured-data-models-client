@@ -635,6 +635,11 @@ def targets() -> pd.DataFrame:
 
 
 TO_REGION = Relationship('stores', 'region', 'targets', 'region')
+#: The region link joins two columns that are not keys: refused until then.
+NOT_A_KEY = (
+    'Waits for a link to a column that is not a primary key to be allowed '
+    'as a step of a written route.'
+)
 
 
 def region_schema() -> Schema:
@@ -648,6 +653,7 @@ def region_schema() -> Schema:
         )
 
 
+@pytest.mark.xfail(strict=True, reason=NOT_A_KEY)
 def test_a_link_to_a_repeated_column_counts_each_row_once():
     request, caught = materialize(
         'PREDICT SUM(targets.amount, 0, 30, days) FOR EACH stores.sid',
@@ -673,6 +679,7 @@ def test_a_link_to_a_repeated_column_counts_each_row_once():
     assert mentioning(caught, 'stores.region', 'targets.region'), caught
 
 
+@pytest.mark.xfail(strict=True, reason=NOT_A_KEY)
 def test_the_table_of_values_is_the_union_of_both_sides():
     request, _ = materialize(
         'PREDICT SUM(targets.amount, 0, 30, days) FOR EACH stores.sid',
