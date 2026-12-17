@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from typing import Any
 
 import pandas as pd
@@ -26,7 +25,6 @@ def extract(
     anchor_time: Any,
     random_seed: int | None,
     max_iterations: int,
-    via: Sequence[str] = (),
     window_on: str | None = None,
 ) -> pd.DataFrame:
     for name, value, minimum in (
@@ -47,7 +45,7 @@ def extract(
             'random_seed must be an integer or None', code='INVALID_REQUEST'
         )
     call = {
-        'query': codec.question(query, via, window_on),
+        'query': codec.question(query, window_on),
         'size': size,
         'max_iterations': max_iterations,
         'anchor_time': _anchor(anchor_time),

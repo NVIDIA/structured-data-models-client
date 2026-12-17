@@ -349,21 +349,13 @@ def encode(message: dict[str, Any]) -> bytes:
     return data
 
 
-def question(
-    text: str, via: Sequence[str] = (), window_on: str | None = None
-) -> Any:
+def question(text: str, window_on: str | None = None) -> Any:
     r"""A query as the shared contract reads it: its text alone where it
-    gives neither, else its text, the link columns its paths must use
-    (``docs/development/designs/path-choice.md``) and the table whose time
-    its target's windows count by (``docs/development/designs/window-clock.md``)."""
-    if not via and window_on is None:
+    names no clock, else its text and the table whose time its target's
+    windows count by (``docs/development/designs/window-clock.md``)."""
+    if window_on is None:
         return text
-    asked: dict[str, Any] = {'text': text}
-    if via:
-        asked['via'] = list(via)
-    if window_on is not None:
-        asked['window_on'] = window_on
-    return asked
+    return {'text': text, 'window_on': window_on}
 
 
 def attachment(

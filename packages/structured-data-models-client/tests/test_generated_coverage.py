@@ -145,9 +145,9 @@ def run(case: Case, scratch: Path, source: str | None = None) -> Outcome:
                 }
                 if grown.candidates is not None:
                     options['candidates'] = grown.candidates
-                request = PredictiveQuery(
-                    case.query, schema, via=case.via
-                ).materialize(**options)
+                request = PredictiveQuery(case.query, schema).materialize(
+                    **options
+                )
         except StructuredDataError as error:
             return Outcome(None, error, [str(w.message) for w in caught])
     return Outcome(request, None, [str(w.message) for w in caught])

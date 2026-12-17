@@ -84,16 +84,11 @@ class PredictiveQuery:
     Args:
         query: PQL query text.
         data: A schema or mapping of table names to DataFrames.
-        via: The link columns the query's paths must use, each
-            ``'table.column'``, where two tables are joined by more than one
-            path. Parallel relationships require a choice here or a link named
-            in ``FOR EACH``. Rankings also require a choice between competing
-            event paths. Other equally preferred routes use the path most rows
-            follow and warn with the ``via`` for each alternative.
         window_on: The table whose time a window in the target counts by,
-            where several tables on the query's path have a time, e.g.
-            ``window_on='orders'``. Where exactly one does, it is used and
-            this need not be given.
+            such as ``window_on='orders'``. Left out, the aggregated table's
+            own time is the clock, and a middle table's time plays no part.
+            A table with no time takes the clock of the one table on its
+            route that has a time; where several do, name one here.
 
     Raises:
         StructuredDataError: If the query is empty or the data is invalid.
@@ -104,24 +99,13 @@ class PredictiveQuery:
         query: str,
         data: Schema | Mapping[str, pd.DataFrame],
         *,
-        via: Sequence[str] | None = None,
         window_on: str | None = None,
     ) -> None:
         if not isinstance(query, str) or not query.strip():
             raise StructuredDataError(
                 'query must be a non-empty string', code='INVALID_REQUEST'
             )
-        if via is not None and (
-            isinstance(via, str)
-            or not isinstance(via, Sequence)
-            or not all(isinstance(v, str) and v.strip() for v in via)
-        ):
-            raise StructuredDataError(
-                "via must be a list of link columns, such as ['orders.store_id']",
-                code='INVALID_REQUEST',
-            )
         self.text = query
-        self.via: tuple[str, ...] = () if via is None else tuple(via)
         if window_on is not None and (
             not isinstance(window_on, str) or not window_on.strip()
         ):
@@ -166,7 +150,6 @@ class PredictiveQuery:
             anchor_time,
             random_seed,
             max_iterations,
-            self.via,
             self.window_on,
         )
 
@@ -691,7 +674,6 @@ class PredictiveQuery:
                 self.text,
                 schema,
                 chosen,
-                self.via,
                 **(
                     {}
                     if self.window_on is None
@@ -722,7 +704,6 @@ class PredictiveQuery:
             num_forecasts=None if resolved is None else resolved.num_forecasts,
             refusal=None,
             columns=None if resolved is None else resolved.columns,
-            via=self.via,
             window_on=self.window_on,
             composite_entity=resolved is not None and resolved.composite_entity,
         )
@@ -816,10 +797,10 @@ class PredictiveQuery:
         return table, name
 
     def __repr__(self) -> str:
-        via = f', via={list(self.via)!r}' if self.via else ''
-        if self.window_on is not None:
-            via += f', window_on={self.window_on!r}'
-        return f'PredictiveQuery({self.text!r}, {self.schema!r}{via})'
+        clock = (
+            '' if self.window_on is None else f', window_on={self.window_on!r}'
+        )
+        return f'PredictiveQuery({self.text!r}, {self.schema!r}{clock})'
 
 
 #: `PREDICT <table>.<column>` is the plain column target, which is the only

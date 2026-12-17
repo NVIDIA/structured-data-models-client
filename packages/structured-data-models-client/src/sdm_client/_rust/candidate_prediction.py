@@ -155,7 +155,6 @@ def predict(
                     query.text,
                     None,
                     None,
-                    via=query.via,
                     window_on=query.window_on,
                 ),
                 indices,

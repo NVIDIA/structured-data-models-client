@@ -7,9 +7,8 @@
 
 Among paths of one kind, the run follows the one along which the most rows
 reach the other table, never the one whose link columns are merely filled
-in, and never one picked by name. One path serves the target and every
-filter on the same pair. `via` picks a path by its link columns. Every
-label is checked against pandas, on every kind of source.
+in, and never one picked by name. Every label is checked against pandas, on
+every kind of source.
 """
 
 from __future__ import annotations
@@ -28,7 +27,6 @@ from sdm_client import (
     PredictiveQuery,
     Relationship,
     Schema,
-    StructuredDataError,
 )
 
 SOURCES = ['frames', 'duckdb', 'sqlite', 'postgres', 'custom', 'partner']
@@ -231,16 +229,6 @@ def test_the_path_most_rows_follow_is_taken(source, product_reach, tmp_path):
     assert_labels(labels, sales_by(promotions(product_reach), through))
 
 
-@pytest.mark.parametrize('source', SOURCES)
-@pytest.mark.parametrize('through', ['product_id', 'customer_id'])
-def test_via_picks_the_path_whatever_the_data(source, through, tmp_path):
-    for product_reach in (True, False):
-        labels, _ = promotion_labels(
-            source, tmp_path, product_reach, via=[f'promotions.{through}']
-        )
-        assert_labels(labels, sales_by(promotions(product_reach), through))
-
-
 def test_the_warning_shows_the_via_that_picks_the_path_left():
     tables = promotions(True)
     with warnings.catch_warnings(record=True) as caught:
@@ -310,68 +298,3 @@ def test_a_filter_follows_the_explicit_path(source, tmp_path):
     hits = orders[orders['ship_date_id'].isin(weekend)]
     expected = {c: float((hits['customer_id'] == c).sum()) for c in range(25)}
     assert_labels(labels, expected)
-
-
-def test_the_target_and_its_filter_follow_one_path(tmp_path):
-    labels, _ = date_labels(
-        'frames',
-        tmp_path,
-        'PREDICT COUNT(orders.* WHERE dates.weekend = 1, 0, 30, days) '
-        'FOR EACH dates.date_id',
-        via=['orders.ship_date_id'],
-    )
-    tables = dated_orders()
-    orders = in_window(tables['orders'], 'ts')
-    weekend = set(
-        tables['dates'].loc[tables['dates']['weekend'] == 1, 'date_id']
-    )
-    expected = {
-        d: float((orders['ship_date_id'] == d).sum()) if d in weekend else 0.0
-        for d in range(200)
-    }
-    assert_labels(labels, expected)
-
-
-@pytest.mark.parametrize(
-    ('via', 'said'),
-    [
-        (['orders.ts'], 'orders.ts'),
-        (['orders.customer_id'], 'orders.customer_id'),
-        (['orders.order_date_id', 'orders.ship_date_id'], 'together'),
-    ],
-)
-def test_a_via_that_picks_nothing_is_refused_before_reading(
-    via, said, tmp_path
-):
-    with pytest.raises(StructuredDataError) as raised:
-        date_labels(
-            'frames',
-            tmp_path,
-            'PREDICT COUNT(orders.*, 0, 30, days) FOR EACH dates.date_id',
-            via=via,
-        )
-    assert said in str(raised.value)
-
-
-def test_via_is_kept_with_the_query():
-    query = PredictiveQuery(
-        'PREDICT COUNT(orders.*, 0, 30, days) FOR EACH dates.date_id',
-        Schema.from_data(
-            dated_orders(),
-            primary_keys=DATE_KEYS,
-            time_columns={'orders': 'ts'},
-            relationships=DATE_LINKS,
-        ),
-        via=['orders.ship_date_id'],
-    )
-    assert query.via == ('orders.ship_date_id',)
-
-
-@pytest.mark.parametrize('via', ['orders.ship_date_id', [1], ['']])
-def test_via_must_be_a_list_of_link_columns(via):
-    with pytest.raises(StructuredDataError):
-        PredictiveQuery(
-            'PREDICT COUNT(orders.*, 0, 30, days) FOR EACH dates.date_id',
-            Schema.from_data(dated_orders(), primary_keys=DATE_KEYS),
-            via=via,
-        )

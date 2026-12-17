@@ -91,8 +91,8 @@ def described(source, data, scratch, *, links=None, check_keys=True):
         )
 
 
-def materialized(schema, neighbors, *, via=None):
-    return PredictiveQuery(QUERY, schema, via=via).materialize(
+def materialized(schema, neighbors):
+    return PredictiveQuery(QUERY, schema).materialize(
         model=KumoRelational(),
         indices=[10, 20],
         anchor_time=ANCHOR + pd.Timedelta(days=60),

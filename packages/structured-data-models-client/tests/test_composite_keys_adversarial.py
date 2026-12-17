@@ -554,10 +554,7 @@ def ask(got: Opened, query: str, **options: Any) -> Answer:
         warnings.simplefilter('always')
         try:
             predictive = PredictiveQuery(
-                query,
-                got.schema,
-                via=options.pop('via', None),
-                **own_clock(query, got.schema),
+                query, got.schema, **own_clock(query, got.schema)
             )
             answer.request = predictive.materialize(**options)
         except StructuredDataError as error:

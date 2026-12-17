@@ -6265,7 +6265,9 @@
           "rust/crates/sdm-plan/src/choose.rs",
           "rust/crates/sdm-plan/src/ambiguity.rs",
           "rust/crates/sdm-plan/src/lib.rs",
-          "rust/crates/sdm-plan/src/search.rs"
+          "rust/crates/sdm-plan/src/search.rs",
+          "rust/crates/sdm-pql/src/validator/join.rs",
+          "rust/crates/sdm-pql/src/routes.rs"
         ],
         "operations": [
           "validate_query",
@@ -6278,11 +6280,11 @@
       "scope": {
         "scenarios": {
           "refs": [],
-          "reason": "Which path a query follows is a query option; its focused tests check the path picked and the refusal."
+          "reason": "The path a query follows is written in its text; its focused tests check the labels along it and the refusals without one."
         },
         "input_paths": {
           "refs": [],
-          "reason": "via travels with the query text on every input route; its focused tests cover the routes."
+          "reason": "A written path is part of the query text on every input route; its focused tests cover the routes."
         },
         "type_contracts": {
           "refs": [],
@@ -6338,7 +6340,7 @@
       }
     }
   ],
-  "public_api_snapshot_sha256": "a6ba79d8064abc5cef3f17513385fa6451fdab74f66410eede54f61188ffab30",
+  "public_api_snapshot_sha256": "7bf6169b02ee9066e2237bfcbd6a318f8b696a1578b1b986bb89d3833d326e35",
   "api_inventory": {
     "python": {
       "sdm_api.Endpoint": {
@@ -7175,7 +7177,7 @@
           },
           {
             "test": "packages/structured-data-models-client/tests/test_ambiguous_links.py::test_naming_a_link_predicts_for_the_table_it_points_at",
-            "behavior": "via names the link columns the query paths must use."
+            "behavior": "A path written in the aggregation follows one of two links into the entity's table; the request predicts for that table and keeps both links."
           }
         ]
       },
@@ -13561,6 +13563,21 @@
       "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
       "record": "api_contracts/results-merge",
       "reason": "Candidate-scoring merges sum reported work across runs, propagate incomplete results, and preserve unrelated endpoint metadata."
+    },
+    {
+      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "record": "public_api_snapshot_sha256",
+      "reason": "PredictiveQuery no longer takes via: a query writes the path an aggregation follows in its own text, its columns joined by ->."
+    },
+    {
+      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "record": "api_inventory",
+      "reason": "Removes PredictiveQuery(via=). Migration: write the path in the aggregation, such as COUNT(orders.ship_date_id -> orders.*, 0, 30, days). The PredictiveQuery assertion states the written path."
+    },
+    {
+      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "record": "api_contracts/path-choice",
+      "reason": "The Python side moves from via to a path written in the query, and the engine files that check a written path join the owners. The Java side keeps via until the Java client follows."
     }
   ],
   "capabilities": [

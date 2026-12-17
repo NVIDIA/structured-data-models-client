@@ -207,7 +207,7 @@ def labels_and_warnings(
         warnings.simplefilter('always')
         built = schema(links, via=via, **tables)
         request = PredictiveQuery(
-            query, built, via=via, **own_clock(query, built)
+            query, built, **own_clock(query, built)
         ).materialize(
             indices=[0],
             model=KumoRelational(),

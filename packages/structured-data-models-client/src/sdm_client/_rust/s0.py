@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from sdm_client._rust import errors, results
@@ -40,7 +39,6 @@ def validate(
     text: str,
     schema: dict[str, Any],
     profile: str,
-    via: Sequence[str] = (),
     window_on: str | None = None,
     *,
     defer_refusal_warnings: bool = False,
@@ -62,7 +60,7 @@ def validate(
         'profile': _profile(profile),
     }
     attachments = {
-        1: codec.attachment(codec.question(text, via, window_on)),
+        1: codec.attachment(codec.question(text, window_on)),
         2: codec.attachment(schema),
     }
     kept: list[dict[str, Any]] = []
