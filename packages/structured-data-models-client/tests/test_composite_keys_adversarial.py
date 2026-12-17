@@ -700,6 +700,8 @@ class Case:
     printed: tuple[str, ...] = ()
     #: A foreign key part is of another type than the parent's.
     drifts: bool = False
+    #: The child rows reported as reaching no parent: (missing, unmatched).
+    unlinked: tuple[int, int] | None = None
 
 
 def _cases() -> Iterator[tuple[str, Case]]:
@@ -750,6 +752,8 @@ CASES: dict[str, Case] = {
     'key order': Case(order_world),
     # A key of one column held as two number types (`fallback-number-keys.md`):
     # `3.0` meets `3`, `2.5` and NaN meet nothing, a null meets nothing.
+    # Each key is held by 4 children, one per day of OFFSETS: NaN and the
+    # null are 8 missing rows, 2.5 is 4 unmatched ones.
     'float key to int key': Case(
         lambda: keyed_world(
             [(1,), (2,), (3,)],
@@ -759,7 +763,9 @@ CASES: dict[str, Case] = {
         ),
         ONE_PART_COUNTS,
         indices=(0, 1, 2),
+        unlinked=(8, 4),
     ),
+    # 1.50 meets nothing: 4 unmatched rows.
     'decimal key to int key': Case(
         lambda: keyed_world(
             [(1,), (2,)],
@@ -769,6 +775,7 @@ CASES: dict[str, Case] = {
         ),
         ONE_PART_COUNTS,
         indices=(0, 1),
+        unlinked=(0, 4),
     ),
     'pairs in another order': Case(
         pairs_world,
@@ -892,6 +899,14 @@ def test_each_label_is_the_plain_join(
         rows = got.oracle(rows)
         assert_labels(answer, rows, case.aggregation, case.entities)
         assert not [t for t in answer.said if 'repeat' in t.lower()]
+        if case.unlinked is not None:
+            missing, unmatched = case.unlinked
+            reported = [t for t in answer.said if 'unmatched keys' in t]
+            assert [
+                f'children.a has {missing} missing and {unmatched} unmatched '
+                'keys for parents.a' in t
+                for t in reported
+            ] == [True], reported
         if case.printed:
             printed = got.schema.link_report().to_text()
             assert any(p in printed for p in case.printed), printed

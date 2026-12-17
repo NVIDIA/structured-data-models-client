@@ -3,14 +3,39 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
-  "code": "INVALID_REQUEST",
-  "one_of": [],
-  "refusal": "required-links",
-  "says": [
-   "required links",
-   "requested target windows",
-   "Repair missing parents or bridge entries"
-  ]
+  "labels": [
+   {
+    "2023-12-02": [
+     [{"type": "int", "value": 1}, {"type": "float", "value": 22.5}],
+     [{"type": "int", "value": 2}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 3}, {"type": "float", "value": 22.5}],
+     [{"type": "int", "value": 4}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 5}, {"type": "float", "value": 0.0}]
+    ],
+    "2024-01-01": [
+     [{"type": "int", "value": 1}, {"type": "float", "value": 21.0}],
+     [{"type": "int", "value": 2}, {"type": "float", "value": 65.0}],
+     [{"type": "int", "value": 3}, {"type": "float", "value": 39.5}],
+     [{"type": "int", "value": 4}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 5}, {"type": "float", "value": 0.0}]
+    ],
+    "2024-01-31": [
+     [{"type": "int", "value": 1}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 2}, {"type": "float", "value": 124.5}],
+     [{"type": "int", "value": 3}, {"type": "float", "value": 54.5}],
+     [{"type": "int", "value": 4}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 5}, {"type": "float", "value": 0.0}]
+    ],
+    "2024-03-01": [
+     [{"type": "int", "value": 1}, {"type": "float", "value": 133.5}],
+     [{"type": "int", "value": 2}, {"type": "float", "value": 98.0}],
+     [{"type": "int", "value": 3}, {"type": "float", "value": 171.5}],
+     [{"type": "int", "value": 4}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 5}, {"type": "float", "value": 0.0}]
+    ]
+   }
+  ],
+  "task": "regression"
  },
  "indices": [
   {

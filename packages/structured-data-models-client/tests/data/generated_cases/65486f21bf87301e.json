@@ -3,14 +3,15 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
-  "code": "INVALID_REQUEST",
-  "one_of": [],
-  "refusal": "required-links",
-  "says": [
-   "required links",
-   "requested target windows",
-   "Repair missing parents or bridge entries"
-  ]
+  "labels": [
+   {
+    "2024-03-01": [
+     [{"type": "str", "value": "Nice"}, {"type": "float", "value": 4.5}],
+     [{"type": "str", "value": "Paris"}, {"type": "float", "value": 37.5}]
+    ]
+   }
+  ],
+  "task": "regression"
  },
  "indices": [
   {

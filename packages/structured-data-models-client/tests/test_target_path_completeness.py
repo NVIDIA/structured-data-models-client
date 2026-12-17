@@ -2,7 +2,15 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""A complete multi-hop target cannot silently discard in-window facts."""
+"""A multi-hop target counts a row that reaches no parent for nobody, and
+says so.
+
+A child row whose link is empty or names no parent counts toward no
+entity; the run reports it once per link, with the counts, and goes on.
+"""
+
+import re
+import warnings
 
 import pandas as pd
 import pytest
@@ -31,6 +39,66 @@ SEVERAL_COLUMNS = (
 def query_for(broken: str) -> str:
     """The category totals along the route `fixture(broken)` links."""
     return BRIDGE_QUERY if broken.startswith('bridge') else QUERY
+
+
+def unlinked(caught) -> list[str]:
+    """The reports of rows reaching no parent, among the warnings `caught`,
+    each up to its counts."""
+    return [
+        re.sub(r'\. These rows .*', '', str(w.message))
+        for w in caught
+        if 'unmatched keys' in str(w.message)
+    ]
+
+
+def labelled(schema, query: str = QUERY, n: int = 4) -> tuple[dict, list]:
+    """Each category's label at `ANCHOR`, and the reports of the run."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        labels = PredictiveQuery(query, schema).labels(n, anchor_time=ANCHOR)
+    return labels.set_index('ENTITY').TARGET.to_dict(), unlinked(caught)
+
+
+def report(source: str, target: str, missing: int, unmatched: int) -> str:
+    return (
+        f'[FRAME_SCHEMA] {source} has {missing} missing and {unmatched} '
+        f'unmatched keys for {target}'
+    )
+
+
+#: Each product's sales in the window, (ANCHOR, ANCHOR + 30 days]: days 1,
+#: 10, 10 and 30, spending 2, 3, 3 and 5 times its key, 13 times in all.
+#: Categories 10, 20 and 30 hold products 1 and 2, 3, and 4: 39, 39, 52.
+VALID = {10: 39.0, 20: 39.0, 30: 52.0, 40: 0.0}
+#: Through the bridge, category 20 also holds product 2: 26 + 39.
+BRIDGED = {10: 39.0, 20: 65.0, 30: 52.0, 40: 0.0}
+SALES = ('Sales.ProductKey', 'Products.ProductKey')
+PRODUCTS = ('Products.CategoryKey', 'Categories.CategoryKey')
+#: Each broken fixture's labels and report. The day-10 sales (2 of each
+#: product) name no product: each product keeps 2 + 5 times its key.
+#: Product 4 names no category, or the bridge holds no row of it: category
+#: 30 gets 0. An extra bridge row names no category and counts for nobody.
+BROKEN = {
+    'sale': ({10: 21.0, 20: 21.0, 30: 28.0, 40: 0.0}, [report(*SALES, 0, 8)]),
+    'sale-null': (
+        {10: 21.0, 20: 21.0, 30: 28.0, 40: 0.0},
+        [report(*SALES, 8, 0)],
+    ),
+    'product': ({**VALID, 30: 0.0}, [report(*PRODUCTS, 0, 1)]),
+    'product-null': ({**VALID, 30: 0.0}, [report(*PRODUCTS, 1, 0)]),
+    'bridge': ({**BRIDGED, 30: 0.0}, []),
+    'bridge-extra': (
+        BRIDGED,
+        [
+            report(
+                'ProductCategories.CategoryKey',
+                'Categories.CategoryKey',
+                0,
+                1,
+            )
+        ],
+    ),
+}
 
 
 @pytest.mark.xfail(strict=True, reason=NOT_A_KEY)
@@ -261,33 +329,36 @@ def fixture(broken):
 
 
 @pytest.mark.parametrize('source', SOURCES)
-@pytest.mark.parametrize(
-    'broken',
-    [
-        'sale',
-        'sale-null',
-        'product',
-        'product-null',
-        'bridge',
-        'bridge-extra',
-        'duplicate',
-    ],
-)
-def test_multi_hop_labels_refuse_incomplete_or_ambiguous_paths(
+@pytest.mark.parametrize('broken', sorted(BROKEN))
+def test_multi_hop_labels_count_unlinked_rows_for_nobody(
     source, broken, tmp_path
 ):
+    """A row that reaches no parent on the route counts toward no category,
+    every other row keeps its label, and the run reports the row's link.
+
+    Assumptions:
+    - `BROKEN` holds the hand labels and reports of each fixture.
+    """
     data, links = fixture(broken)
+    with described(source, data, tmp_path, links=links) as schema:
+        labels, reports = labelled(schema, query_for(broken))
+    assert (labels, reports) == BROKEN[broken]
+
+
+@pytest.mark.parametrize('source', SOURCES)
+def test_multi_hop_labels_refuse_an_ambiguous_path(source, tmp_path):
+    """A product key two rows hold leaves a sale two products: the labels
+    are refused.
+
+    Assumptions:
+    - Product 1's row is held twice.
+    """
+    data, links = fixture('duplicate')
     with pytest.raises(StructuredDataError) as raised:
         with described(
-            source,
-            data,
-            tmp_path,
-            links=links,
-            check_keys=broken != 'duplicate',
+            source, data, tmp_path, links=links, check_keys=False
         ) as schema:
-            PredictiveQuery(query_for(broken), schema).labels(
-                4, anchor_time=ANCHOR
-            )
+            PredictiveQuery(QUERY, schema).labels(4, anchor_time=ANCHOR)
     assert raised.value.code == 'INVALID_REQUEST'
     assert any(
         word in str(raised.value).lower()
@@ -296,19 +367,32 @@ def test_multi_hop_labels_refuse_incomplete_or_ambiguous_paths(
 
 
 @pytest.mark.parametrize('source', SOURCES)
-def test_materialization_checks_complete_targets_before_small_graph_samples(
+def test_materialization_counts_complete_targets_despite_small_graph_samples(
     source, tmp_path
 ):
+    """With one neighbour a hop, the context labels are still the totals of
+    every row: product 4, in no category through the bridge, counts for
+    nobody.
+
+    Assumptions:
+    - The bridge holds no row of product 4.
+    """
     data, links = fixture('bridge')
     with described(source, data, tmp_path, links=links) as schema:
-        with pytest.raises(StructuredDataError, match='reach'):
-            PredictiveQuery(BRIDGE_QUERY, schema).materialize(
-                indices=[10],
-                anchor_time=ANCHOR + pd.Timedelta(days=60),
-                context_anchor_time=ANCHOR,
-                num_context_samples=4,
-                num_neighbors=[1, 1, 1],
-            )
+        request = PredictiveQuery(BRIDGE_QUERY, schema).materialize(
+            indices=[10],
+            anchor_time=ANCHOR + pd.Timedelta(days=60),
+            context_anchor_time=ANCHOR,
+            num_context_samples=4,
+            num_neighbors=[1, 1, 1],
+        )
+    from customer_journeys import frame
+
+    context = frame(request.payloads[0]['context']['instance_table'])
+    assert context.set_index('__kumo_entity_ref_0').TARGET.to_dict() == {
+        **BRIDGED,
+        30: 0.0,
+    }
 
 
 @pytest.mark.parametrize('source', SOURCES)
@@ -335,6 +419,12 @@ def test_outside_window_unlinked_sales_do_not_invalidate_totals(
 def test_target_where_does_not_waive_required_link_integrity(
     source, matches_filter, tmp_path
 ):
+    """Whether the filter keeps the sales naming no product or not, they
+    count for nobody and are reported.
+
+    Assumptions:
+    - The 8 day-10 sales name product 999.
+    """
     data, links = fixture('sale')
     data['Sales']['Included'] = True
     data['Sales'].loc[data['Sales'].ProductKey == 999, 'Included'] = (
@@ -344,8 +434,7 @@ def test_target_where_does_not_waive_required_link_integrity(
         'Sales.Amount,', 'Sales.Amount WHERE Sales.Included = TRUE,'
     )
     with described(source, data, tmp_path, links=links) as schema:
-        with pytest.raises(StructuredDataError, match='reach'):
-            PredictiveQuery(text, schema).labels(4, anchor_time=ANCHOR)
+        assert labelled(schema, text) == BROKEN['sale']
 
 
 @pytest.mark.parametrize('source', SOURCES)
@@ -433,16 +522,20 @@ def test_target_path_validation_is_fresh_for_the_next_request():
         time_columns={'Sales': 'PurchasedAt'},
         relationships=links,
     )
-    query = PredictiveQuery(QUERY, schema)
-    assert len(query.labels(4, anchor_time=ANCHOR)) == 4
+    assert labelled(schema) == (VALID, [])
     changed = data['Products'].copy()
     changed.loc[changed.ProductKey == 4, 'CategoryKey'] = 999
     source.tables['Products'] = arrow(changed)
-    with pytest.raises(StructuredDataError, match='reach'):
-        query.labels(4, anchor_time=ANCHOR)
+    assert labelled(schema) == BROKEN['product']
 
 
 def test_target_operators_sharing_a_window_reuse_integrity_reads():
+    """Two targets along the same route read the sales' links once, to
+    count the sales naming no product.
+
+    Assumptions:
+    - The source reads a column whole when the run counts its links.
+    """
     from customer_journeys import PartialPartnerSource
     from generated_sources import arrow
     from test_chain_aggregation_integrity import KEYS
@@ -457,8 +550,8 @@ def test_target_operators_sharing_a_window_reuse_integrity_reads():
             if (
                 isinstance(request, Scan)
                 and request.table.table == 'Sales'
-                and set(request.columns) == {'ProductKey', 'PurchasedAt'}
-                and request.limit == self.capabilities().fallback.max_rows + 1
+                and tuple(request.columns) == ('ProductKey',)
+                and not request.filters
             ):
                 self.validation_reads += 1
             return super().answer(request, expected)

@@ -306,9 +306,14 @@ def test_two_links_aggregate_what_each_entity_reaches(aggregate):
     assert any(want)
 
 
-def test_a_null_key_on_the_required_target_path_is_rejected():
+def test_a_null_key_on_the_required_target_path_counts_for_nobody():
     """The last detail has no order and the last order no territory. Their
-    amounts are in the window and belong to nobody."""
+    amounts are in the window and count for nobody: each territory gets what
+    it reaches, and the run reports the two links once each.
+
+    Assumptions:
+    - `expected` drops a row whose key is empty on the way.
+    """
     frame = details()
     assert pd.isna(frame.oid.iloc[-1])
     unowned = frame[
@@ -322,10 +327,26 @@ def test_a_null_key_on_the_required_target_path_is_rejected():
         'FOR EACH territories.tid',
         schema(TWO_HOPS, keep_unlinked=True),
     )
-    with pytest.raises(
-        StructuredDataError, match='required links.*details.oid'
-    ):
-        query.labels(10, anchor_time=ANCHOR)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        got = query.labels(10, anchor_time=ANCHOR)
+    labels = pd.DataFrame(
+        {
+            'entity': got.ENTITY.astype(int),
+            'anchor': pd.to_datetime(got.ANCHOR_TIMESTAMP),
+            'label': got.TARGET.astype(float),
+        }
+    )
+    assert_every_entity_at_the_anchor(labels)
+    assert labels.label.tolist() == expected(labels, TWO_HOPS, 'SUM')
+    reports = [
+        str(w.message) for w in caught if 'unmatched keys' in str(w.message)
+    ]
+    assert [
+        any(f'{link} has 1 missing and 0 unmatched keys' in t for t in reports)
+        for link in ('details.oid', 'orders.tid')
+    ] == [True, True]
+    assert len(reports) == 2
 
 
 # --- three links -------------------------------------------------------------

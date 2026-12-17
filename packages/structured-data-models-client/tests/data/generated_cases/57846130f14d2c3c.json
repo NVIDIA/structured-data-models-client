@@ -4,12 +4,11 @@
  "context_anchor_time": "2024-03-01",
  "expected": {
   "code": "INVALID_REQUEST",
-  "one_of": [
-   "required links",
+  "one_of": [],
+  "refusal": "no-context",
+  "says": [
    "Failed to collect any context examples"
-  ],
-  "refusal": "required-links-or-no-context",
-  "says": []
+  ]
  },
  "indices": [
   {

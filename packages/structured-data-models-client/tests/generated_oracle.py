@@ -41,10 +41,12 @@ search:
   steps, read from its own side, break has no label (a step into a
   table of values breaks on a null, not on a value nothing else holds);
   any other entity joined to no row gets 0 for `SUM`, `COUNT` and `COUNT_DISTINCT` and no
-  label otherwise. For multi-hop targets (approved 7 Dec), every required
-  link of an in-window fact must exist, including intermediate bridge
-  entries. Missing links refuse instead of silently dropping facts; an
-  optional final child and existing single-hop behavior are preserved.
+  label otherwise.
+- **Unlinked rows** (owner, 17 Dec). A row whose link is empty (null or
+  NaN) or names no row of its parent counts for nobody, on a route of any
+  length; the run goes on and reports each such link once, with the rows
+  it leaves empty and those it leaves unmatched: every link a route of
+  the query walks, and every link of a key of several columns.
 - **Window** `(anchor + start, anchor + end]` on the date the window
   counts by: the aggregated table's own time; where it has none, the date
   `ON` names, read along its path (a null or dangling link reads none); a
@@ -129,7 +131,8 @@ class Link:
 
 def links_of(grown: Any) -> list[Link]:
     """The declared links; one naming a column of a key of several, from a
-    table holding every column of it, is read as the whole key."""
+    table holding every column of it, is read as the whole key: the column
+    named for its key column, the key's own names for the others."""
     out = []
     for relationship in grown.links:
         child, parent = relationship.source_table, relationship.target_table
@@ -140,7 +143,13 @@ def links_of(grown: Any) -> list[Link]:
             and relationship.target_column in key_columns
             and all(c in grown.tables[child].columns for c in key_columns)
         ):
-            out.append(Link(child, key_columns, parent, key_columns, False))
+            named = tuple(
+                relationship.source_column
+                if column == relationship.target_column
+                else column
+                for column in key_columns
+            )
+            out.append(Link(child, named, parent, key_columns, False))
             continue
         column = relationship.target_column
         held = grown.tables[parent][column].dropna()
@@ -608,18 +617,8 @@ def answer(case: Any, *, context_anchor: pd.Timestamp | None = None) -> Answer:
     result = Answer(
         task_of(question), entities, members, unlabelled, route, static
     )
-    if context_anchor is not None:
-        empty = no_context(case, result, context_anchor)
-        try:
-            require_complete(case, result, context_anchor)
-        except NoAnswer as no:
-            if empty:
-                # Both causes are independently proved. Refusal order is
-                # not a semantic promise; neither permits returning totals.
-                raise NoAnswer('required-links-or-no-context', str(no)) from no
-            raise
-        if empty:
-            raise NoAnswer('no-context')
+    if context_anchor is not None and no_context(case, result, context_anchor):
+        raise NoAnswer('no-context')
     return result
 
 
@@ -636,37 +635,89 @@ def context_anchors(case: Any, latest: pd.Timestamp) -> Iterator[pd.Timestamp]:
         anchor -= step
 
 
-def require_complete(case: Any, found: Answer, latest: pd.Timestamp) -> None:
-    """Approved required-link completeness for multi-hop target windows.
-
-    Check actual row joins, including every outgoing bridge edge, before
-    target or entity filters. A missing required parent or intermediate
-    bridge entry has no complete answer. A parent need not have a final
-    child entity. Single logical links retain their prior semantics. A
-    middle table's time plays no part: a row reached carries every
-    obligation of the steps after it, whenever it is dated.
-    """
-    route = found.route
-    if not case.question.windowed or route is None or len(route) < 2:
-        return
-    tables = case.grown.tables
-    when = times(case)
-    for anchor in context_anchors(case, latest):
-        lower = anchor + pd.Timedelta(days=case.question.start)
-        upper = anchor + pd.Timedelta(days=case.question.end)
-        rows = set(when.index[(when > lower) & (when <= upper)])
-        for index, step in enumerate(route):
-            pairs = walk(tables, (step,), step.start)
-            pairs = pairs[pairs['row'].isin(rows)]
-            final_child = index == len(route) - 1 and not step.forward
-            missing = rows - set(pairs['row'])
-            if missing and not final_child:
-                raise NoAnswer(
-                    'required-links',
-                    f'{step.link.named}: rows {sorted(missing)} have no '
-                    f'required match in {step.end}',
+def unlinked(
+    case: Any, found: Answer
+) -> dict[tuple[str, str], tuple[int, int]]:
+    """The links the run reports, each as (child, parent) named as the
+    report names them, with its rows left empty and those left unmatched:
+    the links the routes of the query walk, and every link of a key of
+    several columns. A link whose rows all match is not reported."""
+    question = case.question
+    grown = case.grown
+    links = links_of(grown)
+    walked: list[Link] = [s.link for s in found.route or ()]
+    home, home_column = grown.entity.split('.')
+    values = home_column if grown.topology.entity == 'value' else None
+    static_read = {'linked-static': 'd0', 'parent-static': 'countries'}
+    if question.target in static_read:
+        route = read_route(
+            case,
+            home,
+            static_read[question.target],
+            'target',
+            grown.read,
+            values,
+        )
+        walked += [s.link for s in route]
+    if question.filter == 'entity-linked':
+        route = read_route(case, home, 'facts', 'entity', values=values)
+        walked += [s.link for s in route]
+    # A filter on another table's column is the aggregation's own.
+    if question.windowed and question.filter in REFERENCED:
+        on = REFERENCED[question.filter][0]
+        walked += [
+            s.link for s in read_route(case, 'facts', on, 'filter', grown.read)
+        ]
+    if (
+        question.windowed
+        and question.filter in ('linked-text', 'linked-number')
+    ) or question.target == 'rank-linked':
+        walked += up_links(grown, 'facts', 'd0')
+    # A table of a column's values is the run's own: no link of the data.
+    walked = [
+        link
+        for link in walked
+        if not link.child.startswith('values of')
+        and not link.parent.startswith('values of')
+    ]
+    walked += [link for link in links if len(link.parent_columns) > 1]
+    out: dict[tuple[str, str], tuple[int, int]] = {}
+    for link in walked:
+        missing, unmatched = _unlinked_rows(grown.tables, link)
+        if missing or unmatched:
+            out[
+                (
+                    _named(link.child, link.child_columns),
+                    _named(link.parent, link.parent_columns),
                 )
-            rows = set(pairs['at'])
+            ] = (missing, unmatched)
+    return out
+
+
+def _named(table: str, columns: tuple[str, ...]) -> str:
+    """A link's end as the report names it."""
+    if len(columns) == 1:
+        return f'{table}.{columns[0]}'
+    return f'{table}.({", ".join(columns)})'
+
+
+def _unlinked_rows(
+    tables: dict[str, pd.DataFrame], link: Link
+) -> tuple[int, int]:
+    """The child's rows whose link is empty in some column, and those whose
+    values, of their types, name no row of the parent."""
+    child = tables[link.child][list(link.child_columns)].astype(object)
+    parent = tables[link.parent][list(link.parent_columns)].astype(object)
+    empty = child.isna().any(axis=1)
+    held = {
+        tuple(f'{_kind(v)}:{_plain(v)!r}' for v in row)
+        for row in parent[parent.notna().all(axis=1)].itertuples(index=False)
+    }
+    named = [
+        tuple(f'{_kind(v)}:{_plain(v)!r}' for v in row)
+        for row in child[~empty].itertuples(index=False)
+    ]
+    return int(empty.sum()), sum(1 for row in named if row not in held)
 
 
 def dtype_of(series: pd.Series) -> str:

@@ -27,6 +27,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import warnings
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
@@ -88,7 +89,13 @@ class Known:
 
 
 #: The oracle's rules that read the aggregation's route.
-ROUTED = ('required-links', 'required-links-or-no-context', 'no-context')
+ROUTED = ('no-context',)
+#: A report of a link's rows that reach no parent: child, empty rows,
+#: unmatched rows, parent.
+UNLINKED = re.compile(
+    r'\[FRAME_SCHEMA\] (.+) has (\d+) missing and (\d+) unmatched keys '
+    r'for (.+?)\. These rows remain unlinked'
+)
 
 #: What the generator found and is not fixed yet; the first entry that
 #: applies marks the case. Strict: a case that starts passing fails the
@@ -223,6 +230,13 @@ def judge(case: Case, outcome: Outcome) -> list[str]:
         return problems
     if expected is None:
         return [*problems, f'answered where the oracle refuses: {reason}']
+    reported = {}
+    for said in outcome.said:
+        for child, missing, unmatched, parent in UNLINKED.findall(said):
+            reported[(child, parent)] = (int(missing), int(unmatched))
+    want_reports = oracle.unlinked(looked, expected)
+    if reported != want_reports:
+        problems.append(f'reports {reported}, the oracle counts {want_reports}')
     request = outcome.request
     parts = request.parts or (request,)
     kinds = {part.task.kind for part in parts}

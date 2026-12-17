@@ -91,16 +91,28 @@ def test_complete_paths_count_distinct_equal_valued_facts_once(
 
 
 @pytest.mark.parametrize(
-    'broken',
+    'broken,label,reports',
     [
-        'null',
-        'missing-parent',
-        'missing-category',
-        'missing-bridge',
-        'broken-extra-bridge',
+        # Fact 1 has no p1: fact 2's 10 is left.
+        ('null', 10.0, {('facts.p1_id', 'p1.p1_id'): (1, 0)}),
+        ('missing-parent', 10.0, {('facts.p1_id', 'p1.p1_id'): (0, 1)}),
+        # p1 row 1 names no p2: both facts count for nobody.
+        ('missing-category', 0.0, {('p1.p2_id', 'p2.p2_id'): (0, 1)}),
+        # Fact 2 has no bridge row; no bridge row names a missing parent.
+        ('missing-bridge', 10.0, {}),
+        # Fact 1 keeps its good bridge row to p2 1.
+        ('broken-extra-bridge', 20.0, {('bridge.p2_id', 'p2.p2_id'): (0, 1)}),
     ],
 )
-def test_required_links_refuse_incomplete_paths(broken):
+def test_an_unlinked_row_counts_for_nobody_and_is_reported(
+    broken, label, reports
+):
+    """A row whose link is empty or names no parent counts toward no
+    entity, and each such link is reported with its counts.
+
+    Assumptions:
+    - Both facts, worth 10 each, fall in the window and reach p2 1.
+    """
     case = fixture('bridge' if 'bridge' in broken else 'chain')
     tables = case.grown.tables
     if broken == 'null':
@@ -112,11 +124,10 @@ def test_required_links_refuse_incomplete_paths(broken):
     elif broken == 'missing-bridge':
         tables['bridge'] = tables['bridge'][tables['bridge'].fid != 2]
     else:
-        # The same sale also has a good edge: set membership alone cannot
-        # establish that every required link is intact.
         tables['bridge'].loc[0, 'p2_id'] = 99
-    with pytest.raises(oracle.NoAnswer, match='required-links'):
-        oracle.answer(case, context_anchor=ANCHOR)
+    found = oracle.answer(case, context_anchor=ANCHOR)
+    assert oracle.label(case, found, 1, ANCHOR) == label
+    assert oracle.unlinked(case, found) == reports
 
 
 def test_final_optional_child_absence_keeps_zero():
@@ -233,61 +244,83 @@ def test_single_hop_preserves_permissive_unlinked_rows():
     assert oracle.label(case, found, 1, ANCHOR) == 10.0
 
 
-@pytest.mark.parametrize('days,refuses', [(0, False), (30, True), (31, False)])
-def test_completeness_uses_open_lower_closed_upper_window(days, refuses):
+@pytest.mark.parametrize('days', [0, 30, 31])
+def test_an_unlinked_row_is_reported_whatever_its_date(days):
+    """A fact naming no p1 is reported, in the window or out of it, and
+    counts for nobody.
+
+    Assumptions:
+    - Fact 1 names p1 99, dated `days` after the anchor; fact 2, worth 10,
+      is in the window.
+    """
     case = fixture()
     case.grown.tables['facts'].loc[0, ['p1_id', 'at']] = [
         99,
         ANCHOR + pd.Timedelta(days=days),
     ]
-    if refuses:
-        with pytest.raises(oracle.NoAnswer, match='required-links'):
-            oracle.answer(case, context_anchor=ANCHOR)
-    else:
-        oracle.answer(case, context_anchor=ANCHOR)
+    found = oracle.answer(case, context_anchor=ANCHOR)
+    assert oracle.label(case, found, 1, ANCHOR) == 10.0
+    assert oracle.unlinked(case, found) == {('facts.p1_id', 'p1.p1_id'): (0, 1)}
 
 
-def test_target_filter_does_not_waive_required_link_integrity():
+def test_a_target_filter_does_not_hide_an_unlinked_row():
+    """A filter passing no fact leaves every label 0, and the fact naming
+    no p1 is still reported.
+
+    Assumptions:
+    - `facts.fid > 20` holds for no fact.
+    """
     case = fixture()
     case.question = replace(case.question, filter='key')
     case.grown.tables['facts'].loc[0, 'p1_id'] = 99
-    with pytest.raises(oracle.NoAnswer, match='required-links'):
-        oracle.answer(case, context_anchor=ANCHOR)
+    found = oracle.answer(case, context_anchor=ANCHOR)
+    assert oracle.label(case, found, 1, ANCHOR) == 0.0
+    assert oracle.unlinked(case, found) == {('facts.p1_id', 'p1.p1_id'): (0, 1)}
 
 
-def test_a_middle_row_dated_after_the_window_still_requires_later_links():
-    """A fact in the window whose `p1` row names no `p2` has no complete
-    answer, whenever that `p1` row is dated.
+def test_a_middle_row_dated_after_the_window_still_counts_its_link():
+    """Facts in the window whose `p1` row names no `p2` count for nobody,
+    whenever that `p1` row is dated, and its link is reported.
 
     Assumptions:
-    - A middle table's time plays no part: `p1` is dated after the
-      window, yet its missing `p2` still refuses.
+    - A middle table's time plays no part: `p1` is dated after the window.
     """
     case = fixture()
     case.grown.tables['p1']['at'] = ANCHOR + pd.Timedelta(days=31)
     case.grown.tables['p1'].loc[0, 'p2_id'] = 99
     case.grown.times['p1'] = 'at'
-    with pytest.raises(oracle.NoAnswer) as error:
-        oracle.answer(case, context_anchor=ANCHOR)
-    assert error.value.reason == 'required-links'
+    found = oracle.answer(case, context_anchor=ANCHOR)
+    assert oracle.label(case, found, 1, ANCHOR) == 0.0
+    assert oracle.unlinked(case, found) == {('p1.p2_id', 'p2.p2_id'): (0, 1)}
 
 
-def test_both_refusals_are_proved_when_no_context_and_links_are_missing():
+def test_no_context_when_every_fact_counts_for_nobody():
+    """With every fact naming no p1, no entity has a mean to learn from.
+
+    Assumptions:
+    - Every fact names p1 99.
+    """
     case = fixture()
     case.question = replace(case.question, target='AVG')
     case.grown.tables['facts']['p1_id'] = 99
     with pytest.raises(oracle.NoAnswer) as error:
         oracle.answer(case, context_anchor=ANCHOR)
-    assert error.value.reason == 'required-links-or-no-context'
+    assert error.value.reason == 'no-context'
 
 
-def test_both_refusals_are_proved_when_filters_remove_all_labels():
+def test_no_context_when_filters_remove_all_labels_beside_an_unlinked_row():
+    """A filter passing no fact leaves no mean; the fact naming no p1 does
+    not change that.
+
+    Assumptions:
+    - `facts.fid > 20` holds for no fact.
+    """
     case = fixture()
     case.question = replace(case.question, target='AVG', filter='key')
     case.grown.tables['facts'].loc[0, 'p1_id'] = 99
     with pytest.raises(oracle.NoAnswer) as error:
         oracle.answer(case, context_anchor=ANCHOR)
-    assert error.value.reason == 'required-links-or-no-context'
+    assert error.value.reason == 'no-context'
 
 
 def test_complete_graph_with_no_label_only_allows_no_context():

@@ -5685,8 +5685,9 @@
           "packages/structured-data-models-client/tests/test_missing_channel_filters.py",
           "packages/structured-data-models-client/tests/test_exact_label_sums.py::test_filtered_sums_discard_extra_source_rows_before_adding",
           "packages/structured-data-models-client/tests/test_target_path_completeness.py::test_final_reverse_entity_link_does_not_require_a_child_for_every_parent",
-          "packages/structured-data-models-client/tests/test_target_path_completeness.py::test_multi_hop_labels_refuse_incomplete_or_ambiguous_paths",
-          "packages/structured-data-models-client/tests/test_target_path_completeness.py::test_materialization_checks_complete_targets_before_small_graph_samples",
+          "packages/structured-data-models-client/tests/test_target_path_completeness.py::test_multi_hop_labels_count_unlinked_rows_for_nobody",
+          "packages/structured-data-models-client/tests/test_target_path_completeness.py::test_multi_hop_labels_refuse_an_ambiguous_path",
+          "packages/structured-data-models-client/tests/test_target_path_completeness.py::test_materialization_counts_complete_targets_despite_small_graph_samples",
           "packages/structured-data-models-client/tests/test_target_path_completeness.py::test_outside_window_unlinked_sales_do_not_invalidate_totals",
           "packages/structured-data-models-client/tests/test_target_path_completeness.py::test_target_where_does_not_waive_required_link_integrity",
           "packages/structured-data-models-client/tests/test_target_path_completeness.py::test_single_hop_keeps_permissive_unlinked_fact_behavior",
@@ -13599,7 +13600,7 @@
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_contracts/labels-only",
-      "reason": "The target-path-completeness tests are listed one by one, leaving out three that wait as expected failures: a link to a column that is not a key, and a route of two or more links over a link of several columns, are refused until their replacements land (a link to a column declared unique; hops over links of several columns). The rest write the path they follow."
+      "reason": "The target-path-completeness tests are listed one by one, leaving out three that wait as expected failures: a link to a column that is not a key, and a route of two or more links over a link of several columns, are refused until their replacements land (a link to a column declared unique; hops over links of several columns). The rest write the path they follow. A row that reaches no parent on a route now counts for nobody and is reported instead of refusing the run: test_multi_hop_labels_refuse_incomplete_or_ambiguous_paths becomes test_multi_hop_labels_count_unlinked_rows_for_nobody and test_multi_hop_labels_refuse_an_ambiguous_path, and test_materialization_checks_complete_targets_before_small_graph_samples becomes test_materialization_counts_complete_targets_despite_small_graph_samples."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
