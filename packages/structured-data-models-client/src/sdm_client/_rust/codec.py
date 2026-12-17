@@ -676,11 +676,10 @@ def given_link(link: Any) -> list[dict[str, str]]:
                 f'{link!r} gives column pairs and a target column; the pairs '
                 'name every target column'
             )
-        if len(source) < 2:
+        if not source:
             raise refused(
-                f'{link!r} gives one pair; a link of one column is written '
-                'Relationship(source_table, source_column, target_table, '
-                'target_column)'
+                f'{link!r} gives no column pairs; a link pairs each source '
+                'column with the target column it names'
             )
         named: list[tuple[str, Any]] = [('source_table', link.source_table)]
         named += [('source_column', column) for column in source]

@@ -717,7 +717,10 @@ class Relationship:
     names, and takes three:
     ``Relationship('Sales', {'StoreKey': 'StoreKey', 'Month': 'Month'},
     'Budget')``. Its ``source_column`` then holds the pairs, read-only, and
-    two relationships with the same pairs in another order are equal.
+    two relationships with the same pairs in another order are equal. One
+    pair is the link of one column:
+    ``Relationship('Sales', {'StoreKey': 'StoreKey'}, 'Stores')`` is
+    ``Relationship('Sales', 'StoreKey', 'Stores', 'StoreKey')``.
     """
 
     source_table: str
@@ -732,6 +735,16 @@ class Relationship:
             object.__setattr__(
                 self, 'source_column', ColumnPairs(self.source_column.items())
             )
+        pairs = self.source_column
+        if (
+            isinstance(pairs, ColumnPairs)
+            and len(pairs) == 1
+            and self.target_column is None
+        ):
+            # One pair is the link of one column, in its four-field form.
+            ((source, target),) = pairs.items()
+            object.__setattr__(self, 'source_column', source)
+            object.__setattr__(self, 'target_column', target)
 
     def _ends(self) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
         r"""Each end's columns, pair by pair; None for a shape no

@@ -27,6 +27,7 @@ from sdm_client import (
     Schema,
     StructuredDataError,
 )
+from sdm_client._rust.codec import given_link
 
 PAIRS = Relationship(
     'Sales', {'StoreKey': 'StoreKey', 'Month': 'Month'}, 'Budget'
@@ -244,10 +245,9 @@ def test_a_key_set_to_a_list_is_refused_and_the_key_stays():
             ", 'Budget')",
         ),
         (
-            Relationship('Sales', {'StoreKey': 'StoreKey'}, 'Budget'),
-            'gives one pair; a link of one column is written '
-            'Relationship(source_table, source_column, target_table, '
-            'target_column)',
+            Relationship('Sales', {}, 'Budget'),
+            'gives no column pairs; a link pairs each source column with the '
+            'target column it names',
         ),
         (
             Relationship(
@@ -260,10 +260,10 @@ def test_a_key_set_to_a_list_is_refused_and_the_key_stays():
             'target column',
         ),
     ],
-    ids=['parallel-lists', 'one-pair', 'pairs-and-a-target'],
+    ids=['parallel-lists', 'no-pairs', 'pairs-and-a-target'],
 )
 def test_a_link_not_written_as_pairs_is_refused_saying_how(link, said):
-    """A link of several columns given by two lists, by one pair, or by
+    """A link of several columns given by two lists, by no pairs, or by
     pairs beside a target column is refused, saying how to write it.
 
     Assumptions:
@@ -274,6 +274,46 @@ def test_a_link_not_written_as_pairs_is_refused_saying_how(link, said):
             pass
     assert refused.value.code == 'INVALID_REQUEST'
     assert said in str(refused.value)
+
+
+@pytest.mark.parametrize('source', ['frames', 'duckdb'])
+def test_one_pair_is_the_link_of_one_column(source, tmp_path):
+    """One pair builds the link of one column: equal to the four-argument
+    form, with its hash, repr and wire form, and listed once when given
+    both ways.
+
+    Assumptions:
+    - `Stores` is keyed by `StoreKey`, which each sale names.
+    """
+    one = Relationship('Sales', {'StoreKey': 'StoreKey'}, 'Stores')
+    four = Relationship('Sales', 'StoreKey', 'Stores', 'StoreKey')
+    assert one == four
+    assert hash(one) == hash(four)
+    assert repr(one) == 'Sales.StoreKey -> Stores.StoreKey'
+    assert (
+        given_link(one)
+        == given_link(four)
+        == [
+            {'table': 'Sales', 'column': 'StoreKey'},
+            {'table': 'Stores', 'column': 'StoreKey'},
+        ]
+    )
+    tables = {
+        'Stores': pd.DataFrame({'StoreKey': [1, 2]}),
+        'Sales': pd.DataFrame({'SaleKey': [1, 2, 3], 'StoreKey': [1, 2, 2]}),
+    }
+    with opened(source, tables, tmp_path) as db, warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        options = dict(
+            primary_keys={'Stores': 'StoreKey', 'Sales': 'SaleKey'},
+            relationships=[one, four],
+        )
+        schema = (
+            Schema.from_data(tables, **options)
+            if db is None
+            else Schema.from_source(db, **options)
+        )
+        assert schema.relationships == [four]
 
 
 def test_an_entity_of_two_columns_given_as_a_list_is_refused():
