@@ -66,6 +66,14 @@ the top 25 of 30 supplied channels. After removing typed duplicates, the client
 accepts at most 200 candidates. A larger set fails before candidate reads or
 model calls. The model's own `top_k` limit of 20 applies to model-managed top-k.
 
+For three monthly totals, use a one-month target with `FORECAST 3 TIMEFRAMES`.
+A three-month target without `FORECAST` returns one total for all three months.
+Get historical totals from the source, with the same groups, filters and
+calendar. When each month is labeled by its first day, set `anchor_time` to
+the label of the last completed month. Match each result by `id` and
+`forecast_step` to the corresponding prediction window. Limit the chart's
+history separately from the data available for prediction.
+
 A forecast takes one call per step, up to the 10,000-step maximum. In Python,
 set `sdm_client.decompose.MOST_PARTS = 30` to limit a forecast to 30 calls.
 For either clause, the entities scored in each part must fit in one call.
