@@ -125,8 +125,15 @@ fn schema() -> SchemaDefinition {
 
 /// `text`, accepted against the schema.
 fn accepted(text: &str) -> ValidatedQuery {
+    accepted_with(text, Vec::new())
+}
+
+/// `text`, accepted against the schema, the caller listing `candidates`
+/// as its routes.
+fn accepted_with(text: &str, candidates: Vec<Vec<JoinHop>>) -> ValidatedQuery {
     let schema = schema();
-    let resolved = paths::resolved(text, &schema, &schema, Vec::new(), &Stated::new());
+    let routes = Stated { candidates };
+    let resolved = paths::resolved(text, &schema, &schema, Vec::new(), &routes);
     paths::accepted(resolved, text)
 }
 
@@ -366,6 +373,42 @@ fn no_key_lists_the_routes_that_can_be_written() {
         "{}",
         got[0].1
     );
+}
+
+/// With no key to its table, the column is read along the one route the
+/// caller finds whose hops each reach one row, as the path written reads
+/// it; a route walking down to many rows does not count.
+///
+/// Assumptions:
+/// - The caller finds a route up through customers and one that walks
+///   down to order lines; no key of orders points at regions.
+#[test]
+fn a_column_reached_by_one_route_is_read_along_it() {
+    let route = vec![
+        hop("orders.customer_id", "customers.customer_id"),
+        hop("customers.region_id", "regions.region_id"),
+    ];
+    let followed = accepted_with(
+        "PREDICT COUNT(order_lines.*, 0, 30, days) FOR EACH orders.order_id \
+         WHERE regions.name = 'West'",
+        vec![
+            route.clone(),
+            vec![
+                hop("orders.order_id", "order_lines.order_id"),
+                hop("order_lines.order_id", "regions.region_id"),
+            ],
+        ],
+    );
+    let written = accepted(
+        "PREDICT COUNT(order_lines.*, 0, 30, days) FOR EACH orders.order_id \
+         WHERE orders.customer_id -> customers.customer_id -> customers.region_id -> \
+         regions.region_id -> regions.name = 'West'",
+    );
+    let join = |validated: &ValidatedQuery| {
+        join_of(&column_join(&validated.query.entity_ast).expect("a column join"))
+    };
+    assert_eq!(join(&followed), join(&written));
+    assert_eq!(join(&followed).2, route);
 }
 
 /// With no key to its table and no route found, the refusal says that no

@@ -579,30 +579,32 @@ fn a_written_path_through_a_text_date_key_joins_on_its_own_columns() {
     );
 }
 
-/// With no path written, the refusal offers the path through the
-/// timestamp key as a query writes it, not by its hidden column.
+/// With no path written, the query follows the one route through the
+/// timestamp key. The validated query carries the same hops as the written
+/// path, on their real columns.
 ///
 /// Assumptions:
 /// - No foreign key of events points at accounts; the one route runs
 ///   through balances and the folded link to their key.
 #[test]
-fn an_unwritten_path_through_a_timestamp_key_is_offered_as_written() {
-    let validation = resolved(
+fn an_unwritten_path_through_a_timestamp_key_is_followed_as_written() {
+    let schema = snapshots(Dtype::Time, false);
+    let followed = resolved(
         "PREDICT COUNT(events.*, 0, 30, days ON balances.snapshot) FOR EACH accounts.account_id",
-        &snapshots(Dtype::Time, false),
+        &schema,
     );
-    assert!(validation.query.is_none());
-    let [diagnostic] = validation.diagnostics.as_slice() else {
-        panic!("{:?}", validation.diagnostics);
-    };
-    assert_eq!(diagnostic.code, "PQL_JOIN_MISSING_FOREIGN_KEY");
-    assert!(
-        diagnostic.message.contains(
-            "Write one of these in place of 'events.*': 'balances.account_id -> \
-             balances.snapshot -> events.snapshot -> events.*'."
-        ),
-        "{}",
-        diagnostic.message
+    let written = resolved(THROUGH_SNAPSHOTS, &schema);
+    assert_eq!(join(&followed), join(&written));
+    assert_eq!(
+        join(&followed),
+        (
+            key("accounts", "account_id"),
+            key("events", "snapshot"),
+            vec![
+                hop(("accounts", "account_id"), ("balances", "account_id")),
+                hop(("balances", "snapshot"), ("events", "snapshot")),
+            ]
+        )
     );
 }
 

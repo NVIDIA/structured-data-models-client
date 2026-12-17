@@ -276,28 +276,89 @@ fn a_start_with_no_end_is_refused_at_it() {
     assert_eq!(got, [("PQL_JOIN_PATH_INCOMPLETE", Some((at, at)))]);
 }
 
-/// A route a refusal lists that turns at a table is written with that
-/// table's column once.
+/// With no path written and no key to the entity's, the one route the
+/// caller finds, of three links turning at a table, is followed: the same
+/// join as the path written.
 ///
 /// Assumptions:
 /// - No foreign key of `order_lines` points at promotions; the caller's
 ///   one route runs through orders, as the test states it.
 #[test]
-fn a_listed_route_turning_at_a_table_names_its_column_once() {
-    let schema = schema();
+fn the_one_route_of_three_links_is_followed_as_written() {
     let mut routes = Stated::new();
     routes.candidates = vec![turning()];
-    let text = "PREDICT SUM(order_lines.amount, 0, 365, days) FOR EACH promotions.promotion_id";
-    let got = refused_with(text, &schema, &routes);
-    assert_eq!(got.len(), 1, "{got:?}");
-    assert!(
-        got[0].1.ends_with(
-            "Write one of these in place of 'order_lines.amount': 'order_promotions.promotion_id \
-             -> order_promotions.order_id -> orders.order_id -> order_lines.order_id -> \
-             order_lines.amount'."
-        ),
-        "{}",
-        got[0].1
+    let followed = accepted_with(
+        "PREDICT SUM(order_lines.amount, 0, 365, days) FOR EACH promotions.promotion_id",
+        &schema(),
+        Vec::new(),
+        &routes,
+    );
+    let written = accepted(
+        "PREDICT SUM(order_promotions.promotion_id -> order_promotions.order_id -> \
+         orders.order_id -> order_lines.order_id -> order_lines.amount, 0, 365, days) \
+         FOR EACH promotions.promotion_id",
+    );
+    assert_eq!(
+        join_of(&followed.query.target_ast),
+        join_of(&written.query.target_ast)
+    );
+    assert_eq!(join_of(&followed.query.target_ast).2, turning());
+}
+
+/// With no path written and no key to the entity's, the one route the
+/// caller finds, of two links, is followed: the same join as the path
+/// written.
+///
+/// Assumptions:
+/// - No foreign key of `orders` points at promotions; the caller's one
+///   route runs through `order_promotions`, as the test states it.
+#[test]
+fn the_one_route_of_two_links_is_followed_as_written() {
+    let route = vec![
+        hop("promotions.promotion_id", "order_promotions.promotion_id"),
+        hop("order_promotions.order_id", "orders.order_id"),
+    ];
+    let mut routes = Stated::new();
+    routes.candidates = vec![route.clone()];
+    let followed = accepted_with(
+        "PREDICT SUM(orders.amount, 0, 30, days) FOR EACH promotions.promotion_id",
+        &schema(),
+        Vec::new(),
+        &routes,
+    );
+    let written = accepted(
+        "PREDICT SUM(order_promotions.promotion_id -> order_promotions.order_id -> \
+         orders.order_id -> orders.amount, 0, 30, days) FOR EACH promotions.promotion_id",
+    );
+    assert_eq!(
+        join_of(&followed.query.target_ast),
+        join_of(&written.query.target_ast)
+    );
+    assert_eq!(join_of(&followed.query.target_ast).2, route);
+}
+
+/// With no path written, the one key to the entity's is followed, as
+/// before, though the caller finds a longer route too.
+///
+/// Assumptions:
+/// - `orders.employee_id` is the one key of orders to employees; the
+///   caller also finds the route through each employee's manager.
+#[test]
+fn the_one_key_is_followed_beside_a_longer_route() {
+    let mut routes = Stated::new();
+    routes.candidates = vec![vec![
+        hop("employees.employee_id", "employees.manager_id"),
+        hop("employees.employee_id", "orders.employee_id"),
+    ]];
+    let validated = accepted_with(
+        "PREDICT COUNT(orders.*, 0, 30, days) FOR EACH employees.employee_id",
+        &schema(),
+        Vec::new(),
+        &routes,
+    );
+    assert_eq!(
+        join_of(&validated.query.target_ast).2,
+        [hop("employees.employee_id", "orders.employee_id")]
     );
 }
 
@@ -447,17 +508,17 @@ fn several_keys_are_listed_in_one_order() {
     assert_eq!(messages(&reversed), messages(&declared));
 }
 
-/// With no path written and no foreign key to the entity's key, the
-/// refusal lists the caller's routes the query can write. It leaves out a
-/// route leaving the entity's table by another column, and one passing a
-/// table of values.
+/// With no path written and no foreign key to the entity's key, only the
+/// caller's routes the query could write count, and the one such route is
+/// followed. A route leaving the entity's table by another column, and one
+/// passing a table of values, do not count.
 ///
 /// Assumptions:
 /// - The routes are the test's, as the caller would find them.
 /// - A table of `orders.status`'s values is joined into the schema; the
 ///   entity is not one.
 #[test]
-fn no_key_lists_the_routes_that_can_be_written() {
+fn only_the_routes_that_can_be_written_count() {
     let (joined, values) = with_values(&schema(), "orders.status");
     let value = format!("{}.status", values.name);
     let mut routes = Stated::new();
@@ -477,17 +538,8 @@ fn no_key_lists_the_routes_that_can_be_written() {
         ],
     ];
     let text = "PREDICT SUM(orders.amount, 0, 30, days) FOR EACH promotions.promotion_id";
-    let got = refused_with(text, &joined, &routes);
-    assert_eq!(got.len(), 1, "{got:?}");
-    assert_eq!(got[0].0, "PQL_JOIN_MISSING_FOREIGN_KEY");
-    assert!(
-        got[0].1.ends_with(
-            "Write one of these in place of 'orders.amount': 'order_promotions.promotion_id \
-             -> order_promotions.order_id -> orders.order_id -> orders.amount'."
-        ),
-        "{}",
-        got[0].1
-    );
+    let validated = accepted_with(text, &joined, Vec::new(), &routes);
+    assert_eq!(join_of(&validated.query.target_ast).2, routes.candidates[0]);
 }
 
 /// With no path written, no foreign key to the entity's key and no route

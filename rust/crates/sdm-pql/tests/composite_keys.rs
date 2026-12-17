@@ -18,8 +18,15 @@ use paths::{READER, Refusal, column, hop, join_of, with_values};
 
 /// `text`, accepted against the stores' schema.
 fn accepted(text: &str) -> ValidatedQuery {
+    accepted_with(text, Vec::new())
+}
+
+/// `text`, accepted against the stores' schema, the caller listing
+/// `candidates` as its routes.
+fn accepted_with(text: &str, candidates: Vec<Vec<JoinHop>>) -> ValidatedQuery {
     let schema = stores::schema();
-    let resolved = paths::resolved(text, &schema, &schema, Vec::new(), &Stated::new());
+    let routes = Stated { candidates };
+    let resolved = paths::resolved(text, &schema, &schema, Vec::new(), &routes);
     paths::accepted(resolved, text)
 }
 
@@ -317,70 +324,80 @@ fn a_hop_down_to_a_table_keyed_by_the_link_is_one_row() {
     );
 }
 
-/// With no path written and no link to the entity's key, the refusal lists
-/// the caller's route with each side of several columns written `T.(a, b)`,
-/// and the listed path runs when pasted, along that route.
+/// With no path written, no link to the entity's key and two routes, the
+/// refusal lists both, each side of several columns written `T.(a, b)`,
+/// and each listed path runs when pasted, along its route.
 ///
 /// Assumptions:
-/// - The route is the test's, as the caller would find it; no link joins
-///   sales and stores.
+/// - The routes are the test's, as the caller would find them: through
+///   budgets, and through visits then budgets; no link joins sales and
+///   stores.
 #[test]
-fn a_listed_route_writes_keys_of_several_columns() {
-    let route = vec![
-        hop("Stores.StoreKey", "Budget.StoreKey"),
-        hop("Budget.(StoreKey, Month)", "Sales.(StoreKey, Month)"),
+fn listed_routes_write_keys_of_several_columns() {
+    let routes = [
+        vec![
+            hop("Stores.StoreKey", "Budget.StoreKey"),
+            hop("Budget.(StoreKey, Month)", "Sales.(StoreKey, Month)"),
+        ],
+        vec![
+            hop("Stores.StoreKey", "Visits.StoreKey"),
+            hop("Visits.(StoreKey, Month)", "Budget.(StoreKey, Month)"),
+            hop("Budget.(StoreKey, Month)", "Sales.(StoreKey, Month)"),
+        ],
     ];
-    let path = "Budget.StoreKey -> Budget.(StoreKey, Month) -> Sales.(StoreKey, Month) -> \
-                Sales.Amount";
+    let paths = [
+        "Budget.StoreKey -> Budget.(StoreKey, Month) -> Sales.(StoreKey, Month) -> Sales.Amount",
+        "Visits.StoreKey -> Visits.(StoreKey, Month) -> Budget.(StoreKey, Month) -> \
+         Sales.(StoreKey, Month) -> Sales.Amount",
+    ];
     let got = refused_with(
         "PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Stores.StoreKey",
-        vec![route.clone()],
+        routes.to_vec(),
     );
     assert_eq!(got.len(), 1, "{got:?}");
     assert_eq!(got[0].0, "PQL_JOIN_MISSING_FOREIGN_KEY");
     assert!(
         got[0].1.ends_with(&format!(
-            "Write one of these in place of 'Sales.Amount': '{path}'."
+            "Write one of these in place of 'Sales.Amount': '{}', '{}'.",
+            paths[0], paths[1]
         )),
         "{}",
         got[0].1
     );
-    let pasted = accepted(&format!(
-        "PREDICT SUM({path}, 0, 30, days) FOR EACH Stores.StoreKey"
-    ));
-    assert_eq!(join_of(&pasted.query.target_ast).2, route);
+    for (path, route) in paths.iter().zip(routes) {
+        let pasted = accepted(&format!(
+            "PREDICT SUM({path}, 0, 30, days) FOR EACH Stores.StoreKey"
+        ));
+        assert_eq!(join_of(&pasted.query.target_ast).2, route, "{path}");
+    }
 }
 
-/// A column with no one-row link from the entity's table is refused,
-/// listing the caller's route as a column path with keys of several
-/// columns, which runs when pasted, along that route.
+/// A column with no one-row link from the entity's table is read along the
+/// one route the caller finds, across a link of several columns, with no
+/// path written: the same join as the path written.
 ///
 /// Assumptions:
 /// - The route is the test's, as the caller would find it; no link joins
 ///   sales and stores.
 #[test]
-fn a_listed_column_path_writes_keys_of_several_columns() {
+fn a_column_reached_by_one_route_is_read_across_a_key_of_several_columns() {
     let route = vec![
         hop("Sales.(StoreKey, Month)", "Budget.(StoreKey, Month)"),
         hop("Budget.StoreKey", "Stores.StoreKey"),
     ];
-    let path = "Sales.(StoreKey, Month) -> Budget.(StoreKey, Month) -> Budget.StoreKey -> \
-                Stores.StoreKey -> Stores.Region";
-    let got = refused_with(
+    let followed = accepted_with(
         "PREDICT Stores.Region FOR EACH Sales.SaleKey",
         vec![route.clone()],
     );
-    assert_eq!(got.len(), 1, "{got:?}");
-    assert_eq!(got[0].0, "PQL_JOIN_MISSING_FOREIGN_KEY");
-    assert!(
-        got[0].1.ends_with(&format!(
-            "Write one of these in place of 'Stores.Region': '{path}'."
-        )),
-        "{}",
-        got[0].1
+    let written = accepted(
+        "PREDICT Sales.(StoreKey, Month) -> Budget.(StoreKey, Month) -> Budget.StoreKey -> \
+         Stores.StoreKey -> Stores.Region FOR EACH Sales.SaleKey",
     );
-    let pasted = accepted(&format!("PREDICT {path} FOR EACH Sales.SaleKey"));
-    assert_eq!(join_of(&pasted.query.target_ast).2, route);
+    assert_eq!(
+        join_of(&followed.query.target_ast),
+        join_of(&written.query.target_ast)
+    );
+    assert_eq!(join_of(&followed.query.target_ast).2, route);
 }
 
 /// `FOR EACH` columns that are not their table's primary key are refused

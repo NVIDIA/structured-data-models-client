@@ -490,36 +490,34 @@ fn a_column_two_unique_links_reach_lists_each_and_each_runs() {
     }
 }
 
-/// With no link between the two tables, the caller's routes that leave the
-/// entity's table by a unique column are listed, and each runs when pasted.
+/// With no link between the two tables, the one route the caller finds,
+/// leaving the entity's table by a unique column, is followed: the same
+/// hops as the path written.
 ///
 /// Assumptions:
 /// - The caller's one route from products to refunds leaves by the unique
 ///   product code and passes sales by their unique code.
 #[test]
-fn a_route_leaving_by_a_unique_column_is_listed_and_runs() {
+fn the_one_route_leaving_by_a_unique_column_is_followed_as_written() {
     let routes = Stated {
         candidates: vec![vec![
             hop("products.product_code", "sales.product_code"),
             hop("sales.sale_code", "refunds.sale_code"),
         ]],
     };
-    let text = "PREDICT SUM(refunds.amount, 0, 30, days) FOR EACH products.product_key";
-    let (code, message, _) = refused_with(text, &routes);
-    assert_eq!(code, "PQL_JOIN_MISSING_FOREIGN_KEY");
-    let paths = listed(&message, "refunds.amount");
-    assert_eq!(
-        paths,
-        [
-            "products.product_code -> sales.product_code -> sales.sale_code -> \
-          refunds.sale_code -> refunds.amount"
-        ]
+    let followed = accepted_with(
+        "PREDICT SUM(refunds.amount, 0, 30, days) FOR EACH products.product_key",
+        &routes,
     );
-    let pasted = text.replacen("refunds.amount", &paths[0], 1);
-    assert_eq!(
-        join_of(&accepted(&pasted).query.target_ast).2,
-        routes.candidates[0]
+    let written = accepted(
+        "PREDICT SUM(products.product_code -> sales.product_code -> sales.sale_code -> \
+         refunds.sale_code -> refunds.amount, 0, 30, days) FOR EACH products.product_key",
     );
+    assert_eq!(
+        join_of(&followed.query.target_ast),
+        join_of(&written.query.target_ast)
+    );
+    assert_eq!(join_of(&followed.query.target_ast).2, routes.candidates[0]);
 }
 
 /// A column of the entity's table declared unique is not predicted, as its

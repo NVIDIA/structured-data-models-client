@@ -134,9 +134,30 @@ impl<'a> JoinValidator<'a> {
         let hops = self.direct(home, &name.table_name);
         match hops.len() {
             1 => Ok(hops),
-            0 => Err(self.no_column_key(column, name, home, context, condition)),
+            0 => self
+                .one_column_route(column, name, home, context, condition)
+                .ok_or_else(|| self.no_column_key(column, name, home, context, condition)),
             _ => Err(self.several_column_keys(column, name, home, &hops)),
         }
+    }
+
+    /// The hops of the one route from `home` the caller finds that `column`'s
+    /// path can follow, each hop to one row, as if written; none where
+    /// there are several or none.
+    fn one_column_route(
+        &self,
+        column: &NodeRef,
+        name: &ColumnKey,
+        home: &str,
+        context: Context,
+        condition: Option<&NodeRef>,
+    ) -> Option<Vec<JoinHop>> {
+        let routes = self.routes.candidates(home, &name.table_name);
+        only(routes.iter().filter_map(|hops| {
+            let path = written_path(self.column_items(hops)?);
+            self.column_path(column, name, &path, home, context, condition)
+                .ok()
+        }))
     }
 
     /// The hops from `home` to `table` that reach one row, sorted by foreign key:
@@ -493,28 +514,39 @@ impl<'a> JoinValidator<'a> {
         }
         let key = self.schema.key_of(&home);
         if path.is_empty() {
-            hops.push(self.one_key(node, &key, table)?);
+            hops.extend(self.one_key(node, &key, table)?);
         } else {
-            // A first item hop 1 leaves by is its start; any other first item ends it.
-            let (start, rest) = match path.split_first() {
-                Some((first, rest)) if self.leaves_by(&key, &first.key) => {
-                    if rest.is_empty() {
-                        return Err(incomplete(first));
-                    }
-                    (first.clone(), rest)
-                }
-                _ => (
-                    PathItem {
-                        key,
-                        location: None,
-                    },
-                    &path[..],
-                ),
-            };
-            let written = self.written(aggregated_column(node).as_ref(), &start, rest, table)?;
-            hops.extend(written.into_iter().map(|(hop, _)| hop));
+            hops.extend(self.route(node, &key, &path, table)?);
         }
         Ok(hops)
+    }
+
+    /// The hops `path`, written for `node`, follows from `key` to `table`: a
+    /// first item hop 1 leaves by is its start; any other first item ends it.
+    fn route(
+        &self,
+        node: &NodeRef,
+        key: &HopKey,
+        path: &[PathItem],
+        table: &str,
+    ) -> Result<Vec<JoinHop>, ValidationResponse> {
+        let (start, rest) = match path.split_first() {
+            Some((first, rest)) if self.leaves_by(key, &first.key) => {
+                if rest.is_empty() {
+                    return Err(incomplete(first));
+                }
+                (first.clone(), rest)
+            }
+            _ => (
+                PathItem {
+                    key: key.clone(),
+                    location: None,
+                },
+                path,
+            ),
+        };
+        let written = self.written(aggregated_column(node).as_ref(), &start, rest, table)?;
+        Ok(written.into_iter().map(|(hop, _)| hop).collect())
     }
 
     /// How each row of `table` reaches the date `node`'s `ON` names on another
@@ -641,7 +673,9 @@ impl<'a> JoinValidator<'a> {
         }
         let turn = self.turn(hops);
         if turn == hops.len() {
-            return Err(self.date_not_reached(node, column, date, &[table]));
+            return self
+                .one_date_route(node, hops, table, date, column, &[table])
+                .ok_or_else(|| self.date_not_reached(node, column, date, &[table]));
         }
         let counted = route_table(hops, turn);
         let written = column.borrow().base.location;
@@ -649,11 +683,36 @@ impl<'a> JoinValidator<'a> {
         {
             return Err(refused);
         }
+        let homes = [table, counted.as_str()];
         match self.direct(&counted, &date.table_name).as_slice() {
             [one] => Ok(Dated::Route(turn, vec![one.clone()])),
-            [] => Err(self.date_not_reached(node, column, date, &[table, &counted])),
+            [] => self
+                .one_date_route(node, hops, table, date, column, &homes)
+                .ok_or_else(|| self.date_not_reached(node, column, date, &homes)),
             several => Err(self.several_column_keys(column, date, &counted, several)),
         }
+    }
+
+    /// How each row of `table` reaches `date` along the one route the caller
+    /// finds from one of `homes` that `ON` can follow, as if written; none
+    /// where there are several or none.
+    fn one_date_route(
+        &self,
+        node: &NodeRef,
+        hops: &[JoinHop],
+        table: &str,
+        date: &ColumnKey,
+        column: &NodeRef,
+        homes: &[&str],
+    ) -> Option<Dated> {
+        let routes: Vec<Vec<JoinHop>> = homes
+            .iter()
+            .flat_map(|home| self.routes.candidates(home, &date.table_name))
+            .collect();
+        only(routes.iter().filter_map(|route| {
+            let path = written_path(self.column_items(route)?);
+            self.date_reach(node, hops, table, date, &path, column).ok()
+        }))
     }
 
     /// The index, among the route's tables, of its turn: the end of its last
@@ -777,19 +836,27 @@ impl<'a> JoinValidator<'a> {
     }
 
     /// The hop from the key the one link of `table` to `key`'s table points
-    /// at; refused where there are several links, or none.
+    /// at, else the hops of the one route the caller finds that can be
+    /// written; refused where there are several links or routes, or none.
     fn one_key(
         &self,
         node: &NodeRef,
         key: &HopKey,
         table: &str,
-    ) -> Result<JoinHop, ValidationResponse> {
+    ) -> Result<Vec<JoinHop>, ValidationResponse> {
         match self.keys_to(key, table).as_slice() {
-            [one] => Ok(JoinHop {
+            [one] => Ok(vec![JoinHop {
                 start: one.to.clone(),
                 end: one.from.clone(),
-            }),
-            [] => Err(self.no_key(node, key, table)),
+            }]),
+            [] => {
+                let routes = self.routes.candidates(&key.table, table);
+                only(routes.iter().filter_map(|hops| {
+                    let path = written_path(self.path_items(hops, key)?);
+                    self.route(node, key, &path, table).ok()
+                }))
+                .ok_or_else(|| self.no_key(node, key, table))
+            }
             several => Err(self.several_keys(node, key, table, several)),
         }
     }
@@ -1103,6 +1170,31 @@ impl<'a> JoinValidator<'a> {
         }
         Ok((node.clone(), response))
     }
+}
+
+/// `items` as a path written with no location.
+fn written_path(items: Vec<HopKey>) -> Vec<PathItem> {
+    items
+        .into_iter()
+        .map(|key| PathItem {
+            key,
+            location: None,
+        })
+        .collect()
+}
+
+/// The one value `values` gives, however often; none where it gives none,
+/// or several that differ.
+fn only<T: PartialEq>(values: impl Iterator<Item = T>) -> Option<T> {
+    let mut found = None;
+    for value in values {
+        match &found {
+            None => found = Some(value),
+            Some(one) if *one == value => {}
+            Some(_) => return None,
+        }
+    }
+    found
 }
 
 /// The column `node`, an aggregation, aggregates, through its filter.

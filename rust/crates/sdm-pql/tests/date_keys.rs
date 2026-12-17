@@ -61,8 +61,14 @@ fn outcome(
 /// `text`, accepted for training against the balances' schema, its key
 /// marked a value where `marked`.
 fn accepted(text: &str, marked: bool) -> ValidatedQuery {
+    accepted_with(text, marked, Vec::new())
+}
+
+/// [`accepted`], the caller listing `candidates` as its routes.
+fn accepted_with(text: &str, marked: bool, candidates: Vec<Vec<JoinHop>>) -> ValidatedQuery {
     let schema = balances::schema(marked);
-    let resolved = paths::resolved(text, &schema, &schema, Vec::new(), &Stated::new());
+    let routes = Stated { candidates };
+    let resolved = paths::resolved(text, &schema, &schema, Vec::new(), &routes);
     paths::accepted(resolved, text)
 }
 
@@ -253,39 +259,34 @@ fn a_date_key_reaches_one_row_up_and_many_down_as_any_key() {
     }
 }
 
-/// With no link from events to accounts, a refusal lists the caller's
-/// route over a key marked a value with its real columns, as unmarked, and
-/// the listed path runs when pasted, along that route.
+/// With no link from events to accounts, the one route the caller finds
+/// over a key marked a value is followed with no path written, as
+/// unmarked: the same join as the path written, of real columns.
 ///
 /// Assumptions:
 /// - The route is the test's, as the caller would find it.
 #[test]
-fn a_route_over_a_date_key_is_listed_as_any() {
+fn a_route_over_a_date_key_is_followed_as_any() {
     let route = vec![
         hop("accounts.account_id", "balances.account_id"),
         hop("balances.snapshot", "events.snapshot"),
     ];
     let path = "balances.account_id -> balances.snapshot -> events.snapshot -> events.*";
     for marked in [true, false] {
-        let got = refused_with(
+        let followed = accepted_with(
             "PREDICT COUNT(events.*, 0, 30, days) FOR EACH accounts.account_id",
             marked,
             vec![route.clone()],
         );
-        assert_eq!(got.len(), 1, "{got:?}");
-        assert_eq!(got[0].0, "PQL_JOIN_MISSING_FOREIGN_KEY");
-        assert!(
-            got[0].1.ends_with(&format!(
-                "Write one of these in place of 'events.*': '{path}'."
-            )),
-            "{}",
-            got[0].1
-        );
-        let pasted = accepted(
+        let written = accepted(
             &format!("PREDICT COUNT({path}, 0, 30, days) FOR EACH accounts.account_id"),
             marked,
         );
-        assert_eq!(join_of(&pasted.query.target_ast).2, route);
+        assert_eq!(
+            join_of(&followed.query.target_ast),
+            join_of(&written.query.target_ast)
+        );
+        assert_eq!(join_of(&followed.query.target_ast).2, route);
     }
 }
 

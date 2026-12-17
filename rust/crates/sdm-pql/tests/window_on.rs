@@ -587,36 +587,34 @@ fn several_links_to_the_date_s_table_are_listed() {
     ));
 }
 
-/// A date of a table neither on the route nor one row from each aggregated
-/// row is refused at it, listing the paths the caller's routes write, which
-/// run.
+/// A date of a table neither on the route nor one link from each
+/// aggregated row is read along the one route the caller finds to it, one
+/// row at each hop, with no path written: as the path written reads it.
 ///
 /// Assumptions:
 /// - The caller's one route from `order_lines` to `promotions` passes
 ///   `orders`, one row at each hop; no link joins the two directly.
 #[test]
-fn a_date_out_of_reach_lists_the_paths_that_reach_it() {
+fn a_date_reached_by_one_route_is_read_along_it() {
     let routes = Stated {
         candidates: vec![vec![
             hop("order_lines.order_id", "orders.order_id"),
             hop("orders.promotion_id", "promotions.promotion_id"),
         ]],
     };
-    let text = "PREDICT COUNT(order_lines.*, 0, 30, days ON promotions.started_at) \
-                FOR EACH products.product_id";
-    let got = refused_with(text, &routes);
-    let (code, message, span) = &got[0];
-    assert_eq!(
-        (got.len(), *code),
-        (1, "PQL_TIME_WINDOW_ON_NOT_A_CANDIDATE")
+    let followed = accepted_with(
+        "PREDICT COUNT(order_lines.*, 0, 30, days ON promotions.started_at) \
+         FOR EACH products.product_id",
+        &routes,
     );
-    assert_eq!(*span, at(text, "promotions.started_at"));
     let path = "order_lines.order_id -> orders.order_id -> orders.promotion_id -> \
                 promotions.promotion_id -> promotions.started_at";
-    assert!(message.contains(&format!("'{path}'")), "{message}");
-    accepted(&format!(
+    let written = accepted(&format!(
         "PREDICT COUNT(order_lines.*, 0, 30, days ON {path}) FOR EACH products.product_id"
     ));
+    let dated = dates(&followed.query.target_ast)[0].2.clone();
+    assert_eq!(dated, dates(&written.query.target_ast)[0].2);
+    assert_eq!(dated, Dated::Row(routes.candidates[0].clone()));
 }
 
 /// A date of a table the route passes before the aggregated one counts
@@ -1043,14 +1041,15 @@ fn several_links_from_the_turn_are_listed_and_each_runs() {
     }
 }
 
-/// With no link from the turn's rows to the date's table, the refusal lists
-/// the paths the caller's routes write from the turn, which run.
+/// With no link from the turn's rows to the date's table, the date is read
+/// along the one route the caller finds from the turn, with no path
+/// written: as the path written reads it, counting the turn's rows.
 ///
 /// Assumptions:
 /// - The caller's one route from purchases to months passes days, one row
 ///   at each hop.
 #[test]
-fn a_date_out_of_the_turn_s_reach_lists_its_paths() {
+fn a_date_reached_from_the_turn_by_one_route_is_read_along_it() {
     let routes = Stated {
         candidates: vec![vec![
             hop("purchases.day_key", "days.day_key"),
@@ -1060,20 +1059,13 @@ fn a_date_out_of_the_turn_s_reach_lists_its_paths() {
     let text = "PREDICT COUNT(purchases.customer_id -> purchases.product_id -> \
                 products.product_id -> products.*, 0, 30, days ON months.begins) \
                 FOR EACH customers.customer_id";
-    let got = refused_with(text, &routes);
-    let (code, message, _) = &got[0];
-    assert_eq!(
-        (got.len(), *code),
-        (1, "PQL_TIME_WINDOW_ON_NOT_A_CANDIDATE")
-    );
-    assert!(
-        message.contains("table products or of table purchases"),
-        "{message}"
-    );
+    let followed = accepted_with(text, &routes);
     let path = "purchases.day_key -> days.day_key -> days.month_key -> months.month_key -> \
                 months.begins";
-    assert!(message.contains(&format!("'{path}'")), "{message}");
-    accepted(&text.replacen("ON months.begins", &format!("ON {path}"), 1));
+    let written = accepted(&text.replacen("ON months.begins", &format!("ON {path}"), 1));
+    let dated = dates(&followed.query.target_ast)[0].2.clone();
+    assert_eq!(dated, dates(&written.query.target_ast)[0].2);
+    assert!(matches!(dated, Dated::Route(1, _)), "{dated:?}");
 }
 
 /// A window over a table with no date and no `ON` suggests the date its
