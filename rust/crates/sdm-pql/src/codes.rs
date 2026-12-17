@@ -77,6 +77,15 @@ pub const JOIN_EVENT_COLUMN_IN_ENTITY_FILTER: &str = "PQL_JOIN_EVENT_COLUMN_IN_E
 /// reaches other than side by side in one `AND` or one `OR` with no `NOT`
 /// on them (owner, 4 Dec): no `codes.py` counterpart.
 pub const JOIN_REPEATED_TABLE_NEEDS_COUNT: &str = "PQL_JOIN_REPEATED_TABLE_NEEDS_COUNT";
+/// A hop of a written path that starts but has no end: no `codes.py`
+/// counterpart.
+pub const JOIN_PATH_INCOMPLETE: &str = "PQL_JOIN_PATH_INCOMPLETE";
+/// A hop of a written path that is no link of the schema: no `codes.py`
+/// counterpart.
+pub const JOIN_PATH_NOT_A_LINK: &str = "PQL_JOIN_PATH_NOT_A_LINK";
+/// An aggregated column off the table a written path's last hop ends on:
+/// no `codes.py` counterpart.
+pub const JOIN_PATH_DISCONNECTED: &str = "PQL_JOIN_PATH_DISCONNECTED";
 /// A `via` given with the query that no path of the query can use: a
 /// column that is no link, a link no path uses, or links no single path
 /// uses together (`path-choice.md`): no `codes.py` counterpart.
@@ -117,7 +126,7 @@ pub const VALUE_INT_OUT_OF_RANGE: &str = "PQL_VALUE_INT_OUT_OF_RANGE";
 pub const VALUE_INVALID_LITERAL: &str = "PQL_VALUE_INVALID_LITERAL";
 
 /// Every code, in the order `codes.py` defines them.
-pub const ALL: [&str; 93] = [
+pub const ALL: [&str; 96] = [
     PARSE_SYNTAX,
     SCHEMA_UNKNOWN_TABLE,
     SCHEMA_UNKNOWN_COLUMN,
@@ -176,6 +185,9 @@ pub const ALL: [&str; 93] = [
     JOIN_AMBIGUOUS_TARGET_VALUE,
     JOIN_EVENT_COLUMN_IN_ENTITY_FILTER,
     JOIN_REPEATED_TABLE_NEEDS_COUNT,
+    JOIN_PATH_INCOMPLETE,
+    JOIN_PATH_NOT_A_LINK,
+    JOIN_PATH_DISCONNECTED,
     VIA_NOT_USABLE,
     MODEL_FOR_REQUIRES_PRETRAINED,
     MODEL_ENTITY_IDS_REQUIRE_PRETRAINED,

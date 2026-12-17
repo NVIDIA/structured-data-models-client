@@ -8,8 +8,10 @@
 //! the entity to the aggregated table. The entity's own table never
 //! counts. A table's time is its own time column, or one read up its links
 //! (`time_columns={'order_items': 'order_id.order_date'}`), which is the
-//! same clock as the column it reads. Exactly one clock: it is used. None
-//! or several: refused, unless `window_on` names one. Nothing is guessed.
+//! same clock as the column it reads. The aggregated table's time, where it
+//! has one, is the clock, whatever the tables between hold. Else exactly
+//! one clock: it is used. None or several: refused, unless `window_on`
+//! names one. Nothing is guessed.
 //!
 //! The window counts event rows: the aggregated table's, where the path
 //! reaches it going down from the entity; else those of the last table
@@ -148,6 +150,8 @@ pub fn clock(
             }
         }
         None => match clocks.as_slice() {
+            // The aggregated table's own time: a middle table's plays no part.
+            [first, ..] if held(graph, &path.start).as_ref() == Some(&first.0) => first.clone(),
             [one] => one.clone(),
             [] => return Err(NoClock::None),
             _ => return Err(NoClock::Several { candidates: names }),
@@ -307,15 +311,19 @@ mod tests {
         assert_eq!(got.written.as_deref(), Some("order_id.order_date"));
     }
 
+    /// Products with a time of their own count by it, whatever the orders
+    /// between them and the customer hold; `window_on` still picks either.
+    ///
+    /// Assumptions:
+    /// - Products and orders both have a time; order items have none.
     #[test]
-    fn two_clocks_are_refused_and_window_on_picks_one() {
+    fn an_aggregated_table_s_own_time_is_its_clock_and_window_on_picks_another() {
         let graph = shop(None, Some("created_at"));
         let path = products_path(&graph);
+        let own = clock(&graph, &path, None).unwrap();
         assert_eq!(
-            clock(&graph, &path, None),
-            Err(NoClock::Several {
-                candidates: vec!["products".into(), "orders".into()]
-            })
+            (own.counted.as_str(), own.timed.as_str(), own.written),
+            ("products", "products", None)
         );
         let orders = clock(&graph, &path, Some("orders")).unwrap();
         assert_eq!(orders.written.as_deref(), Some("order_id.order_date"));
@@ -358,14 +366,20 @@ mod tests {
         assert_eq!((got.counted.as_str(), got.written), ("orders", None));
     }
 
+    /// Reviews count by their own time, though the orders they reach have
+    /// one; `window_on` naming the orders is refused.
+    ///
+    /// Assumptions:
+    /// - Reviews and orders both have a time.
     #[test]
-    fn reviews_and_orders_are_two_clocks() {
+    fn reviews_count_by_their_own_time_and_window_on_cannot_pick_orders() {
         let graph = shop(None, None);
         let path = up_path(&graph, "reviews", 3);
-        assert!(matches!(
-            clock(&graph, &path, None),
-            Err(NoClock::Several { .. })
-        ));
+        let own = clock(&graph, &path, None).unwrap();
+        assert_eq!(
+            (own.counted.as_str(), own.timed.as_str(), own.written),
+            ("reviews", "reviews", None)
+        );
         assert_eq!(clock(&graph, &path, Some("reviews")).unwrap().written, None);
         assert!(matches!(
             clock(&graph, &path, Some("orders")),

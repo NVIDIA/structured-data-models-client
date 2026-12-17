@@ -26,7 +26,7 @@ pub(super) async fn aggregate(
         .filter
         .as_deref()
         .ok_or_else(|| internal("nested filter absent"))?;
-    let (child, reserved) = reserve(labelling, windowed, fetched)?;
+    let child = reserve(labelling, windowed, fetched)?;
     let anchors = &labelling.examples.anchors;
     let starts = shifted_start(anchors, windowed.start, "anchor_time")?;
     let ends = shifted(anchors, windowed.end, "anchor_time")?;
@@ -69,7 +69,6 @@ pub(super) async fn aggregate(
         let truth = kept(
             labelling,
             &child,
-            reserved,
             &windowed.table,
             filter,
             &selected,
@@ -99,7 +98,7 @@ fn reserve(
     outer: &Labelling<'_>,
     windowed: &Windowed,
     fetched: &Fetched,
-) -> Result<(Asker, u64), CoreError> {
+) -> Result<Asker, CoreError> {
     // A counted column is additionally converted to owned values before
     // the child runs; COUNT(*) does not retain that conversion.
     let copies = if windowed.column.is_some() { 3 } else { 2 };
@@ -117,9 +116,8 @@ fn reserve(
         .saturating_add(
             (outer.examples.index.len() as u64).saturating_mul(16 * size_of::<usize>() as u64),
         );
-    let (asker, reserved) = diagnostics(outer, &windowed.table)?;
-    room(&asker, retained, &windowed.table, &windowed.path.goal)?;
-    Ok((asker.with_retained_memory(retained), reserved))
+    room(outer.asker, retained, &windowed.table, &windowed.path.goal)?;
+    Ok(outer.asker.with_retained_memory(retained))
 }
 
 fn room(asker: &Asker, retained: u64, table: &str, entity: &str) -> Result<(), CoreError> {
@@ -153,74 +151,9 @@ fn room(asker: &Asker, retained: u64, table: &str, entity: &str) -> Result<(), C
     Ok(())
 }
 
-/// A persistent diagnostic set is shared by sibling and descendant reads.
-/// Each scope charges only the growth since its asker's last reservation.
-pub(super) fn diagnostics(outer: &Labelling<'_>, table: &str) -> Result<(Asker, u64), CoreError> {
-    let bytes = outer.nested_unreached.map_or(0, |missing| {
-        missing.lock().unwrap_or_else(PoisonError::into_inner).bytes
-    });
-    let added = bytes.saturating_sub(outer.nested_unreached_reserved);
-    room(outer.asker, added, table, table)?;
-    Ok((outer.asker.with_retained_memory(added), bytes))
-}
-
-/// Charge a full B-tree node per entry, including sparse first nodes.
-/// Sixteen slots bound the standard tree's eleven keys and twelve links;
-/// amortizing only occupied slots would undercount small diagnostic sets.
-fn tree_entry_bytes<T>() -> u64 {
-    (16 * (size_of::<T>() + size_of::<usize>())) as u64
-}
-
-/// Owned string capacities and conservative tree storage. A route is
-/// charged only when its first key is kept.
-fn route_bytes(route: &PathKey) -> u64 {
-    let mut bytes = tree_entry_bytes::<(PathKey, BTreeSet<keys::Key>)>();
-    bytes = bytes
-        .saturating_add((route.0.capacity() * size_of::<GraphLink>() + route.1.capacity()) as u64);
-    for link in &route.0 {
-        bytes = bytes.saturating_add((link.child.capacity() + link.parent.capacity()) as u64);
-        for columns in [&link.child_columns, &link.parent_columns] {
-            bytes = bytes.saturating_add((columns.capacity() * size_of::<String>()) as u64);
-            for column in columns {
-                bytes = bytes.saturating_add(column.capacity() as u64);
-            }
-        }
-    }
-    bytes
-}
-
-fn remember(
-    sink: &NestedUnreached,
-    asker: &Asker,
-    reserved: u64,
-    home: &str,
-    route: &PathKey,
-    missing: impl Iterator<Item = keys::Key>,
-) -> Result<(), CoreError> {
-    let mut sink = sink.lock().unwrap_or_else(PoisonError::into_inner);
-    for key in missing {
-        if sink.keys.get(route).is_some_and(|keys| keys.contains(&key)) {
-            continue;
-        }
-        let mut added = tree_entry_bytes::<keys::Key>();
-        if let keys::Key::Text(text) = &key {
-            added = added.saturating_add(text.capacity() as u64);
-        }
-        if !sink.keys.contains_key(route) {
-            added = added.saturating_add(route_bytes(route));
-        }
-        let bytes = sink.bytes.saturating_add(added);
-        room(asker, bytes.saturating_sub(reserved), home, home)?;
-        sink.keys.entry(route.clone()).or_default().insert(key);
-        sink.bytes = bytes;
-    }
-    Ok(())
-}
-
 async fn kept(
     outer: &Labelling<'_>,
     asker: &Asker,
-    reserved: u64,
     home: &str,
     condition: &Shape,
     rows: &RecordBatch,
@@ -239,8 +172,6 @@ async fn kept(
     let labelling = Labelling {
         graph: outer.graph,
         plan: outer.plan,
-        nested_unreached: outer.nested_unreached,
-        nested_unreached_reserved: reserved,
         asker,
         times: outer.times,
         sampled: rows,
@@ -252,21 +183,6 @@ async fn kept(
     condition.windowed(&mut windows);
     let fetches = fetches(outer.graph, home, &windows, outer.plan)?;
     let folded = Box::pin(labelling.read(&fetches, &windows)).await?;
-    if let Some(unreached) = outer.nested_unreached {
-        for (route, rows) in &folded {
-            if !rows.unreached.is_empty() {
-                let missing = keys::read(&take(key, &rows.unreached)?)?;
-                remember(
-                    unreached,
-                    asker,
-                    reserved,
-                    home,
-                    route,
-                    missing.into_iter().flatten(),
-                )?;
-            }
-        }
-    }
     labels::truth(&labelling.build(condition, &folded, false)?)
 }
 
@@ -422,17 +338,6 @@ mod tests {
         host_memory: bool,
         frames: bool,
     ) -> Result<(), CoreError> {
-        run_with_diagnostics(nested, available, fallback, host_memory, frames, 0)
-    }
-
-    fn run_with_diagnostics(
-        nested: bool,
-        available: u64,
-        fallback: bool,
-        host_memory: bool,
-        frames: bool,
-        diagnostic_key_bytes: usize,
-    ) -> Result<(), CoreError> {
         let caps = serde_json::from_value(serde_json::json!({
             "optional": if fallback { vec![] } else { vec!["neighbors"] },
             "sampling": "seeded_stable", "max_seed": u64::MAX,
@@ -494,8 +399,6 @@ mod tests {
             let plan = Plan {
                 paths: vec![path.clone()],
                 tables: vec![],
-                link_warnings: vec![],
-                choices: vec![],
                 references: vec![],
                 clocks: vec![],
             };
@@ -511,22 +414,9 @@ mod tests {
                 index: vec![0],
                 anchors: vec![0],
             };
-            let diagnostics = NestedUnreached::default();
-            if diagnostic_key_bytes != 0 {
-                remember(
-                    &diagnostics,
-                    &asker,
-                    0,
-                    "orders",
-                    &(vec![], vec![]),
-                    [keys::Key::Text("z".repeat(diagnostic_key_bytes))].into_iter(),
-                )?;
-            }
             let labelling = Labelling {
                 graph: &graph,
                 plan: &plan,
-                nested_unreached: Some(&diagnostics),
-                nested_unreached_reserved: 0,
                 asker: &asker,
                 times: &times,
                 sampled: &outer,
@@ -638,77 +528,5 @@ mod tests {
         let error = run(true, 4096, false, true, true)
             .expect_err("nested frame rows exceed the remaining allowance");
         assert_eq!(error.sentence, Sentence::StepTooLarge);
-    }
-
-    #[test]
-    fn retained_diagnostic_keys_reduce_later_nested_read_allowances() {
-        for (fallback, frames) in [(false, false), (true, false), (false, true)] {
-            run_with_diagnostics(true, 10240, fallback, true, frames, 0)
-                .expect("the nested read fits without retained diagnostics");
-            run_with_diagnostics(true, 16384, fallback, true, frames, 4096)
-                .expect("the nested read and diagnostic keys fit together");
-            let error = run_with_diagnostics(true, 10240, fallback, true, frames, 4096).expect_err(
-                "retained diagnostic strings leave too little memory for the inner read",
-            );
-            assert!(matches!(
-                error.sentence,
-                Sentence::StepTooLarge | Sentence::FallbackLimit
-            ));
-        }
-    }
-
-    #[test]
-    fn diagnostic_keys_charge_only_distinct_growth_and_refuse_before_retaining_excess() {
-        let mut run = Run::new(|asker| async move {
-            let sink = NestedUnreached::default();
-            let route = (vec![], vec![]);
-            let key = |letter: &str| keys::Key::Text(letter.repeat(1000));
-            remember(&sink, &asker, 0, "orders", &route, [key("a")].into_iter())?;
-            let first = sink.lock().unwrap().bytes;
-            remember(&sink, &asker, 0, "orders", &route, [key("a")].into_iter())?;
-            assert_eq!(sink.lock().unwrap().bytes, first);
-            let child = asker.with_retained_memory(first);
-            remember(
-                &sink,
-                &child,
-                first,
-                "orders",
-                &route,
-                [key("b")].into_iter(),
-            )?;
-            let second = sink.lock().unwrap().bytes;
-            let grandchild = child.with_retained_memory(second - first);
-            remember(
-                &sink,
-                &grandchild,
-                second,
-                "orders",
-                &route,
-                [key("a"), key("b")].into_iter(),
-            )?;
-            let error = remember(
-                &sink,
-                &grandchild,
-                second,
-                "orders",
-                &route,
-                [key("c")].into_iter(),
-            )
-            .unwrap_err();
-            assert_eq!(error.sentence, Sentence::StepTooLarge);
-            let held = sink.lock().unwrap();
-            assert_eq!(held.keys[&route].len(), 2);
-            assert_eq!(held.bytes, second);
-            Ok(OperationResult::ValidateQuery(QueryValidation {
-                accepted: true,
-                diagnostics: vec![],
-                query: None,
-            }))
-        })
-        .held_to(Some(MemoryFact {
-            available: 5500,
-            read_from: MemoryReading::Cgroup,
-        }));
-        assert!(matches!(run.next().unwrap(), Step::Done { .. }));
     }
 }

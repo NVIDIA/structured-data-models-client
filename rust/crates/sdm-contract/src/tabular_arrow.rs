@@ -127,7 +127,6 @@ mod tests {
     fn arrow_materialization_retains_query_selectors_and_accepts_plain_text() {
         for query in [
             json!("PREDICT data.y FOR EACH data.id"),
-            json!({"text": "PREDICT data.y FOR EACH data.id", "via": ["data.id"]}),
             json!({"text": "PREDICT data.y FOR EACH data.id", "window_on": "typo"}),
         ] {
             let input = json!({

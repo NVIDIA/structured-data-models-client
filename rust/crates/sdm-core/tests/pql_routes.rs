@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Parallel relationships require a choice, offered by link column name
-//! regardless of schema order; each explicit choice follows that route.
+//! regardless of schema order; each written path follows that route.
 #[allow(
     dead_code,
     reason = "shared helpers include schemas used by other test binaries"
@@ -111,12 +111,9 @@ fn require_choice(
     profile_name: &str,
     links: &[impl AsRef<str>],
 ) {
-    let read = |via| {
+    let read = |text: &str| {
         resolve(
-            Question {
-                via,
-                ..Question::text(query)
-            },
+            Question::text(text),
             schema,
             &profile(profile_name),
             &facts(),
@@ -124,25 +121,34 @@ fn require_choice(
         )
         .unwrap()
     };
-    let refused = read(vec![]);
+    let refused = read(query);
     assert!(refused.query.is_none());
     let diagnostic = refused
         .diagnostics
         .iter()
         .find(|d| d.code == "PQL_JOIN_AMBIGUOUS_FOREIGN_KEY")
         .expect("parallel relationships require an explicit choice");
-    let offered: Vec<_> = diagnostic
+    // Each path offered, `'<link> -> <aggregated>'`, ready to paste.
+    let (_, listed) = diagnostic
         .message
-        .split("via=['")
-        .skip(1)
-        .map(|option| option.split_once("']").unwrap().0)
+        .split_once("in place of '")
+        .and_then(|(_, rest)| rest.split_once("': "))
+        .expect("the refusal offers paths to write");
+    let paths: Vec<&str> = listed
+        .trim_end_matches('.')
+        .split(", ")
+        .map(|path| path.trim_matches('\''))
+        .collect();
+    let offered: Vec<&str> = paths
+        .iter()
+        .map(|path| path.split(" -> ").next().unwrap())
         .collect();
     assert_eq!(offered, links.iter().map(AsRef::as_ref).collect::<Vec<_>>());
-    for link in links {
-        let link = link.as_ref();
-        let validation = read(vec![link.into()]);
+    for (path, link) in paths.iter().zip(&offered) {
+        let aggregated = path.rsplit(" -> ").next().unwrap();
+        let written = query.replacen(&format!("({aggregated}"), &format!("({path}"), 1);
+        let validation = read(&written);
         assert_eq!(followed(&validation), [link.split_once('.').unwrap().1]);
-        assert!(validation.plan.unwrap().choices.is_empty());
     }
 }
 
@@ -150,7 +156,6 @@ fn require_choice(
 fn one_route_offers_no_choice() {
     let validation = read(1, false);
     assert_eq!(followed(&validation), ["k00"]);
-    assert!(validation.plan.unwrap().choices.is_empty());
 }
 
 #[test]
@@ -183,7 +188,7 @@ fn a_static_filter_clock_keeps_its_predicates_parent_reference() {
         .push(GraphLink::one("products", "brand_id", "brands", "brand_id"));
     let validation = resolve(
         Question { window_on: Some("orders".into()), ..Question::text(
-            "PREDICT users.age FOR EACH users.user_id WHERE COUNT(products.* WHERE brands.country = 'US', -INF, 0, days) > 0"
+            "PREDICT users.age FOR EACH users.user_id WHERE COUNT(orders.user_id -> orders.product_id -> products.product_id -> products.* WHERE brands.country = 'US', -INF, 0, days) > 0"
         ) },
         &graph, &profile("RELATIONAL"), &facts(), &NoZones,
     ).unwrap();
@@ -287,10 +292,10 @@ fn an_unsupported_clock_shape_is_distinct_from_a_missing_clock() {
     for aggregation in ["SUM", "AVG", "COUNT"] {
         let validation = resolve(
             Question {
-                via: vec!["orders.product_id".into()],
                 window_on: Some("orders".into()),
                 ..Question::text(format!(
-                    "PREDICT {aggregation}(products.price, 0, 30, days) FOR EACH users.user_id"
+                    "PREDICT {aggregation}(orders.user_id -> orders.product_id -> \
+                     products.product_id -> products.price, 0, 30, days) FOR EACH users.user_id"
                 ))
             },
             &graph,
@@ -360,12 +365,9 @@ fn candidate_questions_inherit_the_selected_event_and_its_clock() {
     let graph = named_schema("schema-1");
     let query =
         "PREDICT LIST_DISTINCT(products.category, 0, 30, days) RANK TOP 2 FOR EACH users.user_id";
-    let read = |text: &str, via: Vec<String>| {
+    let read = |text: &str| {
         resolve(
-            Question {
-                via,
-                ..Question::text(text)
-            },
+            Question::text(text),
             &graph,
             &profile("RELATIONAL"),
             &facts(),
@@ -373,19 +375,24 @@ fn candidate_questions_inherit_the_selected_event_and_its_clock() {
         )
         .unwrap()
     };
-    let refused = read(query, vec![]);
+    let refused = read(query);
     assert!(
         refused
             .diagnostics
             .iter()
-            .any(|d| d.code == "PQL_VIA_NOT_USABLE")
+            .any(|d| d.code == "PQL_JOIN_MISSING_FOREIGN_KEY")
     );
     for (event, value) in [("orders", "quantity"), ("reviews", "rating")] {
-        let query = query.replace("category,", &format!("category WHERE {event}.{value} > 1,"));
-        let via = vec![format!("{event}.product_id"), format!("{event}.user_id")];
-        let ranking = read(&query, via.clone()).ranking.unwrap().ranked.unwrap();
+        let query = query.replace(
+            "(products.category,",
+            &format!(
+                "({event}.user_id -> {event}.product_id -> products.product_id -> \
+                 products.category WHERE {event}.{value} > 1,"
+            ),
+        );
+        let ranking = read(&query).ranking.unwrap().ranked.unwrap();
         let question = ranking.question("\"books\"", str::to_owned).unwrap();
-        let plan = read(&question, via).plan.unwrap();
+        let plan = read(&question).plan.unwrap();
         let [clock] = plan.clocks.as_slice() else {
             panic!("expected one clock")
         };

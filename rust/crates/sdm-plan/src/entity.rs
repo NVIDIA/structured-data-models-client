@@ -2,11 +2,9 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! What `FOR EACH T.c` names, resolved once before any route is searched,
-//! in the order of `ambiguous-links.md`, Decision 1: the key first, then a
-//! link of one column, which names the rows it refers to, then a table of
-//! the column's values (`per-value-entities.md`), which also covers a link
-//! to a column that is not a key.
+//! What `FOR EACH T.c` names, resolved once before any route is searched:
+//! `T`'s key; else a table of the column's values (`per-value-entities.md`),
+//! a foreign key's included.
 //!
 //! The tables of values the schema defines ([`SchemaGraph::value_tables`]),
 //! and the entity's where it is one, join the graph a query is resolved
@@ -54,26 +52,6 @@ fn ends(graph: &SchemaGraph) -> Vec<(ColumnRef, ColumnRef)> {
         .collect()
 }
 
-/// Whether `column` is its table's key in `graph`.
-fn is_key(graph: &SchemaGraph, column: &ColumnRef) -> bool {
-    graph.table(&column.table).and_then(GraphTable::single_key) == Some(column.column.as_str())
-}
-
-/// The link `column` names, where it is a link of one column: from the
-/// column to the key of the table it refers to, the first link holding it
-/// in the schema's order.
-fn named(graph: &SchemaGraph, column: &ColumnRef) -> Option<GraphLink> {
-    ends(graph)
-        .into_iter()
-        .filter(|(from, to)| from == column || to == column)
-        .find_map(|(from, to)| {
-            [from, to]
-                .into_iter()
-                .find(|other| other != column && is_key(graph, other))
-                .map(|key| GraphLink::one(&column.table, &column.column, key.table, key.column))
-        })
-}
-
 /// How the entity `column` resolves against `graph`, and the name of the
 /// table of its values where it is one.
 fn resolve(graph: &SchemaGraph, column: &ColumnRef) -> Resolved {
@@ -89,15 +67,11 @@ fn resolve(graph: &SchemaGraph, column: &ColumnRef) -> Resolved {
     if element_dtype(held.dtype).is_none() {
         return Resolved::Unresolved;
     }
-    match named(graph, column) {
-        Some(link) => Resolved::Link(link),
-        None => Resolved::Values,
-    }
+    Resolved::Values
 }
 
 enum Resolved {
     Key,
-    Link(GraphLink),
     Values,
     Unresolved,
 }
@@ -142,7 +116,6 @@ pub(crate) fn entity(graph: &SchemaGraph, column: &ColumnRef) -> Entity {
     }
     let entity = match resolved {
         Resolved::Key => EntityPlan::Key,
-        Resolved::Link(link) => EntityPlan::Link(link),
         Resolved::Unresolved => EntityPlan::Unresolved,
         Resolved::Values => {
             let name = match tables.iter_mut().find(|t| t.columns.contains(column)) {
@@ -291,6 +264,12 @@ mod tests {
         }
     }
 
+    /// A column resolves as its table's key, as the table of its values,
+    /// a foreign key's included, or as unresolved where the table holds no
+    /// such column.
+    ///
+    /// Assumptions:
+    /// - `orders.cid` is a foreign key to `customers.cid`.
     #[test]
     fn a_column_resolves_as_a_key_a_link_or_values() {
         let graph = shop();
@@ -298,7 +277,7 @@ mod tests {
         assert_eq!(resolved("customers", "cid"), EntityPlan::Key);
         assert_eq!(
             resolved("orders", "cid"),
-            EntityPlan::Link(GraphLink::one("orders", "cid", "customers", "cid"))
+            EntityPlan::Values(names::value_table("orders", "cid"))
         );
         assert_eq!(
             resolved("customers", "city"),
@@ -327,36 +306,5 @@ mod tests {
             &table.name,
             "city"
         )));
-    }
-
-    #[test]
-    fn a_link_column_names_the_key_it_refers_to() {
-        let graph = SchemaGraph {
-            tables: vec![
-                table("addresses", vec![id("aid")], "aid", None),
-                table(
-                    "orders",
-                    vec![id("oid"), id("ship"), id("bill")],
-                    "oid",
-                    None,
-                ),
-                table("employees", vec![id("eid"), id("manager")], "eid", None),
-            ],
-            links: vec![
-                GraphLink::one("orders", "ship", "addresses", "aid"),
-                GraphLink::one("orders", "bill", "addresses", "aid"),
-                GraphLink::one("employees", "manager", "employees", "eid"),
-            ],
-            ..SchemaGraph::default()
-        };
-        assert_eq!(
-            named(&graph, &at("orders", "ship")),
-            Some(GraphLink::one("orders", "ship", "addresses", "aid"))
-        );
-        assert_eq!(
-            named(&graph, &at("employees", "manager")),
-            Some(GraphLink::one("employees", "manager", "employees", "eid"))
-        );
-        assert_eq!(named(&graph, &at("orders", "oid")), None);
     }
 }

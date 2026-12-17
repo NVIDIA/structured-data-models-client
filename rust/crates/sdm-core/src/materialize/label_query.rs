@@ -228,11 +228,7 @@ pub(crate) async fn extract(
     let pushdown = frames.is_none() && asker.capabilities()?.grouped_relations;
     let grouped = values::add(&mut graph, &value_tables, pushdown)?;
     let mut asked = asked(&target_query, &plan)?;
-    for warning in std::mem::take(&mut plan.link_warnings) {
-        asker.warn(warning);
-    }
-    let shared_warnings =
-        super::routes::choose(asker, frames.as_ref(), &graph, &mut asked, &mut plan).await?;
+    super::routes::choose(asker, frames.as_ref(), &graph, &mut asked, &mut plan).await?;
     super::lookups::validate(asker, inputs.frames.as_ref(), &graph, &plan).await?;
     let entity = graph
         .table(&asked.entity_table)
@@ -312,14 +308,6 @@ pub(crate) async fn extract(
     times.text_utc |= frames.is_some();
     super::derived::register(asker, &graph, &times, &derived_times)?;
     super::derived::warn_unread(asker, &graph, frames.is_none()).await?;
-    // The link the entity names, read through its member filter.
-    if let Some(named) = &validated.link
-        && let Some(masked) =
-            super::values::mask_link(asker, frames.as_ref(), &graph, &times, named, false).await?
-    {
-        frames = Some(masked);
-        times.frames = frames.clone();
-    }
     if !value_tables.is_empty() {
         let built = values::build(
             asker,
@@ -587,12 +575,9 @@ pub(crate) async fn extract(
     )
     .await?;
     let entity_rows: Vec<usize> = examples.index.iter().map(|i| kept[*i]).collect();
-    let nested_unreached = NestedUnreached::default();
     let labelling = Labelling {
         graph: &graph,
         plan: &plan,
-        nested_unreached: Some(&nested_unreached),
-        nested_unreached_reserved: 0,
         asker,
         times: &times,
         sampled: &sampled,
@@ -603,8 +588,6 @@ pub(crate) async fn extract(
     let fetched = labelling
         .read(&all_fetches, &asked.every_windowed())
         .await?;
-    let unreached = super::routes::unreached(&fetched, &examples, &entity_key)?;
-    super::routes::warn_shared(asker, shared_warnings, &nested_unreached, &unreached);
     let labelled = label_examples(
         &asked,
         &labelling,

@@ -201,6 +201,27 @@ pub struct Base {
     pub location: Option<Location>,
 }
 
+/// A column written before an aggregation's own, `->` after it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathItem {
+    pub column: ColumnKey,
+    pub location: Option<Location>,
+}
+
+/// One side of a hop: a table and the columns it matches on, one for now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HopKey {
+    pub table: String,
+    pub columns: Vec<String>,
+}
+
+/// One link a join follows, read from the entity's side.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JoinHop {
+    pub start: HopKey,
+    pub end: HopKey,
+}
+
 #[derive(Clone, Debug)]
 pub enum ConstValue {
     /// The constant as the query wrote it.
@@ -244,11 +265,17 @@ pub enum Kind {
         aggr: AggregationType,
         aggr_time_range: Option<DorRef>,
         time_col: Option<ColumnKey>,
+        /// The columns written before the aggregated one, in order; empty
+        /// where none is written. Not children: no check reads them as such.
+        path: Vec<PathItem>,
     },
     Join {
         rhs_target: NodeRef,
         lhs_key: ColumnKey,
         rhs_key: ColumnKey,
+        /// The entity's side first: `lhs_key` is the first hop's start,
+        /// `rhs_key` the last hop's end.
+        hops: Vec<JoinHop>,
     },
 }
 
@@ -487,6 +514,7 @@ pub fn aggregation(
     target: NodeRef,
     aggr: AggregationType,
     aggr_time_range: Option<DorRef>,
+    path: Vec<PathItem>,
     location: Option<Location>,
 ) -> Built {
     let base = Base {
@@ -501,19 +529,33 @@ pub fn aggregation(
             aggr,
             aggr_time_range,
             time_col: None,
+            path,
         },
     ))
 }
 
-/// `Join(rhs_target=..., lhs_key=..., rhs_key=...)`, which takes its types
-/// and location from what it joins.
-pub fn join(rhs_target: NodeRef, lhs_key: ColumnKey, rhs_key: ColumnKey) -> Built {
+/// `Join(rhs_target=..., lhs_key=..., rhs_key=...)`: its keys are the first
+/// hop's start and the last hop's end; its types and location, the target's.
+pub fn join(rhs_target: NodeRef, hops: Vec<JoinHop>) -> Built {
+    let key = |side: &HopKey| match side.columns.as_slice() {
+        [column] => Ok(ColumnKey::new(&side.table, column)),
+        _ => Err(BuildError::Syntax(
+            "a join's hop matches one column on each side".to_string(),
+        )),
+    };
+    let (Some(first), Some(last)) = (hops.first(), hops.last()) else {
+        return Err(BuildError::Syntax(
+            "a join follows one hop or more".to_string(),
+        ));
+    };
+    let (lhs_key, rhs_key) = (key(&first.start)?, key(&last.end)?);
     let node = finish(wrap(
         Base::default(),
         Kind::Join {
             rhs_target: rhs_target.clone(),
             lhs_key,
             rhs_key,
+            hops,
         },
     ))?;
     {
@@ -605,6 +647,7 @@ pub fn copy(node: &NodeRef, rename: &dyn Fn(&ColumnKey) -> Option<ColumnKey>) ->
             target,
             aggr,
             aggr_time_range,
+            path,
             ..
         } => aggregation(
             copy(target, rename)?,
@@ -612,13 +655,13 @@ pub fn copy(node: &NodeRef, rename: &dyn Fn(&ColumnKey) -> Option<ColumnKey>) ->
             aggr_time_range
                 .as_ref()
                 .map(|range| Rc::new(RefCell::new(range.borrow().clone()))),
+            // A path's columns are as written, never renamed.
+            path.clone(),
             location,
         ),
         Kind::Join {
-            rhs_target,
-            lhs_key,
-            rhs_key,
-        } => join(copy(rhs_target, rename)?, lhs_key.clone(), rhs_key.clone()),
+            rhs_target, hops, ..
+        } => join(copy(rhs_target, rename)?, hops.clone()),
     }
 }
 
@@ -839,10 +882,16 @@ pub fn render(node: &NodeRef, rich: bool) -> String {
             target,
             aggr,
             aggr_time_range,
+            path,
             ..
         } => {
             let name = maybe_bold(aggr.value(), rich);
-            let target = render(target, rich);
+            let mut target = render(target, rich);
+            if !path.is_empty() {
+                let written: Vec<String> =
+                    path.iter().map(|item| names::fqn(&item.column)).collect();
+                target = format!("{} -> {target}", written.join(" -> "));
+            }
             match aggr_time_range {
                 None => format!("{name}({target})"),
                 Some(range) => {
@@ -977,6 +1026,7 @@ pub fn all_join_columns(node: &NodeRef) -> Vec<ColumnKey> {
         rhs_target,
         lhs_key,
         rhs_key,
+        ..
     } = &node.borrow().kind
     {
         for key in all_join_columns(rhs_target) {
@@ -1099,7 +1149,14 @@ mod tests {
             "((t.a > 1) AND (NOT (t.b IS NULL))) OR (t.c != 2)"
         );
         let window = DateOffsetRange::from_i64(None, 3, TimeUnit::Days).unwrap();
-        let count = aggregation(col("t.*"), AggregationType::Count, Some(window), None).unwrap();
+        let count = aggregation(
+            col("t.*"),
+            AggregationType::Count,
+            Some(window),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
         assert_eq!(to_string(&count), "COUNT(t.*, -INF, 3, days)");
         assert_eq!(
             get_target_column_name(&count),
@@ -1142,10 +1199,16 @@ mod tests {
 
     #[test]
     fn joins_and_locations() {
+        let side = |table: &str, column: &str| HopKey {
+            table: table.to_string(),
+            columns: vec![column.to_string()],
+        };
         let joined = join(
             col("b.x"),
-            ColumnKey::new("a", "id"),
-            ColumnKey::new("b", "a_id"),
+            vec![JoinHop {
+                start: side("a", "id"),
+                end: side("b", "a_id"),
+            }],
         )
         .unwrap();
         let mut keys = all_join_columns(&joined);

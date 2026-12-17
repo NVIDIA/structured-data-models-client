@@ -16,6 +16,7 @@ pub enum Kind {
     Open,
     Close,
     Comma,
+    Arrow,
     Bool,
     FqnColumn,
     TupleStart,
@@ -55,6 +56,7 @@ impl Kind {
             Kind::Open => "'('",
             Kind::Close => "')'",
             Kind::Comma => "','",
+            Kind::Arrow => "'->'",
             Kind::Bool => "a boolean",
             Kind::TupleStart => "a tuple entity",
             Kind::FqnColumn => "a column",
@@ -422,6 +424,14 @@ impl At<'_> {
             (Kind::Open, usize::from(self.get(0) == Some('('))),
             (Kind::Close, usize::from(self.get(0) == Some(')'))),
             (Kind::Comma, usize::from(self.get(0) == Some(','))),
+            (
+                Kind::Arrow,
+                if self.get(0) == Some('-') && self.get(1) == Some('>') {
+                    2
+                } else {
+                    0
+                },
+            ),
             (Kind::Bool, self.longest_word(BOOLS)),
             (Kind::TupleStart, {
                 let n = self.name(0);
@@ -537,6 +547,15 @@ mod tests {
             ("'it\\'s'", &[(Str, "'it\\'s'")]),
             ("'a\\'", &[(Str, "'a\\'")]),
             ("'a\\\\' = 'b", &[(Str, "'a\\\\' = '"), (Id, "b")]),
+            // `->` beside a column and beside a negative number.
+            (
+                "a.b->c.d",
+                &[(FqnColumn, "a.b"), (Arrow, "->"), (FqnColumn, "c.d")],
+            ),
+            (
+                "t.a -> -1",
+                &[(FqnColumn, "t.a"), (Arrow, "->"), (Int, "-1")],
+            ),
         ];
         for (text, want) in cases {
             let want: Vec<(Kind, String)> = want.iter().map(|(k, t)| (*k, t.to_string())).collect();

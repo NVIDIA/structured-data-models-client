@@ -434,24 +434,6 @@ enum Shape {
 }
 
 impl Shape {
-    /// Visit every path, including paths inside nested filters.
-    fn visit_windows_mut(&mut self, visit: &mut impl FnMut(&mut Windowed)) {
-        match self {
-            Shape::Column(_) => {}
-            Shape::Aggregated(windowed) | Shape::Links(windowed) => {
-                visit(windowed);
-                if let Some(filter) = &mut windowed.filter {
-                    filter.visit_windows_mut(visit);
-                }
-            }
-            Shape::Condition { target, .. } | Shape::Not(target) => target.visit_windows_mut(visit),
-            Shape::Both { left, right, .. } => {
-                left.visit_windows_mut(visit);
-                right.visit_windows_mut(visit);
-            }
-        }
-    }
-
     /// Windows in this row scope; nested filters are read in their own scope.
     fn windowed<'a>(&'a self, into: &mut Vec<&'a Windowed>) {
         match self {
@@ -860,14 +842,36 @@ fn assumed(rule: Rule) -> CoreError {
 /// `NOT`, `AND` and `OR` of those.
 fn shape(node: &PqlNode, entity_table: &str, plan: &Plan) -> Result<Shape, CoreError> {
     match &node.kind {
-        // A join holds an aggregation (`execute_join`).
-        NodeKind::Join { target, .. } => match &target.kind {
-            NodeKind::Aggregation { .. } => shape(target, entity_table, plan),
+        // A join holds an aggregation (`execute_join`), read along the
+        // join's own hops.
+        NodeKind::Join { target, hops, .. } => match &target.kind {
+            NodeKind::Aggregation { .. } => {
+                aggregation_shape(target, routed(plan, hops)?, entity_table, plan)
+            }
             _ => Err(invariant(Invariant::JoinHoldsAnAggregation)),
         },
         // A column of the entity's row, or of a table it reaches up links
         // alone, one value for each entity.
         NodeKind::Column { .. } => operand(node, entity_table, plan),
+        // Every aggregation is joined: none is read without its hops.
+        NodeKind::Aggregation { .. } => Err(invariant(Invariant::PathReachesEntity)),
+        NodeKind::Condition { .. } | NodeKind::Logical { .. } => {
+            condition_shape(node, &|node| shape(node, entity_table, plan))
+        }
+        NodeKind::Filter { .. } => Err(invariant(Invariant::FilterInAnAggregation)),
+        NodeKind::Constant { .. } => Err(invariant(Invariant::TargetNotConstant)),
+    }
+}
+
+/// The aggregation `node` as a [`Shape`], its rows reaching
+/// `entity_table` along `path`.
+fn aggregation_shape(
+    node: &PqlNode,
+    path: JoinPath,
+    entity_table: &str,
+    plan: &Plan,
+) -> Result<Shape, CoreError> {
+    match &node.kind {
         NodeKind::Aggregation {
             aggregation,
             target,
@@ -941,7 +945,6 @@ fn shape(node: &PqlNode, entity_table: &str, plan: &Plan) -> Result<Shape, CoreE
                     exists,
                 }));
             }
-            let path = planned(plan, &column.table, entity_table)?;
             Ok(Shape::Aggregated(Windowed {
                 aggregation,
                 pick,
@@ -954,25 +957,23 @@ fn shape(node: &PqlNode, entity_table: &str, plan: &Plan) -> Result<Shape, CoreE
                 exists,
             }))
         }
-        NodeKind::Condition { .. } | NodeKind::Logical { .. } => {
-            condition_shape(node, &|node| shape(node, entity_table, plan))
-        }
-        NodeKind::Filter { .. } => Err(invariant(Invariant::FilterInAnAggregation)),
-        NodeKind::Constant { .. } => Err(invariant(Invariant::TargetNotConstant)),
+        _ => Err(invariant(Invariant::JoinHoldsAnAggregation)),
     }
 }
 
 /// Select scalar or list-valued target semantics independently of the data source.
 fn target_shape(node: &PqlNode, entity: &str, plan: &Plan) -> Result<Shape, CoreError> {
-    if let NodeKind::Join { target, .. } = &node.kind {
-        return target_shape(target, entity, plan);
-    }
-    if let NodeKind::Aggregation {
-        aggregation: Aggregation::ListDistinct,
-        target,
-        window,
+    if let NodeKind::Join {
+        target: joined,
+        hops,
         ..
     } = &node.kind
+        && let NodeKind::Aggregation {
+            aggregation: Aggregation::ListDistinct,
+            target,
+            window,
+            ..
+        } = &joined.kind
     {
         let mut exists = Vec::new();
         let (column, filter) = aggregation_target(target, plan, &mut exists)?;
@@ -990,7 +991,7 @@ fn target_shape(node: &PqlNode, entity: &str, plan: &Plan) -> Result<Shape, Core
                 exists,
             }));
         }
-        let path = planned(plan, &column.table, entity)?;
+        let path = routed(plan, hops)?;
         return Ok(Shape::Links(Windowed {
             aggregation: None,
             pick: None,
@@ -1054,6 +1055,13 @@ fn aggregated_key(plan: &Plan, clock: &sdm_contract::plan::Clock) -> Result<Stri
         [key] => read_up(plan, clock, key),
         _ => Err(not_yet("count_through_a_table_with_no_single_key")),
     }
+}
+
+/// The path the plan holds for a join's `hops`.
+fn routed(plan: &Plan, hops: &[sdm_contract::pql::JoinHop]) -> Result<JoinPath, CoreError> {
+    plan.route(hops)
+        .cloned()
+        .ok_or_else(|| invariant(Invariant::PathReachesEntity))
 }
 
 /// The path the plan holds from `table`, the aggregated table, to
@@ -3840,7 +3848,7 @@ pub(crate) async fn run(asker: Asker, mut inputs: Inputs) -> Result<OperationRes
     let mut gathered = Vec::with_capacity(bound as usize);
     for step in 1..=bound {
         let mut asked = inputs.clone();
-        // Each step is asked with the query's `via` (`path-choice.md`).
+        // Each step keeps the query's `window_on`; its text writes the paths.
         asked.query.text = steps.step(u64::from(step));
         asked.memo = None;
         let tagged = |e: CoreError| in_step(e, step, bound);
@@ -4371,12 +4379,6 @@ pub(crate) async fn one(
     // The tables of values the run added, by name: the graph's tables the
     // caller never named.
     let value_names: BTreeSet<String> = value_tables.iter().map(|t| t.name.clone()).collect();
-    // The member filter of the link the entity names, written as a mask
-    // the provider reads, where it can be.
-    let link_pushed = match &validated.link {
-        Some(named) => values::push_link_mask(&mut graph, named, pushdown)?,
-        None => false,
-    };
     let graph = graph;
     let data_coverage = coverage::Coverage::read(deferred.data_coverage.as_ref(), &graph)?;
     // An entity filter chooses the labelled examples, never the entities
@@ -4549,19 +4551,10 @@ pub(crate) async fn one(
             sampler_metadata(&mut memo, &graph).await?;
         }
     }
-    // An aggregation that does not follow the link the entity names.
-    for warning in std::mem::take(&mut plan.link_warnings) {
-        asker.warn(warning);
-    }
-    // The path an aggregated table follows, where it reaches the entity's
-    // by more than one.
-    let shared_warnings =
-        routes::choose(asker, frames.as_ref(), &graph, &mut asked, &mut plan).await?;
+    // The path a column read on another table follows, where it reaches
+    // that table by more than one.
+    routes::choose(asker, frames.as_ref(), &graph, &mut asked, &mut plan).await?;
     lookups::validate(asker, lookup_frames.as_ref(), &graph, &plan).await?;
-    // For each route through a shared parent, how many of the entities the
-    // last draw labelled reach no parent.
-    let mut unreached_entities: BTreeMap<PathKey, usize> = BTreeMap::new();
-    let nested_unreached = NestedUnreached::default();
     // A static target read along a reference is its table's column.
     let two_whole = match (&frames, &asked.target) {
         (Some(frame), Shape::Column(column)) if asked.task == Task::Regression => {
@@ -4626,22 +4619,6 @@ pub(crate) async fn one(
     read_times.text_utc |= frames.is_some();
     derived::register(asker, &graph, &read_times, &derived_times)?;
     derived::warn_unread(asker, &graph, frames.is_none()).await?;
-    // The link the entity names, read through its member filter: before
-    // the tables of values, which read the same rows.
-    if let Some(named) = &validated.link
-        && let Some(masked) = values::mask_link(
-            asker,
-            frames.as_ref(),
-            &graph,
-            &read_times,
-            named,
-            link_pushed,
-        )
-        .await?
-    {
-        frames = Some(masked);
-        read_times.frames = frames.clone();
-    }
     // Each table of values built once, over the rows of the columns linked
     // to it, and the graph read through it from here on.
     let values = if value_tables.is_empty() {
@@ -5284,8 +5261,6 @@ pub(crate) async fn one(
         let labelling = Labelling {
             graph: &graph,
             plan: &plan,
-            nested_unreached: Some(&nested_unreached),
-            nested_unreached_reserved: 0,
             asker,
             times: &read_times,
             sampled: &sampled,
@@ -5296,7 +5271,6 @@ pub(crate) async fn one(
         let fetched = labelling
             .read(&labelled_fetches, &asked.every_windowed())
             .await?;
-        unreached_entities.extend(routes::unreached(&fetched, &examples, &entity_key)?);
 
         let mut labelled = label_examples(&asked, &labelling, fetched, &examples, &nan_key)?;
         answering = 0;
@@ -5386,15 +5360,6 @@ pub(crate) async fn one(
         }
     };
     coverage::shortage(asker, skipped_coverage_windows);
-    // Each route through a shared parent said, with how many of the
-    // entities labelled reach no parent.
-    routes::warn_shared(
-        asker,
-        shared_warnings,
-        &nested_unreached,
-        &unreached_entities,
-    );
-    drop(nested_unreached);
     let gathered = labelled_rows.len().min(context_examples);
     if gathered == 0 && (answering > 0 || context_indices.is_some()) {
         return Err(
@@ -5549,7 +5514,6 @@ pub(crate) async fn one(
                     Arc::clone(&keys),
                     Some(starts),
                     ends,
-                    &lag_anchors,
                 )
                 .await
                 .map_err(|error| match &frames {
@@ -6816,16 +6780,6 @@ pub(crate) struct HopRead<'a> {
 }
 
 impl Fetch<'_> {
-    /// Intermediate dated relations must be read as of each example's
-    /// cutoff. The target table has its own window and the entity its own
-    /// admission rules; neither is an intermediate relation.
-    fn timed_hops(&self) -> bool {
-        self.tables
-            .iter()
-            .skip(1)
-            .take(self.tables.len().saturating_sub(2))
-            .any(|table| table.time_column.is_some())
-    }
     fn key(&self) -> PathKey {
         self.path.key()
     }
@@ -7089,23 +7043,12 @@ fn earliest(first: Option<Offset>, second: Option<Offset>) -> Option<Offset> {
     Some(pooled(first?, second?, true))
 }
 
-#[derive(Default)]
-struct NestedMissing {
-    keys: BTreeMap<PathKey, BTreeSet<keys::Key>>,
-    bytes: u64,
-}
-
-type NestedUnreached = Mutex<NestedMissing>;
-
 /// What a run's labels are read from: the entity rows sampled and, for
 /// each table the target aggregates, its rows each example's windows hold
 /// (`_sample_query_data`).
 struct Labelling<'a> {
     graph: &'a Graph,
     plan: &'a Plan,
-    nested_unreached: Option<&'a NestedUnreached>,
-    /// Diagnostic bytes already reserved by this scope's asker.
-    nested_unreached_reserved: u64,
     asker: &'a Asker,
     times: &'a Times,
     /// The entity sample, and each example's row of it.
@@ -7204,43 +7147,17 @@ impl Labelling<'_> {
         let keys = take(self.entity_key, &self.examples.index)?;
         let anchors = &self.examples.anchors;
         let mut folded = BTreeMap::new();
-        let mut reads = Vec::new();
         for fetch in fetches {
-            let ends = if fetch.timed_hops() {
-                wanted
-                    .iter()
-                    .filter(|w| w.key() == fetch.key())
-                    .map(|w| w.end)
-                    .fold(Vec::new(), |mut ends, end| {
-                        if !ends.contains(&end) {
-                            ends.push(end);
-                        }
-                        ends
-                    })
-            } else {
-                vec![fetch.end]
-            };
-            for end in ends {
-                reads.push((fetch, end));
-            }
-        }
-        for (fetch, end) in reads {
-            let (asker, reserved) = nested::diagnostics(self, &fetch.table.name)?;
-            let scoped = Labelling {
-                asker: &asker,
-                nested_unreached_reserved: reserved,
-                ..*self
-            };
             let starts = shifted_start(anchors, fetch.start, "anchor_time")?;
-            let ends = shifted(anchors, end, "anchor_time")?;
+            let ends = shifted(anchors, fetch.end, "anchor_time")?;
             let mut mine: Vec<&Windowed> = wanted
                 .iter()
                 .copied()
-                .filter(|w| w.key() == fetch.key() && (!fetch.timed_hops() || w.end == end))
+                .filter(|w| w.key() == fetch.key())
                 .collect();
             // The exact aggregations the source sums itself, where it reads
             // the route in one statement; the rest read as rows and folded.
-            let (summed, broken) = scoped.path_totals(fetch, &mine, &keys).await?;
+            let (summed, broken) = self.path_totals(fetch, &mine, &keys).await?;
             mine.retain(|w| !summed.contains_key(&format!("{w:?}")));
             if let (true, Some(unreached)) = (mine.is_empty(), broken) {
                 folded.insert(
@@ -7254,19 +7171,12 @@ impl Labelling<'_> {
                 );
                 continue;
             }
-            let seeded = seeded(scoped.asker, self.times, fetch, &keys, &ends).await?;
+            let seeded = seeded(self.asker, self.times, fetch, &keys).await?;
             let mut pending = vec![(0..seeded.walked.groups).collect::<Vec<usize>>()];
             let mut whole: Option<Folded> = None;
             while let Some(chosen) = pending.pop() {
-                // A prior chunk can have recorded more missing keys.
-                let (asker, reserved) = nested::diagnostics(self, &fetch.table.name)?;
-                let scoped = Labelling {
-                    asker: &asker,
-                    nested_unreached_reserved: reserved,
-                    ..*self
-                };
                 let read = chunk_rows(
-                    scoped.asker,
+                    self.asker,
                     self.times,
                     fetch,
                     &seeded,
@@ -7277,14 +7187,14 @@ impl Labelling<'_> {
                 .await?;
                 let Some(rows) = read else {
                     if chosen.len() < 2 {
-                        return Err(too_large(scoped.asker, fetch));
+                        return Err(too_large(self.asker, fetch));
                     }
                     let (first, second) = chosen.split_at(chosen.len() / 2);
                     pending.push(second.to_vec());
                     pending.push(first.to_vec());
                     continue;
                 };
-                let part = scoped.fold(&mine, &rows).await?;
+                let part = self.fold(&mine, &rows).await?;
                 match &mut whole {
                     None => whole = Some(part),
                     Some(whole) => whole.merge(part, &rows.groups),
@@ -7543,9 +7453,8 @@ async fn fetch_rows(
     keys: ArrayRef,
     starts: Option<Vec<i64>>,
     ends: Vec<i64>,
-    cutoffs: &[i64],
 ) -> Result<Fetched, CoreError> {
-    let seeded = seeded(asker, times, fetch, &keys, cutoffs).await?;
+    let seeded = seeded(asker, times, fetch, &keys).await?;
     let all: Vec<usize> = (0..seeded.walked.groups).collect();
     chunk_rows(asker, times, fetch, &seeded, &all, starts.as_deref(), &ends)
         .await?
@@ -7567,26 +7476,17 @@ async fn seeded(
     times: &Times,
     fetch: &Fetch<'_>,
     keys: &ArrayRef,
-    cutoffs: &[i64],
 ) -> Result<Seeded, CoreError> {
-    // The distinct entities, and which each example is.
+    // The distinct entities, and which each example is. Repeated examples
+    // of one entity share the entire walk, including its key budget.
     let (entities, of_example) = distinct_keys(keys)?;
-    // Without dated intermediates, repeated examples of one entity share
-    // the entire walk, including its key-association budget.
-    let timed = fetch.timed_hops();
-    let unique;
-    let origins = if timed {
-        &of_example
-    } else {
-        unique = (0..entities.len()).map(Some).collect::<Vec<_>>();
-        &unique
-    };
-    let walked = walk(asker, times, fetch, &entities, origins, cutoffs).await?;
+    let origins: Vec<Option<usize>> = (0..entities.len()).map(Some).collect();
+    let walked = walk(asker, times, fetch, &entities, &origins).await?;
     let mut examples_of_group: Vec<Vec<usize>> = vec![Vec::new(); walked.groups];
     let mut unreached: Vec<usize> = Vec::new();
     let mut group_of_example: Vec<Option<usize>> = vec![None; of_example.len()];
     for (example, entity) in of_example.iter().enumerate() {
-        let origin = if timed { Some(example) } else { *entity };
+        let origin = *entity;
         if entity.is_none() || origin.is_none_or(|origin| walked.unreached[origin]) {
             unreached.push(example);
         }
@@ -7698,10 +7598,10 @@ async fn chunk_rows(
         .map(|(&row, _)| row)
         .collect();
     let kept_seeds = seeds_of(&kept);
-    // A target row can belong to many dated route groups. Its sorted row
-    // index and timestamp repeat for each membership; counting Arrow rows
-    // alone does not bound this allocation. None invokes the caller's
-    // existing split into smaller groups, before Groups::new allocates.
+    // A target row can belong to many route groups. Its sorted row index
+    // and timestamp repeat for each membership; counting Arrow rows alone
+    // does not bound this allocation. None invokes the caller's existing
+    // split into smaller groups, before Groups::new allocates.
     if let Some(memory) = asker.memory()
         && label_read_bytes(
             &read.rows,
@@ -7865,7 +7765,6 @@ async fn some_row(
                 &pairs,
                 named(&batch, &column)?,
                 &of,
-                None,
                 Some((&table.name, &column, route_key_limit(asker)?)),
             )?;
             continue;
@@ -7895,7 +7794,7 @@ async fn some_row(
 
 /// The keys of the aggregated table's joining column that `fetch`'s route
 /// reaches from each example, walked from the entity's table toward the
-/// aggregated one with each dated intermediate row limited to its cutoff.
+/// aggregated one.
 struct Walked {
     /// The distinct keys reached, of the column the aggregated table is
     /// read by.
@@ -7905,7 +7804,6 @@ struct Walked {
     /// ([`JoinPath::climb_len`]), which every entity climbing to it shares;
     /// the entity itself where the route does not climb, or where an
     /// entity climbs to more than one key (a repeated key on the way).
-    /// Dated routes keep one group per example, since cutoffs can differ.
     group_of: Vec<Option<usize>>,
     /// How many groups there are.
     groups: usize,
@@ -7925,15 +7823,14 @@ struct Walked {
 /// table of values costs no read: its key is the value held. A null at
 /// any step reaches nothing. Past the climb, the keys are walked from the
 /// key each climb ends at, not from each entity, so entities sharing a
-/// parent hold their keys once between them. Dated routes retain examples
-/// separately and check every intermediate row against their own cutoffs.
+/// parent hold their keys once between them. A middle table's time plays
+/// no part.
 async fn walk(
     asker: &Asker,
     times: &Times,
     fetch: &Fetch<'_>,
     entities: &ArrayRef,
     of_example: &[Option<usize>],
-    cutoffs: &[i64],
 ) -> Result<Walked, CoreError> {
     // The keys held at the table each hop reaches, of the column the next
     // joins on there, and the pairs: (entity, key) on the climb, (group,
@@ -7946,32 +7843,15 @@ async fn walk(
         .filter_map(|(example, entity)| entity.map(|entity| (example, entity)))
         .collect();
     let mut unreached = vec![false; examples];
-    // A dated bridge can connect two examples of the same entity to
-    // different rows. Keep their groups separate through the full route.
-    let mut grouped = fetch
-        .timed_hops()
-        .then(|| ((0..examples).map(Some).collect(), examples));
+    let mut grouped = None;
     for hop in fetch.hops()? {
         if !hop.climbing && grouped.is_none() {
             grouped = Some(turned(&mut pairs, examples, current.len()));
         }
-        let mut availability = None;
         let (found, of) = match &hop.read {
             // A table of values: the value held is its key, and the only
             // column a step joins on there.
             None => (Arc::clone(&current), (0..current.len()).map(Some).collect()),
-            Some(read)
-                if read.table.name != fetch.table.name
-                    && read.table.name != fetch.path.goal
-                    && read.table.time_column.is_some() =>
-            {
-                let time = read.table.time_column.as_ref().unwrap();
-                let columns = vec![hop.to.clone(), time.clone()];
-                let (batch, of) =
-                    step_batch(asker, times, read.table, read.by, &current, &columns).await?;
-                availability = Some(times_ns(named(&batch, time)?, time)?);
-                (Arc::clone(named(&batch, &hop.to)?), of)
-            }
             Some(read) => step_rows(asker, times, read.table, read.by, &current, &hop.to).await?,
         };
         let table = hop
@@ -7982,7 +7862,6 @@ async fn walk(
             &pairs,
             &found,
             &of,
-            availability.as_deref().map(|times| (times, cutoffs)),
             Some((table, &hop.to, route_key_limit(asker)?)),
         )?;
         // On the climb, a null or dangling link leaves the entity
@@ -8236,7 +8115,6 @@ fn paired_with_limit(
     pairs: &[(usize, usize)],
     found: &ArrayRef,
     of: &[Option<usize>],
-    availability: Option<(&[Option<i64>], &[i64])>,
     limit: Option<(&str, &str, usize)>,
 ) -> Result<(ArrayRef, Vec<(usize, usize)>), CoreError> {
     let (distinct, which) = distinct_keys(found)?;
@@ -8254,15 +8132,11 @@ fn paired_with_limit(
     let mut next = BTreeSet::new();
     for &(entity, key) in pairs {
         for &row in by_key.get(&key).into_iter().flatten() {
-            if availability.is_none_or(|(times, cutoffs)| {
-                times[row].is_some_and(|time| time <= cutoffs[entity])
-            }) {
-                next.insert((entity, which[row].unwrap()));
-                if let Some((table, column, limit)) = limit
-                    && next.len() > limit
-                {
-                    return Err(route_limit(table, column, next.len(), limit));
-                }
+            next.insert((entity, which[row].unwrap()));
+            if let Some((table, column, limit)) = limit
+                && next.len() > limit
+            {
+                return Err(route_limit(table, column, next.len(), limit));
             }
         }
     }
@@ -9145,13 +9019,13 @@ mod tests {
             let examples = 1000;
             let keys: ArrayRef = Arc::new(Int64Array::from(vec![1; examples]));
             let ends = vec![2; examples];
-            let shared = seeded(&asker, &times, &fetch, &keys, &ends).await?;
-            // An undated route walks one identity, however many anchors
-            // reuse it, then maps that identity's group to every example.
+            let shared = seeded(&asker, &times, &fetch, &keys).await?;
+            // A route walks one identity, however many anchors reuse it,
+            // then maps that identity's group to every example.
             assert_eq!(shared.walked.group_of, [Some(0)]);
             assert_eq!(shared.group_of_example, vec![Some(0); examples]);
-            // Dated routes can keep separate groups which all reach one
-            // target key. Recreate that reached set at the chunk boundary.
+            // Separate groups can all reach one target key. Recreate that
+            // reached set at the chunk boundary.
             let separate = Seeded {
                 walked: Walked {
                     keys: shared.walked.keys,
@@ -9238,29 +9112,15 @@ mod tests {
         let pairs = [(0, 0), (1, 0)];
         let of = [Some(0); 3];
         let error =
-            paired_with_limit(&pairs, &found, &of, None, Some(("bridge", "next", 5))).unwrap_err();
+            paired_with_limit(&pairs, &found, &of, Some(("bridge", "next", 5))).unwrap_err();
         assert_eq!(error.sentence, Sentence::RouteKeyLimit);
         assert_eq!(error.fields["table"], Detail::text("bridge"));
         assert_eq!(error.fields["column"], Detail::text("next"));
         assert_eq!(error.fields["keys"], count(6));
         assert_eq!(error.fields["limit"], count(5));
         let (_, within) =
-            paired_with_limit(&pairs, &found, &of, None, Some(("bridge", "next", 6))).unwrap();
+            paired_with_limit(&pairs, &found, &of, Some(("bridge", "next", 6))).unwrap();
         assert_eq!(within, [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2)]);
-    }
-
-    #[test]
-    fn repeated_entity_examples_use_separate_inclusive_bridge_cutoffs() {
-        let found: ArrayRef = Arc::new(arrow_array::Int64Array::from(vec![10, 20, 30]));
-        let (_, pairs) = paired_with_limit(
-            &[(0, 0), (1, 0)],
-            &found,
-            &[Some(0); 3],
-            Some((&[Some(1), Some(2), None], &[1, 2])),
-            Some(("bridge", "next", 10)),
-        )
-        .unwrap();
-        assert_eq!(pairs, [(0, 0), (1, 0), (1, 1)]);
     }
 
     #[test]
@@ -9461,8 +9321,6 @@ mod tests {
         Plan {
             paths: vec![orders_to_users()],
             tables: vec![],
-            link_warnings: vec![],
-            choices: vec![],
             references: vec![],
             clocks: vec![],
         }
@@ -9581,13 +9439,14 @@ mod tests {
         }
     }
 
-    /// `COUNT(orders.*, start, 0, days)` of `users`' orders.
+    /// `COUNT(orders.*, start, 0, days)` of `users`' orders, joined to
+    /// `users` by the hops of [`orders_to_users`].
     fn count_of_orders(start: Option<i32>) -> PqlNode {
         let column = |table: &str, column: &str| sdm_contract::ops::ColumnRef {
             table: table.to_owned(),
             column: column.to_owned(),
         };
-        node(NodeKind::Aggregation {
+        let count = node(NodeKind::Aggregation {
             aggregation: Aggregation::Count,
             target: Box::new(node(NodeKind::Column {
                 column: column("orders", "*"),
@@ -9598,6 +9457,12 @@ mod tests {
                 unit: TimeUnit::Days,
             }),
             time_column: Some(column("orders", "ts")),
+        });
+        node(NodeKind::Join {
+            target: Box::new(count),
+            lhs_key: column("users", "user_id"),
+            rhs_key: column("orders", "user_id"),
+            hops: orders_to_users().hops(),
         })
     }
 

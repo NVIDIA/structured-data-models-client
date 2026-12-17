@@ -90,6 +90,8 @@ pub enum AggrTarget {
 #[derive(Debug)]
 pub struct Aggr {
     pub aggr: usize,
+    /// The columns written before the aggregated one, each followed by `->`.
+    pub path: Vec<usize>,
     pub target: AggrTarget,
     /// `(start, end, unit)`; `start` is an `INT` or `NEG_INFTY` token.
     pub window: Option<(usize, usize, Option<usize>)>,
@@ -487,7 +489,13 @@ impl Parser<'_> {
         let aggr = self.pos;
         self.pos += 1;
         self.expect(Kind::Open, "'(' after the aggregation's name")?;
-        let column = self.column()?;
+        let mut path = Vec::new();
+        let mut column = self.column()?;
+        while self.tokens[column].kind == Kind::FqnColumn && self.at(Kind::Arrow) {
+            path.push(column);
+            self.pos += 1;
+            column = self.column()?;
+        }
         let target = if self.at(Kind::Where) {
             AggrTarget::Filtered(self.filtered(column)?)
         } else {
@@ -518,6 +526,7 @@ impl Parser<'_> {
         let close = self.expect(Kind::Close, "')' to close the aggregation")?;
         Ok(Aggr {
             aggr,
+            path,
             target,
             window,
             span: Span {

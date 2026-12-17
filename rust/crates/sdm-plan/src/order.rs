@@ -10,9 +10,7 @@
 //! fewest links; then, among the paths still tied, the most rows of the
 //! counted table reaching an entity along it (its reach, which the core
 //! reads and hands in); then its steps as text. The first two read the
-//! schema alone, so data never changes a path's kind or length. A `via`
-//! given with the query leaves only the paths using its links before any
-//! of these rules ([`crate::Planner::new`]).
+//! schema alone, so data never changes a path's kind or length.
 
 use sdm_contract::graph::GraphLink;
 use sdm_contract::names;

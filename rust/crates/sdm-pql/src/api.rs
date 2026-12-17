@@ -18,8 +18,7 @@ use crate::profiles::{Mode, Permits};
 use crate::query::{ParsedQuery, ValidatedQuery};
 use crate::response::{ValidationError, ValidationResponse};
 use crate::routes::Routes;
-use crate::schema::{Link, SchemaDefinition};
-use crate::validator::links;
+use crate::schema::SchemaDefinition;
 use crate::validator::predictive_query::PredictiveQueryValidator;
 use crate::validator::values::{self, ValueTable};
 use crate::visitor::{ParseError, parse_query_held};
@@ -94,7 +93,7 @@ pub fn parse_held(text: &str, mode: Mode, reader: Reader, held: Option<Held>) ->
 
 /// What a query is resolved with beside its text, which the caller works
 /// out first: the schema as it holds it, the schema with the tables of a
-/// column's values joined in, the link the entity names, and those tables.
+/// column's values joined in, and those tables.
 pub struct Resolving<'a> {
     /// The schema as the caller holds it: an entity filter's member part
     /// is checked against it.
@@ -104,8 +103,6 @@ pub struct Resolving<'a> {
     /// in place of the links between the columns holding them: the query
     /// is resolved against it.
     pub joined: &'a SchemaDefinition,
-    /// The link `FOR EACH T.c` names, where `c` is a link of one column.
-    pub link: Option<Link>,
     /// The tables of values, the entity's own, if it is one, naming its
     /// column in [`ValueTable::entity`].
     pub tables: Vec<ValueTable>,
@@ -115,39 +112,30 @@ pub struct Resolving<'a> {
 
 /// `parsed` resolved for `mode`, with what the model validator permits.
 /// The entity was resolved and the tables of values joined in by the
-/// caller (`resolving`): the query is rewritten onto the key the named
-/// link refers to, or onto the entity's table of values, and resolved
-/// against the joined schema. Where the reference raises instead of
-/// answering (a window that grows past int32 as it is merged into a join),
-/// the answer is a `PQL_VALUE_INT_OUT_OF_RANGE` error.
+/// caller (`resolving`): the query is rewritten onto the entity's table of
+/// values, where it has one, and resolved against the joined schema.
+/// Where the reference raises instead of answering (a window that grows
+/// past int32 as it is merged into a join), the answer is a
+/// `PQL_VALUE_INT_OUT_OF_RANGE` error.
 pub fn resolve(parsed: Parsed, resolving: Resolving<'_>, mode: Mode, permits: Permits) -> Resolved {
     let Resolving {
         schema,
         joined,
-        link,
         mut tables,
         routes,
     } = resolving;
     let mut asked = None;
     let mut query = parsed.query;
-    let mut named = None;
-    if let Some(link) = link {
-        match links::rewrite(&query, schema, link) {
-            Ok((rewritten, link)) => {
-                asked = Some(std::mem::replace(&mut query, rewritten));
-                named = Some(link);
-            }
-            Err(response) => return Resolved::Refused(response),
-        }
-    }
+    let mut value_entity = None;
     if let Some(table) = tables.iter_mut().find(|t| t.entity.is_some()) {
         match values::rewrite(&query, schema, table) {
             Ok(rewritten) => asked = Some(std::mem::replace(&mut query, rewritten)),
             Err(response) => return Resolved::Refused(response),
         }
+        value_entity = table.entity.clone();
     }
     let validator = PredictiveQueryValidator {
-        link: named.as_ref().map(|n| n.link.clone()),
+        value_entity,
         ..PredictiveQueryValidator::new(joined, routes, mode, permits)
     };
     match validator.validate_predictive_query(query) {
@@ -160,7 +148,6 @@ pub fn resolve(parsed: Parsed, resolving: Resolving<'_>, mode: Mode, permits: Pe
         Ok((Some(mut resolved), response)) if response.ok() => {
             resolved.values = tables;
             resolved.asked = asked.map(Box::new);
-            resolved.link = named.map(Box::new);
             Resolved::Accepted(resolved)
         }
         Ok((_, response)) => Resolved::Refused(response),

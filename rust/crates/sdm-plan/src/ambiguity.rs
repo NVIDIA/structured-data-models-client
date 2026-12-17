@@ -4,8 +4,6 @@
 
 //! Parallel relationships need a choice even when one reaches more rows.
 
-use std::collections::BTreeSet;
-
 use sdm_contract::names;
 use sdm_contract::plan::JoinPath;
 
@@ -21,21 +19,10 @@ pub(super) fn refusal(paths: &[JoinPath]) -> Option<String> {
                 if a.link == b.link {
                     continue;
                 }
-                let choices: BTreeSet<_> = candidates
-                    .iter()
-                    .flat_map(|p| &p.steps)
-                    .filter(|s| s.link.child == a.link.child && s.link.parent == a.link.parent)
-                    .map(|s| names::shown(&super::order::column_text(&s.link)))
-                    .collect();
-                let choices: Vec<_> = choices
-                    .iter()
-                    .map(|column| format!("via=['{column}']"))
-                    .collect();
                 return Some(format!(
-                    "Multiple relationships join '{}' to '{}'. Choose one for this query with {}.",
+                    "Multiple relationships join '{}' to '{}'.",
                     names::shown_table(&a.link.child),
                     names::shown_table(&a.link.parent),
-                    choices.join(" or "),
                 ));
             }
         }
@@ -61,6 +48,13 @@ mod tests {
         )
     }
 
+    /// Two shortest routes that differ only by parallel links between one
+    /// pair of tables are refused, naming the pair and offering nothing;
+    /// routes through other tables, or longer ones, are not.
+    ///
+    /// Assumptions:
+    /// - Every link is walked up; `dates` and `stores` each link to
+    ///   `regions`.
     #[test]
     fn parallel_choices_apply_inside_paths_but_not_to_other_routes() {
         let order = path(&[
@@ -71,9 +65,10 @@ mod tests {
             ("sales", "shipped", "dates"),
             ("dates", "region", "regions"),
         ]);
-        let refusal = refusal(&[order.clone(), ship]).unwrap();
-        assert!(refusal.contains("via=['sales.ordered']"));
-        assert!(refusal.contains("via=['sales.shipped']"));
+        assert_eq!(
+            refusal(&[order.clone(), ship]).as_deref(),
+            Some("Multiple relationships join 'sales' to 'dates'.")
+        );
         let store = path(&[
             ("sales", "store", "stores"),
             ("stores", "region", "regions"),

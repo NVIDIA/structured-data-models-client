@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/100",
+  "$id": "sdm-contract/101",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -4239,7 +4239,7 @@
       ]
     },
     "Question": {
-      "description": "How a [`Question`] is written: its text alone, or its text and `via`.",
+      "description": "How a [`Question`] is written: its text alone, or its text and\n`window_on`.",
       "anyOf": [
         {
           "type": "string"
@@ -4250,12 +4250,6 @@
             "text": {
               "type": "string"
             },
-            "via": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            },
             "window_on": {
               "type": [
                 "string",
@@ -4263,6 +4257,7 @@
               ]
             }
           },
+          "additionalProperties": false,
           "required": [
             "text"
           ]
@@ -14168,7 +14163,7 @@
           "type": "object",
           "properties": {
             "query": {
-              "description": "The query: a bytes attachment of a JSON [`crate::question::Question`],\nits text alone where it gives no `via`.",
+              "description": "The query: a bytes attachment of a JSON [`crate::question::Question`],\nits text alone where it gives no `window_on`.",
               "$ref": "#/$defs/AttachmentId"
             },
             "schema": {
@@ -15541,7 +15536,7 @@
               "$ref": "#/$defs/AttachmentId"
             },
             "query": {
-              "description": "The query: a bytes attachment of a JSON [`crate::question::Question`],\nits text alone where it gives no `via`.",
+              "description": "The query: a bytes attachment of a JSON [`crate::question::Question`],\nits text alone where it gives no `window_on`.",
               "$ref": "#/$defs/AttachmentId"
             },
             "indices": {
@@ -16339,7 +16334,7 @@
           "$ref": "#/$defs/AttachmentId"
         },
         "query": {
-          "description": "The query: a bytes attachment of a JSON [`crate::question::Question`],\nits text alone where it gives no `via`.",
+          "description": "The query: a bytes attachment of a JSON [`crate::question::Question`],\nits text alone where it gives no `window_on`.",
           "$ref": "#/$defs/AttachmentId"
         },
         "forecast": {
@@ -17458,16 +17453,6 @@
         "excluded_not_a_feature",
         "null_compared_nowhere",
         "no_unique_foreign_key",
-        "route_chosen",
-        "route_chosen_many",
-        "route_shared_parent",
-        "route_shared_parent_many",
-        "route_shared_parent_chosen",
-        "route_both_ways",
-        "route_chosen_same_last_link",
-        "route_chosen_same_last_link_many",
-        "route_link_not_used",
-        "route_link_not_followed",
         "reference_route_chosen",
         "reference_route_chosen_many",
         "reference_read_as_now",

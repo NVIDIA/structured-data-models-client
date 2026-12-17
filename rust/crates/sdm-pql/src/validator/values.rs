@@ -4,7 +4,7 @@
 
 //! Tables of a column's values (`docs/development/designs/per-value-entities.md`).
 //!
-//! `FOR EACH T.c`, where `c` is neither `T`'s primary key nor a link,
+//! `FOR EACH T.c`, where `c` is not `T`'s primary key,
 //! predicts once per distinct value of `c`: the entity is a table of the
 //! values, `V(T.c)`, which joins the schema a query is
 //! resolved against, with a link `T.c -> V`. A link the schema holds to a
@@ -13,8 +13,7 @@
 //! holds still has a row of its own.
 //!
 //! The caller resolves `FOR EACH T.c` and joins the tables of values into
-//! the schema before the query is resolved (`sdm-plan`), in the order of
-//! `ambiguous-links.md`, Decision 1, and hands both in
+//! the schema before the query is resolved (`sdm-plan`), and hands both in
 //! ([`crate::Resolving`]): the query is resolved against the joined
 //! schema, whose tables of values name the column they hold
 //! ([`crate::schema::TableDefinition::values_of`]).
@@ -197,8 +196,14 @@ fn lifted(
                     None,
                 ))
             })?;
-            let count = ast::aggregation(rows, AggregationType::Count, Some(window), location)
-                .map_err(built)?;
+            let count = ast::aggregation(
+                rows,
+                AggregationType::Count,
+                Some(window),
+                Vec::new(),
+                location,
+            )
+            .map_err(built)?;
             let zero = ast::constant(
                 ConstValue::Text("0".to_owned()),
                 Some(NodeDtype::Plain(Dtype::Int)),

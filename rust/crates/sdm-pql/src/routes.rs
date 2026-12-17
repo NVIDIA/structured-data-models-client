@@ -2,29 +2,10 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The routes an aggregation's rows follow to the table they are
-//! aggregated for, and those a column of another table is read along,
-//! which the caller finds (`routes-in-any-direction.md`,
-//! `data-model-design.md`, 2.5): the validator asks for the one an
-//! aggregation takes or a column is read along and refuses where there
-//! is none, but never searches the schema itself.
+//! What the caller's route search finds between a query's tables; the
+//! validator never searches the schema itself (`data-model-design.md`, 2.5).
 
-use crate::schema::Link;
-
-/// How the link the entity names was used for one aggregation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Followed {
-    /// The entity names no link, or names one pointing elsewhere.
-    Unnamed,
-    /// Every route ends with the link.
-    Named,
-    /// The aggregated table is the one the link points to, so the link
-    /// does not apply.
-    NotUsed,
-    /// No route reaches the link's own table, so the routes reach the
-    /// table it points to without it.
-    NotFollowed,
-}
+use crate::ast::JoinHop;
 
 /// How a column of another table is reached from the table it is read
 /// on, by the path the caller chooses (`data-model-design.md`, 2.5).
@@ -41,14 +22,13 @@ pub enum Reached {
 
 /// The routes between a query's tables, as the caller finds them.
 pub trait Routes {
-    /// The last link of the route an aggregation of `start` follows to
-    /// `goal`, the one that reaches it; none where no route reaches it.
-    /// And how the link the entity names was used.
-    fn first(&self, start: &str, goal: &str) -> (Option<Link>, Followed);
+    /// The routes the caller's search finds from `home` to `table`, each as
+    /// its hops from `home`'s side; read only to list them in a refusal.
+    fn candidates(&self, home: &str, table: &str) -> Vec<Vec<JoinHop>>;
 
-    /// The event rows a target window filters when its original path
+    /// The event rows a target window filters when its route, `hops`,
     /// counts another table's rows. Otherwise filter the aggregated table.
-    fn window_rows(&self, _table: &str, _entity: &str) -> Option<String> {
+    fn window_rows(&self, _hops: &[JoinHop]) -> Option<String> {
         None
     }
 

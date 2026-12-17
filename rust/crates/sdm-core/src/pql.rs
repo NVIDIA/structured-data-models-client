@@ -31,10 +31,10 @@ use sdm_contract::ops::{
     ColumnRef, Dtype, PqlDiagnostic, QueryColumns, QueryFacts, QueryValidation, Severity, Span,
     Stype,
 };
-use sdm_contract::plan::{EntityPlan, Followed, Plan, Use};
+use sdm_contract::plan::{JoinPath, Plan, Use};
 use sdm_contract::pql::{
-    Aggregation, CheckedQuery, ConditionOp, EntityClause, LogicalOp, NamedLink, NodeKind, NodeType,
-    PqlLiteral, PqlNode, ProblemType, QueryMode, TimeUnit, ValueEntity, Window,
+    Aggregation, CheckedQuery, ConditionOp, EntityClause, HopKey, JoinHop, LogicalOp, NodeKind,
+    NodeType, PqlLiteral, PqlNode, ProblemType, QueryMode, TimeUnit, ValueEntity, Window,
 };
 use sdm_contract::question::Question;
 use sdm_contract::{
@@ -84,8 +84,7 @@ pub struct Validation {
     /// refusal of a sample left empty quote.
     pub entity_filter: Option<String>,
     /// The query's plan, when it has no errors: the path each aggregation
-    /// follows, the tables of values it is answered with, and the choices
-    /// among paths a run that gathers labels makes and says.
+    /// follows and the tables of values it is answered with.
     pub plan: Option<Plan>,
 }
 
@@ -311,7 +310,6 @@ fn resolve_here(
     facts: &HostFacts,
     zones: &dyn Zones,
 ) -> Result<Validation, Halted> {
-    let via = &query.via;
     let window_on = query.window_on.as_deref();
     let query = query.text.as_str();
     // Resolve the current year up front; propagate a zone or clock error
@@ -411,7 +409,7 @@ fn resolve_here(
         }
     }
     let entity = parsed.query.entity_column();
-    let planner = sdm_plan::Planner::new(schema, &column_ref(&entity), via).map_err(halted)?;
+    let planner = sdm_plan::Planner::new(schema, &column_ref(&entity)).map_err(halted)?;
     let joined = joined_definition(&planner).map_err(halted)?;
     let routes = PlannedRoutes {
         planner: &planner,
@@ -421,10 +419,6 @@ fn resolve_here(
     let resolving = parser::Resolving {
         schema: &definition,
         joined: &joined,
-        link: match planner.entity() {
-            EntityPlan::Link(link) => Some(parser_link(link).map_err(halted)?),
-            _ => None,
-        },
         tables: planner
             .tables()
             .iter()
@@ -471,9 +465,14 @@ fn resolve_here(
         );
     }
     // The plan, made before the capabilities are checked, which read the
-    // tables its paths pass.
+    // tables its paths pass: each aggregation's from its join's hops.
     let mut references = references(&query, &routes);
-    let mut aggregated = aggregations(&query);
+    let joins = aggregations(&query)
+        .into_iter()
+        .map(|hops| planner.path(hops))
+        .collect::<Result<Vec<JoinPath>, CoreError>>()
+        .map_err(halted)?;
+    let mut aggregated: Vec<(String, String)> = Vec::new();
     // A column of a table many of whose rows one entity reaches, in the
     // entity filter, is read as a count of the rows meeting its condition
     // up to the anchor (owner decision D5, 3 Dec): its rows follow the path
@@ -508,19 +507,14 @@ fn resolve_here(
             aggregated.push(pair);
         }
     }
-    let mut plan = planner.plan(&aggregated, &references);
-    // A `via` no path of the query can use is refused before any row is
-    // read (`path-choice.md`).
-    if let Some(message) = planner.via_refusal() {
+    let mut plan = planner.plan(&joins, &aggregated, &references);
+    // A column of another table reached along parallel links is refused
+    // before any row is read.
+    if let Some(message) = planner.parallel_links_refusal() {
         found.insert(
             0,
             PqlDiagnostic {
-                code: if via.is_empty() {
-                    parser::codes::JOIN_AMBIGUOUS_FOREIGN_KEY
-                } else {
-                    parser::codes::VIA_NOT_USABLE
-                }
-                .to_owned(),
+                code: parser::codes::JOIN_AMBIGUOUS_FOREIGN_KEY.to_owned(),
                 message,
                 severity: Severity::Error,
                 span: None,
@@ -541,12 +535,7 @@ fn resolve_here(
             let Some(path) = plan.paths.iter().find(|p| p.start == clock.table) else {
                 continue;
             };
-            if !sdm_plan::reach_needed(&plan)
-                .iter()
-                .any(|p| p.start == path.start && p.goal == path.goal)
-            {
-                planner.inherit_clock_path(path, &clock.counted);
-            }
+            planner.inherit_clock_path(path, &clock.counted);
             let pair = (clock.counted.clone(), path.goal.clone());
             if !aggregated.contains(&pair) {
                 aggregated.push(pair);
@@ -558,7 +547,7 @@ fn resolve_here(
                 }
             }
         }
-        plan = planner.plan(&aggregated, &references);
+        plan = planner.plan(&joins, &aggregated, &references);
     }
     plan.clocks = clocks;
     let refusals = check_capabilities(&features(&query, Some(&plan), schema), profile);
@@ -679,7 +668,16 @@ fn per_step(validated: &parser::ValidatedQuery) -> Result<Option<ForecastPlan>, 
         .get_final_target_aggregation()
         .ok_or_else(|| sdm_engine::not_yet("problem_type"))?;
     let (aggr, target) = match &aggregation.borrow().kind {
-        Kind::Aggregation { aggr, target, .. } => (aggr.value(), ast::to_string(target)),
+        Kind::Aggregation {
+            aggr, target, path, ..
+        } => {
+            let mut written: Vec<String> = path
+                .iter()
+                .map(|item| parser::names::fqn(&item.column))
+                .collect();
+            written.push(ast::to_string(target));
+            (aggr.value(), written.join(" -> "))
+        }
         _ => return Err(internal("a final aggregation is not an aggregation")),
     };
     let window = ast::date_offset_range(&aggregation)
@@ -733,9 +731,15 @@ fn per_candidate(validated: &parser::ValidatedQuery) -> Option<RankingPlan> {
     let ranked = validated
         .get_final_target_aggregation()
         .and_then(|aggregation| {
-            let Kind::Aggregation { target, .. } = &aggregation.borrow().kind else {
+            let Kind::Aggregation { target, path, .. } = &aggregation.borrow().kind else {
                 return None;
             };
+            let path = (!path.is_empty()).then(|| {
+                path.iter()
+                    .map(|item| parser::names::fqn(&item.column))
+                    .collect::<Vec<_>>()
+                    .join(" -> ")
+            });
             // The rows ranked may be chosen by a filter, whose condition
             // each candidate's question keeps.
             let (target, condition) = match &target.borrow().kind {
@@ -767,6 +771,7 @@ fn per_candidate(validated: &parser::ValidatedQuery) -> Option<RankingPlan> {
                 target: text,
                 table,
                 column,
+                path,
                 condition,
                 window,
                 entity: query.render_entity(false),
@@ -1120,10 +1125,13 @@ fn target_clocks(
     window_on: Option<&str>,
 ) -> Result<Vec<sdm_contract::plan::Clock>, PqlDiagnostic> {
     let find = |part: &PqlNode| {
-        let mut found: Vec<(String, String, bool, bool)> = Vec::new();
+        let mut found: Vec<(String, String, bool, bool, Vec<JoinHop>)> = Vec::new();
         walk(part, &mut |node| {
             let NodeKind::Join {
-                target, lhs_key, ..
+                target,
+                lhs_key,
+                hops,
+                ..
             } = &node.kind
             else {
                 return;
@@ -1144,7 +1152,13 @@ fn target_clocks(
                     || (matches!(aggregation, Aggregation::Count)
                         && counted_column(target).is_some_and(|c| c != "*"));
                 let wildcard = counted_column(target) == Some("*");
-                let pair = (aggregated.to_owned(), lhs_key.table.clone(), adds, wildcard);
+                let pair = (
+                    aggregated.to_owned(),
+                    lhs_key.table.clone(),
+                    adds,
+                    wildcard,
+                    hops.clone(),
+                );
                 if !found.contains(&pair) {
                     found.push(pair);
                 }
@@ -1175,28 +1189,12 @@ fn target_clocks(
             remedy: None,
         });
     }
-    for (table, home, adds, wildcard) in found {
-        let Some(path) = plan.path(&table, &home) else {
+    for (table, _, adds, wildcard, hops) in found {
+        let Some(path) = plan.route(&hops) else {
             continue;
         };
         let clock = sdm_plan::clock(schema, path, window_on)
             .map_err(|refused| no_clock(&table, refused, wildcard))?;
-        if query.problem_type == Some(ProblemType::Rank)
-            && clock.counted != clock.table
-            && sdm_plan::reach_needed(plan)
-                .iter()
-                .any(|p| p.start == table && p.goal == home)
-        {
-            return Err(PqlDiagnostic {
-                code: parser::codes::VIA_NOT_USABLE.to_owned(),
-                message: format!(
-                    "Multiple relationship paths can supply the events for this ranking of '{table}' for '{home}'. Select the purchase or other event relationship with via."
-                ),
-                severity: Severity::Error,
-                span: None,
-                remedy: None,
-            });
-        }
         if adds && clock.counted != clock.table {
             return Err(PqlDiagnostic {
                 code: parser::codes::TIME_AGGREGATION_UNSUPPORTED.to_owned(),
@@ -1348,11 +1346,10 @@ fn read_up(
     out
 }
 
-/// Each aggregation of `query` joined to another table, as (the
-/// aggregated table, the table it is joined to), in the order the query
-/// names them, outer first: what the plan finds a path for.
-fn aggregations(query: &CheckedQuery) -> Vec<(String, String)> {
-    let mut pairs = Vec::new();
+/// The hops of each aggregation of `query` joined to another table, in the
+/// order the query names them, outer first: what the plan's paths are.
+fn aggregations(query: &CheckedQuery) -> Vec<&[JoinHop]> {
+    let mut joins = Vec::new();
     for part in [
         Some(&query.entity),
         Some(&query.target),
@@ -1362,21 +1359,14 @@ fn aggregations(query: &CheckedQuery) -> Vec<(String, String)> {
     .flatten()
     {
         walk(part, &mut |node| {
-            let NodeKind::Join {
-                target, lhs_key, ..
-            } = &node.kind
-            else {
-                return;
-            };
-            let NodeKind::Aggregation { target, .. } = &target.kind else {
-                return;
-            };
-            if let Some(aggregated) = aggregated_table(target) {
-                pairs.push((aggregated.to_owned(), lhs_key.table.clone()));
+            if let NodeKind::Join { target, hops, .. } = &node.kind
+                && matches!(target.kind, NodeKind::Aggregation { .. })
+            {
+                joins.push(hops.as_slice());
             }
         });
     }
-    pairs
+    joins
 }
 
 /// Each column of another table `query` reads, as (the table it is read
@@ -1384,28 +1374,39 @@ fn aggregations(query: &CheckedQuery) -> Vec<(String, String)> {
 /// them, outer first: inside an aggregation's filter, read on the rows it
 /// aggregates; elsewhere, on the entity's row (`data-model-design.md`,
 /// 2.5).
-fn references(query: &CheckedQuery, routes: &dyn parser::Routes) -> Vec<(String, String, String)> {
+fn references(query: &CheckedQuery, routes: &PlannedRoutes<'_>) -> Vec<(String, String, String)> {
     fn read(
         node: &PqlNode,
         home: Option<&str>,
-        routes: Option<&dyn parser::Routes>,
+        routes: Option<&PlannedRoutes<'_>>,
         out: &mut Vec<(String, String, String)>,
     ) {
         match &node.kind {
-            NodeKind::Aggregation { target, window, .. } => {
+            NodeKind::Join { target, hops, .. }
+                if matches!(target.kind, NodeKind::Aggregation { .. }) =>
+            {
+                let NodeKind::Aggregation { target, window, .. } = &target.kind else {
+                    return;
+                };
                 if let NodeKind::Filter { target, condition } = &target.kind
                     && let Some(aggregated) = aggregated_table(target)
                 {
                     let counted = routes
-                        .zip(home)
                         .filter(|_| window.is_some())
-                        .and_then(|(routes, home)| routes.window_rows(aggregated, home));
+                        .and_then(|routes| routes.counted(hops));
                     read(
                         condition,
                         Some(counted.as_deref().unwrap_or(aggregated)),
                         None,
                         out,
                     );
+                }
+            }
+            NodeKind::Aggregation { target, .. } => {
+                if let NodeKind::Filter { target, condition } = &target.kind
+                    && let Some(aggregated) = aggregated_table(target)
+                {
+                    read(condition, Some(aggregated), None, out);
                 }
             }
             NodeKind::Column { column } => {
@@ -1513,7 +1514,6 @@ fn checked_query(validated: &parser::ValidatedQuery) -> Result<CheckedQuery, Cor
             .find(|t| t.entity.is_some())
             .map(value_entity)
             .transpose()?,
-        link: validated.link.as_deref().map(named_link).transpose()?,
     })
 }
 
@@ -1533,67 +1533,47 @@ fn value_entity(table: &parser::validator::values::ValueTable) -> Result<ValueEn
     })
 }
 
-/// A link named as the entity, in the validated-query format.
-fn named_link(named: &parser::validator::links::NamedLink) -> Result<NamedLink, CoreError> {
-    Ok(NamedLink {
-        from: column_ref(&named.link.from),
-        to: column_ref(&named.link.to),
-        member: named.member.as_ref().map(node).transpose()?,
-        lifted: named.lifted.iter().map(column_ref).collect(),
-    })
-}
-
 /// The routes the validator asks for, as the planner finds them; the
-/// first path whose link the validator could not be given, an internal
-/// error the run ends with.
+/// first route the planner could not read, an internal error the run ends
+/// with.
 struct PlannedRoutes<'p> {
     planner: &'p sdm_plan::Planner,
     window_on: Option<&'p str>,
     failed: std::cell::RefCell<Option<CoreError>>,
 }
 
-impl parser::Routes for PlannedRoutes<'_> {
-    fn first(&self, start: &str, goal: &str) -> (Option<parser::schema::Link>, parser::Followed) {
-        let (path, followed) = self.planner.first(start, goal);
-        // The planner's links are of one column, as the graph it searched;
-        // one that is not is kept as the core's fault, never read as no
-        // route.
-        let last = path
-            .and_then(|p| p.links().last().cloned())
-            .and_then(|link| match parser_link(&link) {
-                Ok(link) => Some(link),
-                Err(error) => {
-                    self.failed.borrow_mut().get_or_insert(error);
-                    None
-                }
-            });
-        let followed = match followed {
-            Followed::Unnamed => parser::Followed::Unnamed,
-            Followed::Named => parser::Followed::Named,
-            Followed::NotUsed => parser::Followed::NotUsed,
-            Followed::NotFollowed => parser::Followed::NotFollowed,
+impl PlannedRoutes<'_> {
+    /// The table whose rows a target window over the route `hops` make
+    /// counts, where its clock counts another table's than the aggregated.
+    fn counted(&self, hops: &[JoinHop]) -> Option<String> {
+        let path = match self.planner.path(hops) {
+            Ok(path) => path,
+            Err(error) => {
+                self.failed.borrow_mut().get_or_insert(error);
+                return None;
+            }
         };
-        (last, followed)
+        path.turn()?;
+        let clock = sdm_plan::clock(self.planner.graph(), &path, self.window_on).ok()?;
+        if clock.counted == path.start {
+            return None;
+        }
+        self.planner.inherit_clock_path(&path, &clock.counted);
+        Some(clock.counted)
+    }
+}
+
+impl parser::Routes for PlannedRoutes<'_> {
+    fn candidates(&self, home: &str, table: &str) -> Vec<Vec<parser::ast::JoinHop>> {
+        self.planner
+            .candidates(home, table)
+            .iter()
+            .map(|hops| hops.iter().map(parser_hop).collect())
+            .collect()
     }
 
-    fn window_rows(&self, table: &str, entity: &str) -> Option<String> {
-        let (paths, _) = self.planner.routes(table, entity);
-        let path = paths.first()?;
-        path.turn()?;
-        // A tied path still needs reach data; the ranking check reports
-        // it, and no provisional path may pin a filter to the wrong event.
-        if paths
-            .get(1)
-            .is_some_and(|other| other.steps_len() == path.steps_len())
-        {
-            return None;
-        }
-        let clock = sdm_plan::clock(self.planner.graph(), path, self.window_on).ok()?;
-        if clock.counted == table {
-            return None;
-        }
-        self.planner.inherit_clock_path(path, &clock.counted);
-        Some(clock.counted)
+    fn window_rows(&self, hops: &[parser::ast::JoinHop]) -> Option<String> {
+        self.counted(&hops.iter().map(join_hop).collect::<Vec<_>>())
     }
 
     fn up_path(&self, start: &str, goal: &str) -> Vec<String> {
@@ -1618,6 +1598,30 @@ impl parser::Routes for PlannedRoutes<'_> {
         self.planner
             .reference(home, table)
             .and_then(|r| r.path.turn().map(str::to_owned))
+    }
+}
+
+/// A hop as the validator writes it, in the validated-query format.
+fn join_hop(hop: &parser::ast::JoinHop) -> JoinHop {
+    let side = |key: &parser::ast::HopKey| HopKey {
+        table: key.table.clone(),
+        columns: key.columns.clone(),
+    };
+    JoinHop {
+        start: side(&hop.start),
+        end: side(&hop.end),
+    }
+}
+
+/// A hop of the validated-query format, as the validator holds it.
+fn parser_hop(hop: &JoinHop) -> parser::ast::JoinHop {
+    let side = |key: &HopKey| parser::ast::HopKey {
+        table: key.table.clone(),
+        columns: key.columns.clone(),
+    };
+    parser::ast::JoinHop {
+        start: side(&hop.start),
+        end: side(&hop.end),
     }
 }
 
@@ -1749,6 +1753,7 @@ fn node(n: &NodeRef) -> Result<PqlNode, CoreError> {
             aggr,
             aggr_time_range,
             time_col,
+            ..
         } => NodeKind::Aggregation {
             aggregation: aggregation(*aggr),
             target: boxed(target)?,
@@ -1762,10 +1767,12 @@ fn node(n: &NodeRef) -> Result<PqlNode, CoreError> {
             rhs_target,
             lhs_key,
             rhs_key,
+            hops,
         } => NodeKind::Join {
             target: boxed(rhs_target)?,
             lhs_key: column_ref(lhs_key),
             rhs_key: column_ref(rhs_key),
+            hops: hops.iter().map(join_hop).collect(),
         },
     };
     Ok(PqlNode {

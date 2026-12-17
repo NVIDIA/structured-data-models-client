@@ -1,0 +1,508 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+// All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! A route written in the query, customers to their orders to the orders'
+//! items, read over in-memory frames: its labels, and the rows its model
+//! input holds, against the times of every table on the way.
+
+#[allow(
+    dead_code,
+    reason = "shared helpers include schemas used by other test binaries"
+)]
+mod pql_support;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Float64Type, Int64Type};
+use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, TimestampMicrosecondArray};
+use arrow_schema::{DataType, Field, Schema};
+use pql_support::{NoZones, facts};
+use sdm_contract::data::AttachmentId;
+use sdm_contract::frames::{DescribeFrameTables, FrameCall, MaterializeFrames, PrepareFrameGraph};
+use sdm_contract::labels::{LabelsCall, LabelsFrames};
+use sdm_contract::ops::{Operation, OperationResult};
+use sdm_contract::question::Question;
+use sdm_contract::run::StartRun;
+use sdm_contract::{CONTRACT_VERSION, Scalar, Step, Unit};
+use sdm_core::{ArrowData, Attachment, Attachments, CompositionRoot, Run};
+use serde_json::Value;
+
+/// The anchor every example is read at: 2024-03-01, in microseconds.
+const ANCHOR_US: i64 = 1_709_251_200_000_000;
+const DAY_US: i64 = 86_400_000_000;
+
+/// A customer's items in the 30 days after the anchor, along the route
+/// written from the customer's key through orders.
+const QUERY: &str = "PREDICT SUM(orders.customer_id -> orders.order_id -> items.order_id -> \
+                     items.price, 0, 30, days) FOR EACH customers.customer_id";
+
+fn start(operation: Operation, attached: Attachments) -> Run {
+    sdm_core::start(
+        &CompositionRoot::default(),
+        StartRun {
+            contract: CONTRACT_VERSION,
+            facts: facts(),
+            operation,
+        },
+        attached,
+        Arc::new(NoZones),
+    )
+    .unwrap()
+}
+
+fn bytes(value: &impl serde::Serialize) -> Attachment {
+    Attachment::Bytes(serde_json::to_vec(value).unwrap())
+}
+
+fn arrow(columns: Vec<(&str, ArrayRef)>) -> ArrowData {
+    let schema = Arc::new(Schema::new(
+        columns
+            .iter()
+            .map(|(name, array)| Field::new(*name, array.data_type().clone(), true))
+            .collect::<Vec<_>>(),
+    ));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        columns.into_iter().map(|(_, a)| a).collect(),
+    )
+    .unwrap();
+    ArrowData::new(schema, vec![batch])
+}
+
+/// Times as microseconds after the anchor, in days.
+fn days(after: &[i64]) -> ArrayRef {
+    Arc::new(
+        TimestampMicrosecondArray::from(
+            after
+                .iter()
+                .map(|d| ANCHOR_US + d * DAY_US)
+                .collect::<Vec<_>>(),
+        )
+        .with_timezone("UTC"),
+    )
+}
+
+/// The shop's rows: three customers; orders, each of one customer, placed
+/// on its day; items, each of one order, priced and dated on its day.
+struct Shop {
+    orders: Vec<(i64, i64, i64)>,
+    items: Vec<(i64, i64, f64, i64)>,
+}
+
+impl Shop {
+    /// Order 13 is placed 60 days after the anchor, after the window ends,
+    /// and its item 105 is dated inside the window. Orders 8 and 9, and
+    /// their items, give the context a past to draw from.
+    fn new() -> Shop {
+        Shop {
+            orders: vec![
+                (8, 1, -150),
+                (9, 2, -120),
+                (10, 1, -10),
+                (11, 1, -3),
+                (12, 2, -1),
+                (13, 3, 60),
+            ],
+            items: vec![
+                (98, 8, 4.0, -140),
+                (99, 9, 6.0, -110),
+                (100, 10, 5.0, 1),
+                (101, 10, 7.0, 40),
+                (102, 11, 3.0, 2),
+                (103, 11, 11.0, -5),
+                (104, 12, 2.0, 29),
+                (105, 13, 13.0, 10),
+            ],
+        }
+    }
+
+    fn tables(&self) -> Vec<(&'static str, ArrowData)> {
+        let customers = arrow(vec![(
+            "customer_id",
+            Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+        )]);
+        let orders = arrow(vec![
+            (
+                "order_id",
+                Arc::new(Int64Array::from_iter_values(
+                    self.orders.iter().map(|o| o.0),
+                )),
+            ),
+            (
+                "customer_id",
+                Arc::new(Int64Array::from_iter_values(
+                    self.orders.iter().map(|o| o.1),
+                )),
+            ),
+            (
+                "placed",
+                days(&self.orders.iter().map(|o| o.2).collect::<Vec<_>>()),
+            ),
+        ]);
+        let items = arrow(vec![
+            (
+                "item_id",
+                Arc::new(Int64Array::from_iter_values(self.items.iter().map(|i| i.0))),
+            ),
+            (
+                "order_id",
+                Arc::new(Int64Array::from_iter_values(self.items.iter().map(|i| i.1))),
+            ),
+            (
+                "price",
+                Arc::new(Float64Array::from_iter_values(
+                    self.items.iter().map(|i| i.2),
+                )),
+            ),
+            (
+                "at",
+                days(&self.items.iter().map(|i| i.3).collect::<Vec<_>>()),
+            ),
+        ]);
+        vec![
+            ("customers", customers),
+            ("orders", orders),
+            ("items", items),
+        ]
+    }
+
+    /// The schema the frames are described with, the orders' `placed`
+    /// their time column where `orders_dated`, a plain column otherwise.
+    fn schema(&self, orders_dated: bool) -> Value {
+        let tables = self.tables();
+        let names: Vec<&str> = tables.iter().map(|(name, _)| *name).collect();
+        let mut attached: Attachments = [(AttachmentId(1), bytes(&names))].into();
+        for (at, (_, data)) in tables.into_iter().enumerate() {
+            attached.insert(AttachmentId(2 + at as u32), Attachment::Arrow(data));
+        }
+        let mut run = start(
+            Operation::DescribeFrameTables(DescribeFrameTables {
+                names: AttachmentId(1),
+                tables: (0..3).map(|at| AttachmentId(2 + at)).collect(),
+            }),
+            attached,
+        );
+        let Step::Done {
+            result: OperationResult::DirectValue(value),
+        } = run.next().unwrap()
+        else {
+            panic!("the frames were not described")
+        };
+        let Some(Attachment::Bytes(schema)) = run.take_attachment(value.value) else {
+            panic!("no schema")
+        };
+        let mut schema: Value = serde_json::from_slice(&schema).unwrap();
+        let orders = schema["tables"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|t| t["name"] == "orders")
+            .unwrap();
+        orders["time_column"] = if orders_dated {
+            "placed".into()
+        } else {
+            Value::Null
+        };
+        schema
+    }
+
+    /// The frame graph of these rows under `schema`.
+    fn graph(&self, schema: &Value) -> Attachment {
+        let tables = self.tables();
+        let names: Vec<&str> = tables.iter().map(|(name, _)| *name).collect();
+        let mut attached: Attachments = [
+            (AttachmentId(1), bytes(schema)),
+            (AttachmentId(2), bytes(&names)),
+        ]
+        .into();
+        for (at, (_, data)) in tables.into_iter().enumerate() {
+            attached.insert(AttachmentId(3 + at as u32), Attachment::Arrow(data));
+        }
+        let mut run = start(
+            Operation::PrepareFrameGraph(PrepareFrameGraph {
+                schema: AttachmentId(1),
+                names: AttachmentId(2),
+                tables: (0..3).map(|at| AttachmentId(3 + at)).collect(),
+            }),
+            attached,
+        );
+        let Step::Done {
+            result: OperationResult::PreparedFrameGraph(prepared),
+        } = run.next().unwrap()
+        else {
+            panic!("the frame graph was not prepared")
+        };
+        run.take_attachment(prepared.graph).expect("a frame graph")
+    }
+}
+
+fn anchor() -> Scalar {
+    Scalar::Timestamp {
+        unit: Unit::Us,
+        zone: Some("UTC".into()),
+        value: ANCHOR_US,
+    }
+}
+
+/// Each customer's label at the anchor, by customer, as the labels
+/// operation reads them over `graph`.
+fn labels(graph: Attachment) -> Vec<(i64, f64)> {
+    let call = LabelsCall {
+        query: Question::text(QUERY),
+        size: 10,
+        max_iterations: 1,
+        anchor_time: Some(anchor()),
+        anchor_entity: false,
+        seed: Some(7u128.into()),
+        unseeded: false,
+    };
+    let mut run = start(
+        Operation::LabelsFrames(LabelsFrames {
+            graph: AttachmentId(1),
+            input: AttachmentId(2),
+        }),
+        [(AttachmentId(1), graph), (AttachmentId(2), bytes(&call))].into(),
+    );
+    let step = run.next().unwrap();
+    let Step::Done {
+        result: OperationResult::Labels(rows),
+    } = step
+    else {
+        panic!("no labels: {step:?}")
+    };
+    let Some(Attachment::Arrow(data)) = run.take_attachment(rows.data) else {
+        panic!("no label rows")
+    };
+    let batch = &data.batches[0];
+    let cast = |at: usize, to: &DataType| arrow_cast::cast(batch.column(at), to).unwrap();
+    let entity = cast(0, &DataType::Int64);
+    let entity = entity.as_primitive::<Int64Type>();
+    let anchors = cast(1, &DataType::Int64);
+    let anchors = anchors.as_primitive::<Int64Type>();
+    let target = cast(2, &DataType::Float64);
+    let target = target.as_primitive::<Float64Type>();
+    let mut out: Vec<(i64, f64)> = (0..batch.num_rows())
+        .map(|row| {
+            assert_eq!(anchors.value(row), ANCHOR_US * 1000);
+            (entity.value(row), target.value(row))
+        })
+        .collect();
+    out.sort_by_key(|(entity, _)| *entity);
+    out
+}
+
+/// The payload of the request asked for customers 1 to 3 at the anchor
+/// over `graph`.
+fn payload(graph: Attachment) -> Value {
+    let call = FrameCall {
+        candidate_prediction: None,
+        query: Question::text(QUERY),
+        candidates: None,
+        anchor_time: Some(anchor()),
+        seed: Some(7u128.into()),
+        unseeded: false,
+        anchor_entity: false,
+        options: vec![],
+        most_parts: None,
+    };
+    let indices = arrow(vec![(
+        "customer_id",
+        Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+    )]);
+    let mut run = start(
+        Operation::MaterializeFrames(MaterializeFrames {
+            graph: AttachmentId(1),
+            input: AttachmentId(2),
+            indices: AttachmentId(3),
+            context_indices: None,
+            values: None,
+        }),
+        [
+            (AttachmentId(1), graph),
+            (AttachmentId(2), bytes(&call)),
+            (AttachmentId(3), Attachment::Arrow(indices)),
+        ]
+        .into(),
+    );
+    let step = run.next().unwrap();
+    let Step::Done {
+        result: OperationResult::Materialize(materialized),
+    } = step
+    else {
+        panic!("not materialized: {step:?}")
+    };
+    let Some(Attachment::Bytes(payload)) = run.take_attachment(materialized.state.payload) else {
+        panic!("no payload")
+    };
+    serde_json::from_slice(&payload).unwrap()
+}
+
+/// A time the payload writes as text, in microseconds.
+fn micros(text: &Value) -> i64 {
+    let text = text.as_str().expect("a time written as text");
+    text.parse::<jiff::Timestamp>().unwrap().as_microsecond()
+}
+
+/// The position of the column `name` among the columns of `rows`.
+fn at(rows: &Value, name: &str) -> usize {
+    let columns = rows["columns"].as_array().unwrap();
+    columns
+        .iter()
+        .position(|c| c == name)
+        .unwrap_or_else(|| panic!("no {name}: {columns:?}"))
+}
+
+/// The label of `customer`'s context example anchored `days` after the
+/// prediction anchor.
+fn context_label(payload: &Value, customer: i64, days: i64) -> f64 {
+    let examples = &payload["context"]["instance_table"];
+    let entity = at(examples, "__kumo_entity_ref_0");
+    let anchor = at(examples, "__kumo_anchor_time");
+    let target = at(examples, "TARGET");
+    examples["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row[entity] == customer && micros(&row[anchor]) == ANCHOR_US + days * DAY_US)
+        .and_then(|row| row[target].as_f64())
+        .unwrap_or_else(|| panic!("no context example of customer {customer} at day {days}"))
+}
+
+/// Each row of `table` in the payload's `half` (`context` or `predict`):
+/// its time read from `column`, and its example's anchor, in microseconds.
+fn dated(payload: &Value, half: &str, table: &str, column: &str) -> Vec<(i64, i64)> {
+    let examples = &payload[half]["instance_table"];
+    let (id, anchor) = (
+        at(examples, "instance_id"),
+        at(examples, "__kumo_anchor_time"),
+    );
+    let anchors: BTreeMap<i64, i64> = examples["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row[id].as_i64().unwrap(), micros(&row[anchor])))
+        .collect();
+    let rows = &payload[half]["related_tables"][table];
+    let (example, time) = (at(rows, "instance_id"), at(rows, column));
+    rows["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (micros(&row[time]), anchors[&row[example].as_i64().unwrap()]))
+        .collect()
+}
+
+/// A time column on the middle table of a written route changes no label:
+/// only the counted table's time decides which rows a window counts, so an
+/// order placed after the window still brings its item dated inside it.
+///
+/// Assumptions:
+/// - Items have their own time, the window's clock, so no `window_on` is
+///   given; orders are dated only in the second reading.
+/// - Order 13 is placed 60 days after the anchor; its item 105 is dated 10
+///   days after it, inside the window.
+#[test]
+fn a_middle_table_s_time_changes_no_label() {
+    let shop = Shop::new();
+    let undated = labels(shop.graph(&shop.schema(false)));
+    let dated = labels(shop.graph(&shop.schema(true)));
+    assert_eq!(dated, undated);
+    assert_eq!(dated[2], (3, 13.0));
+}
+
+/// A written two-hop route's labels are each customer's items dated in the
+/// 30 days after the anchor, summed along the route.
+///
+/// Assumptions:
+/// - The expected values were worked out by hand from the rows in
+///   [`Shop::new`]: customer 1's orders 8, 10 and 11 hold items 100 (5.0,
+///   day 1) and 102 (3.0, day 2) in the window, 8.0, while 98 (day -140),
+///   101 (day 40) and 103 (day -5) fall outside; customer 2's orders 9 and
+///   12 hold item 104 (2.0, day 29) in it and 99 (day -110) outside;
+///   customer 3's order 13 holds item 105 (13.0, day 10).
+#[test]
+fn a_written_route_labels_each_entity_along_it() {
+    let shop = Shop::new();
+    assert_eq!(
+        labels(shop.graph(&shop.schema(true))),
+        [(1, 8.0), (2, 2.0), (3, 13.0)]
+    );
+}
+
+/// No table a written route passes holds a row dated after its example's
+/// anchor in the model input, though every one of them holds such rows.
+///
+/// Assumptions:
+/// - Each example's anchor is read from the payload's instance table.
+/// - Orders 10 to 12 and item 103 fall in the 30 days before the anchor,
+///   after every context example's anchor; order 13 and items 100 to 102,
+///   104 and 105 fall after the anchor.
+#[test]
+fn no_row_dated_after_the_anchor_enters_the_model_input() {
+    let shop = Shop::new();
+    let payload = payload(shop.graph(&shop.schema(true)));
+    for half in ["context", "predict"] {
+        for (table, column) in [("orders", "placed"), ("items", "at")] {
+            let rows = dated(&payload, half, table, column);
+            assert!(!rows.is_empty(), "the {half} holds no {table}");
+            for (time, anchor) in rows {
+                assert!(time <= anchor, "{half} {table}: {time} after {anchor}");
+            }
+        }
+    }
+}
+
+/// Rows dated after the anchor, added or changed on every dated table of a
+/// written route, leave the model input as it was.
+///
+/// Assumptions:
+/// - The new order 14 is placed after the anchor and its item 106 dated
+///   after it; item 101 (day 40) and order 13 (day 60) are changed in their
+///   own columns only, so no link moves.
+#[test]
+fn rows_after_the_anchor_leave_the_model_input_unchanged() {
+    let shop = Shop::new();
+    let before = payload(shop.graph(&shop.schema(true)));
+    let mut later = Shop::new();
+    later.orders.push((14, 2, 5));
+    later.items.push((106, 14, 17.0, 6));
+    later.items.iter_mut().find(|i| i.0 == 101).unwrap().2 = 70.0;
+    later.orders.iter_mut().find(|o| o.0 == 13).unwrap().2 = 90;
+    let after = payload(later.graph(&later.schema(true)));
+    for half in ["context", "predict"] {
+        assert_eq!(after[half], before[half], "{half}");
+    }
+}
+
+/// A context label counts an item reached through an order placed after
+/// the prediction anchor. This is the chosen behaviour: a middle table's
+/// time plays no part, so a middle row dated after the anchor is still
+/// followed. It is the one case where a row dated after the anchor changes
+/// the model input. The order itself enters no table of that input.
+///
+/// Assumptions:
+/// - Customer 2's context example anchored 30 days before the prediction
+///   anchor is labelled by its items dated in the 30 days after its own
+///   anchor. The shop gives it none, so its label is 0.0.
+/// - The new order 14 of customer 2 is placed 5 days after the prediction
+///   anchor. Its item 106, priced 17.0, is dated 20 days before the
+///   prediction anchor, inside that window.
+#[test]
+fn a_middle_row_after_the_anchor_is_still_followed_into_an_earlier_label() {
+    let shop = Shop::new();
+    let before = payload(shop.graph(&shop.schema(true)));
+    let mut later = Shop::new();
+    later.orders.push((14, 2, 5));
+    later.items.push((106, 14, 17.0, -20));
+    let after = payload(later.graph(&later.schema(true)));
+    assert_eq!(context_label(&before, 2, -30), 0.0);
+    assert_eq!(context_label(&after, 2, -30), 17.0);
+    assert_eq!(
+        after["context"]["related_tables"],
+        before["context"]["related_tables"]
+    );
+    assert_eq!(after["predict"], before["predict"]);
+}

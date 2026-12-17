@@ -30,11 +30,6 @@ pub(crate) struct Link {
     pub to: ColumnRef,
 }
 
-/// `table.column`, as a message names a column.
-pub(crate) fn text(column: &ColumnRef) -> String {
-    format!("{}.{}", column.table, column.column)
-}
-
 /// The graph a search walks: each table's key, in the schema's order, the
 /// tables of values after; the links, of one column each; and which
 /// tables are tables of values.
@@ -190,7 +185,7 @@ impl View {
     }
 
     /// Every route of any kind by which the rows of `start` reach those of
-    /// `goal`, in no order: what a `via` chooses among.
+    /// `goal`, in no order.
     pub fn all_routes(&self, start: &str, goal: &str) -> Vec<JoinPath> {
         let most = MOST_LINKS + usize::from(self.values.contains(goal));
         let links = self.links(start, goal);
@@ -224,69 +219,12 @@ impl View {
         })
     }
 
-    /// The routes by which the rows of `start` reach those of `goal`, and
-    /// how `named`, the link the entity names, was used.
-    ///
-    /// Where the entity names a link `L` from `T` to `goal`, each route
-    /// runs to `T`, by a route of any kind, and then takes `L`; where
-    /// `start` is `T` itself, `L` alone, so a link from `T` to itself is
-    /// followed once. Where `start` is `goal` itself, `L` does not apply;
-    /// where no route reaches `T`, `L` cannot be followed: both take the
-    /// routes to `goal` as if the entity named no link.
-    pub fn entity_routes(
-        &self,
-        named: Option<&Link>,
-        start: &str,
-        goal: &str,
-    ) -> (Vec<JoinPath>, Followed) {
-        let (routes, followed) = self.all_entity_routes(named, start, goal);
-        (first_kind(routes), followed)
-    }
-
-    /// Every kind of route that respects the entity's named link, before
-    /// `via` narrows the available paths.
-    pub fn all_entity_routes(
-        &self,
-        named: Option<&Link>,
-        start: &str,
-        goal: &str,
-    ) -> (Vec<JoinPath>, Followed) {
-        let Some(link) = named.filter(|l| l.to.table == goal) else {
-            return (self.all_routes(start, goal), Followed::Unnamed);
-        };
-        let linking = link.from.table.as_str();
-        let prefixes: Vec<Vec<Link>> = if start == linking {
-            vec![Vec::new()]
-        } else if start == goal {
-            return (self.all_routes(start, goal), Followed::NotUsed);
-        } else {
-            let links = self.links(start, linking);
-            // A route to `T` must not pass the entity's table on its way,
-            // which `L` reaches last; `T` may be it, for a link from a
-            // table to itself.
-            walks(&links, start, linking, MOST_LINKS - 1, &self.values)
-                .into_iter()
-                .filter(|r| !passed(start, r).contains(goal))
-                .collect()
-        };
-        // A route to `T` that, with `L` after it, is of no kind (down, up,
-        // down, then up) is no route through `L`.
-        let routes: Vec<JoinPath> = prefixes
-            .into_iter()
-            .map(|mut links| {
-                links.push(link.clone());
-                self.path(start, goal, &links)
-            })
-            .filter(|path| kind(path).is_some())
-            .collect();
-        if routes.is_empty() {
-            return (self.all_routes(start, goal), Followed::NotFollowed);
-        }
-        (routes, Followed::Named)
+    /// The routes by which the rows of `start` reach those of `goal`, of
+    /// the first kind any is, in the order the rules put them.
+    pub fn entity_routes(&self, start: &str, goal: &str) -> Vec<JoinPath> {
+        first_kind(self.all_routes(start, goal))
     }
 }
-
-pub(crate) use sdm_contract::plan::Followed;
 
 /// The path of `links` walked from `start` to `goal`, the tables of values
 /// among the tables it reaches named by `values`.
@@ -298,22 +236,6 @@ fn path(start: &str, goal: &str, links: &[Link], values: &BTreeSet<String>) -> J
     JoinPath::new(start, goal, graph_links, directions(start, links), &|t| {
         values.contains(t)
     })
-}
-
-/// The tables `links`, walked from `start`, pass before the one they end
-/// at, `start` included.
-fn passed(start: &str, links: &[Link]) -> BTreeSet<String> {
-    let mut at = start.to_string();
-    let mut passed = BTreeSet::new();
-    for (link, up) in links.iter().zip(directions(start, links)) {
-        passed.insert(at.clone());
-        at = if up {
-            link.to.table.clone()
-        } else {
-            link.from.table.clone()
-        };
-    }
-    passed
 }
 
 /// Whether each of `links` is walked up, walked from `start`: a link

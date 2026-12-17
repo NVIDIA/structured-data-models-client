@@ -424,9 +424,20 @@ impl Visitor<'_> {
             AggrTarget::Column(c) => self.column(*c)?,
             AggrTarget::Filtered(f) => self.filtered(f)?,
         };
+        let path = aggr
+            .path
+            .iter()
+            .map(|&index| ast::PathItem {
+                column: names::split_column(self.text(index)),
+                location: self.interval(Span {
+                    start: index,
+                    stop: index,
+                }),
+            })
+            .collect();
         let location = self.interval(aggr.span);
         let Some((start, end, unit)) = aggr.window else {
-            return Ok(ast::aggregation(target, kind, None, location)?);
+            return Ok(ast::aggregation(target, kind, None, path, location)?);
         };
         let start = if self.tokens[start].kind == Kind::Int {
             Some(self.int(start)?)
@@ -438,7 +449,7 @@ impl Visitor<'_> {
             TimeUnit::parse(&self.text(u).to_lowercase()).unwrap_or(TimeUnit::Days)
         });
         let range = DateOffsetRange::new(start.as_ref(), &end, unit).map_err(ParseError::syntax)?;
-        Ok(ast::aggregation(target, kind, Some(range), location)?)
+        Ok(ast::aggregation(target, kind, Some(range), path, location)?)
     }
 
     fn constant(&self, constant: &Const) -> Visited<NodeRef> {

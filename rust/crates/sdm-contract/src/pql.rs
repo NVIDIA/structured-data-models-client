@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::ops::{ColumnRef, Dtype, Span, Stype};
 
 /// The version of the validated-query format this build writes.
-pub const VALIDATED_QUERY_VERSION: u32 = 8;
+pub const VALIDATED_QUERY_VERSION: u32 = 9;
 
 /// A query PQL accepted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -53,39 +53,12 @@ pub struct CheckedQuery {
     pub evaluate: bool,
     /// The query started with `EXPLAIN`.
     pub explain: bool,
-    /// Where the query predicts for each value of a column that is neither
-    /// a key nor a link (`per-value-entities.md`): the table of its values
+    /// Where the query predicts for each value of a column that is not its
+    /// table's key (`per-value-entities.md`): the table of its values
     /// the entity is the key of, and what the query reads of its rows. The
     /// table is defined in the query's plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_entity: Option<ValueEntity>,
-    /// The link the entity names (`ambiguous-links.md`): for
-    /// `FOR EACH T.c`, where `c` is a single-column foreign key, the link
-    /// from `T.c` to the key it refers to. `entity` is then that key, and
-    /// each aggregation reaching its table follows a path up to `T`, then
-    /// this link, as the query's plan holds it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub link: Option<NamedLink>,
-}
-
-/// A link named as the entity, and the rows of its table that follow it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct NamedLink {
-    /// The named column.
-    pub from: ColumnRef,
-    /// The key it refers to: the entity.
-    pub to: ColumnRef,
-    /// The member part of the entity filter, over the named column's
-    /// table: which of its rows reach the entity through the link. The
-    /// column is read as null in every other row, wherever the run reads
-    /// it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub member: Option<PqlNode>,
-    /// The columns of that table a condition mixing both parts of the
-    /// entity filter read at the entity's level.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub lifted: Vec<ColumnRef>,
 }
 
 /// The table of a column's values a query predicts for, and the rows of
@@ -166,7 +139,26 @@ pub enum NodeKind {
         target: Box<PqlNode>,
         lhs_key: ColumnRef,
         rhs_key: ColumnRef,
+        /// The hops from the entity's table to the target's, in that order:
+        /// `lhs_key` is the first hop's start, `rhs_key` the last hop's end.
+        hops: Vec<JoinHop>,
     },
+}
+
+/// One hop: `start`'s key columns matched to `end`'s.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JoinHop {
+    pub start: HopKey,
+    pub end: HopKey,
+}
+
+/// One side of a hop: a table and its key columns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HopKey {
+    pub table: String,
+    pub columns: Vec<String>,
 }
 
 /// A node's data type: a value's, or an array's of that element type.

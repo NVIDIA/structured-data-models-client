@@ -569,6 +569,7 @@ fn columns_named(node: &sdm_contract::pql::PqlNode, out: &mut Vec<(String, Strin
             target,
             lhs_key,
             rhs_key,
+            ..
         } => {
             push(lhs_key);
             push(rhs_key);

@@ -9,13 +9,14 @@
 
 use std::collections::BTreeSet;
 
-use crate::ast::{self, Kind, NodeRef};
+use crate::ast::{self, HopKey, JoinHop, Kind, Location, NodeRef, PathItem};
 use crate::codes;
 use crate::exists::{self, Formula, Scoped};
+use crate::names;
 use crate::query::ParsedQuery;
 use crate::response::{Counted, Span, ValidationError, ValidationResponse};
-use crate::routes::{Followed, Reached, Routes};
-use crate::schema::{ColumnKey, Link, SchemaDefinition};
+use crate::routes::{Reached, Routes};
+use crate::schema::{ColumnKey, SchemaDefinition};
 use crate::types::BoolOp;
 
 /// A join could not be built: the merge of two windows overflowed, which
@@ -27,10 +28,9 @@ pub struct JoinValidator<'a> {
     pub schema: &'a SchemaDefinition,
     /// The routes between the schema's tables, as the caller finds them.
     routes: &'a dyn Routes,
-    /// The link the entity names, if it names one
-    /// ([`super::links`]): an aggregation reaching the table it points
-    /// at follows it last.
-    named: Option<Link>,
+    /// The column `FOR EACH` names, where the entity is a table of its
+    /// values: a route for each value leaves that column's table by its key.
+    value_entity: Option<ColumnKey>,
     /// The entity filter, as the query writes it, and what its refusal of
     /// a column many rows hold offers instead: the filter moved into the
     /// target's aggregation, where that means the same; and whether a
@@ -67,13 +67,17 @@ fn span(node: &NodeRef) -> Option<Span> {
 }
 
 impl<'a> JoinValidator<'a> {
-    /// A validator whose entity names `named`, if anything, its routes
-    /// found by `routes`.
-    pub fn new(schema: &'a SchemaDefinition, routes: &'a dyn Routes, named: Option<Link>) -> Self {
+    /// A validator whose routes `routes` finds, for an entity that is the
+    /// table of `value_entity`'s values where that is given.
+    pub fn new(
+        schema: &'a SchemaDefinition,
+        routes: &'a dyn Routes,
+        value_entity: Option<ColumnKey>,
+    ) -> Self {
         JoinValidator {
             schema,
             routes,
-            named,
+            value_entity,
             entity_filter: None,
             target_filter_example: None,
             entity_filter_tables: BTreeSet::new(),
@@ -395,77 +399,247 @@ impl<'a> JoinValidator<'a> {
         ))
     }
 
-    /// The last link of the route an aggregation of `fkey_table` follows to
-    /// `pkey_table` ([`Routes::first`]), which a run may replace by another
-    /// as short where the data decides; with none, the error
-    /// [`Self::missing_route`] reports, or, where the entity names a link, an error naming the
-    /// link and both tables.
-    fn find_route(
+    /// The hops `node`, aggregating `table` for `source_table`'s rows, follows:
+    /// its written path, else its one key; a table of values' step comes first.
+    fn hops(
         &self,
         node: &NodeRef,
-        fkey_table: &str,
-        pkey_table: &str,
-    ) -> (Option<Link>, ValidationResponse) {
-        let (route, followed) = self.routes.first(fkey_table, pkey_table);
-        match route {
-            Some(route) => (Some(route), ValidationResponse::default()),
-            None if followed == Followed::NotFollowed => {
-                let link = self
-                    .named
-                    .as_ref()
-                    .map(|l| (l.from.table_name.as_str(), l.from.to_string()))
-                    .unwrap_or_default();
-                let error = ValidationError::new(
-                    "Missing foreign key",
-                    format!(
-                        "{}: Encountered an error when processing '{}'. Table {fkey_table} \
-                         reaches neither table {}, whose link {} the entity names, nor table \
-                         {pkey_table}, which the link points to, by a route of foreign keys \
-                         within {} links.",
-                        loc_start(node),
-                        ast::to_string(node),
-                        link.0,
-                        link.1,
-                        self.routes.most_links(),
-                    ),
-                    codes::JOIN_MISSING_FOREIGN_KEY,
-                    span(node),
-                );
-                (None, ValidationResponse::error(error))
+        source_table: &str,
+        table: &str,
+    ) -> Result<Vec<JoinHop>, ValidationResponse> {
+        let path = match &node.borrow().kind {
+            Kind::Aggregation { path, .. } => path.clone(),
+            _ => Vec::new(),
+        };
+        let mut hops = Vec::new();
+        let mut home = source_table.to_owned();
+        if self.schema.is_value_table(source_table)
+            && let Some(entity) = &self.value_entity
+        {
+            hops.push(JoinHop {
+                start: hop_key(&self.key_of(source_table)),
+                end: hop_key(entity),
+            });
+            // No hop joins the column's table to itself.
+            if path.is_empty() && table == entity.table_name {
+                return Ok(hops);
             }
-            None => (None, self.missing_route(node, fkey_table, pkey_table)),
+            home.clone_from(&entity.table_name);
+        }
+        let key = self.key_of(&home);
+        if path.is_empty() {
+            hops.push(self.one_key(node, &key, table)?);
+        } else {
+            hops.extend(self.written(node, &key, &path, table)?);
+        }
+        Ok(hops)
+    }
+
+    /// `table`'s key, as a column.
+    fn key_of(&self, table: &str) -> ColumnKey {
+        let key = self.schema.table(table).and_then(|t| t.pkey.clone());
+        ColumnKey::new(table, &key.unwrap_or_default())
+    }
+
+    /// The hop from `key` to the one foreign key of `table` that points at
+    /// it; refused where there are several, or none.
+    fn one_key(
+        &self,
+        node: &NodeRef,
+        key: &ColumnKey,
+        table: &str,
+    ) -> Result<JoinHop, ValidationResponse> {
+        let keys: Vec<&ColumnKey> = self
+            .schema
+            .links
+            .iter()
+            .filter(|l| l.to == *key && l.from.table_name == table)
+            .map(|l| &l.from)
+            .collect();
+        match keys.as_slice() {
+            [one] => Ok(JoinHop {
+                start: hop_key(key),
+                end: hop_key(one),
+            }),
+            [] => Err(self.no_key(node, key, table)),
+            several => Err(self.several_keys(node, key, table, several)),
         }
     }
 
-    /// The error of an aggregation of `fkey_table` that reaches
-    /// `pkey_table` by no route: the shortest route up, where one longer
-    /// than an aggregation follows exists, else that no foreign key links
-    /// the two.
-    fn missing_route(
+    /// The refusal of `node`, whose `table` has several foreign keys to
+    /// `key`: each one the query can write is listed as a path, sorted by key.
+    fn several_keys(
         &self,
         node: &NodeRef,
-        fkey_table: &str,
-        pkey_table: &str,
+        key: &ColumnKey,
+        table: &str,
+        keys: &[&ColumnKey],
     ) -> ValidationResponse {
-        let through = self.routes.up_path(fkey_table, pkey_table);
-        let most = self.routes.most_links();
-        let explanation = if through.is_empty() {
+        let aggregated = aggregated_text(node);
+        // The order the schema declares its links in must not show.
+        let mut sorted = keys.to_vec();
+        sorted.sort_by_cached_key(|from| from.to_string());
+        let written: Vec<String> = sorted
+            .iter()
+            .filter_map(|from| {
+                let hop = JoinHop {
+                    start: hop_key(key),
+                    end: hop_key(from),
+                };
+                let items = self.path_items(&[hop], key)?;
+                Some(format!("'{}'", path_text(&items, &aggregated)))
+            })
+            .collect();
+        let mut message = format!(
+            "{}: Encountered an error when processing '{}'. Table {table} has {} foreign keys \
+             to {key}, so the query must write the one it follows.",
+            loc_start(node),
+            ast::to_string(node),
+            keys.len()
+        );
+        if !written.is_empty() {
+            message.push_str(&format!(
+                " Write one of these in place of '{aggregated}': {}.",
+                written.join(", ")
+            ));
+        }
+        ValidationResponse::error(ValidationError::new(
+            "Ambiguous link between tables",
+            message,
+            codes::JOIN_AMBIGUOUS_FOREIGN_KEY,
+            span(node),
+        ))
+    }
+
+    /// The refusal of `node`, whose `table` has no foreign key to `key`,
+    /// listing the caller's routes from `key` that the query can write.
+    fn no_key(&self, node: &NodeRef, key: &ColumnKey, table: &str) -> ValidationResponse {
+        let aggregated = aggregated_text(node);
+        let written: Vec<String> = self
+            .routes
+            .candidates(&key.table_name, table)
+            .iter()
+            .filter_map(|hops| self.path_items(hops, key))
+            .map(|items| format!("'{}'", path_text(&items, &aggregated)))
+            .collect();
+        let explanation = if written.is_empty() {
             format!(
-                "No configured relationship path connects '{fkey_table}' and '{pkey_table}'. \
-                 Add relationships using matching key columns. If rows match by a date range, \
-                 prepare a bridge table containing the matching row IDs and link both tables \
-                 through it. Shared dates or similar column names do not create a relationship."
+                "No foreign key of table {table} points at {key}, and no path from it to table \
+                 {table} within {} links can be written.",
+                self.routes.most_links()
             )
         } else {
             format!(
-                "{fkey_table} reaches {pkey_table} only through {}, more than the {most} links \
-                 an aggregation follows. Aggregate {fkey_table} for each {} instead, or carry \
-                 {pkey_table}'s key on {fkey_table} as well.",
-                through.join(" -> "),
-                through[1]
+                "No foreign key of table {table} points at {key}, so the query must write the \
+                 path it follows. Write one of these in place of '{aggregated}': {}.",
+                written.join(", ")
             )
         };
         missing(node, &explanation)
+    }
+
+    /// `hops` as written: each hop's end, its start only where not the column
+    /// just reached; none where it leaves by another column than `key`, or a side can't be written.
+    fn path_items(&self, hops: &[JoinHop], key: &ColumnKey) -> Option<Vec<ColumnKey>> {
+        let mut items = Vec::new();
+        let mut at = key.clone();
+        for (index, hop) in hops.iter().enumerate() {
+            let (start, end) = (self.one_column(&hop.start)?, self.one_column(&hop.end)?);
+            if start != at {
+                if index == 0 {
+                    return None;
+                }
+                items.push(start);
+            }
+            items.push(end.clone());
+            at = end;
+        }
+        (!items.is_empty()).then_some(items)
+    }
+
+    /// The one column of `side`; none for several columns, folded into one
+    /// or not, or for a table of values, which a query cannot name.
+    fn one_column(&self, side: &HopKey) -> Option<ColumnKey> {
+        match side.columns.as_slice() {
+            [column] if !names::is_folded(column) && !self.schema.is_value_table(&side.table) => {
+                Some(ColumnKey::new(&side.table, column))
+            }
+            _ => None,
+        }
+    }
+
+    /// The hops `path` follows from `key` to `table`: the first item ends hop 1;
+    /// an item on the table just reached starts a hop, the next item ends it.
+    fn written(
+        &self,
+        node: &NodeRef,
+        key: &ColumnKey,
+        path: &[PathItem],
+        table: &str,
+    ) -> Result<Vec<JoinHop>, ValidationResponse> {
+        let mut hops = Vec::new();
+        let mut at = key.clone();
+        let mut items = path.iter();
+        while let Some(item) = items.next() {
+            let start =
+                (!hops.is_empty() && item.column.table_name == at.table_name).then_some(item);
+            let end = match start {
+                Some(start) => items.next().ok_or_else(|| {
+                    invalid_path(
+                        start.location,
+                        codes::JOIN_PATH_INCOMPLETE,
+                        format!(
+                            "The hop starting at {} has no end. Write the column it links to \
+                             after it.",
+                            start.column
+                        ),
+                    )
+                })?,
+                None => item,
+            };
+            let from = start.map_or_else(|| at.clone(), |s| s.column.clone());
+            if !self.is_link(&from, &end.column) {
+                let location = match (start.and_then(|s| s.location), end.location) {
+                    (Some(s), Some(e)) => Some(Location::merge(s, e)),
+                    (s, e) => e.or(s),
+                };
+                return Err(invalid_path(
+                    location,
+                    codes::JOIN_PATH_NOT_A_LINK,
+                    format!(
+                        "No link of the schema joins {from} and {}. Each hop names the two \
+                         columns of one link, either way round.",
+                        end.column
+                    ),
+                ));
+            }
+            hops.push(JoinHop {
+                start: hop_key(&from),
+                end: hop_key(&end.column),
+            });
+            at.clone_from(&end.column);
+        }
+        if table != at.table_name {
+            let column = aggregated_column(node);
+            return Err(invalid_path(
+                column.as_ref().map(ast::get_location),
+                codes::JOIN_PATH_DISCONNECTED,
+                format!(
+                    "{} is not on table {}, where the last hop ends.",
+                    column.as_ref().map(ast::fqn).unwrap_or_default(),
+                    at.table_name
+                ),
+            ));
+        }
+        Ok(hops)
+    }
+
+    /// Whether one link of the schema joins `a` and `b`, either way round.
+    fn is_link(&self, a: &ColumnKey, b: &ColumnKey) -> bool {
+        self.schema
+            .links
+            .iter()
+            .any(|l| (l.from == *a && l.to == *b) || (l.from == *b && l.to == *a))
     }
 
     /// `_infer_joins`: makes `node` reachable from `source_table`, the
@@ -502,15 +676,20 @@ impl<'a> JoinValidator<'a> {
                 let target_table = ast::get_target_column_name(node)
                     .map(|c| c.table_name)
                     .unwrap_or_default();
+                // The route is known before the filter: a window may count
+                // the rows of another table on it.
+                let hops = self.hops(node, source_table, &target_table);
                 // An aggregation's own column is of its table; its filter's
                 // columns are read on the rows it aggregates.
-                let counted = if context == Context::Target
-                    && ast::is_filter(&target)
-                    && ast::aggr_time_range(node).is_some()
-                {
-                    self.routes.window_rows(&target_table, source_table)
-                } else {
-                    None
+                let counted = match &hops {
+                    Ok(hops)
+                        if context == Context::Target
+                            && ast::is_filter(&target)
+                            && ast::aggr_time_range(node).is_some() =>
+                    {
+                        self.routes.window_rows(hops)
+                    }
+                    _ => None,
                 };
                 let (new_target, target_response) = self.infer_joins(
                     &target,
@@ -521,20 +700,12 @@ impl<'a> JoinValidator<'a> {
                     *target = new_target;
                 }
                 response = response.merge(target_response);
-                let (route, join_response) = self.find_route(node, &target_table, source_table);
-                response = response.merge(join_response);
-                if !response.ok() {
-                    return Ok((node.clone(), response));
-                }
-                let last = route
-                    .map(|link| link.from)
-                    .ok_or_else(|| JoinFailure("an aggregation joined by no route".to_string()))?;
-                let lhs_pkey = self
-                    .schema
-                    .table(source_table)
-                    .and_then(|t| t.pkey.clone())
-                    .unwrap_or_default();
-                let joined = ast::join(node.clone(), ColumnKey::new(source_table, &lhs_pkey), last)
+                let hops = match hops {
+                    Ok(hops) if response.ok() => hops,
+                    Ok(_) => return Ok((node.clone(), response)),
+                    Err(refused) => return Ok((node.clone(), response.merge(refused))),
+                };
+                let joined = ast::join(node.clone(), hops)
                     .map_err(|e| JoinFailure(e.message().to_string()))?;
                 return Ok((joined, response));
             }
@@ -630,6 +801,53 @@ impl<'a> JoinValidator<'a> {
         }
         Ok((node.clone(), response))
     }
+}
+
+/// `column` as one side of a hop.
+fn hop_key(column: &ColumnKey) -> HopKey {
+    HopKey {
+        table: column.table_name.clone(),
+        columns: vec![column.col_name.clone()],
+    }
+}
+
+/// The column `node`, an aggregation, aggregates, through its filter.
+fn aggregated_column(node: &NodeRef) -> Option<NodeRef> {
+    let target = ast::target(node)?;
+    if ast::is_column(&target) {
+        Some(target)
+    } else {
+        ast::target(&target)
+    }
+}
+
+/// The column `node`, an aggregation, aggregates, as the query writes it.
+fn aggregated_text(node: &NodeRef) -> String {
+    ast::get_target_column_name(node)
+        .map(|c| names::fqn(&c))
+        .unwrap_or_default()
+}
+
+/// `items`, then `aggregated`, written as a path.
+fn path_text(items: &[ColumnKey], aggregated: &str) -> String {
+    let mut written: Vec<String> = items.iter().map(names::fqn).collect();
+    written.push(aggregated.to_owned());
+    written.join(" -> ")
+}
+
+/// A refusal of a written path, `code`, at `location`.
+fn invalid_path(
+    location: Option<Location>,
+    code: &'static str,
+    message: String,
+) -> ValidationResponse {
+    let at = location.map(|l| l.message_start()).unwrap_or_default();
+    ValidationResponse::error(ValidationError::new(
+        "Invalid path",
+        format!("{at}: {message}"),
+        code,
+        location.and_then(Span::at),
+    ))
 }
 
 /// A `PQL_JOIN_MISSING_FOREIGN_KEY` refusal of `node`, saying why.

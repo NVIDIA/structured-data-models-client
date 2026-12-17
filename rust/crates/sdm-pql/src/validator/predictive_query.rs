@@ -5,13 +5,13 @@
 //! Turns a parsed query into a validated one: every schema-dependent check
 //! and every inferred type and join (`validator/predictive_query_validator.py`).
 
-use crate::ast::{self, Kind, NodeRef};
+use crate::ast::{self, Kind, Location, NodeRef};
 use crate::codes;
 use crate::profiles::{Mode, Permits};
 use crate::query::{ParsedQuery, ValidatedQuery};
 use crate::response::{Span, ValidationError, ValidationResponse, ValidationWarning};
 use crate::routes::Routes;
-use crate::schema::{ColumnKey, Link, SchemaDefinition};
+use crate::schema::{ColumnKey, SchemaDefinition};
 use crate::types::{AggregationType, ProblemType, TaskType};
 
 use super::get_rhs_lp_table;
@@ -28,9 +28,9 @@ pub struct PredictiveQueryValidator<'a> {
     pub allow_array_targets: bool,
     pub mode: Mode,
     pub permits: Permits,
-    /// The link the entity names, if it names one: each aggregation
-    /// reaching the entity's table follows it last.
-    pub link: Option<Link>,
+    /// The column `FOR EACH` names, where the entity is a table of its
+    /// values: an aggregation's route leaves that column's table by its key.
+    pub value_entity: Option<ColumnKey>,
 }
 
 /// Validation stopped where Python raises rather than reports.
@@ -64,7 +64,7 @@ impl<'a> PredictiveQueryValidator<'a> {
             allow_array_targets: false,
             mode,
             permits,
-            link: None,
+            value_entity: None,
         }
     }
 
@@ -116,7 +116,7 @@ impl<'a> PredictiveQueryValidator<'a> {
         if !response.ok() {
             return Ok((None, response));
         }
-        let mut joins = JoinValidator::new(self.schema, self.routes, self.link.clone());
+        let mut joins = JoinValidator::new(self.schema, self.routes, self.value_entity.clone());
         response = response.merge(joins.infer_and_validate_joins(&mut query)?);
         if !response.ok() {
             return Ok((None, response));
@@ -139,7 +139,6 @@ impl<'a> PredictiveQueryValidator<'a> {
                 validation_response: response.clone(),
                 values: Vec::new(),
                 asked: None,
-                link: None,
             }),
             response,
         ))
@@ -151,7 +150,12 @@ impl<'a> PredictiveQueryValidator<'a> {
         let mut response = ValidationResponse::default();
         let mut unknown_tables = Vec::new();
         let mut unknown_columns = Vec::new();
-        for (name, location) in query.all_query_columns_with_locations() {
+        let mut columns = query.all_query_columns_with_locations();
+        let parts = [&query.entity_ast, &query.target_ast];
+        for part in parts.into_iter().chain(query.whatif_ast.as_ref()) {
+            path_columns(part, &mut columns);
+        }
+        for (name, location) in columns {
             let Some(definition) = self.schema.table(&name.table_name) else {
                 unknown_tables.push((name.table_name, location));
                 continue;
@@ -318,11 +322,18 @@ impl<'a> PredictiveQueryValidator<'a> {
         if aggr != AggregationType::ListDistinct {
             return response;
         }
-        let rhs_key = match &query.target_ast.borrow().kind {
-            Kind::Join { rhs_key, .. } => Some(rhs_key.clone()),
+        // The first hop ends at the key that points at the entity.
+        let pointing = match &query.target_ast.borrow().kind {
+            Kind::Join { hops, .. } => {
+                hops.first()
+                    .and_then(|hop| match hop.end.columns.as_slice() {
+                        [column] => Some(ColumnKey::new(&hop.end.table, column)),
+                        _ => None,
+                    })
+            }
             _ => None,
         };
-        if rhs_key.as_ref() == Some(&target_key) {
+        if pointing.as_ref() == Some(&target_key) {
             let mut valid_entities = Vec::new();
             for group in &self.schema.col_groups() {
                 if group.columns.contains(&target_key) {
@@ -550,6 +561,20 @@ fn validate_wildcard_col(node: &NodeRef) -> ValidationResponse {
         ));
     }
     response
+}
+
+/// The columns each aggregation under `node` writes in its path, with
+/// where: no children of the aggregation, so collected apart.
+fn path_columns(node: &NodeRef, out: &mut Vec<(ColumnKey, Location)>) {
+    if let Kind::Aggregation { path, .. } = &node.borrow().kind {
+        out.extend(
+            path.iter()
+                .filter_map(|item| Some((item.column.clone(), item.location?))),
+        );
+    }
+    for child in ast::children(node) {
+        path_columns(&child, out);
+    }
 }
 
 fn find_filters(node: &NodeRef, out: &mut Vec<NodeRef>) {

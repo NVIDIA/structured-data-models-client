@@ -755,23 +755,26 @@ fn what_the_core_does_not_materialize_yet_is_refused_by_name() {
     let mut run = materialize(host(), &parent, QUERY, None).unwrap();
     assert!(matches!(run.next(), Ok(Step::Fetch { .. })));
     // A key of several columns is folded into one column for the run
-    // (`composite-keys.md`): a table no link refers to, the entity's
-    // table, whose key the query no longer names (its column is a table of
-    // values), and a table a link refers to by one column of its key (a
-    // link to that column's values), each reaches its first read.
-    for (table, key) in [
-        (0, ["order_id", "user_id"]),
-        (1, ["user_id", "age"]),
-        (1, ["user_id", "country"]),
-    ] {
+    // (`composite-keys.md`): a table no link refers to reaches its first
+    // read.
+    let mut composite = shop();
+    composite.tables[0].primary_key = vec!["order_id".into(), "user_id".into()];
+    let mut run = materialize(host(), &composite, QUERY, None).unwrap();
+    let next = run.next();
+    assert!(matches!(next, Ok(Step::Fetch { .. })), "{next:?}");
+    // The entity's table keyed by several columns: its column names a table
+    // of values, and a link to a column that is no key is no hop, so no
+    // foreign key joins the aggregated table to the entity.
+    for key in [["user_id", "age"], ["user_id", "country"]] {
         let mut composite = shop();
-        composite.tables[table].primary_key = key.iter().map(|k| (*k).to_owned()).collect();
+        composite.tables[1].primary_key = key.iter().map(|k| (*k).to_owned()).collect();
         let mut run = materialize(host(), &composite, QUERY, None).unwrap();
-        let next = run.next();
-        assert!(
-            matches!(next, Ok(Step::Fetch { .. })),
-            "{}: {key:?}: {next:?}",
-            composite.tables[table].name
+        let err = run.next().unwrap_err();
+        assert_eq!(err.sentence, Sentence::Unresolved, "{key:?}: {err:?}");
+        assert_eq!(
+            err.fields["reason"],
+            Detail::text("PQL_JOIN_MISSING_FOREIGN_KEY"),
+            "{key:?}"
         );
     }
     // A float among a key's columns is kept; the query, which sums that

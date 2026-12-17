@@ -202,22 +202,7 @@ pub(super) async fn validate(
         if real_tables < 3 {
             continue;
         }
-        let mut groups: BTreeMap<Option<i64>, Vec<(i64, i64)>> = BTreeMap::new();
-        let timed = window
-            .path
-            .steps
-            .iter()
-            .take(window.path.len() - 1)
-            .any(|step| {
-                let name = if step.up {
-                    &step.link.parent
-                } else {
-                    &step.link.child
-                };
-                graph
-                    .table(name)
-                    .is_some_and(|table| table.time_column.is_some())
-            });
+        let mut bounds: Vec<(i64, i64)> = Vec::new();
         for &anchor in anchors {
             let lower = window
                 .start
@@ -228,36 +213,27 @@ pub(super) async fn validate(
             if checked.windows.contains(&(window.path.key(), lower, upper)) {
                 continue;
             }
-            let bounds = groups.entry(timed.then_some(upper)).or_default();
             if !bounds.contains(&(lower, upper)) {
                 bounds.push((lower, upper));
             }
         }
-        for (cutoff, bounds) in groups {
-            let scoped = asker.with_retained_memory(checked.bytes);
-            complete(
-                &scoped,
-                times,
-                description,
-                graph,
-                &window.path,
-                cutoff,
-                &bounds,
-            )
-            .await?;
-            let (_, most) = allowance(asker)?;
-            for (lower, upper) in bounds {
-                // Charge each owned path, its strings, bounds and tree node.
-                checked.bytes = checked.bytes.saturating_add(
-                    (format!("{:?}", window.path).len() as u64)
-                        .saturating_mul(4)
-                        .saturating_add(1024),
-                );
-                if checked.bytes > most {
-                    return Err(limited("max_bytes", most));
-                }
-                checked.windows.insert((window.path.key(), lower, upper));
+        if bounds.is_empty() {
+            continue;
+        }
+        let scoped = asker.with_retained_memory(checked.bytes);
+        complete(&scoped, times, description, graph, &window.path, &bounds).await?;
+        let (_, most) = allowance(asker)?;
+        for (lower, upper) in bounds {
+            // Charge each owned path, its strings, bounds and tree node.
+            checked.bytes = checked.bytes.saturating_add(
+                (format!("{:?}", window.path).len() as u64)
+                    .saturating_mul(4)
+                    .saturating_add(1024),
+            );
+            if checked.bytes > most {
+                return Err(limited("max_bytes", most));
             }
+            checked.windows.insert((window.path.key(), lower, upper));
         }
     }
     Ok(())
@@ -269,7 +245,6 @@ async fn complete(
     description: &SourceDescription,
     graph: &Graph,
     path: &JoinPath,
-    cutoff: Option<i64>,
     bounds: &[(i64, i64)],
 ) -> Result<(), CoreError> {
     let mut names = vec![path.start.clone()];
@@ -422,31 +397,22 @@ async fn complete(
             .ok_or_else(|| internal("target path table absent"))?;
         let incoming = &joins[at - 1].1;
         let outgoing = real.get(hop + 2).map(|_| &joins[at].0);
-        let time = cutoff
-            .and(table.time_column.as_ref())
-            .filter(|_| outgoing.is_some());
         // Alternate unique keys represented through value tables have their
         // uniqueness checked by relationships::validate before this walk.
         let unique = path.steps[at - 1].up;
         let mut columns = vec![incoming.clone()];
         columns.extend(outgoing.cloned());
-        columns.extend(time.cloned());
         columns.sort();
         columns.dedup();
         let mut found = BTreeSet::new();
         let mut seen = BTreeSet::new();
         let mut next = BTreeSet::new();
         let mut missing = 0;
-        // Read physical relationships independently of their availability.
-        // A future-dated row proves that a required link exists, although
-        // its outgoing relationship must not contribute to this window.
+        // A middle table's time plays no part: every row of it joins.
         visit(asker, times, table, columns, Vec::new(), bytes, |page| {
             let keys = crate::subgraph::key_values(table, incoming, named(page, incoming)?)?;
             let following = outgoing
                 .map(|column| crate::subgraph::key_values(table, column, named(page, column)?))
-                .transpose()?;
-            let dates = time
-                .map(|column| times_ns(named(page, column)?, column))
                 .transpose()?;
             for (row, key) in keys.into_iter().enumerate() {
                 let Some(key) = key.filter(|key| demanded.contains(key)) else {
@@ -464,11 +430,6 @@ async fn complete(
                     .with_field("duplicates", count(1)));
                 }
                 insert(&mut found, &mut bytes, key, max_bytes)?;
-                if dates.as_ref().is_some_and(|dates| {
-                    dates[row].is_none_or(|date| date > cutoff.expect("timed path"))
-                }) {
-                    continue;
-                }
                 if let Some(following) = &following {
                     match &following[row] {
                         Some(key) => {

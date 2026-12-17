@@ -1136,16 +1136,6 @@ sentences! {
     ExcludedNotAFeature = "excluded_not_a_feature", E::InvalidRequest;
     NullComparedNowhere = "null_compared_nowhere", E::InvalidRequest;
     NoUniqueForeignKey = "no_unique_foreign_key", E::InvalidRequest;
-    RouteChosen = "route_chosen", W::RouteChosen;
-    RouteChosenMany = "route_chosen_many", W::RouteChosen;
-    RouteSharedParent = "route_shared_parent", W::RouteChosen;
-    RouteSharedParentMany = "route_shared_parent_many", W::RouteChosen;
-    RouteSharedParentChosen = "route_shared_parent_chosen", W::RouteChosen;
-    RouteBothWays = "route_both_ways", W::RouteChosen;
-    RouteChosenSameLastLink = "route_chosen_same_last_link", W::RouteChosen;
-    RouteChosenSameLastLinkMany = "route_chosen_same_last_link_many", W::RouteChosen;
-    RouteLinkNotUsed = "route_link_not_used", W::RouteChosen;
-    RouteLinkNotFollowed = "route_link_not_followed", W::RouteChosen;
     ReferenceRouteChosen = "reference_route_chosen", W::RouteChosen;
     ReferenceRouteChosenMany = "reference_route_chosen_many", W::RouteChosen;
     ReferenceReadAsNow = "reference_read_as_now", W::RouteChosen;

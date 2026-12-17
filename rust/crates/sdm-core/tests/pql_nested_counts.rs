@@ -162,7 +162,8 @@ fn implicit_ancestor_and_descendant_conjunction_is_ambiguous() {
         &format!(
             "{TARGET} WHERE \
         COUNT(orders.* WHERE orders.status = 'paid', -INF, 0) > 0 AND \
-        COUNT(items.* WHERE items.sku = 'X', -INF, 0) > 0"
+        COUNT(orders.user_id -> orders.order_id -> items.order_id -> items.* \
+        WHERE items.sku = 'X', -INF, 0) > 0"
         ),
         None,
     );

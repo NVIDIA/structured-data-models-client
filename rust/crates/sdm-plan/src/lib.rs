@@ -26,19 +26,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sdm_contract::graph::{GraphLink, SchemaGraph};
 use sdm_contract::ops::ColumnRef;
-use sdm_contract::plan::{
-    Choice, EntityPlan, Followed, JoinPath, Plan, QueryTable, Reference, Use,
-};
-use sdm_contract::{CoreError, CoreWarning, Detail, Sentence, names};
+use sdm_contract::plan::{Choice, EntityPlan, JoinPath, Plan, QueryTable, Reference, Use};
+use sdm_contract::pql::{HopKey, JoinHop};
+use sdm_contract::{CoreError, Sentence};
 
-pub use choose::{choose, choose_references, reach_needed};
+pub use choose::{choose_references, reach_needed};
 pub use clock::clock;
 pub use hops::{End, Hop, hops};
 pub use search::MOST_LINKS;
 
-/// The routes found between two tables, by the two, and how the link the
-/// entity names was used.
-type Found = BTreeMap<(String, String), (Vec<JoinPath>, Followed)>;
+/// The routes found between two tables, by the two.
+type Found = BTreeMap<(String, String), Vec<JoinPath>>;
 
 /// The plan of one query over one schema: its entity resolved, and the
 /// routes between its tables, each search kept once it is made.
@@ -48,35 +46,13 @@ pub struct Planner {
     tables: Vec<QueryTable>,
     values: BTreeSet<String>,
     view: search::View,
-    named: Option<search::Link>,
-    /// The links the query's `via` names, each as written and, where it
-    /// names a link of the graph, that link (`path-choice.md`).
-    via: Vec<(String, Option<GraphLink>)>,
-    /// What the routes found made of `via`.
-    via_seen: RefCell<ViaSeen>,
     routes: RefCell<Found>,
-}
-
-/// What the routes of one query made of its `via`: the links used, the
-/// links two of which no single route uses together, and every link column
-/// some route of the query passes, which a refusal lists.
-#[derive(Default)]
-struct ViaSeen {
-    used: BTreeSet<usize>,
-    apart: Option<Vec<usize>>,
-    usable: BTreeSet<String>,
 }
 
 impl Planner {
     /// The plan of a query predicting for each `entity` over `graph`,
-    /// folded so every link is of one column (`composite-keys.md`), whose
-    /// paths must use the links `via` names, each `table.column`, where a
-    /// path of the query can (`path-choice.md`).
-    pub fn new(
-        graph: &SchemaGraph,
-        entity: &ColumnRef,
-        via: &[String],
-    ) -> Result<Planner, CoreError> {
+    /// folded so every link is of one column (`composite-keys.md`).
+    pub fn new(graph: &SchemaGraph, entity: &ColumnRef) -> Result<Planner, CoreError> {
         if graph.links.iter().any(|l| l.single().is_none()) {
             return Err(CoreError::new(
                 Sentence::Internal,
@@ -109,46 +85,12 @@ impl Planner {
                 })
             })
             .collect();
-        let named = match &resolved.entity {
-            EntityPlan::Link(link) => link.single().map(|(child, parent)| search::Link {
-                from: ColumnRef {
-                    table: link.child.clone(),
-                    column: child.to_owned(),
-                },
-                to: ColumnRef {
-                    table: link.parent.clone(),
-                    column: parent.to_owned(),
-                },
-            }),
-            _ => None,
-        };
-        let via = via
-            .iter()
-            .map(|written| {
-                let link = written.split_once('.').and_then(|(table, column)| {
-                    resolved
-                        .graph
-                        .links
-                        .iter()
-                        .find(|l| {
-                            (l.child == table
-                                && l.single().is_some_and(|(child, _)| child == column))
-                                || names::shown(&order::column_text(l)) == *written
-                        })
-                        .cloned()
-                });
-                (written.clone(), link)
-            })
-            .collect();
         Ok(Planner {
             entity: resolved.entity,
-            via,
-            via_seen: RefCell::new(ViaSeen::default()),
             view: search::View::new(keys, links, values.clone()),
             graph: resolved.graph,
             tables: resolved.tables,
             values,
-            named,
             routes: RefCell::new(BTreeMap::new()),
         })
     }
@@ -177,134 +119,93 @@ impl Planner {
         self.values.contains(table)
     }
 
-    /// Every path by which the rows of `start` reach those of `goal`, the
-    /// first the one an aggregation follows where the data does not choose
-    /// another, and how the link the entity names was used.
-    pub fn routes(&self, start: &str, goal: &str) -> (Vec<JoinPath>, Followed) {
+    /// Every path by which the rows of `start` reach those of `goal`, of
+    /// the first kind any is, in the order the rules that read the schema
+    /// alone put them.
+    pub fn routes(&self, start: &str, goal: &str) -> Vec<JoinPath> {
         let key = (start.to_owned(), goal.to_owned());
         if let Some(found) = self.routes.borrow().get(&key) {
             return found.clone();
         }
-        let (paths, followed) = self
-            .via_routes(start, goal)
-            .unwrap_or_else(|| self.view.entity_routes(self.named.as_ref(), start, goal));
+        let paths = self.view.entity_routes(start, goal);
+        self.routes.borrow_mut().insert(key, paths.clone());
+        paths
+    }
+
+    /// The refusal of routes found so far that differ only by parallel
+    /// links between the same two tables; none where there are none.
+    pub fn parallel_links_refusal(&self) -> Option<String> {
         self.routes
-            .borrow_mut()
-            .insert(key, (paths.clone(), followed));
-        (paths, followed)
+            .borrow()
+            .values()
+            .find_map(|paths| ambiguity::refusal(paths))
     }
 
-    /// The routes from `start` to `goal` that use every link of `via` some
-    /// route between them can use, of the first kind among them; none
-    /// where `via` names no such link, or where no one route uses them
-    /// all, which [`Planner::via_refusal`] then says.
-    fn via_routes(&self, start: &str, goal: &str) -> Option<(Vec<JoinPath>, Followed)> {
-        if self.via.is_empty() {
-            return None;
-        }
-        let (all, followed) = self
-            .view
-            .all_entity_routes(self.named.as_ref(), start, goal);
-        let uses = |path: &JoinPath, link: &GraphLink| path.steps.iter().any(|s| s.link == *link);
-        let mut seen = self.via_seen.borrow_mut();
-        for path in &all {
-            for link in path.links() {
-                seen.usable.insert(names::shown(&format!(
-                    "{}.{}",
-                    link.child,
-                    link.child_columns.join(", ")
-                )));
-            }
-        }
-        let applicable: Vec<usize> = self
-            .via
-            .iter()
-            .enumerate()
-            .filter_map(|(at, (_, link))| {
-                let link = link.as_ref()?;
-                all.iter().any(|p| uses(p, link)).then_some(at)
-            })
-            .collect();
-        if applicable.is_empty() {
-            return None;
-        }
-        let kept: Vec<JoinPath> = all
-            .iter()
-            .filter(|p| {
-                applicable
-                    .iter()
-                    .all(|&at| self.via[at].1.as_ref().is_some_and(|l| uses(p, l)))
-            })
-            .cloned()
-            .collect();
-        if kept.is_empty() {
-            seen.apart.get_or_insert(applicable);
-            return None;
-        }
-        seen.used.extend(applicable);
-        Some((order::first_kind(kept), followed))
-    }
-
-    /// Why the query's `via` cannot be used, once its routes are found: a
-    /// column that is no link, a link no route of the query uses, or links
-    /// no single route uses together; and the link columns its routes use.
-    /// Also refuses parallel relationships left ambiguous after `via`.
-    pub fn via_refusal(&self) -> Option<String> {
-        let seen = self.via_seen.borrow();
-        let quoted = |at: &usize| format!("'{}'", self.via[*at].0);
-        let mut why = Vec::new();
-        for (at, (written, link)) in self.via.iter().enumerate() {
-            if link.is_none() {
-                why.push(format!("'{written}' is not a link column"));
-            } else if !seen.used.contains(&at)
-                && seen.apart.as_ref().is_none_or(|a| !a.contains(&at))
-            {
-                why.push(format!("no route of this query uses the link '{written}'"));
-            }
-        }
-        if let Some(apart) = &seen.apart {
-            let named: Vec<String> = apart.iter().map(quoted).collect();
-            why.push(format!(
-                "no single route uses the links {} together",
-                named.join(" and ")
-            ));
-        }
-        if why.is_empty() {
-            return self
-                .routes
-                .borrow()
-                .values()
-                .find_map(|(paths, _)| ambiguity::refusal(paths));
-        }
-        let usable: Vec<String> = seen.usable.iter().map(|l| format!("'{l}'")).collect();
-        let listed = if usable.is_empty() {
-            "none".to_owned()
-        } else {
-            usable.join(", ")
+    /// The path a join node's `hops` make, read from the aggregated table;
+    /// no search. Each hop must be one link of the graph, either way round.
+    pub fn path(&self, hops: &[JoinHop]) -> Result<JoinPath, CoreError> {
+        let internal = |why: &str| CoreError::new(Sentence::Internal, why.to_owned());
+        let (Some(first), Some(last)) = (hops.first(), hops.last()) else {
+            return Err(internal("a join follows no hop"));
         };
-        Some(format!(
-            "via cannot be used: {}. Link columns the routes of this query use: {listed}.",
-            why.join("; ")
-        ))
+        let joins = |link: &GraphLink, child: &HopKey, parent: &HopKey| {
+            link.child == child.table
+                && link.child_columns == child.columns
+                && link.parent == parent.table
+                && link.parent_columns == parent.columns
+        };
+        let mut links = Vec::with_capacity(hops.len());
+        let mut up = Vec::with_capacity(hops.len());
+        for hop in hops.iter().rev() {
+            // Walked from the aggregated side, a hop ending at a link's
+            // child goes up it; one starting there goes down.
+            let (link, walked_up) = self
+                .graph
+                .links
+                .iter()
+                .find_map(|link| {
+                    if joins(link, &hop.end, &hop.start) {
+                        Some((link, true))
+                    } else if joins(link, &hop.start, &hop.end) {
+                        Some((link, false))
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| internal("a hop of a join is no link of the schema"))?;
+            links.push(link.clone());
+            up.push(walked_up);
+        }
+        let keyed = |link: &GraphLink| {
+            link.child_columns.len() == 1
+                && self.graph.table(&link.child).and_then(|t| t.single_key())
+                    == Some(link.child_columns[0].as_str())
+        };
+        Ok(
+            JoinPath::new(&last.end.table, &first.start.table, links, up, &|table| {
+                self.values.contains(table)
+            })
+            .with_keyed(&keyed),
+        )
     }
 
-    /// The path an aggregation of `start` follows to `goal` where the data
-    /// does not choose another; none where none reaches it.
-    pub fn first(&self, start: &str, goal: &str) -> (Option<JoinPath>, Followed) {
-        let (paths, followed) = self.routes(start, goal);
-        (paths.into_iter().next(), followed)
+    /// Every route the search finds from `table` to `home`, of every kind,
+    /// as hops from `home`'s side: what a refusal lists as paths to write.
+    pub fn candidates(&self, home: &str, table: &str) -> Vec<Vec<JoinHop>> {
+        let mut found = self.view.all_routes(table, home);
+        found.sort_by_cached_key(|path| (order::kind(path), order::order_key(path)));
+        found.iter().map(JoinPath::hops).collect()
     }
 
     /// A target window counted on an intermediate table follows the same
     /// links as its original path, both to the entity and to values read
-    /// from the counted rows. Reapplying a query-wide via to either half
-    /// in isolation could route that half through a different event table.
+    /// from the counted rows: each segment is the one route kept between
+    /// its two tables.
     pub fn inherit_clock_path(&self, path: &JoinPath, counted: &str) {
         let tables = path.tables();
         let Some(at) = tables.iter().position(|table| *table == counted) else {
             return;
         };
-        let (_, followed) = self.routes(&path.start, &path.goal);
         let mut routes = self.routes.borrow_mut();
         for (i, table) in tables.iter().enumerate().filter(|(i, _)| *i != at) {
             let (start, end) = (i.min(at), i.max(at));
@@ -318,15 +219,7 @@ impl Planner {
             } else {
                 segment
             };
-            let link = if *table == path.goal {
-                followed
-            } else {
-                Followed::Unnamed
-            };
-            routes.insert(
-                (counted.to_owned(), (*table).to_owned()),
-                (vec![segment], link),
-            );
+            routes.insert((counted.to_owned(), (*table).to_owned()), vec![segment]);
         }
     }
 
@@ -342,17 +235,7 @@ impl Planner {
     /// read the schema alone (OWNER DECISION D1, [`order::decide`]); none
     /// where no path reaches it.
     pub fn reference(&self, home: &str, table: &str) -> Option<Reference> {
-        if home != table && self.named.as_ref().is_some_and(|l| l.to.table == home) {
-            let (paths, followed) = self.routes(table, home);
-            if followed == Followed::Named {
-                let paths = paths.iter().map(|p| self.view.reverse(p)).collect();
-                self.routes.borrow_mut().insert(
-                    (home.to_owned(), table.to_owned()),
-                    (order::first_kind(paths), followed),
-                );
-            }
-        }
-        let (paths, _) = self.routes(home, table);
+        let paths = self.routes(home, table);
         if paths.is_empty() {
             return None;
         }
@@ -368,57 +251,33 @@ impl Planner {
         })
     }
 
-    /// The plan of the checked query whose aggregations are
-    /// `aggregations`, each (the aggregated table, the table it is
-    /// aggregated for), in the order the query names them, outer first:
-    /// each pair's path; every path of each pair that reaches the other by
-    /// more than one, or by one walking a link down, each once; and, where
-    /// the entity names a link, the warning of each aggregated table that
-    /// cannot follow it, or that no aggregation follows it. And each of
-    /// `references`, (the table a column is read on, the table holding
-    /// it, the column), in the order the query names them, one reference
-    /// for each pair of tables: where the pair is also an aggregation's,
-    /// along the aggregation's path.
+    /// The plan of the checked query whose join nodes' hops make `joins`,
+    /// each once, in the order the query names them, outer first. Then the
+    /// path of each of `aggregations`, (the counted table, the table it is
+    /// counted for), that no path already joins: the first of its routes.
+    /// And each of `references`, (the table a column is read on, the table
+    /// holding it, the column), in the order the query names them, one
+    /// reference for each pair of tables: where the pair is also a path's,
+    /// along that path.
     pub fn plan(
         &self,
+        joins: &[JoinPath],
         aggregations: &[(String, String)],
         references: &[(String, String, String)],
     ) -> Plan {
         let mut paths: Vec<JoinPath> = Vec::new();
-        let mut choices: Vec<Choice> = Vec::new();
-        let mut link_warnings: Vec<CoreWarning> = Vec::new();
-        // Whether an aggregation follows the link the entity names.
-        let mut used = false;
-        for (start, goal) in aggregations {
-            let (found, followed) = self.routes(start, goal);
-            used |= followed == Followed::Named;
-            if let (Some(named), Followed::NotFollowed) = (&self.named, followed) {
-                let warning = link_warning(Sentence::RouteLinkNotFollowed, named)
-                    .with_field("aggregated", Detail::text(start));
-                if !link_warnings.contains(&warning) {
-                    link_warnings.push(warning);
-                }
-            }
-            if let Some(first) = found.first()
-                && !paths.iter().any(|p| p.start == *start && p.goal == *goal)
-            {
-                paths.push(first.clone());
-            }
-            // A path that walks a link down is always said, as is a
-            // choice among several.
-            if found.len() < 2 && found.iter().all(|p| !p.turns()) {
-                continue;
-            }
-            let choice = Choice { paths: found };
-            if !choices.contains(&choice) {
-                choices.push(choice);
+        for path in joins {
+            if !paths.contains(path) {
+                paths.push(path.clone());
             }
         }
-        if let Some(named) = &self.named
-            && !used
-            && link_warnings.is_empty()
-        {
-            link_warnings.push(link_warning(Sentence::RouteLinkNotUsed, named));
+        for (start, goal) in aggregations {
+            if paths.iter().any(|p| p.start == *start && p.goal == *goal) {
+                continue;
+            }
+            if let Some(first) = self.routes(start, goal).into_iter().next() {
+                paths.push(first);
+            }
         }
         let mut read: Vec<Reference> = Vec::new();
         for (home, table, column) in references {
@@ -444,33 +303,8 @@ impl Planner {
         Plan {
             paths,
             tables: self.tables.clone(),
-            link_warnings,
-            choices,
             references: read,
             clocks: Vec::new(),
         }
     }
-}
-
-/// The warning `sentence` that the link the entity names, `named`, is not
-/// followed: nothing the query reads goes through it
-/// ([`Sentence::RouteLinkNotUsed`]), or an aggregated table reaches no row
-/// of the table it leaves ([`Sentence::RouteLinkNotFollowed`], whose
-/// caller names that table).
-fn link_warning(sentence: Sentence, named: &search::Link) -> CoreWarning {
-    let message = match sentence {
-        Sentence::RouteLinkNotUsed => {
-            "the query reads nothing through the link the entity names, so it does not apply"
-        }
-        _ => {
-            "the aggregated table does not reach the table the entity's link leaves, so the link \
-             is not followed"
-        }
-    };
-    CoreWarning::new(sentence, message).with_fields([
-        ("link", Detail::text(search::text(&named.from))),
-        ("linking", Detail::text(&named.from.table)),
-        ("entity", Detail::text(&named.to.table)),
-        ("key", Detail::text(&named.to.column)),
-    ])
 }

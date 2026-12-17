@@ -45,14 +45,18 @@ pub struct Window {
 
 /// What every candidate's question is written from: the final
 /// aggregation's column, as the query writes it, and the table and column
-/// it names; the condition of its filter, if it has one; its window; and
-/// the entity clause, filter and all (`_for_each`).
+/// it names; the path written before it, if any; the condition of its
+/// filter, if it has one; its window; and the entity clause, filter and all
+/// (`_for_each`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ranked {
     pub target: String,
     /// The table and the column ranked, each unquoted.
     pub table: String,
     pub column: String,
+    /// The path's columns before the ranked one, joined by ` -> `, as the
+    /// query writes them.
+    pub path: Option<String>,
     /// The condition choosing the rows ranked (`LIST_DISTINCT(t.c WHERE
     /// <condition>, ...)`), as the query writes it.
     pub condition: Option<String>,
@@ -63,11 +67,11 @@ pub struct Ranked {
 impl Ranked {
     /// The question asked of one candidate, written as `literal`: whether
     /// the entity reaches a row of the ranked table holding it in the
-    /// window, among the rows the filter keeps, `PREDICT COUNT(<table>.*
-    /// WHERE (<condition>) AND <target>=<literal>, <start>, <end>, <unit>) > 0
-    /// FOR EACH...`; `quote` spells the table as the query language
-    /// names it. None where the window has no start, which the client
-    /// cannot write (a `TypeError` there).
+    /// window, among the rows the filter keeps, `PREDICT COUNT(<path> ->
+    /// <table>.* WHERE (<condition>) AND <target>=<literal>, <start>, <end>,
+    /// <unit>) > 0 FOR EACH...`; `quote` spells the table as the query
+    /// language names it. None where the window has no start, which the
+    /// client cannot write (a `TypeError` there).
     ///
     /// The ranked column holds scalar cells; `LIST_DISTINCT` collects values
     /// across rows and does not make this equality a list-membership test.
@@ -85,8 +89,13 @@ impl Ranked {
             .as_ref()
             .map(|condition| format!("({condition}) AND "))
             .unwrap_or_default();
+        let path = self
+            .path
+            .as_ref()
+            .map(|path| format!("{path} -> "))
+            .unwrap_or_default();
         Some(format!(
-            "PREDICT COUNT({}.* WHERE {kept}{}={literal}, {start}, {end}, {unit}) > 0 {}",
+            "PREDICT COUNT({path}{}.* WHERE {kept}{}={literal}, {start}, {end}, {unit}) > 0 {}",
             quote(&self.table),
             self.target,
             self.entity,
@@ -1005,6 +1014,7 @@ mod tests {
             target: "orders.product_id".into(),
             table: "orders".into(),
             column: "product_id".into(),
+            path: None,
             condition: None,
             window: Some(Window {
                 start: Some(0),
@@ -1024,6 +1034,33 @@ mod tests {
             ranked.question("7", quote).unwrap(),
             "PREDICT COUNT(orders.* WHERE (orders.price > 3 OR orders.price < 1) AND \
              orders.product_id=7, 0, 30, days) > 0 FOR EACH users.user_id"
+        );
+    }
+
+    /// A ranking over a written path asks each candidate with the path
+    /// before the counted table, as the query writes it.
+    ///
+    /// Assumptions:
+    /// - The ranked products are reached from the user through orders.
+    #[test]
+    fn a_ranking_s_path_is_kept_in_each_candidate_question() {
+        let ranked = Ranked {
+            target: "products.category".into(),
+            table: "products".into(),
+            column: "category".into(),
+            path: Some("orders.user_id -> orders.product_id -> products.product_id".into()),
+            condition: None,
+            window: Some(Window {
+                start: Some(0),
+                end: 30,
+                unit: "days".into(),
+            }),
+            entity: "FOR EACH users.user_id".into(),
+        };
+        assert_eq!(
+            ranked.question("'books'", |t| t.to_owned()).unwrap(),
+            "PREDICT COUNT(orders.user_id -> orders.product_id -> products.product_id -> \
+             products.* WHERE products.category='books', 0, 30, days) > 0 FOR EACH users.user_id"
         );
     }
 }
