@@ -55,7 +55,7 @@ pyo3 = { version = "0.28", features = ["abi3-py310"] }
 pyo3-log = "0.13"
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip", "preserve_order"] }
 serde_stacker = "0.1"
 regex = "1"
 # The SQLite engine of the dev-only test host and its tests.
