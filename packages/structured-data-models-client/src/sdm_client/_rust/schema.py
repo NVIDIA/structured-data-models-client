@@ -29,7 +29,7 @@ def from_source(
     tables: Mapping[str, str] | None,
     *,
     primary_keys: Mapping[str, str | Sequence[str]] | None,
-    time_columns: Mapping[str, str | None] | None,
+    time_columns: Mapping[str, str | Sequence[str] | None] | None,
     relationships: Sequence[Relationship] | None,
     check_keys: bool,
     columns: Mapping[str, Sequence[str]] | None = None,
@@ -91,7 +91,7 @@ def from_source(
             for table, key in (primary_keys or {}).items()
         },
         'time_columns': {
-            table: codec.given_name_or_none(named)
+            table: codec.given_time_columns(named)
             for table, named in (time_columns or {}).items()
         },
     }
@@ -219,6 +219,11 @@ def build(cls: type[Schema], source: Any, described: dict[str, Any]) -> Schema:
             None if not keys else keys[0] if len(keys) == 1 else keys,
         )
         object.__setattr__(table_shape, 'time_column', table['time_column'])
+        object.__setattr__(
+            table_shape,
+            '_later_time_columns',
+            tuple(table.get('later_time_columns', ())),
+        )
         object.__setattr__(
             table_shape, 'end_time_column', table.get('end_time_column')
         )

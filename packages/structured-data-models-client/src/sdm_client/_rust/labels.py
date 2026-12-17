@@ -25,7 +25,6 @@ def extract(
     anchor_time: Any,
     random_seed: int | None,
     max_iterations: int,
-    window_on: str | None = None,
 ) -> pd.DataFrame:
     for name, value, minimum in (
         ('size', size, 0),
@@ -45,7 +44,7 @@ def extract(
             'random_seed must be an integer or None', code='INVALID_REQUEST'
         )
     call = {
-        'query': codec.question(query, window_on),
+        'query': codec.question(query),
         'size': size,
         'max_iterations': max_iterations,
         'anchor_time': _anchor(anchor_time),

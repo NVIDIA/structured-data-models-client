@@ -186,6 +186,11 @@ def _store(
             object.__setattr__(table, 'primary_key', key)
         object.__setattr__(table, 'time_column', given['time_column'])
         object.__setattr__(
+            table,
+            '_later_time_columns',
+            tuple(given.get('later_time_columns', ())),
+        )
+        object.__setattr__(
             table, 'end_time_column', given.get('end_time_column')
         )
         repeated = given.get('duplicate_keys')

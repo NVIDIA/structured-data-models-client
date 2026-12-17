@@ -76,7 +76,7 @@
   ]
  ],
  "name": "d1_down_plain_int_entity-value_time-linked_star1-min-float-ID-nulls-0..30-where-linked-number-postgres-s0",
- "query": "PREDICT MIN(facts.value WHERE d0.rank > 3, 0, 30, days) FOR EACH returns.city",
+ "query": "PREDICT MIN(facts.value WHERE d0.rank > 3, 0, 30, days ON facts.date_id -> dates.date_id -> dates.date) FOR EACH returns.city",
  "settings": {
   "depth": "1",
   "diamond": "False",
@@ -136,6 +136,7 @@
   "returns"
  ],
  "times": {
-  "facts": "date_id.date"
+  "dates": "date",
+  "facts": null
  }
 }

@@ -14,6 +14,7 @@ from generated_sources import opened
 from test_source_optimized import OptimizedSource
 
 from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
+from sdm_client.errors import StructuredDataError
 
 
 @pytest.mark.parametrize('source', ['frames', 'duckdb', 'sqlite', 'partial'])
@@ -117,9 +118,13 @@ def test_grouped_sizes_respect_utc_cutoffs_and_keep_unzoned_pushdown(
 
 
 @pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
-def test_static_history_clock_reads_predicate_through_parent_links(
-    source, tmp_path
-):
+def test_a_filter_count_by_another_table_s_date_is_refused(source, tmp_path):
+    """An entity filter counting timed products by their orders' date is
+    refused: rows with a date of their own count by it.
+
+    Assumptions:
+    - `products` and `orders` each have a time column.
+    """
     data = {
         'users': pd.DataFrame({'uid': [1, 2, 3], 'age': [30, 40, 50]}),
         'orders': pd.DataFrame(
@@ -176,12 +181,14 @@ def test_static_history_clock_reads_predicate_through_parent_links(
         query = PredictiveQuery(
             'PREDICT users.age FOR EACH users.uid WHERE COUNT(orders.uid -> '
             'orders.pid -> products.pid -> products.* '
-            "WHERE brands.country = 'US', -INF, 0, days) > 0",
+            "WHERE brands.country = 'US', -INF, 0, days ON orders.at) > 0",
             schema,
-            window_on='orders',
         )
-        labels = query.labels(3, anchor_time=pd.Timestamp('2024-03-01'))
-    assert labels.set_index('ENTITY').TARGET.to_dict() == {1: 30.0}
+        with pytest.raises(StructuredDataError) as error:
+            query.labels(3, anchor_time=pd.Timestamp('2024-03-01'))
+    assert error.value.details['reason'] == (
+        'PQL_TIME_WINDOW_ON_NOT_A_CANDIDATE'
+    )
 
 
 @pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
@@ -283,7 +290,6 @@ def test_a_timed_bridge_does_not_gate_the_sales_it_links(source, tmp_path):
             f'PREDICT SUM({path}sales.amount, 0, 7, days) '
             'FOR EACH promotions.promotion_id',
             schema,
-            window_on='sales',
         )
         labels = pd.concat(
             [
@@ -299,7 +305,6 @@ def test_a_timed_bridge_does_not_gate_the_sales_it_links(source, tmp_path):
         filtered = PredictiveQuery(
             query.text + f' WHERE COUNT({path}sales.*, -INF, 0, days) > 0',
             schema,
-            window_on='sales',
         ).labels(2, anchor_time=pd.Timestamp('2024-02-16'))
         assert filtered.set_index('ENTITY').TARGET.to_dict() == {
             1: 7.0,
@@ -310,7 +315,6 @@ def test_a_timed_bridge_does_not_gate_the_sales_it_links(source, tmp_path):
             f'AND SUM({path}sales.amount, 0, 30, days) > 0 '
             'FOR EACH promotions.promotion_id',
             schema,
-            window_on='sales',
         ).labels(2, anchor_time=pd.Timestamp('2024-02-01'))
         assert horizons.TARGET.tolist() == [True, True]
         request = query.materialize(

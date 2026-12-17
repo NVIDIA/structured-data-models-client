@@ -229,30 +229,6 @@ def test_static_source_lookup_can_retain_rows_with_null_dates(source, tmp_path):
         assert request.sanitization_report.unavailable_tables == ('Customers',)
 
 
-def test_unmatched_linked_date_is_one_excluded_frame_row(tmp_path):
-    from test_linked_dates import linked_data
-
-    data, options = linked_data()
-    sales = data['Sales']
-    sales.iloc[0, sales.columns.get_loc('OrderDateKey')] = -99
-    bad_id = int(sales.iloc[0].SaleKey)
-    good_id = int(sales.iloc[1].SaleKey)
-    with described('frames', data, options, tmp_path) as schema:
-        query = PredictiveQuery(
-            'PREDICT Sales.Amount FOR EACH Sales.SaleKey', schema
-        )
-        with pytest.raises(StructuredDataError) as caught:
-            score(query, [good_id, bad_id])
-        assert caught.value.details['missing_time_keys'] == [bad_id]
-        request = score(query, [good_id])
-        report = next(
-            t for t in request.sanitization_report.tables if t.table == 'Sales'
-        )
-        assert report.input_rows == len(sales)
-        assert report.output_rows == len(sales) - 1
-        assert report.null_time_rows == 1
-
-
 def test_many_missing_ids_keep_complete_details_and_a_bounded_message(tmp_path):
     with described(
         'frames',

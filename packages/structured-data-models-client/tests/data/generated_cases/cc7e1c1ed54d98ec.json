@@ -104,7 +104,7 @@
   ]
  ],
  "name": "d1_down_plain_int_entity-key_time-linked_star1-binary-int-numerical-nulls-0..30-where-linked-number-sqlite-s0",
- "query": "PREDICT SUM(facts.value WHERE d0.rank > 3, 0, 30, days) > 20 FOR EACH returns.returns_id",
+ "query": "PREDICT SUM(facts.value WHERE d0.rank > 3, 0, 30, days ON facts.date_id -> dates.date_id -> dates.date) > 20 FOR EACH returns.returns_id",
  "settings": {
   "depth": "1",
   "diamond": "False",
@@ -164,6 +164,7 @@
   "returns"
  ],
  "times": {
-  "facts": "date_id.date"
+  "dates": "date",
+  "facts": null
  }
 }

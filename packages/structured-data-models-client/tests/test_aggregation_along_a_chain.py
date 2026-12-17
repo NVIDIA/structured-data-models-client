@@ -22,7 +22,6 @@ import warnings
 
 import pandas as pd
 import pytest
-from generated_sources import own_clock
 
 from sdm_client import (
     KumoRelational,
@@ -188,9 +187,7 @@ def context_labels(
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         built = schema(links, written=written, **tables)
-        request = PredictiveQuery(
-            query, built, **own_clock(query, built)
-        ).materialize(
+        request = PredictiveQuery(query, built).materialize(
             indices=[0],
             model=KumoRelational(),
             anchor_time=_days(90),
@@ -324,7 +321,6 @@ def test_a_null_key_on_the_required_target_path_is_rejected():
         f'PREDICT SUM({TWO_PATH}details.amount, 0, 30, days) '
         'FOR EACH territories.tid',
         schema(TWO_HOPS, keep_unlinked=True),
-        window_on='details',
     )
     with pytest.raises(
         StructuredDataError, match='required links.*details.oid'
@@ -509,7 +505,6 @@ def test_labels_alone_are_read_along_a_chain():
             f'PREDICT SUM({TWO_PATH}details.amount, 0, 30, days) '
             'FOR EACH territories.tid',
             schema(TWO_HOPS),
-            window_on='details',
         )
         frame = query.labels(10, anchor_time=ANCHOR)
     assert len(frame), 'no example was labelled'
@@ -567,9 +562,7 @@ def duckdb_schema(links: list[Relationship], **tables: pd.DataFrame) -> Schema:
 def source_labels(query: str, described: Schema) -> pd.DataFrame:
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
-        request = PredictiveQuery(
-            query, described, **own_clock(query, described)
-        ).materialize(
+        request = PredictiveQuery(query, described).materialize(
             indices=[0],
             model=KumoRelational(),
             anchor_time=_days(90),

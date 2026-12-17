@@ -81,14 +81,13 @@ class PredictiveQuery:
     The query is resolved and validated when:meth:`materialize` builds a
     request.
 
+    A window counts by its table's time column. Where the table has
+    several, or none, the query names the date after the window:
+    ``COUNT(sales.*, 0, 30, days ON sales.shipped_at)``.
+
     Args:
         query: PQL query text.
         data: A schema or mapping of table names to DataFrames.
-        window_on: The table whose time a window in the target counts by,
-            such as ``window_on='orders'``. Left out, the aggregated table's
-            own time is the clock, and a middle table's time plays no part.
-            A table with no time takes the clock of the one table on its
-            route that has a time; where several do, name one here.
 
     Raises:
         StructuredDataError: If the query is empty or the data is invalid.
@@ -98,21 +97,12 @@ class PredictiveQuery:
         self,
         query: str,
         data: Schema | Mapping[str, pd.DataFrame],
-        *,
-        window_on: str | None = None,
     ) -> None:
         if not isinstance(query, str) or not query.strip():
             raise StructuredDataError(
                 'query must be a non-empty string', code='INVALID_REQUEST'
             )
         self.text = query
-        if window_on is not None and (
-            not isinstance(window_on, str) or not window_on.strip()
-        ):
-            raise StructuredDataError(
-                'window_on must be a table name or None', code='INVALID_REQUEST'
-            )
-        self.window_on = window_on
         self.schema = (
             data if isinstance(data, Schema) else Schema.from_data(dict(data))
         )
@@ -150,7 +140,6 @@ class PredictiveQuery:
             anchor_time,
             random_seed,
             max_iterations,
-            self.window_on,
         )
 
     def materialize(
@@ -674,11 +663,6 @@ class PredictiveQuery:
                 self.text,
                 schema,
                 chosen,
-                **(
-                    {}
-                    if self.window_on is None
-                    else {'window_on': self.window_on}
-                ),
                 **({'defer_refusal_warnings': True} if route_composite else {}),
             )
 
@@ -704,7 +688,6 @@ class PredictiveQuery:
             num_forecasts=None if resolved is None else resolved.num_forecasts,
             refusal=None,
             columns=None if resolved is None else resolved.columns,
-            window_on=self.window_on,
             composite_entity=resolved is not None and resolved.composite_entity,
         )
 
@@ -797,10 +780,7 @@ class PredictiveQuery:
         return table, name
 
     def __repr__(self) -> str:
-        clock = (
-            '' if self.window_on is None else f', window_on={self.window_on!r}'
-        )
-        return f'PredictiveQuery({self.text!r}, {self.schema!r}{clock})'
+        return f'PredictiveQuery({self.text!r}, {self.schema!r})'
 
 
 #: `PREDICT <table>.<column>` is the plain column target, which is the only

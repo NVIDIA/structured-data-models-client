@@ -107,7 +107,7 @@
   ]
  ],
  "name": "d1_up_composite_text_entity-composite_time-linked_star1_self-link_orphan-max-bool-categorical-whole-0..30-where-key-postgres-s0",
- "query": "PREDICT MAX(facts.value WHERE facts.fid > 20, 0, 30, days) FOR EACH p1.p1_id",
+ "query": "PREDICT MAX(facts.value WHERE facts.fid > 20, 0, 30, days ON facts.date_id -> dates.date_id -> dates.date) FOR EACH p1.p1_id",
  "settings": {
   "depth": "1",
   "diamond": "False",
@@ -167,6 +167,7 @@
   "p1"
  ],
  "times": {
-  "facts": "date_id.date"
+  "dates": "date",
+  "facts": null
  }
 }

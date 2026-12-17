@@ -35,7 +35,6 @@ import duckdb
 import pandas as pd
 import pyarrow as pa
 import pytest
-from generated_sources import own_clock
 from sql_source import Engine, SqlSource
 
 from sdm_client import (
@@ -315,9 +314,7 @@ def context_labels(query: str, schema: Schema) -> pd.DataFrame:
     """The context's labels, one row for each entity at each anchor."""
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
-        request = PredictiveQuery(
-            query, schema, **own_clock(query, schema)
-        ).materialize(
+        request = PredictiveQuery(query, schema).materialize(
             indices=[0],
             model=KumoRelational(),
             anchor_time=_days(90),
@@ -367,9 +364,7 @@ def refused(query: str, schema: Schema) -> str:
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         with pytest.raises(StructuredDataError) as refusal:
-            PredictiveQuery(query, schema, **own_clock(query, schema)).labels(
-                10, anchor_time=ANCHOR
-            )
+            PredictiveQuery(query, schema).labels(10, anchor_time=ANCHOR)
     return refusal.value.details['reason']
 
 

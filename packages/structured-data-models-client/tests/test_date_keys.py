@@ -37,10 +37,12 @@ ZONE = 'America/New_York'
 # 'date', a timestamp in whole seconds, one with microseconds, and one held
 # in a zone with a daylight-saving change.
 KINDS = ['date', 'second', 'micro', 'zoned']
-#: Each account's events, along the written route through its snapshots.
+#: Each account's events, along the written route through its snapshots,
+#: counted by their snapshot's date.
 EVENTS = (
     'PREDICT COUNT(balances.account_id -> balances.snapshot -> '
-    'events.snapshot -> events.*, 0, 30, days) FOR EACH accounts.account_id'
+    'events.snapshot -> events.*, 0, 30, days ON balances.snapshot) '
+    'FOR EACH accounts.account_id'
 )
 
 

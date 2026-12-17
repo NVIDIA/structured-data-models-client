@@ -237,12 +237,13 @@ def test_inferred_clock_does_not_hide_duplicate_lookup_keys(operation):
         Relationship('Orders', 'CustomerKey', 'Customers', 'CustomerKey'),
     ]
     schema = Schema.from_data(data, **options)
+    # Sales have no date of their own: each counts by its order's.
     query = PredictiveQuery(
         FILTER.replace(
             'SUM(Sales.Amount',
             'SUM(Orders.CustomerKey -> Orders.OrderKey -> Sales.OrderKey -> '
             'Sales.Amount',
-        ),
+        ).replace(', 0, 30, days)', ', 0, 30, days ON Orders.PurchasedAt)'),
         schema,
     )
     with pytest.raises(StructuredDataError, match='unique|more than one row'):

@@ -25,7 +25,6 @@ import warnings
 
 import pandas as pd
 import pytest
-from generated_sources import own_clock
 
 from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
 from sdm_client.errors import StructuredDataError
@@ -110,9 +109,7 @@ def materialize(query: str, described: Schema, indices: list[int]):
     """The request for `indices`, its context anchored at `ANCHOR`."""
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
-        return PredictiveQuery(
-            query, described, **own_clock(query, described)
-        ).materialize(
+        return PredictiveQuery(query, described).materialize(
             indices=indices,
             model=KumoRelational(),
             anchor_time=_days(90),

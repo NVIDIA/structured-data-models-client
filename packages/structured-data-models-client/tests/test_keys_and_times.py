@@ -551,32 +551,44 @@ ROWS = [
     time('t.date', lambda: DATE, U, NOT_A_NAME, REF_REFUSED),
     time('t.datetime', lambda: DATETIME, U, NOT_A_NAME, REF_REFUSED),
     time('t.timestamp', lambda: STAMP, U, NOT_A_NAME, REF_REFUSED),
-    time('t.tuple', lambda: ('ts',), U, NOT_A_NAME, REF_REFUSED),
-    time('t.frozenset', lambda: frozenset({'ts'}), U, NOT_A_NAME, REF_REFUSED),
-    time('t.generator', lambda: _names('ts'), U, NOT_A_NAME, REF_REFUSED),
-    time('t.bytes', lambda: b'ts', U, NOT_A_NAME, REF_REFUSED),
+    # A list of names, as a key's: the first the time column.
     time(
-        't.raising',
-        lambda: Raising(RuntimeError('boom')),
-        U,
-        NOT_A_NAME,
+        't.tuple',
+        lambda: ('ts',),
+        V(['ts']),
+        ('success', INFERRED),
         REF_REFUSED,
     ),
-    time('t.list', lambda: ['ts'], U, NOT_A_NAME, ('TypeError', None)),
+    time('t.frozenset', lambda: frozenset({'ts'}), U, NOT_A_NAME, REF_REFUSED),
+    time(
+        't.generator',
+        lambda: _names('ts'),
+        V(['ts']),
+        ('success', INFERRED),
+        REF_REFUSED,
+    ),
+    time('t.bytes', lambda: b'ts', U, NOT_A_NAME, REF_REFUSED),
+    time(
+        't.list',
+        lambda: ['ts'],
+        V(['ts']),
+        ('success', INFERRED),
+        ('TypeError', None),
+    ),
     time('t.set', lambda: {'ts'}, U, NOT_A_NAME, ('TypeError', None)),
     time('t.dict', lambda: {'ts': 1}, U, NOT_A_NAME, ('TypeError', None)),
     time(
         't.pd-index',
         lambda: pd.Index(['ts']),
-        U,
-        NOT_A_NAME,
+        V(['ts']),
+        ('success', INFERRED),
         ('TypeError', None),
     ),
     time(
         't.np-array',
         lambda: np.array(['ts']),
-        U,
-        NOT_A_NAME,
+        V(['ts']),
+        ('success', INFERRED),
         ('TypeError', None),
     ),
     # Both mappings: rows 23 and 24.
@@ -773,7 +785,9 @@ def propagation_problems(
     return problems
 
 
-def call_raising(error: BaseException, spy: Spy) -> dict[str, Any]:
+def call_raising(
+    error: BaseException, spy: Spy, field: str = 'primary_keys'
+) -> dict[str, Any]:
     spy.events.clear()
     value = Raising(error)
     raised: BaseException | None = None
@@ -781,13 +795,14 @@ def call_raising(error: BaseException, spy: Spy) -> dict[str, Any]:
         with warnings.catch_warnings():
             warnings.simplefilter('ignore')
             Schema.from_source(
-                DuckDBSource(_connection()), primary_keys={'orders': value}
+                DuckDBSource(_connection()), **{field: {'orders': value}}
             )
     except BaseException as caught:  # noqa: BLE001 - KeyboardInterrupt too
         raised = caught
     return {'raised': raised, 'read': value.read, 'starts': spy.starts}
 
 
+@pytest.mark.parametrize('field', ['primary_keys', 'time_columns'])
 @pytest.mark.parametrize(
     'error',
     [
@@ -797,6 +812,7 @@ def call_raising(error: BaseException, spy: Spy) -> dict[str, Any]:
 )
 def test_an_iterable_that_raises_propagates_unchanged(
     error: BaseException,
+    field: str,
     monkeypatch: pytest.MonkeyPatch,
     spy: Spy,
 ) -> None:
@@ -804,7 +820,7 @@ def test_an_iterable_that_raises_propagates_unchanged(
     # nothing; the caller's exception is the call's, as list(key) lets it
     # out on the reference. On the core route, no run is started.
     def check() -> None:
-        seen = call_raising(error, spy)
+        seen = call_raising(error, spy, field)
         problems = propagation_problems(error, seen, True)
         assert not problems, problems
 
@@ -1012,7 +1028,6 @@ SETTER = [
     pytest.param('primary_key', b'order_id', id='key-bytes'),
     pytest.param('primary_key', DATE, id='key-date'),
     pytest.param('primary_key', [NAN], id='key-member-nan'),
-    pytest.param('time_column', ['ts'], id='time-list'),
     pytest.param('time_column', {'ts'}, id='time-set'),
     pytest.param('time_column', np.int64(3), id='time-np-int'),
     pytest.param('time_column', STAMP, id='time-timestamp'),

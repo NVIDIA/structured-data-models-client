@@ -959,7 +959,6 @@ class CoreQuery:
     num_forecasts: int | None
     refusal: StructuredDataError | None
     columns: QueryColumns | None = None
-    window_on: str | None = None
     composite_entity: bool = False
 
     def to_string(self) -> str:
@@ -967,7 +966,7 @@ class CoreQuery:
         return self.text
 
     def question(self) -> Any:
-        r"""The query as materialize sends it: its text, with ``window_on``."""
+        r"""The query as materialize sends it: its text."""
         from sdm_client._rust import codec
 
-        return codec.question(self.text, self.window_on)
+        return codec.question(self.text)

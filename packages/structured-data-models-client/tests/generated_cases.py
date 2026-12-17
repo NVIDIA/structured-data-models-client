@@ -94,8 +94,9 @@ class Topology:
       the table before it on the route), or `composite` (one column of a
       key of two).
     - `time`: the aggregated table's time column: a `timestamp`, a `date`,
-      a `yyyymmdd` integer, `text`, or `linked` (read through a link to a
-      table of dates, `facts.date_id.date`).
+      a `yyyymmdd` integer, `text`, or `linked` (none: `facts` points at a
+      table of dates, and a window over `facts` names that date with `ON
+      facts.date_id -> dates.date_id -> dates.date`).
     - `orphan`: a table nothing links.
     """
 
@@ -192,8 +193,9 @@ class Question:
       by links up alone), `parent-static` (a column of `countries`, the
       entity's parent), `rank` (`LIST_DISTINCT` of a link, `RANK TOP 2`,
       with candidates), `rank-linked` (the same of a column of `d0`, a
-      table with no time, ranked over the rows of `facts`), or `past` (a
-      window ending at the prediction time).
+      table with no time, ranked over the rows of `facts`: its window
+      names the facts' date with `ON`), or `past` (a window ending at the
+      prediction time).
     - `dtype`: the data type of the column read, `value`: `int`,
       `float`, `decimal`, `bool`, `text`, `timestamp`.
     - `stype`: its semantic type, as declared on the schema.
@@ -322,10 +324,13 @@ class Question:
         promo: str = '1',
         path: tuple[str, ...] = (),
         read: tuple[str, ...] = (),
+        dated: str | None = None,
     ) -> str:
         """The query; `path` the route written from the entity to `facts`
         in each aggregation of it, `read` the path written before a column
-        of another table it reads; each empty where none is written."""
+        of another table it reads; each empty where none is written.
+        `dated` the date a window over `facts` counts by, as `ON` names it,
+        where `facts` has none of its own."""
         if self.target == 'static':
             target = f'{entity_table}.value'
         elif self.target == 'linked-static':
@@ -346,7 +351,13 @@ class Question:
             condition = self.condition(promo, read)
             inner = ' -> '.join((*items, column))
             inner += f' WHERE {condition}' if condition else ''
-            target = f'{aggregation}({inner}, {self.start}, {self.end}, days)'
+            # `d0` has no date: its window counts the facts reaching it.
+            on = (
+                (dated or 'facts.at') if self.target == 'rank-linked' else dated
+            )
+            window = f'{self.start}, {self.end}, days'
+            window += f' ON {on}' if on else ''
+            target = f'{aggregation}({inner}, {window})'
             if self.target == 'binary':
                 target += f' > {self.threshold}'
             if self.target in ('rank', 'rank-linked'):
@@ -354,7 +365,8 @@ class Question:
         text = f'PREDICT {target} FOR EACH {entity}'
         if self.filter == 'entity':
             counted = ' -> '.join((*path, 'facts.*'))
-            text += f' WHERE COUNT({counted}, -INF, 0, days) > 0'
+            window = '-INF, 0, days' + (f' ON {dated}' if dated else '')
+            text += f' WHERE COUNT({counted}, {window}) > 0'
         if self.filter == 'entity-linked':
             text += " WHERE facts.status = 'paid'"
         return text
@@ -565,8 +577,9 @@ class Grown:
     tables: dict[str, pd.DataFrame]
     keys: dict[str, Any]
     links: list[Relationship]
-    #: The time column of each table that has one, as `Schema` takes it.
-    times: dict[str, str]
+    #: The time column of each table that has one, as `Schema` takes it;
+    #: None for `facts` where it has none (the `linked` time).
+    times: dict[str, str | None]
     #: Semantic types declared on the schema, by `(table, column)`.
     stypes: dict[tuple[str, str], str]
     entity: str
@@ -587,6 +600,9 @@ class Grown:
     #: `(start, end)` from the table it is read on: where no one link of
     #: that table reaches the column's table. None where none is written.
     read: tuple[tuple[str, str], ...] | None = None
+    #: The date a window over `facts` counts by, as `ON` names it, where
+    #: `facts` has no time column of its own. None where it has one.
+    dated: str | None = None
 
 
 def written(route: tuple[tuple[str, str], ...]) -> tuple[str, ...]:
@@ -795,7 +811,8 @@ def grow(topology: Topology, question: Question, seed: int) -> Grown:
             'value': values(rng, question.dtype, FACTS, question.nulls),
         }
     )
-    times = {'facts': 'at'}
+    times: dict[str, str | None] = {'facts': 'at'}
+    dated = None
     if t.time == 'linked':
         days = sorted({s.normalize() for s in stamps})
         tables['dates'] = pd.DataFrame(
@@ -810,7 +827,10 @@ def grow(topology: Topology, question: Question, seed: int) -> Grown:
             [number[s.normalize()] for s in stamps], dtype='Int64'
         )
         links.append(Relationship('facts', 'date_id', 'dates', 'date_id'))
-        times['facts'] = 'date_id.date'
+        # `facts` has no date of its own: a window over it names the date of
+        # its `dates` row, which `ON` requires to be that table's time.
+        times = {'facts': None, 'dates': 'date'}
+        dated = 'facts.date_id -> dates.date_id -> dates.date'
     else:
         facts['at'] = _times(t.time, stamps)
     tables['facts'] = facts
@@ -1020,6 +1040,7 @@ def grow(topology: Topology, question: Question, seed: int) -> Grown:
         route,
         waits,
         read,
+        dated,
     )
 
 
@@ -1048,7 +1069,12 @@ class Case:
             else (grown.read[0][0], *written(grown.read))
         )
         return self.question.query(
-            grown.entity, grown.entity_table, self.promo, path, read
+            grown.entity,
+            grown.entity_table,
+            self.promo,
+            path,
+            read,
+            grown.dated,
         )
 
     @property

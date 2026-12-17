@@ -289,6 +289,13 @@ def _schema(
                     definition['time_column'], definition['time_column']
                 ),
             ),
+            (
+                '_later_time_columns',
+                tuple(
+                    native_names.get(name, name)
+                    for name in definition.get('later_time_columns', ())
+                ),
+            ),
             ('end_time_column', definition.get('end_time_column')),
             (
                 'duplicate_keys',

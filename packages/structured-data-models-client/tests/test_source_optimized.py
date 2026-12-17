@@ -384,9 +384,10 @@ def test_derived_clocks_apply_exact_windows(enabled, linked):
     source.tables['events'] = events.drop(['day']).append_column(
         'date_id', pa.array(ids)
     )
-    times = {'events': 'date_id'}
+    times: dict[str, str | None] = {'events': 'date_id'}
     keys = {'users': 'uid', 'events': 'eid'}
     links = [Relationship('events', 'uid', 'users', 'uid')]
+    query = 'PREDICT SUM(events.amount, 0, 30, days) FOR EACH users.uid'
     if linked:
         source.tables['dates'] = pa.table(
             {
@@ -396,14 +397,15 @@ def test_derived_clocks_apply_exact_windows(enabled, linked):
         )
         keys['dates'] = 'date_id'
         links.append(Relationship('events', 'date_id', 'dates', 'date_id'))
-        times = {'events': 'date_id.day', 'dates': None}
+        times = {'events': None, 'dates': 'day'}
+        query = query.replace(
+            'days)', 'days ON events.date_id -> dates.date_id -> dates.day)'
+        )
     schema = Schema.from_source(
         source, primary_keys=keys, time_columns=times, relationships=links
     )
     source.requests.clear()
-    labels = PredictiveQuery(
-        'PREDICT SUM(events.amount, 0, 30, days) FOR EACH users.uid', schema
-    ).labels(20, anchor_time=ANCHOR)
+    labels = PredictiveQuery(query, schema).labels(20, anchor_time=ANCHOR)
     assert labels.set_index('ENTITY').TARGET.to_dict() == {
         i: 6 for i in range(6)
     }

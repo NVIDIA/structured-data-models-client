@@ -41,9 +41,12 @@ search:
   link of an in-window fact must exist, including intermediate bridge
   entries. Missing links refuse instead of silently dropping facts; an
   optional final child and existing single-hop behavior are preserved.
-- **Window** `(anchor + start, anchor + end]` on the aggregated table's
-  time; a null time, or for an aggregation of a column a null value, is
-  skipped.
+- **Window** `(anchor + start, anchor + end]` on the date the window
+  counts by: the aggregated table's own time; where it has none, the date
+  `ON` names, read along its path (a null or dangling link reads none); a
+  ranked column of a table with no time counts the facts that reach it,
+  by their date. A null date, or for an aggregation of a column a null
+  value, is skipped.
 - **Targets.** `SUM`, `AVG`, `MIN` and `MAX` read a numerical column;
   `COUNT` any rows; `COUNT_DISTINCT`, `FIRST` and `LAST` (owner-approved,
   1 Dec) any column a model can predict; a comparison is a binary class;
@@ -686,18 +689,22 @@ def task_of(question: Any) -> str:
 
 
 def times(case: Any) -> pd.Series:
-    """The aggregated table's time per row, as a timestamp, read the way
-    its kind is written; a time read through a link, through it."""
+    """The date each fact is counted by, as a timestamp: where `facts` has
+    no time of its own, the date `ON` names, read along its path; else its
+    own time, read the way its kind is written."""
     grown = case.grown
     facts = grown.tables['facts']
+    if grown.dated is not None:
+        *path, date = grown.dated.split(' -> ')
+        hops = list(zip(path[::2], path[1::2], strict=True))
+        pairs = walk(grown.tables, walked(hops, links_of(grown)), 'facts')
+        table, column = date.split('.')
+        out = pd.Series(pd.NaT, index=facts.index, dtype='datetime64[ns]')
+        out.loc[pairs['row'].to_numpy()] = pd.to_datetime(
+            grown.tables[table][column].loc[pairs['at']]
+        ).to_numpy()
+        return out
     kind_ = grown.topology.time
-    if kind_ == 'linked':
-        dates = grown.tables['dates'].set_index('date_id')['date']
-        return (
-            facts['date_id']
-            .map(lambda k: dates.get(k) if pd.notna(k) else pd.NaT)
-            .astype('datetime64[ns]')
-        )
     column = facts['at']
     if kind_ == 'yyyymmdd':
         return pd.to_datetime(column.astype('string'), format='%Y%m%d')

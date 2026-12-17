@@ -39,7 +39,6 @@ def validate(
     text: str,
     schema: dict[str, Any],
     profile: str,
-    window_on: str | None = None,
     *,
     defer_refusal_warnings: bool = False,
 ) -> tuple[bool, list[str], list[dict[str, Any]], QueryFacts | None, str]:
@@ -60,7 +59,7 @@ def validate(
         'profile': _profile(profile),
     }
     attachments = {
-        1: codec.attachment(codec.question(text, window_on)),
+        1: codec.attachment(codec.question(text)),
         2: codec.attachment(schema),
     }
     kept: list[dict[str, Any]] = []

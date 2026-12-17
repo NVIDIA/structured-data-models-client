@@ -24,7 +24,6 @@ import warnings
 
 import pandas as pd
 import pytest
-from generated_sources import own_clock
 
 from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
 from sdm_client.errors import StructuredDataError
@@ -92,7 +91,7 @@ def build(tables, links) -> Schema:
 
 def materialize(query: str, tables, links):
     built = build(tables, links)
-    return PredictiveQuery(query, built, **own_clock(query, built)).materialize(
+    return PredictiveQuery(query, built).materialize(
         indices=[1, 2], model=KumoRelational()
     )
 
@@ -365,7 +364,7 @@ def test_a_grandparent_is_refused_and_grandchildren_are_aggregated():
         'FOR EACH A.a_id',
     ]:
         assert (
-            PredictiveQuery(text, schema, **own_clock(text, schema))
+            PredictiveQuery(text, schema)
             .materialize(indices=[1, 2], model=KumoRelational())
             .predict_rows
             == 2

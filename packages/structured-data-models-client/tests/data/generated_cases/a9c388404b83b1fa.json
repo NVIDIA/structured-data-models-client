@@ -101,7 +101,7 @@
   ]
  ],
  "name": "d1_up_plain_int_entity-key_time-linked-count-float-ID-nulls-0..30-where-key-frames-s0",
- "query": "PREDICT COUNT(facts.* WHERE facts.fid > 20, 0, 30, days) FOR EACH p1.p1_id",
+ "query": "PREDICT COUNT(facts.* WHERE facts.fid > 20, 0, 30, days ON facts.date_id -> dates.date_id -> dates.date) FOR EACH p1.p1_id",
  "settings": {
   "depth": "1",
   "diamond": "False",
@@ -151,6 +151,7 @@
   "p1"
  ],
  "times": {
-  "facts": "date_id.date"
+  "dates": "date",
+  "facts": null
  }
 }

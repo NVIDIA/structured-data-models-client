@@ -6203,23 +6203,27 @@
           "PredictiveQuery"
         ],
         "java": [
-          "PredictiveQuery.windowOn"
+          "PredictiveQuery"
         ]
       },
       "tests": {
         "python": [
-          "packages/structured-data-models-client/tests/test_window_on.py::test_window_on_picks_the_order_date",
+          "packages/structured-data-models-client/tests/test_window_on.py::test_timed_products_are_not_counted_by_their_order_date",
           "packages/structured-data-models-client/tests/test_window_on.py::test_timed_products_are_counted_by_their_own_time",
+          "packages/structured-data-models-client/tests/test_window_on.py::test_window_on_is_no_longer_an_argument",
+          "packages/structured-data-models-client/tests/test_several_time_columns.py",
           "packages/structured-data-models-client/tests/test_ambiguous_links.py::test_a_written_link_predicts_for_the_table_it_points_at"
         ],
         "java": [
-          "java/src/test/java/com/nvidia/sdm/WindowOnTest.java#twoClocksAreRefusedUntilWindowOnPicksOne"
+          "java/src/test/java/com/nvidia/sdm/WindowOnTest.java#timedProductsAreCountedByTheirOwnTime",
+          "java/src/test/java/com/nvidia/sdm/WindowOnTest.java#timedProductsAreNotCountedByTheirOrderDate",
+          "java/src/test/java/com/nvidia/sdm/WindowOnTest.java#onPicksTheProductCreationDate"
         ]
       },
       "gate": "local",
       "ownership": {
         "paths": [
-          "rust/crates/sdm-plan/src/clock.rs",
+          "rust/crates/sdm-pql/src/validator/time_range.rs",
           "rust/crates/sdm-core/src/materialize/clock.rs"
         ],
         "operations": [
@@ -6252,7 +6256,7 @@
           "PredictiveQuery"
         ],
         "java": [
-          "PredictiveQuery.via"
+          "PredictiveQuery"
         ]
       },
       "tests": {
@@ -6262,9 +6266,9 @@
           "packages/structured-data-models-client/tests/test_path_choice.py"
         ],
         "java": [
-          "java/src/test/java/com/nvidia/sdm/PathChoiceTest.java#via_picks_the_other_path",
+          "java/src/test/java/com/nvidia/sdm/PathChoiceTest.java#a_written_link_picks_the_other_path",
           "java/src/test/java/com/nvidia/sdm/PathChoiceTest.java#parallel_links_require_a_choice",
-          "java/src/test/java/com/nvidia/sdm/PathChoiceTest.java#via_picks_the_bill_to_path"
+          "java/src/test/java/com/nvidia/sdm/PathChoiceTest.java#a_written_link_picks_the_bill_to_path"
         ]
       },
       "gate": "local",
@@ -6346,7 +6350,7 @@
       }
     }
   ],
-  "public_api_snapshot_sha256": "7bf6169b02ee9066e2237bfcbd6a318f8b696a1578b1b986bb89d3833d326e35",
+  "public_api_snapshot_sha256": "d093b76ae7743687eabc974316cfcd8fd9c9708a609c2f6b0efbdb0bd62d75d7",
   "api_inventory": {
     "python": {
       "sdm_api.Endpoint": {
@@ -7178,8 +7182,8 @@
         "capability": "window-clock",
         "assertions": [
           {
-            "test": "packages/structured-data-models-client/tests/test_window_on.py::test_window_on_picks_the_order_date",
-            "behavior": "window_on names the table whose time the target window counts by, and labels match a pandas computation on every source."
+            "test": "packages/structured-data-models-client/tests/test_several_time_columns.py::test_on_picks_between_two_dates_of_one_table",
+            "behavior": "ON after a window names the date it counts by: each of a table's two dates gives its own labels, as hand counts say, on frames and DuckDB."
           },
           {
             "test": "packages/structured-data-models-client/tests/test_ambiguous_links.py::test_a_written_link_predicts_for_the_table_it_points_at",
@@ -7824,6 +7828,15 @@
           }
         ]
       },
+      "sdm_client.SourceTable.later_time_columns": {
+        "capability": "window-clock",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_several_time_columns.py::test_a_list_of_time_columns_round_trips_with_its_later_columns",
+            "behavior": "A list in time_columns gives a table its later time columns, which hold through description, an edit, pickling and copying, and are sent back to the core."
+          }
+        ]
+      },
       "sdm_client.SourceTable.metadata_report": {
         "capability": "metadata-explanation-reports",
         "assertions": [
@@ -7872,6 +7885,15 @@
           {
             "test": "packages/structured-data-models-client/tests/test_end_time.py::test_explicit_expired_ids_remain_and_future_values_are_hidden",
             "behavior": "The explicit end-time role survives table/report access and persistence while expired examples are excluded."
+          }
+        ]
+      },
+      "sdm_client.Table.later_time_columns": {
+        "capability": "window-clock",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_several_time_columns.py::test_a_list_of_time_columns_round_trips_with_its_later_columns",
+            "behavior": "A list in time_columns gives a table its later time columns, which hold through description, an edit, pickling and copying, and are sent back to the core."
           }
         ]
       },
@@ -11232,24 +11254,6 @@
       "com.nvidia.sdm.PredictiveQuery": {
         "capability": "direct-dtypes-options"
       },
-      "com.nvidia.sdm.PredictiveQuery#public com.nvidia.sdm.PredictiveQuery via(java.util.List<java.lang.String>);": {
-        "capability": "path-choice",
-        "assertions": [
-          {
-            "test": "java/src/test/java/com/nvidia/sdm/PathChoiceTest.java#via_picks_the_other_path",
-            "behavior": "via names the link columns the query paths must use."
-          }
-        ]
-      },
-      "com.nvidia.sdm.PredictiveQuery#public com.nvidia.sdm.PredictiveQuery windowOn(java.lang.String);": {
-        "capability": "window-clock",
-        "assertions": [
-          {
-            "test": "java/src/test/java/com/nvidia/sdm/WindowOnTest.java#twoClocksAreRefusedUntilWindowOnPicksOne",
-            "behavior": "windowOn names the table whose time the target window counts by, giving the labels Python gives."
-          }
-        ]
-      },
       "com.nvidia.sdm.PredictiveQuery#public com.nvidia.sdm.Request materialize(com.nvidia.sdm.RelationalMaterializer, com.nvidia.sdm.MaterializeOptions);": {
         "capability": "direct-dtypes-options"
       },
@@ -11267,24 +11271,6 @@
       },
       "com.nvidia.sdm.PredictiveQuery#public java.lang.String toString();": {
         "capability": "direct-dtypes-options"
-      },
-      "com.nvidia.sdm.PredictiveQuery#public java.lang.String windowOn();": {
-        "capability": "window-clock",
-        "assertions": [
-          {
-            "test": "java/src/test/java/com/nvidia/sdm/WindowOnTest.java#twoClocksAreRefusedUntilWindowOnPicksOne",
-            "behavior": "windowOn names the table whose time the target window counts by, giving the labels Python gives."
-          }
-        ]
-      },
-      "com.nvidia.sdm.PredictiveQuery#public java.util.List<java.lang.String> via();": {
-        "capability": "path-choice",
-        "assertions": [
-          {
-            "test": "java/src/test/java/com/nvidia/sdm/PathChoiceTest.java#via_picks_the_other_path",
-            "behavior": "via names the link columns the query paths must use."
-          }
-        ]
       },
       "com.nvidia.sdm.PredictiveQuery#public org.apache.arrow.vector.table.Table labels(com.nvidia.sdm.Schema, com.nvidia.sdm.LabelsOptions);": {
         "capability": "labels-only"
@@ -13555,17 +13541,17 @@
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "public_api_snapshot_sha256",
-      "reason": "PredictiveQuery no longer takes via: a query writes the path an aggregation follows in its own text, its columns joined by ->."
+      "reason": "PredictiveQuery no longer takes via or window_on: a query writes the path an aggregation follows in its own text, its columns joined by ->, and names the date a window counts by with ON after the window. time_columns takes a list for a table, and its tables gain later_time_columns."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_inventory",
-      "reason": "Removes PredictiveQuery(via=). Migration: write the path in the aggregation, such as COUNT(orders.ship_date_id -> orders.*, 0, 30, days). The PredictiveQuery assertion states the written path, in a test renamed for it. Schema.with_unique_relationship loses its assertions: a link to a column that is not a key is refused until its replacement, a link to a column declared unique, lands."
+      "reason": "Removes PredictiveQuery(via=) and PredictiveQuery(window_on=). Migration: write the path in the aggregation, such as COUNT(orders.ship_date_id -> orders.*, 0, 30, days), and the date after its window, such as COUNT(sales.*, 0, 30, days ON sales.shipped_at). The PredictiveQuery assertion states ON, in a test of a table's two dates. Schema.from_data and Schema.from_source take a list of time columns for a table; Table.later_time_columns and SourceTable.later_time_columns name its later ones. Schema.with_unique_relationship loses its assertions: a link to a column that is not a key is refused until its replacement, a link to a column declared unique, lands. Java: PredictiveQuery.via(List), via(), windowOn(String) and windowOn() are removed; the path and ON are written in the query text, and Request.readFrom refuses a snapshot that saved query_via or query_window_on."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_contracts/path-choice",
-      "reason": "The Python side moves from via to a path written in the query, and the engine files that check a written path join the owners; a test it lists is renamed for the written path. The planner files that chose a route, choose.rs and ambiguity.rs, are deleted and leave the owners. The Java side keeps via until the Java client follows."
+      "reason": "The Python side moves from via to a path written in the query, and the engine files that check a written path join the owners; a test it lists is renamed for the written path. The planner files that chose a route, choose.rs and ambiguity.rs, are deleted and leave the owners. On the Java side, PredictiveQuery.via is removed and the group names PredictiveQuery; PathChoiceTest writes the path, via_picks_the_bill_to_path and via_picks_the_other_path becoming a_written_link_picks_the_bill_to_path and a_written_link_picks_the_other_path."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
@@ -13580,7 +13566,7 @@
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_contracts/window-clock",
-      "reason": "Two tests it lists are renamed. test_naming_a_link_predicts_for_the_table_it_points_at is now test_a_written_link_predicts_for_the_table_it_points_at, for the path the query writes. test_two_clocks_on_the_path_are_refused_naming_both is now test_timed_products_are_counted_by_their_own_time: a middle table's time plays no part, so products are counted by their own time and the query is answered."
+      "reason": "ON in the query names the date a window counts by, in place of window_on, and a table may declare several time columns. The group lists the ON and later-time-column tests; test_window_on_picks_the_order_date becomes test_timed_products_are_not_counted_by_their_order_date, since counting timed products by their order's date is refused now. The planner's clock, rust/crates/sdm-plan/src/clock.rs, is deleted and leaves the owners; the query's date check, sdm-pql's time_range.rs, joins them. test_a_written_link_predicts_for_the_table_it_points_at and test_timed_products_are_counted_by_their_own_time stay, renamed earlier for the written path and the middle-table rule. On the Java side, PredictiveQuery.windowOn is removed and the group names PredictiveQuery; twoClocksAreRefusedUntilWindowOnPicksOne becomes timedProductsAreCountedByTheirOwnTime, timedProductsAreNotCountedByTheirOrderDate and onPicksTheProductCreationDate."
     }
   ],
   "capabilities": [

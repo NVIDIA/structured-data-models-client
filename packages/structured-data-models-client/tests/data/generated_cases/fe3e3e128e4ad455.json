@@ -94,7 +94,7 @@
   ]
  ],
  "name": "d1_up_composite_text_entity-composite_time-linked_star1-snow_self-link_orphan-count_distinct-bool-numerical-whole-0..30-where-linked-text-sqlite-s0",
- "query": "PREDICT COUNT_DISTINCT(facts.value WHERE d0.city = 'Paris', 0, 30, days) FOR EACH p1.p1_id",
+ "query": "PREDICT COUNT_DISTINCT(facts.value WHERE d0.city = 'Paris', 0, 30, days ON facts.date_id -> dates.date_id -> dates.date) FOR EACH p1.p1_id",
  "settings": {
   "depth": "1",
   "diamond": "False",
@@ -159,6 +159,7 @@
   "p1"
  ],
  "times": {
-  "facts": "date_id.date"
+  "dates": "date",
+  "facts": null
  }
 }

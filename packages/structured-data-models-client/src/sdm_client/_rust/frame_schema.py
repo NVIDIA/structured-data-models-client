@@ -201,7 +201,7 @@ def assemble(
                     name: encoded for name, (encoded, _) in keys.items()
                 },
                 'time_columns': {
-                    name: codec.given_name_or_none(value)
+                    name: codec.given_time_columns(value)
                     for name, value in (time_columns or {}).items()
                 },
                 'relationships': links,

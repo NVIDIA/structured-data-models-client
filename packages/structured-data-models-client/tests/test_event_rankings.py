@@ -80,7 +80,10 @@ def test_ranking_questions_use_the_matching_purchase(
     Assumptions:
     - A category is reached from a customer through Sales, written as the
       path; a channel is a column of Sales itself.
+    - Products have no date: along the path, the window counts by the
+      purchase's (`ON Sales.PurchasedAt`).
     """
+    dated = ' ON Sales.PurchasedAt' if path else ''
     data = shop()
     sales = data['Sales'].merge(data['Products'], on='ProductKey', how='left')
     in_window = sales[
@@ -91,8 +94,8 @@ def test_ranking_questions_use_the_matching_purchase(
         in_window = in_window[in_window.Channel == 'web']
     with described(source, data, tmp_path) as schema:
         query = PredictiveQuery(
-            f'PREDICT LIST_DISTINCT({path}{column}{condition}, 0, 30, days) '
-            'RANK TOP 3 FOR EACH Customers.CustomerKey',
+            f'PREDICT LIST_DISTINCT({path}{column}{condition}, 0, 30, '
+            f'days{dated}) RANK TOP 3 FOR EACH Customers.CustomerKey',
             schema,
         )
         request = query.materialize(
@@ -181,10 +184,14 @@ def test_ranking_distinguishes_two_purchase_paths():
 
     Assumptions:
     - Every return names product 303, outside the ranked category.
+    - Products have no date: each window counts by its event's date.
     """
     data, definition = competing_events()
     schema = Schema.from_data(data, **definition)
-    text = 'PREDICT LIST_DISTINCT(Products.CategoryKey, 0, 30, days) RANK TOP 2 FOR EACH Customers.CustomerKey'
+    text = (
+        'PREDICT LIST_DISTINCT(Products.CategoryKey, 0, 30, days '
+        'ON Sales.PurchasedAt) RANK TOP 2 FOR EACH Customers.CustomerKey'
+    )
     options = dict(
         indices=[1, 2],
         candidates=['01'],
@@ -199,7 +206,7 @@ def test_ranking_distinguishes_two_purchase_paths():
             'Products.CategoryKey',
             f'{table}.CustomerKey -> {table}.ProductKey -> '
             'Products.ProductKey -> Products.CategoryKey',
-        )
+        ).replace('ON Sales.', f'ON {table}.')
         (part,) = PredictiveQuery(written, schema).materialize(**options).parts
         assert frame(
             part.payloads[0]['context']['instance_table']
@@ -215,6 +222,7 @@ def test_filtered_ranking_uses_both_links_of_the_selected_event(
 
     Assumptions:
     - Returns also join customers to products; the path writes Sales.
+    - Products have no date: the window counts by the purchase's.
     """
     from test_linked_dates import described as event_schema
 
@@ -222,7 +230,8 @@ def test_filtered_ranking_uses_both_links_of_the_selected_event(
     query = (
         'PREDICT LIST_DISTINCT(Sales.CustomerKey -> Sales.ProductKey -> '
         'Products.ProductKey -> Products.CategoryKey WHERE Sales.Channel="web", '
-        '0, 30, days) RANK TOP 1 FOR EACH Customers.CustomerKey'
+        '0, 30, days ON Sales.PurchasedAt) RANK TOP 1 FOR EACH '
+        'Customers.CustomerKey'
     )
     sales = data['Sales'].merge(data['Products'], on='ProductKey')
     positive = set(
@@ -263,10 +272,9 @@ def test_ranking_items_reads_their_orders_clock():
         PredictiveQuery(
             'PREDICT LIST_DISTINCT(orders.customer_id -> orders.order_id -> '
             'order_items.order_id -> order_items.product_id -> '
-            'products.product_id -> products.category, 0, 30, days) '
-            'RANK TOP 1 FOR EACH customers.customer_id',
+            'products.product_id -> products.category, 0, 30, days '
+            'ON orders.order_date) RANK TOP 1 FOR EACH customers.customer_id',
             schema,
-            window_on='orders',
         )
         .materialize(indices=[1], candidates=['c1'])
         .parts

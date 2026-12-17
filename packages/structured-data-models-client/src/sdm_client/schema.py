@@ -352,6 +352,13 @@ class _TableShape:
     end_time_column: str | None
     duplicate_keys: int | None
 
+    @property
+    def later_time_columns(self) -> tuple[str, ...]:
+        r"""The table's other time columns, after:attr:`time_column`, as
+        ``time_columns=`` named them when the schema was built. Each is
+        blanked on a row while it is after the example's anchor."""
+        return getattr(self, '_later_time_columns', ())
+
     def metadata_report(self) -> TableMetadata:
         """Snapshot existing metadata without reading table rows."""
         key = self.primary_key
@@ -423,6 +430,7 @@ class _TableShape:
             and _as_key_tuple(self.primary_key)
             == _as_key_tuple(other.primary_key)
             and self.time_column == other.time_column
+            and self.later_time_columns == other.later_time_columns
             and getattr(self, 'end_time_column', None)
             == getattr(other, 'end_time_column', None)
             and getattr(self, '_calculated_columns', ())
@@ -1107,7 +1115,7 @@ class Schema:
         tables: Mapping[str, pd.DataFrame],
         *,
         primary_keys: Mapping[str, str | Sequence[str]] | None = None,
-        time_columns: Mapping[str, str | None] | None = None,
+        time_columns: Mapping[str, str | Sequence[str] | None] | None = None,
         timestamp_formats: Mapping[str, Mapping[str, str]] | None = None,
         relationships: Sequence[Relationship] | None = None,
     ) -> Schema:
@@ -1122,7 +1130,9 @@ class Schema:
                 pushed anyone with one onto the assignment route, which until
                 recently validated nothing.
             time_columns: Overrides for the inferred time column of a table.
-                ``None`` says the table has none.
+                ``None`` says the table has none. A list names several: the
+                first says when a row is known, and each later one is
+                blanked on a row while it is after the example's anchor.
             timestamp_formats: Per-table column formats, such as ``%d/%m/%Y``,
                 or explicit Unix epoch units ``s``, ``ms``, ``us``, and ``ns``.
             relationships: Overrides for the inferred relationships. Pass an
@@ -1180,7 +1190,7 @@ class Schema:
         tables: Mapping[str, str] | None = None,
         *,
         primary_keys: Mapping[str, str | Sequence[str]] | None = None,
-        time_columns: Mapping[str, str | None] | None = None,
+        time_columns: Mapping[str, str | Sequence[str] | None] | None = None,
         timestamp_formats: Mapping[str, Mapping[str, str]] | None = None,
         relationships: Sequence[Relationship] | None = None,
         check_keys: bool = True,
@@ -1246,7 +1256,9 @@ class Schema:
                 table of the semantic model.
             primary_keys: Overrides for a table's key.
             time_columns: Overrides for a table's time column. ``None``
-                says the table has none.
+                says the table has none. A list names several: the first
+                says when a row is known, and each later one is blanked on
+                a row while it is after the example's anchor.
             timestamp_formats: Calendar patterns or Unix epoch units for time
                 columns, keyed by table name and then column name.
             relationships: Replaces the relationships, a semantic model's
@@ -1641,7 +1653,12 @@ def _copy_table(table: _T) -> _T:
     """
     copied = type(table).__new__(type(table))
     object.__setattr__(copied, 'name', table.name)
-    for held in ('data', 'source_name', '_calculated_columns'):
+    for held in (
+        'data',
+        'source_name',
+        '_calculated_columns',
+        '_later_time_columns',
+    ):
         if hasattr(table, held):
             object.__setattr__(copied, held, getattr(table, held))
     object.__setattr__(

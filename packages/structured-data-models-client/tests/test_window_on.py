@@ -2,13 +2,14 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""One clock per window (`docs/development/designs/window-clock.md`).
+"""The date a window counts by.
 
-A window counts the aggregated table's rows by that table's own time (its
-time column, or one set in `time_columns`); a middle table's time plays
-no part. A table with no time takes the clock of the one table on its
-route that has one; where several do, `window_on` picks one. The entity's
-own table never counts.
+A window counts the aggregated table's rows by that table's own time
+column; a middle table's time plays no part. `ON` after the window names
+the date: one of the table's own, or, for a table with none, the date of
+the one row each of its rows links to, or of a table on its route. Rows
+with a date of their own never count by another table's, and the
+entity's own table never counts.
 
 Every label is checked against pandas, on every source.
 """
@@ -168,7 +169,6 @@ def labels(
     *,
     data: dict[str, pd.DataFrame] | None = None,
     times: dict[str, str] | None = None,
-    window_on: str | None = None,
 ) -> pd.DataFrame:
     """`query`'s labels over the shop on `source`."""
     data = world() if data is None else data
@@ -196,8 +196,7 @@ def labels(
             and 'products' not in given['time_columns']
         ):
             schema['products'].time_column = 'created_at'
-        kwargs = {} if window_on is None else {'window_on': window_on}
-        return PredictiveQuery(query, schema, **kwargs).labels(60)
+        return PredictiveQuery(query, schema).labels(60)
 
 
 class _partner:
@@ -302,12 +301,20 @@ BRIDGE = (
 ORDERS = 'PREDICT COUNT(orders.*, 0, 30, days) FOR EACH customers.customer_id'
 
 
+def on(query: str, date: str) -> str:
+    """`query` with its window counting by `date`."""
+    return query.replace(', 0, 30, days)', f', 0, 30, days ON {date})')
+
+
 @pytest.mark.parametrize('source', SOURCES)
 def test_products_bought_are_timed_by_their_order(
     source: str, tmp_path: Path
 ) -> None:
     data = world()
-    check(labels(PRODUCTS, source, tmp_path, data=data), products_bought(data))
+    check(
+        labels(on(PRODUCTS, 'orders.order_date'), source, tmp_path, data=data),
+        products_bought(data),
+    )
 
 
 @pytest.mark.parametrize('source', SOURCES)
@@ -323,7 +330,12 @@ def test_categories_bought_are_timed_by_their_order(
         ]
         return mine.category.nunique()
 
-    check(labels(CATEGORIES, source, tmp_path, data=data), expected)
+    check(
+        labels(
+            on(CATEGORIES, 'orders.order_date'), source, tmp_path, data=data
+        ),
+        expected,
+    )
 
 
 @pytest.mark.parametrize('source', SOURCES)
@@ -339,7 +351,10 @@ def test_items_are_timed_by_their_order(source: str, tmp_path: Path) -> None:
             ).sum()
         )
 
-    check(labels(ITEMS, source, tmp_path, data=data), expected)
+    check(
+        labels(on(ITEMS, 'orders.order_date'), source, tmp_path, data=data),
+        expected,
+    )
 
 
 @pytest.mark.parametrize('source', SOURCES)
@@ -348,11 +363,13 @@ def test_a_time_set_through_a_link_is_the_same_clock(
 ) -> None:
     data = world()
     got = labels(
-        ITEMS,
+        on(
+            ITEMS,
+            'order_items.order_id -> orders.order_id -> orders.order_date',
+        ),
         source,
         tmp_path,
         data=data,
-        times={'order_items': 'order_id.order_date'},
     )
     rows = events(data)
 
@@ -382,15 +399,18 @@ def test_an_untimed_bridge_is_timed_by_its_order(
             ).sum()
         )
 
-    check(labels(BRIDGE, source, tmp_path, data=data), expected)
+    check(
+        labels(on(BRIDGE, 'orders.order_date'), source, tmp_path, data=data),
+        expected,
+    )
 
 
 @pytest.mark.parametrize('source', LOCAL)
 def test_timed_products_are_counted_by_their_own_time(
     source: str, tmp_path: Path
 ) -> None:
-    """With no `window_on`, products count by their creation date, as
-    `window_on='products'` counts them.
+    """With no `ON`, products count by their creation date, as
+    `ON products.created_at` counts them.
 
     Assumptions:
     - A middle table's time plays no part: the orders' dates, on the route
@@ -401,26 +421,37 @@ def test_timed_products_are_counted_by_their_own_time(
 
 
 @pytest.mark.parametrize('source', LOCAL)
-def test_window_on_picks_the_order_date(source: str, tmp_path: Path) -> None:
+def test_timed_products_are_not_counted_by_their_order_date(
+    source: str, tmp_path: Path
+) -> None:
+    """Products with a date of their own are not counted by their order's
+    date: `ON orders.order_date` is refused.
+
+    Assumptions:
+    - `products` and `orders` each have a time column.
+    """
     data = world(products_timed=True)
-    got = labels(PRODUCTS, source, tmp_path, data=data, window_on='orders')
-    check(got, products_bought(data))
+    with pytest.raises(StructuredDataError) as error:
+        labels(on(PRODUCTS, 'orders.order_date'), source, tmp_path, data=data)
+    assert error.value.details['reason'] == (
+        'PQL_TIME_WINDOW_ON_NOT_A_CANDIDATE'
+    )
 
 
 def test_the_clock_rules_on_postgres(tmp_path: Path) -> None:
     for check_one, folder in (
         (test_timed_products_are_counted_by_their_own_time, 'own'),
-        (test_window_on_picks_the_order_date, 'picked'),
+        (test_timed_products_are_not_counted_by_their_order_date, 'refused'),
     ):
         (tmp_path / folder).mkdir()
         check_one('postgres', tmp_path / folder)
 
 
 @pytest.mark.parametrize('source', SOURCES)
-def test_window_on_picks_the_product_creation_date(
+def test_on_picks_the_product_creation_date(
     source: str, tmp_path: Path
 ) -> None:
-    """`window_on='products'` counts the products created in the window.
+    """`ON products.created_at` counts the products created in the window.
 
     Assumptions:
     - A middle table's time plays no part: at the November 24 window,
@@ -435,7 +466,9 @@ def test_window_on_picks_the_product_creation_date(
     assert witness.order_date.gt(pd.Timestamp('2024-12-24')).all()
 
     check(
-        labels(PRODUCTS, source, tmp_path, data=data, window_on='products'),
+        labels(
+            on(PRODUCTS, 'products.created_at'), source, tmp_path, data=data
+        ),
         products_created(data),
     )
 
@@ -444,7 +477,7 @@ def test_window_on_picks_the_product_creation_date(
 def test_reviews_are_counted_by_their_own_date(
     source: str, tmp_path: Path
 ) -> None:
-    """With no `window_on`, reviews count by their own date.
+    """With no `ON`, reviews count by their own date.
 
     Assumptions:
     - A middle table's time plays no part: the orders' dates, on the route
@@ -455,31 +488,49 @@ def test_reviews_are_counted_by_their_own_date(
 
 
 @pytest.mark.parametrize('source', SOURCES)
-def test_window_on_picks_the_review_date(source: str, tmp_path: Path) -> None:
+def test_on_picks_the_review_date(source: str, tmp_path: Path) -> None:
+    """`ON reviews.review_date` counts the reviews written in the window.
+
+    Assumptions:
+    - `reviews.review_date` is the one date of `reviews`.
+    """
     data = world()
     check(
-        labels(REVIEWS, source, tmp_path, data=data, window_on='reviews'),
+        labels(on(REVIEWS, 'reviews.review_date'), source, tmp_path, data=data),
         reviews_written(data),
     )
 
 
-def test_window_on_another_time_for_rows_with_their_own_is_refused(
+def test_on_another_date_for_rows_with_their_own_is_refused(
     tmp_path: Path,
 ) -> None:
-    # Reviews have their own time; counting them by their order's date
-    # would also move them in the context, so it is refused for now.
+    """Reviews are not counted by their order's date; the refusal names
+    their own.
+
+    Assumptions:
+    - `reviews` has a date of its own, `orders` another.
+    """
     with pytest.raises(StructuredDataError) as error:
-        labels(REVIEWS, 'frames', tmp_path, window_on='orders')
-    assert "window_on='reviews'" in str(error.value)
+        labels(on(REVIEWS, 'orders.order_date'), 'frames', tmp_path)
+    assert error.value.details['reason'] == (
+        'PQL_TIME_WINDOW_ON_NOT_A_CANDIDATE'
+    )
+    assert 'reviews.review_date' in str(error.value)
 
 
 @pytest.mark.parametrize('source', ['frames', 'duckdb'])
-def test_window_on_the_only_clock_changes_nothing(
-    source: str, tmp_path: Path
-) -> None:
+def test_on_the_only_date_changes_nothing(source: str, tmp_path: Path) -> None:
+    """Naming a table's one date with `ON` gives the labels leaving it
+    out gives.
+
+    Assumptions:
+    - `orders.order_date` is the one date of `orders`.
+    """
     data = world()
-    plain = labels(ITEMS, source, tmp_path, data=data)
-    picked = labels(ITEMS, source, tmp_path, data=data, window_on='orders')
+    plain = labels(ORDERS, source, tmp_path, data=data)
+    picked = labels(
+        on(ORDERS, 'orders.order_date'), source, tmp_path, data=data
+    )
     pd.testing.assert_frame_equal(plain, picked)
 
 
@@ -499,13 +550,25 @@ def test_a_target_timed_alone_is_unchanged(source: str, tmp_path: Path) -> None:
     check(labels(ORDERS, source, tmp_path, data=data), expected)
 
 
-@pytest.mark.parametrize('window_on', ['promotions', 'customers', 'nowhere'])
-def test_window_on_off_the_path_or_the_entity_is_refused(
-    window_on: str, tmp_path: Path
+@pytest.mark.parametrize(
+    'date,reason',
+    [
+        ('reviews.review_date', 'PQL_TIME_WINDOW_ON_NOT_A_CANDIDATE'),
+        ('nowhere.at', 'PQL_SCHEMA_UNKNOWN_TABLE'),
+    ],
+)
+def test_on_a_date_off_the_route_is_refused(
+    date: str, reason: str, tmp_path: Path
 ) -> None:
+    """An item is not counted by a review's date, which no link of it
+    reaches, nor by a table the schema does not hold.
+
+    Assumptions:
+    - `order_items` has no date; `reviews` is off its route.
+    """
     with pytest.raises(StructuredDataError) as error:
-        labels(ITEMS, 'frames', tmp_path, window_on=window_on)
-    assert 'orders' in str(error.value)
+        labels(on(ITEMS, date), 'frames', tmp_path)
+    assert error.value.details['reason'] == reason
 
 
 def test_no_clock_on_the_path_is_refused(tmp_path: Path) -> None:
@@ -513,19 +576,23 @@ def test_no_clock_on_the_path_is_refused(tmp_path: Path) -> None:
     query = 'PREDICT COUNT(order_promotions.*, 0, 30, days) FOR EACH promotions.promotion_id'
     with pytest.raises(StructuredDataError) as error:
         labels(query, 'frames', tmp_path, data=data)
-    assert 'time_columns' in str(error.value)
+    assert error.value.details['reason'] == 'PQL_TIME_TABLE_HAS_NO_TIME_COLUMN'
+    # The refusal offers the date of the one order each link names.
+    assert 'ON orders.order_date' in str(error.value)
 
 
-def test_window_on_is_kept_and_checked() -> None:
-    data = world()
+def test_window_on_is_no_longer_an_argument() -> None:
+    """A query that still passes `window_on` fails at the signature:
+    `ON` in the query names the date now.
+
+    Assumptions:
+    - The shop's schema, built from frames.
+    """
     schema = Schema.from_data(
-        data,
+        world(),
         primary_keys=KEYS,
         time_columns={'orders': 'order_date', 'reviews': 'review_date'},
         relationships=LINKS,
     )
-    query = PredictiveQuery(REVIEWS, schema, window_on='orders')
-    assert query.window_on == 'orders'
-    assert "window_on='orders'" in repr(query)
-    with pytest.raises(StructuredDataError):
-        PredictiveQuery(REVIEWS, schema, window_on='')
+    with pytest.raises(TypeError, match='window_on'):
+        PredictiveQuery(REVIEWS, schema, window_on='orders')  # type: ignore[call-arg]

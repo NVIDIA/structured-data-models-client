@@ -583,7 +583,6 @@ def test_separate_shipping_schema_preserves_order_dates_and_pending_orders(
             'Shipments.SaleKey -> Shipments.*, 0, 30, days) '
             'FOR EACH Customers.CustomerKey',
             schema,
-            window_on='Shipments',
         ).materialize(
             indices=[1],
             context_indices=[2],

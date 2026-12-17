@@ -2,8 +2,9 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""How a table whose time the client derives is read: through a link
-(`'date_id.date'`), from `YYYYMMDD` numbers (`'date_id'`), or from its key.
+"""How a time the client derives is read: through a link (`ON
+orders.date_id -> dates.date_id -> dates.date`), from `YYYYMMDD` numbers
+(`'date_id'`), or from a table's key.
 
 No source holds such a time, so the client computes it on the rows a source
 returns. Each read still goes to the source with its key filter, and a
@@ -95,7 +96,15 @@ def labelled(
     return got, request
 
 
-def labels(source: Any, time: str, query: str = COUNT) -> set[Any]:
+#: Each order's date, read through its link to `dates`.
+LINKED = 'orders.date_id -> dates.date_id -> dates.date'
+
+
+def labels(source: Any, time: str | None, query: str = COUNT) -> set[Any]:
+    """`query`'s examples with orders timed by `time`; with no time, the
+    window counts by the linked date."""
+    if time is None:
+        query = query.replace(', 0, 30, days)', f', 0, 30, days ON {LINKED})')
     return labelled(source, {'orders': time}, query, [1, 2])[0]
 
 
@@ -107,9 +116,11 @@ OPTIONAL = {
 
 
 @pytest.mark.parametrize('optional', list(OPTIONAL))
-@pytest.mark.parametrize('time', ['date_id', 'date_id.date'])
+@pytest.mark.parametrize(
+    'time', ['date_id', None], ids=['date_id', 'date_id.date']
+)
 def test_a_derived_time_s_rows_are_read_by_key(
-    optional: str, time: str
+    optional: str, time: str | None
 ) -> None:
     own = Recording(shop(), OPTIONAL[optional])
     got = Recording(shop(), OPTIONAL[optional])
@@ -178,8 +189,10 @@ def test_a_number_naming_no_date_is_said_on_every_source() -> None:
         assert '20240230' in str(unread[0].message)
 
 
-@pytest.mark.parametrize('time', ['date_id', 'date_id.date'])
-def test_duckdb_computes_a_derived_time_itself(time: str) -> None:
+@pytest.mark.parametrize(
+    'time', ['date_id', None], ids=['date_id', 'date_id.date']
+)
+def test_duckdb_computes_a_derived_time_itself(time: str | None) -> None:
     connection = shop()
     own = labels(DuckDBSource(shop()), 'at')
     connection.execute("CALL enable_logging('QueryLog')")
@@ -215,9 +228,11 @@ def test_duckdb_computes_a_derived_time_itself(time: str) -> None:
     ), whole
 
 
-@pytest.mark.parametrize('time', ['date_id', 'date_id.date'])
+@pytest.mark.parametrize(
+    'time', ['date_id', None], ids=['date_id', 'date_id.date']
+)
 def test_postgres_computes_a_derived_time_itself(
-    time: str, tmp_path: Path
+    time: str | None, tmp_path: Path
 ) -> None:
     # Postgres types a window's bounds by the table's own columns; a
     # derived time is none of them, and its bounds are read as timestamps.

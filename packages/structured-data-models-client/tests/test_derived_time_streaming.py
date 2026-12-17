@@ -127,84 +127,11 @@ def test_numeric_clock_reductions_and_neighbors_release_raw_pages(
     assert rows['instance_id'].nunique() == 1
 
 
-@pytest.mark.parametrize('extra', [False, True])
-def test_linked_clock_fetches_only_demanded_parent_values(extra: bool) -> None:
-    tables = clock_tables()
-    tables['events'] = pa.table(
-        {'eid': [0, 1], 'uid': [0, 1], 'date_id': [0, 1], 'value': [12, 34]}
-    )
-    tables['dates'] = pa.table(
-        {
-            'date_id': range(20_000),
-            'day': pa.array(
-                [pd.Timestamp('2024-01-01'), pd.Timestamp('2024-02-01')]
-                + [pd.Timestamp('2025-01-01')] * 19_998,
-                pa.timestamp('us'),
-            ),
-        }
-    )
-    source = PagedClockSource(tables, extra=extra)
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore')
-        schema = Schema.from_source(
-            source,
-            primary_keys={'users': 'uid', 'events': 'eid', 'dates': 'date_id'},
-            time_columns={'events': 'date_id.day', 'dates': None},
-            relationships=[
-                Relationship('events', 'uid', 'users', 'uid'),
-                Relationship('events', 'date_id', 'dates', 'date_id'),
-            ],
-            check_keys=False,
-        )
-        source.max_bytes = 48_000
-        source.reads.clear()
-        request = PredictiveQuery(
-            'PREDICT users.target FOR EACH users.uid', schema
-        ).materialize(
-            indices=[0, 1],
-            anchor_time=pd.Timestamp('2024-01-15'),
-            num_context_samples=4,
-            num_hops=1,
-            num_neighbors=[2],
-            random_seed=7,
-        )
-    predict = request.payloads[0]['predict']['related_tables']['events']
-    rows = pd.DataFrame(predict['rows'], columns=predict['columns'])
-    assert rows['value'].tolist() == [12]
-    parent_reads = [
-        r
-        for r in source.reads
-        if isinstance(r, p.Scan)
-        and r.table.table == 'dates'
-        and 'day' in r.columns
-    ]
-    assert parent_reads
-    assert all(
-        any(isinstance(f, p.KeyIn) for f in r.filters) for r in parent_reads
-    )
-
-
-@pytest.mark.parametrize('linked', [False, True])
-def test_sql_derived_clocks_keep_the_same_historical_rows(linked: bool) -> None:
+def test_sql_derived_clocks_keep_the_same_historical_rows() -> None:
     tables = clock_tables()
     relationships = [Relationship('events', 'uid', 'users', 'uid')]
     primary_keys = {'users': 'uid', 'events': 'eid'}
     times: dict[str, str | None] = {'events': 'date_id'}
-    if linked:
-        tables['dates'] = pa.table(
-            {
-                'date_id': [20240101, 20240201],
-                'day': pa.array(
-                    [pd.Timestamp('2024-01-01'), pd.Timestamp('2024-02-01')],
-                    pa.timestamp('us'),
-                ),
-            }
-        )
-        relationships.append(
-            Relationship('events', 'date_id', 'dates', 'date_id')
-        )
-        primary_keys['dates'] = 'date_id'
-        times = {'events': 'date_id.day', 'dates': None}
     with duckdb.connect() as connection:
         for name, table in tables.items():
             connection.register('input_rows', table)

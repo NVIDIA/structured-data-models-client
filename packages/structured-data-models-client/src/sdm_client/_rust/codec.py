@@ -349,13 +349,10 @@ def encode(message: dict[str, Any]) -> bytes:
     return data
 
 
-def question(text: str, window_on: str | None = None) -> Any:
-    r"""A query as the shared contract reads it: its text alone where it
-    names no clock, else its text and the table whose time its target's
-    windows count by (``docs/development/designs/window-clock.md``)."""
-    if window_on is None:
-        return text
-    return {'text': text, 'window_on': window_on}
+def question(text: str) -> Any:
+    r"""A query as the shared contract reads it: its text; ``ON`` in the
+    text names the date a window counts by."""
+    return text
 
 
 def attachment(
@@ -467,6 +464,22 @@ def given_name_or_none(value: Any) -> Any:
     if value is None:
         return given(None)
     return given_text(value)
+
+
+def given_time_columns(value: Any) -> Any:
+    r"""A table's time columns as the contract writes them: a name, a list
+    of names (the first says when a row is known), or ``None``; any other
+    value:func:`spelled`. A list is read once."""
+    if value is None or isinstance(value, str):
+        return given_name_or_none(value)
+    if isinstance(value, (bytes, Mapping, AbstractSet)) or not isinstance(
+        value, Iterable
+    ):
+        return spelled(value)
+    names = tuple(value)
+    if not all(isinstance(name, str) for name in names):
+        return spelled(value)
+    return given([str.__str__(name) for name in names])
 
 
 def given_key(value: Any) -> tuple[Any, Any]:
