@@ -141,6 +141,141 @@ def test_product_ids_pick_time_then_id_and_skip_missing_labels(
     assert_past_only(request)
 
 
+#: Sales after the anchor, `(customer, value, day)`. Customer 0 has two
+#: values at day 1 and two at day 30, and one larger than all of them
+#: between; customer 1 has no value, customer 2 buys after the window and
+#: customer 3 has one value.
+NUMBER_TIES = [
+    (0, 10.0, 1),
+    (0, 9.5, 1),
+    (0, 100.0, 10),
+    (0, -1.0, 30),
+    (0, 2.0, 30),
+    (1, None, 1),
+    (1, None, 30),
+    (2, 5.0, 60),
+    (3, None, 1),
+    (3, 7.0, 10),
+    (3, None, 30),
+]
+#: The same shape in text. Character order puts every capital letter
+#: before every small one, so it differs from alphabetical order here.
+CATEGORY_TIES = [
+    (0, 'banana', 1),
+    (0, 'Cherry', 1),
+    (0, 'zzz', 10),
+    (0, 'apple', 30),
+    (0, 'Banana', 30),
+    (1, None, 1),
+    (1, None, 30),
+    (2, 'web', 60),
+    (3, None, 1),
+    (3, 'web', 10),
+    (3, None, 30),
+]
+
+
+def with_ties(
+    column: str, rows: list[tuple[Any, Any, int]], order: str
+) -> dict[str, pd.DataFrame]:
+    """The shop's first four customers with their past sales, and `rows`
+    as sales of `column` after the anchor, given in `order`: as written,
+    reversed, or shuffled."""
+    tables = purchases()
+    tables.pop('CustomerDetails')
+    tables['Customers'] = tables['Customers'].head(4)
+    sales = tables['Sales']
+    past = sales[
+        (sales.CustomerKey < 4) & (sales.PurchasedAt < CUSTOMER_ANCHOR)
+    ].copy()
+    future = pd.DataFrame(rows, columns=['CustomerKey', column, 'day'])
+    if order == 'reversed':
+        future = future.iloc[::-1]
+    elif order == 'shuffled':
+        future = future.sample(frac=1, random_state=7)
+    future['PurchasedAt'] = CUSTOMER_ANCHOR + pd.to_timedelta(
+        future.pop('day'), unit='D'
+    )
+    future['ProductKey'] = 101
+    if column != 'Amount':
+        future['Amount'] = 1.0
+        past[column] = 'web'
+    future['SaleKey'] = range(10000, 10000 + len(future))
+    tables['Sales'] = pd.concat([past, future], ignore_index=True).astype(
+        {'CustomerKey': 'Int64', 'ProductKey': 'Int64'}
+    )
+    return tables
+
+
+def tied_labels(
+    aggregation: str,
+    column: str,
+    rows: list[tuple[Any, Any, int]],
+    order: str,
+    source: str,
+    scratch: Path,
+) -> dict[Any, Any]:
+    """Each customer's `aggregation` of `column` over the 30 days after the
+    anchor, on `source`."""
+    with described(source, with_ties(column, rows, order), scratch) as schema:
+        labels = PredictiveQuery(
+            f'PREDICT {aggregation}(Sales.{column}, 0, 30, days) '
+            'FOR EACH Customers.CustomerKey',
+            schema,
+        ).labels(100, anchor_time=CUSTOMER_ANCHOR)
+    return dict(zip(labels.ENTITY, labels.TARGET, strict=True))
+
+
+@pytest.mark.parametrize('source', CUSTOMER_SOURCES)
+@pytest.mark.parametrize('order', ['given', 'reversed', 'shuffled'])
+@pytest.mark.parametrize(
+    'aggregation, expected',
+    [('FIRST', {0: 9.5, 3: 7.0}), ('LAST', {0: 2.0, 3: 7.0})],
+)
+def test_number_ties_pick_the_least_first_and_the_greatest_last(
+    aggregation, expected, order, source, tmp_path
+):
+    """Of numbers at the same time, `FIRST` takes the least and `LAST` the
+    greatest, by value, whatever order the rows come in.
+
+    Assumptions:
+    - Customer 0 has 10.0 and 9.5 at day 1, 100.0 at day 10, and -1.0
+      and 2.0 at day 30; customer 3 has 7.0 at day 10.
+    - A customer with no value in the window has no label.
+    """
+    assert (
+        tied_labels(aggregation, 'Amount', NUMBER_TIES, order, source, tmp_path)
+        == expected
+    )
+
+
+@pytest.mark.parametrize('source', CUSTOMER_SOURCES)
+@pytest.mark.parametrize('order', ['given', 'reversed', 'shuffled'])
+@pytest.mark.parametrize(
+    'aggregation, expected',
+    [('FIRST', {0: 'Cherry', 3: 'web'}), ('LAST', {0: 'apple', 3: 'web'})],
+)
+def test_category_ties_pick_by_character_order(
+    aggregation, expected, order, source, tmp_path
+):
+    """Of categories at the same time, `FIRST` takes the least and `LAST`
+    the greatest in character order (by code point, so `'Cherry'` comes
+    before `'banana'` and `'Banana'` before `'apple'`), whatever order the
+    rows come in.
+
+    Assumptions:
+    - Customer 0 has 'banana' and 'Cherry' at day 1, 'zzz' at day 10, and
+      'apple' and 'Banana' at day 30; customer 3 has 'web' at day 10.
+    - The column is read as a category.
+    """
+    assert (
+        tied_labels(
+            aggregation, 'Channel', CATEGORY_TIES, order, source, tmp_path
+        )
+        == expected
+    )
+
+
 def world() -> World:
     """Four customers with orders every 9 days around the anchor; text with
     mixed case, so byte order ('B' < 'a') and a collation differ."""

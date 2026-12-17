@@ -119,10 +119,16 @@ class PredictiveQuery:
         """Compute historical ground truth without calling a model.
 
         Returns ENTITY, ANCHOR_TIMESTAMP and TARGET columns, with at most
-        ``size`` rows. Rust evaluates the query using at most
-        ``size * max_iterations`` candidate examples. Link targets contain
-        lists of identifiers. Forecasts select one entity and return one
-        scalar target per successive anchor, capped by ``size``.
+        ``size`` rows, drawn from at most ``size * max_iterations``
+        candidate examples. Each label covers the query's window after its
+        anchor. An entity with no label there is absent, as for an average
+        over a window that holds no row. Link targets contain lists of
+        identifiers. Forecasts select one entity and return one scalar
+        target per successive anchor, capped by ``size``.
+
+        For past totals, call it once per past period, with
+        ``anchor_time`` at the period's start and ``size`` at least the
+        number of entities.
 
         ``anchor_time='entity'`` uses each entity's timestamp for static
         targets. A missing anchor uses historical bounds and the full
