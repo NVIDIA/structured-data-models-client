@@ -587,13 +587,13 @@ class Grown:
     indices: list[Any]
     candidates: list[Any] | None
     #: The route an aggregation follows, as hops `(start, end)` of
-    #: `table.column` from the entity's key to `facts`: written in the
+    #: `table.column`, or `table.(a, b)` for a link of several columns,
+    #: from the entity's key to `facts`: written in the
     #: query, or where `waits`, the one the query cannot write yet. None
     #: where one foreign key needs no path or no path can be written.
     route: tuple[tuple[str, str], ...] | None = None
     #: `not-a-key` (a link to a column that is not a key, which the schema
-    #: refuses) or `several-columns` (a link of several columns in a route
-    #: of two or more), where the route needs what the query cannot write.
+    #: refuses), where the route needs what the query cannot write.
     waits: str | None = None
     #: The path written before a column of another table the question
     #: reads (the static target, or the aggregation's filter), as hops
@@ -634,7 +634,11 @@ def _hops(t: Topology, path: list[str]) -> list[tuple[str, str]] | None:
         (f'{upper}.{upper}_id', f'{lower}.{upper}_id')
         for upper, lower in zip(path[:0:-1], path[-2::-1], strict=True)
     ]
-    column = 'city' if t.first == 'value' else f'{first}_id'
+    column = {
+        'value': 'city',
+        # The link of two columns is one hop, written as a tuple.
+        'composite': f'({first}_id, part)',
+    }.get(t.first, f'{first}_id')
     chain.append((f'{first}.{column}', f'facts.{column}'))
     if t.reach == 'up':
         return chain
@@ -652,19 +656,17 @@ def _hops(t: Topology, path: list[str]) -> list[tuple[str, str]] | None:
     return None
 
 
-def _waits(t: Topology, hops: list[tuple[str, str]]) -> str | None:
+def _waits(t: Topology) -> str | None:
     """What the route waits for where it crosses `facts`'s first link:
     `facts.city`, and `listings.p1_id` beside a key of two columns (where
     `p1` is the top), point at a column that is not a key, which the schema
-    refuses; `facts`'s link of two columns is crossed with another."""
+    refuses."""
     if t.reach not in ('up', 'two-turn'):
         return None
     if t.first == 'value' or (
         t.first == 'composite' and t.reach == 'two-turn' and t.depth == 1
     ):
         return 'not-a-key'
-    if t.first == 'composite' and len(hops) > 1:
-        return 'several-columns'
     return None
 
 
@@ -996,7 +998,7 @@ def grow(topology: Topology, question: Question, seed: int) -> Grown:
         indices = entity_frame[f'{entity_table}_id'].dropna().unique().tolist()
     route, waits = None, None
     if hops is not None and (question.windowed or question.filter == 'entity'):
-        waits = _waits(t, hops)
+        waits = _waits(t)
         key = keys[entity_table]
         key_columns = set(key if isinstance(key, tuple) else [key])
         into = [

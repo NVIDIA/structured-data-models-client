@@ -116,15 +116,15 @@ def test_labels_and_scored_ids_identify_the_whole_budget(
 
 
 @pytest.mark.parametrize(
-    'name',
-    [
-        '(Month, StoreKey)',
-        '(StoreKey)',
-        '(StoreKey, StoreKey)',
-        '(StoreKey, Bad)',
-    ],
+    'name', ['(StoreKey)', '(StoreKey, StoreKey)', '(StoreKey, Bad)']
 )
-def test_only_the_declared_order_is_a_tuple_entity(name):
+def test_a_tuple_entity_that_is_not_the_key_is_refused(name):
+    """A tuple of one column, a column named twice, or a column outside the
+    key names no budget, and is refused.
+
+    Assumptions:
+    - Budget is keyed by `('StoreKey', 'Month')`.
+    """
     schema = Schema.from_data(
         {'Budget': budgets()}, primary_keys={'Budget': ('StoreKey', 'Month')}
     )
@@ -132,6 +132,25 @@ def test_only_the_declared_order_is_a_tuple_entity(name):
         PredictiveQuery(
             f'PREDICT Budget.Target FOR EACH Budget.{name}', schema
         ).labels(1)
+
+
+def test_a_tuple_entity_in_another_order_answers_in_the_declared_order():
+    """`Budget.(Month, StoreKey)` names the key too: each budget's label is
+    its target, and each ID lists the store, then the month.
+
+    Assumptions:
+    - Budget is keyed by `('StoreKey', 'Month')`; budget `(Si, j)` holds
+      target `3i + j`.
+    """
+    schema = Schema.from_data(
+        {'Budget': budgets()}, primary_keys={'Budget': ('StoreKey', 'Month')}
+    )
+    got = PredictiveQuery(
+        'PREDICT Budget.Target FOR EACH Budget.(Month, StoreKey)', schema
+    ).labels(100)
+    assert dict(zip(got.ENTITY, got.TARGET, strict=True)) == {
+        (f'S{i}', j): float(i * 3 + j) for i in range(20) for j in range(3)
+    }
 
 
 @pytest.mark.parametrize('source', ['frames', 'partial', 'duckdb'])
@@ -201,24 +220,73 @@ def test_composite_sales_join_needs_both_parts_and_the_right_window(
         }
 
 
-@pytest.mark.parametrize('source', ['frames', 'partial'])
-def test_explicit_tuple_refuses_even_a_rare_duplicate(source):
+def rare_repeat(target: float) -> pd.DataFrame:
+    """600 budgets, store `Si` holding target `i` each month, then budget
+    `('S0', 0)` again with `target`."""
     budget = pd.DataFrame(
         [(f'S{i}', m, float(i)) for i in range(300) for m in range(2)],
         columns=['StoreKey', 'Month', 'Target'],
     )
-    data = pd.concat([budget, budget.iloc[:1]], ignore_index=True)
-    given = {'primary_keys': {'Budget': ('StoreKey', 'Month')}}
-    if source == 'partial':
-        schema = Schema.from_source(
-            PartialPartnerSource({'Budget': arrow(data)}),
-            check_keys=False,
-            **given,
+    again = budget.iloc[:1].assign(Target=target)
+    return pd.concat([budget, again], ignore_index=True)
+
+
+#: Each budget's target, by hand: store `Si` holds `i` each month.
+RARE_LABELS = {(f'S{i}', m): float(i) for i in range(300) for m in range(2)}
+
+
+def test_a_repeated_tuple_key_in_frames_keeps_its_first_row_and_says_so():
+    """Frames keep the first row of a repeated key and report the row
+    dropped; that budget is scored like any other.
+
+    Assumptions:
+    - `('S0', 0)` is held twice: first with target 0, last with 99.
+    """
+    schema = Schema.from_data(
+        {'Budget': rare_repeat(99.0)},
+        primary_keys={'Budget': ('StoreKey', 'Month')},
+    )
+    query = PredictiveQuery(QUERY, schema)
+    with pytest.warns(UserWarning) as caught:
+        got = query.labels(1000)
+    assert dict(zip(got.ENTITY, got.TARGET, strict=True)) == RARE_LABELS
+    said = [str(w.message) for w in caught]
+    assert any(
+        'Budget: 1 of 601 rows dropped (1 with a repeated primary key)' in s
+        for s in said
+    ), said
+    request = query.materialize(
+        indices=[('S0', 0)], model=KumoRelational(), num_context_samples=8
+    )
+    assert len(request.payloads[0]['predict']['instance_table']['rows']) == 1
+
+
+def test_a_repeated_tuple_key_in_a_source_is_one_example_and_never_scored():
+    """A source's repeated key is left in place: it is one context example,
+    and scoring it is refused, since which row is meant would be a guess.
+    Other budgets are scored.
+
+    Assumptions:
+    - `('S0', 0)` is held twice, with the same target; the source does
+      not enforce the key and keys are not checked.
+    """
+    schema = Schema.from_source(
+        PartialPartnerSource({'Budget': arrow(rare_repeat(0.0))}),
+        check_keys=False,
+        primary_keys={'Budget': ('StoreKey', 'Month')},
+    )
+    query = PredictiveQuery(QUERY, schema)
+    got = query.labels(1000)
+    assert dict(zip(got.ENTITY, got.TARGET, strict=True)) == RARE_LABELS
+    with pytest.raises(StructuredDataError) as refused:
+        query.materialize(
+            indices=[('S0', 0)], model=KumoRelational(), num_context_samples=8
         )
-    else:
-        schema = Schema.from_data({'Budget': data}, **given)
-    with pytest.raises(StructuredDataError, match='duplicate|repeats|unique'):
-        PredictiveQuery(QUERY, schema).labels(2)
+    assert refused.value.details['reason'] == 'held_by_several_rows'
+    request = query.materialize(
+        indices=[('S1', 1)], model=KumoRelational(), num_context_samples=8
+    )
+    assert len(request.payloads[0]['predict']['instance_table']['rows']) == 1
 
 
 @pytest.mark.parametrize('source', ['frames', 'partial'])
@@ -278,16 +346,27 @@ def test_missing_tuple_parts_are_excluded_and_timed_ids_keep_nanos(
             num_context_samples=12,
         )
     if source == 'partial':
+        # A key the source holds twice is scored for no budget; the others
+        # still are.
         db.tables['Budget'] = arrow(
             pd.concat([data, data.iloc[[1]]], ignore_index=True)
         )
-        with pytest.raises(StructuredDataError, match='duplicate'):
+        twice = tuple(data.iloc[1][['StoreKey', 'Month']])
+        with pytest.raises(StructuredDataError) as refused:
             q.materialize(
-                indices=select,
+                indices=[twice],
                 model=KumoRelational(),
                 anchor_time=anchor,
                 num_context_samples=12,
             )
+        assert refused.value.details['reason'] == 'held_by_several_rows'
+        again = q.materialize(
+            indices=select,
+            model=KumoRelational(),
+            anchor_time=anchor,
+            num_context_samples=12,
+        )
+        assert len(again.payloads[0]['predict']['instance_table']['rows']) == 2
 
 
 @pytest.mark.parametrize(

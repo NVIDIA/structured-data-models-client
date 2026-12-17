@@ -662,13 +662,16 @@ def skip_where_the_catalog_enforces(route: tuple[str, str], rule: str) -> None:
 
 # --- each label is the plain join ----------------------------------------------
 
-PER_GROUP = 'PREDICT {}(children.{}, 0, 30, days) FOR EACH groups.gid'
-COUNTS = PER_GROUP.format('COUNT', '*')
-#: `COUNTS` along the route written, where the parents' key is one column.
-ONE_PART_COUNTS = (
-    'PREDICT COUNT(parents.gid -> parents.a -> children.a -> children.*, '
-    '0, 30, days) FOR EACH groups.gid'
+#: The tables a path passes from `groups` down to `children`.
+DOWN = ('groups', 'parents', 'children')
+#: An aggregation of `children` for each group along `{path}`, written by
+#: `World.path`.
+PER_GROUP = (
+    'PREDICT {}({{path}} -> children.{}, 0, 30, days) FOR EACH groups.gid'
 )
+COUNTS_ALONG = PER_GROUP.format('COUNT', '*')
+#: The count with no path written.
+COUNTS = 'PREDICT COUNT(children.*, 0, 30, days) FOR EACH groups.gid'
 ROWS = 'SELECT p.{entity} AS entity, c.t AS t, {value} AS value FROM {{join}}'
 COUNTED = ROWS.format(entity='gid', value='1.0')
 SUMMED = ROWS.format(entity='gid', value='c.v')
@@ -686,16 +689,18 @@ SALES = (
 class Case:
     """`query` on `world()`, whose labels aggregate `rows`: SQL over the
     rows held naming each row's entity, time and value, where `{join}`
-    joins each child to the parent its every part names."""
+    joins each child to the parent its every part names. `{path}` in
+    `query` is the path down `path`'s tables."""
 
     world: Callable[[], World]
-    query: str = COUNTS
+    query: str = COUNTS_ALONG
     rows: str = COUNTED
     aggregation: str = 'COUNT'
     routes: Sequence[tuple[str, str]] = tuple(ROUTES)
     given: Callable[[World], dict[str, Any]] | None = None
     indices: Sequence[Any] = (0,)
     entities: Sequence[Any] = ()
+    path: tuple[str, ...] = DOWN
     #: One of these is in the link report.
     printed: tuple[str, ...] = ()
     #: A foreign key part is of another type than the parent's.
@@ -761,7 +766,6 @@ CASES: dict[str, Case] = {
             [INT],
             child_types=[pa.float64()],
         ),
-        ONE_PART_COUNTS,
         indices=(0, 1, 2),
         unlinked=(8, 4),
     ),
@@ -773,7 +777,6 @@ CASES: dict[str, Case] = {
             [INT],
             child_types=[pa.decimal128(10, 2)],
         ),
-        ONE_PART_COUNTS,
         indices=(0, 1),
         unlinked=(0, 4),
     ),
@@ -817,10 +820,11 @@ CASES: dict[str, Case] = {
     ),
     'a part is a link of its own': Case(
         stores_world,
-        'PREDICT COUNT(children.*, 0, 30, days) FOR EACH stores.a',
+        'PREDICT COUNT({path} -> children.*, 0, 30, days) FOR EACH stores.a',
         ROWS.format(entity='a', value='1.0'),
         indices=[1],
         entities=[1, 2, 3],
+        path=('stores', 'parents', 'children'),
     ),
     'bridge': Case(
         bridge_world,
@@ -830,11 +834,13 @@ CASES: dict[str, Case] = {
     ),
     'chain': Case(
         chain_world,
-        'PREDICT COUNT(grandchildren.*, 0, 30, days) FOR EACH groups.gid',
+        'PREDICT COUNT({path} -> grandchildren.*, 0, 30, days) '
+        'FOR EACH groups.gid',
         'SELECT p.gid AS entity, g.t AS t, 1.0 AS value '
         'FROM grandchildren g JOIN children c ON g.c = c.c AND g.d = c.d '
         'JOIN parents p ON c.a = p.a AND c.b = p.b',
         entities=[0, 1, 2],
+        path=(*DOWN, 'grandchildren'),
     ),
     'self link': Case(
         self_world,
@@ -852,26 +858,22 @@ CASES: dict[str, Case] = {
     # Listing the links of one column must not lose the link of several
     # columns found by name, as `Schema(tables, relationships)` finds it.
     'relationships given': Case(
-        lambda: part_world('int and text'), routes=GIVEN, given=with_links
+        lambda: part_world('int and text'),
+        COUNTS,
+        routes=GIVEN,
+        given=with_links,
     ),
 }
 
 
-#: The cases a route can be written for: one link, or a key of one column.
-#: Every other case crosses a link of several columns after another link.
-ANSWERED = frozenset(
-    {
-        'float key to int key',
-        'decimal key to int key',
-        'for each one part',
-        'declared link named apart',
-    }
-)
+#: Cases left parked, their path not written: the link of several columns
+#: they cross is found by its names, not given.
+PARKED = frozenset({'relationships given'})
 
 
 def _label_cases() -> Iterator[Any]:
     for name, case in CASES.items():
-        marks = () if name in ANSWERED else WAITS
+        marks = WAITS if name in PARKED else ()
         for source, declared in case.routes:
             yield pytest.param(
                 name,
@@ -885,14 +887,23 @@ def _label_cases() -> Iterator[Any]:
 def test_each_label_is_the_plain_join(
     name: str, route: tuple[str, str], tmp_path: Path
 ) -> None:
+    """Each label is its entity's rows of the case's SQL join, aggregated.
+
+    Assumptions:
+    - The query writes its path, from the entity's table down, where the
+      case's query holds `{path}`.
+    """
     case = CASES[name]
     world = case.world()
     if case.drifts:
         # A catalog checking a foreign key's types refuses to declare it.
         skip_where_the_catalog_enforces(route, DANGLING)
     given = case.given(world) if case.given else None
+    query = case.query
+    if '{path}' in query:
+        query = query.format(path=world.path(*case.path))
     with opened(world, route, tmp_path, given) as got:
-        answer = ask(got, case.query, indices=list(case.indices))
+        answer = ask(got, query, indices=list(case.indices))
         rows = case.rows
         if '{join}' in rows:
             rows = rows.format(join=through(world))
@@ -915,10 +926,18 @@ def test_each_label_is_the_plain_join(
 # --- what else a key of several columns must do --------------------------------
 
 
-def assert_counts_per_group(got: Opened, world: World) -> Answer:
-    answer = ask(got, COUNTS)
+def assert_counts_per_group(
+    got: Opened, world: World, query: str = COUNTS
+) -> Answer:
+    answer = ask(got, query)
     assert_labels(answer, got.oracle(COUNTED.format(join=through(world))))
     return answer
+
+
+def counts_along(world: World) -> str:
+    """`COUNTS_ALONG` with its path written from `groups` down to
+    `children`."""
+    return COUNTS_ALONG.format(path=world.path(*DOWN))
 
 
 @on(ROUTES)
@@ -944,19 +963,23 @@ def test_a_repeated_key_of_several_columns_is_never_silent(
         ), said
 
 
-@WAITS
 @on(ROUTES)
 def test_an_entity_filter_through_the_key(
     route: tuple[str, str], tmp_path: Path
 ) -> None:
     """Entities are the groups with a child of a parent with `pv > 4`
-    before the anchor; each example is one, and its label is right."""
+    before the anchor; each example is one, and its label is right.
+
+    Assumptions:
+    - The label and the filter both write their path.
+    """
     world = part_world('int and text', groups_of=lambda i: i % 3)
+    path = world.path(*DOWN)
     with opened(world, route, tmp_path) as got:
         answer = ask(
             got,
-            f'{COUNTS} WHERE COUNT(children.* WHERE parents.pv > 4, '
-            '-INF, 0, days) > 0',
+            f'{counts_along(world)} WHERE COUNT({path} -> children.* '
+            'WHERE parents.pv > 4, -INF, 0, days) > 0',
             indices=[1],
         )
         assert_labels(answer, got.oracle(COUNTED.format(join=through(world))))
@@ -1054,14 +1077,17 @@ def test_a_link_to_one_part_when_the_child_lacks_the_other(
         assert any('visits' in t for t in said), said
 
 
-@WAITS
 @on(DESCRIBED)
 def test_two_links_of_two_columns_to_one_table(
     route: tuple[str, str], tmp_path: Path
 ) -> None:
     """`children (from_a, from_b)` and `(to_a, to_b)` both point at
     `parents (a, b)`: the error names usable choices by their real
-    columns."""
+    columns, and each choice, written, counts as the join on its columns.
+
+    Assumptions:
+    - The first query writes no path.
+    """
     places = [(1, 1), (1, 2), (2, 1), (2, 2)]
     world = keyed_world(places, places, [INT, INT])
     moves = [(*f, *t) for f in places for t in places if f != t]
@@ -1081,6 +1107,9 @@ def test_two_links_of_two_columns_to_one_table(
         assert answer.error is not None
         said = str(answer.error)
         assert '(from_a, from_b)' in said and '(to_a, to_b)' in said, said
+        for link in world.links[1:]:
+            one = replace(world, links=[world.links[0], link])
+            assert_counts_per_group(got, one, counts_along(one))
 
 
 @on(ROUTES)
@@ -1116,9 +1145,7 @@ def test_the_link_is_printed_and_listed_by_its_real_columns(
             for r in ROUTES
         ),
         *(
-            pytest.param(
-                ('frames', 'user'), kept, id=f'{kept}-frames-user', marks=WAITS
-            )
+            pytest.param(('frames', 'user'), kept, id=f'{kept}-frames-user')
             for kept in ('copied', 'pickled')
         ),
     ],
@@ -1126,6 +1153,13 @@ def test_the_link_is_printed_and_listed_by_its_real_columns(
 def test_rebuilding_uses_explicit_links_while_copying_preserves_them(
     route: tuple[str, str], keep: str, tmp_path: Path
 ) -> None:
+    """Rebuilt from its tables and relationships, a schema lists the same
+    relationships. Rebuilt, copied or pickled, it counts along the written
+    path as the plain join does.
+
+    Assumptions:
+    - The link of several columns is declared, or given as column pairs.
+    """
     world = part_world('text')
     with opened(world, route, tmp_path) as got:
         assert got.schema is not None, got.error
@@ -1140,13 +1174,9 @@ def test_rebuilding_uses_explicit_links_while_copying_preserves_them(
         if keep == 'rebuilt':
             assert list(kept.relationships) == list(schema.relationships)
             assert 'children (a, b, c)' not in kept.link_report().to_text()
-            answer = ask(replace(got, schema=kept), COUNTS)
-            assert answer.error is not None
-            assert answer.error.code == 'INVALID_REQUEST'
-            said = str(answer.error)
-            assert 'children' in said and 'groups.gid' in said, said
-            return
-        assert_counts_per_group(replace(got, schema=kept), world)
+        assert_counts_per_group(
+            replace(got, schema=kept), world, counts_along(world)
+        )
 
 
 @on(ROUTES)
@@ -1173,15 +1203,19 @@ def test_parts_whose_types_cannot_meet_drop_the_link_with_a_warning(
         assert answer.error is not None, answer.labels()
 
 
-@WAITS
 @on(ROUTES)
 def test_messages_name_no_hidden_column(
     route: tuple[str, str], tmp_path: Path
 ) -> None:
     """The model payload may hold the folded column, as it holds other
-    internal names; what a user reads (warnings, errors) never does."""
-    with opened(part_world('int'), route, tmp_path) as got:
-        answer = ask(got, COUNTS)
+    internal names; what a user reads (warnings, errors) never does.
+
+    Assumptions:
+    - The query writes its path, and its labels are the plain join's.
+    """
+    world = part_world('int')
+    with opened(world, route, tmp_path) as got:
+        answer = assert_counts_per_group(got, world, counts_along(world))
         assert answer.error is None, answer.error
         assert not [t for t in [*got.said, *answer.said] if '__kumo' in t]
 

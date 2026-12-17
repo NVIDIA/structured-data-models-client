@@ -24,6 +24,7 @@ from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -87,6 +88,21 @@ class World:
             ]
         return given
 
+    def path(self, *tables: str) -> str:
+        """The path a query writes from the entity's table, `tables[0]`,
+        down to `tables[-1]`, by the one link of each table to the one
+        before: the parent's columns, then the child's, pair by pair. Hop 1
+        starts at the entity's key, which is not written."""
+        items: list[str] = []
+        for parent, child in pairwise(tables):
+            (link,) = [
+                k for k in self.links if (k.parent, k.table) == (parent, child)
+            ]
+            if items:
+                items.append(_item(parent, link.parent_columns))
+            items.append(_item(child, link.columns))
+        return ' -> '.join(items)
+
     def ordered(self) -> list[str]:
         """Tables, each after the tables it points at."""
         done: list[str] = []
@@ -100,6 +116,13 @@ class World:
                 if name not in done and parents <= set(done):
                     done.append(name)
         return done
+
+
+def _item(table: str, columns: tuple[str, ...]) -> str:
+    """A path item: `table.a`, or `table.(a, b)` for several columns."""
+    if len(columns) == 1:
+        return f'{table}.{columns[0]}'
+    return f'{table}.({", ".join(columns)})'
 
 
 # The rules a catalog declaring keys may enforce on the rows it holds.

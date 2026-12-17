@@ -586,12 +586,21 @@ public final class ContractRunner {
     List<Relationship> made = new ArrayList<>();
     for (Object item : links) {
       Map<?, ?> link = (Map<?, ?>) item;
-      made.add(
-          new Relationship(
-              (String) link.get("source_table"),
-              (String) link.get("source_column"),
-              (String) link.get("target_table"),
-              (String) link.get("target_column")));
+      String source = (String) link.get("source_table");
+      String target = (String) link.get("target_table");
+      if (link.get("columns") instanceof Map<?, ?> pairs) {
+        // A link of several columns: each source column to the target column it names, in order.
+        Map<String, String> columns = new LinkedHashMap<>();
+        pairs.forEach((from, to) -> columns.put((String) from, (String) to));
+        made.add(Relationship.of(source, columns, target));
+      } else {
+        made.add(
+            new Relationship(
+                source,
+                (String) link.get("source_column"),
+                target,
+                (String) link.get("target_column")));
+      }
     }
     return made;
   }

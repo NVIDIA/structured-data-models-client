@@ -26,13 +26,10 @@ from test_chain_aggregation_integrity import (
 from sdm_client import PredictiveQuery, Relationship, StructuredDataError
 
 SOURCES = ['frames', 'duckdb', 'postgres', 'partial']
-#: Parked features, refused until they land.
+#: A parked feature, refused until it lands.
 NOT_A_KEY = (
     'Waits for a link to a column that is not a primary key to be allowed '
     'as a step of a written route.'
-)
-SEVERAL_COLUMNS = (
-    'Waits for a route of two or more links to cross a link of several columns.'
 )
 
 
@@ -507,7 +504,6 @@ def test_target_operators_sharing_a_window_reuse_integrity_reads():
     assert source.validation_reads == 1
 
 
-@pytest.mark.xfail(strict=True, reason=SEVERAL_COLUMNS)
 @pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
 @pytest.mark.parametrize('broken_downstream', [False, True])
 def test_a_gap_past_a_link_of_pairs_counts_for_nobody_and_is_reported(
@@ -518,10 +514,11 @@ def test_a_gap_past_a_link_of_pairs_counts_for_nobody_and_is_reported(
     reports each link's gaps and goes on.
 
     Assumptions:
-    - The route crosses the link of pairs and one more link, which waits
-      (the mark). The labels are those the same world gives with its key
-      of two columns read as one.
-    - Where `broken_downstream`, budget (S1, 3) names category 999.
+    - The query writes its route, through the link of pairs.
+    - In the window, budget (S1, 3) has sales of 10, (S1, 4) of 20 and
+      (S2, 3) of 30. Categories 10, 20 and 30 hold (S1, 3) and (S1, 4),
+      (S2, 3), and nothing; where `broken_downstream`, (S1, 3) names
+      category 999 instead of 10.
     """
     from test_composite_unlinked import world
     from test_linked_dates import described as described_pairs
@@ -535,7 +532,8 @@ def test_a_gap_past_a_link_of_pairs_counts_for_nobody_and_is_reported(
     )
     with described_pairs(source, data, options, tmp_path) as schema:
         query = PredictiveQuery(
-            'PREDICT SUM(Sales.Amount, 0, 30, days) '
+            'PREDICT SUM(Budget.CategoryKey -> Budget.(StoreKey, Month) -> '
+            'Sales.(StoreKey, Month) -> Sales.Amount, 0, 30, days) '
             'FOR EACH Categories.CategoryKey',
             schema,
         )

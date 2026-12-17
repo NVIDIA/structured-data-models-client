@@ -262,16 +262,24 @@ def every_route(
     return found
 
 
+def item(written: str) -> tuple[str, frozenset[str]]:
+    """A route item, `table.column` or `table.(a, b)`, as its table and its
+    columns, in any order."""
+    table, columns = written.split('.', 1)
+    names = columns.strip('()').split(',')
+    return table, frozenset(name.strip() for name in names)
+
+
 def walked(route: Sequence[tuple[str, str]], links: Sequence[Link]) -> Route:
     """`route`, hops `(start, end)` as a query writes them, as steps in
     that order: a hop from a child to its parent walks up. A link of
-    several columns is named by its first."""
+    several columns is named by all its columns."""
     steps = []
     for start, end in route:
-        hop = (tuple(start.split('.')), tuple(end.split('.')))
+        hop = (item(start), item(end))
         for link in links:
-            child = (link.child, link.child_columns[0])
-            parent = (link.parent, link.parent_columns[0])
+            child = (link.child, frozenset(link.child_columns))
+            parent = (link.parent, frozenset(link.parent_columns))
             if hop == (child, parent):
                 steps.append(Step(link, True))
                 break

@@ -88,8 +88,6 @@ class Known:
     refused: Callable[[str], bool] = lambda reason: False
 
 
-#: The oracle's rules that read the aggregation's route.
-ROUTED = ('no-context',)
 #: A report of a link's rows that reach no parent: child, empty rows,
 #: unmatched rows, parent.
 UNLINKED = re.compile(
@@ -102,14 +100,7 @@ UNLINKED = re.compile(
 #: run until its entry is removed, so the list never outlives the fix. A
 #: plan item is owner-approved behaviour not built yet
 #: (`generated-coverage.md`, Order 3).
-KNOWN: list[Known] = [
-    Known(
-        applies=lambda case: case.grown.waits == 'several-columns',
-        why='Waits for a route of two or more links to cross a link of '
-        'several columns.',
-        refused=lambda reason: reason in ROUTED,
-    ),
-]
+KNOWN: list[Known] = []
 
 
 def known(case: Case) -> str | None:
