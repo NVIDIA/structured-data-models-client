@@ -101,7 +101,8 @@ fn tables() -> Vec<(&'static str, RecordBatch)> {
     vec![("dates", dates), ("facts", facts), ("p1", p1)]
 }
 
-/// The keys, times and links the schema is given on both routes.
+/// The keys, times, links and `p1.p1_id`'s meaning the source route gives
+/// the schema; the frames route gives the links and that meaning.
 fn edits() -> Vec<Value> {
     let key = |table: &str, columns: &[&str]| json!({"edit": "primary_key", "table": table, "key": {"value": columns}});
     let link = |child: &str, column: &str, parent: &str| json!({"value": [{"table": child, "column": column}, {"table": parent, "column": column}]});
@@ -119,6 +120,9 @@ fn edits() -> Vec<Value> {
         // being set: the links go first, the link of pairs after the key.
         json!({"edit": "relationships", "links": [date.clone()]}),
         key("p1", &["p1_id", "part"]),
+        // `FOR EACH p1.p1_id` predicts for each value of one column of the
+        // key, which names groups: its meaning declared an identifier.
+        json!({"edit": "stype", "table": "p1", "column": "p1_id", "stype": {"value": "ID"}}),
         json!({"edit": "time_column", "table": "dates", "column": {"value": "date"}}),
         json!({"edit": "time_column", "table": "facts", "column": {"value": null}}),
         json!({"edit": "relationships", "links": [date, pairs]}),
@@ -470,7 +474,7 @@ fn on_frames() -> Value {
     }
     let links = edits()
         .into_iter()
-        .filter(|e| e["edit"] == "relationships")
+        .filter(|e| e["edit"] == "relationships" || e["edit"] == "stype")
         .collect();
     let schema = edited(schema, links, true);
     let mut attached: Attachments = BTreeMap::from([
@@ -556,6 +560,8 @@ fn counted(entity: i64, anchor: i64) -> i64 {
 /// Assumptions:
 /// - Facts have no date; each is dated by its `dates` row through `ON`, and
 ///   links to `p1` by `(p1_id, part)`, `p1`'s key.
+/// - `p1.p1_id` is declared an identifier: frames read it as a number, and
+///   `FOR EACH p1.p1_id` asks for a column whose values name groups.
 /// - The context is anchored at 2024-03-01 and 2024-01-31; by hand, after
 ///   03-01 `p1` 1 has fact 4 (03-10) and `p1` 2 fact 5 (03-20), so 1 each;
 ///   after 01-31 `p1` 2 has facts 2 and 3 (02-10, 02-20), so 2, and `p1` 1
