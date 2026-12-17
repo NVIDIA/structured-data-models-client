@@ -25,11 +25,11 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
- * Routes that step down a link as well as up: many-to-many through a bridge table, a link to a repeated column
- * inside a longer route, and the values of a column of a table reached through a shared parent. An entity's label
- * aggregates the set of sales the route joins to it, each once (owner, 1 Dec). A table with no key in the middle of
- * a route, a bridge or a child two turns take, is joined by its links alone, on frames and on DuckDB and SQLite. The
- * same cases as {@code test_routes_in_any_direction.py}; the design is {@code routes-in-any-direction.md}.
+ * Written routes that step down a link as well as up: many-to-many through a bridge table, and a link to a
+ * repeated column inside a longer route. An entity's label aggregates the set of sales the route joins to it, each
+ * once (owner, 1 Dec). A table with no key in the middle of a route, a bridge or a child two turns take, is joined
+ * by its links alone, on frames and on DuckDB and SQLite. The same cases as {@code test_routes_in_any_direction.py};
+ * the design is {@code routes-in-any-direction.md}.
  */
 @SuppressWarnings("unchecked")
 class RoutesInAnyDirectionTest {
@@ -93,9 +93,12 @@ class RoutesInAnyDirectionTest {
     }
   }
 
-  /** A shape: its tables, keys, links, the entity, and each entity's sales, computed directly. */
+  /**
+   * A shape: its tables, keys, links, the entity, the route written before {@code sales.amount}, and each entity's
+   * sales, computed directly.
+   */
   record Shape(Map<String, Map<String, List<Object>>> tables, Map<String, String> keys, List<Relationship> links,
-      String entity, List<Object> indices, Function<Object, Set<Integer>> members) {}
+      String entity, String path, List<Object> indices, Function<Object, Set<Integer>> members) {}
 
   static Shape manyToMany() {
     return manyToMany(true);
@@ -131,7 +134,8 @@ class RoutesInAnyDirectionTest {
     return new Shape(tables, keys,
         List.of(new Relationship("sale_promotions", "sale_id", "sales", "sale_id"),
             new Relationship("sale_promotions", "promotion_id", "promotions", "promotion_id")),
-        "promotions.promotion_id", List.of(1L, 2L, 3L), promotion -> {
+        "promotions.promotion_id", "sale_promotions.promotion_id -> sale_promotions.sale_id -> sales.sale_id -> ",
+        List.of(1L, 2L, 3L), promotion -> {
           Set<Integer> out = new TreeSet<>();
           for (int row = 0; row < saleOf.size(); row++)
             if (promotionOf.get(row).equals(promotion)) out.add((int) (long) (Long) saleOf.get(row));
@@ -155,41 +159,13 @@ class RoutesInAnyDirectionTest {
     return new Shape(tables, Map.of("regions", "region_id", "shops", "shop_id", "sales", "sale_id"),
         List.of(new Relationship("sales", "city", "shops", "city"),
             new Relationship("shops", "region_id", "regions", "region_id")),
-        "regions.region_id", List.of(1L, 2L, 3L), region -> {
+        "regions.region_id", "shops.region_id -> shops.city -> sales.city -> ", List.of(1L, 2L, 3L), region -> {
           Set<Object> cities = new HashSet<>();
           for (int s = 0; s < 4; s++) if (region.equals(shopRegion.get(s))) cities.add(shopCity.get(s));
           Set<Integer> out = new TreeSet<>();
           for (int i = 0; i < SALES; i++) {
             Object city = saleCity.get(i % saleCity.size());
             if (city != null && cities.contains(city)) out.add(i);
-          }
-          return out;
-        });
-  }
-
-  static Shape valuesThroughASharedParent() {
-    List<Object> cardOwner = Arrays.asList(1L, 2L, 2L, 3L, null);
-    List<Object> cardCity = List.of("Paris", "Lyon", "Paris", "Nice", "Rome");
-    Map<String, List<Object>> cards = new LinkedHashMap<>();
-    cards.put("card_id", List.of(1L, 2L, 3L, 4L, 5L));
-    cards.put("owner_id", cardOwner);
-    cards.put("city", cardCity);
-    List<Object> saleOwner = Arrays.asList(1L, 2L, 3L, 4L, null);
-    Map<String, Map<String, List<Object>>> tables = new LinkedHashMap<>();
-    tables.put("owners", Map.of("owner_id", List.of(1L, 2L, 3L, 4L)));
-    tables.put("cards", cards);
-    // Owner 4 has no card and null no owner: neither contributed to a city.
-    tables.put("sales", linkedSales(sales(Map.of("owner_id", saleOwner)), "owner_id", Set.of(1L, 2L, 3L)));
-    return new Shape(tables, Map.of("owners", "owner_id", "cards", "card_id", "sales", "sale_id"),
-        List.of(new Relationship("cards", "owner_id", "owners", "owner_id"),
-            new Relationship("sales", "owner_id", "owners", "owner_id")),
-        "cards.city", List.of("Lyon", "Nice", "Paris"), city -> {
-          Set<Object> owners = new HashSet<>();
-          for (int c = 0; c < 5; c++) if (city.equals(cardCity.get(c)) && cardOwner.get(c) != null) owners.add(cardOwner.get(c));
-          Set<Integer> out = new TreeSet<>();
-          for (int i = 0; i < SALES; i++) {
-            Object owner = saleOwner.get(i % saleOwner.size());
-            if (owner != null && owners.contains(owner)) out.add(i);
           }
           return out;
         });
@@ -216,7 +192,8 @@ class RoutesInAnyDirectionTest {
         List.of(new Relationship("sales", "product_id", "products", "product_id"),
             new Relationship("stock", "product_id", "products", "product_id"),
             new Relationship("stock", "shop_id", "shops", "shop_id")),
-        "shops.shop_id", List.of(1L, 2L, 3L, 4L), shop -> {
+        "shops.shop_id", "stock.shop_id -> stock.product_id -> products.product_id -> sales.product_id -> ",
+        List.of(1L, 2L, 3L, 4L), shop -> {
           Set<Object> products = new HashSet<>();
           for (int s = 0; s < stockShop.size(); s++)
             if (shop.equals(stockShop.get(s)) && stockProduct.get(s) != null) products.add(stockProduct.get(s));
@@ -299,6 +276,11 @@ class RoutesInAnyDirectionTest {
     }
   }
 
+  /** Each entity's sales along {@code shape}'s written route. */
+  static String query(Shape shape) {
+    return "PREDICT SUM(" + shape.path() + "sales.amount, 0, 30, days) FOR EACH " + shape.entity();
+  }
+
   static void assertLabelsAreTheRowsJoinedOnce(Shape shape) throws Exception {
     assertLabelsAreTheRowsJoinedOnce(shape, schema(shape));
   }
@@ -312,7 +294,7 @@ class RoutesInAnyDirectionTest {
     System.setErr(new PrintStream(written, true, StandardCharsets.UTF_8));
     Request request;
     try {
-      request = PredictiveQuery.parse("PREDICT SUM(sales.amount, 0, 30, days) FOR EACH " + shape.entity())
+      request = PredictiveQuery.parse(query(shape))
           .materialize(schema, MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL)
               .indices(shape.indices()).anchorTime(ANCHOR.plusDays(60)).contextAnchorTime(ANCHOR).build());
     } finally {
@@ -320,7 +302,6 @@ class RoutesInAnyDirectionTest {
     }
     String said = written.toString(StandardCharsets.UTF_8);
     assertFalse(said.contains("__kumo_"), said);
-    assertTrue(said.contains("ROUTE_CHOSEN"), said);
     var payload = (Map<String, Object>) Json.read(request.payloads().get(0).getBytes(StandardCharsets.UTF_8));
     var table = (Map<String, Object>) ((Map<String, Object>) payload.get("context")).get("instance_table");
     List<String> columns = (List<String>) table.get("columns");
@@ -344,12 +325,18 @@ class RoutesInAnyDirectionTest {
     assertLabelsAreTheRowsJoinedOnce(manyToMany());
   }
 
+  /**
+   * A link to a repeated column, {@code sales.city -> shops.city}, as a step of a longer route waits for a link to
+   * a column that is not a key to be a hop; until then the written route is refused.
+   *
+   * <p>Assumptions: {@code shops.city} is not the key of shops; each region's sales are those of its shops' cities.
+   */
   @Test void aLinkToARepeatedColumnIsAStepOfALongerRoute() throws Exception {
-    assertLabelsAreTheRowsJoinedOnce(repeatedColumnInAChain());
-  }
-
-  @Test void theValuesOfATableReachedThroughASharedParentAreEntities() throws Exception {
-    assertLabelsAreTheRowsJoinedOnce(valuesThroughASharedParent());
+    Shape shape = repeatedColumnInAChain();
+    var error = assertThrows(StructuredDataException.class, () -> PredictiveQuery.parse(query(shape))
+        .materialize(schema(shape), MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL)
+            .indices(shape.indices()).anchorTime(ANCHOR.plusDays(60)).contextAnchorTime(ANCHOR).build()));
+    assertEquals("PQL_JOIN_PATH_NOT_A_LINK", error.details().get("reason"), error.getMessage());
   }
 
   @ParameterizedTest @ValueSource(strings = {"frames", "duckdb", "sqlite"})

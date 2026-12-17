@@ -37,14 +37,9 @@ import java.util.function.Function;
  */
 public final class PredictiveQuery {
   private final String text;
-  private final List<String> via;
 
-  private final String windowOn;
-
-  private PredictiveQuery(String text, List<String> via, String windowOn) {
+  private PredictiveQuery(String text) {
     this.text = text;
-    this.via = via;
-    this.windowOn = windowOn;
   }
 
   /**
@@ -58,7 +53,7 @@ public final class PredictiveQuery {
       throw new StructuredDataException(
           "query must be a non-empty string", "INVALID_REQUEST", Map.of(), null);
     }
-    return new PredictiveQuery(text, List.of(), null);
+    return new PredictiveQuery(text);
   }
 
   /**
@@ -76,58 +71,9 @@ public final class PredictiveQuery {
     return text;
   }
 
-  /**
-   * This query with {@code links}, the link columns its paths must use, each {@code
-   * "table.column"}, where two tables are joined by more than one path, as Python's {@code via}
-   * is. Parallel relationships require a choice here or a link named in {@code FOR EACH}.
-   * Rankings also require a choice between competing event paths. Other equally preferred
-   * routes use the path most rows follow and warn with the {@code via} for each alternative
-   * ({@code docs/development/designs/path-choice.md}).
-   *
-   * @throws StructuredDataException {@code INVALID_REQUEST} when a link column is null or blank
-   */
-  public PredictiveQuery via(List<String> links) {
-    if (links == null || links.stream().anyMatch(l -> l == null || blank(l))) {
-      throw new StructuredDataException(
-          "via must be a list of link columns, such as [\"orders.store_id\"]",
-          "INVALID_REQUEST", Map.of(), null);
-    }
-    return new PredictiveQuery(text, List.copyOf(links), windowOn);
-  }
-
-  /** The link columns this query's paths must use; empty where none are given. */
-  public List<String> via() {
-    return via;
-  }
-
-  /** The query as the shared contract reads it: text alone, or text with route and window-clock choices. */
+  /** The query as the shared contract reads it: its text; {@code ON} in it names a window's date. */
   Object question() {
-    if (via.isEmpty() && windowOn == null) return text;
-    Map<String, Object> asked = new LinkedHashMap<>();
-    asked.put("text", text);
-    if (!via.isEmpty()) asked.put("via", via);
-    if (windowOn != null) asked.put("window_on", windowOn);
-    return asked;
-  }
-
-  /**
-   * This query with its target's windows counting by the time of {@code table}, where several
-   * tables on the query's path have a time, as Python's {@code window_on} does. Where exactly one
-   * does, it is used and this need not be given ({@code docs/development/designs/window-clock.md}).
-   *
-   * @throws StructuredDataException {@code INVALID_REQUEST} when the name is null or blank
-   */
-  public PredictiveQuery windowOn(String table) {
-    if (table == null || blank(table)) {
-      throw new StructuredDataException(
-          "window_on must be a table name", "INVALID_REQUEST", Map.of(), null);
-    }
-    return new PredictiveQuery(text, via, table);
-  }
-
-  /** The table named by {@link #windowOn(String)}, or null. */
-  public String windowOn() {
-    return windowOn;
+    return text;
   }
 
   /**
@@ -276,7 +222,6 @@ public final class PredictiveQuery {
           new com.nvidia.sdm.internal.MaterializedRequest(state, finished);
       return new Request(schema, retained, text, gathered.query(),
               inferenceAsked(options.options().get("inference_config")))
-          .withQueryOptions(this)
           .withContextReport(ContextReport.reported(finished.result().get("context")));
     }
   }
@@ -437,7 +382,6 @@ public final class PredictiveQuery {
 
   @Override
   public String toString() {
-    return "PredictiveQuery(" + text + (via.isEmpty() ? "" : ", via=" + via)
-        + (windowOn == null ? "" : ", windowOn=" + windowOn) + ")";
+    return "PredictiveQuery(" + text + ")";
   }
 }

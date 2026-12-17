@@ -13,10 +13,9 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
- * {@code via} picks the path a query follows where two tables are joined by more than one, as
- * Python's {@code via} does ({@code docs/development/designs/path-choice.md}). On the fixture of
+ * The path written in an aggregation picks which of two links a query follows. On the fixture of
  * {@link AmbiguousLinksTest}, orders reach addresses by the address billed and the one shipped to;
- * the query must choose which relationship to follow.
+ * with no path written the query is refused.
  */
 @SuppressWarnings("unchecked")
 class PathChoiceTest {
@@ -33,43 +32,49 @@ class PathChoiceTest {
         request.payloads().get(0).getBytes(StandardCharsets.UTF_8)));
   }
 
+  /**
+   * With no path written, the count is refused, naming both links.
+   *
+   * <p>Assumptions: two foreign keys of orders point at the address key.
+   */
   @Test
   void parallel_links_require_a_choice() {
     var refused = assertThrows(StructuredDataException.class, () -> labels(PredictiveQuery.parse(QUERY)));
-    assertTrue(refused.getMessage().contains("via"), refused.getMessage());
+    assertEquals("PQL_JOIN_AMBIGUOUS_FOREIGN_KEY", refused.details().get("reason"), refused.getMessage());
     assertTrue(refused.getMessage().contains("orders." + AmbiguousLinksTest.BILL_TO));
     assertTrue(refused.getMessage().contains("orders." + AmbiguousLinksTest.SHIP_TO));
   }
 
+  /** The path through bill-to counts the orders billed to each address. */
   @Test
-  void via_picks_the_bill_to_path() throws Exception {
-    var got = labels(PredictiveQuery.parse(QUERY).via(List.of("orders." + AmbiguousLinksTest.BILL_TO)));
+  void a_written_link_picks_the_bill_to_path() throws Exception {
+    var got = labels(PredictiveQuery.parse(AmbiguousLinksTest.countThrough(AmbiguousLinksTest.BILL_TO)));
     assertFalse(got.isEmpty());
     assertEquals(AmbiguousLinksTest.expected(got, AmbiguousLinksTest.BILL_TO),
         got.stream().map(AmbiguousLinksTest.Label::label).toList());
   }
 
+  /** The path through ship-to counts the orders shipped to each address. */
   @Test
-  void via_picks_the_other_path() throws Exception {
-    var got = labels(PredictiveQuery.parse(QUERY).via(List.of("orders." + AmbiguousLinksTest.SHIP_TO)));
+  void a_written_link_picks_the_other_path() throws Exception {
+    var got = labels(PredictiveQuery.parse(AmbiguousLinksTest.countThrough(AmbiguousLinksTest.SHIP_TO)));
     assertFalse(got.isEmpty());
     assertEquals(AmbiguousLinksTest.expected(got, AmbiguousLinksTest.SHIP_TO),
         got.stream().map(AmbiguousLinksTest.Label::label).toList());
   }
 
-  @Test
-  void a_via_that_is_no_link_is_refused() {
-    var query = PredictiveQuery.parse(QUERY).via(List.of("orders.placed"));
-    var refused = assertThrows(StructuredDataException.class, () -> labels(query));
-    assertTrue(refused.getMessage().contains("orders.placed"), refused.getMessage());
-  }
-
+  /**
+   * Each forecast part keeps the written path, through a snapshot of the request and of the part.
+   *
+   * <p>Assumptions: the query writes the bill-to link.
+   */
   @Test
   void forecastPartsKeepTheChosenPath() throws Exception {
     Schema schema = AmbiguousLinksTest.schema(
         AmbiguousLinksTest.ADDRESSES_AND_ORDERS, AmbiguousLinksTest.TWO_LINKS);
-    String query = QUERY.replace(" FOR EACH", " FORECAST 2 TIMEFRAMES FOR EACH");
-    Request request = PredictiveQuery.parse(query).via(List.of("orders." + AmbiguousLinksTest.BILL_TO))
+    String query = AmbiguousLinksTest.countThrough(AmbiguousLinksTest.BILL_TO)
+        .replace(" FOR EACH", " FORECAST 2 TIMEFRAMES FOR EACH");
+    Request request = PredictiveQuery.parse(query)
         .materialize(schema, MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL)
             .indices(100L).anchorTime(AmbiguousLinksTest.ANCHOR.plusDays(90))
             .contextAnchorTime(AmbiguousLinksTest.ANCHOR).build());
@@ -98,6 +103,11 @@ class PathChoiceTest {
         got.stream().map(AmbiguousLinksTest.Label::label).toList());
   }
 
+  /**
+   * Over a caller's own source, each forecast part keeps the written path.
+   *
+   * <p>Assumptions: the partial source answers previews and returns extra rows for value filters.
+   */
   @ParameterizedTest @ValueSource(booleans = {false, true})
   void sourceForecastPartsKeepTheChosenPath(boolean partial) throws Exception {
     try (var allocator = new org.apache.arrow.memory.RootAllocator();
@@ -107,8 +117,8 @@ class PathChoiceTest {
       Schema schema = Schema.fromSource(source)
           .withPrimaryKey("addresses", "address_id").withPrimaryKey("orders", "order_id")
           .withTimeColumn("orders", "placed").withRelationships(AmbiguousLinksTest.TWO_LINKS);
-      Request request = PredictiveQuery.parse(QUERY.replace(" FOR EACH", " FORECAST 2 TIMEFRAMES FOR EACH"))
-          .via(List.of("orders." + AmbiguousLinksTest.BILL_TO))
+      Request request = PredictiveQuery.parse(AmbiguousLinksTest.countThrough(AmbiguousLinksTest.BILL_TO)
+              .replace(" FOR EACH", " FORECAST 2 TIMEFRAMES FOR EACH"))
           .materialize(schema, MaterializeOptions.builder().indices(100L)
               .anchorTime(AmbiguousLinksTest.ANCHOR.plusDays(90))
               .contextAnchorTime(AmbiguousLinksTest.ANCHOR).build());
@@ -120,13 +130,5 @@ class PathChoiceTest {
       assertEquals(AmbiguousLinksTest.expected(got, AmbiguousLinksTest.BILL_TO),
           got.stream().map(AmbiguousLinksTest.Label::label).toList());
     }
-  }
-
-  @Test
-  void via_is_kept_and_checked() {
-    var query = PredictiveQuery.parse(QUERY).via(List.of("orders.bill_to_address_id"));
-    assertEquals(List.of("orders.bill_to_address_id"), query.via());
-    assertEquals(List.of(), PredictiveQuery.parse(QUERY).via());
-    assertThrows(StructuredDataException.class, () -> PredictiveQuery.parse(QUERY).via(List.of(" ")));
   }
 }

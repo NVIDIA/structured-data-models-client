@@ -21,10 +21,19 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
-/** The public Java path resolves the same fact clock and current parent keys as Python. */
+/**
+ * A sale's date read through its links with {@code ON}, one or two hops away, gives the labels
+ * and the historical model inputs Python gives, and resolves current parent keys.
+ */
 class LinkedDatesTest {
-  static final String QUERY = "PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Customers.CustomerKey";
   static final LocalDate ANCHOR = LocalDate.of(2024, 3, 1);
+
+  /** Each customer's sales, counted by the date of the sale's order, {@code hops} links away. */
+  static String query(int hops) {
+    String date = hops == 1 ? "Sales.OrderDateKey -> Dates.DateKey -> Dates.Date"
+        : "Sales.OrderDateKey -> DateReferences.ReferenceKey -> DateReferences.DateKey -> Dates.DateKey -> Dates.Date";
+    return "PREDICT SUM(Sales.Amount, 0, 30, days ON " + date + ") FOR EACH Customers.CustomerKey";
+  }
 
   static void fixture(Connection db) throws Exception {
     try (var sql = db.createStatement()) {
@@ -47,7 +56,7 @@ class LinkedDatesTest {
       links.add(new Relationship("Sales", "OrderDateKey", "DateReferences", "ReferenceKey"));
       links.add(new Relationship("DateReferences", "DateKey", "Dates", "DateKey"));
     }
-    return schema.withRelationships(links).withTimeColumn("Sales", hops == 1 ? "OrderDateKey.Date" : "OrderDateKey.DateKey.Date");
+    return schema.withRelationships(links);
   }
 
   static Stream<Arguments> sources() {
@@ -71,13 +80,13 @@ class LinkedDatesTest {
         try (var custom = (source.equals("custom") || source.equals("partial")) ? new GeneratedCasesTest.TablesSource(tables, source.equals("partial")) : null) {
           Schema schema = configure(source.equals("duckdb") ? sourceSchema(DuckDbSource.of(db))
               : custom != null ? sourceSchema(custom) : Schema.fromData(tables), hops);
-          try (Table labels = PredictiveQuery.parse(QUERY).labels(schema, LabelsOptions.builder(24).anchorTime(ANCHOR).build());
+          try (Table labels = PredictiveQuery.parse(query(hops)).labels(schema, LabelsOptions.builder(24).anchorTime(ANCHOR).build());
               FieldVector ids = labels.getVectorCopy(0); FieldVector targets = labels.getVectorCopy(2)) {
             assertEquals(24, labels.getRowCount());
             for (int row = 0; row < labels.getRowCount(); row++)
               assertEquals((((Number) ids.getObject(row)).longValue() + 1) * 13.0, ((Number) targets.getObject(row)).doubleValue());
           }
-          var request = PredictiveQuery.parse(QUERY).materialize(schema, MaterializeOptions.builder()
+          var request = PredictiveQuery.parse(query(hops)).materialize(schema, MaterializeOptions.builder()
               .model(SdmClient.KUMO_RELATIONAL).indices(0L, 1L).anchorTime(ANCHOR.plusDays(60))
               .contextAnchorTime(ANCHOR).numContextSamples(24).build());
           assertEquals(2, request.predictRows());
@@ -108,7 +117,7 @@ class LinkedDatesTest {
     try (var db = DriverManager.getConnection("jdbc:duckdb:")) {
       fixture(db);
       Schema schema = configure(sourceSchema(DuckDbSource.of(db)), 2);
-      var query = PredictiveQuery.parse(QUERY);
+      var query = PredictiveQuery.parse(query(2));
       var options = LabelsOptions.builder(24).anchorTime(ANCHOR).build();
       try (var sql = db.createStatement()) {
         sql.execute("INSERT INTO Dates SELECT * FROM Dates WHERE DateKey=31");

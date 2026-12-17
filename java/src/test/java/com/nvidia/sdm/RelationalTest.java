@@ -348,8 +348,9 @@ class RelationalTest {
         fixture.source.requests.clear();
         List<Long> candidates = java.util.stream.LongStream.range(0, 201).boxed().toList();
         StructuredDataException error = assertThrows(StructuredDataException.class,
-            () -> PredictiveQuery.parse("PREDICT LIST_DISTINCT(Products.CategoryKey, 0, 30, days) "
-                + "RANK TOP 25 FOR EACH Customers.CustomerKey").materialize(fixture.schema,
+            () -> PredictiveQuery.parse("PREDICT LIST_DISTINCT(Sales.CustomerKey -> Sales.ProductKey -> "
+                + "Products.ProductKey -> Products.CategoryKey, 0, 30, days ON " + PartialSourceJourneyTest.ORDER_DATE
+                + ") RANK TOP 25 FOR EACH Customers.CustomerKey").materialize(fixture.schema,
                 options(1L).candidates(candidates).numContextSamples(3)
                     .anchorTime(PartialSourceJourneyTest.ANCHOR.plusDays(60)).build()));
         assertEquals("INVALID_REQUEST", error.code());
@@ -371,8 +372,9 @@ class RelationalTest {
           .withRelationships(List.of(new Relationship("purchases", "user_id", "customers", "user_id"),
               new Relationship("purchases", "item_id", "products", "user_id")));
       LocalDate first = LocalDate.of(2024, 1, 1);
-      Request ranked = PredictiveQuery.parse("PREDICT LIST_DISTINCT(products.group WHERE purchases.price > 13, "
-          + "0, 30, days) RANK TOP 2 FOR EACH customers.user_id").materialize(schema,
+      Request ranked = PredictiveQuery.parse("PREDICT LIST_DISTINCT(purchases.user_id -> purchases.item_id -> "
+          + "products.user_id -> products.group WHERE purchases.price > 13, 0, 30, days ON purchases.time) "
+          + "RANK TOP 2 FOR EACH customers.user_id").materialize(schema,
               options(2L, 1L).candidates(List.of("b", "a", "b")).numContextSamples(20)
                   .anchorTime(first.plusDays(200)).contextAnchorTime(first.plusDays(152)).build());
       List<Request> parts = ranked.parts().orElseThrow();

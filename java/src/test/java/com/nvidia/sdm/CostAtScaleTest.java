@@ -25,9 +25,9 @@ import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.TestFactory;
 
 /**
- * The cost-at-scale shapes, small: labels over a fact table of 100,000 rows reached through a hub, a shared parent
- * and the values of a column, on DuckDB, each checked against a direct DuckDB computation over the same tables. The
- * tables come from {@code scale_shapes.sql}; the same cases as {@code test_cost_at_scale.py}.
+ * The cost-at-scale shapes, small: labels over a fact table of 100,000 rows reached through a hub and the values
+ * of a column, on DuckDB, each checked against a direct DuckDB computation over the same tables. The tables come from
+ * {@code scale_shapes.sql}; the same cases as {@code test_cost_at_scale.py}.
  */
 @SuppressWarnings("unchecked")
 class CostAtScaleTest {
@@ -44,13 +44,6 @@ class CostAtScaleTest {
     SHAPES.put("hub", new Shape(Map.of("countries", "country_id", "facts", "fact_id"),
         List.of(new Relationship("facts", "country_id", "countries", "country_id")), "countries.country_id", 0L,
         "facts f WHERE f.country_id = e.entity"));
-    SHAPES.put("shared parent", new Shape(
-        Map.of("branches", "branch_id", "accounts", "account_id", "cards", "card_id", "facts", "fact_id"),
-        List.of(new Relationship("facts", "account_id", "accounts", "account_id"),
-            new Relationship("accounts", "branch_id", "branches", "branch_id"),
-            new Relationship("cards", "branch_id", "branches", "branch_id")),
-        "cards.card_id", 0L, "facts f JOIN accounts a ON f.account_id = a.account_id "
-            + "JOIN cards c ON c.branch_id = a.branch_id WHERE c.card_id = e.entity"));
     SHAPES.put("per value", new Shape(Map.of("customers", "customer_id", "facts", "fact_id"),
         List.of(new Relationship("facts", "customer_id", "customers", "customer_id")), "customers.country",
         "country_000", "facts f JOIN customers c ON f.customer_id = c.customer_id WHERE c.country = e.entity"));

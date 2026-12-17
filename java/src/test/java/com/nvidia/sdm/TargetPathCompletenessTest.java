@@ -42,8 +42,9 @@ class TargetPathCompletenessTest {
             new Relationship("Links", "CategoryKey", "Categories", "CategoryKey")));
   }
 
-  private static final String QUERY =
-      "PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Categories.CategoryKey";
+  /** Each category's sales, through the product-category bridge and each product. */
+  private static final String QUERY = "PREDICT SUM(Links.CategoryKey -> Links.ProductKey -> Products.ProductKey -> "
+      + "Sales.ProductKey -> Sales.Amount, 0, 30, days) FOR EACH Categories.CategoryKey";
 
   @Test void absentBridgeEntryCannotBecomeAZeroCategoryTotal() {
     var schema = schema(source(true));

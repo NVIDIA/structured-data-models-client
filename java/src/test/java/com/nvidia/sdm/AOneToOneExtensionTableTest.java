@@ -72,8 +72,8 @@ class AOneToOneExtensionTableTest {
     }
   }
 
-  static void check(String entityColumn, List<Long> indices) throws Exception {
-    Request request = PredictiveQuery.parse("PREDICT SUM(sales.amount, 0, 30, days) FOR EACH " + entityColumn)
+  static void check(String query, List<Long> indices) throws Exception {
+    Request request = PredictiveQuery.parse(query)
         .materialize(schema(), MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL)
             .indices(indices).anchorTime(ANCHOR.plusDays(60)).contextAnchorTime(ANCHOR).build());
     var payload = (Map<String, Object>) Json.read(request.payloads().get(0).getBytes(StandardCharsets.UTF_8));
@@ -96,10 +96,16 @@ class AOneToOneExtensionTableTest {
   }
 
   @Test void aSchemaWithAnExtensionTableIsAnswered() throws Exception {
-    check("customers.customer_id", List.of(0L, 1L, 2L, 3L, 4L));
+    check("PREDICT SUM(sales.amount, 0, 30, days) FOR EACH customers.customer_id", List.of(0L, 1L, 2L, 3L, 4L));
   }
 
+  /**
+   * Per details row: the sales of the customer it extends, along the path through the customer's key.
+   *
+   * <p>Assumptions: the key of customer_details is also its link to customers.
+   */
   @Test void theExtensionTableIsAnEntity() throws Exception {
-    check("customer_details.customer_id", List.of(0L, 1L, 2L, 3L));
+    check("PREDICT SUM(customers.customer_id -> sales.customer_id -> sales.amount, 0, 30, days) "
+        + "FOR EACH customer_details.customer_id", List.of(0L, 1L, 2L, 3L));
   }
 }

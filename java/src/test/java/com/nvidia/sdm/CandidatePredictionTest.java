@@ -15,8 +15,9 @@ class CandidatePredictionTest {
     for (boolean partial : List.of(false, true)) {
       try (var fixture = new PartialSourceJourneyTest.Fixture(partial, "");
           var endpoint = new RelationalTest.Endpoint(); var client = endpoint.client()) {
-        var query = PredictiveQuery.parse("PREDICT LIST_DISTINCT(Products.CategoryKey WHERE Sales.Amount > 15, "
-            + "0, 30, days) FOR EACH Customers.CustomerKey");
+        var query = PredictiveQuery.parse("PREDICT LIST_DISTINCT(Sales.CustomerKey -> Sales.ProductKey -> "
+            + "Products.ProductKey -> Products.CategoryKey WHERE Sales.Amount > 15, 0, 30, days ON "
+            + PartialSourceJourneyTest.ORDER_DATE + ") FOR EACH Customers.CustomerKey");
         var options = MaterializeOptions.builder().indices(List.of(2L, 1L))
             .candidates(List.of(1L, 2L, 3L, 999L)).numContextSamples(12)
             .anchorTime(PartialSourceJourneyTest.ANCHOR.plusDays(60))

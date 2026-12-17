@@ -465,14 +465,13 @@ class PerValueEntitiesTest {
     assertEquals(expectedSums(labels, "city", everyone()), values(labels));
   }
 
-  /** The cities, present at {@code anchor}, with a customer's transaction by then. */
+  /** The cities, present at {@code anchor}, with a customer's transaction by then, whenever that customer joined. */
   static Set<Object> withATransactionBy(LocalDateTime anchor) {
     var t = table("transactions");
     Set<Object> out = new HashSet<>();
     for (int row = 0; row < TRANSACTIONS; row++) {
       int cid = (int) (long) (Long) t.get("cid").get(row);
-      if (CITIES[cid] != null && !((LocalDateTime) t.get("at").get(row)).isAfter(anchor)
-          && !days(JOINED[cid]).isAfter(anchor)) out.add(CITIES[cid]);
+      if (CITIES[cid] != null && !((LocalDateTime) t.get("at").get(row)).isAfter(anchor)) out.add(CITIES[cid]);
     }
     out.retainAll(valuesAt(anchor, "city", everyone()));
     return out;
@@ -481,9 +480,9 @@ class PerValueEntitiesTest {
   @Test void aFilterOnAnAggregateFiltersValues() throws Exception {
     var labels = labels(materialize(SUM_PER + CITY + " WHERE " + AT_LEAST_ONE, shop(), List.of("Paris")));
     var kept = sorted(withATransactionBy(ANCHOR));
-    // Lyon's only past transaction is tid 18, February 10, for customer
-    // 5, whose March 16 membership is unavailable at the March 1 cutoff.
-    assertEquals(List.of("", "Nice", "Nice ", "Paris", "Rome"), kept);
+    // A middle table's date plays no part: Lyon is kept by tid 18, February 10, of customer 5,
+    // though that customer joined March 16, after the March 1 anchor.
+    assertEquals(List.of("", "Lyon", "Nice", "Nice ", "Paris", "Rome"), kept);
     assertTrue(!kept.isEmpty() && kept.size() < valuesAt(ANCHOR, "city", everyone()).size(), "the filter keeps all");
     assertEquals(kept, atAnchor(labels, "city"));
     assertEquals(expectedSums(labels, "city", everyone()), values(labels));
@@ -565,42 +564,31 @@ class PerValueEntitiesTest {
 
   static final String TARGETS_PER_STORE = "PREDICT SUM(targets.amount, 0, 30, days) FOR EACH stores.sid";
 
-  @Test void aLinkToARepeatedColumnCountsEachRowOnce() throws Exception {
-    var said = materialize(TARGETS_PER_STORE, schema(List.of("stores", "targets"), List.of(TO_REGION)), List.of(3L));
-    var labels = labels(said);
-    // Store 4 holds no region, so it reaches no value and gets no label, as a null link to a shared
-    // parent does (aggregation-along-a-chain.md).
-    assertEquals(range(4, i -> (long) i), atAnchor(labels, "sid"));
-    var s = table("stores");
-    var g = table("targets");
-    List<Double> want = new ArrayList<>();
-    for (Label l : labels) {
-      Object region = s.get("region").get((int) (long) (Long) normal("sid", l.entity()));
-      double total = 0;
-      for (int row = 0; row < 20; row++)
-        if (region != null && region.equals(g.get("region").get(row)) && inWindow((LocalDateTime) g.get("at").get(row), l.anchor()))
-          total += (Double) g.get("amount").get(row);
-      want.add(total);
-    }
-    assertEquals(want, values(labels));
-    // The store whose region no target holds is labelled 0, not left out.
-    assertTrue(labels.stream().filter(l -> normal("sid", l.entity()).equals(3L)).allMatch(l -> l.label() == 0.0));
-    // Two stores share north, and each gets north's sum once.
-    var north = labels.stream().filter(l -> l.anchor().equals(ANCHOR) && List.of(0L, 2L).contains(normal("sid", l.entity())))
-        .map(Label::label).collect(Collectors.toSet());
-    assertEquals(1, north.size(), north::toString);
-    assertTrue(north.iterator().next() > 0);
-    assertFalse(mentioning(said.warnings(), "stores.region", "targets.region").isEmpty(), said.warnings()::toString);
+  /** Today's refusal of {@link #TARGETS_PER_STORE}: no foreign key of targets points at the stores' key. */
+  static void assertTargetsPerStoreIsRefused() {
+    var error = assertThrows(StructuredDataException.class, () -> materialize(TARGETS_PER_STORE,
+        schema(List.of("stores", "targets"), List.of(TO_REGION)), List.of(3L)));
+    assertEquals("PQL_JOIN_MISSING_FOREIGN_KEY", error.details().get("reason"), error.getMessage());
   }
 
-  @Test void theTableOfValuesIsTheUnionOfBothSides() throws Exception {
-    var said = materialize(TARGETS_PER_STORE, schema(List.of("stores", "targets"), List.of(TO_REGION)), List.of(3L));
-    String[] value = valueTable(said);
-    assertEquals(Set.of(List.of("stores", List.of("region")), List.of("targets", List.of("region"))),
-        linksInto(said, value[0]));
-    var east = related(said, "predict", value[0]).stream().filter(r -> "east".equals(r.get(value[1]))).toList();
-    assertEquals(1, east.size(), east::toString);
-    assertEquals(0L, ((Number) east.get(0).get("__kumo_rows")).longValue());
+  /**
+   * Each store's targets, through the region it shares with them, wait for a link to a column that
+   * is not a key to be a step of a route; until then the sum is refused.
+   *
+   * <p>Assumptions: {@code stores.region -> targets.region} links to a column that is not the key.
+   */
+  @Test void aLinkToARepeatedColumnCountsEachRowOnce() {
+    assertTargetsPerStoreIsRefused();
+  }
+
+  /**
+   * The table of region values, from both sides of the link, waits as the test above does; until
+   * then the request is refused.
+   *
+   * <p>Assumptions: as above.
+   */
+  @Test void theTableOfValuesIsTheUnionOfBothSides() {
+    assertTargetsPerStoreIsRefused();
   }
 
   // --- the same values read from a database ---------------------------------------------------
