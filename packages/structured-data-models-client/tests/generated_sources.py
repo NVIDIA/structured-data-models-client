@@ -313,11 +313,13 @@ def opened(
 def own_clock(query: str, schema: Any) -> dict[str, str]:
     """`window_on` naming `query`'s target table where it has a time of its
     own: what these tests mean by a window (`window-clock.md`); none where
-    it has none, so the client's own rule applies."""
+    it has none, so the client's own rule applies. The target table is the
+    aggregated column's, after any path written before it."""
     import re
 
     found = re.search(
-        r'\b(?:SUM|COUNT|AVG|MIN|MAX|FIRST|LAST|COUNT_DISTINCT|LIST_DISTINCT)\((\w+)\.',
+        r'\b(?:SUM|COUNT|AVG|MIN|MAX|FIRST|LAST|COUNT_DISTINCT|LIST_DISTINCT)'
+        r'\((?:[\w.*]+\s*->\s*)*(\w+)\.',
         query,
     )
     if found is None or found.group(1) not in schema.tables:

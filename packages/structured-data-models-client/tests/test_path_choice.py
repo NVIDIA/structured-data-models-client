@@ -2,13 +2,10 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Which path a query follows when two tables are joined by more than one
-(`docs/development/designs/path-choice.md`).
-
-Among paths of one kind, the run follows the one along which the most rows
-reach the other table, never the one whose link columns are merely filled
-in, and never one picked by name. Every label is checked against pandas, on
-every kind of source.
+"""Two tables joined by more than one link: the query writes the path it
+follows. A filter on a column read across two links has no path to write,
+and is refused. Every label is checked against pandas, on every kind of
+source.
 """
 
 from __future__ import annotations
@@ -23,10 +20,10 @@ import pytest
 from generated_sources import opened
 
 from sdm_client import (
-    KumoRelational,
     PredictiveQuery,
     Relationship,
     Schema,
+    StructuredDataError,
 )
 
 SOURCES = ['frames', 'duckdb', 'sqlite', 'postgres', 'custom', 'partner']
@@ -43,78 +40,12 @@ def nullable(values: list[Any]) -> pd.Series:
     return pd.Series(values, dtype='Int64')
 
 
-# --- promotions reach sales through their product or their customer --------
-
-
-def promotions(product_reach: bool) -> dict[str, pd.DataFrame]:
-    """`product_reach`: most promotions name a product and almost none a
-    customer, so far more sales reach a promotion through products; else
-    the other way round."""
-    rng = np.random.default_rng(1)
-    sales = pd.DataFrame(
-        {
-            'sale_id': range(600),
-            'customer_id': rng.integers(0, 30, 600),
-            'product_id': rng.integers(0, 20, 600),
-            'order_date': days(rng, 600),
-            'amount': rng.integers(1, 100, 600).astype(float),
-        }
-    )
-    many, few = list(range(12)), [0] + [None] * 11
-    return {
-        'customers': pd.DataFrame({'customer_id': range(30)}),
-        'products': pd.DataFrame({'product_id': range(20)}),
-        'sales': sales,
-        'promotions': pd.DataFrame(
-            {
-                'promotion_id': range(12),
-                'product_id': nullable(many if product_reach else few),
-                'customer_id': nullable(few if product_reach else many),
-            }
-        ),
-    }
-
-
-PROMOTION_LINKS = [
-    Relationship('sales', 'customer_id', 'customers', 'customer_id'),
-    Relationship('sales', 'product_id', 'products', 'product_id'),
-    Relationship('promotions', 'product_id', 'products', 'product_id'),
-    Relationship('promotions', 'customer_id', 'customers', 'customer_id'),
-]
-PROMOTION_KEYS = {
-    'customers': 'customer_id',
-    'products': 'product_id',
-    'sales': 'sale_id',
-    'promotions': 'promotion_id',
-}
-
-
-def sales_by(tables: dict[str, pd.DataFrame], through: str) -> dict:
-    """Each promotion's sum of sales in the window after `ANCHOR`, along the
-    link `promotions.<through>`; none where that link is null."""
-    sales = tables['sales']
-    window = sales[
-        (sales['order_date'] > ANCHOR)
-        & (sales['order_date'] <= ANCHOR + WINDOW)
-    ]
-    out = {}
-    for promotion, value in tables['promotions'][
-        ['promotion_id', through]
-    ].itertuples(index=False):
-        if not pd.isna(value):
-            out[promotion] = float(
-                window.loc[window[through] == value, 'amount'].sum()
-            )
-    return out
-
-
 # --- orders reach a date by the day they were placed or shipped -------------
 
 
 def dated_orders() -> dict[str, pd.DataFrame]:
     """`order_date_id` is filled on 90% of orders, but half of those name no
-    date; `ship_date_id` is filled on 70% and every one names a date. Filled
-    in, the order date wins; reaching a date, the ship date does."""
+    date; `ship_date_id` is filled on 70% and every one names a date."""
     rng = np.random.default_rng(2)
     n = 500
     placed = [
@@ -197,20 +128,6 @@ def labelled(
     return labels, [str(w.message) for w in caught]
 
 
-def promotion_labels(source, scratch, product_reach, **given):
-    return labelled(
-        source,
-        promotions(product_reach),
-        PROMOTION_KEYS,
-        PROMOTION_LINKS,
-        {'sales': 'order_date'},
-        'PREDICT SUM(sales.amount, 0, 30, days) '
-        'FOR EACH promotions.promotion_id',
-        scratch,
-        **given,
-    )
-
-
 def assert_labels(labels: dict, expected: dict) -> None:
     assert labels, 'no example was labelled'
     assert set(labels) <= set(expected)
@@ -219,38 +136,6 @@ def assert_labels(labels: dict, expected: dict) -> None:
 
 
 # --- the tests ----------------------------------------------------------------
-
-
-@pytest.mark.parametrize('source', SOURCES)
-@pytest.mark.parametrize('product_reach', [True, False])
-def test_the_path_most_rows_follow_is_taken(source, product_reach, tmp_path):
-    labels, _ = promotion_labels(source, tmp_path, product_reach)
-    through = 'product_id' if product_reach else 'customer_id'
-    assert_labels(labels, sales_by(promotions(product_reach), through))
-
-
-def test_the_warning_shows_the_via_that_picks_the_path_left():
-    tables = promotions(True)
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
-        schema = Schema.from_data(
-            tables,
-            primary_keys=PROMOTION_KEYS,
-            time_columns={'sales': 'order_date'},
-            relationships=PROMOTION_LINKS,
-        )
-        PredictiveQuery(
-            'PREDICT SUM(sales.amount, 0, 30, days) '
-            'FOR EACH promotions.promotion_id',
-            schema,
-        ).materialize(
-            indices=[0],
-            model=KumoRelational(),
-            anchor_time=ANCHOR + WINDOW,
-            context_anchor_time=ANCHOR,
-        )
-    told = ' '.join(str(w.message) for w in caught)
-    assert "via=['promotions.customer_id']" in told
 
 
 def date_labels(source, scratch, query, **given):
@@ -268,11 +153,18 @@ def date_labels(source, scratch, query, **given):
 
 @pytest.mark.parametrize('source', SOURCES)
 def test_keys_that_name_nothing_do_not_count(source, tmp_path):
+    """A path written through `orders.ship_date_id` counts each date's
+    orders by that link alone, on every source.
+
+    Assumptions:
+    - Two links join orders to dates; the query writes one of them.
+    - A ship date naming no date row counts toward no date.
+    """
     labels, _ = date_labels(
         source,
         tmp_path,
-        'PREDICT COUNT(orders.*, 0, 30, days) FOR EACH dates.date_id',
-        via=['orders.ship_date_id'],
+        'PREDICT COUNT(orders.ship_date_id -> orders.*, 0, 30, days) '
+        'FOR EACH dates.date_id',
     )
     orders = in_window(dated_orders()['orders'], 'ts')
     expected = {
@@ -282,19 +174,18 @@ def test_keys_that_name_nothing_do_not_count(source, tmp_path):
 
 
 @pytest.mark.parametrize('source', SOURCES)
-def test_a_filter_follows_the_explicit_path(source, tmp_path):
-    labels, _ = date_labels(
-        source,
-        tmp_path,
-        'PREDICT COUNT(orders.* WHERE dates.weekend = 1, 0, 30, days) '
-        'FOR EACH customers.customer_id',
-        via=['orders.ship_date_id'],
-    )
-    tables = dated_orders()
-    orders = in_window(tables['orders'], 'ts')
-    weekend = set(
-        tables['dates'].loc[tables['dates']['weekend'] == 1, 'date_id']
-    )
-    hits = orders[orders['ship_date_id'].isin(weekend)]
-    expected = {c: float((hits['customer_id'] == c).sum()) for c in range(25)}
-    assert_labels(labels, expected)
+def test_a_filter_across_two_links_is_refused(source, tmp_path):
+    """A filter on `dates`, which orders reach by two links, is refused:
+    no path can be written for a filter column.
+
+    Assumptions:
+    - The target reaches customers by one link; only the filter is open.
+    """
+    with pytest.raises(StructuredDataError) as raised:
+        date_labels(
+            source,
+            tmp_path,
+            'PREDICT COUNT(orders.* WHERE dates.weekend = 1, 0, 30, days) '
+            'FOR EACH customers.customer_id',
+        )
+    assert raised.value.details['reason'] == 'PQL_JOIN_AMBIGUOUS_FOREIGN_KEY'

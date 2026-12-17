@@ -75,9 +75,15 @@ def two_ways_to_one_table() -> Schema:
     return schema
 
 
-def test_an_ambiguous_link_is_refused_with_via_remedies_that_work(
+def test_an_ambiguous_link_is_refused_with_paths_that_work(
     two_ways_to_one_table: Schema,
 ) -> None:
+    """The refusal of two links lists one path for each; each listed path,
+    written into the query, gives the sums along its link.
+
+    Assumptions:
+    - `orders.user_id` and `orders.ship_user_id` both point at users.
+    """
     text = 'PREDICT SUM(orders.price, 0, 30, days) FOR EACH users.user_id'
     schema = two_ways_to_one_table
     with pytest.raises(StructuredDataError) as caught:
@@ -92,8 +98,9 @@ def test_an_ambiguous_link_is_refused_with_via_remedies_that_work(
         (orders.ts > anchor) & (orders.ts <= anchor + pd.Timedelta(days=30))
     ]
     for column in ('user_id', 'ship_user_id'):
-        assert f"via=['orders.{column}']" in said
-        query = PredictiveQuery(text, schema, via=[f'orders.{column}'])
+        path = f'orders.{column} -> orders.price'
+        assert f"'{path}'" in said
+        query = PredictiveQuery(text.replace('orders.price', path), schema)
         labels = query.labels(60, anchor_time=anchor).set_index('ENTITY').TARGET
         expected = (
             window.groupby(column).price.sum().reindex(range(60), fill_value=0)

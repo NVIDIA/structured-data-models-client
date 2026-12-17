@@ -2,20 +2,12 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""An aggregation whose table and entity meet at a shared parent.
+"""An aggregation whose table and entity meet only at a shared parent.
 
 `SUM(transactions.amount, 0, 30, days) FOR EACH cards.card_id`, where each
-card and each transaction point at a customer, has no route of links going
-only upward from transactions to cards. Both point up at customers, so each
-card's label is the total over the transactions of its customer: two cards of
-one customer carry the same total. A card with no customer, or with a
-customer id that names no customer, gets no label.
-
-A route going only upward always beats one through a shared parent; among
-shared parents the nearest wins. A `ROUTE_CHOSEN` warning is always given for
-a shared-parent route: it names the parent, lists every route found, and
-counts the entity rows left without a label. It never suggests
-`FOR EACH cards.customer_id`, which would change the entity.
+card and each transaction point at a customer, has no path that can be
+written: it would leave cards by `cards.customer_id`, not by their key. It
+is refused. A key from transactions to cards is followed.
 
 Each label is checked against a direct computation in pandas, at every anchor
 the context holds.
@@ -23,7 +15,6 @@ the context holds.
 
 from __future__ import annotations
 
-import re
 import warnings
 
 import pandas as pd
@@ -42,15 +33,10 @@ TRANSACTIONS = 40
 # Cards 0 and 1 share customer 0. Card 5 has no customer; cards 6 and 7 name
 # customers that do not exist.
 CARD_CUSTOMERS = [0, 0, 1, 2, 3, None, 98, 99, 4]
-UNLABELLED_CARDS = {5, 6, 7}
 
 
 def _days(n: int) -> pd.Timestamp:
     return ANCHOR + pd.Timedelta(days=n)
-
-
-def countries() -> pd.DataFrame:
-    return pd.DataFrame({'country_id': range(2)})
 
 
 def customers() -> pd.DataFrame:
@@ -93,14 +79,12 @@ def transactions() -> pd.DataFrame:
 
 
 FRAMES = {
-    'countries': countries,
     'customers': customers,
     'cards': cards,
     'merchants': merchants,
     'transactions': transactions,
 }
 KEYS = {
-    'countries': 'country_id',
     'customers': 'customer_id',
     'cards': 'card_id',
     'merchants': 'merchant_id',
@@ -119,12 +103,6 @@ TRANSACTIONS_TO_CARDS = Relationship(
 )
 TRANSACTIONS_TO_MERCHANTS = Relationship(
     'transactions', 'merchant_id', 'merchants', 'merchant_id'
-)
-CUSTOMERS_TO_COUNTRIES = Relationship(
-    'customers', 'country_id', 'countries', 'country_id'
-)
-MERCHANTS_TO_COUNTRIES = Relationship(
-    'merchants', 'country_id', 'countries', 'country_id'
 )
 
 SHARED_CUSTOMER = [CARDS_TO_CUSTOMERS, TRANSACTIONS_TO_CUSTOMERS]
@@ -146,12 +124,10 @@ def schema(links: list[Relationship]) -> Schema:
         )
 
 
-def labels_and_warnings(
-    query: str, links: list[Relationship]
-) -> tuple[pd.DataFrame, list[str]]:
-    """The context's labels, and the route warnings materializing gave."""
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
+def context_labels(query: str, links: list[Relationship]) -> pd.DataFrame:
+    """The context's labels, one row for each card at each anchor."""
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
         request = PredictiveQuery(query, schema(links)).materialize(
             indices=[0],
             model=KumoRelational(),
@@ -160,7 +136,7 @@ def labels_and_warnings(
         )
     table = request.payloads[0]['context']['instance_table']
     frame = pd.DataFrame(table['rows'], columns=table['columns'])
-    labels = pd.DataFrame(
+    return pd.DataFrame(
         {
             'entity': frame['__kumo_entity_ref_0'].astype(int),
             'anchor': pd.to_datetime(
@@ -169,8 +145,6 @@ def labels_and_warnings(
             'label': frame['TARGET'].astype(float),
         }
     )
-    said = [str(w.message) for w in caught]
-    return labels, [text for text in said if text.startswith('[ROUTE_CHOSEN]')]
 
 
 def total(anchor: pd.Timestamp, column: str, key: object) -> float:
@@ -203,83 +177,41 @@ def through_card(labels: pd.DataFrame) -> list[float]:
     ]
 
 
-def labelled_cards_at_the_anchor(labels: pd.DataFrame) -> list[int]:
-    return sorted(labels[labels.anchor == ANCHOR].entity)
-
-
 # --- a shared parent ---------------------------------------------------------
 
 
-def test_cards_count_the_transactions_of_their_customer():
-    labels, caught = labels_and_warnings(QUERY, SHARED_CUSTOMER)
-    assert labelled_cards_at_the_anchor(labels) == sorted(
-        set(range(len(CARD_CUSTOMERS))) - UNLABELLED_CARDS
-    ), labels
-    want = through_customer(labels)
-    assert labels.label.tolist() == want
-    assert any(want), 'nothing was reached'
-    # The customer with no transactions reaches nothing.
-    assert set(labels[labels.entity == 8].label) == {0.0}
-    assert len(caught) == 1, caught
-    assert 'customers' in caught[0], caught[0]
-    assert 'FOR EACH cards.customer_id' not in caught[0], caught[0]
+def test_a_route_through_a_shared_parent_is_refused():
+    """Cards and transactions meet only at customers: no path can be
+    written, and the query is refused.
 
-
-def test_two_cards_of_one_customer_both_carry_its_total():
-    labels, _ = labels_and_warnings(QUERY, SHARED_CUSTOMER)
-    first = labels[labels.entity == 0].set_index('anchor').label
-    second = labels[labels.entity == 1].set_index('anchor').label
-    assert len(first) and first.to_dict() == second.to_dict(), labels
-    assert first.loc[ANCHOR] == total(ANCHOR, 'customer_id', 0)
-    assert first.loc[ANCHOR] > 0
-
-
-def test_a_card_with_no_customer_or_a_missing_one_gets_no_label():
-    """Card 5 has no customer; cards 6 and 7 name customers that are not
-    there. They get no label, not 0, and the warning counts the three."""
-    labels, caught = labels_and_warnings(QUERY, SHARED_CUSTOMER)
-    assert len(labels), 'no example was labelled'
-    assert not UNLABELLED_CARDS & set(labels.entity), labels
-    assert len(caught) == 1, caught
-    assert re.search(rf'\b{len(UNLABELLED_CARDS)}\b', caught[0]), caught[0]
-
-
-# --- ranking -----------------------------------------------------------------
+    Assumptions:
+    - Cards and transactions each point at customers; nothing else links
+      them.
+    """
+    with pytest.raises(StructuredDataError) as raised:
+        PredictiveQuery(QUERY, schema(SHARED_CUSTOMER)).labels(
+            10, anchor_time=ANCHOR
+        )
+    assert raised.value.details['reason'] == 'PQL_JOIN_MISSING_FOREIGN_KEY'
 
 
 def test_an_upward_route_beats_a_shared_parent():
-    """transactions.card_id points at cards directly: that route is used,
-    not the one through customers."""
-    labels, _ = labels_and_warnings(
-        QUERY, SHARED_CUSTOMER + [TRANSACTIONS_TO_CARDS]
-    )
+    """transactions.card_id points at cards directly: that one key is
+    followed, not the route through customers.
+
+    Assumptions:
+    - The customer route would give other labels on this fixture.
+    """
+    labels = context_labels(QUERY, SHARED_CUSTOMER + [TRANSACTIONS_TO_CARDS])
     assert len(labels), 'no example was labelled'
     want = through_card(labels)
     assert want != through_customer(labels), 'the fixture tells nothing apart'
     assert labels.label.tolist() == want
 
 
-def test_the_nearer_shared_parent_is_used_and_both_are_listed():
-    """Cards and transactions meet at customers, two links, and again at
-    countries through merchants, four links. Customers is used."""
-    links = SHARED_CUSTOMER + [
-        CUSTOMERS_TO_COUNTRIES,
-        TRANSACTIONS_TO_MERCHANTS,
-        MERCHANTS_TO_COUNTRIES,
-    ]
-    labels, caught = labels_and_warnings(QUERY, links)
-    assert len(labels), 'no example was labelled'
-    assert labels.label.tolist() == through_customer(labels)
-    assert len(caught) == 1, caught
-    assert 'customers' in caught[0], caught[0]
-    assert 'countries' in caught[0], caught[0]
-
-
 def test_no_route_at_all_is_still_refused():
     """Cards point at customers and transactions at merchants: they meet
     nowhere."""
     with pytest.raises(StructuredDataError) as raised:
-        labels_and_warnings(
-            QUERY, [CARDS_TO_CUSTOMERS, TRANSACTIONS_TO_MERCHANTS]
-        )
+        context_labels(QUERY, [CARDS_TO_CUSTOMERS, TRANSACTIONS_TO_MERCHANTS])
     assert raised.value.code == 'INVALID_REQUEST', str(raised.value)
