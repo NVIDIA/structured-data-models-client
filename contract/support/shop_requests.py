@@ -27,7 +27,10 @@ _RANK = re.compile(
 _FORECAST = re.compile(r' FORECAST (\d+) TIMEFRAMES ')
 _COUNT_ORDERS = re.compile(r'^COUNT\(orders\.\*, (-?\d+), (-?\d+), days\) > 0$')
 _STATIC = re.compile(r"^users\.(\w+) (>|<|=) ('?[\w ]+'?)$")
-_SOME_ORDER = re.compile(r"^orders\.(\w+) (>|<|=) ('?[\w ]+'?)$")
+_SOME_ORDER = re.compile(
+    r'^COUNT\(orders\.\* WHERE orders\.(\w+) (>|<|=) (\'?[\w ]+\'?), '
+    r'-INF, 0, days\) > 0$'
+)
 #: The rows sent for a call, at most.
 _ROWS_PER_CALL = 10_000
 
@@ -94,8 +97,7 @@ class Shop:
     def admitted(self, condition: str | None, at: datetime) -> set[int]:
         r"""The users ``condition`` admits at ``at``: a column of the user
         compared with a literal, a count of orders in a window of it, or
-        a column of orders compared with a literal, read as some order up
-        to ``at`` meeting it (owner decision D5)."""
+        a count of the orders up to ``at`` whose column meets a literal."""
         if condition is None:
             return set(self.users)
         window = _COUNT_ORDERS.match(condition)

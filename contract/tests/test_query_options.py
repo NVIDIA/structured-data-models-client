@@ -41,7 +41,9 @@ FILTERED = {
     'filter.entity-text': "users.country = 'DE'",
     'filter.entity-aggregation': 'COUNT(orders.*, -60, 0, days) > 0',
     'filter.matches-none': 'users.age > 100',
-    'filter.event-column': 'orders.price > 5',
+    'filter.event-column': (
+        'COUNT(orders.* WHERE orders.price > 5, -INF, 0, days) > 0'
+    ),
     'filter.ranking': 'users.age > 22',
 }
 #: The named-entity cases, by id: the entities the query names.
