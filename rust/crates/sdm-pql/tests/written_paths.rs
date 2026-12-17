@@ -13,8 +13,8 @@ use sdm_pql::{Mode, Unparsed, ValidatedQuery, parse};
 mod fixtures;
 #[path = "fixtures/paths.rs"]
 mod paths;
-use fixtures::{Stated, link, table};
-use paths::{READER, Refusal, column, hop, join_of, with_values};
+use fixtures::{Stated, key, link, table};
+use paths::{READER, Refusal, hop, join_of, with_values};
 
 /// Employees and managers, orders with lines, customers and products,
 /// shipments to two addresses, and promotions linked to orders by a bridge.
@@ -176,9 +176,8 @@ fn a_written_path_prints_as_written() {
     assert_eq!(parsed.query.to_string_with(false, false), quoted);
 }
 
-/// `->` anywhere but after a column of an aggregation's path, before the
-/// aggregated column, is a syntax error; so is a path item of several
-/// columns.
+/// `->` anywhere but after an item of a path, before the column it reads,
+/// is a syntax error.
 ///
 /// Assumptions:
 /// - The queries are only parsed; no schema is read.
@@ -188,8 +187,6 @@ fn a_misplaced_arrow_is_a_syntax_error() {
         "PREDICT COUNT(orders.* -> orders.order_id, 0, 30, days) FOR EACH employees.employee_id",
         "PREDICT COUNT(orders.employee_id ->, 0, 30, days) FOR EACH employees.employee_id",
         "PREDICT orders.amount FOR EACH orders.order_id -> orders.customer_id",
-        "PREDICT COUNT(orders.(employee_id, customer_id) -> orders.*, 0, 30, days) \
-         FOR EACH employees.employee_id",
     ] {
         let Err(Unparsed::Refused(response)) = parse(text, Mode::Training, READER).outcome else {
             panic!("{text} was not refused as text");
@@ -213,8 +210,8 @@ fn a_written_path_is_the_join_s_hops() {
     assert_eq!(
         join_of(&validated.query.target_ast),
         (
-            column("employees.employee_id"),
-            column("orders.employee_id"),
+            key("employees.employee_id"),
+            key("orders.employee_id"),
             vec![
                 hop("employees.employee_id", "employees.manager_id"),
                 hop("employees.employee_id", "orders.employee_id"),
@@ -387,8 +384,8 @@ fn one_key_is_the_one_hop() {
     assert_eq!(
         join_of(&validated.query.target_ast),
         (
-            column("employees.employee_id"),
-            column("orders.employee_id"),
+            key("employees.employee_id"),
+            key("orders.employee_id"),
             vec![hop("employees.employee_id", "orders.employee_id")],
         )
     );
@@ -437,7 +434,7 @@ fn several_keys_are_listed_in_one_order() {
         reversed
             .links
             .iter()
-            .position(|l| l.from == column(name))
+            .position(|l| l.from == key(name))
             .unwrap()
     };
     let (bill, ship) = (at("shipments.bill_to"), at("shipments.ship_to"));
@@ -452,8 +449,8 @@ fn several_keys_are_listed_in_one_order() {
 
 /// With no path written and no foreign key to the entity's key, the
 /// refusal lists the caller's routes the query can write. It leaves out a
-/// route leaving the entity's table by another column, one passing a table
-/// of values, and one over a key of several columns.
+/// route leaving the entity's table by another column, and one passing a
+/// table of values.
 ///
 /// Assumptions:
 /// - The routes are the test's, as the caller would find them.
@@ -477,13 +474,6 @@ fn no_key_lists_the_routes_that_can_be_written() {
             hop("promotions.promotion_id", "order_promotions.promotion_id"),
             hop("order_promotions.status", &value),
             hop(&value, "orders.status"),
-        ],
-        vec![
-            hop(
-                "promotions.promotion_id",
-                "order_promotions.__kumo_key_6f72_6964",
-            ),
-            hop("order_promotions.order_id", "orders.order_id"),
         ],
     ];
     let text = "PREDICT SUM(orders.amount, 0, 30, days) FOR EACH promotions.promotion_id";
@@ -606,12 +596,16 @@ fn a_value_s_own_table_joins_by_the_step_alone() {
         ("employees.manager_id", "employees"),
     ] {
         let (joined, values) = with_values(&schema(), entity);
-        let key = format!("{}.{}", values.name, values.key);
+        let values_key = format!("{}.{}", values.name, values.key);
         let text = format!("PREDICT COUNT({aggregated}.*, 0, 30, days) FOR EACH {entity}");
         let validated = accepted_with(&text, &joined, vec![values], &Stated::new());
         assert_eq!(
             join_of(&validated.query.target_ast),
-            (column(&key), column(entity), vec![hop(&key, entity)]),
+            (
+                key(&values_key),
+                key(entity),
+                vec![hop(&values_key, entity)]
+            ),
             "{text}"
         );
     }
@@ -627,7 +621,7 @@ fn a_value_s_own_table_joins_by_the_step_alone() {
 #[test]
 fn a_value_s_route_leaves_its_table_by_the_key() {
     let (joined, values) = with_values(&schema(), "customers.city");
-    let key = format!("{}.{}", values.name, values.key);
+    let values_key = format!("{}.{}", values.name, values.key);
     let validated = accepted_with(
         "PREDICT SUM(orders.amount, 0, 30, days) FOR EACH customers.city",
         &joined,
@@ -637,10 +631,10 @@ fn a_value_s_route_leaves_its_table_by_the_key() {
     assert_eq!(
         join_of(&validated.query.target_ast),
         (
-            column(&key),
-            column("orders.customer_id"),
+            key(&values_key),
+            key("orders.customer_id"),
             vec![
-                hop(&key, "customers.city"),
+                hop(&values_key, "customers.city"),
                 hop("customers.customer_id", "orders.customer_id"),
             ],
         )
@@ -676,6 +670,6 @@ fn listing_the_last_hop_s_end_is_no_loop() {
     );
     assert_eq!(
         join_of(&validated.query.target_ast).1,
-        column("orders.employee_id")
+        key("orders.employee_id")
     );
 }

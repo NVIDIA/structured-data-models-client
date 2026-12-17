@@ -30,15 +30,17 @@ use sdm_contract::question::Question;
 /// query is refused (the run's own validation then says why).
 pub(crate) fn timed(
     description: &SourceDescription,
+    frames: Option<&FrameGraph>,
     query: &Question,
     facts: &HostFacts,
     zones: &dyn Zones,
 ) -> Result<Option<SourceDescription>, CoreError> {
     // Resolved as the run resolves the query, each key and link of several
-    // columns folded; a frame graph's description is folded already.
+    // columns folded; a frame graph's description is folded already, by
+    // the graph's folds.
     let folded = sdm_schema::fold::operational(description);
     let mut schema = sdm_schema::graph::from_description(&folded.description)?;
-    schema.folds = folded.folds;
+    schema.folds = frames.map_or(folded.folds, |f| f.folds().to_vec());
     let profile = Profile::resolve(&ProfileSpec {
         name: ProfileName::Relational,
         model: None,

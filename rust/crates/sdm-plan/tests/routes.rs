@@ -23,6 +23,15 @@ fn at(text: &str) -> ColumnRef {
     }
 }
 
+/// `table.column` as `FOR EACH` names it.
+fn entity_key(text: &str) -> HopKey {
+    let ColumnRef { table, column } = at(text);
+    HopKey {
+        table,
+        columns: vec![column],
+    }
+}
+
 /// A schema of `tables`, each `(name, key, time, columns)`, every column an
 /// integer key but those named, and `links`, `child.column->parent.column`.
 fn shape(tables: &[(&str, &str, Option<&str>, &[&str])], links: &[&str]) -> SchemaGraph {
@@ -109,7 +118,7 @@ fn kind(path: &JoinPath) -> u8 {
 /// The routes of the first kind a refusal lists from `start` to the
 /// entity's table, each read back from its hops.
 fn routes(graph: &SchemaGraph, entity: &str, start: &str) -> Vec<String> {
-    let planner = Planner::new(graph, &at(entity)).unwrap();
+    let planner = Planner::new(graph, &entity_key(entity));
     let goal = match planner.entity() {
         EntityPlan::Values(name) => name.clone(),
         _ => at(entity).table,
@@ -381,7 +390,7 @@ fn a_written_route_is_a_candidate_and_reads_into_its_path() {
         ),
     ];
     for (graph, entity, start, goal, hops, walked, steps) in cases {
-        let planner = Planner::new(&graph, &at(entity)).unwrap();
+        let planner = Planner::new(&graph, &entity_key(entity));
         assert!(
             planner.candidates(&goal, start).contains(&hops),
             "no route of {start} to {goal} is {hops:?}"
@@ -405,7 +414,7 @@ fn a_written_route_is_a_candidate_and_reads_into_its_path() {
 /// - No link joins `countries.country_id` and `transactions.customer_id`.
 #[test]
 fn hops_that_are_no_link_are_refused() {
-    let planner = Planner::new(&shop(), &at("countries.country_id")).unwrap();
+    let planner = Planner::new(&shop(), &entity_key("countries.country_id"));
     let skipped = [hop("countries.country_id", "transactions.customer_id")];
     assert!(planner.path(&skipped).is_err());
     assert!(planner.path(&[]).is_err());
@@ -420,7 +429,7 @@ fn hops_that_are_no_link_are_refused() {
 ///   transactions and up through merchants; no other route exists.
 #[test]
 fn candidates_are_every_route_of_every_kind_as_hops() {
-    let planner = Planner::new(&shop(), &at("countries.country_id")).unwrap();
+    let planner = Planner::new(&shop(), &entity_key("countries.country_id"));
     assert_eq!(
         planner.candidates("countries", "customers"),
         [
@@ -453,7 +462,7 @@ fn a_column_s_hops_are_read_from_the_table_it_is_read_on() {
             "profiles.user_id->users.user_id",
         ],
     );
-    let planner = Planner::new(&extended, &at("users.user_id")).unwrap();
+    let planner = Planner::new(&extended, &entity_key("users.user_id"));
     let cases = [
         (
             vec![hop("events.user_id", "users.user_id")],
@@ -495,7 +504,7 @@ fn a_column_s_hops_are_read_from_the_table_it_is_read_on() {
 /// - `transactions.customer_id` is not the transactions' key.
 #[test]
 fn a_column_s_hop_to_many_rows_is_refused() {
-    let planner = Planner::new(&shop(), &at("customers.customer_id")).unwrap();
+    let planner = Planner::new(&shop(), &entity_key("customers.customer_id"));
     let down = [hop("customers.customer_id", "transactions.customer_id")];
     assert!(planner.read_path(&down).is_err());
 }
@@ -507,7 +516,7 @@ fn a_column_s_hop_to_many_rows_is_refused() {
 /// - The path runs from transactions up to customers and up to countries.
 #[test]
 fn a_segment_is_walked_from_the_table_it_starts_at() {
-    let planner = Planner::new(&shop(), &at("countries.country_id")).unwrap();
+    let planner = Planner::new(&shop(), &entity_key("countries.country_id"));
     let path = planner
         .path(&[
             hop("countries.country_id", "customers.country_id"),

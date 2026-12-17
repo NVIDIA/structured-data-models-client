@@ -26,13 +26,13 @@ use serde::{Deserialize, Serialize};
 use crate::ops::{ColumnRef, Dtype, Span, Stype};
 
 /// The version of the validated-query format this build writes.
-pub const VALIDATED_QUERY_VERSION: u32 = 9;
+pub const VALIDATED_QUERY_VERSION: u32 = 10;
 
 /// A query PQL accepted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CheckedQuery {
-    /// What the query predicts for: the entity column, or a filter over it.
+    /// What the query predicts for: the entity's key, or a filter over it.
     pub entity: PqlNode,
     /// What the query predicts, joined to the entity's table.
     pub target: PqlNode,
@@ -103,6 +103,10 @@ pub enum NodeKind {
     Column {
         column: ColumnRef,
     },
+    /// The entity's key: its table and its columns in declared order.
+    Key {
+        key: HopKey,
+    },
     Constant {
         literal: PqlLiteral,
     },
@@ -141,8 +145,8 @@ pub enum NodeKind {
     /// on.
     Join {
         target: Box<PqlNode>,
-        lhs_key: ColumnRef,
-        rhs_key: ColumnRef,
+        lhs_key: HopKey,
+        rhs_key: HopKey,
         /// The hops from the table the join is read on to the target's, in
         /// that order: `lhs_key` is the first hop's start, `rhs_key` the
         /// last hop's end.
@@ -172,7 +176,9 @@ pub struct JoinHop {
     pub end: HopKey,
 }
 
-/// One side of a hop: a table and its key columns.
+/// One side of a hop: a table and its columns, one or several. A link's
+/// parent side is in the order of the parent's key; its child side is
+/// paired to it, column by column.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HopKey {

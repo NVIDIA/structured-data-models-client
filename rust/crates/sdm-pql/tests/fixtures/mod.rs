@@ -6,12 +6,29 @@
 //! and the routes between its tables as a test states them.
 
 use sdm_pql::Routes;
-use sdm_pql::ast::JoinHop;
-use sdm_pql::schema::{Column, ColumnKey, Link, TableDefinition};
+use sdm_pql::ast::{HopKey, JoinHop};
+use sdm_pql::schema::{Column, Link, TableDefinition};
 use sdm_pql::types::{Dtype, Stype};
 
-/// A table keyed by `key`, timed by `time`, of columns `(name, dtype,
-/// stype)` as the type names spell them.
+/// The columns `text` names: `a`, or `(a, b)` for several.
+fn columns(text: &str) -> Vec<String> {
+    match text.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
+        Some(several) => several.split(", ").map(str::to_owned).collect(),
+        None => vec![text.to_owned()],
+    }
+}
+
+/// `table.column`, or `table.(a, b)`, as a key.
+pub fn key(name: &str) -> HopKey {
+    let (table, written) = name.split_once('.').unwrap();
+    HopKey {
+        table: table.to_owned(),
+        columns: columns(written),
+    }
+}
+
+/// A table keyed by `key`, `a` or `(a, b)`, timed by `time`, of columns
+/// `(name, dtype, stype)` as the type names spell them.
 pub fn table(key: &str, time: Option<&str>, cols: &[(&str, &str, &str)]) -> TableDefinition {
     TableDefinition {
         cols: cols
@@ -22,7 +39,8 @@ pub fn table(key: &str, time: Option<&str>, cols: &[(&str, &str, &str)]) -> Tabl
                 stype: Stype::parse(stype).unwrap(),
             })
             .collect(),
-        pkey: Some(key.into()),
+        key: columns(key),
+        key_is_value: false,
         unique_cols: Vec::new(),
         time_col: time.map(str::to_owned),
         later_time_cols: Vec::new(),
@@ -31,15 +49,12 @@ pub fn table(key: &str, time: Option<&str>, cols: &[(&str, &str, &str)]) -> Tabl
     }
 }
 
-/// The link from `from` to `to`, each `table.column`.
+/// The link from `from` to `to`, each `table.column` or `table.(a, b)`,
+/// paired in the order written.
 pub fn link(from: &str, to: &str) -> Link {
-    let column = |name: &str| {
-        let (table, column) = name.split_once('.').unwrap();
-        ColumnKey::new(table, column)
-    };
     Link {
-        from: column(from),
-        to: column(to),
+        from: key(from),
+        to: key(to),
     }
 }
 

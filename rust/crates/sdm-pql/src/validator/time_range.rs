@@ -199,8 +199,8 @@ impl TimeRangeValidator<'_> {
                 if target_col_key.is_wildcard() {
                     (false, false, false, None)
                 } else {
-                    let mut is_fkey = self.schema.all_keys().contains(&&target_col_key);
-                    if table.pkey.as_deref() == Some(column.as_str()) {
+                    let mut is_fkey = self.schema.all_keys().contains(&target_col_key);
+                    if table.key_column() == Some(column.as_str()) {
                         is_fkey = false;
                     }
                     let target_col = table.cols.iter().find(|c| c.name == column).cloned();
@@ -356,7 +356,6 @@ impl TimeRangeValidator<'_> {
                 ))),
             };
         };
-        let date = &named.column;
         let at = named
             .location
             .map_or_else(|| loc_start(node), |l| l.message_start());
@@ -368,26 +367,24 @@ impl TimeRangeValidator<'_> {
                 named.location.and_then(Span::at),
             ))
         };
+        let holding = &named.key.table;
         let theirs = self
             .schema
-            .table(&date.table_name)
-            .map(|t| dates(&date.table_name, t))
+            .table(holding)
+            .map(|t| dates(holding, t))
             .unwrap_or_default();
-        if !theirs.contains(date) {
+        let Some(date) = named.key.single().filter(|date| theirs.contains(date)) else {
             let held = match theirs.as_slice() {
-                [] => format!("Table {} has no date.", date.table_name),
+                [] => format!("Table {holding} has no date."),
                 some => format!("Its dates are {}.", listed(some)),
             };
             return Err(not_a_candidate(
                 "Not a date",
-                format!(
-                    "ON {date} names no date of table {}. {held}",
-                    date.table_name
-                ),
+                format!("ON {} names no date of table {holding}. {held}", named.key),
             ));
-        }
+        };
         if date.table_name == *table {
-            return Ok(date.clone());
+            return Ok(date);
         }
         if !own.is_empty() {
             return Err(not_a_candidate(
@@ -409,7 +406,7 @@ impl TimeRangeValidator<'_> {
                 ),
             ));
         }
-        Ok(date.clone())
+        Ok(date)
     }
 
     /// The refusal of `node`'s window, over a table with no date and no

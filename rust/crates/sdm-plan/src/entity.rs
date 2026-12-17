@@ -2,9 +2,9 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! What `FOR EACH T.c` names, resolved once before any route is searched:
-//! `T`'s key; else a table of the column's values (`per-value-entities.md`),
-//! a foreign key's included.
+//! What `FOR EACH T.c` or `FOR EACH T.(a, b)` names, resolved once before
+//! any route is searched: `T`'s key; else, for one column, a table of the
+//! column's values (`per-value-entities.md`), a foreign key's included.
 //!
 //! The entity's table of values, where it is one, joins the graph a query
 //! is resolved against and searched over: a table keyed by the value,
@@ -14,6 +14,7 @@ use sdm_contract::graph::{GraphColumn, GraphLink, GraphTable, SchemaGraph};
 use sdm_contract::names;
 use sdm_contract::ops::{ColumnRef, Dtype, Stype};
 use sdm_contract::plan::{EntityPlan, QueryTable};
+use sdm_contract::pql::HopKey;
 
 /// The type of a table of values' key over a column of `dtype`: its own,
 /// or its elements' for a list, each of whose elements is a value; `None`
@@ -28,22 +29,29 @@ fn element_dtype(dtype: Dtype) -> Option<Dtype> {
     }
 }
 
-/// How the entity `column` resolves against `graph`, and the name of the
-/// table of its values where it is one.
-fn resolve(graph: &SchemaGraph, column: &ColumnRef) -> Resolved {
-    let Some(table) = graph.table(&column.table) else {
+/// How the entity `key` resolves against `graph`: its table's key, in any
+/// order; one other column, whose values a table holds; or nothing.
+fn resolve(graph: &SchemaGraph, key: &HopKey) -> Resolved {
+    let Some(table) = graph.table(&key.table) else {
         return Resolved::Unresolved;
     };
-    let Some(held) = table.column(&column.column) else {
+    if key.columns.iter().any(|c| table.column(c).is_none()) {
         return Resolved::Unresolved;
-    };
-    if table.single_key() == Some(column.column.as_str()) {
+    }
+    if crate::same_columns(&table.key, &key.columns) {
         return Resolved::Key;
     }
-    if element_dtype(held.dtype).is_none() {
-        return Resolved::Unresolved;
+    match key.columns.as_slice() {
+        [column]
+            if table
+                .column(column)
+                .and_then(|c| element_dtype(c.dtype))
+                .is_some() =>
+        {
+            Resolved::Values
+        }
+        _ => Resolved::Unresolved,
     }
-    Resolved::Values
 }
 
 enum Resolved {
@@ -67,15 +75,19 @@ pub(crate) struct Entity {
     pub values: Vec<String>,
 }
 
-/// The entity `column` resolved against `graph`, folded.
-pub(crate) fn entity(graph: &SchemaGraph, column: &ColumnRef) -> Entity {
-    let resolved = resolve(graph, column);
+/// The entity `key` resolved against `graph`.
+pub(crate) fn entity(graph: &SchemaGraph, key: &HopKey) -> Entity {
+    let resolved = resolve(graph, key);
     let mut tables: Vec<QueryTable> = Vec::new();
     let links: Vec<GraphLink> = graph.links.clone();
     let entity = match resolved {
         Resolved::Key => EntityPlan::Key,
         Resolved::Unresolved => EntityPlan::Unresolved,
         Resolved::Values => {
+            let column = ColumnRef {
+                table: key.table.clone(),
+                column: key.columns[0].clone(),
+            };
             let name = names::value_table(&column.table, &column.column);
             tables.push(QueryTable {
                 name: name.clone(),
@@ -190,6 +202,14 @@ mod tests {
         }
     }
 
+    /// `table.column` as `FOR EACH` names it.
+    fn key(table: &str, column: &str) -> HopKey {
+        HopKey {
+            table: table.to_owned(),
+            columns: vec![column.to_owned()],
+        }
+    }
+
     /// Customers, their orders, and the customers' cities.
     fn shop() -> SchemaGraph {
         let city = GraphColumn {
@@ -226,7 +246,7 @@ mod tests {
     #[test]
     fn a_column_resolves_as_a_key_a_link_or_values() {
         let graph = shop();
-        let resolved = |t: &str, c: &str| entity(&graph, &at(t, c)).entity;
+        let resolved = |t: &str, c: &str| entity(&graph, &key(t, c)).entity;
         assert_eq!(resolved("customers", "cid"), EntityPlan::Key);
         assert_eq!(
             resolved("orders", "cid"),
@@ -243,7 +263,7 @@ mod tests {
     fn a_table_of_values_is_keyed_by_the_column_and_linked_to_it() {
         let graph = shop();
         let city = at("customers", "city");
-        let resolved = entity(&graph, &city);
+        let resolved = entity(&graph, &key("customers", "city"));
         let [table] = resolved.tables.as_slice() else {
             panic!("{:?}", resolved.tables)
         };
@@ -278,11 +298,11 @@ mod tests {
         });
         let to_city = GraphLink::one("orders", "city", "customers", "city");
         graph.links.push(to_city.clone());
-        let resolved = entity(&graph, &at("orders", "oid"));
+        let resolved = entity(&graph, &key("orders", "oid"));
         assert!(resolved.tables.is_empty());
         assert!(resolved.graph.links.contains(&to_city));
         let city = at("customers", "city");
-        let resolved = entity(&graph, &city);
+        let resolved = entity(&graph, &key("customers", "city"));
         let [table] = resolved.tables.as_slice() else {
             panic!("{:?}", resolved.tables)
         };

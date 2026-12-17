@@ -680,12 +680,12 @@ fn accepted_queries_resolve_columns_windows_and_model_options() {
             "RELATIONAL",
         );
         assert!(
-            matches!(&query.entity.kind, NodeKind::Column { column } if column.table == "users" && column.column == "user_id")
+            matches!(&query.entity.kind, NodeKind::Key { key } if key.table == "users" && key.columns == ["user_id"])
         );
         let parts = nodes(&query.target);
         assert!(parts.iter().any(|n| matches!(n, NodeKind::Aggregation { aggregation: Aggregation::Sum, window: Some(w), .. } if w.start == Some(0) && w.end == end && w.unit == expected_unit)));
         assert!(parts.iter().any(|n| matches!(n, NodeKind::Column { column } if column.table == "orders" && column.column == "quantity")));
-        assert!(parts.iter().any(|n| matches!(n, NodeKind::Join { lhs_key, rhs_key, .. } if lhs_key.column == "user_id" && rhs_key.column == "user_id")));
+        assert!(parts.iter().any(|n| matches!(n, NodeKind::Join { lhs_key, rhs_key, .. } if lhs_key.columns == ["user_id"] && rhs_key.columns == ["user_id"])));
     }
     let quoted = accepted(
         "PREDICT SUM(`Order Lines`.`Unit Price`, 0, 30, days) FOR EACH Customers.`Customer ID`",
@@ -693,7 +693,7 @@ fn accepted_queries_resolve_columns_windows_and_model_options() {
         "RELATIONAL",
     );
     assert!(
-        matches!(&quoted.entity.kind, NodeKind::Column { column } if column.table == "Customers" && column.column == "Customer ID")
+        matches!(&quoted.entity.kind, NodeKind::Key { key } if key.table == "Customers" && key.columns == ["Customer ID"])
     );
     assert!(nodes(&quoted.target).iter().any(|n| matches!(n, NodeKind::Column { column } if column.table == "Order Lines" && column.column == "Unit Price")));
     let ranked = accepted(

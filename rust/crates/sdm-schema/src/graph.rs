@@ -9,7 +9,6 @@
 //! (`composite-keys.md`).
 
 use sdm_contract::graph::{GraphColumn, GraphLink, GraphTable, SchemaGraph};
-use sdm_contract::names::folded_key;
 use sdm_contract::ops::{ColumnRef, Dtype, HeldSchema, SourceDescription, Stype};
 use sdm_contract::{CoreError, Detail, Sentence};
 
@@ -172,66 +171,6 @@ pub fn with_hidden(mut graph: SchemaGraph) -> SchemaGraph {
     graph
 }
 
-/// `graph` as a query is resolved against it: each key of several columns
-/// keyed by the one column it is folded into ([`folded_key`]), and each
-/// link between such keys a link between the folded columns at its two
-/// ends, where it stands; each of the graph's hidden columns
-/// ([`SchemaGraph::folds`]) added last to its table. A graph with neither
-/// is as it is.
-pub fn folded(graph: &SchemaGraph) -> SchemaGraph {
-    // A key, or a link's end, is folded where the graph holds its fold:
-    // every key of several columns, and a key of one date or timestamp
-    // column (`date-keys.md`).
-    let folded_at = |table: &str, columns: &[String]| {
-        graph
-            .folds
-            .iter()
-            .any(|f| f.table == table && f.parts.as_slice() == columns)
-    };
-    if graph.folds.is_empty() {
-        return graph.clone();
-    }
-    let mut out = graph.clone();
-    for fold in &graph.folds {
-        if let Some(table) = out.tables.iter_mut().find(|t| t.name == fold.table)
-            && table.column(&fold.column).is_none()
-        {
-            table.columns.push(GraphColumn {
-                name: fold.column.clone(),
-                dtype: Dtype::String,
-                stype: Stype::Id,
-            });
-        }
-    }
-    for table in &mut out.tables {
-        if !table.key.is_empty() && folded_at(&table.name, &table.key) {
-            table.key = vec![folded_key(&table.key)];
-        }
-    }
-    for at in 0..graph.links.len() {
-        let link = &graph.links[at];
-        if !(folded_at(&link.child, &link.child_columns)
-            && folded_at(&link.parent, &link.parent_columns))
-        {
-            continue;
-        }
-        let source = folded_key(&link.child_columns);
-        let target = folded_key(&link.parent_columns);
-        if let Some(table) = out.tables.iter_mut().find(|t| t.name == link.parent)
-            && table.key.is_empty()
-        {
-            table.key = vec![target.clone()];
-        }
-        out.links[at] = GraphLink {
-            child: link.child.clone(),
-            child_columns: vec![source],
-            parent: link.parent.clone(),
-            parent_columns: vec![target],
-        };
-    }
-    out
-}
-
 /// A link of one column, `[foreign key, referenced key]`.
 fn single(link: &[ColumnRef]) -> Result<GraphLink, CoreError> {
     let [child, parent] = link else {
@@ -287,7 +226,7 @@ mod tests {
     }
 
     #[test]
-    fn a_link_keeps_its_direction_and_a_composite_link_folds_in_place() {
+    fn a_link_keeps_its_direction_and_a_composite_link_its_pairs() {
         let graph = from_held(&held(serde_json::json!({
             "tables": [
                 {"name": "offers", "source": {"source": ["offers"]}, "columns": [
@@ -309,15 +248,6 @@ mod tests {
         assert_eq!(graph.links.len(), 2);
         assert_eq!(graph.links[1].child, "lines");
         assert_eq!(graph.links[1].parent_columns, graph.tables[0].key);
-        let folded = folded(&graph);
-        let name = folded_key(&["a".into(), "b".into()]);
-        assert_eq!(folded.tables[0].key, std::slice::from_ref(&name));
-        assert!(folded.tables[1].column(&name).is_some());
-        assert_eq!(
-            folded.links[1].single(),
-            Some((name.as_str(), name.as_str()))
-        );
-        assert_eq!(folded.links[0], graph.links[0]);
     }
 
     #[test]
@@ -340,7 +270,7 @@ mod tests {
                     {"table": "offers", "column": "a"}, {"table": "offers", "column": "b"}]]},
         })))
         .unwrap();
-        let name = folded_key(&["a".into(), "b".into()]);
+        let name = sdm_contract::names::folded_key(&["a".into(), "b".into()]);
         let fold = |table: &str| sdm_contract::graph::FoldedKey {
             table: table.into(),
             column: name.clone(),

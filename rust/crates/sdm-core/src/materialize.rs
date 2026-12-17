@@ -848,6 +848,8 @@ fn shape(node: &PqlNode, entity_table: &str, plan: &Plan) -> Result<Shape, CoreE
         }
         NodeKind::Filter { .. } => Err(invariant(Invariant::FilterInAnAggregation)),
         NodeKind::Constant { .. } => Err(invariant(Invariant::TargetNotConstant)),
+        // The entity's key is read as its column ([`crate::pql::HiddenKeys`]).
+        NodeKind::Key { .. } => Err(invariant(Invariant::EntityIsColumn)),
     }
 }
 
@@ -3853,7 +3855,13 @@ fn resolved(
     }
     // Use the same effective clocks as materialization and labels. A counted
     // table can acquire a clock through a linked table for this query alone.
-    match clock::timed(&description, &inputs.query, &inputs.facts, &*inputs.zones) {
+    match clock::timed(
+        &description,
+        inputs.frames.as_ref(),
+        &inputs.query,
+        &inputs.facts,
+        &*inputs.zones,
+    ) {
         Ok(Some(timed)) => description = timed,
         Ok(None) => {}
         Err(_) => return (None, None, None, false),
@@ -3861,18 +3869,24 @@ fn resolved(
     // Resolved as the run resolves it, each key of several columns folded
     // (`composite-keys.md`); a frame graph's description was folded as the
     // graph was prepared.
-    if inputs.frames.is_none() {
-        description = sdm_schema::fold::operational(&description).description;
-    }
+    let folds = match &inputs.frames {
+        Some(frames) => frames.folds().to_vec(),
+        None => {
+            let folded = sdm_schema::fold::operational(&description);
+            description = folded.description;
+            folded.folds
+        }
+    };
     description = sdm_schema::derive::operational(&description).0;
     let profile = Profile::resolve(&ProfileSpec {
         name: ProfileName::Relational,
         model: None,
         capabilities: Default::default(),
     });
-    let Ok(schema) = sdm_schema::graph::from_description(&description) else {
+    let Ok(mut schema) = sdm_schema::graph::from_description(&description) else {
         return (None, None, None, false);
     };
+    schema.folds = folds;
     match crate::pql::resolve(
         &inputs.query,
         &schema,
@@ -3882,6 +3896,7 @@ fn resolved(
     ) {
         Ok(validation) => {
             let facts = validation.facts(&schema);
+            let validation = validation.for_engine(&schema);
             let links = match (&validation.query, &validation.plan, &facts) {
                 (Some(query), Some(plan), Some(facts)) => matches!(
                     target_shape(&query.target, &facts.entity_table, plan),
@@ -4124,7 +4139,7 @@ pub(crate) async fn one(
     let lookup_frames = frames.clone();
     // Each table with no date of its own, dated for this query by the row
     // its windows' `ON` reads through links.
-    if let Some(timed) = clock::timed(&description, &query, &facts, &*zones)? {
+    if let Some(timed) = clock::timed(&description, frames.as_ref(), &query, &facts, &*zones)? {
         match &frames {
             None => description = timed,
             Some(graph) => {
@@ -4191,6 +4206,9 @@ pub(crate) async fn one(
     let mut query_schema = sdm_schema::graph::from_description(&description)?;
     query_schema.folds = folds.clone();
     let validation = crate::pql::resolve(&query, &query_schema, &profile, &facts, &*zones)?;
+    // A key of several columns the entity names, in declared order.
+    let composite_parts = validation.entity_parts();
+    let validation = validation.for_engine(&query_schema);
     // Literal warnings belong to validate_query: a public call validates its query
     // before it materializes it (`PredictiveQuery._resolve`), so this run,
     // which reads the same literals, does not give it again.
@@ -4294,19 +4312,14 @@ pub(crate) async fn one(
     };
     let asked = asked(&validated, &plan)?;
     let mut original_indices = indices.clone();
-    let indices = if validation.composite_parts.is_empty() {
+    let indices = if composite_parts.is_empty() {
         indices
     } else {
         let table = graph
             .table(&asked.entity_table)
             .ok_or_else(|| internal("tuple entity absent"))?;
-        composite::validate(asker, table, frames.as_ref(), &validation.composite_parts).await?;
-        composite::indices(
-            &indices,
-            table,
-            frames.as_ref(),
-            &validation.composite_parts,
-        )?
+        composite::validate(asker, table, frames.as_ref(), &composite_parts).await?;
+        composite::indices(&indices, table, frames.as_ref(), &composite_parts)?
     };
     // A column of the entity's row in a windowed target is read as it is
     // now at every anchor (D4, owner, 3 Dec), which can leak; said.
@@ -4742,13 +4755,8 @@ pub(crate) async fn one(
                     return Err(error);
                 }
             }
-            if !validation.composite_parts.is_empty() {
-                return composite::indices(
-                    &indices,
-                    entity,
-                    frames.as_ref(),
-                    &validation.composite_parts,
-                );
+            if !composite_parts.is_empty() {
+                return composite::indices(&indices, entity, frames.as_ref(), &composite_parts);
             }
             let held = match &frames {
                 Some(frames) => frames.column_type(&entity.name, &key)?,
@@ -5748,7 +5756,7 @@ pub(crate) async fn one(
         )
         .await?;
         let mut walked = walked;
-        if !validation.composite_parts.is_empty() {
+        if !composite_parts.is_empty() {
             composite::wire_parts(&mut walked.tables, &folds)?;
         }
         if let (Some(values), Some(&earliest)) = (&values, anchors.iter().min()) {
@@ -5851,12 +5859,7 @@ pub(crate) async fn one(
         };
         answering += built.answering;
         gathered.push((
-            identity::retain(
-                built.bytes,
-                entity,
-                frames.as_ref(),
-                &validation.composite_parts,
-            )?,
+            identity::retain(built.bytes, entity, frames.as_ref(), &composite_parts)?,
             u64::try_from(num_test).map_err(|_| internal("a call's rows past u64"))?,
         ));
     }
@@ -9121,10 +9124,14 @@ mod tests {
             time_column: Some(column("orders", "ts")),
             dated: sdm_contract::pql::Dated::Own,
         });
+        let key = |table: &str, column: &str| sdm_contract::pql::HopKey {
+            table: table.to_owned(),
+            columns: vec![column.to_owned()],
+        };
         node(NodeKind::Join {
             target: Box::new(count),
-            lhs_key: column("users", "user_id"),
-            rhs_key: column("orders", "user_id"),
+            lhs_key: key("users", "user_id"),
+            rhs_key: key("orders", "user_id"),
             hops: orders_to_users().hops(),
         })
     }
@@ -9265,8 +9272,10 @@ mod lifted {
             capabilities: Default::default(),
         });
         lift(&mut profile.capabilities);
-        let validation =
-            crate::pql::resolve(query, &schema(timed), &profile, &facts(), &NoZones).unwrap();
+        let schema = schema(timed);
+        let validation = crate::pql::resolve(query, &schema, &profile, &facts(), &NoZones)
+            .unwrap()
+            .for_engine(&schema);
         match (validation.query, validation.plan) {
             (Some(query), Some(plan)) => Ok((query, plan)),
             _ => Err(validation.diagnostics.into_iter().map(|d| d.code).collect()),

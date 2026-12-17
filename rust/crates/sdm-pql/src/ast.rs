@@ -201,18 +201,77 @@ pub struct Base {
     pub location: Option<Location>,
 }
 
-/// A column written before an aggregation's own, `->` after it.
+/// An item written before a column, `->` after it: one column, or a key of
+/// several written `t.(a, b)`, its columns as written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PathItem {
-    pub column: ColumnKey,
+    pub key: HopKey,
     pub location: Option<Location>,
 }
 
-/// One side of a hop: a table and the columns it matches on, one for now.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A key: a table and its columns, one or several. A hop's sides are in
+/// their link's pair order; a link's parent side in the key's declared order.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct HopKey {
     pub table: String,
     pub columns: Vec<String>,
+}
+
+impl HopKey {
+    /// `column` alone.
+    pub fn column(column: &ColumnKey) -> Self {
+        HopKey {
+            table: column.table_name.clone(),
+            columns: vec![column.col_name.clone()],
+        }
+    }
+
+    /// Whether `other` has the same table and columns, in any order.
+    pub fn same(&self, other: &HopKey) -> bool {
+        self.table == other.table
+            && self.columns.len() == other.columns.len()
+            && self.columns.iter().all(|c| other.columns.contains(c))
+            && other.columns.iter().all(|c| self.columns.contains(c))
+    }
+
+    /// The one column, where there is one.
+    pub fn single(&self) -> Option<ColumnKey> {
+        match self.columns.as_slice() {
+            [column] => Some(ColumnKey::new(&self.table, column)),
+            _ => None,
+        }
+    }
+
+    /// Each column, with its table.
+    pub fn column_keys(&self) -> Vec<ColumnKey> {
+        self.columns
+            .iter()
+            .map(|column| ColumnKey::new(&self.table, column))
+            .collect()
+    }
+
+    /// As a query writes it, `t.c` or `t.(a, b)`, a name quoted where it
+    /// needs to be.
+    pub fn written(&self) -> String {
+        let table = names::quote_name(&self.table);
+        match self.columns.as_slice() {
+            [column] => format!("{table}.{}", names::quote_name(column)),
+            columns => {
+                let quoted: Vec<String> = columns.iter().map(|c| names::quote_name(c)).collect();
+                format!("{table}.({})", quoted.join(", "))
+            }
+        }
+    }
+}
+
+/// `t.c` or `t.(a, b)`, unquoted, as a message names a key.
+impl std::fmt::Display for HopKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.columns.as_slice() {
+            [column] => write!(f, "{}.{column}", self.table),
+            columns => write!(f, "{}.({})", self.table, columns.join(", ")),
+        }
+    }
 }
 
 /// One link a join follows, read from the entity's side.
@@ -250,8 +309,8 @@ pub enum Kind {
         name: ColumnKey,
         /// Whether a `COUNT` aggregates this column (`_count_col`).
         count_col: bool,
-        /// The columns written before this one, its first a column of the
-        /// table it is read on; empty where none is written. Not children.
+        /// The items written before this column, its first on the table it
+        /// is read on; empty where none is written. Not children.
         path: Vec<PathItem>,
     },
     Constant {
@@ -287,14 +346,14 @@ pub enum Kind {
         on: Vec<PathItem>,
         /// How each aggregated row reaches the row holding its date.
         dated: Dated,
-        /// The columns written before the aggregated one, in order; empty
+        /// The items written before the aggregated column, in order; empty
         /// where none is written. Not children: no check reads them as such.
         path: Vec<PathItem>,
     },
     Join {
         rhs_target: NodeRef,
-        lhs_key: ColumnKey,
-        rhs_key: ColumnKey,
+        lhs_key: HopKey,
+        rhs_key: HopKey,
         /// The entity's side first: `lhs_key` is the first hop's start,
         /// `rhs_key` the last hop's end.
         hops: Vec<JoinHop>,
@@ -563,18 +622,12 @@ pub fn aggregation(
 /// `Join(rhs_target=..., lhs_key=..., rhs_key=...)`: its keys are the first
 /// hop's start and the last hop's end; its types and location, the target's.
 pub fn join(rhs_target: NodeRef, hops: Vec<JoinHop>) -> Built {
-    let key = |side: &HopKey| match side.columns.as_slice() {
-        [column] => Ok(ColumnKey::new(&side.table, column)),
-        _ => Err(BuildError::Syntax(
-            "a join's hop matches one column on each side".to_string(),
-        )),
-    };
     let (Some(first), Some(last)) = (hops.first(), hops.last()) else {
         return Err(BuildError::Syntax(
             "a join follows one hop or more".to_string(),
         ));
     };
-    let (lhs_key, rhs_key) = (key(&first.start)?, key(&last.end)?);
+    let (lhs_key, rhs_key) = (first.start.clone(), last.end.clone());
     let node = finish(wrap(
         Base::default(),
         Kind::Join {
@@ -870,8 +923,7 @@ pub fn render(node: &NodeRef, rich: bool) -> String {
     let n = node.borrow();
     match &n.kind {
         Kind::Column { name, path, .. } => {
-            let mut written: Vec<String> =
-                path.iter().map(|item| names::fqn(&item.column)).collect();
+            let mut written: Vec<String> = path.iter().map(|item| item.key.written()).collect();
             written.push(names::fqn(name));
             written.join(" -> ")
         }
@@ -926,8 +978,7 @@ pub fn render(node: &NodeRef, rich: bool) -> String {
             let name = maybe_bold(aggr.value(), rich);
             let mut target = render(target, rich);
             if !path.is_empty() {
-                let written: Vec<String> =
-                    path.iter().map(|item| names::fqn(&item.column)).collect();
+                let written: Vec<String> = path.iter().map(|item| item.key.written()).collect();
                 target = format!("{} -> {target}", written.join(" -> "));
             }
             match aggr_time_range {
@@ -941,7 +992,7 @@ pub fn render(node: &NodeRef, rich: bool) -> String {
                         [] => String::new(),
                         items => {
                             let written: Vec<String> =
-                                items.iter().map(|item| names::fqn(&item.column)).collect();
+                                items.iter().map(|item| item.key.written()).collect();
                             format!(" {} {}", maybe_bold("ON", rich), written.join(" -> "))
                         }
                     };
@@ -1060,7 +1111,8 @@ pub fn all_query_columns(node: &NodeRef) -> Vec<ColumnKey> {
     out
 }
 
-/// `all_join_columns`: the keys of every join in the subtree, each once.
+/// `all_join_columns`: the columns of every join's keys in the subtree,
+/// each once.
 pub fn all_join_columns(node: &NodeRef) -> Vec<ColumnKey> {
     let mut out: Vec<ColumnKey> = Vec::new();
     let mut push = |key: ColumnKey| {
@@ -1078,8 +1130,13 @@ pub fn all_join_columns(node: &NodeRef) -> Vec<ColumnKey> {
         for key in all_join_columns(rhs_target) {
             push(key);
         }
-        push(lhs_key.clone());
-        push(rhs_key.clone());
+        for key in lhs_key
+            .column_keys()
+            .into_iter()
+            .chain(rhs_key.column_keys())
+        {
+            push(key);
+        }
         return out;
     }
     for child in children(node) {

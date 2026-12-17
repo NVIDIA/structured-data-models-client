@@ -10,6 +10,7 @@
 //! later time column, blank in the model input while after an anchor, and
 //! the date `ON` names a window by: of the table, of a row it links to, or
 //! of a row the route's turn links to, whose rows the window then counts.
+//! Also routes over a link of several columns, written as column tuples.
 
 #[allow(
     dead_code,
@@ -2688,5 +2689,298 @@ fn a_repeated_unique_value_stops_the_examples_route() {
             Some(&sdm_contract::Detail::text("products.product_code")),
             Some(&sdm_contract::Detail::Scalar(Scalar::UInt64(1)))
         )
+    );
+}
+
+/// Stores; their budgets, keyed by store and month, each opened on its day,
+/// as `(store, month, day)`; and sales, each naming a budget by store and
+/// month, as `(sale, store, month, amount, day)`, dated on their own day
+/// where `sales_dated`, else undated and the budgets dated instead. Days
+/// are counted from the anchor.
+struct Budgets {
+    opened: Vec<(i64, i64, i64)>,
+    sales: Vec<(i64, i64, Option<i64>, f64, i64)>,
+    sales_dated: bool,
+}
+
+impl Budgets {
+    /// Sale 16 names no month and sale 17 a month no budget holds; sale 13
+    /// falls after the window, sale 14 before the anchor, and sales 8 and 9
+    /// long before it, giving the context a past to draw from.
+    fn new() -> Budgets {
+        Budgets {
+            opened: vec![(1, 1, 5), (1, 2, 40), (2, 1, 10), (2, 2, -30)],
+            sales: vec![
+                (8, 1, Some(2), 4.0, -100),
+                (9, 2, Some(2), 6.0, -60),
+                (10, 1, Some(1), 5.0, 2),
+                (11, 1, Some(2), 7.0, 10),
+                (12, 2, Some(1), 3.0, 5),
+                (13, 2, Some(2), 4.0, 40),
+                (14, 1, Some(2), 1.0, -5),
+                (15, 2, Some(1), 2.0, 20),
+                (16, 1, None, 9.0, 3),
+                (17, 2, Some(9), 6.0, 4),
+            ],
+            sales_dated: true,
+        }
+    }
+
+    fn tables(&self) -> Vec<(&'static str, ArrowData)> {
+        let ints = |values: Vec<i64>| Arc::new(Int64Array::from(values)) as ArrayRef;
+        let (opened, sales) = (&self.opened, &self.sales);
+        vec![
+            ("stores", arrow(vec![("store_key", ints(vec![1, 2]))])),
+            (
+                "budget",
+                arrow(vec![
+                    ("store_key", ints(opened.iter().map(|b| b.0).collect())),
+                    ("month", ints(opened.iter().map(|b| b.1).collect())),
+                    (
+                        "opened",
+                        days(&opened.iter().map(|b| b.2).collect::<Vec<_>>()),
+                    ),
+                ]),
+            ),
+            (
+                "sales",
+                arrow(vec![
+                    ("sale_key", ints(sales.iter().map(|s| s.0).collect())),
+                    ("store_key", ints(sales.iter().map(|s| s.1).collect())),
+                    (
+                        "month",
+                        Arc::new(Int64Array::from(
+                            sales.iter().map(|s| s.2).collect::<Vec<_>>(),
+                        )),
+                    ),
+                    (
+                        "amount",
+                        Arc::new(Float64Array::from(
+                            sales.iter().map(|s| s.3).collect::<Vec<_>>(),
+                        )),
+                    ),
+                    (
+                        "sold_at",
+                        days(&sales.iter().map(|s| s.4).collect::<Vec<_>>()),
+                    ),
+                ]),
+            ),
+        ]
+    }
+
+    /// The frame graph: each table's key, budgets keyed by store and month;
+    /// the time of sales or of budgets; budgets linked to their store, and
+    /// sales to their budget by both columns.
+    fn graph(&self) -> Attachment {
+        let mut schema = described(self.tables());
+        for table in schema["tables"].as_array_mut().unwrap() {
+            let (key, time) = match table["name"].as_str().unwrap() {
+                "stores" => (vec!["store_key"], None),
+                "budget" => (
+                    vec!["store_key", "month"],
+                    (!self.sales_dated).then_some("opened"),
+                ),
+                _ => (vec!["sale_key"], self.sales_dated.then_some("sold_at")),
+            };
+            table["primary_key"] = serde_json::json!(key);
+            table["time_column"] = time.map_or(Value::Null, Value::from);
+        }
+        let at = |table: &str, column: &str| serde_json::json!({"table": table, "column": column});
+        schema["links"] =
+            serde_json::json!([[at("budget", "store_key"), at("stores", "store_key")]]);
+        let inference = schema
+            .get_mut("inference")
+            .expect("a described schema's inference");
+        inference["links"] = serde_json::json!([]);
+        inference["composite_links"] = serde_json::json!([[
+            at("sales", "store_key"),
+            at("sales", "month"),
+            at("budget", "store_key"),
+            at("budget", "month")
+        ]]);
+        prepared(self.tables(), &schema)
+    }
+}
+
+/// Each budget's sales in the 30 days after the anchor.
+const BY_BUDGET: &str = "PREDICT SUM(sales.amount, 0, 30, days) FOR EACH budget.(store_key, month)";
+
+/// Each store's sales in the 30 days after the anchor, through its budgets.
+const BY_STORE: &str = "PREDICT SUM(budget.store_key -> budget.(store_key, month) -> \
+                        sales.(store_key, month) -> sales.amount, 0, 30, days) FOR EACH \
+                        stores.store_key";
+
+/// Each entity's label by its key's two values.
+type PairLabels = Vec<((i64, i64), f64)>;
+
+/// Each entity's label at the anchor, its key's columns as the labels name
+/// them and each entity as its two values.
+fn pair_labels(graph: Attachment, query: &str) -> (Vec<String>, PairLabels) {
+    let mut run = labels_run(graph, query);
+    let step = run.next().unwrap();
+    let Step::Done {
+        result: OperationResult::Labels(rows),
+    } = step
+    else {
+        panic!("no labels: {step:?}")
+    };
+    let Some(Attachment::Arrow(data)) = run.take_attachment(rows.data) else {
+        panic!("no label rows")
+    };
+    let batch = &data.batches[0];
+    let entity = batch.column(0).as_struct();
+    let names = entity
+        .column_names()
+        .iter()
+        .map(|n| (*n).to_owned())
+        .collect();
+    let part = |at: usize| entity.column(at).as_primitive::<Int64Type>().clone();
+    let (first, second) = (part(0), part(1));
+    let target = arrow_cast::cast(batch.column(2), &DataType::Float64).unwrap();
+    let target = target.as_primitive::<Float64Type>();
+    let mut out: PairLabels = (0..batch.num_rows())
+        .map(|row| ((first.value(row), second.value(row)), target.value(row)))
+        .collect();
+    out.sort_by_key(|(entity, _)| *entity);
+    (names, out)
+}
+
+/// A hop of several columns labels each budget alike, the route written or
+/// not.
+///
+/// Assumptions:
+/// - By hand, sales in the 30 days after the anchor: budget (1, 1) holds
+///   sale 10 (5.0); (1, 2) sale 11 (7.0), sale 14 being before the anchor;
+///   (2, 1) sales 12 and 15 (5.0); (2, 2) none, sale 13 being after the
+///   window.
+/// - Sales 16 and 17 name no budget.
+#[test]
+fn a_hop_of_several_columns_labels_alike_written_or_not() {
+    let expected = vec![((1, 1), 5.0), ((1, 2), 7.0), ((2, 1), 5.0), ((2, 2), 0.0)];
+    let written = "PREDICT SUM(sales.(store_key, month) -> sales.amount, 0, 30, days) FOR \
+                   EACH budget.(store_key, month)";
+    for query in [BY_BUDGET, written] {
+        assert_eq!(
+            pair_labels(Budgets::new().graph(), query).1,
+            expected,
+            "{query}"
+        );
+    }
+}
+
+/// The columns of a key written in another order inside `(...)`, in the
+/// entity and in the path, label alike, and each entity's values come back
+/// in the key's declared order.
+///
+/// Assumptions:
+/// - The budget's key is declared `(store_key, month)`.
+/// - The labels are those of `a_hop_of_several_columns_labels_alike_written_or_not`.
+#[test]
+fn a_key_written_in_any_order_labels_alike_in_declared_order() {
+    let shuffled = "PREDICT SUM(sales.(month, store_key) -> sales.amount, 0, 30, days) FOR \
+                    EACH budget.(month, store_key)";
+    let (names, labels) = pair_labels(Budgets::new().graph(), shuffled);
+    assert_eq!(names, ["store_key", "month"]);
+    assert_eq!(labels, pair_labels(Budgets::new().graph(), BY_BUDGET).1);
+}
+
+/// A hop of several columns in the middle of a route labels each store by
+/// the sales of its budgets.
+///
+/// Assumptions:
+/// - By hand: store 1 holds sales 10 (5.0) and 11 (7.0) in the window,
+///   12.0; store 2 sales 12 (3.0) and 15 (2.0), 5.0.
+/// - Sale 16 (store 1, no month, 9.0, day 3) names no budget, so it counts
+///   for no store.
+#[test]
+fn a_hop_of_several_columns_in_the_middle_of_a_route_labels_each_store() {
+    assert_eq!(
+        labels(Budgets::new().graph(), BY_STORE),
+        [(1, 12.0), (2, 5.0)]
+    );
+}
+
+/// A sale with an empty part of the key it names counts for no store, and
+/// the link's report counts it, with the sale naming no budget.
+///
+/// Assumptions:
+/// - Sale 16 names no month; sale 17 names month 9, which no budget holds.
+#[test]
+fn a_sale_with_an_empty_key_part_counts_for_nobody_and_is_reported() {
+    assert_eq!(
+        unlinked(Budgets::new().graph(), BY_STORE),
+        [(
+            "sales.(store_key, month)".into(),
+            "budget.(store_key, month)".into(),
+            1,
+            1
+        )]
+    );
+}
+
+/// A date read through a link of several columns dates each counted row by
+/// the one row it names.
+///
+/// Assumptions:
+/// - Sales have no date of their own; each is dated by its budget's
+///   `opened`: (1, 1) day 5 and (2, 1) day 10 in the window, (1, 2) day 40
+///   and (2, 2) day -30 out of it.
+/// - By hand: store 1 counts sale 10; store 2 sales 12 and 15. Sales 16 and
+///   17 have no date and count for no store.
+#[test]
+fn a_date_through_a_link_of_several_columns_dates_the_counted_rows() {
+    let budgets = Budgets {
+        sales_dated: false,
+        ..Budgets::new()
+    };
+    let query = "PREDICT COUNT(budget.store_key -> budget.(store_key, month) -> \
+                 sales.(store_key, month) -> sales.*, 0, 30, days ON sales.(store_key, \
+                 month) -> budget.(store_key, month) -> budget.opened) FOR EACH \
+                 stores.store_key";
+    assert_eq!(labels(budgets.graph(), query), [(1, 1.0), (2, 2.0)]);
+}
+
+/// No sale dated after an example's anchor enters the model input across
+/// a hop of several columns, and adding or changing such sales leaves the
+/// input as it was.
+///
+/// Assumptions:
+/// - Stores 1 and 2 are predicted; each example's anchor is read from the
+///   payload's instance table.
+/// - The new sale 18 (store 1, month 1) is dated 6 days after the anchor;
+///   sale 13 (day 40) is changed in its amount only.
+#[test]
+fn no_sale_after_the_anchor_enters_the_model_input_across_the_hop() {
+    let before = payload_of(Budgets::new().graph(), BY_STORE, "store_key", &[1, 2]);
+    for half in ["context", "predict"] {
+        let rows = dated(&before, half, "sales", "sold_at");
+        assert!(!rows.is_empty(), "the {half} holds no sales");
+        for (time, anchor) in rows {
+            assert!(time <= anchor, "{half}: {time} after {anchor}");
+        }
+    }
+    let mut later = Budgets::new();
+    later.sales.push((18, 1, Some(1), 8.0, 6));
+    later.sales.iter_mut().find(|s| s.0 == 13).unwrap().3 = 40.0;
+    let after = payload_of(later.graph(), BY_STORE, "store_key", &[1, 2]);
+    for half in ["context", "predict"] {
+        assert_eq!(after[half], before[half], "{half}");
+    }
+}
+
+/// A budget key two rows hold is read as a key of one column is on frames:
+/// the first row keeps it and the labels are those of the key held once.
+///
+/// Assumptions:
+/// - Budget (1, 1) is held twice, the second opened on day 20; the frame
+///   graph keeps the first row of a repeated key.
+/// - The labels are those of `a_hop_of_several_columns_labels_alike_written_or_not`.
+#[test]
+fn a_repeated_budget_key_is_read_as_a_key_of_one_column() {
+    let mut budgets = Budgets::new();
+    budgets.opened.push((1, 1, 20));
+    assert_eq!(
+        pair_labels(budgets.graph(), BY_BUDGET).1,
+        pair_labels(Budgets::new().graph(), BY_BUDGET).1
     );
 }

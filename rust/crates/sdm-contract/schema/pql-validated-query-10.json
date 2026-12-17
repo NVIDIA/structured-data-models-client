@@ -1,12 +1,12 @@
 {
-  "$id": "sdm-pql-validated-query/9",
+  "$id": "sdm-pql-validated-query/10",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "CheckedQuery",
   "description": "A query PQL accepted.",
   "type": "object",
   "properties": {
     "entity": {
-      "description": "What the query predicts for: the entity column, or a filter over it.",
+      "description": "What the query predicts for: the entity's key, or a filter over it.",
       "$ref": "#/$defs/PqlNode"
     },
     "target": {
@@ -320,6 +320,24 @@
           ]
         },
         {
+          "description": "The entity's key: its table and its columns in declared order.",
+          "type": "object",
+          "properties": {
+            "key": {
+              "$ref": "#/$defs/HopKey"
+            },
+            "node": {
+              "type": "string",
+              "const": "key"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "node",
+            "key"
+          ]
+        },
+        {
           "type": "object",
           "properties": {
             "literal": {
@@ -477,10 +495,10 @@
               "$ref": "#/$defs/PqlNode"
             },
             "lhs_key": {
-              "$ref": "#/$defs/ColumnRef"
+              "$ref": "#/$defs/HopKey"
             },
             "rhs_key": {
-              "$ref": "#/$defs/ColumnRef"
+              "$ref": "#/$defs/HopKey"
             },
             "hops": {
               "description": "The hops from the table the join is read on to the target's, in\nthat order: `lhs_key` is the first hop's start, `rhs_key` the\nlast hop's end.",
@@ -519,6 +537,26 @@
       "required": [
         "table",
         "column"
+      ]
+    },
+    "HopKey": {
+      "description": "One side of a hop: a table and its columns, one or several. A link's\nparent side is in the order of the parent's key; its child side is\npaired to it, column by column.",
+      "type": "object",
+      "properties": {
+        "table": {
+          "type": "string"
+        },
+        "columns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "table",
+        "columns"
       ]
     },
     "PqlLiteral": {
@@ -768,26 +806,6 @@
       "required": [
         "start",
         "end"
-      ]
-    },
-    "HopKey": {
-      "description": "One side of a hop: a table and its key columns.",
-      "type": "object",
-      "properties": {
-        "table": {
-          "type": "string"
-        },
-        "columns": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "table",
-        "columns"
       ]
     },
     "ProblemType": {

@@ -57,7 +57,6 @@ pub const DATE_LITERAL_DAY_FIRST: &str = WarningCode::DateLiteralDayFirst.as_str
 /// A query's validation, with the validated query when it was accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Validation {
-    pub composite_parts: Vec<String>,
     /// Errors first, then warnings, each in the order PQL gave them.
     pub diagnostics: Vec<PqlDiagnostic>,
     /// The query, when it has no errors.
@@ -89,7 +88,6 @@ impl Validation {
     fn refused(diagnostics: Vec<PqlDiagnostic>, warnings: Vec<CoreWarning>) -> Self {
         Validation {
             diagnostics: diagnostics.into_iter().map(with_instead).collect(),
-            composite_parts: Vec::new(),
             query: None,
             text: None,
             warnings,
@@ -119,25 +117,26 @@ impl Validation {
         let query = self.query.as_ref()?;
         let features = features(query, self.plan.as_ref(), schema);
         Some(QueryFacts {
-            composite_entity: !self.composite_parts.is_empty(),
+            composite_entity: self.entity_parts().len() > 1,
             columns: match (&query.entity.kind, &through_join(&query.target).kind) {
-                (NodeKind::Column { column: entity }, NodeKind::Column { column: target }) => {
-                    schema
-                        .table(&target.table)
-                        .and_then(|table| table.column(&target.column))
-                        .map(|column| {
-                            // A host reads its own rows by the entity column as written.
-                            let written =
-                                WrittenPaths(schema).written(&entity.table, &entity.column);
-                            Box::new(QueryColumns {
-                                entity: ColumnRef {
-                                    table: entity.table.clone(),
-                                    column: written.unwrap_or_else(|| entity.column.clone()),
-                                },
-                                target: target.clone(),
-                                target_stype: column.stype,
-                            })
-                        })
+                // Given for an entity of one column.
+                (NodeKind::Key { key }, NodeKind::Column { column: target }) => {
+                    match key.columns.as_slice() {
+                        [entity] => schema
+                            .table(&target.table)
+                            .and_then(|table| table.column(&target.column))
+                            .map(|column| {
+                                Box::new(QueryColumns {
+                                    entity: ColumnRef {
+                                        table: key.table.clone(),
+                                        column: entity.clone(),
+                                    },
+                                    target: target.clone(),
+                                    target_stype: column.stype,
+                                })
+                            }),
+                        _ => None,
+                    }
                 }
                 _ => None,
             },
@@ -147,6 +146,36 @@ impl Validation {
             num_forecasts: query.num_forecasts,
             text: None,
         })
+    }
+
+    /// The entity's key columns, in declared order, where the query
+    /// predicts for a key of several columns; none otherwise.
+    pub fn entity_parts(&self) -> Vec<String> {
+        let Some(query) = &self.query else {
+            return Vec::new();
+        };
+        let key = match &query.entity.kind {
+            NodeKind::Filter { target, .. } => &target.kind,
+            kind => kind,
+        };
+        match key {
+            NodeKind::Key { key } if key.columns.len() > 1 => key.columns.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The validation as the engine reads it: each key or link side
+    /// `schema` folds as the hidden column a run folds it into
+    /// ([`HiddenKeys`]), the entity's key as its column.
+    pub fn for_engine(mut self, schema: &SchemaGraph) -> Validation {
+        let hidden = HiddenKeys(&schema.folds);
+        if let Some(query) = &mut self.query {
+            hidden.query(query);
+        }
+        if let Some(plan) = &mut self.plan {
+            hidden.plan(plan);
+        }
+        self
     }
 }
 
@@ -179,12 +208,11 @@ pub fn validate_warned(
     facts: &HostFacts,
     zones: &dyn Zones,
 ) -> (Result<QueryValidation, CoreError>, Vec<CoreWarning>) {
-    // Each key of several columns folded into its one column, as a run reads
-    // the schema (`composite-keys.md`).
-    let schema = &sdm_schema::graph::folded(schema);
+    let hidden = HiddenKeys(&schema.folds);
+    let schema = &validated_graph(schema);
     on_adapter_stack(|| {
         let query = query.into();
-        let resolved = resolve_here(&query, schema, profile, facts, zones);
+        let resolved = resolve_here(&query, schema, &hidden, profile, facts, zones);
         match resolved {
             Ok(validation) => (Ok(validation.to_result(schema)), validation.warnings),
             Err(Halted { error, warnings }) => (Err(*error), warnings),
@@ -301,14 +329,18 @@ pub fn resolve(
     facts: &HostFacts,
     zones: &dyn Zones,
 ) -> Result<Validation, CoreError> {
-    let schema = &sdm_schema::graph::folded(schema);
+    let hidden = HiddenKeys(&schema.folds);
+    let schema = &validated_graph(schema);
     let query = query.into();
-    on_adapter_stack(|| resolve_here(&query, schema, profile, facts, zones).map_err(|h| *h.error))
+    on_adapter_stack(|| {
+        resolve_here(&query, schema, &hidden, profile, facts, zones).map_err(|h| *h.error)
+    })
 }
 
 fn resolve_here(
     query: &Question,
     schema: &SchemaGraph,
+    hidden: &HiddenKeys<'_>,
     profile: &Profile,
     facts: &HostFacts,
     zones: &dyn Zones,
@@ -358,10 +390,14 @@ fn resolve_here(
     if matches!(profile.mode, Mode::Inference)
         && !permits.key_references
         && let Some(column) = ast::column_name(&parsed.query.target_ast)
-        && schema.folds.iter().any(|fold| {
-            fold.table == column.table_name
-                && fold.parts.contains(&column.col_name)
-                && schema.table(&fold.table).and_then(|t| t.single_key()) == Some(&fold.column)
+        && schema.table(&column.table_name).is_some_and(|table| {
+            // A part of a key the run folds into one hidden column: a key of
+            // several columns, or of one date.
+            table.key.contains(&column.col_name)
+                && schema
+                    .folds
+                    .iter()
+                    .any(|fold| fold.table == table.name && fold.parts == table.key)
         })
     {
         return Ok(Validation::refused(
@@ -381,39 +417,9 @@ fn resolve_here(
     let definition = schema_definition(schema).map_err(halted)?;
     // What the entity names, and the tables of a column's values joined
     // into the schema, worked out once before the query is resolved.
-    let composite_parts = parsed.query.composite_parts.clone();
-    if composite_parts.is_empty() {
-        entity_on_folded_key(schema, &parsed.query.entity_column_obj());
-    } else {
-        let entity = parsed.query.entity_column();
-        let folded = names::folded_key(&composite_parts);
-        if !schema.table(&entity.table_name).is_some_and(|t| {
-            t.single_key() == Some(&folded)
-                && composite_parts.iter().all(|part| t.column(part).is_some())
-        }) {
-            return Ok(Validation::refused(
-                vec![PqlDiagnostic {
-                    code: parser::codes::SCHEMA_ENTITY_NOT_PRIMARY_KEY.into(),
-                    message: format!(
-                        "The tuple for {} must contain its complete primary key in declared order.",
-                        entity.table_name
-                    ),
-                    severity: Severity::Error,
-                    span: None,
-                    remedy: None,
-                }],
-                warnings,
-            ));
-        }
-        let node = parsed.query.entity_column_obj();
-        if let Kind::Column { name, .. } = &mut node.borrow_mut().kind {
-            name.col_name = folded;
-        }
-    }
-    let paths = WrittenPaths(schema);
-    paths.read_folded(&parsed.query);
-    let entity = parsed.query.entity_column();
-    let planner = sdm_plan::Planner::new(schema, &column_ref(&entity)).map_err(halted)?;
+    let dates = WrittenDates(schema);
+    dates.read_copies(&parsed.query);
+    let planner = sdm_plan::Planner::new(schema, &hop_key(&parsed.query.entity_key));
     let joined = joined_definition(&planner).map_err(halted)?;
     let routes = PlannedRoutes {
         planner: &planner,
@@ -449,10 +455,10 @@ fn resolve_here(
         }
     };
     let query = checked_query(&validated).map_err(halted)?;
-    // The checked query keeps the hidden columns; every text written back
-    // shows the query as written.
+    // The checked query keeps the copies; every text written back shows the
+    // query as written.
     for written in std::iter::once(&validated.query).chain(validated.asked.as_deref()) {
-        paths.give_back(written);
+        dates.give_back(written);
     }
     let mut found = diagnostics(&validated.validation_response);
     // The plan, made before the capabilities are checked, which read the
@@ -468,7 +474,7 @@ fn resolve_here(
     // Each window dated by another table's date: where it counts the rows
     // of a table on its route, the aggregation is counted there, the
     // aggregated table's columns read up.
-    let clocks = clocks(&query, &planner, schema).map_err(halted)?;
+    let clocks = clocks(&query, &planner, schema, hidden).map_err(halted)?;
     if clocks.iter().any(|c| c.counted != c.table) {
         let mut paths = joins.clone();
         for clock in clocks.iter().filter(|c| c.counted != c.table) {
@@ -483,7 +489,7 @@ fn resolve_here(
             };
             paths.push(segment(&path.goal)?);
             let up = segment(&clock.table)?;
-            for (table, column, hops) in read_up(&query, clock, schema) {
+            for (table, column, hops) in read_up(&query, clock) {
                 // A column joined from the aggregated rows is read from the
                 // counted rows up to them, then along its join's hops.
                 let path = if hops.is_empty() {
@@ -523,7 +529,6 @@ fn resolve_here(
         let steps = per_step(&written).map_err(halted)?;
         return Ok(Validation {
             diagnostics: found,
-            composite_parts,
             query: Some(query),
             text: Some(written.query.to_string_with(false, false)),
             warnings,
@@ -636,10 +641,7 @@ fn per_step(validated: &parser::ValidatedQuery) -> Result<Option<ForecastPlan>, 
             on,
             ..
         } => {
-            let mut written: Vec<String> = path
-                .iter()
-                .map(|item| parser::names::fqn(&item.column))
-                .collect();
+            let mut written: Vec<String> = path.iter().map(|item| item.key.written()).collect();
             written.push(ast::to_string(target));
             (aggr.value(), written.join(" -> "), written_on(on))
         }
@@ -675,7 +677,7 @@ fn per_step(validated: &parser::ValidatedQuery) -> Result<Option<ForecastPlan>, 
 fn written_on(on: &[parser::ast::PathItem]) -> Option<String> {
     (!on.is_empty()).then(|| {
         on.iter()
-            .map(|item| parser::names::fqn(&item.column))
+            .map(|item| item.key.written())
             .collect::<Vec<_>>()
             .join(" -> ")
     })
@@ -716,7 +718,7 @@ fn per_candidate(validated: &parser::ValidatedQuery) -> Option<RankingPlan> {
             let on = written_on(on);
             let path = (!path.is_empty()).then(|| {
                 path.iter()
-                    .map(|item| parser::names::fqn(&item.column))
+                    .map(|item| item.key.written())
                     .collect::<Vec<_>>()
                     .join(" -> ")
             });
@@ -914,113 +916,82 @@ fn name(value: &Option<String>) -> Option<String> {
     value.clone().filter(|v| !v.is_empty())
 }
 
-/// The validator's schema of `schema`, folded: every link is of one
-/// column, and one that is not is the core's own fault.
-/// `FOR EACH t.c` where `c` is the one column of a key folded into a hidden
-/// column, as a key of one date or timestamp column is (`date-keys.md`):
-/// the entity is that key, so the query is read on the folded key, as
-/// every lookup by the key already is; results give the column's own
-/// values back.
-fn entity_on_folded_key(schema: &SchemaGraph, node: &NodeRef) {
-    let Some(named) = ast::column_name(node) else {
-        return;
+/// The graph a query is validated against: `schema` with each key and link
+/// the run folds into a hidden column (`composite-keys.md`, `date-keys.md`)
+/// on its own columns, as declared, whether `schema` is a host's or a
+/// run's, whose description is folded; its folds kept.
+fn validated_graph(schema: &SchemaGraph) -> SchemaGraph {
+    let parts = |table: &str, columns: &[String]| {
+        schema
+            .folds
+            .iter()
+            .find(|f| f.table == table && columns == std::slice::from_ref(&f.column))
+            .map(|f| f.parts.clone())
     };
-    let folded = names::folded_key(std::slice::from_ref(&named.col_name));
-    let keyed = schema
-        .table(&named.table_name)
-        .and_then(|t| t.single_key())
-        .is_some_and(|key| key == folded);
-    if keyed && let Kind::Column { name, .. } = &mut node.borrow_mut().kind {
-        name.col_name = folded;
+    let mut graph = schema.clone();
+    for table in &mut graph.tables {
+        if let Some(key) = parts(&table.name, &table.key) {
+            table.key = key;
+        }
+        let name = table.name.clone();
+        table.columns.retain(|c| {
+            !schema
+                .folds
+                .iter()
+                .any(|f| f.table == name && f.column == c.name)
+        });
     }
+    for link in &mut graph.links {
+        if let (Some(child), Some(parent)) = (
+            parts(&link.child, &link.child_columns),
+            parts(&link.parent, &link.parent_columns),
+        ) {
+            link.child_columns = child;
+            link.parent_columns = parent;
+        }
+    }
+    graph
 }
 
-/// The columns a query writes in its paths and as its entity, over a schema
-/// whose keys of one date or timestamp column are folded into hidden
-/// columns (`date-keys.md`).
-struct WrittenPaths<'a>(&'a SchemaGraph);
+/// The dates a query's `ON` names, over a schema whose times of text are
+/// read on hidden copies: each read on its copy, and given back as written.
+struct WrittenDates<'a>(&'a SchemaGraph);
 
-impl WrittenPaths<'_> {
-    /// Reads a path column on its hidden column where a link of the schema
-    /// ends there, as the entity is read ([`entity_on_folded_key`]); and a
-    /// date `ON` names on the hidden copy the run reads that time by.
-    fn read_folded(&self, query: &parser::ParsedQuery) {
-        Self::each_column(query, |column| {
-            let folded = names::folded_key(std::slice::from_ref(&column.col_name));
-            if self.linked(&column.table_name, &folded) {
-                column.col_name = folded;
-            }
-        });
+impl WrittenDates<'_> {
+    /// Reads a date `ON` names on the hidden copy the run reads that time by.
+    fn read_copies(&self, query: &parser::ParsedQuery) {
         Self::each_date(query, |date| {
-            let copy = names::derived_time(&date.col_name);
+            let [column] = date.columns.as_mut_slice() else {
+                return;
+            };
+            let copy = names::derived_time(column);
             if self
                 .0
-                .table(&date.table_name)
+                .table(&date.table)
                 .is_some_and(|t| t.time_column.as_deref() == Some(copy.as_str()))
             {
-                date.col_name = copy;
+                *column = copy;
             }
         });
     }
 
-    /// Gives each column read on a hidden column its written name back: the
-    /// entity's ([`entity_on_folded_key`]) and each path's.
+    /// Gives each date read on its copy its written name back.
     fn give_back(&self, query: &parser::ParsedQuery) {
-        let give_back = |column: &mut parser::schema::ColumnKey| {
-            if let Some(written) = self.written(&column.table_name, &column.col_name) {
-                column.col_name = written;
-            }
-        };
-        Self::each_column(query, give_back);
-        if let Kind::Column { name, .. } = &mut query.entity_column_obj().borrow_mut().kind {
-            give_back(name);
-        }
         Self::each_date(query, |date| {
-            if let Some(written) = names::derived_time_written(&date.col_name)
+            if let [column] = date.columns.as_mut_slice()
+                && let Some(written) = names::derived_time_written(column)
                 && self
                     .0
-                    .table(&date.table_name)
+                    .table(&date.table)
                     .is_some_and(|t| t.column(&written).is_some())
             {
-                date.col_name = written;
+                *column = written;
             }
         });
-    }
-
-    /// `side` as a query writes it: a hidden column of one part as that part.
-    fn side(&self, side: &HopKey) -> HopKey {
-        match side.columns.as_slice() {
-            [column] => self.written(&side.table, column).map_or_else(
-                || side.clone(),
-                |written| HopKey {
-                    table: side.table.clone(),
-                    columns: vec![written],
-                },
-            ),
-            _ => side.clone(),
-        }
-    }
-
-    /// The column `table.column` was folded from, where it is a hidden
-    /// column of one part.
-    fn written(&self, table: &str, column: &str) -> Option<String> {
-        let columns = &self.0.table(table)?.columns;
-        crate::folding::folded_from(column, columns.iter().map(|c| c.name.as_str()))
-    }
-
-    /// Whether a link of the schema ends at `table.column`.
-    fn linked(&self, table: &str, column: &str) -> bool {
-        self.0.links.iter().any(|l| {
-            (l.child == table && l.child_columns == [column])
-                || (l.parent == table && l.parent_columns == [column])
-        })
     }
 
     /// Calls `visit` on the date each aggregation of `query` names with `ON`.
-    fn each_date(
-        query: &parser::ParsedQuery,
-        mut visit: impl FnMut(&mut parser::schema::ColumnKey),
-    ) {
+    fn each_date(query: &parser::ParsedQuery, mut visit: impl FnMut(&mut ast::HopKey)) {
         let mut nodes: Vec<NodeRef> = [
             Some(&query.entity_ast),
             Some(&query.target_ast),
@@ -1034,33 +1005,7 @@ impl WrittenPaths<'_> {
             if let Kind::Aggregation { on, .. } = &mut node.borrow_mut().kind
                 && let Some(date) = on.last_mut()
             {
-                visit(&mut date.column);
-            }
-            nodes.extend(ast::children(&node));
-        }
-    }
-
-    /// Calls `visit` on each column an aggregation of `query` writes in its
-    /// path.
-    fn each_column(
-        query: &parser::ParsedQuery,
-        mut visit: impl FnMut(&mut parser::schema::ColumnKey),
-    ) {
-        let mut nodes: Vec<NodeRef> = [
-            Some(&query.entity_ast),
-            Some(&query.target_ast),
-            query.whatif_ast.as_ref(),
-            query.rfm_entity_ids.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .cloned()
-        .collect();
-        while let Some(node) = nodes.pop() {
-            if let Kind::Aggregation { path, .. } | Kind::Column { path, .. } =
-                &mut node.borrow_mut().kind
-            {
-                path.iter_mut().for_each(|item| visit(&mut item.column));
+                visit(&mut date.key);
             }
             nodes.extend(ast::children(&node));
         }
@@ -1085,7 +1030,13 @@ fn schema_definition(schema: &SchemaGraph) -> Result<parser::SchemaDefinition, C
                     .collect();
                 let definition = TableDefinition {
                     cols,
-                    pkey: table.single_key().map(str::to_owned),
+                    key: table.key.clone(),
+                    // A key of one date, which the run folds alone.
+                    key_is_value: table.key.len() == 1
+                        && schema
+                            .folds
+                            .iter()
+                            .any(|fold| fold.table == table.name && fold.parts == table.key),
                     time_col: name(&table.time_column).filter(|time| !linked(table, time)),
                     later_time_cols: table.later_time_columns.clone(),
                     unique_cols: table.unique_columns.clone(),
@@ -1095,11 +1046,7 @@ fn schema_definition(schema: &SchemaGraph) -> Result<parser::SchemaDefinition, C
                 (table.name.clone(), definition)
             })
             .collect(),
-        links: schema
-            .links
-            .iter()
-            .map(parser_link)
-            .collect::<Result<_, CoreError>>()?,
+        links: schema.links.iter().map(parser_link).collect(),
         left_out: schema
             .left_out
             .iter()
@@ -1124,16 +1071,19 @@ fn validated_dtype(dtype: Dtype, stype: Stype) -> t::Dtype {
     }
 }
 
-/// A link of one column, as the validator holds it; one of several is the
-/// core's own fault.
-fn parser_link(link: &GraphLink) -> Result<parser::schema::Link, CoreError> {
-    let (child, parent) = link
-        .single()
-        .ok_or_else(|| internal("a link of several columns reached the validator unfolded"))?;
-    Ok(parser::schema::Link {
-        from: parser::schema::ColumnKey::new(&link.child, child),
-        to: parser::schema::ColumnKey::new(&link.parent, parent),
-    })
+/// A link, as the validator holds it: its child's columns paired with its
+/// parent's, in the order of the parent's key.
+fn parser_link(link: &GraphLink) -> parser::schema::Link {
+    parser::schema::Link {
+        from: parser::ast::HopKey {
+            table: link.child.clone(),
+            columns: link.child_columns.clone(),
+        },
+        to: parser::ast::HopKey {
+            table: link.parent.clone(),
+            columns: link.parent_columns.clone(),
+        },
+    }
 }
 
 /// The validator's schema of the graph `planner` joined the tables of
@@ -1239,6 +1189,7 @@ fn clocks(
     query: &CheckedQuery,
     planner: &sdm_plan::Planner,
     schema: &SchemaGraph,
+    hidden: &HiddenKeys<'_>,
 ) -> Result<Vec<sdm_contract::plan::Clock>, CoreError> {
     let mut found = Vec::new();
     let mut failed = None;
@@ -1267,9 +1218,10 @@ fn clocks(
             let Some(table) = aggregated_table(target) else {
                 return;
             };
+            // The key the run counts each row once by.
             let key = schema
                 .table(table)
-                .map(|t| t.key.clone())
+                .map(|t| hidden.columns(table, &t.key))
                 .unwrap_or_default();
             let (counted, row) = match dated {
                 Dated::Own => return,
@@ -1287,7 +1239,7 @@ fn clocks(
             let written = if row.is_empty() {
                 None
             } else {
-                match linked_date(planner, row, &date.column) {
+                match linked_date(planner, hidden, row, &date.column) {
                     Ok(Some(written)) => Some(written),
                     Ok(None) => {
                         failed.get_or_insert_with(|| sdm_engine::not_yet("on_date_through_link"));
@@ -1318,17 +1270,19 @@ fn clocks(
 }
 
 /// The date `column` of the one row `hops` reach from the aggregated row,
-/// each a step up a link of one column, written as a time read through
-/// links is (`order_id.ordered_at`); none for any other step.
+/// each a step up a link, written as a time read through links is
+/// (`order_id.ordered_at`), a link of several columns by the hidden column
+/// the run folds it into; none for a step down.
 fn linked_date(
     planner: &sdm_plan::Planner,
+    hidden: &HiddenKeys<'_>,
     hops: &[JoinHop],
     column: &str,
 ) -> Result<Option<String>, CoreError> {
     let path = planner.read_path(hops)?;
     let mut written = Vec::new();
     for step in &path.steps {
-        match step.link.child_columns.as_slice() {
+        match hidden.link(&step.link).child_columns.as_slice() {
             [link] if step.up => written.push(link.clone()),
             _ => return Ok(None),
         }
@@ -1351,7 +1305,6 @@ fn linked(table: &sdm_contract::graph::GraphTable, time: &str) -> bool {
 fn read_up(
     query: &CheckedQuery,
     clock: &sdm_contract::plan::Clock,
-    schema: &SchemaGraph,
 ) -> Vec<(String, String, Vec<JoinHop>)> {
     fn own(
         node: &PqlNode,
@@ -1406,12 +1359,10 @@ fn read_up(
             own(target, clock, &mut out);
         });
     }
-    if let Some(found) = schema.table(&clock.table) {
-        for key in &found.key {
-            let read = (clock.table.clone(), key.clone(), Vec::new());
-            if !out.contains(&read) {
-                out.push(read);
-            }
+    for key in &clock.key {
+        let read = (clock.table.clone(), key.clone(), Vec::new());
+        if !out.contains(&read) {
+            out.push(read);
         }
     }
     out
@@ -1520,7 +1471,7 @@ fn checked_query(validated: &parser::ValidatedQuery) -> Result<CheckedQuery, Cor
     let q = &validated.query;
     let optional = |n: &Option<NodeRef>| n.as_ref().map(node).transpose();
     Ok(CheckedQuery {
-        entity: node(&q.entity_ast)?,
+        entity: entity_node(q)?,
         target: node(&q.target_ast)?,
         assuming: optional(&q.whatif_ast)?,
         entity_ids: optional(&q.rfm_entity_ids)?,
@@ -1556,6 +1507,131 @@ fn checked_query(validated: &parser::ValidatedQuery) -> Result<CheckedQuery, Cor
     })
 }
 
+/// Each key or link side a run folds into a hidden column, a key of
+/// several columns or of one date (`composite-keys.md`, `date-keys.md`),
+/// as that column: what the engine reads of a query resolved on the key's
+/// own columns. A side matches a fold of its table by the same columns in
+/// the same order.
+pub(crate) struct HiddenKeys<'a>(pub(crate) &'a [sdm_contract::graph::FoldedKey]);
+
+impl HiddenKeys<'_> {
+    /// `columns` of `table` as the engine reads them: the hidden column of
+    /// the fold of exactly these columns, where the run folds them.
+    fn columns(&self, table: &str, columns: &[String]) -> Vec<String> {
+        match self
+            .0
+            .iter()
+            .find(|f| f.table == table && f.parts == columns)
+        {
+            Some(fold) => vec![fold.column.clone()],
+            None => columns.to_vec(),
+        }
+    }
+
+    fn side(&self, side: &mut HopKey) {
+        side.columns = self.columns(&side.table, &side.columns);
+    }
+
+    fn hops(&self, hops: &mut [JoinHop]) {
+        for hop in hops {
+            self.side(&mut hop.start);
+            self.side(&mut hop.end);
+        }
+    }
+
+    fn link(&self, link: &GraphLink) -> GraphLink {
+        GraphLink {
+            child: link.child.clone(),
+            child_columns: self.columns(&link.child, &link.child_columns),
+            parent: link.parent.clone(),
+            parent_columns: self.columns(&link.parent, &link.parent_columns),
+        }
+    }
+
+    fn path(&self, path: &mut JoinPath) {
+        for step in &mut path.steps {
+            step.link = self.link(&step.link);
+        }
+    }
+
+    /// `node` and its children; the entity's key as its column.
+    fn node(&self, node: &mut PqlNode) {
+        if let NodeKind::Key { key } = &node.kind {
+            let table = key.table.clone();
+            if let [column] = self.columns(&table, &key.columns).as_slice() {
+                let column = column.clone();
+                node.kind = NodeKind::Column {
+                    column: ColumnRef { table, column },
+                };
+            }
+            return;
+        }
+        match &mut node.kind {
+            NodeKind::Join {
+                target,
+                lhs_key,
+                rhs_key,
+                hops,
+            } => {
+                self.side(lhs_key);
+                self.side(rhs_key);
+                self.hops(hops);
+                self.node(target);
+            }
+            NodeKind::Aggregation { target, dated, .. } => {
+                if let Dated::Row(hops) | Dated::Route(_, hops) = dated {
+                    self.hops(hops);
+                }
+                self.node(target);
+            }
+            NodeKind::Condition { target, value, .. } => {
+                self.node(target);
+                self.node(value);
+            }
+            NodeKind::Logical { left, right, .. } => {
+                self.node(left);
+                if let Some(right) = right {
+                    self.node(right);
+                }
+            }
+            NodeKind::Filter { target, condition } => {
+                self.node(target);
+                self.node(condition);
+            }
+            NodeKind::Column { .. } | NodeKind::Key { .. } | NodeKind::Constant { .. } => {}
+        }
+    }
+
+    fn query(&self, query: &mut CheckedQuery) {
+        for part in [
+            Some(&mut query.entity),
+            Some(&mut query.target),
+            query.assuming.as_mut(),
+            query.entity_ids.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.node(part);
+        }
+        if let Some(member) = query.value_entity.as_mut().and_then(|v| v.member.as_mut()) {
+            self.node(member);
+        }
+    }
+
+    /// `plan`'s paths and references; its clocks hold the engine's keys
+    /// already ([`clocks`]).
+    fn plan(&self, plan: &mut Plan) {
+        for path in &mut plan.paths {
+            self.path(path);
+        }
+        for reference in &mut plan.references {
+            self.hops(&mut reference.hops);
+            self.path(&mut reference.path);
+        }
+    }
+}
+
 /// The table of a column's values the query predicts for, in the
 /// checked-query format: what the query reads of it, its definition being
 /// the plan's.
@@ -1582,27 +1658,10 @@ struct PlannedRoutes<'p> {
 
 impl parser::Routes for PlannedRoutes<'_> {
     fn candidates(&self, home: &str, table: &str) -> Vec<Vec<parser::ast::JoinHop>> {
-        // Each route as a query writes it; the first hop starts at the
-        // entity's key, which the query does not write.
-        let paths = WrittenPaths(self.planner.graph());
         self.planner
             .candidates(home, table)
             .iter()
-            .map(|hops| {
-                hops.iter()
-                    .enumerate()
-                    .map(|(at, hop)| {
-                        parser_hop(&JoinHop {
-                            start: if at == 0 {
-                                hop.start.clone()
-                            } else {
-                                paths.side(&hop.start)
-                            },
-                            end: paths.side(&hop.end),
-                        })
-                    })
-                    .collect()
-            })
+            .map(|hops| hops.iter().map(parser_hop).collect())
             .collect()
     }
 
@@ -1611,15 +1670,19 @@ impl parser::Routes for PlannedRoutes<'_> {
     }
 }
 
-/// A hop as the validator writes it, in the validated-query format.
-fn join_hop(hop: &parser::ast::JoinHop) -> JoinHop {
-    let side = |key: &parser::ast::HopKey| HopKey {
+/// A key as the validator writes it, in the validated-query format.
+fn hop_key(key: &parser::ast::HopKey) -> HopKey {
+    HopKey {
         table: key.table.clone(),
         columns: key.columns.clone(),
-    };
+    }
+}
+
+/// A hop as the validator writes it, in the validated-query format.
+fn join_hop(hop: &parser::ast::JoinHop) -> JoinHop {
     JoinHop {
-        start: side(&hop.start),
-        end: side(&hop.end),
+        start: hop_key(&hop.start),
+        end: hop_key(&hop.end),
     }
 }
 
@@ -1633,6 +1696,20 @@ fn parser_hop(hop: &JoinHop) -> parser::ast::JoinHop {
         start: side(&hop.start),
         end: side(&hop.end),
     }
+}
+
+/// The entity's node: its key, in declared order, under its filter where
+/// the query filters it.
+fn entity_node(query: &parser::ParsedQuery) -> Result<PqlNode, CoreError> {
+    let mut entity = node(&query.entity_ast)?;
+    let key = NodeKind::Key {
+        key: hop_key(&query.entity_key),
+    };
+    match &mut entity.kind {
+        NodeKind::Filter { target, .. } => target.kind = key,
+        kind => *kind = key,
+    }
+    Ok(entity)
 }
 
 fn column_ref(name: &parser::schema::ColumnKey) -> ColumnRef {
@@ -1788,8 +1865,8 @@ fn node(n: &NodeRef) -> Result<PqlNode, CoreError> {
             hops,
         } => NodeKind::Join {
             target: boxed(rhs_target)?,
-            lhs_key: column_ref(lhs_key),
-            rhs_key: column_ref(rhs_key),
+            lhs_key: hop_key(lhs_key),
+            rhs_key: hop_key(rhs_key),
             hops: hops.iter().map(join_hop).collect(),
         },
     };
@@ -1815,7 +1892,7 @@ fn node(n: &NodeRef) -> Result<PqlNode, CoreError> {
 /// array's elements are not children.
 fn children(node: &PqlNode) -> Vec<&PqlNode> {
     match &node.kind {
-        NodeKind::Column { .. } | NodeKind::Constant { .. } => Vec::new(),
+        NodeKind::Column { .. } | NodeKind::Key { .. } | NodeKind::Constant { .. } => Vec::new(),
         NodeKind::Condition { target, value, .. } => vec![target, value],
         NodeKind::Logical { left, right, .. } => {
             std::iter::once(&**left).chain(right.as_deref()).collect()
@@ -1878,6 +1955,9 @@ pub fn features(query: &CheckedQuery, plan: Option<&Plan>, schema: &SchemaGraph)
             NodeKind::Column { column } => {
                 tables.insert(column.table.clone());
             }
+            NodeKind::Key { key } => {
+                tables.insert(key.table.clone());
+            }
             NodeKind::Join { .. } => follows_foreign_key = true,
             _ => {}
         });
@@ -1899,11 +1979,16 @@ pub fn features(query: &CheckedQuery, plan: Option<&Plan>, schema: &SchemaGraph)
     };
     // A table of a column's values stands for the table holding the column.
     let entity_table = match &entity_column.kind {
-        NodeKind::Column { column } => query
+        NodeKind::Key {
+            key: HopKey { table, .. },
+        }
+        | NodeKind::Column {
+            column: ColumnRef { table, .. },
+        } => query
             .value_entity
             .as_ref()
-            .filter(|v| v.table == column.table)
-            .map_or_else(|| column.table.clone(), |v| v.entity.table.clone()),
+            .filter(|v| &v.table == table)
+            .map_or_else(|| table.clone(), |v| v.entity.table.clone()),
         _ => String::new(),
     };
     let target = through_join(&query.target);

@@ -471,6 +471,14 @@ fn at(table: &str, column: &str) -> ColumnRef {
     }
 }
 
+/// `table.column` as one side of a hop or join.
+fn key(table: &str, column: &str) -> HopKey {
+    HopKey {
+        table: table.into(),
+        columns: vec![column.into()],
+    }
+}
+
 fn hop(start: (&str, &str), end: (&str, &str)) -> JoinHop {
     let side = |(table, column): (&str, &str)| HopKey {
         table: table.into(),
@@ -483,7 +491,7 @@ fn hop(start: (&str, &str), end: (&str, &str)) -> JoinHop {
 }
 
 /// The checked query's join: its two keys and its hops.
-fn join(validation: &Validation) -> (ColumnRef, ColumnRef, Vec<JoinHop>) {
+fn join(validation: &Validation) -> (HopKey, HopKey, Vec<JoinHop>) {
     let query = validation.query.as_ref().expect("the query is accepted");
     let NodeKind::Join {
         lhs_key,
@@ -508,16 +516,18 @@ fn hidden() -> String {
 ///
 /// Assumptions:
 /// - Balances are keyed by a timestamp, so the key and the events' link to
-///   it are folded into a hidden column.
+///   it are folded into a hidden column, which the engine reads
+///   ([`Validation::for_engine`]).
 #[test]
 fn a_written_path_through_a_timestamp_key_joins_on_its_hidden_column() {
-    let validation = resolved(THROUGH_SNAPSHOTS, &snapshots(Dtype::Time, false));
+    let schema = snapshots(Dtype::Time, false);
+    let validation = resolved(THROUGH_SNAPSHOTS, &schema).for_engine(&schema);
     let hidden = hidden();
     assert_eq!(
         join(&validation),
         (
-            at("accounts", "account_id"),
-            at("events", &hidden),
+            key("accounts", "account_id"),
+            key("events", &hidden),
             vec![
                 hop(("accounts", "account_id"), ("balances", "account_id")),
                 hop(("balances", &hidden), ("events", &hidden)),
@@ -525,6 +535,28 @@ fn a_written_path_through_a_timestamp_key_joins_on_its_hidden_column() {
         )
     );
     assert_eq!(validation.text.as_deref(), Some(THROUGH_SNAPSHOTS));
+}
+
+/// The validated query carries a path through a timestamp key on its real
+/// columns, as written; only the engine's reading folds them.
+///
+/// Assumptions:
+/// - Balances are keyed by a timestamp, which the run folds into a hidden
+///   column.
+#[test]
+fn a_written_path_through_a_timestamp_key_carries_its_real_columns() {
+    let validation = resolved(THROUGH_SNAPSHOTS, &snapshots(Dtype::Time, false));
+    assert_eq!(
+        join(&validation),
+        (
+            key("accounts", "account_id"),
+            key("events", "snapshot"),
+            vec![
+                hop(("accounts", "account_id"), ("balances", "account_id")),
+                hop(("balances", "snapshot"), ("events", "snapshot")),
+            ]
+        )
+    );
 }
 
 /// The same path over a key of text joins on the columns as written.
@@ -537,8 +569,8 @@ fn a_written_path_through_a_text_date_key_joins_on_its_own_columns() {
     assert_eq!(
         join(&validation),
         (
-            at("accounts", "account_id"),
-            at("events", "snapshot"),
+            key("accounts", "account_id"),
+            key("events", "snapshot"),
             vec![
                 hop(("accounts", "account_id"), ("balances", "account_id")),
                 hop(("balances", "snapshot"), ("events", "snapshot")),
@@ -586,20 +618,22 @@ fn a_written_first_hop_from_a_timestamp_key_entity_joins_on_its_hidden_column() 
     let written = resolved(
         "PREDICT COUNT(events.snapshot -> events.*, 0, 30, days) FOR EACH balances.snapshot",
         &schema,
-    );
+    )
+    .for_engine(&schema);
     let hidden = hidden();
     assert_eq!(
         join(&written),
         (
-            at("balances", &hidden),
-            at("events", &hidden),
+            key("balances", &hidden),
+            key("events", &hidden),
             vec![hop(("balances", &hidden), ("events", &hidden))]
         )
     );
     let unwritten = resolved(
         "PREDICT COUNT(events.*, 0, 30, days) FOR EACH balances.snapshot",
         &schema,
-    );
+    )
+    .for_engine(&schema);
     assert_eq!(join(&written), join(&unwritten));
 }
 
@@ -733,7 +767,7 @@ fn a_filter_column_is_read_along_its_join_s_hops() {
     let (_, reference) = plan
         .reference("orders", "products", &hops)
         .expect("a reference by the join's hops");
-    let planner = sdm_plan::Planner::new(&schema, &at("users", "user_id")).unwrap();
+    let planner = sdm_plan::Planner::new(&schema, &key("users", "user_id"));
     assert_eq!(reference.path, planner.read_path(&hops).unwrap());
     assert_eq!(reference.path.tables(), ["orders", "products"]);
 }

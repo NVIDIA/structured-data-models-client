@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::ast::{self, Kind, Location, NodeDtype, NodeRef};
+use crate::ast::{self, HopKey, Kind, Location, NodeDtype, NodeRef};
 use crate::dor::{DateOffsetRange, DorRef};
 use crate::literal::Literal;
 use crate::pyint::PyInt;
@@ -18,8 +18,12 @@ use crate::types::{BoolOp, Dtype, Op, ProblemType, QueryType, Stype};
 /// A query as the parser produced it: no types, no joins.
 #[derive(Clone, Debug)]
 pub struct ParsedQuery {
+    /// The entity's column, the first of its key's, under its filter where
+    /// it has one.
     pub entity_ast: NodeRef,
-    pub composite_parts: Vec<String>,
+    /// The entity's key: its columns as written once parsed, in the key's
+    /// declared order once validated.
+    pub entity_key: HopKey,
     pub target_ast: NodeRef,
     pub whatif_ast: Option<NodeRef>,
     pub top_k: Option<PyInt>,
@@ -108,17 +112,8 @@ impl ParsedQuery {
     pub fn render_entity(&self, rich: bool) -> String {
         let bold = |t: &str| ast::maybe_bold(t, rich);
         let mut text = bold(&self.for_each);
-        if !self.composite_parts.is_empty() {
-            let parts = self
-                .composite_parts
-                .iter()
-                .map(|p| crate::names::quote_name(p))
-                .collect::<Vec<_>>()
-                .join(", ");
-            text.push_str(&format!(
-                " {}.({parts})",
-                crate::names::quote_name(&self.entity_table())
-            ));
+        if self.entity_key.columns.len() > 1 {
+            text.push_str(&format!(" {}", self.entity_key.written()));
             if let Kind::Filter { condition, .. } = &self.entity_ast.borrow().kind {
                 text.push_str(&format!(
                     " {} {}",
@@ -269,7 +264,7 @@ impl ValidatedQuery {
     /// The key joining the target's table to the entity's: the first in
     /// the sort order of their `table.column` text, as the reference sorts
     /// them, of those found; `None` if the tables are one.
-    pub fn get_single_target_fkey(&self, lhs: bool) -> Option<ColumnKey> {
+    pub fn get_single_target_fkey(&self, lhs: bool) -> Option<HopKey> {
         single_target_fkey(&self.query.target_ast, lhs)
     }
 
@@ -333,7 +328,7 @@ impl ValidatedQuery {
     }
 }
 
-fn single_target_fkey(node: &NodeRef, lhs: bool) -> Option<ColumnKey> {
+fn single_target_fkey(node: &NodeRef, lhs: bool) -> Option<HopKey> {
     if let Kind::Join {
         lhs_key, rhs_key, ..
     } = &node.borrow().kind

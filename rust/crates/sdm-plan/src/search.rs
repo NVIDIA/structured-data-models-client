@@ -9,8 +9,8 @@
 use std::collections::BTreeSet;
 
 use sdm_contract::graph::GraphLink;
-use sdm_contract::ops::ColumnRef;
 use sdm_contract::plan::JoinPath;
+use sdm_contract::pql::HopKey;
 
 use crate::order::kind;
 
@@ -22,29 +22,29 @@ use crate::order::kind;
 /// (`per-value-entities.md`, Decision 6).
 pub const MOST_LINKS: usize = 6;
 
-/// One link followed from a child table up to its parent: `from`, a column
+/// One link followed from a child table up to its parent: `from`, columns
 /// of the child, holds values of `to`, the parent's key or a column of it
-/// declared unique.
+/// declared unique, pair by pair.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Link {
-    pub from: ColumnRef,
-    pub to: ColumnRef,
+    pub from: HopKey,
+    pub to: HopKey,
 }
 
 /// The graph a search walks: each table's key, in the schema's order, the
-/// tables of values after; the links, of one column each; and which
-/// tables are tables of values.
+/// tables of values after; the links; and which tables are tables of
+/// values.
 pub(crate) struct View {
-    pub keys: Vec<(String, Option<String>)>,
+    pub keys: Vec<(String, Vec<String>)>,
     pub links: Vec<Link>,
     pub values: BTreeSet<String>,
     /// The links as groups of linked columns, read once.
-    groups: Vec<Vec<ColumnRef>>,
+    groups: Vec<Vec<HopKey>>,
 }
 
 impl View {
     pub fn new(
-        keys: Vec<(String, Option<String>)>,
+        keys: Vec<(String, Vec<String>)>,
         links: Vec<Link>,
         values: BTreeSet<String>,
     ) -> View {
@@ -58,23 +58,36 @@ impl View {
         view
     }
 
-    /// The key of the first table named `table`.
-    fn pkey(&self, table: &str) -> Option<&str> {
+    /// The key of the first table named `table`; none where it has none.
+    fn pkey(&self, table: &str) -> Option<HopKey> {
         self.keys
             .iter()
             .find(|(name, _)| name == table)
-            .and_then(|(_, key)| key.as_deref())
+            .filter(|(_, key)| !key.is_empty())
+            .map(|(name, key)| HopKey {
+                table: name.clone(),
+                columns: key.clone(),
+            })
     }
 
-    fn is_key(&self, column: &ColumnRef) -> bool {
-        self.pkey(&column.table) == Some(column.column.as_str())
+    /// Whether `side` is its table's key, its columns in any order.
+    fn is_key(&self, side: &HopKey) -> bool {
+        self.pkey(&side.table)
+            .is_some_and(|key| crate::same_columns(&key.columns, &side.columns))
+    }
+
+    /// Whether `link`'s child columns are its child's key: the link leads
+    /// down to one row.
+    fn keyed(&self, link: &GraphLink) -> bool {
+        self.pkey(&link.child)
+            .is_some_and(|key| crate::same_columns(&key.columns, &link.child_columns))
     }
 
     /// The links as groups of linked columns, in order: each link its two
     /// ends, but the links into one table of values' key, which make one
     /// group of every column holding its values, the key last.
-    fn col_groups(&self) -> Vec<Vec<ColumnRef>> {
-        let mut groups: Vec<Vec<ColumnRef>> = Vec::new();
+    fn col_groups(&self) -> Vec<Vec<HopKey>> {
+        let mut groups: Vec<Vec<HopKey>> = Vec::new();
         for link in &self.links {
             if self.values.contains(&link.to.table)
                 && let Some(group) = groups.iter_mut().find(|g| g.last() == Some(&link.to))
@@ -96,8 +109,7 @@ impl View {
     fn links(&self, start: &str, goal: &str) -> Vec<Link> {
         let mut links: Vec<Link> = Vec::new();
         for group in &self.groups {
-            let parents: Vec<ColumnRef> =
-                group.iter().filter(|c| self.is_key(c)).cloned().collect();
+            let parents: Vec<HopKey> = group.iter().filter(|c| self.is_key(c)).cloned().collect();
             if let [from, to] = group.as_slice()
                 && !self.is_key(to)
             {
@@ -123,15 +135,13 @@ impl View {
                     to: to.clone(),
                 });
             }
-            let Some(goal_key) = self.pkey(goal).map(|k| ColumnRef {
-                table: goal.to_owned(),
-                column: k.to_owned(),
-            }) else {
+            let Some(goal_key) = group
+                .iter()
+                .find(|side| side.table == goal && self.is_key(side))
+                .cloned()
+            else {
                 continue;
             };
-            if !group.contains(&goal_key) {
-                continue;
-            }
             for column in group.iter().filter(|c| c.table == start && **c != goal_key) {
                 let link = Link {
                     from: column.clone(),
@@ -159,10 +169,7 @@ impl View {
 
     /// The path of `links`, walked from `start` to `goal`.
     fn path(&self, start: &str, goal: &str, links: &[Link]) -> JoinPath {
-        path(start, goal, links).with_keyed(&|link| {
-            link.child_columns.len() == 1
-                && self.pkey(&link.child) == Some(link.child_columns[0].as_str())
-        })
+        path(start, goal, links).with_keyed(&|link| self.keyed(link))
     }
 
     /// The same relationship path read from its other end.
@@ -173,10 +180,7 @@ impl View {
             path.steps.iter().rev().map(|s| s.link.clone()).collect(),
             path.steps.iter().rev().map(|s| !s.up).collect(),
         )
-        .with_keyed(&|link| {
-            link.child_columns.len() == 1
-                && self.pkey(&link.child) == Some(link.child_columns[0].as_str())
-        })
+        .with_keyed(&|link| self.keyed(link))
     }
 }
 
@@ -184,7 +188,12 @@ impl View {
 fn path(start: &str, goal: &str, links: &[Link]) -> JoinPath {
     let graph_links = links
         .iter()
-        .map(|l| GraphLink::one(&l.from.table, &l.from.column, &l.to.table, &l.to.column))
+        .map(|l| GraphLink {
+            child: l.from.table.clone(),
+            child_columns: l.from.columns.clone(),
+            parent: l.to.table.clone(),
+            parent_columns: l.to.columns.clone(),
+        })
         .collect();
     JoinPath::new(start, goal, graph_links, directions(start, links))
 }

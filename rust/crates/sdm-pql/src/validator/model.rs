@@ -152,7 +152,10 @@ impl ModelValidator<'_> {
         if let Some(whatif) = &query.whatif_ast {
             response = response.merge(self.find_disabled_aggrs(whatif, false, None, false));
         }
-        response = response.merge(self.find_key_cols(&query.entity_ast, false, false, true));
+        // The entity's own key is never refused: only its filter is read.
+        if let Kind::Filter { condition, .. } = &query.entity_ast.borrow().kind {
+            response = response.merge(self.find_key_cols(condition, false, false, false));
+        }
         let category_target = ast::column_name(&query.target_ast)
             .is_some_and(|column| column.table_name == query.entity_table());
         response =
@@ -236,9 +239,9 @@ impl ModelValidator<'_> {
         let is_pkey = self
             .schema
             .table(&column.table_name)
-            .is_some_and(|t| t.pkey.as_deref() == Some(column.col_name.as_str()))
-            || self.schema.links.iter().any(|l| l.to == *column);
-        let is_fkey = self.schema.all_keys().contains(&column) && !is_pkey;
+            .is_some_and(|t| t.key_column() == Some(column.col_name.as_str()))
+            || self.schema.is_pointed_at(column);
+        let is_fkey = self.schema.all_keys().contains(column) && !is_pkey;
         (is_pkey, is_fkey)
     }
 

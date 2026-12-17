@@ -12,8 +12,8 @@ use sdm_pql::{Mode, Permits, Resolved, Resolving, ValidatedQuery, parse, resolve
 mod fixtures;
 #[path = "fixtures/paths.rs"]
 mod paths;
-use fixtures::{Stated, link, table};
-use paths::{READER, Refusal, column, hop, join_of, with_values};
+use fixtures::{Stated, key, link, table};
+use paths::{READER, Refusal, hop, join_of, with_values};
 
 /// Regions of stores and customers, customers' one-to-one details, orders
 /// with lines, and shipments billed and shipped to addresses.
@@ -177,8 +177,8 @@ fn a_filter_column_joins_by_its_one_key() {
     assert_eq!(
         join_of(&joined),
         (
-            column("orders.customer_id"),
-            column("customers.customer_id"),
+            key("orders.customer_id"),
+            key("customers.customer_id"),
             vec![hop("orders.customer_id", "customers.customer_id")],
         )
     );
@@ -218,8 +218,8 @@ fn a_target_column_joins_by_its_one_key() {
         assert_eq!(
             join_of(&joined),
             (
-                column("stores.region_id"),
-                column("regions.region_id"),
+                key("stores.region_id"),
+                key("regions.region_id"),
                 vec![hop("stores.region_id", "regions.region_id")],
             ),
             "{text}"
@@ -275,8 +275,8 @@ fn a_written_path_gives_the_column_its_hops() {
     assert_eq!(
         join_of(&joined),
         (
-            column("orders.customer_id"),
-            column("regions.region_id"),
+            key("orders.customer_id"),
+            key("regions.region_id"),
             vec![
                 hop("orders.customer_id", "customers.customer_id"),
                 hop("customers.region_id", "regions.region_id"),

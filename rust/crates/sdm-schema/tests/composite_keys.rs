@@ -387,24 +387,6 @@ fn a_run_folds_each_key_and_link_of_several_columns_into_one_column() {
         [vec![at("lines", &name), at("offers", &name)]]
     );
     assert_eq!(folded.folds.len(), 2);
-    // The graph a query is resolved against, built from the schema a host
-    // holds, folds alike.
-    let held = sdm_schema::held::held(&description, &Default::default(), &BTreeMap::new());
-    let graph = sdm_schema::graph::folded(&sdm_schema::graph::from_held(&held).unwrap());
-    assert_eq!(graph.tables[0].key, std::slice::from_ref(&name));
-    assert!(graph.tables[1].column(&name).is_some());
-    assert_eq!(graph.links.len(), 1);
-    assert_eq!(
-        graph.links[0].single(),
-        Some((name.as_str(), name.as_str()))
-    );
-    assert_eq!(
-        (
-            graph.links[0].child.as_str(),
-            graph.links[0].parent.as_str()
-        ),
-        ("lines", "offers")
-    );
 }
 
 #[test]

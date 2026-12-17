@@ -241,7 +241,7 @@ fn at(text: &str, item: &str) -> Option<(usize, usize)> {
 }
 
 /// What each aggregation under `node` counts by, outer first: its date,
-/// `ON` as written, and how each aggregated row reaches the date.
+/// the columns `ON` writes, and how each aggregated row reaches the date.
 fn dates(node: &NodeRef) -> Vec<(Option<ColumnKey>, Vec<ColumnKey>, Dated)> {
     let mut out = Vec::new();
     if let Kind::Aggregation {
@@ -251,7 +251,7 @@ fn dates(node: &NodeRef) -> Vec<(Option<ColumnKey>, Vec<ColumnKey>, Dated)> {
         ..
     } = &node.borrow().kind
     {
-        let written = on.iter().map(|item| item.column.clone()).collect();
+        let written = on.iter().flat_map(|item| item.key.column_keys()).collect();
         out.push((time_col.clone(), written, dated.clone()));
     }
     for child in ast::children(node) {

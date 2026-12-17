@@ -86,6 +86,7 @@ impl<'a> PredictiveQueryValidator<'a> {
         if !response.ok() {
             return Ok((None, response));
         }
+        self.declared_entity(&mut query);
         let types = TypeValidator {
             schema: self.schema,
             allow_array_targets: self.allow_array_targets,
@@ -146,12 +147,20 @@ impl<'a> PredictiveQueryValidator<'a> {
     }
 
     /// Every table and column the query names is in the schema, and the
-    /// entity is its table's primary key.
+    /// entity is its table's primary key, its columns in any order.
     pub fn validate_columns(&self, query: &ParsedQuery) -> ValidationResponse {
         let mut response = ValidationResponse::default();
         let mut unknown_tables = Vec::new();
         let mut unknown_columns = Vec::new();
         let mut columns = query.all_query_columns_with_locations();
+        // The entity's other key columns, where the entity is written.
+        let entity_at = ast::get_location(&query.entity_column_obj());
+        for column in query.entity_key.column_keys() {
+            let item = (column, entity_at);
+            if !columns.contains(&item) {
+                columns.push(item);
+            }
+        }
         let parts = [&query.entity_ast, &query.target_ast];
         for part in parts.into_iter().chain(query.whatif_ast.as_ref()) {
             path_columns(part, &mut columns);
@@ -189,27 +198,36 @@ impl<'a> PredictiveQueryValidator<'a> {
                 Span::at(location),
             ));
         }
-        let entity_column = query.entity_column();
-        if response.ok()
-            && self
-                .schema
-                .table(&entity_column.table_name)
-                .and_then(|t| t.pkey.as_ref())
-                != Some(&entity_column.col_name)
-        {
-            let location = ast::get_location(&query.entity_column_obj());
+        let entity = &query.entity_key;
+        if response.ok() && !self.schema.key_of(&entity.table).same(entity) {
+            let should = if entity.columns.len() > 1 {
+                "The columns used in 'FOR EACH' have to be its table's primary key."
+            } else {
+                "The column used in 'FOR EACH' has to be a primary key."
+            };
             response.errors.push(ValidationError::new(
                 "Invalid entity",
                 format!(
-                    "{}: Entity '{entity_column}' is not a primary key. The column used in 'FOR \
-                     EACH' has to be a primary key.",
-                    location.message_start()
+                    "{}: Entity '{entity}' is not a primary key. {should}",
+                    entity_at.message_start()
                 ),
                 codes::SCHEMA_ENTITY_NOT_PRIMARY_KEY,
-                Span::at(location),
+                Span::at(entity_at),
             ));
         }
         response
+    }
+
+    /// The entity's key in its declared order, whatever order the query
+    /// wrote, its column the key's first.
+    fn declared_entity(&self, query: &mut ParsedQuery) {
+        query.entity_key = self.schema.key_of(&query.entity_key.table);
+        if let (Kind::Column { name, .. }, Some(first)) = (
+            &mut query.entity_column_obj().borrow_mut().kind,
+            query.entity_key.columns.first(),
+        ) {
+            name.col_name.clone_from(first);
+        }
     }
 
     /// A wildcard column only inside `COUNT`.
@@ -259,7 +277,7 @@ impl<'a> PredictiveQueryValidator<'a> {
                      definition may result in unnecessary slowdowns or even incorrect labels.",
                     location.message_start(),
                     listed.join(", "),
-                    query.entity_column(),
+                    query.entity_key,
                     distinct.join(" AND ")
                 ),
                 codes::TARGET_FILTER_ONLY_ENTITY_COLUMNS,
@@ -304,9 +322,9 @@ impl<'a> PredictiveQueryValidator<'a> {
             ));
         }
         let table = self.schema.table_or_empty(fqn_table);
-        let is_pkey = table.pkey.as_ref() == Some(fqn_col);
+        let is_pkey = table.key_column() == Some(fqn_col.as_str());
         // A unique column a link points at is its table's key for that link.
-        let pointed_at = self.schema.links.iter().any(|l| l.to == target_key);
+        let pointed_at = self.schema.is_pointed_at(&target_key);
         if (is_pkey || pointed_at) && aggr == AggregationType::ListDistinct {
             let message = if is_pkey {
                 format!(
@@ -329,7 +347,7 @@ impl<'a> PredictiveQueryValidator<'a> {
             ));
             return response;
         }
-        if !self.schema.all_keys().contains(&&target_key) {
+        if !self.schema.all_keys().contains(&target_key) {
             return response;
         }
         if aggr != AggregationType::ListDistinct {
@@ -337,13 +355,7 @@ impl<'a> PredictiveQueryValidator<'a> {
         }
         // The first hop ends at the key that points at the entity.
         let pointing = match &query.target_ast.borrow().kind {
-            Kind::Join { hops, .. } => {
-                hops.first()
-                    .and_then(|hop| match hop.end.columns.as_slice() {
-                        [column] => Some(ColumnKey::new(&hop.end.table, column)),
-                        _ => None,
-                    })
-            }
+            Kind::Join { hops, .. } => hops.first().and_then(|hop| hop.end.single()),
             _ => None,
         };
         if pointing.as_ref() == Some(&target_key) {
@@ -359,8 +371,8 @@ impl<'a> PredictiveQueryValidator<'a> {
                     if self
                         .schema
                         .table(&col.table_name)
-                        .and_then(|t| t.pkey.as_ref())
-                        != Some(&col.col_name)
+                        .and_then(|t| t.key_column())
+                        != Some(col.col_name.as_str())
                     {
                         continue;
                     }
@@ -458,24 +470,29 @@ impl<'a> PredictiveQueryValidator<'a> {
         response
     }
 
-    /// The target does not predict the entity's own primary key, or a column
-    /// of the entity's table declared unique.
+    /// The target does not predict the entity's key column
+    /// ([`crate::schema::TableDefinition::key_column`]), or a column of the
+    /// entity's table declared unique.
     pub fn target_not_entity_pkey(&self, query: &ParsedQuery) -> ValidationResponse {
         let mut response = ValidationResponse::default();
-        let entity = query.entity_column();
-        let mut keys = vec![entity.clone()];
-        if let Some(table) = self.schema.table(&entity.table_name) {
+        let table = &query.entity_key.table;
+        let definition = self.schema.table(table);
+        let entity = definition
+            .and_then(|t| t.key_column())
+            .map(|column| ColumnKey::new(table, column));
+        let mut keys: Vec<ColumnKey> = entity.iter().cloned().collect();
+        if let Some(definition) = definition {
             keys.extend(
-                table
+                definition
                     .unique_cols
                     .iter()
-                    .map(|column| ColumnKey::new(&entity.table_name, column)),
+                    .map(|column| ColumnKey::new(table, column)),
             );
         }
         let mut columns = Vec::new();
         entity_pkey_columns(&query.target_ast, &keys, &mut columns);
         for column in columns {
-            let message = if ast::column_name(&column).as_ref() == Some(&entity) {
+            let message = if ast::column_name(&column) == entity {
                 "Predicting the entity primary key column is not allowed.".to_string()
             } else {
                 format!(
@@ -602,11 +619,11 @@ fn path_columns(node: &NodeRef, out: &mut Vec<(ColumnKey, Location)>) {
         Kind::Column { path, .. } => path.clone(),
         _ => Vec::new(),
     };
-    out.extend(
-        written
-            .into_iter()
-            .filter_map(|item| Some((item.column, item.location?))),
-    );
+    for item in written {
+        if let Some(location) = item.location {
+            out.extend(item.key.column_keys().into_iter().map(|c| (c, location)));
+        }
+    }
     for child in ast::children(node) {
         path_columns(&child, out);
     }

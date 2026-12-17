@@ -12,7 +12,7 @@ use sdm_pql::types::Stype;
 use sdm_pql::validator::values::ValueTable;
 use sdm_pql::{Mode, Permits, Resolved, Resolving, Routes, ValidatedQuery, parse, resolve};
 
-use crate::fixtures::link;
+use crate::fixtures::{key, link};
 
 /// How the tests read a date literal.
 pub const READER: Reader = Reader {
@@ -26,18 +26,11 @@ pub fn column(name: &str) -> ColumnKey {
     ColumnKey::new(table, column)
 }
 
-/// The hop from `start` to `end`, each `table.column`.
+/// The hop from `start` to `end`, each `table.column` or `table.(a, b)`.
 pub fn hop(start: &str, end: &str) -> JoinHop {
-    let side = |name: &str| {
-        let column = column(name);
-        HopKey {
-            table: column.table_name,
-            columns: vec![column.col_name],
-        }
-    };
     JoinHop {
-        start: side(start),
-        end: side(end),
+        start: key(start),
+        end: key(end),
     }
 }
 
@@ -65,7 +58,8 @@ pub fn with_values(schema: &SchemaDefinition, entity: &str) -> (SchemaDefinition
                 stype: Stype::Id,
                 dtype,
             }],
-            pkey: Some(held.col_name.clone()),
+            key: vec![held.col_name.clone()],
+            key_is_value: false,
             unique_cols: Vec::new(),
             time_col: None,
             later_time_cols: Vec::new(),
@@ -96,14 +90,27 @@ pub fn resolved(
     tables: Vec<ValueTable>,
     routes: &dyn Routes,
 ) -> Resolved {
-    let parsed = parse(text, Mode::Training, READER).outcome.unwrap();
+    let training = (Mode::Training, Permits::default());
+    resolved_for(text, schema, joined, tables, routes, training)
+}
+
+/// [`resolved`] for `mode`, with what the model `permits`.
+pub fn resolved_for(
+    text: &str,
+    schema: &SchemaDefinition,
+    joined: &SchemaDefinition,
+    tables: Vec<ValueTable>,
+    routes: &dyn Routes,
+    (mode, permits): (Mode, Permits),
+) -> Resolved {
+    let parsed = parse(text, mode, READER).outcome.unwrap();
     let resolving = Resolving {
         schema,
         joined,
         tables,
         routes,
     };
-    resolve(parsed, resolving, Mode::Training, Permits::default())
+    resolve(parsed, resolving, mode, permits)
 }
 
 /// The query `text` resolved to; panics with its errors where refused.
@@ -137,7 +144,7 @@ pub fn refusals(resolved: Resolved, text: &str) -> Vec<Refusal> {
 }
 
 /// The keys and the hops of `node`, a join.
-pub fn join_of(node: &NodeRef) -> (ColumnKey, ColumnKey, Vec<JoinHop>) {
+pub fn join_of(node: &NodeRef) -> (HopKey, HopKey, Vec<JoinHop>) {
     match &node.borrow().kind {
         Kind::Join {
             lhs_key,

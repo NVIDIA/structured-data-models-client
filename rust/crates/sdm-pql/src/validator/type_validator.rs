@@ -536,8 +536,8 @@ impl TypeValidator<'_> {
         let mut target_is_key = self
             .schema
             .table(&name.table_name)
-            .is_some_and(|t| t.pkey.as_ref() == Some(&name.col_name));
-        if self.schema.all_keys().contains(&&name) {
+            .is_some_and(|t| t.key_column() == Some(name.col_name.as_str()));
+        if self.schema.all_keys().contains(&name) {
             target_is_key = true;
         }
         use AggregationType as A;

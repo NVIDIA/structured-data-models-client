@@ -27,7 +27,7 @@
 //! "some member row holds it" (`COUNT(T.* WHERE term, -INF, 0, days) > 0`)
 //! and no member filter applies.
 
-use crate::ast::{self, ConstValue, Kind, NodeDtype, NodeRef, PathItem};
+use crate::ast::{self, ConstValue, HopKey, Kind, NodeDtype, NodeRef, PathItem};
 use crate::codes;
 use crate::dates::Reader;
 use crate::dor::DateOffsetRange;
@@ -312,7 +312,7 @@ pub fn split(
                         .filter(|t| !t.later_time_cols.is_empty())
                         .and_then(|t| t.time_col.as_ref())
                         .map(|first| PathItem {
-                            column: ColumnKey::new(&entity.table_name, first),
+                            key: HopKey::column(&ColumnKey::new(&entity.table_name, first)),
                             location: None,
                         })
                         .into_iter()
@@ -381,6 +381,7 @@ pub fn split(
     };
     let query = ParsedQuery {
         entity_ast,
+        entity_key: HopKey::column(&key),
         target_ast: copied(&query.target_ast, &none)?,
         whatif_ast: query
             .whatif_ast
@@ -414,9 +415,10 @@ mod tests {
             stype,
             dtype: Dtype::String,
         };
-        let table = |cols, pkey: &str, values_of| TableDefinition {
+        let table = |cols, key: &str, values_of| TableDefinition {
             cols,
-            pkey: Some(pkey.to_owned()),
+            key: vec![key.to_owned()],
+            key_is_value: false,
             unique_cols: Vec::new(),
             time_col: None,
             later_time_cols: Vec::new(),
@@ -449,12 +451,12 @@ mod tests {
             ],
             links: vec![
                 Link {
-                    from: ColumnKey::new("orders", "cid"),
-                    to: ColumnKey::new("customers", "cid"),
+                    from: HopKey::column(&ColumnKey::new("orders", "cid")),
+                    to: HopKey::column(&ColumnKey::new("customers", "cid")),
                 },
                 Link {
-                    from: city.clone(),
-                    to: ColumnKey::new("cities", "city"),
+                    from: HopKey::column(&city),
+                    to: HopKey::column(&ColumnKey::new("cities", "city")),
                 },
             ],
             left_out: vec![],

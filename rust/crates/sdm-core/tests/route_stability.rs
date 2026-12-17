@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 use sdm_contract::graph::{GraphColumn, GraphLink, GraphTable, SchemaGraph};
 use sdm_contract::ops::{ColumnRef, Dtype, Stype};
 use sdm_contract::plan::{EntityPlan, JoinPath};
+use sdm_contract::pql::HopKey;
 use sdm_plan::Planner;
 
 #[expect(dead_code, reason = "the schemas alone are read here")]
@@ -268,10 +269,14 @@ fn found() -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for (name, graph) in schemas() {
         for entity in entities(&graph) {
-            let Ok(planner) = Planner::new(&graph, &at(&entity)) else {
-                out.insert(format!("{name} | {entity}"), "unplanned".to_owned());
-                continue;
-            };
+            let ColumnRef { table, column } = at(&entity);
+            let planner = Planner::new(
+                &graph,
+                &HopKey {
+                    table,
+                    columns: vec![column],
+                },
+            );
             let goals: Vec<String> = match planner.entity() {
                 EntityPlan::Values(table) => vec![table.clone()],
                 _ => graph.tables.iter().map(|t| t.name.clone()).collect(),

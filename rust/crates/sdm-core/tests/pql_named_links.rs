@@ -140,7 +140,8 @@ fn accepted(query: &str) -> Validation {
     validation
 }
 
-/// The entity column of an accepted query, through its filter.
+/// The entity column of an accepted query, through its filter: its key's
+/// one column.
 fn entity(validation: &Validation) -> ColumnRef {
     let query = validation.query.as_ref().unwrap();
     let node = match &query.entity.kind {
@@ -148,7 +149,10 @@ fn entity(validation: &Validation) -> ColumnRef {
         _ => &query.entity,
     };
     match &node.kind {
-        NodeKind::Column { column } => column.clone(),
+        NodeKind::Key { key } if key.columns.len() == 1 => ColumnRef {
+            table: key.table.clone(),
+            column: key.columns[0].clone(),
+        },
         other => panic!("{other:?}"),
     }
 }

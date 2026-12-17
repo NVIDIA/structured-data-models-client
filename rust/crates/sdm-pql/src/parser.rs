@@ -37,8 +37,33 @@ pub struct Prog {
 pub enum Target {
     Cond(Cond),
     Aggr(Aggr),
-    /// The columns written before the column, then the column.
-    Column(Vec<usize>, usize),
+    /// The items written before the column, then the column.
+    Column(Vec<Item>, usize),
+}
+
+/// An item of a written path, followed by `->`.
+#[derive(Debug)]
+pub enum Item {
+    Column(usize),
+    Key(Key),
+}
+
+impl Item {
+    /// The item's first token.
+    pub fn start(&self) -> usize {
+        match self {
+            Item::Column(token) => *token,
+            Item::Key(key) => key.table,
+        }
+    }
+}
+
+/// `t.(a, b)`: the token of `t.(`, each column's, and the `)`.
+#[derive(Debug)]
+pub struct Key {
+    pub table: usize,
+    pub parts: Vec<usize>,
+    pub close: usize,
 }
 
 #[derive(Debug, Default)]
@@ -52,8 +77,7 @@ pub struct Spec {
 #[derive(Debug)]
 pub enum Entity {
     Tuple {
-        table: usize,
-        parts: Vec<usize>,
+        key: Key,
         condition: Option<Cond>,
         span: Span,
     },
@@ -91,21 +115,21 @@ pub enum AggrTarget {
 #[derive(Debug)]
 pub struct Aggr {
     pub aggr: usize,
-    /// The columns written before the aggregated one, each followed by `->`.
-    pub path: Vec<usize>,
+    /// The items written before the aggregated column.
+    pub path: Vec<Item>,
     pub target: AggrTarget,
     /// `(start, end, unit)`; `start` is an `INT` or `NEG_INFTY` token.
     pub window: Option<(usize, usize, Option<usize>)>,
-    /// The columns `ON` writes before the date, then the date.
-    pub on: Option<(Vec<usize>, usize)>,
+    /// The items `ON` writes before the date, then the date.
+    pub on: Option<(Vec<Item>, usize)>,
     pub span: Span,
 }
 
 #[derive(Debug)]
 pub enum CondLhs {
     Aggr(Aggr),
-    /// The columns written before the column, then the column.
-    Column(Vec<usize>, usize),
+    /// The items written before the column, then the column.
+    Column(Vec<Item>, usize),
 }
 
 #[derive(Debug)]
@@ -315,42 +339,21 @@ impl Parser<'_> {
             }
         };
         let entity = if self.at(Kind::TupleStart) && self.tokens[for_each].kind == Kind::ForEach {
-            let table = self.pos;
-            self.pos += 1;
-            let mut parts = Vec::new();
-            loop {
-                let token = self
-                    .tokens
-                    .get(self.pos)
-                    .ok_or_else(|| self.error("a key column"))?;
-                if !(token.kind == Kind::QuotedId || crate::names::is_bare(&token.text)) {
-                    return Err(self.error("a key column"));
-                }
-                parts.push(self.pos);
-                self.pos += 1;
-                if !self.at(Kind::Comma) {
-                    break;
-                }
-                self.pos += 1;
-            }
-            if parts.len() < 2 {
-                return Err(self.error("at least two key columns"));
-            }
-            self.expect(Kind::Close, "the end of the key")?;
+            let key = self.key()?;
             let condition = if self.at(Kind::Where) {
                 self.pos += 1;
                 Some(self.condition(0)?)
             } else {
                 None
             };
+            let span = Span {
+                start: key.table,
+                stop: self.pos - 1,
+            };
             Entity::Tuple {
-                table,
-                parts,
+                key,
                 condition,
-                span: Span {
-                    start: table,
-                    stop: self.pos - 1,
-                },
+                span,
             }
         } else {
             self.entity()?
@@ -386,16 +389,62 @@ impl Parser<'_> {
         }
     }
 
-    /// A column, and the columns written before it, each followed by `->`.
-    fn column_path(&mut self) -> Parsed<(Vec<usize>, usize)> {
-        let mut path = Vec::new();
-        let mut column = self.column()?;
-        while self.tokens[column].kind == Kind::FqnColumn && self.at(Kind::Arrow) {
-            path.push(column);
+    /// `t.(a, b)`: two columns or more, none twice.
+    fn key(&mut self) -> Parsed<Key> {
+        let table = self.pos;
+        self.pos += 1;
+        let mut parts: Vec<usize> = Vec::new();
+        loop {
+            let token = self
+                .tokens
+                .get(self.pos)
+                .ok_or_else(|| self.error("a key column"))?;
+            if !(token.kind == Kind::QuotedId || crate::names::is_bare(&token.text)) {
+                return Err(self.error("a key column"));
+            }
+            let name = crate::names::read_name(&token.text).0;
+            if parts
+                .iter()
+                .any(|&part| crate::names::read_name(&self.tokens[part].text).0 == name)
+            {
+                return Err(self.error("a column the key does not already name"));
+            }
+            parts.push(self.pos);
             self.pos += 1;
-            column = self.column()?;
+            if !self.at(Kind::Comma) {
+                break;
+            }
+            self.pos += 1;
         }
-        Ok((path, column))
+        if parts.len() < 2 {
+            return Err(self.error("at least two key columns"));
+        }
+        let close = self.expect(Kind::Close, "the end of the key")?;
+        Ok(Key {
+            table,
+            parts,
+            close,
+        })
+    }
+
+    /// A column, and the items written before it, each followed by `->`: a
+    /// column, or a key of several columns, at which no path ends.
+    fn column_path(&mut self) -> Parsed<(Vec<Item>, usize)> {
+        let mut path = Vec::new();
+        loop {
+            if self.at(Kind::TupleStart) {
+                let key = self.key()?;
+                self.expect(Kind::Arrow, "'->' after a key of several columns")?;
+                path.push(Item::Key(key));
+                continue;
+            }
+            let column = self.column()?;
+            if self.tokens[column].kind != Kind::FqnColumn || !self.at(Kind::Arrow) {
+                return Ok((path, column));
+            }
+            path.push(Item::Column(column));
+            self.pos += 1;
+        }
     }
 
     fn target(&mut self) -> Parsed<Target> {
@@ -410,7 +459,7 @@ impl Parser<'_> {
                     Ok(Target::Aggr(aggr))
                 }
             }
-            Some(Kind::FqnColumn | Kind::WildcardColumn) => {
+            Some(Kind::FqnColumn | Kind::WildcardColumn | Kind::TupleStart) => {
                 let (path, column) = self.column_path()?;
                 if self.at(Kind::RelOp) {
                     let first = self.rel_rest(CondLhs::Column(path, column))?;
@@ -559,7 +608,7 @@ impl Parser<'_> {
     fn rel_rest(&mut self, lhs: CondLhs) -> Parsed<Cond> {
         let start = match &lhs {
             CondLhs::Aggr(a) => a.span.start,
-            CondLhs::Column(path, c) => path.first().copied().unwrap_or(*c),
+            CondLhs::Column(path, c) => path.first().map_or(*c, Item::start),
         };
         let op = self.expect(Kind::RelOp, "an operator such as =, >, IN or LIKE")?;
         let constant = self.constant()?;
@@ -592,7 +641,7 @@ impl Parser<'_> {
                 let aggr = self.aggregation()?;
                 self.rel_rest(CondLhs::Aggr(aggr))?
             }
-            Some(Kind::FqnColumn | Kind::WildcardColumn) => {
+            Some(Kind::FqnColumn | Kind::WildcardColumn | Kind::TupleStart) => {
                 let (path, column) = self.column_path()?;
                 self.rel_rest(CondLhs::Column(path, column))?
             }

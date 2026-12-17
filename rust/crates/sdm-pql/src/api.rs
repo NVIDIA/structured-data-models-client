@@ -41,6 +41,7 @@ impl Parsed {
 
 /// What resolving a query gives.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant, reason = "one a call, moved once")]
 pub enum Resolved {
     /// The validated query, and the warnings resolution gave.
     Accepted(ValidatedQuery),

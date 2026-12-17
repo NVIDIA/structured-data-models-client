@@ -138,20 +138,28 @@ fn sample() -> CheckedQuery {
         },
     );
     CheckedQuery {
-        entity: column("users", "user_id"),
+        entity: node(
+            None,
+            NodeKind::Key {
+                key: HopKey {
+                    table: "users".into(),
+                    columns: vec!["user_id".into(), "region".into()],
+                },
+            },
+        ),
         target: PqlNode {
             range: Some(window),
             ..node(
                 Some(NodeType::Value(Dtype::Float)),
                 NodeKind::Join {
                     target: Box::new(aggregation),
-                    lhs_key: ColumnRef {
+                    lhs_key: HopKey {
                         table: "users".into(),
-                        column: "user_id".into(),
+                        columns: vec!["user_id".into()],
                     },
-                    rhs_key: ColumnRef {
+                    rhs_key: HopKey {
                         table: "orders".into(),
-                        column: "user_id".into(),
+                        columns: vec!["user_id".into()],
                     },
                     hops: vec![JoinHop {
                         start: HopKey {

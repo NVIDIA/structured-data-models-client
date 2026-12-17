@@ -142,28 +142,28 @@ impl<'a> JoinValidator<'a> {
     /// The hops from `home` to `table` that reach one row, sorted by foreign key:
     /// links to `table`'s key or unique columns, and a one-to-one key pointing back.
     fn direct(&self, home: &str, table: &str) -> Vec<JoinHop> {
-        let key = self.key_of(table);
+        let key = self.schema.key_of(table);
         let mut links: Vec<&Link> = self
             .schema
             .links
             .iter()
             .filter(|l| {
-                (l.from.table_name == home && l.to.table_name == table)
-                    || (l.from == key && l.to.table_name == home)
+                (l.from.table == home && l.to.table == table)
+                    || (l.from.same(&key) && l.to.table == home)
             })
             .collect();
         links.sort_by_cached_key(|l| l.from.to_string());
         links
             .into_iter()
             .map(|l| {
-                let (start, end) = if l.from.table_name == home {
+                let (start, end) = if l.from.table == home {
                     (&l.from, &l.to)
                 } else {
                     (&l.to, &l.from)
                 };
                 JoinHop {
-                    start: hop_key(start),
-                    end: hop_key(end),
+                    start: start.clone(),
+                    end: end.clone(),
                 }
             })
             .collect()
@@ -237,7 +237,7 @@ impl<'a> JoinValidator<'a> {
         let many = routes
             .iter()
             .flatten()
-            .any(|hop| hop_columns(hop).is_some_and(|(start, end)| !self.one_row(&start, &end)));
+            .any(|hop| !self.one_row(&hop.start, &hop.end));
         if many {
             return self.many_rows(column, name, home, context, condition);
         }
@@ -333,13 +333,13 @@ impl<'a> JoinValidator<'a> {
         condition: Option<&NodeRef>,
     ) -> Result<Vec<JoinHop>, ValidationResponse> {
         let first = &path[0];
-        if first.column.table_name != home {
+        if first.key.table != home {
             return Err(invalid_path(
                 first.location,
                 codes::JOIN_PATH_DISCONNECTED,
                 format!(
                     "{} is not on table {home}, where the column is read.",
-                    first.column
+                    first.key
                 ),
             ));
         }
@@ -348,16 +348,14 @@ impl<'a> JoinValidator<'a> {
         }
         let hops = self.written(Some(column), first, &path[1..], &name.table_name)?;
         for (hop, location) in &hops {
-            let Some((start, end)) = hop_columns(hop) else {
-                continue;
-            };
-            if self.one_row(&start, &end) {
+            let (start, end) = (&hop.start, &hop.end);
+            if self.one_row(start, end) {
                 continue;
             }
             let mut message = format!(
                 "The hop from {start} to {end} reaches many rows of table {} for one row of \
                  table {}.",
-                end.table_name, start.table_name
+                end.table, start.table
             );
             match self.rewrite(name, path, home, context, condition) {
                 Some(rewrite) if context == Context::EntityFilter => message.push_str(&format!(
@@ -388,10 +386,13 @@ impl<'a> JoinValidator<'a> {
         // An aggregation leaves `home` by its key, written or not.
         let route: String = match path.split_first() {
             None if self.counts(home, table) => String::new(),
-            Some((first, rest)) if first.column == self.key_of(home) && self.timed(table) => rest
-                .iter()
-                .map(|item| format!("{} -> ", names::fqn(&item.column)))
-                .collect(),
+            Some((first, rest))
+                if first.key.same(&self.schema.key_of(home)) && self.timed(table) =>
+            {
+                rest.iter()
+                    .map(|item| format!("{} -> ", item.key.written()))
+                    .collect()
+            }
             _ => return None,
         };
         match (context, condition) {
@@ -424,7 +425,7 @@ impl<'a> JoinValidator<'a> {
             }
             _ => home,
         };
-        self.keys_to(&self.key_of(home), table).len() == 1
+        self.keys_to(&self.schema.key_of(home), table).len() == 1
     }
 
     /// Whether `table` has one date, which a window counts by with no `ON`.
@@ -435,27 +436,30 @@ impl<'a> JoinValidator<'a> {
     }
 
     /// Whether the hop from `start` to `end` reaches at most one row: from a
-    /// foreign key to its key, or down to a one-to-one table's key.
-    fn one_row(&self, start: &ColumnKey, end: &ColumnKey) -> bool {
+    /// foreign key to its key, or down to a one-to-one table's whole key.
+    fn one_row(&self, start: &HopKey, end: &HopKey) -> bool {
         self.schema.links.iter().any(|l| {
-            (l.from == *start && l.to == *end)
-                || (l.from == *end && l.to == *start && self.key_of(&end.table_name) == *end)
+            (l.from.same(start) && l.to.same(end))
+                || (l.from.same(end)
+                    && l.to.same(start)
+                    && self.schema.key_of(&end.table).same(end))
         })
     }
 
     /// `hops` as a column's path: each start not just reached, and each end;
     /// none where a hop reaches many rows or a side can't be written.
-    fn column_items(&self, hops: &[JoinHop]) -> Option<Vec<ColumnKey>> {
-        let mut items: Vec<ColumnKey> = Vec::new();
+    fn column_items(&self, hops: &[JoinHop]) -> Option<Vec<HopKey>> {
+        let mut items: Vec<HopKey> = Vec::new();
         for hop in hops {
-            let (start, end) = (self.one_column(&hop.start)?, self.one_column(&hop.end)?);
-            if !self.one_row(&start, &end) {
+            if !(self.writable(&hop.start) && self.writable(&hop.end))
+                || !self.one_row(&hop.start, &hop.end)
+            {
                 return None;
             }
-            if items.last() != Some(&start) {
-                items.push(start);
+            if !items.last().is_some_and(|last| last.same(&hop.start)) {
+                items.push(hop.start.clone());
             }
-            items.push(end);
+            items.push(hop.end.clone());
         }
         (!items.is_empty()).then_some(items)
     }
@@ -478,8 +482,8 @@ impl<'a> JoinValidator<'a> {
             && let Some(entity) = &self.value_entity
         {
             hops.push(JoinHop {
-                start: hop_key(&self.key_of(source_table)),
-                end: hop_key(entity),
+                start: self.schema.key_of(source_table),
+                end: HopKey::column(entity),
             });
             // No hop joins the column's table to itself.
             if path.is_empty() && table == entity.table_name {
@@ -487,13 +491,13 @@ impl<'a> JoinValidator<'a> {
             }
             home.clone_from(&entity.table_name);
         }
-        let key = self.key_of(&home);
+        let key = self.schema.key_of(&home);
         if path.is_empty() {
             hops.push(self.one_key(node, &key, table)?);
         } else {
             // A first item hop 1 leaves by is its start; any other first item ends it.
             let (start, rest) = match path.split_first() {
-                Some((first, rest)) if self.leaves_by(&key, &first.column) => {
+                Some((first, rest)) if self.leaves_by(&key, &first.key) => {
                     if rest.is_empty() {
                         return Err(incomplete(first));
                     }
@@ -501,7 +505,7 @@ impl<'a> JoinValidator<'a> {
                 }
                 _ => (
                     PathItem {
-                        column: key,
+                        key,
                         location: None,
                     },
                     &path[..],
@@ -549,10 +553,7 @@ impl<'a> JoinValidator<'a> {
         path: &[PathItem],
         column: &NodeRef,
     ) -> Result<Dated, ValidationResponse> {
-        if path
-            .first()
-            .is_some_and(|first| first.column.table_name == table)
-        {
+        if path.first().is_some_and(|first| first.key.table == table) {
             return self
                 .column_path(column, date, path, table, Context::Aggregation, None)
                 .map(Dated::Row);
@@ -561,7 +562,7 @@ impl<'a> JoinValidator<'a> {
         // the date's own; neither the route's start nor the aggregated table.
         let from = path
             .first()
-            .map_or(&date.table_name, |first| &first.column.table_name);
+            .map_or(&date.table_name, |first| &first.key.table);
         let Some(at) = hops[..hops.len().saturating_sub(1)]
             .iter()
             .position(|hop| hop.end.table == *from)
@@ -574,7 +575,7 @@ impl<'a> JoinValidator<'a> {
                     format!(
                         "{} is not on table {table} or on a table its route passes, where an ON \
                          path starts.",
-                        first.column
+                        first.key
                     ),
                 )),
                 None => self.date_off_route(node, hops, table, date, column),
@@ -665,8 +666,7 @@ impl<'a> JoinValidator<'a> {
 
     /// Whether each of `hops` reaches one row.
     fn one_row_each(&self, hops: &[JoinHop]) -> bool {
-        hops.iter()
-            .all(|hop| hop_columns(hop).is_some_and(|(start, end)| self.one_row(&start, &end)))
+        hops.iter().all(|hop| self.one_row(&hop.start, &hop.end))
     }
 
     /// The refusal of a date read off `table` where it has a date of its own,
@@ -766,34 +766,28 @@ impl<'a> JoinValidator<'a> {
         ))
     }
 
-    /// `table`'s key, as a column.
-    fn key_of(&self, table: &str) -> ColumnKey {
-        let key = self.schema.table(table).and_then(|t| t.pkey.clone());
-        ColumnKey::new(table, &key.unwrap_or_default())
-    }
-
     /// The links of `table` to `key`'s table: to its key, or to a column of
     /// it declared unique.
-    fn keys_to(&self, key: &ColumnKey, table: &str) -> Vec<&Link> {
+    fn keys_to(&self, key: &HopKey, table: &str) -> Vec<&Link> {
         self.schema
             .links
             .iter()
-            .filter(|l| l.to.table_name == key.table_name && l.from.table_name == table)
+            .filter(|l| l.to.table == key.table && l.from.table == table)
             .collect()
     }
 
-    /// The hop from the column the one link of `table` to `key`'s table
-    /// points at; refused where there are several links, or none.
+    /// The hop from the key the one link of `table` to `key`'s table points
+    /// at; refused where there are several links, or none.
     fn one_key(
         &self,
         node: &NodeRef,
-        key: &ColumnKey,
+        key: &HopKey,
         table: &str,
     ) -> Result<JoinHop, ValidationResponse> {
         match self.keys_to(key, table).as_slice() {
             [one] => Ok(JoinHop {
-                start: hop_key(&one.to),
-                end: hop_key(&one.from),
+                start: one.to.clone(),
+                end: one.from.clone(),
             }),
             [] => Err(self.no_key(node, key, table)),
             several => Err(self.several_keys(node, key, table, several)),
@@ -805,7 +799,7 @@ impl<'a> JoinValidator<'a> {
     fn several_keys(
         &self,
         node: &NodeRef,
-        key: &ColumnKey,
+        key: &HopKey,
         table: &str,
         links: &[&Link],
     ) -> ValidationResponse {
@@ -817,8 +811,8 @@ impl<'a> JoinValidator<'a> {
             .iter()
             .filter_map(|link| {
                 let hop = JoinHop {
-                    start: hop_key(&link.to),
-                    end: hop_key(&link.from),
+                    start: link.to.clone(),
+                    end: link.from.clone(),
                 };
                 let items = self.path_items(&[hop], key)?;
                 Some(format!("'{}'", path_text(&items, &aggregated)))
@@ -830,7 +824,7 @@ impl<'a> JoinValidator<'a> {
             loc_start(node),
             ast::to_string(node),
             links.len(),
-            key.table_name
+            key.table
         );
         if !written.is_empty() {
             message.push_str(&format!(
@@ -848,11 +842,11 @@ impl<'a> JoinValidator<'a> {
 
     /// The refusal of `node`, whose `table` has no link to `key`'s table,
     /// listing the caller's routes from `key` that the query can write.
-    fn no_key(&self, node: &NodeRef, key: &ColumnKey, table: &str) -> ValidationResponse {
+    fn no_key(&self, node: &NodeRef, key: &HopKey, table: &str) -> ValidationResponse {
         let aggregated = aggregated_text(node);
         let written: Vec<String> = self
             .routes
-            .candidates(&key.table_name, table)
+            .candidates(&key.table, table)
             .iter()
             .filter_map(|hops| self.path_items(hops, key))
             .map(|items| format!("'{}'", path_text(&items, &aggregated)))
@@ -873,34 +867,30 @@ impl<'a> JoinValidator<'a> {
         missing(node, &explanation)
     }
 
-    /// `hops` as written, each start only where not the column just reached; none
-    /// where hop 1 leaves by a column `leaves_by` refuses, or a side can't be written.
-    fn path_items(&self, hops: &[JoinHop], key: &ColumnKey) -> Option<Vec<ColumnKey>> {
+    /// `hops` as written, each start only where not the key just reached; none
+    /// where hop 1 leaves by a key `leaves_by` refuses, or a side can't be written.
+    fn path_items(&self, hops: &[JoinHop], key: &HopKey) -> Option<Vec<HopKey>> {
         let mut items = Vec::new();
-        let mut at = key.clone();
+        let mut at = key;
         for (index, hop) in hops.iter().enumerate() {
-            let (start, end) = (self.one_column(&hop.start)?, self.one_column(&hop.end)?);
-            if start != at {
-                if index == 0 && !self.leaves_by(key, &start) {
+            if !(self.writable(&hop.start) && self.writable(&hop.end)) {
+                return None;
+            }
+            if !hop.start.same(at) {
+                if index == 0 && !self.leaves_by(key, &hop.start) {
                     return None;
                 }
-                items.push(start);
+                items.push(hop.start.clone());
             }
-            items.push(end.clone());
-            at = end;
+            items.push(hop.end.clone());
+            at = &hop.end;
         }
         (!items.is_empty()).then_some(items)
     }
 
-    /// The one column of `side`; none for several columns, folded into one
-    /// or not, or for a table of values, which a query cannot name.
-    fn one_column(&self, side: &HopKey) -> Option<ColumnKey> {
-        match side.columns.as_slice() {
-            [column] if !names::is_folded(column) && !self.schema.is_value_table(&side.table) => {
-                Some(ColumnKey::new(&side.table, column))
-            }
-            _ => None,
-        }
+    /// Whether a query can write `side`: not of a table of values.
+    fn writable(&self, side: &HopKey) -> bool {
+        !self.schema.is_value_table(&side.table)
     }
 
     /// The hops `path` follows from `key` to `table`: the first item ends hop 1;
@@ -913,16 +903,15 @@ impl<'a> JoinValidator<'a> {
         table: &str,
     ) -> Result<Vec<(JoinHop, Option<Location>)>, ValidationResponse> {
         let mut hops = Vec::new();
-        let mut at = key.column.clone();
+        let mut at = key.key.clone();
         let mut items = path.iter();
         while let Some(item) = items.next() {
-            let start =
-                (!hops.is_empty() && item.column.table_name == at.table_name).then_some(item);
+            let start = (!hops.is_empty() && item.key.table == at.table).then_some(item);
             let end = match start {
                 Some(start) => items.next().ok_or_else(|| incomplete(start))?,
                 None => item,
             };
-            let from = start.map_or_else(|| at.clone(), |s| s.column.clone());
+            let from = start.map_or_else(|| at.clone(), |s| s.key.clone());
             // A start is written where it begins a hop, or as a column's first item.
             let written_start = match start {
                 Some(start) => start.location,
@@ -933,52 +922,58 @@ impl<'a> JoinValidator<'a> {
                 (Some(s), Some(e)) => Some(Location::merge(s, e)),
                 (s, e) => e.or(s),
             };
-            if !self.is_link(&from, &end.column) {
+            let Some(hop) = self.link_between(&from, &end.key) else {
                 return Err(invalid_path(
                     location,
                     codes::JOIN_PATH_NOT_A_LINK,
                     format!(
-                        "No link of the schema joins {from} and {}. Each hop names the two \
-                         columns of one link, either way round.",
-                        end.column
+                        "No link of the schema joins {from} and {}. Each hop names both \
+                         sides of one link, either way round.",
+                        end.key
                     ),
                 ));
-            }
-            let hop = JoinHop {
-                start: hop_key(&from),
-                end: hop_key(&end.column),
             };
+            at.clone_from(&hop.end);
             hops.push((hop, location));
-            at.clone_from(&end.column);
         }
-        if table != at.table_name {
+        if table != at.table {
             return Err(invalid_path(
                 last.map(ast::get_location),
                 codes::JOIN_PATH_DISCONNECTED,
                 format!(
                     "{} is not on table {}, where the last hop ends.",
                     last.map(ast::fqn).unwrap_or_default(),
-                    at.table_name
+                    at.table
                 ),
             ));
         }
         Ok(hops)
     }
 
-    /// Whether one link of the schema joins `a` and `b`, either way round.
-    fn is_link(&self, a: &ColumnKey, b: &ColumnKey) -> bool {
-        self.schema
-            .links
-            .iter()
-            .any(|l| (l.from == *a && l.to == *b) || (l.from == *b && l.to == *a))
+    /// The hop from `a` to `b` by the link joining them, either way round,
+    /// each side's columns in the link's pair order.
+    fn link_between(&self, a: &HopKey, b: &HopKey) -> Option<JoinHop> {
+        self.schema.links.iter().find_map(|l| {
+            let (start, end) = if l.from.same(a) && l.to.same(b) {
+                (&l.from, &l.to)
+            } else if l.from.same(b) && l.to.same(a) {
+                (&l.to, &l.from)
+            } else {
+                return None;
+            };
+            Some(JoinHop {
+                start: start.clone(),
+                end: end.clone(),
+            })
+        })
     }
 
-    /// Whether a route from `key` leaves its table by `column`: a column of
-    /// it a link points at, that no link joins to `key`.
-    fn leaves_by(&self, key: &ColumnKey, column: &ColumnKey) -> bool {
-        column.table_name == key.table_name
-            && !self.is_link(key, column)
-            && self.schema.links.iter().any(|l| l.to == *column)
+    /// Whether a route from `key` leaves its table by `side`: a key of it a
+    /// link points at, that no link joins to `key`.
+    fn leaves_by(&self, key: &HopKey, side: &HopKey) -> bool {
+        side.table == key.table
+            && self.link_between(key, side).is_none()
+            && self.schema.links.iter().any(|l| l.to.same(side))
     }
 
     /// `_infer_joins`: makes `node` reachable from `source_table`, the
@@ -1070,7 +1065,7 @@ impl<'a> JoinValidator<'a> {
                     && self
                         .schema
                         .table(&target_table)
-                        .is_none_or(|t| t.pkey.is_none())
+                        .is_none_or(|t| t.key.is_empty())
                 {
                     return Ok((
                         node.clone(),
@@ -1110,14 +1105,6 @@ impl<'a> JoinValidator<'a> {
     }
 }
 
-/// `column` as one side of a hop.
-fn hop_key(column: &ColumnKey) -> HopKey {
-    HopKey {
-        table: column.table_name.clone(),
-        columns: vec![column.col_name.clone()],
-    }
-}
-
 /// The column `node`, an aggregation, aggregates, through its filter.
 fn aggregated_column(node: &NodeRef) -> Option<NodeRef> {
     let target = ast::target(node)?;
@@ -1136,8 +1123,8 @@ fn aggregated_text(node: &NodeRef) -> String {
 }
 
 /// `items`, then `aggregated`, written as a path.
-fn path_text(items: &[ColumnKey], aggregated: &str) -> String {
-    let mut written: Vec<String> = items.iter().map(names::fqn).collect();
+fn path_text(items: &[HopKey], aggregated: &str) -> String {
+    let mut written: Vec<String> = items.iter().map(HopKey::written).collect();
     written.push(aggregated.to_owned());
     written.join(" -> ")
 }
@@ -1213,7 +1200,7 @@ fn count_text(node: &NodeRef, aggregated: &ColumnKey) -> Option<String> {
     };
     let route: String = path
         .iter()
-        .map(|item| format!("{} -> ", names::fqn(&item.column)))
+        .map(|item| format!("{} -> ", item.key.written()))
         .collect();
     let text = ast::to_string(node);
     let rest = text.strip_prefix(&format!(
@@ -1254,25 +1241,19 @@ fn reversed(hops: &[JoinHop]) -> Vec<JoinHop> {
         .collect()
 }
 
-/// The one column on each side of `hop`; none where a side has several.
-fn hop_columns(hop: &JoinHop) -> Option<(ColumnKey, ColumnKey)> {
-    match (hop.start.columns.as_slice(), hop.end.columns.as_slice()) {
-        ([start], [end]) => Some((
-            ColumnKey::new(&hop.start.table, start),
-            ColumnKey::new(&hop.end.table, end),
-        )),
-        _ => None,
-    }
-}
-
 /// The refusal of a hop starting at `start` with nothing written to end it.
 fn incomplete(start: &PathItem) -> ValidationResponse {
+    let columns = if start.key.columns.len() > 1 {
+        "columns"
+    } else {
+        "column"
+    };
     invalid_path(
         start.location,
         codes::JOIN_PATH_INCOMPLETE,
         format!(
-            "The hop starting at {} has no end. Write the column it links to after it.",
-            start.column
+            "The hop starting at {} has no end. Write the {columns} it links to after it.",
+            start.key
         ),
     )
 }
@@ -1282,7 +1263,7 @@ fn without_path(condition: &NodeRef, path: &[PathItem]) -> String {
     let text = ast::to_string(condition);
     let prefix: String = path
         .iter()
-        .map(|item| format!("{} -> ", names::fqn(&item.column)))
+        .map(|item| format!("{} -> ", item.key.written()))
         .collect();
     text.strip_prefix(&prefix)
         .map_or_else(|| text.clone(), str::to_owned)

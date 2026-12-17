@@ -510,8 +510,8 @@ fn an_accepted_query_is_handed_on_in_the_validated_query_format() {
         panic!("the target is not joined to users: {:?}", query.target.kind);
     };
     assert_eq!(
-        (lhs_key.table.as_str(), lhs_key.column.as_str()),
-        ("users", "user_id")
+        (lhs_key.table.as_str(), lhs_key.columns.as_slice()),
+        ("users", &["user_id".to_owned()][..])
     );
     let NodeKind::Aggregation {
         aggregation,
@@ -550,10 +550,16 @@ fn shop_naming(name: &str) -> SchemaGraph {
 /// Every column the validated query names, as table and column.
 fn columns_named(node: &sdm_contract::pql::PqlNode, out: &mut Vec<(String, String)>) {
     use sdm_contract::pql::PqlNode;
-    let mut push = |c: &sdm_contract::ops::ColumnRef| out.push((c.table.clone(), c.column.clone()));
+    let mut push = |table: &str, column: &str| out.push((table.to_owned(), column.to_owned()));
     let children: Vec<&PqlNode> = match &node.kind {
         NodeKind::Column { column } => {
-            push(column);
+            push(&column.table, &column.column);
+            vec![]
+        }
+        NodeKind::Key { key } => {
+            for column in &key.columns {
+                push(&key.table, column);
+            }
             vec![]
         }
         NodeKind::Constant { .. } => vec![],
@@ -571,8 +577,11 @@ fn columns_named(node: &sdm_contract::pql::PqlNode, out: &mut Vec<(String, Strin
             rhs_key,
             ..
         } => {
-            push(lhs_key);
-            push(rhs_key);
+            for side in [lhs_key, rhs_key] {
+                for column in &side.columns {
+                    push(&side.table, column);
+                }
+            }
             vec![target]
         }
     };

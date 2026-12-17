@@ -10,8 +10,8 @@
 //! key's order, [`ops::SchemaInference::composite_links`]). Only a run sees
 //! either folded: each key of several columns, and each foreign key of
 //! several columns, becomes one hidden column of its table
-//! ([`names::folded_key`]), so the graph, the query and the labels see one column
-//! at each end of every link ([`operational`], and [`crate::graph::folded`]). The
+//! ([`names::folded_key`]), so the engine's graph and the labels see one
+//! column at each end of every link ([`operational`]). The
 //! values are folded by `sdm-engine` alone; this module names the columns,
 //! and decides which links are kept.
 

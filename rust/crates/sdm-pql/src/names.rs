@@ -75,15 +75,6 @@ pub fn is_value_table(name: &str) -> bool {
 /// `sdm_contract::names::value_table` names it.
 pub const VALUE_TABLE_PREFIX: &str = "__kumo_values_";
 
-/// How a key of several columns is folded into one, as
-/// `sdm_contract::names::folded_key` names it.
-const FOLDED_PREFIX: &str = "__kumo_key_";
-
-/// Whether `column` is a key of several columns folded into one.
-pub(crate) fn is_folded(column: &str) -> bool {
-    column.starts_with(FOLDED_PREFIX)
-}
-
 pub fn quote_name(name: &str) -> String {
     if name == "*" || is_bare(name) {
         return name.to_string();

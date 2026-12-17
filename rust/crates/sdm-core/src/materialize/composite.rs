@@ -160,6 +160,8 @@ pub(super) fn wire_parts(
     Ok(())
 }
 
+/// Warns of the rows of `entity` whose key of several columns, `parts`,
+/// misses a part. A repeated key is read as a key of one column's is.
 pub(super) async fn validate(
     asker: &Asker,
     entity: &Table,
@@ -212,14 +214,7 @@ pub(super) async fn validate(
     if missing < 0 || distinct < 0 || missing > rows || distinct > rows - missing {
         return Err(internal("invalid tuple key population"));
     }
-    let repeats = rows - missing - distinct;
-    if repeats > 0 {
-        return Err(invalid_tuple(&format!(
-            "The primary key {}.({}) has {repeats} duplicate complete keys.",
-            entity.name,
-            parts.join(", ")
-        )));
-    }
+    // A repeated key is read as a key of one column's is on each route.
     if missing > 0 {
         asker.warn(
             CoreWarning::new(

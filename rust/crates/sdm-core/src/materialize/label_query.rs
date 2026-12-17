@@ -150,6 +150,7 @@ pub(crate) async fn extract(
     // its windows' `ON` reads through links.
     if let Some(timed) = super::clock::timed(
         &inputs.description,
+        frames.as_ref(),
         &inputs.query,
         &inputs.facts,
         &*inputs.zones,
@@ -167,15 +168,19 @@ pub(crate) async fn extract(
     // Each key of several columns folded into one hidden column, which
     // every read of a source folds alike (`composite-keys.md`). A frame
     // graph's description was folded as the graph was prepared.
-    if frames.is_none() {
-        super::derived::validate_paths(asker, &inputs.description).await?;
-        let folded = sdm_schema::fold::operational(&inputs.description);
-        asker.fold(crate::folding::Folds::new(
-            &folded.folds,
-            &folded.description,
-        ));
-        inputs.description = folded.description;
-    }
+    let folds = match &frames {
+        Some(frames) => frames.folds().to_vec(),
+        None => {
+            super::derived::validate_paths(asker, &inputs.description).await?;
+            let folded = sdm_schema::fold::operational(&inputs.description);
+            asker.fold(crate::folding::Folds::new(
+                &folded.folds,
+                &folded.description,
+            ));
+            inputs.description = folded.description;
+            folded.folds
+        }
+    };
     let derived_times = if frames.is_none() {
         let (operational, derived) = super::derived::operational(asker, &inputs.description)?;
         inputs.description = operational;
@@ -192,7 +197,8 @@ pub(crate) async fn extract(
         model: None,
         capabilities: Default::default(),
     });
-    let schema = sdm_schema::graph::from_description(&inputs.description)?;
+    let mut schema = sdm_schema::graph::from_description(&inputs.description)?;
+    schema.folds = folds;
     let validation = crate::pql::resolve(
         &inputs.query,
         &schema,
@@ -200,6 +206,9 @@ pub(crate) async fn extract(
         &inputs.facts,
         &*inputs.zones,
     )?;
+    // A key of several columns the entity names, in declared order.
+    let composite_parts = validation.entity_parts();
+    let validation = validation.for_engine(&schema);
     for warning in &validation.warnings {
         asker.warn(warning.clone());
     }
@@ -279,15 +288,14 @@ pub(crate) async fn extract(
             "entity anchors require a time column",
         ));
     }
-    let composite = if validation.composite_parts.is_empty() {
+    let composite = if composite_parts.is_empty() {
         None
     } else {
-        super::composite::validate(asker, entity, frames.as_ref(), &validation.composite_parts)
-            .await?;
+        super::composite::validate(asker, entity, frames.as_ref(), &composite_parts).await?;
         Some(super::identity::composite_type(
             entity,
             frames.as_ref(),
-            &validation.composite_parts,
+            &composite_parts,
         )?)
     };
     if size == 0 {

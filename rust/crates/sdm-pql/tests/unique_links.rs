@@ -13,8 +13,8 @@ use sdm_pql::{Mode, Permits, Resolved, Resolving, ValidatedQuery, parse, resolve
 mod fixtures;
 #[path = "fixtures/paths.rs"]
 mod paths;
-use fixtures::{Stated, link, table};
-use paths::{READER, Refusal, column, hop, join_of, with_values};
+use fixtures::{Stated, key, link, table};
+use paths::{READER, Refusal, hop, join_of, with_values};
 
 /// Products keyed by `product_key` and coded by a unique `product_code`,
 /// which sales, their lines, returns and swaps link to; brands, sales and
@@ -264,8 +264,8 @@ fn one_link_to_a_unique_column_is_the_one_hop() {
     assert_eq!(
         join_of(&sold.query.target_ast),
         (
-            column("products.product_code"),
-            column("sales.product_code"),
+            key("products.product_code"),
+            key("sales.product_code"),
             vec![hop("products.product_code", "sales.product_code")],
         )
     );

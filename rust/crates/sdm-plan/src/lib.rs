@@ -20,7 +20,6 @@ mod search;
 use std::collections::BTreeSet;
 
 use sdm_contract::graph::{GraphLink, SchemaGraph};
-use sdm_contract::ops::ColumnRef;
 use sdm_contract::plan::{EntityPlan, JoinPath, Plan, QueryTable, Reference};
 use sdm_contract::pql::{HopKey, JoinHop};
 use sdm_contract::{CoreError, Sentence};
@@ -39,48 +38,40 @@ pub struct Planner {
 }
 
 impl Planner {
-    /// The plan of a query predicting for each `entity` over `graph`,
-    /// folded so every link is of one column (`composite-keys.md`).
-    pub fn new(graph: &SchemaGraph, entity: &ColumnRef) -> Result<Planner, CoreError> {
-        if graph.links.iter().any(|l| l.single().is_none()) {
-            return Err(CoreError::new(
-                Sentence::Internal,
-                "a link of several columns reached the planner unfolded",
-            ));
-        }
+    /// The plan of a query predicting for each `entity`, a table's columns
+    /// as `FOR EACH` names them, over `graph`, links of several columns
+    /// included.
+    pub fn new(graph: &SchemaGraph, entity: &HopKey) -> Planner {
         let resolved = entity::entity(graph, entity);
         let values: BTreeSet<String> = resolved.values.iter().cloned().collect();
         let keys = resolved
             .graph
             .tables
             .iter()
-            .map(|t| (t.name.clone(), t.single_key().map(str::to_owned)))
+            .map(|t| (t.name.clone(), t.key.clone()))
             .collect();
         let links = resolved
             .graph
             .links
             .iter()
-            .filter_map(|l| {
-                let (child, parent) = l.single()?;
-                Some(search::Link {
-                    from: ColumnRef {
-                        table: l.child.clone(),
-                        column: child.to_owned(),
-                    },
-                    to: ColumnRef {
-                        table: l.parent.clone(),
-                        column: parent.to_owned(),
-                    },
-                })
+            .map(|l| search::Link {
+                from: HopKey {
+                    table: l.child.clone(),
+                    columns: l.child_columns.clone(),
+                },
+                to: HopKey {
+                    table: l.parent.clone(),
+                    columns: l.parent_columns.clone(),
+                },
             })
             .collect();
-        Ok(Planner {
+        Planner {
             entity: resolved.entity,
             view: search::View::new(keys, links, values.clone()),
             graph: resolved.graph,
             tables: resolved.tables,
             values,
-        })
+        }
     }
 
     /// What the entity names.
@@ -143,9 +134,9 @@ impl Planner {
             up.push(walked_up);
         }
         let keyed = |link: &GraphLink| {
-            link.child_columns.len() == 1
-                && self.graph.table(&link.child).and_then(|t| t.single_key())
-                    == Some(link.child_columns[0].as_str())
+            self.graph
+                .table(&link.child)
+                .is_some_and(|t| same_columns(&t.key, &link.child_columns))
         };
         Ok(JoinPath::new(&last.end.table, &first.start.table, links, up).with_keyed(&keyed))
     }
@@ -233,4 +224,13 @@ impl Planner {
             clocks: Vec::new(),
         }
     }
+}
+
+/// Whether `a` and `b` name the same columns, in any order: a key, and the
+/// columns a link pairs with it.
+pub(crate) fn same_columns(a: &[String], b: &[String]) -> bool {
+    !a.is_empty()
+        && a.len() == b.len()
+        && a.iter().all(|c| b.contains(c))
+        && b.iter().all(|c| a.contains(c))
 }
