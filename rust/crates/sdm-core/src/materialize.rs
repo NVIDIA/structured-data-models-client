@@ -5365,8 +5365,18 @@ pub(crate) async fn one(
                 })?;
                 fetched.insert(fetch.key(), rows);
             }
-            keep_stored_times(&mut memo, &read_times);
             let shape = autoregressive(&asked.target);
+            // Each nested filter's rows at every step's anchors, read now:
+            // the lags are labelled later, and each lag's anchor is its
+            // cutoff.
+            let inner = nested::Inner {
+                graph: &graph,
+                plan: &plan,
+                asker,
+                times: &read_times,
+            };
+            let masks = inner.lagged(&shape, &fetched, steps, end, &back).await?;
+            keep_stored_times(&mut memo, &read_times);
             // Each column of the entity's row the target reads, for each
             // lagged example's entity, as it is now.
             let mut read = BTreeSet::new();
@@ -5403,7 +5413,15 @@ pub(crate) async fn one(
                 end,
                 shifted: back,
                 target: Box::new(move |anchors: &[i64]| {
-                    temporal_target(&shape, &fetched, &statics, anchors, lagged, "lag_timesteps")
+                    temporal_target(
+                        &shape,
+                        &fetched,
+                        &masks,
+                        &statics,
+                        anchors,
+                        lagged,
+                        "lag_timesteps",
+                    )
                 }),
             })
         }
@@ -6800,7 +6818,7 @@ fn fetches<'g>(
         if let Some(filter) = &windowed.filter {
             filter.entity_columns(&mut columns);
         }
-        if nested::has_counts(windowed) {
+        if nested::nests(windowed) {
             let table = graph
                 .table(&windowed.table)
                 .ok_or_else(|| internal("nested home absent"))?;
@@ -7160,16 +7178,20 @@ impl Labelling<'_> {
     }
 
     /// Each of `wanted`, aggregations of one fetch's rows and its link
-    /// target, over `fetched`.
+    /// target, over `fetched`: a filter nesting an aggregation read for
+    /// each example's anchor first ([`nested::Masks`]).
     async fn fold(&self, wanted: &[&Windowed], fetched: &Fetched) -> Result<Folded, CoreError> {
         let mut aggregated = BTreeMap::new();
         let mut picked = BTreeMap::new();
         let mut links = None;
+        let anchors = self.examples.anchors.as_slice();
+        let inner = nested::Inner::of(self);
         for windowed in wanted {
             if windowed.pick.is_some() {
+                let masks = inner.masks(windowed, fetched, &[anchors]).await?;
                 picked.insert(
                     format!("{windowed:?}"),
-                    edge_values(windowed, fetched, &self.examples.anchors, "anchor_time")?,
+                    edge_values(windowed, fetched, anchors, "anchor_time", masks.as_ref())?,
                 );
                 continue;
             }
@@ -7192,22 +7214,23 @@ impl Labelling<'_> {
                             }
                         }
                     }
+                    let masks = inner.masks(windowed, fetched, &[anchors]).await?;
                     aggregated.insert(
                         format!("{windowed:?}"),
-                        if nested::has_counts(windowed) {
-                            nested::aggregate(self, windowed, fetched).await?
-                        } else {
-                            aggregate(
-                                windowed,
-                                fetched,
-                                &self.examples.anchors,
-                                self.examples.index.len(),
-                                "anchor_time",
-                            )?
-                        },
+                        aggregate(
+                            windowed,
+                            fetched,
+                            anchors,
+                            self.examples.index.len(),
+                            "anchor_time",
+                            masks.as_ref(),
+                        )?,
                     );
                 }
-                None => links = Some(link_labels(windowed, fetched, &self.examples.anchors)?),
+                None => {
+                    let masks = inner.masks(windowed, fetched, &[anchors]).await?;
+                    links = Some(link_labels(windowed, fetched, anchors, masks.as_ref())?);
+                }
             }
         }
         Ok(Folded {
@@ -7283,18 +7306,22 @@ fn autoregressive(target: &Shape) -> Shape {
 /// `anchors`, from each aggregated table's rows read for them (`fetched`):
 /// each aggregation over its own window from the example's anchor, its
 /// conditions and logical operations over those (`execute`, as the
-/// reference's executor puts the target together). The reference's
-/// validation lets no static column into a temporal target. A time
-/// outside what nanoseconds hold is refused naming `field`.
+/// reference's executor puts the target together); an aggregation whose
+/// filter nests one by its masks (`masks`, by its form), read at those
+/// anchors. The reference's validation lets no static column into a
+/// temporal target. A time outside what nanoseconds hold is refused naming
+/// `field`.
 fn temporal_target(
     shape: &Shape,
     fetched: &BTreeMap<ReadKey, Fetched>,
+    masks: &BTreeMap<String, nested::Masks>,
     statics: &BTreeMap<String, ArrayRef>,
     anchors: &[i64],
     examples: usize,
     field: &str,
 ) -> Result<labels::Target, CoreError> {
-    let part = |inner: &Shape| temporal_target(inner, fetched, statics, anchors, examples, field);
+    let part =
+        |inner: &Shape| temporal_target(inner, fetched, masks, statics, anchors, examples, field);
     Ok(match shape {
         Shape::Aggregated(windowed) if windowed.pick.is_some() => edge_target(
             &edge_values(
@@ -7304,6 +7331,7 @@ fn temporal_target(
                     .ok_or_else(|| internal("an aggregation's table was not read"))?,
                 anchors,
                 field,
+                masks.get(&format!("{windowed:?}")),
             )?,
             false,
         )?,
@@ -7315,6 +7343,7 @@ fn temporal_target(
             anchors,
             examples,
             field,
+            masks.get(&format!("{windowed:?}")),
         )?),
         Shape::Condition { target, test } => tested(part(target)?, test),
         Shape::Not(inner) => labels::Target::Not(Box::new(part(inner)?)),
@@ -8100,14 +8129,16 @@ fn shifted_start(
 }
 
 /// `windowed` over each of `examples` examples' rows of its table in
-/// `fetched`: those its filter keeps, after its own window's start and
-/// not after its end from the example's anchor (`execute_aggregation`).
+/// `fetched`: those its filter keeps (by `masks` where it nests an
+/// aggregation), after its own window's start and not after its end from
+/// the example's anchor (`execute_aggregation`).
 fn aggregate(
     windowed: &Windowed,
     fetched: &Fetched,
     anchors: &[i64],
     examples: usize,
     field: &str,
+    masks: Option<&nested::Masks>,
 ) -> Result<labels::Aggregated, CoreError> {
     let ends = shifted(anchors, windowed.end, field)?;
     let starts = shifted_start(anchors, windowed.start, field)?;
@@ -8157,10 +8188,7 @@ fn aggregate(
         (Some(column), _) => label_values(named(&fetched.rows, column)?)?,
         (None, _) => labels::Values::Ones(fetched.rows.num_rows()),
     };
-    let kept = match &windowed.filter {
-        None => None,
-        Some(filter) => Some(labels::truth(&row_condition(filter, &fetched.rows)?)?.values),
-    };
+    let filtered = Filtered::of(windowed, &fetched.rows, anchors, masks)?;
     if fetched.groups.examples() != examples {
         return Err(internal(
             "an aggregation's rows were read for other examples",
@@ -8176,7 +8204,7 @@ fn aggregate(
             starts: starts.as_deref(),
             ends: &ends,
         },
-        kept.as_deref(),
+        filtered.kept(),
     )?;
     // An entity that reaches no row of the shared parent has no label, not
     // a `SUM` or `COUNT` of 0.
@@ -8188,14 +8216,16 @@ fn aggregate(
 
 /// `windowed`, a `FIRST` or `LAST`, over each example's rows of its table in
 /// `fetched`: the value of its window's earliest or latest row its filter
-/// keeps and that holds a value (`execute_aggregation`'s rows), null where
-/// there is none. Of rows at one time, the least value is the first and
-/// the greatest the last ([`labels::Groups::edges`]).
+/// keeps (by `masks` where it nests an aggregation) and that holds a value
+/// (`execute_aggregation`'s rows), null where there is none. Of rows at one
+/// time, the least value is the first and the greatest the last
+/// ([`labels::Groups::edges`]).
 fn edge_values(
     windowed: &Windowed,
     fetched: &Fetched,
     anchors: &[i64],
     field: &str,
+    masks: Option<&nested::Masks>,
 ) -> Result<ArrayRef, CoreError> {
     let column = windowed
         .column
@@ -8204,13 +8234,10 @@ fn edge_values(
     let values = named(&fetched.rows, column)?;
     let ends = shifted(anchors, windowed.end, field)?;
     let starts = shifted_start(anchors, windowed.start, field)?;
-    let kept = match &windowed.filter {
-        None => None,
-        Some(filter) => Some(labels::truth(&row_condition(filter, &fetched.rows)?)?.values),
-    };
+    let filtered = Filtered::of(windowed, &fetched.rows, anchors, masks)?;
     let present = condition_column(values, &(0..values.len()).collect::<Vec<_>>())?;
     let taken: Vec<bool> = (0..values.len())
-        .map(|row| column_present(&present, row) && kept.as_ref().is_none_or(|kept| kept[row]))
+        .map(|row| column_present(&present, row))
         .collect();
     // Each row's place among the values in order, which breaks a tie.
     let converter =
@@ -8231,6 +8258,7 @@ fn edge_values(
             ends: &ends,
         },
         &taken,
+        filtered.kept(),
         &rank,
         windowed.pick.unwrap_or(labels::Pick::First),
     )?;
@@ -8275,23 +8303,20 @@ fn edge_target(picked: &ArrayRef, whole: bool) -> Result<labels::Target, CoreErr
 
 /// The link target `window`'s labels over `fetched`, one for each example
 /// anchored at `anchors`: the distinct values of its column in the rows
-/// its window holds and its filter keeps, in row order; none where there
-/// are none.
+/// its window holds and its filter keeps (by `masks` where it nests an
+/// aggregation), in row order; none where there are none.
 fn link_labels(
     window: &Windowed,
     fetched: &Fetched,
     anchors: &[i64],
+    masks: Option<&nested::Masks>,
 ) -> Result<Vec<Option<Vec<sdm_engine::frame_labels::LinkValue>>>, CoreError> {
     let column = window
         .column
         .as_ref()
         .ok_or_else(|| internal("link target has no column"))?;
     let values = named(&fetched.rows, column)?;
-    let kept = window
-        .filter
-        .as_ref()
-        .map(|filter| labels::truth(&row_condition(filter, &fetched.rows)?).map(|v| v.values))
-        .transpose()?;
+    let filtered = Filtered::of(window, &fetched.rows, anchors, masks)?;
     let starts = shifted_start(anchors, window.start, "anchor_time")?;
     let ends = shifted(anchors, window.end, "anchor_time")?;
     if fetched.groups.examples() != anchors.len() {
@@ -8304,7 +8329,7 @@ fn link_labels(
             starts: starts.as_deref(),
             ends: &ends,
         },
-        kept.as_deref(),
+        filtered.kept(),
     )?;
     let mut labels = linked.labels.into_iter();
     Ok(linked
@@ -8332,6 +8357,44 @@ fn tested(target: labels::Target, test: &Test) -> labels::Target {
             op: *op,
             value: value.clone(),
         },
+    }
+}
+
+/// The rows an aggregation's filter keeps, for each example.
+enum Filtered<'m> {
+    /// No filter.
+    Every,
+    /// A filter of the rows' own columns: one mask for every example.
+    Rows(Vec<bool>),
+    /// A filter nesting an aggregation: each example's anchor's mask.
+    Anchored(&'m nested::Masks, Vec<Option<usize>>),
+}
+
+impl<'m> Filtered<'m> {
+    /// `windowed`'s filter over `rows` for examples anchored at `anchors`,
+    /// by `masks` where it nests an aggregation.
+    fn of(
+        windowed: &Windowed,
+        rows: &RecordBatch,
+        anchors: &[i64],
+        masks: Option<&'m nested::Masks>,
+    ) -> Result<Self, CoreError> {
+        Ok(match (masks, &windowed.filter) {
+            (Some(masks), _) => Filtered::Anchored(masks, masks.of(anchors)),
+            (None, Some(filter)) => {
+                Filtered::Rows(labels::truth(&row_condition(filter, rows)?)?.values)
+            }
+            (None, None) => Filtered::Every,
+        })
+    }
+
+    /// The rows each example takes, as the engine reads them.
+    fn kept(&self) -> labels::Kept<'_> {
+        match self {
+            Filtered::Every => labels::Kept::Every,
+            Filtered::Rows(mask) => labels::Kept::Rows(mask),
+            Filtered::Anchored(masks, of) => masks.kept(of),
+        }
     }
 }
 
@@ -8829,7 +8892,7 @@ mod tests {
                 start: None,
                 end: Offset::of(0, TimeUnit::Days),
             };
-            let answer = aggregate(&window, &fetched, &[2], 1, "anchor_time").unwrap();
+            let answer = aggregate(&window, &fetched, &[2], 1, "anchor_time", None).unwrap();
             assert_eq!(answer.values, vec![4.0]);
             assert_eq!(answer.present, vec![true]);
         }
@@ -9352,6 +9415,7 @@ mod lifted {
         let statics = BTreeMap::from([("age".to_owned(), ages)]);
         let read = temporal_target(
             &column,
+            &BTreeMap::new(),
             &BTreeMap::new(),
             &statics,
             &[0, 0],

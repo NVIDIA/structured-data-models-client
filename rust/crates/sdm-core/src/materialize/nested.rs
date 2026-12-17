@@ -2,11 +2,14 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Nested counts bind to each outer row and retain the example's cutoff.
+//! Nested aggregations bind to each outer row and retain the example's
+//! cutoff.
 
 use super::*;
 
-pub(super) fn has_counts(windowed: &Windowed) -> bool {
+/// Whether `windowed`'s filter holds an aggregation of its own, read for
+/// each of its rows.
+pub(super) fn nests(windowed: &Windowed) -> bool {
     let mut windows = Vec::new();
     if let Some(filter) = &windowed.filter {
         filter.windowed(&mut windows);
@@ -14,110 +17,229 @@ pub(super) fn has_counts(windowed: &Windowed) -> bool {
     !windows.is_empty()
 }
 
-pub(super) async fn aggregate(
-    labelling: &Labelling<'_>,
-    windowed: &Windowed,
-    fetched: &Fetched,
-) -> Result<labels::Aggregated, CoreError> {
-    if windowed.aggregation != Some(labels::Aggregation::Count) {
-        return Err(internal("nested counts require an outer count"));
-    }
-    let filter = windowed
-        .filter
-        .as_deref()
-        .ok_or_else(|| internal("nested filter absent"))?;
-    let child = reserve(labelling, windowed, fetched)?;
-    let anchors = &labelling.examples.anchors;
-    let starts = shifted_start(anchors, windowed.start, "anchor_time")?;
-    let ends = shifted(anchors, windowed.end, "anchor_time")?;
-    let bounds = labels::Bounds {
-        starts: starts.as_deref(),
-        ends: &ends,
-    };
-    let mut out = labels::Aggregated {
-        values: vec![0.0; anchors.len()],
-        present: vec![true; anchors.len()],
-    };
-    let mut by_anchor: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
-    for (example, &anchor) in anchors.iter().enumerate() {
-        if fetched.groups.takes(example) {
-            by_anchor.entry(anchor).or_default().push(example);
-        }
-    }
-    let present = windowed
-        .column
-        .as_ref()
-        .map(|column| {
-            condition_column(
-                named(&fetched.rows, column)?,
-                &(0..fetched.rows.num_rows()).collect::<Vec<_>>(),
-            )
-        })
-        .transpose()?;
-    let mut rows = Vec::new();
-    for (anchor, examples) in by_anchor {
-        let mut needed = BTreeSet::new();
-        for &example in &examples {
-            fetched.groups.rows_of(example, bounds, &mut rows);
-            needed.extend(rows.iter().copied());
-        }
-        if needed.is_empty() {
-            continue;
-        }
-        let needed: Vec<usize> = needed.into_iter().collect();
-        let selected = take_batch(&fetched.rows, &needed)?;
-        let truth = kept(
-            labelling,
-            &child,
-            &windowed.table,
-            filter,
-            &selected,
-            anchor,
-        )
-        .await?;
-        let mut keep = vec![false; fetched.rows.num_rows()];
-        for (&row, &met) in needed.iter().zip(&truth.values) {
-            keep[row] = met && present.as_ref().is_none_or(|c| column_present(c, row));
-        }
-        for example in examples {
-            fetched.groups.rows_of(example, bounds, &mut rows);
-            out.values[example] = rows.iter().filter(|&&row| keep[row]).count() as f32;
-        }
-    }
-    for &example in &fetched.unreached {
-        out.present[example] = false;
-    }
-    Ok(out)
+/// Which rows of one read a nested filter keeps at each anchor it was
+/// read at.
+pub(super) struct Masks {
+    /// One mask over the read's rows for each anchor.
+    masks: Vec<Vec<bool>>,
+    /// Each anchor's mask.
+    at: BTreeMap<i64, usize>,
 }
 
-/// Keep the outer rows and groups, a full selection copy, and conservative
-/// space for the row indices, anchor groups, truth masks and child examples
-/// out of every recursive read's allowance. Count Arrow capacities, not
-/// logical slice lengths, since a slice can retain its whole buffer.
-fn reserve(
-    outer: &Labelling<'_>,
-    windowed: &Windowed,
-    fetched: &Fetched,
-) -> Result<Asker, CoreError> {
-    // A counted column is additionally converted to owned values before
-    // the child runs; COUNT(*) does not retain that conversion.
-    let copies = if windowed.column.is_some() { 3 } else { 2 };
-    let retained = (fetched.rows.get_array_memory_size() as u64)
-        .saturating_mul(copies)
-        .saturating_add(fetched.groups.memory_size())
-        .saturating_add(
-            (fetched.unreached.capacity() as u64).saturating_mul(size_of::<usize>() as u64),
-        )
-        // The maps and sets have node overhead beyond their scalar values.
-        // Sixteen machine words per row/example also cover vector capacity.
-        .saturating_add(
-            (fetched.rows.num_rows() as u64).saturating_mul(16 * size_of::<usize>() as u64),
-        )
-        .saturating_add(
-            (outer.examples.index.len() as u64).saturating_mul(16 * size_of::<usize>() as u64),
-        );
-    room(outer.asker, retained, &windowed.table, &windowed.path.goal)?;
-    Ok(outer.asker.with_retained_memory(retained))
+impl Masks {
+    /// Each example's mask by its anchor in `anchors`; none where no
+    /// window from that anchor holds a row.
+    pub(super) fn of(&self, anchors: &[i64]) -> Vec<Option<usize>> {
+        anchors
+            .iter()
+            .map(|anchor| self.at.get(anchor).copied())
+            .collect()
+    }
+
+    /// The rows each example takes, `of` its masks ([`Masks::of`]).
+    pub(super) fn kept<'a>(&'a self, of: &'a [Option<usize>]) -> labels::Kept<'a> {
+        labels::Kept::PerExample {
+            masks: &self.masks,
+            of,
+        }
+    }
+}
+
+/// The run a nested filter's inner rows are read in: its graph, plan and
+/// times, and the asker whose allowance the outer rows share.
+#[derive(Clone, Copy)]
+pub(super) struct Inner<'a> {
+    pub(super) graph: &'a Graph,
+    pub(super) plan: &'a Plan,
+    pub(super) asker: &'a Asker,
+    pub(super) times: &'a Times,
+}
+
+impl<'a> Inner<'a> {
+    /// The run `labelling` reads in.
+    pub(super) fn of(labelling: &Labelling<'a>) -> Self {
+        Inner {
+            graph: labelling.graph,
+            plan: labelling.plan,
+            asker: labelling.asker,
+            times: labelling.times,
+        }
+    }
+
+    /// The rows of `fetched` that `windowed`'s filter keeps at each anchor
+    /// of `asked`, sets of one anchor per example; none where the filter
+    /// holds no aggregation. Each anchor's mask covers the rows of every
+    /// window from it, and every window it reads is measured from it.
+    pub(super) async fn masks(
+        &self,
+        windowed: &Windowed,
+        fetched: &Fetched,
+        asked: &[&[i64]],
+    ) -> Result<Option<Masks>, CoreError> {
+        if !nests(windowed) {
+            return Ok(None);
+        }
+        let filter = windowed
+            .filter
+            .as_deref()
+            .ok_or_else(|| internal("nested filter absent"))?;
+        let child = self.reserve(windowed, fetched, asked.len(), 0)?;
+        let mut windows = Vec::with_capacity(asked.len());
+        for anchors in asked {
+            windows.push((
+                shifted_start(anchors, windowed.start, "anchor_time")?,
+                shifted(anchors, windowed.end, "anchor_time")?,
+            ));
+        }
+        let mut by_anchor: BTreeMap<i64, Vec<(usize, usize)>> = BTreeMap::new();
+        for (set, anchors) in asked.iter().enumerate() {
+            for (example, &anchor) in anchors.iter().enumerate() {
+                if fetched.groups.takes(example) {
+                    by_anchor.entry(anchor).or_default().push((set, example));
+                }
+            }
+        }
+        let mut read = Masks {
+            masks: Vec::new(),
+            at: BTreeMap::new(),
+        };
+        let mut rows = Vec::new();
+        for (anchor, examples) in by_anchor {
+            let mut needed = BTreeSet::new();
+            for (set, example) in examples {
+                let (starts, ends) = &windows[set];
+                let bounds = labels::Bounds {
+                    starts: starts.as_deref(),
+                    ends,
+                };
+                fetched.groups.rows_of(example, bounds, &mut rows);
+                needed.extend(rows.iter().copied());
+            }
+            if needed.is_empty() {
+                continue;
+            }
+            let needed: Vec<usize> = needed.into_iter().collect();
+            let selected = take_batch(&fetched.rows, &needed)?;
+            // The masks of the anchors before stay live through this
+            // anchor's reads.
+            let asker = match read.masks.len() {
+                0 => child.clone(),
+                held => self.reserve(windowed, fetched, asked.len(), held)?,
+            };
+            let truth = self
+                .kept(&asker, &windowed.table, filter, &selected, anchor)
+                .await?;
+            let mut mask = vec![false; fetched.rows.num_rows()];
+            for (&row, &met) in needed.iter().zip(&truth.values) {
+                mask[row] = met;
+            }
+            read.at.insert(anchor, read.masks.len());
+            read.masks.push(mask);
+        }
+        Ok(Some(read))
+    }
+
+    /// The masks of each aggregation of `shape` whose filter nests one, by
+    /// its form, over the rows the lags read (`fetched`) at the anchors of
+    /// each of `steps` steps from the moved anchors `shifted`: each lag's
+    /// anchor is its cutoff ([`crate::lag::stepped`]).
+    pub(super) async fn lagged(
+        &self,
+        shape: &Shape,
+        fetched: &BTreeMap<ReadKey, Fetched>,
+        steps: u64,
+        end: Offset,
+        shifted: &[i64],
+    ) -> Result<BTreeMap<String, Masks>, CoreError> {
+        let mut windows = Vec::new();
+        shape.windowed(&mut windows);
+        windows.retain(|windowed| nests(windowed));
+        let mut masks = BTreeMap::new();
+        if windows.is_empty() {
+            return Ok(masks);
+        }
+        let at = (0..steps)
+            .map(|step| crate::lag::stepped(step, end, shifted))
+            .collect::<Result<Vec<_>, _>>()?;
+        let at: Vec<&[i64]> = at.iter().map(Vec::as_slice).collect();
+        for windowed in windows {
+            let rows = fetched
+                .get(&windowed.key())
+                .ok_or_else(|| internal("an aggregation's table was not read"))?;
+            if let Some(read) = self.masks(windowed, rows, &at).await? {
+                masks.insert(format!("{windowed:?}"), read);
+            }
+        }
+        Ok(masks)
+    }
+
+    /// Keep the outer rows and groups, a full selection copy, the `held`
+    /// masks already read, and conservative space for the row indices,
+    /// anchor groups and child examples, an example once for each of its
+    /// `sets` anchors, out of every recursive read's allowance. Count Arrow
+    /// capacities, not logical slice lengths, since a slice can retain its
+    /// whole buffer.
+    fn reserve(
+        &self,
+        windowed: &Windowed,
+        fetched: &Fetched,
+        sets: usize,
+        held: usize,
+    ) -> Result<Asker, CoreError> {
+        let rows = fetched.rows.num_rows() as u64;
+        let examples = (fetched.groups.examples() as u64).saturating_mul(sets as u64);
+        let retained = (fetched.rows.get_array_memory_size() as u64)
+            .saturating_mul(2)
+            .saturating_add(fetched.groups.memory_size())
+            .saturating_add(
+                (fetched.unreached.capacity() as u64).saturating_mul(size_of::<usize>() as u64),
+            )
+            // The maps and sets have node overhead beyond their scalar values.
+            // Sixteen machine words per row/example also cover vector capacity.
+            .saturating_add(rows.saturating_mul(16 * size_of::<usize>() as u64))
+            .saturating_add(examples.saturating_mul(16 * size_of::<usize>() as u64))
+            .saturating_add((held as u64).saturating_mul(rows));
+        room(self.asker, retained, &windowed.table, &windowed.path.goal)?;
+        Ok(self.asker.with_retained_memory(retained))
+    }
+
+    /// Whether `condition` holds for each of `rows`, rows of `home`, at
+    /// `anchor`: each aggregation in it read for those rows and measured
+    /// from the anchor.
+    async fn kept(
+        &self,
+        asker: &Asker,
+        home: &str,
+        condition: &Shape,
+        rows: &RecordBatch,
+        anchor: i64,
+    ) -> Result<labels::Truth, CoreError> {
+        let table = self
+            .graph
+            .table(home)
+            .ok_or_else(|| internal("nested home absent"))?;
+        let key = named(rows, &graph_key(table)?)?;
+        let index: Vec<usize> = (0..rows.num_rows()).collect();
+        let examples = sample::Examples {
+            index: index.clone(),
+            anchors: vec![anchor; index.len()],
+        };
+        let labelling = Labelling {
+            graph: self.graph,
+            plan: self.plan,
+            asker,
+            times: self.times,
+            sampled: rows,
+            entity_rows: &index,
+            entity_key: key,
+            examples: &examples,
+        };
+        let mut windows = Vec::new();
+        condition.windowed(&mut windows);
+        let fetches = fetches(self.graph, home, &windows, self.plan)?;
+        let folded = Box::pin(labelling.read(&fetches, &windows)).await?;
+        labels::truth(&labelling.build(condition, &folded, false)?)
+    }
 }
 
 fn room(asker: &Asker, retained: u64, table: &str, entity: &str) -> Result<(), CoreError> {
@@ -151,41 +273,6 @@ fn room(asker: &Asker, retained: u64, table: &str, entity: &str) -> Result<(), C
     Ok(())
 }
 
-async fn kept(
-    outer: &Labelling<'_>,
-    asker: &Asker,
-    home: &str,
-    condition: &Shape,
-    rows: &RecordBatch,
-    anchor: i64,
-) -> Result<labels::Truth, CoreError> {
-    let table = outer
-        .graph
-        .table(home)
-        .ok_or_else(|| internal("nested home absent"))?;
-    let key = named(rows, &graph_key(table)?)?;
-    let index: Vec<usize> = (0..rows.num_rows()).collect();
-    let examples = sample::Examples {
-        index: index.clone(),
-        anchors: vec![anchor; index.len()],
-    };
-    let labelling = Labelling {
-        graph: outer.graph,
-        plan: outer.plan,
-        asker,
-        times: outer.times,
-        sampled: rows,
-        entity_rows: &index,
-        entity_key: key,
-        examples: &examples,
-    };
-    let mut windows = Vec::new();
-    condition.windowed(&mut windows);
-    let fetches = fetches(outer.graph, home, &windows, outer.plan)?;
-    let folded = Box::pin(labelling.read(&fetches, &windows)).await?;
-    labels::truth(&labelling.build(condition, &folded, false)?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,6 +281,7 @@ mod tests {
     use sdm_contract::facts::{MemoryFact, MemoryReading};
     use sdm_contract::pql::TimeUnit;
     use sdm_contract::{Step, ops::QueryValidation};
+    use sdm_request::payload::{LagColumn, LagValues};
 
     fn frame_graph(outer: RecordBatch, inner: RecordBatch) -> frames::FrameGraph {
         use sdm_contract::ops::{DescribedColumn, DescribedTable};
@@ -312,15 +400,8 @@ mod tests {
 
     fn counted(table: &str, path: JoinPath, filter: Shape) -> Windowed {
         Windowed {
-            aggregation: Some(labels::Aggregation::Count),
-            pick: None,
-            table: table.into(),
             path,
-            column: None,
-            time: None,
-            filter: Some(Box::new(filter)),
-            start: Some(Offset::of(0, TimeUnit::Days)),
-            end: Offset::of(30, TimeUnit::Days),
+            ..thirty_days(labels::Aggregation::Count, table, None, Some(filter))
         }
     }
 
@@ -333,8 +414,10 @@ mod tests {
 
     /// One outer row stays live while its inner row is read. Each level
     /// alone fits 4 KiB; together their Arrow copies and groups do not.
+    /// `aggregation` aggregates the outer rows whose filter holds the
+    /// inner count; none reads the inner count alone.
     fn run(
-        nested: bool,
+        aggregation: Option<labels::Aggregation>,
         available: u64,
         fallback: bool,
         host_memory: bool,
@@ -427,26 +510,34 @@ mod tests {
                 examples: &examples,
             };
             let inner = counted("items", path.clone(), nonnull());
-            if nested {
-                let window = counted(
-                    "orders",
-                    path,
-                    Shape::Both {
-                        op: labels::BoolOp::And,
-                        left: Box::new(nonnull()),
-                        right: Box::new(Shape::Condition {
-                            target: Box::new(Shape::Aggregated(inner)),
-                            test: Test::Compare(labels::RelOp::Gt, Some(labels::Constant::Int(0))),
-                        }),
-                    },
-                );
+            if let Some(aggregation) = aggregation {
+                let window = Windowed {
+                    aggregation: Some(aggregation),
+                    // A sum adds the outer row's id, 1, as a count counts it.
+                    column: (aggregation != labels::Aggregation::Count).then(|| "id".into()),
+                    ..counted(
+                        "orders",
+                        path,
+                        Shape::Both {
+                            op: labels::BoolOp::And,
+                            left: Box::new(nonnull()),
+                            right: Box::new(Shape::Condition {
+                                target: Box::new(Shape::Aggregated(inner)),
+                                test: Test::Compare(
+                                    labels::RelOp::Gt,
+                                    Some(labels::Constant::Int(0)),
+                                ),
+                            }),
+                        },
+                    )
+                };
                 let fetched = Fetched {
                     rows: outer.clone(),
                     groups: labels::Groups::new(&[1], &[0], &[vec![0]], &[Some(0)], 1)?,
                     unreached: vec![],
                 };
-                let answer = aggregate(&labelling, &window, &fetched).await?;
-                assert_eq!(answer.values, [1.0]);
+                let folded = labelling.fold(&[&window], &fetched).await?;
+                assert_eq!(folded.aggregated[&format!("{window:?}")].values, [1.0]);
             } else {
                 let windows = [&inner];
                 let fetches = fetches(&graph, "orders", &windows, &plan)?;
@@ -504,12 +595,16 @@ mod tests {
         }
     }
 
+    /// The outer count of the memory tests.
+    const COUNT: Option<labels::Aggregation> = Some(labels::Aggregation::Count);
+
     #[test]
     fn nested_reads_share_the_memory_still_held_by_outer_rows() {
         for (fallback, host_memory) in [(false, true), (true, true), (true, false)] {
-            run(false, 4096, fallback, host_memory, false).expect("the inner read alone fits");
-            run(true, 16384, fallback, host_memory, false).expect("the complete nested count fits");
-            let error = run(true, 4096, fallback, host_memory, false).unwrap_err();
+            run(None, 4096, fallback, host_memory, false).expect("the inner read alone fits");
+            run(COUNT, 16384, fallback, host_memory, false)
+                .expect("the complete nested count fits");
+            let error = run(COUNT, 4096, fallback, host_memory, false).unwrap_err();
             assert!(
                 matches!(
                     error.sentence,
@@ -522,13 +617,578 @@ mod tests {
 
     #[test]
     fn nested_frame_reads_share_the_memory_still_held_by_outer_rows() {
-        let error = run(false, 1, false, true, true)
+        let error = run(None, 1, false, true, true)
             .expect_err("even an ordinary frame read must fit its grouping indexes");
         assert_eq!(error.sentence, Sentence::StepTooLarge);
-        run(false, 4096, false, true, true).expect("the inner frame read alone fits");
-        run(true, 16384, false, true, true).expect("the complete nested frame count fits");
-        let error = run(true, 4096, false, true, true)
+        run(None, 4096, false, true, true).expect("the inner frame read alone fits");
+        run(COUNT, 16384, false, true, true).expect("the complete nested frame count fits");
+        let error = run(COUNT, 4096, false, true, true)
             .expect_err("nested frame rows exceed the remaining allowance");
         assert_eq!(error.sentence, Sentence::StepTooLarge);
+    }
+
+    /// An outer sum's nested filter shares the memory its outer rows hold,
+    /// as an outer count's does: the whole read fits 16 KiB and is refused
+    /// at 4 KiB, from a source and from frames.
+    ///
+    /// Assumptions:
+    /// - The rows and limits of [`run`]; the sum adds the outer row's id, 1.
+    #[test]
+    fn nested_sum_reads_share_the_memory_still_held_by_outer_rows() {
+        let sum = Some(labels::Aggregation::Sum);
+        for (fallback, host_memory) in [(false, true), (true, true), (true, false)] {
+            run(sum, 16384, fallback, host_memory, false).expect("the complete nested sum fits");
+            let error = run(sum, 4096, fallback, host_memory, false).unwrap_err();
+            assert!(
+                matches!(
+                    error.sentence,
+                    Sentence::StepTooLarge | Sentence::FallbackLimit
+                ),
+                "{error:?}"
+            );
+        }
+        run(sum, 16384, false, true, true).expect("the complete nested frame sum fits");
+        let error = run(sum, 4096, false, true, true)
+            .expect_err("nested frame rows exceed the remaining allowance");
+        assert_eq!(error.sentence, Sentence::StepTooLarge);
+    }
+
+    const DAY: i64 = 86_400_000_000_000;
+
+    /// A shop held in memory, each time a day count:
+    ///
+    /// | order | user | total | status | day | items: id, sku, qty, day |
+    /// |-------|------|-------|--------|-----|--------------------------|
+    /// | 10    | 1    | 5     | paid   | 5   | 100 X 2 d3; 101 Y 5 d12  |
+    /// | 11    | 1    | 7     | open   | 15  | 102 X 1 d35              |
+    /// | 12    | 1    | 11    | paid   | 35  | 103 Y 4 d36              |
+    /// | 13    | 1    | 2     | open   | 20  | none                     |
+    /// | 20    | 2    | 3     | paid   | 8   | 200 X 1 d45              |
+    ///
+    /// Item flags: 100 `fraud` on day 4, 102 `fraud` on day 38, 103 `ok`
+    /// on day 37.
+    fn shop() -> (Graph, BTreeMap<String, RecordBatch>) {
+        use arrow_array::Float64Array;
+        let table = |name: &str, key: &str, time: Option<&str>| Table {
+            name: name.into(),
+            source: name.into(),
+            columns: vec![],
+            primary_key: Some(key.into()),
+            time_column: time.map(Into::into),
+            later_time_columns: Vec::new(),
+            unique_columns: Vec::new(),
+            end_time_column: None,
+        };
+        let graph = Graph {
+            tables: vec![
+                table("users", "user_id", None),
+                table("orders", "order_id", Some("at")),
+                table("items", "item_id", Some("at")),
+                table("flags", "flag_id", Some("at")),
+            ],
+            edges: ["orders", "items", "flags"]
+                .into_iter()
+                .map(|child| up(child).steps[0].link.clone())
+                .collect(),
+        };
+        let ids = |v: Vec<i64>| Arc::new(Int64Array::from(v)) as ArrayRef;
+        let texts = |v: Vec<&str>| Arc::new(StringArray::from(v)) as ArrayRef;
+        let days = |v: Vec<i64>| {
+            Arc::new(TimestampNanosecondArray::from(
+                v.into_iter().map(|d| d * DAY).collect::<Vec<_>>(),
+            )) as ArrayRef
+        };
+        let batch = |columns: Vec<(&str, ArrayRef)>| RecordBatch::try_from_iter(columns).unwrap();
+        let tables = BTreeMap::from([
+            ("users".into(), batch(vec![("user_id", ids(vec![1, 2]))])),
+            (
+                "orders".into(),
+                batch(vec![
+                    ("order_id", ids(vec![10, 11, 12, 13, 20])),
+                    ("user_id", ids(vec![1, 1, 1, 1, 2])),
+                    (
+                        "total",
+                        Arc::new(Float64Array::from(vec![5.0, 7.0, 11.0, 2.0, 3.0])),
+                    ),
+                    (
+                        "status",
+                        texts(vec!["paid", "open", "paid", "open", "paid"]),
+                    ),
+                    ("at", days(vec![5, 15, 35, 20, 8])),
+                ]),
+            ),
+            (
+                "items".into(),
+                batch(vec![
+                    ("item_id", ids(vec![100, 101, 102, 103, 200])),
+                    ("order_id", ids(vec![10, 10, 11, 12, 20])),
+                    ("sku", texts(vec!["X", "Y", "X", "Y", "X"])),
+                    ("qty", ids(vec![2, 5, 1, 4, 1])),
+                    ("at", days(vec![3, 12, 35, 36, 45])),
+                ]),
+            ),
+            (
+                "flags".into(),
+                batch(vec![
+                    ("flag_id", ids(vec![1000, 1001, 1002])),
+                    ("item_id", ids(vec![100, 102, 103])),
+                    ("kind", texts(vec!["fraud", "fraud", "ok"])),
+                    ("at", days(vec![4, 38, 37])),
+                ]),
+            ),
+        ]);
+        (graph, tables)
+    }
+
+    /// The route from a table of the shop up to the one its rows belong to.
+    fn up(table: &str) -> JoinPath {
+        let (parent, column) = match table {
+            "orders" => ("users", "user_id"),
+            "items" => ("orders", "order_id"),
+            _ => ("items", "item_id"),
+        };
+        let link = GraphLink::one(table, column, parent, column);
+        JoinPath::new(table, parent, vec![link], vec![true])
+    }
+
+    /// `aggregation` of `table`'s `column`, `*` where none, of the rows
+    /// `filter` keeps, over the 30 days after the anchor.
+    fn thirty_days(
+        aggregation: labels::Aggregation,
+        table: &str,
+        column: Option<&str>,
+        filter: Option<Shape>,
+    ) -> Windowed {
+        Windowed {
+            aggregation: Some(aggregation),
+            pick: None,
+            table: table.into(),
+            path: up(table),
+            column: column.map(Into::into),
+            time: None,
+            filter: filter.map(Box::new),
+            start: Some(Offset::of(0, TimeUnit::Days)),
+            end: Offset::of(30, TimeUnit::Days),
+        }
+    }
+
+    /// `target op constant`.
+    fn holds(target: Shape, op: labels::RelOp, constant: labels::Constant) -> Shape {
+        Shape::Condition {
+            target: Box::new(target),
+            test: Test::Compare(op, Some(constant)),
+        }
+    }
+
+    /// `column = 'text'`.
+    fn is(column: &str, text: &str) -> Shape {
+        holds(
+            Shape::Column(column.into()),
+            labels::RelOp::Eq,
+            labels::Constant::Text(text.into()),
+        )
+    }
+
+    /// `COUNT(items.* WHERE items.sku = 'X', 0, 30, days) > 0`.
+    fn has_x() -> Shape {
+        let items = thirty_days(
+            labels::Aggregation::Count,
+            "items",
+            None,
+            Some(is("sku", "X")),
+        );
+        holds(
+            Shape::Aggregated(items),
+            labels::RelOp::Gt,
+            labels::Constant::Int(0),
+        )
+    }
+
+    /// `SUM(orders.total WHERE filter, 0, 30, days)`.
+    fn order_totals(filter: Shape) -> Shape {
+        Shape::Aggregated(thirty_days(
+            labels::Aggregation::Sum,
+            "orders",
+            Some("total"),
+            Some(filter),
+        ))
+    }
+
+    /// Users 1 and 2, each at days 0 and 10.
+    const EXAMPLES: [(i64, i64); 4] = [(1, 0), (1, 10), (2, 0), (2, 10)];
+
+    /// What `answer` makes of the shop's rows of `target`'s aggregations,
+    /// read and folded for `examples`, each a user and an anchor day.
+    fn in_shop<T: Send + 'static>(
+        examples: &[(i64, i64)],
+        target: &Shape,
+        answer: impl FnOnce(&Labelling<'_>, &BTreeMap<ReadKey, Folded>) -> Result<T, CoreError>
+        + Send
+        + 'static,
+    ) -> T {
+        let examples = examples.to_vec();
+        let target = target.clone();
+        let slot = Arc::new(Mutex::new(None));
+        let answered = Arc::clone(&slot);
+        let mut run = Run::new(move |asker| async move {
+            let (graph, tables) = shop();
+            let mut times = Times::for_frames(Reader::new(2024));
+            times.frames = Some(frames::FrameGraph::for_test(&graph, tables)?);
+            let plan = Plan {
+                paths: vec![],
+                tables: vec![],
+                references: vec![],
+                clocks: vec![],
+            };
+            let users = RecordBatch::try_from_iter([(
+                "user_id",
+                Arc::new(Int64Array::from_iter_values(examples.iter().map(|e| e.0))) as ArrayRef,
+            )])
+            .unwrap();
+            let index: Vec<usize> = (0..examples.len()).collect();
+            let sample = sample::Examples {
+                index: index.clone(),
+                anchors: examples.iter().map(|e| e.1 * DAY).collect(),
+            };
+            let labelling = Labelling {
+                graph: &graph,
+                plan: &plan,
+                asker: &asker,
+                times: &times,
+                sampled: &users,
+                entity_rows: &index,
+                entity_key: users.column(0),
+                examples: &sample,
+            };
+            let mut windows = Vec::new();
+            target.windowed(&mut windows);
+            let fetches = fetches(&graph, "users", &windows, &plan)?;
+            let folded = labelling.read(&fetches, &windows).await?;
+            *answered.lock().unwrap() = Some(answer(&labelling, &folded)?);
+            Ok(OperationResult::ValidateQuery(QueryValidation {
+                accepted: true,
+                diagnostics: vec![],
+                query: None,
+            }))
+        });
+        match run.next() {
+            Ok(Step::Done { .. }) => {}
+            other => panic!("the shop's labels were not read: {other:?}"),
+        }
+        slot.lock().unwrap().take().expect("an answer")
+    }
+
+    /// `target`'s labels as the whole target, for [`EXAMPLES`].
+    fn labelled(target: Shape) -> labels::Labelled {
+        let whole = target.clone();
+        in_shop(&EXAMPLES, &target, move |labelling, folded| {
+            labels::label(&labelling.build(&whole, folded, true)?)
+        })
+    }
+
+    /// `COUNT(orders.* WHERE COUNT(items.* WHERE items.sku = 'X', 0, 30,
+    /// days) > 0, 0, 30, days)`: each example counts the orders of its
+    /// window that hold an X item in the 30 days after its own anchor.
+    ///
+    /// Assumptions:
+    /// - The shop of [`shop`]; every window `(anchor, anchor + 30 days]`.
+    /// - User 1 at day 0: orders 10 (X on day 3, kept), 11 (X on day 35,
+    ///   past day 30) and 13 (no item): 1.
+    /// - User 1 at day 10: order 11 (X on day 35, kept), 13, and 12 (Y
+    ///   only): 1. Order 11 is in both of user 1's windows and kept only
+    ///   from day 10.
+    /// - User 2: order 20's X is on day 45; no order after day 10: 0, 0.
+    #[test]
+    fn an_outer_count_keeps_each_row_by_its_example_s_anchor() {
+        let orders = thirty_days(labels::Aggregation::Count, "orders", None, Some(has_x()));
+        let labelled = labelled(Shape::Aggregated(orders));
+        assert_eq!(
+            labelled.labels,
+            labels::Labels::Float(vec![1.0, 1.0, 0.0, 0.0])
+        );
+    }
+
+    /// The outer sum of the orders the outer count keeps
+    /// ([`an_outer_count_keeps_each_row_by_its_example_s_anchor`]).
+    ///
+    /// Assumptions:
+    /// - Order 10 totals 5 (user 1 at day 0), order 11 totals 7 (user 1 at
+    ///   day 10); user 2 keeps none: 5, 7, 0, 0.
+    #[test]
+    fn an_outer_sum_keeps_each_row_by_its_example_s_anchor() {
+        let labelled = labelled(order_totals(has_x()));
+        assert_eq!(labelled.mask, [true; 4]);
+        assert_eq!(
+            labelled.labels,
+            labels::Labels::Float(vec![5.0, 7.0, 0.0, 0.0])
+        );
+    }
+
+    /// `SUM(orders.total WHERE SUM(items.qty, 0, 30, days) > 3, 0, 30,
+    /// days)`: a sum inside the filter, from the example's anchor.
+    ///
+    /// Assumptions:
+    /// - User 1 at day 0: order 10's items hold 2 + 5 = 7 (kept); orders
+    ///   11 and 13 hold no item in the window: 5.
+    /// - User 1 at day 10: order 11 holds 1, order 13 none, order 12
+    ///   holds 4 (kept): 11.
+    /// - User 2: none kept: 0, 0.
+    #[test]
+    fn an_inner_sum_chooses_the_outer_rows() {
+        let quantity = thirty_days(labels::Aggregation::Sum, "items", Some("qty"), None);
+        let labelled = labelled(order_totals(holds(
+            Shape::Aggregated(quantity),
+            labels::RelOp::Gt,
+            labels::Constant::Int(3),
+        )));
+        assert_eq!(
+            labelled.labels,
+            labels::Labels::Float(vec![5.0, 11.0, 0.0, 0.0])
+        );
+    }
+
+    /// `SUM(orders.total WHERE COUNT(items.* WHERE COUNT(flags.* WHERE
+    /// flags.kind = 'fraud', 0, 30, days) > 0, 0, 30, days) > 0, 0, 30,
+    /// days)`: depth two, every window from the example's anchor.
+    ///
+    /// Assumptions:
+    /// - User 1 at day 0: order 10's item 100 is flagged fraud on day 4
+    ///   (kept); order 11's item is past day 30: 5.
+    /// - User 1 at day 10: order 11's item 102 is flagged fraud on day 38
+    ///   (kept); order 12's item 103 only `ok`: 7.
+    /// - User 2: order 20's item is past both windows: 0, 0.
+    #[test]
+    fn a_filter_nested_two_deep_reads_every_level_from_the_anchor() {
+        let fraud = thirty_days(
+            labels::Aggregation::Count,
+            "flags",
+            None,
+            Some(is("kind", "fraud")),
+        );
+        let flagged = thirty_days(
+            labels::Aggregation::Count,
+            "items",
+            None,
+            Some(holds(
+                Shape::Aggregated(fraud),
+                labels::RelOp::Gt,
+                labels::Constant::Int(0),
+            )),
+        );
+        let labelled = labelled(order_totals(holds(
+            Shape::Aggregated(flagged),
+            labels::RelOp::Gt,
+            labels::Constant::Int(0),
+        )));
+        assert_eq!(
+            labelled.labels,
+            labels::Labels::Float(vec![5.0, 7.0, 0.0, 0.0])
+        );
+    }
+
+    /// `LAST(orders.status WHERE COUNT(items.* WHERE items.sku = 'X', 0,
+    /// 30, days) > 0, 0, 30, days)`: the latest order the filter keeps at
+    /// the example's anchor, a later one it drops skipped.
+    ///
+    /// Assumptions:
+    /// - User 1 at day 0: order 10 (paid) kept; the later order 11 (open)
+    ///   dropped: paid.
+    /// - User 1 at day 10: order 11 (open) kept; the later order 12 (paid)
+    ///   dropped: open.
+    /// - User 2: no order kept at either anchor: no label.
+    #[test]
+    fn a_picked_outer_value_is_the_last_row_kept_at_the_anchor() {
+        let last = Windowed {
+            aggregation: None,
+            pick: Some(labels::Pick::Last),
+            ..thirty_days(
+                labels::Aggregation::Count,
+                "orders",
+                Some("status"),
+                Some(has_x()),
+            )
+        };
+        let labelled = labelled(Shape::Aggregated(last));
+        assert_eq!(labelled.mask, [true, true, false, false]);
+        assert_eq!(
+            labelled.labels,
+            labels::Labels::Text(vec!["paid".into(), "open".into()])
+        );
+    }
+
+    /// `LIST_DISTINCT(orders.status WHERE COUNT(items.* WHERE items.sku =
+    /// 'X', 0, 30, days) > 0, 0, 30, days)`: the values of the orders kept
+    /// at each example's anchor.
+    ///
+    /// Assumptions:
+    /// - The orders kept are the outer sum's: order 10 (paid) for user 1
+    ///   at day 0, order 11 (open) at day 10, none for user 2.
+    #[test]
+    fn a_listed_outer_value_lists_the_rows_kept_at_the_anchor() {
+        use sdm_engine::frame_labels::LinkValue::Text;
+        let listed = Windowed {
+            aggregation: None,
+            ..thirty_days(
+                labels::Aggregation::Count,
+                "orders",
+                Some("status"),
+                Some(has_x()),
+            )
+        };
+        let key = listed.key();
+        let links = in_shop(&EXAMPLES, &Shape::Links(listed), move |_, folded| {
+            Ok(folded[&key].links.clone())
+        });
+        assert_eq!(
+            links,
+            Some(vec![
+                Some(vec![Text("paid".into())]),
+                Some(vec![Text("open".into())]),
+                None,
+                None,
+            ])
+        );
+    }
+
+    /// An order with no item in the inner window takes the inner
+    /// aggregation over no rows: a count of 0, which `= 0` keeps; an
+    /// average with no value, which no comparison keeps.
+    ///
+    /// Assumptions:
+    /// - `SUM(orders.total WHERE COUNT(items.*, 0, 30, days) = 0, ...)`:
+    ///   user 1 at day 0 keeps orders 11 (its item past day 30) and 13 (no
+    ///   item at all), 7 + 2; at day 10 order 13 alone, 2; user 2 at day 0
+    ///   order 20 (its item past day 30), 3; at day 10 no order, 0.
+    /// - `SUM(orders.total WHERE AVG(items.qty, 0, 30, days) > 0, ...)`:
+    ///   user 1 at day 0 keeps order 10 (3.5), 5; at day 10 orders 11 (1)
+    ///   and 12 (4), 18; user 2 none, 0, 0.
+    #[test]
+    fn an_outer_row_with_no_inner_rows_takes_their_empty_aggregation() {
+        let counted = thirty_days(labels::Aggregation::Count, "items", None, None);
+        let none = labelled(order_totals(holds(
+            Shape::Aggregated(counted),
+            labels::RelOp::Eq,
+            labels::Constant::Int(0),
+        )));
+        assert_eq!(none.labels, labels::Labels::Float(vec![9.0, 2.0, 3.0, 0.0]));
+        let mean = thirty_days(labels::Aggregation::Avg, "items", Some("qty"), None);
+        let averaged = labelled(order_totals(holds(
+            Shape::Aggregated(mean),
+            labels::RelOp::Gt,
+            labels::Constant::Int(0),
+        )));
+        assert_eq!(
+            averaged.labels,
+            labels::Labels::Float(vec![5.0, 18.0, 0.0, 0.0])
+        );
+    }
+
+    /// The lag columns of `target`, 30-day windows `steps` back from each
+    /// of `examples`, a user and an anchor day, read from the shop as a
+    /// run reads its lags.
+    fn lags(target: Shape, examples: &[(i64, i64)], steps: u64) -> Vec<LagColumn> {
+        let examples = examples.to_vec();
+        let slot = Arc::new(Mutex::new(None));
+        let answered = Arc::clone(&slot);
+        let mut run = Run::new(move |asker| async move {
+            let (graph, tables) = shop();
+            let mut times = Times::for_frames(Reader::new(2024));
+            times.frames = Some(frames::FrameGraph::for_test(&graph, tables)?);
+            let plan = Plan {
+                paths: vec![],
+                tables: vec![],
+                references: vec![],
+                clocks: vec![],
+            };
+            let keys: ArrayRef =
+                Arc::new(Int64Array::from_iter_values(examples.iter().map(|e| e.0)));
+            let anchors: Vec<i64> = examples.iter().map(|e| e.1 * DAY).collect();
+            let end = Offset::of(30, TimeUnit::Days);
+            let back = crate::lag::shifted(steps, end, &anchors)?;
+            let mut windows = Vec::new();
+            target.windowed(&mut windows);
+            let mut fetched = BTreeMap::new();
+            for fetch in fetches(&graph, "users", &windows, &plan)? {
+                let start = fetch
+                    .start
+                    .ok_or_else(|| internal("a lagged window has no start"))?;
+                let (starts, ends) = crate::lag::reach(steps, start, fetch.end, &back)?;
+                let rows = fetch_rows(
+                    &asker,
+                    &times,
+                    &fetch,
+                    Arc::clone(&keys),
+                    Some(starts),
+                    ends,
+                )
+                .await?;
+                fetched.insert(fetch.key(), rows);
+            }
+            let inner = Inner {
+                graph: &graph,
+                plan: &plan,
+                asker: &asker,
+                times: &times,
+            };
+            let masks = inner.lagged(&target, &fetched, steps, end, &back).await?;
+            let lagged = back.len();
+            let lag = crate::lag::Lag {
+                steps,
+                end,
+                shifted: back,
+                target: Box::new(move |anchors: &[i64]| {
+                    let statics = BTreeMap::new();
+                    temporal_target(
+                        &target,
+                        &fetched,
+                        &masks,
+                        &statics,
+                        anchors,
+                        lagged,
+                        "lag_timesteps",
+                    )
+                }),
+            };
+            *answered.lock().unwrap() = Some(lag.columns(&(0..lagged).collect::<Vec<_>>())?);
+            Ok(OperationResult::ValidateQuery(QueryValidation {
+                accepted: true,
+                diagnostics: vec![],
+                query: None,
+            }))
+        });
+        match run.next() {
+            Ok(Step::Done { .. }) => {}
+            other => panic!("the shop's lags were not read: {other:?}"),
+        }
+        slot.lock().unwrap().take().expect("the lags")
+    }
+
+    /// `lag_timesteps = 2` over `SUM(orders.total WHERE COUNT(items.*
+    /// WHERE items.sku = 'X', 0, 30, days) > 0, 0, 30, days)`, users 1 and
+    /// 2 at day 40: each lag keeps the orders by its own anchor, its cutoff.
+    ///
+    /// Assumptions:
+    /// - The anchors move back two 30-day windows, to day -20:
+    ///   `__kumo_arl1__` is the window from day -20, `__kumo_arl0__` the
+    ///   one from day 10.
+    /// - From day -20: user 1's order 10 (day 5) has its X item on day 3,
+    ///   5; user 2's order 20 (day 8) has its X item on day 45, 0.
+    /// - From day 10: user 1 keeps order 11 (X on day 35) of orders 11, 13
+    ///   and 12, 7; user 2 has no order, 0.
+    /// - Measured from the examples' own anchor, day 40, user 1 would keep
+    ///   nothing and user 2 order 20 instead.
+    #[test]
+    fn each_lag_reads_its_nested_filter_from_its_own_anchor() {
+        let columns = lags(order_totals(has_x()), &[(1, 40), (2, 40)], 2);
+        assert_eq!(columns[0].name, "__kumo_arl0__");
+        assert_eq!(
+            columns[0].values,
+            LagValues::Float(vec![Some(7.0), Some(0.0)])
+        );
+        assert_eq!(columns[1].name, "__kumo_arl1__");
+        assert_eq!(
+            columns[1].values,
+            LagValues::Float(vec![Some(5.0), Some(0.0)])
+        );
     }
 }
