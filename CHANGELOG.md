@@ -7,6 +7,17 @@ these packages. The three Python distributions share one version.
 
 ## Unreleased
 
+### Fixed
+
+- **pandas 3.1.2 refused `Decimal` row labels.**
+  A DataFrame whose index holds `Decimal` values raised `NativeBoundaryError` on pandas 3.1.2.
+  The client now accepts 3.1.2, which changes none of the sorting code these labels rely on.
+
+### Security
+
+- **serde_json 1.0.157.**
+  The Rust engine now uses serde_json 1.0.157, which fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
+
 ## 2.0.0 - 2026-11-25
 
 2.0 moves the client's core logic into one shared Rust engine and adds Java support.
