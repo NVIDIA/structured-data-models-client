@@ -458,23 +458,29 @@ AT_LEAST_ONE = 'COUNT(transactions.*, -INF, 0, days) > 0'
 
 
 def with_a_transaction_by(anchor: pd.Timestamp) -> list[str]:
+    """The values at `anchor` some customer of which has a transaction by
+    it, whenever that customer joined."""
     frame, rows = customers(), transactions()
     active = rows[rows['at'] <= anchor].cid
-    present = frame[
-        frame.cid.isin(active) & frame.city.notna() & (frame.joined <= anchor)
-    ]
+    present = frame[frame.cid.isin(active) & frame.city.notna()]
     return sorted(set(present.city) & set(values_at(anchor)))
 
 
 def test_a_filter_on_an_aggregate_filters_values():
+    """`COUNT(transactions.*, -INF, 0) > 0` keeps a city with a transaction
+    by the anchor, and every customer of a kept city counts.
+
+    Assumptions:
+    - A middle table's time plays no part: Lyon is kept by customer 5's
+      transaction of February 10, though customer 5 joined on March 16,
+      after the March 1 anchor.
+    """
     request, _ = materialize(
         f'{SUM_PER_CITY}{CITY} WHERE {AT_LEAST_ONE}', schema(), ['Paris']
     )
     labels = labels_of(request)
     kept = with_a_transaction_by(ANCHOR)
-    # Lyon's only past transaction is February 10 for customer 5, whose
-    # March 16 membership is unavailable at the March 1 history cutoff.
-    assert 'Lyon' not in kept
+    assert 'Lyon' in kept
     assert 0 < len(kept) < len(values_at(ANCHOR)), 'the filter keeps all'
     assert at_anchor(labels) == kept
     assert labels.label.tolist() == expected(labels)
@@ -635,11 +641,7 @@ def targets() -> pd.DataFrame:
 
 
 TO_REGION = Relationship('stores', 'region', 'targets', 'region')
-#: The region link joins two columns that are not keys: refused until then.
-NOT_A_KEY = (
-    'Waits for a link to a column that is not a primary key to be allowed '
-    'as a step of a written route.'
-)
+REGION_SUM = 'PREDICT SUM(targets.amount, 0, 30, days) FOR EACH stores.sid'
 
 
 def region_schema() -> Schema:
@@ -653,50 +655,28 @@ def region_schema() -> Schema:
         )
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_A_KEY)
-def test_a_link_to_a_repeated_column_counts_each_row_once():
-    request, caught = materialize(
-        'PREDICT SUM(targets.amount, 0, 30, days) FOR EACH stores.sid',
-        region_schema(),
-        [3],
-    )
-    labels = labels_of(request)
-    # Store 4 holds no region, so it reaches no value and gets no label, as
-    # a null link to a shared parent does (`aggregation-along-a-chain.md`).
-    assert at_anchor(labels) == list(range(4)), labels
-    shop, rows = stores(), targets()
-    want = []
-    for sid, anchor in zip(labels.entity, labels.anchor, strict=True):
-        region = shop.region[sid]
-        hits = rows[(rows.region == region) & in_window(rows['at'], anchor)]
-        want.append(float(hits.amount.sum()))
-    assert labels.label.tolist() == want
-    # The store whose region no target holds is labelled 0, not left out.
-    assert set(labels[labels.entity == 3].label) == {0.0}
-    # Two stores share north, and each gets north's sum once.
-    north = labels[labels.entity.isin([0, 2]) & (labels.anchor == ANCHOR)]
-    assert len(set(north.label)) == 1 and north.label.iloc[0] > 0
-    assert mentioning(caught, 'stores.region', 'targets.region'), caught
+def test_a_sum_over_a_link_to_a_repeated_column_is_refused():
+    """`stores.region -> targets.region` joins two columns that are not
+    keys, so no path from a store's key reaches `targets`: the labels are
+    refused.
+
+    Assumptions:
+    - `targets.region` repeats, and `stores` has no other link.
+    """
+    with pytest.raises(StructuredDataError) as refused:
+        PredictiveQuery(REGION_SUM, region_schema()).labels(
+            10, anchor_time=ANCHOR
+        )
+    assert refused.value.details['reason'] == 'PQL_JOIN_MISSING_FOREIGN_KEY'
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_A_KEY)
-def test_the_table_of_values_is_the_union_of_both_sides():
-    request, _ = materialize(
-        'PREDICT SUM(targets.amount, 0, 30, days) FOR EACH stores.sid',
-        region_schema(),
-        [3],
-    )
-    name, key = value_table(request)
-    links = {
-        (link.get('source_table'), tuple(link['source_columns']))
-        for link in request.payloads[0]['schema']['relationships']
-        if link['target_table'] == name
-    }
-    assert links == {('stores', ('region',)), ('targets', ('region',))}
-    # Store 3 predicted: its region, held by no target, is a value of size 0.
-    rows = related(request, 'predict', name)
-    east = rows[rows[key] == 'east']
-    assert east['__kumo_rows'].tolist() == [0], rows
+def test_a_request_over_a_link_to_a_repeated_column_is_refused():
+    """The request for the same sum is refused too, naming the table it
+    sums and the key a path would start from."""
+    with pytest.raises(StructuredDataError) as refused:
+        materialize(REGION_SUM, region_schema(), [3])
+    said = str(refused.value)
+    assert 'targets' in said and 'stores.sid' in said, said
 
 
 # --- the same values read from a database -------------------------------------

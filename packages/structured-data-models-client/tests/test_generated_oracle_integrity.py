@@ -207,12 +207,21 @@ def test_target_filter_does_not_waive_required_link_integrity():
         oracle.answer(case, context_anchor=ANCHOR)
 
 
-def test_future_intermediate_exists_but_does_not_require_later_links():
+def test_a_middle_row_dated_after_the_window_still_requires_later_links():
+    """A fact in the window whose `p1` row names no `p2` has no complete
+    answer, whenever that `p1` row is dated.
+
+    Assumptions:
+    - A middle table's time plays no part: `p1` is dated after the
+      window, yet its missing `p2` still refuses.
+    """
     case = fixture()
     case.grown.tables['p1']['at'] = ANCHOR + pd.Timedelta(days=31)
     case.grown.tables['p1'].loc[0, 'p2_id'] = 99
     case.grown.times['p1'] = 'at'
-    oracle.answer(case, context_anchor=ANCHOR)
+    with pytest.raises(oracle.NoAnswer) as error:
+        oracle.answer(case, context_anchor=ANCHOR)
+    assert error.value.reason == 'required-links'
 
 
 def test_both_refusals_are_proved_when_no_context_and_links_are_missing():

@@ -6209,7 +6209,7 @@
       "tests": {
         "python": [
           "packages/structured-data-models-client/tests/test_window_on.py::test_window_on_picks_the_order_date",
-          "packages/structured-data-models-client/tests/test_window_on.py::test_two_clocks_on_the_path_are_refused_naming_both",
+          "packages/structured-data-models-client/tests/test_window_on.py::test_timed_products_are_counted_by_their_own_time",
           "packages/structured-data-models-client/tests/test_ambiguous_links.py::test_a_written_link_predicts_for_the_table_it_points_at"
         ],
         "java": [
@@ -6270,8 +6270,6 @@
       "gate": "local",
       "ownership": {
         "paths": [
-          "rust/crates/sdm-plan/src/choose.rs",
-          "rust/crates/sdm-plan/src/ambiguity.rs",
           "rust/crates/sdm-plan/src/lib.rs",
           "rust/crates/sdm-plan/src/search.rs",
           "rust/crates/sdm-pql/src/validator/join.rs",
@@ -13567,7 +13565,7 @@
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_contracts/path-choice",
-      "reason": "The Python side moves from via to a path written in the query, and the engine files that check a written path join the owners; a test it lists is renamed for the written path. The Java side keeps via until the Java client follows."
+      "reason": "The Python side moves from via to a path written in the query, and the engine files that check a written path join the owners; a test it lists is renamed for the written path. The planner files that chose a route, choose.rs and ambiguity.rs, are deleted and leave the owners. The Java side keeps via until the Java client follows."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
@@ -13582,7 +13580,7 @@
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_contracts/window-clock",
-      "reason": "A test it lists is renamed for the path the query writes: test_naming_a_link_predicts_for_the_table_it_points_at is now test_a_written_link_predicts_for_the_table_it_points_at."
+      "reason": "Two tests it lists are renamed. test_naming_a_link_predicts_for_the_table_it_points_at is now test_a_written_link_predicts_for_the_table_it_points_at, for the path the query writes. test_two_clocks_on_the_path_are_refused_naming_both is now test_timed_products_are_counted_by_their_own_time: a middle table's time plays no part, so products are counted by their own time and the query is answered."
     }
   ],
   "capabilities": [

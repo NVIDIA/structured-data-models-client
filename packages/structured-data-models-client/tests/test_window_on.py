@@ -4,11 +4,11 @@
 
 """One clock per window (`docs/development/designs/window-clock.md`).
 
-A window needs one time for the rows it counts: the time of the one table
-on the query's path, from the entity to the target, that has one (its
-own time column, or one set in `time_columns`). The entity's own table
-never counts. None or several: refused, listing them, and `window_on`
-picks one.
+A window counts the aggregated table's rows by that table's own time (its
+time column, or one set in `time_columns`); a middle table's time plays
+no part. A table with no time takes the clock of the one table on its
+route that has one; where several do, `window_on` picks one. The entity's
+own table never counts.
 
 Every label is checked against pandas, on every source.
 """
@@ -246,6 +246,34 @@ def products_bought(data: dict[str, pd.DataFrame]) -> Any:
     return expected
 
 
+def products_created(data: dict[str, pd.DataFrame]) -> Any:
+    """The products a customer bought that were created in the window,
+    whenever the order buying them was placed."""
+    rows = events(data)
+
+    def expected(customer: int, anchor: pd.Timestamp) -> int:
+        mine = rows[
+            (rows.customer_id == customer) & in_window(rows.created_at, anchor)
+        ]
+        return mine.product_id.nunique()
+
+    return expected
+
+
+def reviews_written(data: dict[str, pd.DataFrame]) -> Any:
+    rows = data['reviews'].merge(data['orders'], on='order_id')
+
+    def expected(customer: int, anchor: pd.Timestamp) -> int:
+        return int(
+            (
+                (rows.customer_id == customer)
+                & in_window(rows.review_date, anchor)
+            ).sum()
+        )
+
+    return expected
+
+
 #: The written routes from a customer to its items and their products.
 TO_ITEMS = 'orders.customer_id -> orders.order_id -> order_items.order_id'
 TO_PRODUCTS = f'{TO_ITEMS} -> order_items.product_id -> products.product_id'
@@ -272,13 +300,6 @@ BRIDGE = (
     'FOR EACH customers.customer_id'
 )
 ORDERS = 'PREDICT COUNT(orders.*, 0, 30, days) FOR EACH customers.customer_id'
-# The texts with no route, kept by the tests of a middle table's time.
-UNWRITTEN_PRODUCTS = (
-    'PREDICT COUNT(products.*, 0, 30, days) FOR EACH customers.customer_id'
-)
-UNWRITTEN_REVIEWS = (
-    'PREDICT COUNT(reviews.*, 0, 30, days) FOR EACH customers.customer_id'
-)
 
 
 @pytest.mark.parametrize('source', SOURCES)
@@ -365,14 +386,18 @@ def test_an_untimed_bridge_is_timed_by_its_order(
 
 
 @pytest.mark.parametrize('source', LOCAL)
-def test_two_clocks_on_the_path_are_refused_naming_both(
+def test_timed_products_are_counted_by_their_own_time(
     source: str, tmp_path: Path
 ) -> None:
+    """With no `window_on`, products count by their creation date, as
+    `window_on='products'` counts them.
+
+    Assumptions:
+    - A middle table's time plays no part: the orders' dates, on the route
+      to the products, neither refuse the query nor gate a product.
+    """
     data = world(products_timed=True)
-    with pytest.raises(StructuredDataError) as error:
-        labels(UNWRITTEN_PRODUCTS, source, tmp_path, data=data)
-    text = str(error.value)
-    assert 'orders' in text and 'products' in text and 'window_on' in text
+    check(labels(PRODUCTS, source, tmp_path, data=data), products_created(data))
 
 
 @pytest.mark.parametrize('source', LOCAL)
@@ -384,7 +409,7 @@ def test_window_on_picks_the_order_date(source: str, tmp_path: Path) -> None:
 
 def test_the_clock_rules_on_postgres(tmp_path: Path) -> None:
     for check_one, folder in (
-        (test_two_clocks_on_the_path_are_refused_naming_both, 'refused'),
+        (test_timed_products_are_counted_by_their_own_time, 'own'),
         (test_window_on_picks_the_order_date, 'picked'),
     ):
         (tmp_path / folder).mkdir()
@@ -395,63 +420,46 @@ def test_the_clock_rules_on_postgres(tmp_path: Path) -> None:
 def test_window_on_picks_the_product_creation_date(
     source: str, tmp_path: Path
 ) -> None:
+    """`window_on='products'` counts the products created in the window.
+
+    Assumptions:
+    - A middle table's time plays no part: at the November 24 window,
+      customer 9's product 1, created December 12, counts though the
+      order buying it is placed December 25, after the window's end.
+    """
     data = world(products_timed=True)
     rows = events(data)
-
-    def expected(customer: int, anchor: pd.Timestamp) -> int:
-        mine = rows[
-            (rows.customer_id == customer)
-            & in_window(rows.created_at, anchor)
-            & (rows.order_date <= anchor + 30 * DAY)
-        ]
-        return mine.product_id.nunique()
-
-    # Customer 9's product 1 was created December 12, but its connecting
-    # order is December 25, past the November 24 window's December 24 end.
     witness = rows[(rows.customer_id == 9) & (rows.product_id == 1)]
-    assert not witness.empty
     assert not witness.empty
     assert witness.created_at.eq(pd.Timestamp('2024-12-12')).all()
     assert witness.order_date.gt(pd.Timestamp('2024-12-24')).all()
 
     check(
-        labels(
-            UNWRITTEN_PRODUCTS,
-            source,
-            tmp_path,
-            data=data,
-            window_on='products',
-        ),
-        expected,
+        labels(PRODUCTS, source, tmp_path, data=data, window_on='products'),
+        products_created(data),
     )
 
 
 @pytest.mark.parametrize('source', SOURCES)
-def test_reviews_and_orders_both_timed_are_refused(
+def test_reviews_are_counted_by_their_own_date(
     source: str, tmp_path: Path
 ) -> None:
-    with pytest.raises(StructuredDataError) as error:
-        labels(UNWRITTEN_REVIEWS, source, tmp_path)
-    text = str(error.value)
-    assert 'orders' in text and 'reviews' in text
+    """With no `window_on`, reviews count by their own date.
+
+    Assumptions:
+    - A middle table's time plays no part: the orders' dates, on the route
+      to the reviews, neither refuse the query nor gate a review.
+    """
+    data = world()
+    check(labels(REVIEWS, source, tmp_path, data=data), reviews_written(data))
 
 
 @pytest.mark.parametrize('source', SOURCES)
 def test_window_on_picks_the_review_date(source: str, tmp_path: Path) -> None:
     data = world()
-    rows = data['reviews'].merge(data['orders'], on='order_id')
-
-    def expected(customer: int, anchor: pd.Timestamp) -> int:
-        return int(
-            (
-                (rows.customer_id == customer)
-                & in_window(rows.review_date, anchor)
-            ).sum()
-        )
-
     check(
         labels(REVIEWS, source, tmp_path, data=data, window_on='reviews'),
-        expected,
+        reviews_written(data),
     )
 
 

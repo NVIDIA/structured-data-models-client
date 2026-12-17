@@ -633,9 +633,9 @@ def require_complete(case: Any, found: Answer, latest: pd.Timestamp) -> None:
     Check actual row joins, including every outgoing bridge edge, before
     target or entity filters. A missing required parent or intermediate
     bridge entry has no complete answer. A parent need not have a final
-    child entity. Single logical links retain their prior semantics.
-    Physical existence and temporal eligibility differ: a future parent
-    exists, but does not propagate obligations to later steps.
+    child entity. Single logical links retain their prior semantics. A
+    middle table's time plays no part: a row reached carries every
+    obligation of the steps after it, whenever it is dated.
     """
     route = found.route
     if not case.question.windowed or route is None or len(route) < 2:
@@ -658,10 +658,6 @@ def require_complete(case: Any, found: Answer, latest: pd.Timestamp) -> None:
                     f'required match in {step.end}',
                 )
             rows = set(pairs['at'])
-            clock = case.grown.times.get(step.end)
-            if clock and index < len(route) - 1:
-                at = pd.to_datetime(tables[step.end][clock])
-                rows.intersection_update(at.index[at <= upper])
 
 
 def dtype_of(series: pd.Series) -> str:

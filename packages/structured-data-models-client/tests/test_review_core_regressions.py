@@ -226,7 +226,15 @@ def test_dated_value_routes_keep_both_signs_of_zero(source, tmp_path):
 @pytest.mark.parametrize(
     'source', ['frames', 'duckdb', 'sqlite', 'partial', 'optimized']
 )
-def test_timed_bridge_uses_each_examples_anchor(source, tmp_path):
+def test_a_timed_bridge_does_not_gate_the_sales_it_links(source, tmp_path):
+    """Each example's label is the sales in its own window, whenever its
+    promotion's link to them is dated.
+
+    Assumptions:
+    - A middle table's time plays no part: the bridge's dates, February
+      15 and 20, gate no sale, so the window of February 1 counts the
+      sales of February 2 to 8 for both promotions.
+    """
     sales = pd.DataFrame(
         {
             'sale_id': range(90),
@@ -237,7 +245,7 @@ def test_timed_bridge_uses_each_examples_anchor(source, tmp_path):
     data = {
         'promotions': pd.DataFrame({'promotion_id': [1, 2]}),
         'sales': sales,
-        # Both promotions reach every sale, but only once the association exists.
+        # Both promotions reach every sale; each association has a date.
         'links': pd.DataFrame(
             {
                 'sale_id': list(range(90)) * 2,
@@ -270,8 +278,10 @@ def test_timed_bridge_uses_each_examples_anchor(source, tmp_path):
             if db is None
             else Schema.from_source(db, **given)
         )
+        path = 'links.promotion_id -> links.sale_id -> sales.sale_id -> '
         query = PredictiveQuery(
-            'PREDICT SUM(sales.amount, 0, 7, days) FOR EACH promotions.promotion_id',
+            f'PREDICT SUM({path}sales.amount, 0, 7, days) '
+            'FOR EACH promotions.promotion_id',
             schema,
             window_on='sales',
         )
@@ -287,17 +297,22 @@ def test_timed_bridge_uses_each_examples_anchor(source, tmp_path):
             ]
         )
         filtered = PredictiveQuery(
-            query.text + ' WHERE COUNT(sales.*, -INF, 0, days) > 0',
+            query.text + f' WHERE COUNT({path}sales.*, -INF, 0, days) > 0',
             schema,
             window_on='sales',
         ).labels(2, anchor_time=pd.Timestamp('2024-02-16'))
-        assert filtered.set_index('ENTITY').TARGET.to_dict() == {1: 7.0}
+        assert filtered.set_index('ENTITY').TARGET.to_dict() == {
+            1: 7.0,
+            2: 7.0,
+        }
         horizons = PredictiveQuery(
-            'PREDICT SUM(sales.amount, 0, 7, days) > 0 AND SUM(sales.amount, 0, 30, days) > 0 FOR EACH promotions.promotion_id',
+            f'PREDICT SUM({path}sales.amount, 0, 7, days) > 0 '
+            f'AND SUM({path}sales.amount, 0, 30, days) > 0 '
+            'FOR EACH promotions.promotion_id',
             schema,
             window_on='sales',
         ).labels(2, anchor_time=pd.Timestamp('2024-02-01'))
-        assert horizons.TARGET.tolist() == [False, False]
+        assert horizons.TARGET.tolist() == [True, True]
         request = query.materialize(
             indices=[1, 2],
             context_indices=[1, 2],
@@ -307,32 +322,28 @@ def test_timed_bridge_uses_each_examples_anchor(source, tmp_path):
             context_anchor_time=pd.Timestamp('2024-02-01'),
             lag_timesteps=2,
         )
-        for half, wanted in [('context', 0.0), ('predict', 7.0)]:
+        for half in ('context', 'predict'):
             table = request.payloads[0][half]['instance_table']
             frame = pd.DataFrame(table['rows'], columns=table['columns'])
             for lag in ['__kumo_arl0__', '__kumo_arl1__']:
-                assert frame[lag].tolist() == [wanted, wanted]
+                assert frame[lag].tolist() == [7.0, 7.0]
     assert len(labels) == 8
-    checked = set()
+    # Windows that end before a link's date and after it: both count.
+    sides = set()
     for entity, anchor, target in zip(
         labels.ENTITY, labels.ANCHOR_TIMESTAMP, labels.TARGET, strict=True
     ):
         anchor = pd.Timestamp(anchor).tz_localize(None)
         linked = pd.Timestamp('2024-02-15' if entity == 1 else '2024-02-20')
-        eligible = linked <= anchor + pd.Timedelta(days=7)
-        checked.add(eligible)
-        expected = (
-            int(
-                (
-                    (sales['at'] > anchor)
-                    & (sales['at'] <= anchor + pd.Timedelta(days=7))
-                ).sum()
-            )
-            if eligible
-            else 0
+        sides.add(linked <= anchor + pd.Timedelta(days=7))
+        expected = int(
+            (
+                (sales['at'] > anchor)
+                & (sales['at'] <= anchor + pd.Timedelta(days=7))
+            ).sum()
         )
         assert target == expected, (source, entity, anchor, target, expected)
-    assert checked == {False, True}
+    assert sides == {False, True}
 
 
 @pytest.mark.parametrize('source', ['frames', 'duckdb', 'sqlite', 'partial'])
