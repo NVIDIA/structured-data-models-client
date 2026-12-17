@@ -248,8 +248,8 @@ def _store(
 
 def _settle_several(schema: Any, answer: dict[str, Any]) -> None:
     r"""The links of several columns ``schema`` lists, as the answer holds
-    them: an edit of a key can find one by its names, or leave one out.
-    The links of one column stay as listed."""
+    them: an edit can leave one out, such as a new key for its target. The
+    links of one column stay as listed."""
     from sdm_client.schema import relationships_of
 
     held = vars(schema).get('relationships')
@@ -261,7 +261,6 @@ def _settle_several(schema: Any, answer: dict[str, Any]) -> None:
         for link in held
         if isinstance(link.source_column, str) or link in several
     ]
-    kept += [link for link in several if link not in kept]
     list.clear(held)
     list.extend(held, kept)
 
@@ -340,17 +339,10 @@ def relationships(schema: Any, links: Any, into: Any = None) -> None:
     (``into``, the list), made on the core. Each relationship the answer
     holds is the caller's own object where the caller gave one equal to
     it."""
-    from sdm_client._rust.codec import given_link
     from sdm_client.schema import _Links, relationships_of
 
     given = list(links)
     sent = [_link(link) for link in given]
-    # The core keeps a stored link of several columns the list leaves out,
-    # so each one left out is removed by itself first.
-    stored = {'inference': getattr(schema, '_inference', None) or {}}
-    for held in relationships_of(stored):
-        if held not in given:
-            _made(schema, {'edit': 'remove_link', 'link': given_link(held)})
     answer = _made(schema, {'edit': 'relationships', 'links': sent})
     settled = [
         next((link for link in given if link == made), made)

@@ -54,12 +54,11 @@ class World:
     links: list[Link]
     times: dict[str, str] = field(default_factory=dict)
 
-    def given(self, pairs: bool = True) -> dict[str, Any]:
+    def given(self) -> dict[str, Any]:
         """What a caller names: keys and time columns. Each link of several
-        columns named alike at both ends is given as its column pairs;
-        where not `pairs`, its names are left to find it. The links of one
-        column are given where any link is, or where a name cannot find
-        one."""
+        columns named alike at both ends is given as its column pairs. The
+        links of one column are given where any link is, or where a name
+        cannot find one."""
         given: dict[str, Any] = {
             'primary_keys': {
                 t: k if len(k) > 1 else k[0] for t, k in self.keys.items()
@@ -70,7 +69,7 @@ class World:
         several = [
             k
             for k in self.links
-            if pairs and len(k.columns) > 1 and k.columns == k.parent_columns
+            if len(k.columns) > 1 and k.columns == k.parent_columns
         ]
         if several or any(k.columns != k.parent_columns for k in single):
             given['relationships'] = [

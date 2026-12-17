@@ -17,8 +17,8 @@ read as another, such as numerical, is refused until declared one of these.
 
 A `WHERE` on another customer column filters which members count; one on the
 value or on an aggregate filters which values are predicted. A link that
-points at a column that is not unique (issue 5) goes through the same table of
-values.
+points at a column that is neither its table's key nor declared unique
+(issue 5) is refused when the schema is built.
 
 Each label is checked against a direct computation in pandas, at every anchor
 the context holds. The same fixture as `PerValueEntitiesTest.java`; the

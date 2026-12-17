@@ -174,16 +174,17 @@ REGISTER: list[Refusal] = [
     Refusal(
         reason='link-composite-key',
         sentence='link_composite_key',
-        why='A link points at one column of a key of several, from a table '
-        "that does not hold the key's other columns. The schema is refused "
-        'as it is built, whatever the query asks.',
-        remedy="Name the referring columns as the key's columns are named, "
-        'or declare that column unique.',
+        why='A link of one column points at one column of a key of '
+        'several, whatever other columns its table holds. The schema is '
+        'refused as it is built, whatever the query asks.',
+        remedy='Give the link as pairs, each referring column with the key '
+        'column it refers to, or declare the foreign key in the source; to '
+        'link that one column, declare it unique.',
         says=(
             'cannot be the target of a relationship',
             'declare that column unique',
         ),
-        approved='2026-12-16',
+        approved='2026-12-17',
     ),
     Refusal(
         reason='many-rows',

@@ -18,6 +18,11 @@ beside the links of one column, and never holds a hidden name; the schema
 prints the link by its real columns. Copying preserves it; rebuilding from
 explicit tables and relationships does not infer more links.
 
+No link of two columns is found by names: the catalog declares it, or the
+caller gives its column pairs, and relationships given replace the
+catalog's. A link of one column to one column of the key is refused unless
+that column is declared unique.
+
 `FOR EACH offers.offer_id` names one column of the key, and is one
 prediction per distinct `offer_id` (a table of values,
 `per-value-entities.md`). The design is
@@ -70,6 +75,10 @@ OFFERS_TO_SELLERS = Relationship('offers', 'seller_id', 'sellers', 'seller_id')
 LINES_TO_OFFERS = Relationship(
     'lines', {'offer_id': 'offer_id', 'product_id': 'product_id'}, 'offers'
 )
+#: A link of `lines.offer_id` alone, one column of the key, and the
+#: relationships naming it beside the links of one column.
+TO_OFFER_ID = Relationship('lines', 'offer_id', 'offers', 'offer_id')
+TO_ONE_COLUMN = [TO_OFFER_ID, OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS]
 
 KEYS: dict[str, Any] = {
     'products': 'product_id',
@@ -466,25 +475,50 @@ def test_a_foreign_key_of_two_columns_is_listed_as_its_column_pairs(
     assert_no_hidden_name(schema, said)
 
 
+def given_to(route: str, tmp_path: Path, links: list[Relationship]) -> Schema:
+    """The schema of `route`'s source, given `links` as its relationships."""
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        return Schema.from_source(
+            SOURCES[route](tmp_path), time_columns=TIMES, relationships=links
+        )
+
+
 @pytest.mark.parametrize('route', ['duckdb', 'sqlite', 'custom'])
-def test_relationships_given_keep_the_declared_link_of_two_columns(
+def test_relationships_given_replace_the_declared_link_of_two_columns(
     route, tmp_path
 ):
-    """Relationships given of one column a side leave out the link of two
-    columns: the source's declaration of it is kept. A count of lines per
-    seller follows it and one more link, its one route, as written.
+    """Relationships given replace the source's declared links, the link
+    of two columns too: given links of one column only, it is not listed,
+    and a count of lines per seller, which only it reaches, is refused.
 
     Assumptions:
     - The source's catalog declares the link of two columns.
     """
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore')
-        schema = Schema.from_source(
-            SOURCES[route](tmp_path),
-            time_columns=TIMES,
-            relationships=[OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS],
-        )
+    given = [OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS]
+    schema = given_to(route, tmp_path, given)
     assert schema['offers'].primary_key == KEY
+    assert list(schema.relationships) == given
+    assert COMPOSITE_LINK not in links_printed(schema)
+    assert refused(THROUGH_OFFERS, schema) == MISSING
+
+
+@pytest.mark.parametrize('route', ['duckdb', 'sqlite', 'custom'])
+def test_relationships_given_with_the_pairs_keep_the_link_of_two_columns(
+    route, tmp_path
+):
+    """Relationships given with the link of two columns as its column
+    pairs keep it. A count of lines per seller follows it and one more
+    link, its one route, as written.
+
+    Assumptions:
+    - The source's catalog declares the link of two columns too.
+    """
+    schema = given_to(
+        route,
+        tmp_path,
+        [OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS, LINES_TO_OFFERS],
+    )
     assert COMPOSITE_LINK in links_printed(schema)
     assert_follows_the_one_route(schema)
 
@@ -514,25 +548,6 @@ def test_a_rebuilt_schema_uses_only_its_declared_relationships(
         assert refused(THROUGH_OFFERS, rebuilt) == MISSING
 
 
-@pytest.mark.parametrize('source', ['custom', 'partner', 'partial'])
-def test_declared_non_sql_schema_does_not_infer_compound_links(
-    source, tmp_path
-):
-    from test_linked_dates import described as source_schema
-
-    with source_schema(
-        source, frames(), dict(primary_keys=KEYS, time_columns=TIMES), tmp_path
-    ) as schema:
-        assert COMPOSITE_LINK in links_printed(schema)
-        rebuilt = Schema(schema.tables, [], source=schema.source)
-        assert COMPOSITE_LINK not in links_printed(rebuilt)
-        with pytest.raises(StructuredDataError) as refused:
-            PredictiveQuery(THROUGH_OFFERS, rebuilt).labels(
-                10, anchor_time=ANCHOR
-            )
-    assert refused.value.details['reason'] == 'PQL_JOIN_MISSING_FOREIGN_KEY'
-
-
 def test_a_copied_or_pickled_schema_keeps_the_link_of_two_columns(tmp_path):
     """A copy keeps the link of two columns; a count of lines per seller
     follows it and one more link, its one route, on each copy alike, as
@@ -553,6 +568,130 @@ def test_a_copied_or_pickled_schema_keeps_the_link_of_two_columns(tmp_path):
         assert list(kept.relationships) == list(schema.relationships)
         assert COMPOSITE_LINK in links_printed(kept)
         assert_follows_the_one_route(kept)
+
+
+# --- a link of two columns is declared, never found by names ---------------
+
+
+def pairs_listed(schema: Schema) -> list[Relationship]:
+    """The links of several columns `schema` lists."""
+    return [
+        r for r in schema.relationships if not isinstance(r.source_column, str)
+    ]
+
+
+@pytest.mark.parametrize('route', ROUTES)
+def test_a_link_of_two_columns_is_recorded_as_declared(route, tmp_path):
+    """The link of two columns reports its origin as declared, whether the
+    caller gives it or the catalog declares it.
+
+    Assumptions:
+    - Frames are given the link as pairs; every source's catalog declares
+      it.
+    """
+    schema, _ = described(route, tmp_path)
+    origins = {each.relationship: each.origin for each in schema.link_origins}
+    assert origins[LINES_TO_OFFERS] == 'declared'
+
+
+def test_inferring_links_finds_no_link_of_two_columns_by_names():
+    """`infer_links` links `lines` to `offers` by no names, though `lines`
+    holds both columns of the key of `offers`.
+
+    Assumptions:
+    - The frames are given no relationship.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        schema = Schema.from_data(
+            frames(), primary_keys=KEYS, time_columns=TIMES, relationships=[]
+        ).infer_links()
+    assert pairs_listed(schema) == []
+    assert COMPOSITE_LINK not in links_printed(schema)
+
+
+@pytest.mark.parametrize('route', ['duckdb', 'sqlite', 'custom', 'constraints'])
+def test_inferring_links_takes_the_link_of_two_columns_the_catalog_declares(
+    route, tmp_path
+):
+    """`infer_links` takes the link of two columns the source's catalog
+    declares, recorded as declared.
+
+    Assumptions:
+    - The schema is given no relationship.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        schema = given_to(route, tmp_path, []).infer_links()
+    assert pairs_listed(schema) == [LINES_TO_OFFERS]
+    origins = {each.relationship: each.origin for each in schema.link_origins}
+    assert origins[LINES_TO_OFFERS] == 'declared'
+
+
+def test_setting_a_key_of_two_columns_finds_no_link_by_names():
+    """Setting the key of two columns of `offers` links no table to it by
+    the names of its columns, though `lines` holds both.
+
+    Assumptions:
+    - `offers` has no key, and no relationship points at it.
+    """
+    keys = {table: key for table, key in KEYS.items() if table != 'offers'}
+    given = [OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS]
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        schema = Schema.from_data(
+            frames(), primary_keys=keys, time_columns=TIMES, relationships=given
+        )
+        assert schema['offers'].primary_key is None
+        schema['offers'].primary_key = KEY
+    assert list(schema.relationships) == given
+    assert COMPOSITE_LINK not in links_printed(schema)
+
+
+def keyed_by_offer_id() -> Schema:
+    """`offers` keyed by `offer_id`, each held once, and given
+    `TO_ONE_COLUMN`."""
+    tables = frames()
+    tables['offers'] = tables['offers'].drop_duplicates('offer_id')
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        return Schema.from_data(
+            tables,
+            primary_keys={**KEYS, 'offers': 'offer_id'},
+            time_columns=TIMES,
+            relationships=TO_ONE_COLUMN,
+        )
+
+
+def test_a_key_of_two_columns_under_a_link_to_one_of_them_is_refused():
+    """Setting the key of two columns while a link of one column points
+    at one of them is refused, and the schema stays as it was.
+
+    Assumptions:
+    - `TO_OFFER_ID` points at `offer_id`, the key set now.
+    """
+    schema = keyed_by_offer_id()
+    with pytest.raises(StructuredDataError) as refusal:
+        schema['offers'].primary_key = KEY
+    assert refusal.value.details['reason'] == 'composite_key'
+    assert schema['offers'].primary_key == 'offer_id'
+    assert list(schema.relationships) == TO_ONE_COLUMN
+
+
+def test_a_key_of_two_columns_set_without_the_link_takes_it_as_pairs():
+    """With the link of one column left out first, the key of two columns
+    is set, and the link is then given as its column pairs.
+
+    Assumptions:
+    - `TO_OFFER_ID` points at `offer_id` until it is left out.
+    """
+    schema = keyed_by_offer_id()
+    schema.relationships = [OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS]
+    schema['offers'].primary_key = KEY
+    schema.relationships.append(LINES_TO_OFFERS)
+    assert schema['offers'].primary_key == KEY
+    assert pairs_listed(schema) == [LINES_TO_OFFERS]
+    assert COMPOSITE_LINK in links_printed(schema)
 
 
 # --- labels through a table keyed by two columns ---------------------------
@@ -585,53 +724,56 @@ def test_lines_per_seller_follow_the_one_route_across_the_key_of_two(
 # --- a link to one column of a key of two ----------------------------------
 
 
+def given_one_column(route: str, tmp_path: Path, **options: Any) -> Schema:
+    """The schema `route` builds, given `TO_ONE_COLUMN` and `options`."""
+    given = dict(
+        primary_keys=KEYS,
+        time_columns=TIMES,
+        relationships=TO_ONE_COLUMN,
+        **options,
+    )
+    if route == 'frames':
+        return Schema.from_data(frames(), **given)
+    return Schema.from_source(duckdb_source(tmp_path), **given)
+
+
 @pytest.mark.parametrize('route', ['frames', 'duckdb'])
-def test_a_link_to_one_column_of_the_key_is_read_as_the_whole_key(
+def test_a_link_to_one_column_of_the_key_is_refused_though_both_are_held(
     route, tmp_path
 ):
     """`lines.offer_id -> offers.offer_id` names one column of a key of
-    two. `lines` holds both, so the best answer is the link of both, said
-    in a warning naming the key and listed as its column pairs; not a
-    refusal. A count of lines per seller follows it and one more link, its
-    one route, as written.
+    two. `lines` holds both, yet the link is not read as the whole key:
+    the schema is refused, saying to give the link as its pairs.
 
     Assumptions:
-    - The relationships given name `lines.offer_id` alone.
+    - No column of `offers` is declared unique.
     """
-    named = [
-        Relationship('lines', 'offer_id', 'offers', 'offer_id'),
-        OFFERS_TO_PRODUCTS,
-        OFFERS_TO_SELLERS,
-    ]
+    with pytest.raises(StructuredDataError) as refusal:
+        given_one_column(route, tmp_path)
+    assert refusal.value.details['reason'] == 'composite_key'
+    assert 'give the relationship as pairs' in str(refusal.value)
+
+
+@pytest.mark.parametrize('route', ['frames', 'duckdb'])
+def test_a_link_to_one_column_of_the_key_declared_unique_is_kept(
+    route, tmp_path
+):
+    """Declared unique, `offers.offer_id` keeps the link naming it as a
+    link of one column. No link of two columns is read, and none is named
+    in a warning.
+
+    Assumptions:
+    - `offers.offer_id` repeats: declaring it unique is the caller's word.
+    """
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
-        if route == 'frames':
-            schema = Schema.from_data(
-                frames(),
-                primary_keys=KEYS,
-                time_columns=TIMES,
-                relationships=named,
-            )
-        else:
-            schema = Schema.from_source(
-                duckdb_source(tmp_path),
-                primary_keys=KEYS,
-                time_columns=TIMES,
-                relationships=named,
-            )
+        schema = given_one_column(
+            route, tmp_path, unique_columns={'offers': ['offer_id']}
+        )
     said = [str(w.message) for w in caught]
-    assert any(
-        'offers' in text and 'offer_id' in text and 'product_id' in text
-        for text in said
-    ), said
-    assert list(schema.relationships) == [
-        OFFERS_TO_PRODUCTS,
-        OFFERS_TO_SELLERS,
-        LINES_TO_OFFERS,
-    ]
-    assert COMPOSITE_LINK in links_printed(schema)
-    assert_no_hidden_name(schema, said)
-    assert_follows_the_one_route(schema)
+    assert list(schema.relationships) == TO_ONE_COLUMN
+    assert COMPOSITE_LINK not in links_printed(schema)
+    assert not [text for text in said if '(offer_id, product_id)' in text]
 
 
 def test_a_link_to_one_column_of_the_key_is_refused():

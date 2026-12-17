@@ -206,15 +206,22 @@ def test_the_time_column_taken_as_the_earliest_and_one_refused_as_empty() -> (
 
 
 def test_a_key_that_names_no_column_with_and_without_what_was_given() -> None:
+    """A key that names no column is refused with or without the value
+    given, saying a key names one column or several together.
+
+    Assumptions:
+    - The sentences are rendered from the core's wording table.
+    """
     assert errors.render('key_not_names', {'table': 'orders'}) == (
-        "a primary key of 'orders' names a column or a sequence of them, and "
-        'the one given is neither'
+        "a primary key of 'orders' names one column or several columns "
+        'together, and the one given is neither'
     )
     assert (
         errors.render(
             'key_not_names_given', {'table': 'orders', 'given': '3.5'}
         )
-        == 'a primary key names a column or a sequence of them, got 3.5'
+        == 'a primary key names one column or several columns together, '
+        'got 3.5'
     )
 
 

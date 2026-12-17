@@ -856,13 +856,16 @@ CASES: dict[str, Case] = {
         'COUNT_DISTINCT',
     ),
     'declared link named apart': Case(sales_world, *SALES, routes=DESCRIBED),
-    # Listing the links of one column must not lose the link of several
-    # columns found by name, as `Schema(tables, relationships)` finds it.
+    # The caller lists the links of one column and the link of several
+    # columns as its pairs: no names find it. A count writing no path
+    # follows the one route.
     'relationships given': Case(
         lambda: part_world('int and text'),
         COUNTS,
         routes=GIVEN,
-        given=with_links,
+        given=lambda world: with_links(
+            world, Relationship('children', {'a': 'a', 'b': 'b'}, 'parents')
+        ),
     ),
 }
 
@@ -1039,39 +1042,52 @@ def test_a_parent_s_column_read_for_each_child(
         assert not wrong, f'(cid, got, want): {wrong[:10]}'
 
 
-@pytest.mark.parametrize(
-    'route',
-    [
-        pytest.param(
-            r,
-            id=f'{r[0]}-{r[1]}',
-        )
-        for r in ROUTES
-    ],
-)
-def test_a_link_to_one_part_when_the_child_holds_both(
+@on(GIVEN)
+def test_a_link_given_to_one_part_when_the_child_holds_both_is_refused(
     route: tuple[str, str], tmp_path: Path
 ) -> None:
-    """`children.a -> parents.a` names one part of `(a, b)`; `children`
-    holds `b` too, so it is read as the whole key, with a warning naming
-    `parents` and its key (design point 7). The count per group follows
-    its one route across that link, as the plain join does.
+    """`children.a -> parents.a` names one part of `(a, b)`. `children`
+    holds `b` too, yet the link is not read as the whole key: the schema
+    is refused, saying to give the link as its pairs.
 
     Assumptions:
-    - The caller names the link to one part; a catalog naming it waits.
+    - The caller names the link to one part, beside the links of one
+      column; no column of `parents` is declared unique.
+    """
+    world = part_world('int')
+    given = with_links(world, Relationship('children', 'a', 'parents', 'a'))
+    with opened(world, route, tmp_path, given) as got:
+        assert got.error is not None, got.schema
+        assert got.error.details['reason'] == 'composite_key'
+        assert 'give the relationship as pairs' in str(got.error)
+
+
+@on(DESCRIBED)
+def test_a_declared_link_to_one_part_when_the_child_holds_both_is_left_out(
+    route: tuple[str, str], tmp_path: Path
+) -> None:
+    """A catalog's `children.a -> parents.a` names one part of `(a, b)`.
+    `children` holds `b` too, yet the link is not read as the whole key:
+    it is left out, with a warning naming the link and the key, and a
+    count of the children per group is refused.
+
+    Assumptions:
+    - The catalog declares the link to one part and no link of pairs.
     - The count writes no path.
     """
     skip_where_the_catalog_enforces(route, DANGLING)
     world = part_world('int')
-    given = None
-    if route[1] == 'describe':
-        world.links[1] = Link('children', ('a',), 'parents', ('a',))
-    else:
-        given = with_links(world, Relationship('children', 'a', 'parents', 'a'))
-    with opened(world, route, tmp_path, given) as got:
-        world.links[1] = Link('children', ('a', 'b'), 'parents', ('a', 'b'))
-        assert_counts_per_group(got, world)
-        assert any('parents' in t and '(a, b)' in t for t in got.said), got.said
+    world.links[1] = Link('children', ('a',), 'parents', ('a',))
+    with opened(world, route, tmp_path) as got:
+        assert got.schema is not None, got.error
+        assert got.schema.relationships == [
+            Relationship('parents', 'gid', 'groups', 'gid')
+        ]
+        assert any(
+            'children.a refers to parents.a' in t and "'a' and 'b'" in t
+            for t in got.said
+        ), got.said
+        assert ask(got, COUNTS).error is not None
 
 
 @pytest.mark.xfail(strict=True, reason=NOT_A_KEY)
@@ -1207,28 +1223,52 @@ def test_rebuilding_uses_explicit_links_while_copying_preserves_them(
         )
 
 
-@on(ROUTES)
-def test_parts_whose_types_cannot_meet_drop_the_link_with_a_warning(
-    route: tuple[str, str], tmp_path: Path
-) -> None:
-    """`children.b` is text, `parents.b` an integer: the link is dropped,
-    with a warning naming both columns (design, Edge cases); a query
-    needing it is then refused, not answered wrongly."""
-    skip_where_the_catalog_enforces(route, DANGLING)
-    world = keyed_world(
+def parts_that_cannot_meet() -> World:
+    """`children (a, b) -> parents (a, b)`, where `children.b` is text and
+    `parents.b` an integer."""
+    return keyed_world(
         [(1, 1), (1, 2)],
         [(1, '1'), (1, '2')],
         [INT, INT],
         child_types=[INT, TEXT],
     )
-    # The caller leaves the link to be found by its names.
-    given = world.given(pairs=False) if route[1] == 'user' else None
-    with opened(world, route, tmp_path, given) as got:
+
+
+@on(DESCRIBED)
+def test_parts_whose_types_cannot_meet_drop_the_link_with_a_warning(
+    route: tuple[str, str], tmp_path: Path
+) -> None:
+    """The catalog's link whose parts cannot meet is dropped, with a
+    warning naming both columns (design, Edge cases); a query needing it
+    is then refused, not answered wrongly.
+
+    Assumptions:
+    - The query writes its path, so only the dropped link refuses it.
+    """
+    skip_where_the_catalog_enforces(route, DANGLING)
+    world = parts_that_cannot_meet()
+    with opened(world, route, tmp_path) as got:
         said = ' '.join(got.said)
         assert 'children' in said and 'parents' in said, got.said
         assert '.b' in said or '(a, b)' in said, got.said
-        answer = ask(got, COUNTS)
+        answer = ask(got, counts_along(world))
         assert answer.error is not None, answer.labels()
+
+
+@on(GIVEN)
+def test_parts_whose_types_cannot_meet_refuse_the_link_given(
+    route: tuple[str, str], tmp_path: Path
+) -> None:
+    """The caller's link whose parts cannot meet is refused as the schema
+    is built, naming both columns.
+
+    Assumptions:
+    - The caller gives the link as its column pairs (`World.given`).
+    """
+    with opened(parts_that_cannot_meet(), route, tmp_path) as got:
+        assert got.error is not None, got.schema
+        said = str(got.error)
+        assert 'children.b' in said and 'parents.b' in said, said
 
 
 @on(ROUTES)

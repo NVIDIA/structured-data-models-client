@@ -947,7 +947,11 @@ class Schema:
         return infer(self, False)
 
     def infer_links(self) -> Schema:
-        """Return a schema with unambiguous missing relationships inferred."""
+        """Return a schema with unambiguous missing relationships inferred.
+
+        A link of several columns is taken only where the catalog declares
+        it; none is found by names.
+        """
         from sdm_client._rust.refine import infer
 
         return infer(self, True)
@@ -1003,16 +1007,10 @@ class Schema:
     def link_origins(self) -> tuple[RelationshipOrigin, ...]:
         """Ordered engine provenance; historical records are explicitly unknown."""
         state = getattr(self, '_inference', None) or {}
-        origins = {}
-        for record in state.get('links', ()):
-            foreign, primary = record['link']
-            link = Relationship(
-                foreign['table'],
-                foreign['column'],
-                primary['table'],
-                primary['column'],
-            )
-            origins[link] = record['origin']
+        origins = {
+            _relationship_of(record['link']): record['origin']
+            for record in state.get('links', ())
+        }
         return tuple(
             RelationshipOrigin(link, origins.get(link, 'unknown'))
             for link in self.relationships
@@ -1229,7 +1227,8 @@ class Schema:
             timestamp_formats: Per-table column formats, such as ``%d/%m/%Y``,
                 or explicit Unix epoch units ``s``, ``ms``, ``us``, and ``ns``.
             relationships: Overrides for the inferred relationships. Pass an
-                empty sequence to assert there are none.
+                empty sequence to assert there are none. A link of several
+                columns is never inferred: give it as its column pairs.
 
         Returns:
             A schema with every dtype, semantic type, key, time column and
@@ -1304,7 +1303,8 @@ class Schema:
         catalog and semantic types from a preview of at most 1,000 rows. Keys
         and relationships come from the constraints the catalog declares, and
         where it declares none, from names, by the same rule as
-        :meth:`from_data`. When a query is materialized, Rust plans sampling of
+        :meth:`from_data`; a link of several columns comes only from the
+        catalog. When a query is materialized, Rust plans sampling of
         the tables with SQL, a hop at a time, and only the rows it samples
         leave the source.
 
@@ -1361,9 +1361,9 @@ class Schema:
                 source's own unique constraint declares none.
             timestamp_formats: Calendar patterns or Unix epoch units for time
                 columns, keyed by table name and then column name.
-            relationships: Replaces the relationships, a semantic model's
-                own included. Pass an empty sequence to assert there are
-                none.
+            relationships: Replaces the relationships, the catalog's links
+                of several columns and a semantic model's own included.
+                Pass an empty sequence to assert there are none.
             check_keys: Count each key's repeats and missing values in the
                 source. ``False`` skips the scan, and the checks with it, and
                 leaves:attr:`SourceTable.duplicate_keys` ``None``. The tables
@@ -2020,31 +2020,29 @@ def relationships_of(described: Mapping[str, Any]) -> list[Relationship]:
     r"""The relationships of a schema the core described: its links of one
     column a side, then those of several columns, each as its column pairs
     in the target key's order."""
-    made = [
-        Relationship(
-            foreign['table'],
-            foreign['column'],
-            target['table'],
-            target['column'],
-        )
-        for foreign, target in described.get('links', ())
-    ]
     inference = described.get('inference') or {}
-    for link in inference.get('composite_links', ()):
-        half = len(link) // 2
-        made.append(
-            Relationship(
-                link[0]['table'],
-                {
-                    source['column']: target['column']
-                    for source, target in zip(
-                        link[:half], link[half:], strict=True
-                    )
-                },
-                link[half]['table'],
-            )
+    return [
+        _relationship_of(refs)
+        for refs in (
+            *described.get('links', ()),
+            *inference.get('composite_links', ()),
         )
-    return made
+    ]
+
+
+def _relationship_of(refs: Sequence[Mapping[str, Any]]) -> Relationship:
+    r"""A link the core writes as references, ``2n`` of them: the source's
+    columns, then the target's, pair by pair. One pair is a link of one
+    column."""
+    half = len(refs) // 2
+    return Relationship(
+        refs[0]['table'],
+        {
+            source['column']: target['column']
+            for source, target in zip(refs[:half], refs[half:], strict=True)
+        },
+        refs[half]['table'],
+    )
 
 
 def _columns_text(columns: Iterable[str]) -> str:

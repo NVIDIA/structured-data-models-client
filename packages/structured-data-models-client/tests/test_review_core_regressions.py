@@ -17,10 +17,21 @@ from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
 from sdm_client.errors import StructuredDataError
 
 
-@pytest.mark.parametrize('source', ['frames', 'duckdb', 'sqlite', 'partial'])
-def test_explicit_empty_relationships_do_not_infer_compound_links(
+@pytest.mark.parametrize(
+    'source', ['frames', 'duckdb', 'sqlite', 'custom', 'partner', 'partial']
+)
+def test_no_compound_link_is_inferred_with_or_without_relationships(
     source, tmp_path
 ):
+    """Building a schema finds no link of two columns by names, given
+    `relationships=[]` or none: `lines` holds both columns of the key of
+    `offers`, and neither schema links them. Given `[]`, it has no
+    relationship at all.
+
+    Assumptions:
+    - Frames are built by `from_data`, the others by `from_source`; no
+      source declares a foreign key.
+    """
     import test_composite_keys as fixture
 
     data = fixture.frames()
@@ -44,7 +55,8 @@ def test_explicit_empty_relationships_do_not_infer_compound_links(
         inferred = construct(input_, **options)
     assert explicit.relationships == []
     assert fixture.COMPOSITE_LINK not in fixture.links_printed(explicit)
-    assert fixture.COMPOSITE_LINK in fixture.links_printed(inferred)
+    assert fixture.pairs_listed(inferred) == []
+    assert fixture.COMPOSITE_LINK not in fixture.links_printed(inferred)
 
 
 @pytest.mark.parametrize('source', ['duckdb', 'postgres', 'partial'])
