@@ -2918,6 +2918,40 @@ fn a_sale_with_an_empty_key_part_counts_for_nobody_and_is_reported() {
     );
 }
 
+/// Where reading a link of several columns whole would pass the memory the
+/// run may take, its rows are said uncounted, naming the limit, and the run
+/// answers with the same labels.
+///
+/// Assumptions:
+/// - 2,000 more sales of store 1 name month 77, which no budget holds, so
+///   they count for no store: the labels are those of
+///   `a_hop_of_several_columns_in_the_middle_of_a_route_labels_each_store`.
+/// - 100,000 bytes do not hold the sales' two key columns as the report
+///   reads them, and hold everything else the run reads.
+#[test]
+fn a_link_of_several_columns_past_the_memory_left_is_said_uncounted() {
+    let mut budgets = Budgets::new();
+    budgets
+        .sales
+        .extend((0..2000).map(|sale| (1000 + sale, 1, Some(77), 1.0, 5)));
+    let mut run = labels_run(budgets.graph(), BY_STORE).held_to(Some(MemoryFact {
+        available: 100_000,
+        read_from: MemoryReading::Cgroup,
+    }));
+    assert_eq!(labels_of(&mut run), [(1, 12.0), (2, 5.0)]);
+    let reports = Reports(run.take_warnings());
+    assert!(reports.unlinked().is_empty());
+    assert_eq!(
+        reports.uncounted(),
+        [(
+            "sales.(store_key, month)".into(),
+            "budget.(store_key, month)".into(),
+            "max_bytes".into(),
+            100_000
+        )]
+    );
+}
+
 /// A date read through a link of several columns dates each counted row by
 /// the one row it names.
 ///

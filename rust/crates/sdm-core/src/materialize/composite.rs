@@ -12,6 +12,8 @@ fn invalid_tuple(message: &str) -> CoreError {
 /// Report incomplete and unmatched child tuples using the same exact encoding
 /// as graph joins. These rows remain unlinked; no component is matched alone.
 /// Parent sets are local to this request and reused by all links to that key.
+/// A link whose columns would pass a read limit is said uncounted, and the
+/// run goes on.
 pub(super) async fn warn_unlinked(
     asker: &Asker,
     schema: &SourceDescription,
@@ -35,26 +37,6 @@ pub(super) async fn warn_unlinked(
         if !checked.insert((columns(source), target_key.clone())) {
             continue;
         }
-        if !parents.contains_key(&target_key) {
-            let values =
-                super::relationships::keys(asker, schema, frames, target, held_bytes).await?;
-            let targets: BTreeSet<String> = values.iter().flatten().map(str::to_owned).collect();
-            held_bytes = held_bytes.saturating_add(targets.iter().fold(0_u64, |total, key| {
-                total.saturating_add(key.len() as u64 + 64)
-            }));
-            parents.insert(target_key.clone(), targets);
-        }
-        let targets = &parents[&target_key];
-        let values = super::relationships::keys(asker, schema, frames, source, held_bytes).await?;
-        let missing = values.null_count();
-        let unmatched = values
-            .iter()
-            .flatten()
-            .filter(|value| !targets.contains(*value))
-            .count();
-        if missing + unmatched == 0 {
-            continue;
-        }
         let name = |parts: &[ColumnRef]| {
             format!(
                 "{}.({})",
@@ -66,6 +48,41 @@ pub(super) async fn warn_unlinked(
                     .join(", ")
             )
         };
+        let counted = async {
+            if !parents.contains_key(&target_key) {
+                let values =
+                    super::relationships::keys(asker, schema, frames, target, held_bytes).await?;
+                let targets: BTreeSet<String> =
+                    values.iter().flatten().map(str::to_owned).collect();
+                held_bytes = held_bytes.saturating_add(targets.iter().fold(0_u64, |total, key| {
+                    total.saturating_add(key.len() as u64 + 64)
+                }));
+                parents.insert(target_key.clone(), targets);
+            }
+            let targets = &parents[&target_key];
+            let values =
+                super::relationships::keys(asker, schema, frames, source, held_bytes).await?;
+            let unmatched = values
+                .iter()
+                .flatten()
+                .filter(|value| !targets.contains(*value))
+                .count();
+            Ok::<_, CoreError>((values.null_count(), unmatched))
+        }
+        .await;
+        let (missing, unmatched) = match counted {
+            Ok(counts) => counts,
+            Err(error) => {
+                asker.warn(
+                    super::relationships::uncounted(&error, &name(source), &name(target))
+                        .ok_or(error)?,
+                );
+                continue;
+            }
+        };
+        if missing + unmatched == 0 {
+            continue;
+        }
         asker.warn(
             CoreWarning::new(
                 Sentence::RelationshipUnlinkedAllowed,

@@ -225,19 +225,8 @@ impl Report<'_> {
             match self.whole(link).await {
                 Ok(counts) => counts,
                 Err(error) => {
-                    let Some((limit, most)) = past_limit(&error) else {
-                        return Err(error);
-                    };
-                    self.asker.warn(
-                        CoreWarning::new(
-                            Sentence::RelationshipUnlinkedUncounted,
-                            "a link's unlinked rows were not counted within a read limit",
-                        )
-                        .with_field("source", Detail::text(&link.source))
-                        .with_field("target", Detail::text(&link.target))
-                        .with_field("limit", limit)
-                        .with_field("most", most),
-                    );
+                    let warning = uncounted(&error, &link.source, &link.target).ok_or(error)?;
+                    self.asker.warn(warning);
                     return Ok(());
                 }
             }
@@ -297,15 +286,23 @@ impl Report<'_> {
     }
 }
 
-/// The limit a column read whole would pass ([`limit`]), and its most.
-fn past_limit(error: &CoreError) -> Option<(Detail, Detail)> {
+/// The warning that the rows of `source` linking to no row of `target`
+/// were not counted, where `error` is a column read whole past its limit
+/// ([`limit`]); none for any other error.
+pub(super) fn uncounted(error: &CoreError, source: &str, target: &str) -> Option<CoreWarning> {
     if error.fields.get("rule") != Some(&Detail::text("relationship_validation_limit")) {
         return None;
     }
-    Some((
-        error.fields.get("limit")?.clone(),
-        error.fields.get("most")?.clone(),
-    ))
+    Some(
+        CoreWarning::new(
+            Sentence::RelationshipUnlinkedUncounted,
+            "a link's unlinked rows were not counted within a read limit",
+        )
+        .with_field("source", Detail::text(source))
+        .with_field("target", Detail::text(target))
+        .with_field("limit", error.fields.get("limit")?.clone())
+        .with_field("most", error.fields.get("most")?.clone()),
+    )
 }
 
 /// How many of `child`'s rows leave their link `fkey` empty, and how many
