@@ -93,7 +93,7 @@ mod tests {
 
     fn path(start: &str, goal: &str, steps: &[(GraphLink, bool)]) -> JoinPath {
         let (links, up): (Vec<GraphLink>, Vec<bool>) = steps.iter().cloned().unzip();
-        JoinPath::new(start, goal, links, up, &|t| t.starts_with("__values"))
+        JoinPath::new(start, goal, links, up)
     }
 
     fn hop(column: &str, table: &str, key: &str, many: bool) -> Hop {

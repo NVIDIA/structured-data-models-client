@@ -232,10 +232,12 @@ impl ModelValidator<'_> {
         if super::values::is_value_column(self.schema, column) {
             return (false, false);
         }
+        // A unique column a link points at is its table's key for that link.
         let is_pkey = self
             .schema
             .table(&column.table_name)
-            .is_some_and(|t| t.pkey.as_deref() == Some(column.col_name.as_str()));
+            .is_some_and(|t| t.pkey.as_deref() == Some(column.col_name.as_str()))
+            || self.schema.links.iter().any(|l| l.to == *column);
         let is_fkey = self.schema.all_keys().contains(&column) && !is_pkey;
         (is_pkey, is_fkey)
     }

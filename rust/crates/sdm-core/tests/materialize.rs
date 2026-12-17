@@ -115,6 +115,7 @@ fn shop() -> SourceDescription {
                 primary_key: vec!["order_id".into()],
                 time_column: Some("ts".into()),
                 later_time_columns: Vec::new(),
+                unique_columns: Vec::new(),
                 end_time_column: None,
                 time_column_inferred: None,
                 duplicate_keys: None,
@@ -136,6 +137,7 @@ fn shop() -> SourceDescription {
                 primary_key: vec!["user_id".into()],
                 time_column: None,
                 later_time_columns: Vec::new(),
+                unique_columns: Vec::new(),
                 end_time_column: None,
                 time_column_inferred: None,
                 duplicate_keys: None,
@@ -741,6 +743,7 @@ fn what_the_core_does_not_materialize_yet_is_refused_by_name() {
         primary_key: vec!["code".into()],
         time_column: None,
         later_time_columns: Vec::new(),
+        unique_columns: Vec::new(),
         end_time_column: None,
         time_column_inferred: None,
         duplicate_keys: None,
@@ -765,18 +768,18 @@ fn what_the_core_does_not_materialize_yet_is_refused_by_name() {
     let mut run = materialize(host(), &composite, QUERY, None).unwrap();
     let next = run.next();
     assert!(matches!(next, Ok(Step::Fetch { .. })), "{next:?}");
-    // The entity's table keyed by several columns: its column names a table
-    // of values, and a link to a column that is no key is no hop, so no
-    // foreign key joins the aggregated table to the entity.
+    // The entity's table keyed by several columns: the link to one of them
+    // is neither to the key nor to a column declared unique, so the schema
+    // is refused as it is read.
     for key in [["user_id", "age"], ["user_id", "country"]] {
         let mut composite = shop();
         composite.tables[1].primary_key = key.iter().map(|k| (*k).to_owned()).collect();
         let mut run = materialize(host(), &composite, QUERY, None).unwrap();
         let err = run.next().unwrap_err();
-        assert_eq!(err.sentence, Sentence::Unresolved, "{key:?}: {err:?}");
+        assert_eq!(err.sentence, Sentence::LinkCompositeKey, "{key:?}: {err:?}");
         assert_eq!(
             err.fields["reason"],
-            Detail::text("PQL_JOIN_MISSING_FOREIGN_KEY"),
+            Detail::text("composite_key"),
             "{key:?}"
         );
     }
@@ -816,6 +819,7 @@ fn a_link_target_without_candidates_is_refused_before_anything_is_read() {
         primary_key: vec!["item_id".into()],
         time_column: None,
         later_time_columns: Vec::new(),
+        unique_columns: Vec::new(),
         end_time_column: None,
         time_column_inferred: None,
         duplicate_keys: None,

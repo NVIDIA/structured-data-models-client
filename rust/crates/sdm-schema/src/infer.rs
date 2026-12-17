@@ -266,6 +266,8 @@ pub struct InferredTable {
     pub time_column: Option<String>,
     /// The table's other time columns the caller names, in order.
     pub later_time_columns: Vec<String>,
+    /// The columns the caller declares unique, in order.
+    pub unique_columns: Vec<String>,
     /// The column sets the catalog declares a primary or unique key over
     /// that the source enforces, refusing to repeat them
     /// ([`CatalogKey::enforced`]).
@@ -987,6 +989,7 @@ fn preview_with(
             time: TimeChoice::default(),
             time_column: None,
             later_time_columns: Vec::new(),
+            unique_columns: Vec::new(),
             unique,
             declared: keyed.declared.clone(),
         },

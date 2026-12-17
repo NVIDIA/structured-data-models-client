@@ -235,6 +235,7 @@ mod tests {
                     primary_key: vec!["id".into()],
                     time_column: (*name == "items").then(|| "at".into()),
                     later_time_columns: Vec::new(),
+                    unique_columns: Vec::new(),
                     end_time_column: None,
                     time_column_inferred: None,
                     duplicate_keys: None,
@@ -377,9 +378,7 @@ mod tests {
             frames.then(|| frame_graph(outer.clone(), inner.project(&[0, 1, 2, 3]).unwrap()));
         let mut run = Run::with_data(access, move |asker| async move {
             let link = GraphLink::one("items", "order_id", "orders", "id");
-            let path = JoinPath::new("items", "orders", vec![link.clone()], vec![true], &|_| {
-                false
-            });
+            let path = JoinPath::new("items", "orders", vec![link.clone()], vec![true]);
             let graph = graph_frames.as_ref().map_or_else(
                 || Graph {
                     tables: ["orders", "items"]
@@ -391,6 +390,7 @@ mod tests {
                             primary_key: Some("id".into()),
                             time_column: (name == "items").then(|| "at".into()),
                             later_time_columns: Vec::new(),
+                            unique_columns: Vec::new(),
                             end_time_column: None,
                         })
                         .collect(),

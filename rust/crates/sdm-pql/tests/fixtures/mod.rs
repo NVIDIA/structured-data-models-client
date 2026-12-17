@@ -23,6 +23,7 @@ pub fn table(key: &str, time: Option<&str>, cols: &[(&str, &str, &str)]) -> Tabl
             })
             .collect(),
         pkey: Some(key.into()),
+        unique_cols: Vec::new(),
         time_col: time.map(str::to_owned),
         later_time_cols: Vec::new(),
         end_time_col: None,

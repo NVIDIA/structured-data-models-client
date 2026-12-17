@@ -377,6 +377,7 @@ fn source_spec() -> SourceSpec {
         tables: Vec::new(),
         primary_keys: BTreeMap::new(),
         time_columns: BTreeMap::new(),
+        unique_columns: BTreeMap::new(),
         relationships: None,
     }
 }
@@ -1061,6 +1062,7 @@ fn held(description: &SourceDescription) -> sdm_contract::ops::HeldSchema {
                 primary_key: table.primary_key.clone(),
                 time_column: table.time_column.clone(),
                 later_time_columns: table.later_time_columns.clone(),
+                unique_columns: table.unique_columns.clone(),
                 end_time_column: table.end_time_column.clone(),
                 duplicate_keys: None,
             })

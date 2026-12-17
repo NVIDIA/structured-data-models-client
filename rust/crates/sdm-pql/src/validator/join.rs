@@ -139,8 +139,8 @@ impl<'a> JoinValidator<'a> {
         }
     }
 
-    /// The hops from `home` to `table`'s key that reach one row, sorted by
-    /// foreign key: `home`'s keys to it, and a one-to-one key pointing back.
+    /// The hops from `home` to `table` that reach one row, sorted by foreign key:
+    /// links to `table`'s key or unique columns, and a one-to-one key pointing back.
     fn direct(&self, home: &str, table: &str) -> Vec<JoinHop> {
         let key = self.key_of(table);
         let mut links: Vec<&Link> = self
@@ -148,7 +148,7 @@ impl<'a> JoinValidator<'a> {
             .links
             .iter()
             .filter(|l| {
-                (l.from.table_name == home && l.to == key)
+                (l.from.table_name == home && l.to.table_name == table)
                     || (l.from == key && l.to.table_name == home)
             })
             .collect();
@@ -491,11 +491,23 @@ impl<'a> JoinValidator<'a> {
         if path.is_empty() {
             hops.push(self.one_key(node, &key, table)?);
         } else {
-            let key = PathItem {
-                column: key,
-                location: None,
+            // A first item hop 1 leaves by is its start; any other first item ends it.
+            let (start, rest) = match path.split_first() {
+                Some((first, rest)) if self.leaves_by(&key, &first.column) => {
+                    if rest.is_empty() {
+                        return Err(incomplete(first));
+                    }
+                    (first.clone(), rest)
+                }
+                _ => (
+                    PathItem {
+                        column: key,
+                        location: None,
+                    },
+                    &path[..],
+                ),
             };
-            let written = self.written(aggregated_column(node).as_ref(), &key, &path, table)?;
+            let written = self.written(aggregated_column(node).as_ref(), &start, rest, table)?;
             hops.extend(written.into_iter().map(|(hop, _)| hop));
         }
         Ok(hops)
@@ -603,18 +615,18 @@ impl<'a> JoinValidator<'a> {
         ColumnKey::new(table, &key.unwrap_or_default())
     }
 
-    /// The foreign keys of `table` that point at `key`.
-    fn keys_to(&self, key: &ColumnKey, table: &str) -> Vec<&ColumnKey> {
+    /// The links of `table` to `key`'s table: to its key, or to a column of
+    /// it declared unique.
+    fn keys_to(&self, key: &ColumnKey, table: &str) -> Vec<&Link> {
         self.schema
             .links
             .iter()
-            .filter(|l| l.to == *key && l.from.table_name == table)
-            .map(|l| &l.from)
+            .filter(|l| l.to.table_name == key.table_name && l.from.table_name == table)
             .collect()
     }
 
-    /// The hop from `key` to the one foreign key of `table` that points at
-    /// it; refused where there are several, or none.
+    /// The hop from the column the one link of `table` to `key`'s table
+    /// points at; refused where there are several links, or none.
     fn one_key(
         &self,
         node: &NodeRef,
@@ -623,44 +635,45 @@ impl<'a> JoinValidator<'a> {
     ) -> Result<JoinHop, ValidationResponse> {
         match self.keys_to(key, table).as_slice() {
             [one] => Ok(JoinHop {
-                start: hop_key(key),
-                end: hop_key(one),
+                start: hop_key(&one.to),
+                end: hop_key(&one.from),
             }),
             [] => Err(self.no_key(node, key, table)),
             several => Err(self.several_keys(node, key, table, several)),
         }
     }
 
-    /// The refusal of `node`, whose `table` has several foreign keys to
-    /// `key`: each one the query can write is listed as a path, sorted by key.
+    /// The refusal of `node`, whose `table` has several links to `key`'s
+    /// table: each one the query can write is listed as a path, sorted by key.
     fn several_keys(
         &self,
         node: &NodeRef,
         key: &ColumnKey,
         table: &str,
-        keys: &[&ColumnKey],
+        links: &[&Link],
     ) -> ValidationResponse {
         let aggregated = aggregated_text(node);
         // The order the schema declares its links in must not show.
-        let mut sorted = keys.to_vec();
-        sorted.sort_by_cached_key(|from| from.to_string());
+        let mut sorted = links.to_vec();
+        sorted.sort_by_cached_key(|link| link.from.to_string());
         let written: Vec<String> = sorted
             .iter()
-            .filter_map(|from| {
+            .filter_map(|link| {
                 let hop = JoinHop {
-                    start: hop_key(key),
-                    end: hop_key(from),
+                    start: hop_key(&link.to),
+                    end: hop_key(&link.from),
                 };
                 let items = self.path_items(&[hop], key)?;
                 Some(format!("'{}'", path_text(&items, &aggregated)))
             })
             .collect();
         let mut message = format!(
-            "{}: Encountered an error when processing '{}'. Table {table} has {} foreign keys \
-             to {key}, so the query must write the one it follows.",
+            "{}: Encountered an error when processing '{}'. Table {table} has {} links to table \
+             {}, so the query must write the one it follows.",
             loc_start(node),
             ast::to_string(node),
-            keys.len()
+            links.len(),
+            key.table_name
         );
         if !written.is_empty() {
             message.push_str(&format!(
@@ -676,7 +689,7 @@ impl<'a> JoinValidator<'a> {
         ))
     }
 
-    /// The refusal of `node`, whose `table` has no foreign key to `key`,
+    /// The refusal of `node`, whose `table` has no link to `key`'s table,
     /// listing the caller's routes from `key` that the query can write.
     fn no_key(&self, node: &NodeRef, key: &ColumnKey, table: &str) -> ValidationResponse {
         let aggregated = aggregated_text(node);
@@ -703,15 +716,15 @@ impl<'a> JoinValidator<'a> {
         missing(node, &explanation)
     }
 
-    /// `hops` as written: each hop's end, its start only where not the column
-    /// just reached; none where it leaves by another column than `key`, or a side can't be written.
+    /// `hops` as written, each start only where not the column just reached; none
+    /// where hop 1 leaves by a column `leaves_by` refuses, or a side can't be written.
     fn path_items(&self, hops: &[JoinHop], key: &ColumnKey) -> Option<Vec<ColumnKey>> {
         let mut items = Vec::new();
         let mut at = key.clone();
         for (index, hop) in hops.iter().enumerate() {
             let (start, end) = (self.one_column(&hop.start)?, self.one_column(&hop.end)?);
             if start != at {
-                if index == 0 {
+                if index == 0 && !self.leaves_by(key, &start) {
                     return None;
                 }
                 items.push(start);
@@ -801,6 +814,14 @@ impl<'a> JoinValidator<'a> {
             .links
             .iter()
             .any(|l| (l.from == *a && l.to == *b) || (l.from == *b && l.to == *a))
+    }
+
+    /// Whether a route from `key` leaves its table by `column`: a column of
+    /// it a link points at, that no link joins to `key`.
+    fn leaves_by(&self, key: &ColumnKey, column: &ColumnKey) -> bool {
+        column.table_name == key.table_name
+            && !self.is_link(key, column)
+            && self.schema.links.iter().any(|l| l.to == *column)
     }
 
     /// `_infer_joins`: makes `node` reachable from `source_table`, the

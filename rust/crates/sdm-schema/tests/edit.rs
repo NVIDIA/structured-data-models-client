@@ -96,6 +96,7 @@ fn shop() -> SourceDescription {
                 primary_key: vec!["user_id".into()],
                 time_column: Some("signup".into()),
                 later_time_columns: Vec::new(),
+                unique_columns: Vec::new(),
                 end_time_column: None,
                 time_column_inferred: None,
                 duplicate_keys: Some(Scalar::UInt64(0)),
@@ -108,6 +109,7 @@ fn shop() -> SourceDescription {
                 primary_key: vec!["order_id".into()],
                 time_column: Some("ts".into()),
                 later_time_columns: Vec::new(),
+                unique_columns: Vec::new(),
                 end_time_column: None,
                 time_column_inferred: None,
                 duplicate_keys: Some(Scalar::UInt64(0)),
@@ -180,12 +182,16 @@ fn links(given: &[(&str, &str, &str, &str)]) -> SchemaEdit {
 
 #[test]
 fn a_key_set_marks_its_column_and_gives_the_old_key_back() {
-    // `schema['users'].primary_key = 'age'`: age is an identifier, what it
-    // meant kept; user_id, no longer the key, means what it meant (the
-    // schema joins on a link's foreign key, not the key it names); the
-    // table's repeats are uncounted (`_adopt_key` on a table in its
-    // source).
-    let done = made(shop(), &key("users", Some(&["age"]))).unwrap();
+    // A link names user_id: moving the key would leave it pointing at a
+    // column neither the key nor declared unique, so it is refused.
+    let error = made(shop(), &key("users", Some(&["age"]))).unwrap_err();
+    assert_eq!(error.sentence, Sentence::LinkNotTheKey);
+    // `schema['users'].primary_key = 'age'` once no link names user_id: age
+    // is an identifier, what it meant kept; user_id, no longer the key,
+    // means what it meant; the table's repeats are uncounted (`_adopt_key`
+    // on a table in its source).
+    let unlinked = made(shop(), &links(&[])).unwrap().description;
+    let done = made(unlinked, &key("users", Some(&["age"]))).unwrap();
     let users = table(&done.description, "users");
     assert_eq!(users.primary_key, ["age"]);
     assert_eq!(users.duplicate_keys, None);
@@ -199,16 +205,6 @@ fn a_key_set_marks_its_column_and_gives_the_old_key_back() {
     );
     assert_eq!(done.declared, None);
     assert!(done.warnings.is_empty());
-    // The foreign key orders names stays one until the link goes.
-    assert_eq!(
-        meaning(&done.description, "orders", "user_id"),
-        (Stype::Id, Some(Stype::Numerical))
-    );
-    let unlinked = made(done.description, &links(&[])).unwrap();
-    assert_eq!(
-        meaning(&unlinked.description, "orders", "user_id"),
-        (Stype::Numerical, None)
-    );
 }
 
 #[test]
@@ -255,8 +251,9 @@ fn a_key_the_reference_refuses_is_refused_at_the_assignment() {
         refused(result, "primary_key");
     }
     // A date or timestamp column, even the time column, is a key
-    // (`date-keys.md`).
-    assert!(made(shop(), &key("users", Some(&["signup"]))).is_ok());
+    // (`date-keys.md`), once no link names the old one.
+    let unlinked = made(shop(), &links(&[])).unwrap().description;
+    assert!(made(unlinked.clone(), &key("users", Some(&["signup"]))).is_ok());
     assert!(made(shop(), &key("orders", Some(&["ts"]))).is_ok());
     // A value no contract type holds (a set, a number) is refused as the
     // reference refuses it.
@@ -272,7 +269,7 @@ fn a_key_the_reference_refuses_is_refused_at_the_assignment() {
     );
     // A column that is the time column may be the key too (step 8): text
     // named both stays the time.
-    let mut text_time = shop();
+    let mut text_time = unlinked;
     text_time.tables[0].time_column = Some("country".into());
     let done = made(text_time, &key("users", Some(&["country"]))).unwrap();
     let users = table(&done.description, "users");
@@ -282,7 +279,8 @@ fn a_key_the_reference_refuses_is_refused_at_the_assignment() {
 
 #[test]
 fn a_composite_key_is_taken_as_the_reference_takes_it() {
-    let done = made(shop(), &key("users", Some(&["user_id", "age"]))).unwrap();
+    let unlinked = made(shop(), &links(&[])).unwrap().description;
+    let done = made(unlinked, &key("users", Some(&["user_id", "age"]))).unwrap();
     assert_eq!(
         table(&done.description, "users").primary_key,
         ["user_id", "age"]
@@ -489,10 +487,9 @@ fn the_relationships_are_checked_settled_and_warned_of() {
     .unwrap();
     let codes: Vec<&str> = done.warnings.iter().map(|w| w.code.as_str()).collect();
     assert_eq!(codes, ["TABLES_NAME_EACH_OTHER"]);
-    // A link to a column that is not the key goes through a table of its
-    // values (`per-value-entities.md`, issue 5).
-    assert!(made(shop(), &links(&[("orders", "user_id", "users", "age")])).is_ok());
+    // A link to a column neither the key nor declared unique is refused.
     for refused_links in [
+        links(&[("orders", "user_id", "users", "age")]),
         links(&[("orders", "nope", "users", "user_id")]),
         links(&[("orders", "user_id", "nope", "user_id")]),
         links(&[("orders", "ts", "users", "user_id")]),
@@ -745,53 +742,6 @@ fn link_removal_reconsiders_only_engine_chosen_time() {
     assert_eq!(table(&removed, "users").time_column, None);
 }
 
-#[test]
-fn unique_relationship_constraints_follow_only_the_declared_link() {
-    let original = shop();
-    let link = original.links[0].clone();
-    let strict = made(
-        original.clone(),
-        &SchemaEdit::AddUniqueLink {
-            link: link.clone(),
-            allow_unlinked: Given::Value(false),
-        },
-    )
-    .unwrap()
-    .description;
-    assert_eq!(strict.links, original.links);
-    let replaced = made(
-        strict.clone(),
-        &SchemaEdit::AddUniqueLink {
-            link: link.clone(),
-            allow_unlinked: Given::Value(true),
-        },
-    )
-    .unwrap()
-    .description;
-    assert_eq!(replaced.inference.as_ref().unwrap().unique_links.len(), 1);
-    assert!(replaced.inference.as_ref().unwrap().unique_links[0].allow_unlinked);
-    for edit in [
-        SchemaEdit::RemoveLink { link: link.clone() },
-        SchemaEdit::RemoveTable {
-            table: "users".into(),
-        },
-        SchemaEdit::Relationships { links: Vec::new() },
-    ] {
-        let removed = made(replaced.clone(), &edit).unwrap().description;
-        assert!(removed.inference.unwrap().unique_links.is_empty());
-    }
-    assert!(
-        made(
-            strict,
-            &SchemaEdit::AddUniqueLink {
-                link,
-                allow_unlinked: Given::Unreadable,
-            }
-        )
-        .is_err()
-    );
-}
-
 /// An edit that leaves out a later time column, or gives it a meaning
 /// other than a timestamp, is refused, as leaving out the time column is.
 ///
@@ -815,4 +765,69 @@ fn a_later_time_column_left_out_or_retyped_is_refused() {
     assert_eq!(refused.sentence, Sentence::LeftOutTimeColumn);
     let refused = made(timed, &stype("users", "seen", "text")).unwrap_err();
     assert_eq!(refused.sentence, Sentence::SchemaRefinement);
+}
+
+/// `schema['users'].unique_columns = [...]` with `columns` given.
+fn unique(columns: Given<Option<Vec<String>>>) -> SchemaEdit {
+    SchemaEdit::UniqueColumns {
+        table: "users".into(),
+        columns,
+    }
+}
+
+/// An edit sets a table's unique columns, after which a relationship may
+/// point at one; clearing a column a relationship points at is refused,
+/// and clearing one no relationship points at leaves the table none.
+///
+/// Assumptions:
+/// - Users hold `age`, which is not their key; orders link to users.
+#[test]
+fn unique_columns_are_set_and_cleared_by_an_edit() {
+    let age = Given::Value(Some(vec!["age".to_owned()]));
+    let declared = made(shop(), &unique(age)).unwrap().description;
+    assert_eq!(table(&declared, "users").unique_columns, ["age"]);
+    let to_age = links(&[("orders", "user_id", "users", "age")]);
+    let linked = made(declared.clone(), &to_age).unwrap().description;
+    let error = made(linked, &unique(Given::Value(None))).unwrap_err();
+    assert_eq!(error.sentence, Sentence::LinkNotTheKey);
+    let cleared = made(declared, &unique(Given::Value(None)))
+        .unwrap()
+        .description;
+    assert!(table(&cleared, "users").unique_columns.is_empty());
+}
+
+/// Unique columns given as no list of names, or naming no column of the
+/// table, are refused at the edit.
+///
+/// Assumptions:
+/// - Users hold no `nope`.
+#[test]
+fn unique_columns_that_name_no_column_are_refused_at_the_edit() {
+    for (columns, sentence) in [
+        (Given::Unreadable, Sentence::ColumnNotAName),
+        (
+            Given::Value(Some(vec!["nope".to_owned()])),
+            Sentence::NoColumn,
+        ),
+    ] {
+        let error = made(shop(), &unique(columns)).unwrap_err();
+        assert_eq!(error.sentence, sentence);
+        refused(Err(error), "unique_columns");
+    }
+}
+
+/// A key moved off a column a relationship points at is refused, naming
+/// the relationship; that column declared unique first, the move is taken.
+///
+/// Assumptions:
+/// - Orders link to `users.user_id`, the users' key.
+#[test]
+fn a_key_moved_off_a_linked_column_needs_it_unique() {
+    let error = made(shop(), &key("users", Some(&["age"]))).unwrap_err();
+    assert_eq!(error.sentence, Sentence::LinkNotTheKey);
+    assert_eq!(error.fields["target_column"], Detail::text("user_id"));
+    let user_id = Given::Value(Some(vec!["user_id".to_owned()]));
+    let declared = made(shop(), &unique(user_id)).unwrap().description;
+    let moved = made(declared, &key("users", Some(&["age"]))).unwrap();
+    assert_eq!(table(&moved.description, "users").primary_key, ["age"]);
 }

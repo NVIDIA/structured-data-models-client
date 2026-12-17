@@ -30,6 +30,7 @@ fn snapshot() -> (GraphLink, Snapshot) {
                 primary_key: Some("id".into()),
                 time_column: None,
                 later_time_columns: Vec::new(),
+                unique_columns: Vec::new(),
 
                 end_time_column: None,
             },
@@ -40,6 +41,7 @@ fn snapshot() -> (GraphLink, Snapshot) {
                 primary_key: Some("id".into()),
                 time_column: Some("time".into()),
                 later_time_columns: Vec::new(),
+                unique_columns: Vec::new(),
 
                 end_time_column: None,
             },
@@ -202,6 +204,7 @@ fn a_temporal_self_edge_keeps_initial_seeds_then_new_nodes_per_example() {
             primary_key: Some("id".into()),
             time_column: Some("time".into()),
             later_time_columns: Vec::new(),
+            unique_columns: Vec::new(),
 
             end_time_column: None,
         }],
@@ -350,6 +353,7 @@ fn no_primary_key_tables_count_only_time_drops_and_clean_tables_do_not_warn() {
             primary_key: None,
             time_column: Some("time".into()),
             later_time_columns: Vec::new(),
+            unique_columns: Vec::new(),
 
             end_time_column: None,
         }],

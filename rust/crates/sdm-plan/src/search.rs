@@ -141,7 +141,7 @@ impl View {
     pub fn all_routes(&self, start: &str, goal: &str) -> Vec<JoinPath> {
         let most = MOST_LINKS + usize::from(self.values.contains(goal));
         let links = self.links(start, goal);
-        walks(&links, start, goal, most, &self.values)
+        walks(&links, start, goal, most)
             .into_iter()
             .map(|route| self.path(start, goal, &route))
             .filter(|path| kind(path).is_some())
@@ -150,7 +150,7 @@ impl View {
 
     /// The path of `links`, walked from `start` to `goal`.
     fn path(&self, start: &str, goal: &str, links: &[Link]) -> JoinPath {
-        path(start, goal, links, &self.values).with_keyed(&|link| {
+        path(start, goal, links).with_keyed(&|link| {
             link.child_columns.len() == 1
                 && self.pkey(&link.child) == Some(link.child_columns[0].as_str())
         })
@@ -163,7 +163,6 @@ impl View {
             &path.start,
             path.steps.iter().rev().map(|s| s.link.clone()).collect(),
             path.steps.iter().rev().map(|s| !s.up).collect(),
-            &|table| self.values.contains(table),
         )
         .with_keyed(&|link| {
             link.child_columns.len() == 1
@@ -172,16 +171,13 @@ impl View {
     }
 }
 
-/// The path of `links` walked from `start` to `goal`, the tables of values
-/// among the tables it reaches named by `values`.
-fn path(start: &str, goal: &str, links: &[Link], values: &BTreeSet<String>) -> JoinPath {
+/// The path of `links` walked from `start` to `goal`.
+fn path(start: &str, goal: &str, links: &[Link]) -> JoinPath {
     let graph_links = links
         .iter()
         .map(|l| GraphLink::one(&l.from.table, &l.from.column, &l.to.table, &l.to.column))
         .collect();
-    JoinPath::new(start, goal, graph_links, directions(start, links), &|t| {
-        values.contains(t)
-    })
+    JoinPath::new(start, goal, graph_links, directions(start, links))
 }
 
 /// Whether each of `links` is walked up, walked from `start`: a link
@@ -206,17 +202,10 @@ fn directions(start: &str, links: &[Link]) -> Vec<bool> {
 /// order walked, each walked up or down, no table twice, at most `most`
 /// steps long, of a shape a [`crate::order::RouteKind`] holds. A link
 /// from `start` to itself is a route of its own where `start` is `goal`.
-fn walks(
-    links: &[Link],
-    start: &str,
-    goal: &str,
-    most: usize,
-    values: &BTreeSet<String>,
-) -> Vec<Vec<Link>> {
+fn walks(links: &[Link], start: &str, goal: &str, most: usize) -> Vec<Vec<Link>> {
     /// A search under way: what it searches, and what it holds so far.
     struct Search<'a> {
         links: &'a [Link],
-        values: &'a BTreeSet<String>,
         start: &'a str,
         goal: &'a str,
         most: usize,
@@ -227,7 +216,7 @@ fn walks(
     impl Search<'_> {
         /// The path taken so far, to `at`.
         fn taken(&self, at: &str) -> JoinPath {
-            path(self.start, at, &self.route, self.values)
+            path(self.start, at, &self.route)
         }
 
         fn walk(&mut self, at: &str) {
@@ -267,7 +256,6 @@ fn walks(
     }
     let mut search = Search {
         links,
-        values,
         start,
         goal,
         most,

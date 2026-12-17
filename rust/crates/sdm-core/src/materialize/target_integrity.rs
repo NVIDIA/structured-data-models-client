@@ -182,9 +182,8 @@ pub(super) async fn validate(
     let mut windows = Vec::new();
     target.windowed(&mut windows);
     for window in windows {
-        // A single logical relationship can be represented by two links
-        // through a generated table of values. Keep its existing permissive
-        // semantics, including explicitly allowed unlinked alternate keys.
+        // A table of values, a per-value entity's, is no table of the
+        // source: only the real ones count.
         let real_tables = window
             .path
             .steps
@@ -415,8 +414,7 @@ async fn complete(
             .ok_or_else(|| internal("target path table absent"))?;
         let incoming = &joins[at - 1].1;
         let outgoing = real.get(hop + 2).map(|_| &joins[at].0);
-        // Alternate unique keys represented through value tables have their
-        // uniqueness checked by relationships::validate before this walk.
+        // A step walked up reaches its parent by a key, which must be unique.
         let unique = path.steps[at - 1].up;
         let mut columns = vec![incoming.clone()];
         columns.extend(outgoing.cloned());
@@ -511,12 +509,8 @@ fn allows_unlinked(
         |link: &[ColumnRef]| matches_link(link, from_table, from_column, to_table, to_column);
     description.inference.as_ref().is_some_and(|state| {
         state
-            .unique_links
+            .composite_links
             .iter()
-            .any(|link| link.allow_unlinked && matches(&link.link))
-            || state
-                .composite_links
-                .iter()
-                .any(|link| sdm_schema::fold::is_composite(link) && matches(link))
+            .any(|link| sdm_schema::fold::is_composite(link) && matches(link))
     })
 }

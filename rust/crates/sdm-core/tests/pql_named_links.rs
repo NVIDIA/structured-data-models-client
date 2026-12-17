@@ -56,6 +56,7 @@ fn table(name: &str, key: &str, time: Option<&str>, columns: Vec<GraphColumn>) -
         key: vec![key.into()],
         time_column: time.map(Into::into),
         later_time_columns: Vec::new(),
+        unique_columns: Vec::new(),
         end_time_column: None,
         columns: all,
     }

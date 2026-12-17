@@ -114,6 +114,7 @@ fn attachments_of(operation: &Operation) -> Attachments {
                 }],
                 primary_keys: BTreeMap::new(),
                 time_columns: BTreeMap::new(),
+                unique_columns: BTreeMap::new(),
                 relationships: None,
             }),
         )]),
@@ -708,6 +709,7 @@ fn describe_named(tables: &[(&str, &str)]) -> Result<sdm_core::Run, CoreError> {
             .collect(),
         primary_keys: BTreeMap::new(),
         time_columns: BTreeMap::new(),
+        unique_columns: BTreeMap::new(),
         relationships: None,
     };
     start(

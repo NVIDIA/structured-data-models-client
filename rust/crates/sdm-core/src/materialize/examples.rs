@@ -209,7 +209,6 @@ async fn run(
     };
     super::date_keys::validate(&asker, &description, frames.as_ref()).await?;
     super::composite::warn_unlinked(&asker, &description, frames.as_ref()).await?;
-    super::relationships::validate(&asker, &description, frames.as_ref()).await?;
 
     // Each table whose time the run derives given its hidden time column,
     // held once times are read (below); a frame graph's has it already.

@@ -95,23 +95,8 @@ pub fn edit(
             state.unknown_tables.remove(table);
             state.times.remove(table);
         }
-        SchemaEdit::AddLink { link } | SchemaEdit::AddUniqueLink { link, .. } => {
-            let unique = if let SchemaEdit::AddUniqueLink { allow_unlinked, .. } = edit {
-                let Given::Value(allow_unlinked) = allow_unlinked else {
-                    let reason = "allow_unlinked must be a boolean";
-                    return Err(CoreError::new(Sentence::SchemaRefinement, reason)
-                        .with_field("reason", Detail::text(reason)));
-                };
-                Some(*allow_unlinked)
-            } else {
-                None
-            };
+        SchemaEdit::AddLink { link } => {
             if let Some((whole, said)) = crate::fold::whole_key(&description.tables, link) {
-                if unique.is_some() {
-                    let reason = "with_unique_relationship requires a single-column relationship";
-                    return Err(CoreError::new(Sentence::SchemaRefinement, reason)
-                        .with_field("reason", Detail::text(reason)));
-                }
                 match crate::fold::settled(&description.tables, &whole) {
                     Ok(kept) => {
                         if !state.composite_links.contains(&kept) {
@@ -144,15 +129,6 @@ pub fn edit(
                 state.links.push(sdm_contract::ops::LinkOrigin {
                     link: link.clone(),
                     origin: sdm_contract::ops::InferenceOrigin::Declared,
-                });
-            }
-            if let Some(allow_unlinked) = unique {
-                state
-                    .unique_links
-                    .retain(|constraint| &constraint.link != link);
-                state.unique_links.push(sdm_contract::ops::UniqueLink {
-                    link: link.clone(),
-                    allow_unlinked,
                 });
             }
         }
@@ -228,9 +204,30 @@ pub fn edit(
             description.links.retain(|l| !dropped.contains(l));
             state.links.retain(|origin| !dropped.contains(&origin.link));
             warnings.extend(crate::fold::read(&found));
+            // No link is left pointing at a column neither the key nor unique.
+            crate::assemble::check_links(&description, types)?;
         }
         SchemaEdit::EndTimeColumn { table, column } => {
             declared = end_time_column(&mut description, table, column, supports, types)?;
+        }
+        SchemaEdit::UniqueColumns { table, columns } => {
+            let at = table_at(&description, table, "unique_columns")?;
+            let shape = &description.tables[at];
+            let names = match columns {
+                Given::Unreadable | Given::Spelled(_) => {
+                    return Err(crate::assemble::columns_not_names(
+                        table,
+                        "unique_columns",
+                        columns.spelled(),
+                        &columns_of(shape),
+                    ));
+                }
+                Given::Value(None) => &[][..],
+                Given::Value(Some(names)) => names.as_slice(),
+            };
+            let unique = crate::assemble::unique_columns_of(shape, names, "unique_columns")?;
+            description.tables[at].unique_columns = unique;
+            crate::assemble::check_links(&description, types)?;
         }
         SchemaEdit::TimeColumn { table, column } => {
             declared = time_column(&mut description, table, column, supports, types)?;

@@ -396,6 +396,7 @@ fn read_with_frame_widths(
             primary_key: table.primary_key,
             time_column: table.time_column,
             later_time_columns: table.later_time_columns,
+            unique_columns: table.unique_columns,
             end_time_column: table.end_time_column,
             time_column_inferred: None,
             duplicate_keys: table.duplicate_keys,
@@ -496,6 +497,7 @@ pub fn held(
                 primary_key: table.primary_key.clone(),
                 time_column: table.time_column.clone(),
                 later_time_columns: table.later_time_columns.clone(),
+                unique_columns: table.unique_columns.clone(),
                 end_time_column: table.end_time_column.clone(),
                 duplicate_keys: table.duplicate_keys.clone(),
             })

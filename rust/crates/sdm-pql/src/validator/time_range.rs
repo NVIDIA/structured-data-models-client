@@ -433,7 +433,7 @@ impl TimeRangeValidator<'_> {
             .iter()
             .filter(|l| {
                 let key = |name: &str| self.schema.table(name).and_then(|t| t.pkey.clone());
-                (l.from.table_name == table && key(&l.to.table_name) == Some(l.to.col_name.clone()))
+                l.from.table_name == table
                     || (l.to.table_name == table
                         && key(&l.from.table_name) == Some(l.from.col_name.clone()))
             })

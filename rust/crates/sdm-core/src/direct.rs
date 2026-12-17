@@ -1054,6 +1054,7 @@ pub(crate) fn assemble_frame_schema(
         choices,
         &input.primary_keys,
         &input.time_columns,
+        &input.unique_columns,
         input.relationships.as_deref(),
     )?;
     for name in input.primary_keys.keys() {

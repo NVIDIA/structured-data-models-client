@@ -147,12 +147,7 @@ impl Planner {
                 && self.graph.table(&link.child).and_then(|t| t.single_key())
                     == Some(link.child_columns[0].as_str())
         };
-        Ok(
-            JoinPath::new(&last.end.table, &first.start.table, links, up, &|table| {
-                self.values.contains(table)
-            })
-            .with_keyed(&keyed),
-        )
+        Ok(JoinPath::new(&last.end.table, &first.start.table, links, up).with_keyed(&keyed))
     }
 
     /// The path a column join's `hops` make, read from the table the column
@@ -169,11 +164,7 @@ impl Planner {
             })
             .collect();
         let path = self.path(&reversed)?;
-        if path
-            .steps
-            .iter()
-            .any(|s| s.through_values || !(s.up || s.keyed))
-        {
+        if path.steps.iter().any(|s| !(s.up || s.keyed)) {
             return Err(CoreError::new(
                 Sentence::Internal,
                 "a hop of a column's join reaches many rows",

@@ -570,13 +570,13 @@ pub fn template(sentence: Sentence) -> Template {
             said(r#"a relationship given names a table or column the schema does not hold"#)
         }
         S::LinkNotTheKey => said(
-            r#"{source_table}.{source_column} -> {target_table}.{target_column} does not join to a primary key: table {target_table!r} has {key[0]!r}. A relationship points at the key that identifies a row, so set that key first if it is not the one inference found"#,
+            r#"{source_table}.{source_column} -> {target_table}.{target_column} does not join to a primary key or a unique column: table {target_table!r} has {key[0]!r}. Declare {target_column!r} unique, or remove the relationship"#,
         ),
         S::LinkNoKey => said(
-            r#"{source_table}.{source_column} -> {target_table}.{target_column} does not join to a primary key: table {target_table!r} has no primary key. A relationship points at the key that identifies a row, so set that key first if it is not the one inference found"#,
+            r#"{source_table}.{source_column} -> {target_table}.{target_column} does not join to a primary key or a unique column: table {target_table!r} has no primary key. Declare {target_column!r} unique, or remove the relationship"#,
         ),
         S::LinkCompositeKey => said(
-            r#"{source_table}.{source_column} -> {target_table}.{target_column} points at {target_table!r}, whose primary key is {key!r}. An edge joins one column to one key, so a table with a composite key cannot be the target of a relationship. To link a key of several columns, name the referring columns as the key's columns are named, or declare the foreign key in the source"#,
+            r#"{source_table}.{source_column} -> {target_table}.{target_column} points at {target_table!r}, whose primary key is {key!r}. An edge joins one column to one key, so a table with a composite key cannot be the target of a relationship. To link a key of several columns, name the referring columns as the key's columns are named, or declare the foreign key in the source; to link one of its columns, declare that column unique"#,
         ),
         S::LinkTypes => said(
             r#"{source_table}.{source_column} -> {target_table}.{target_column} joins {source_dtype!r} to {target_dtype!r}, which cannot match. Give both columns the same kind of value"#,

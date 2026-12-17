@@ -109,6 +109,8 @@ pub struct AssembleFrameSchema {
     #[serde(default)]
     pub time_columns:
         std::collections::BTreeMap<String, crate::ops::Given<Option<crate::ops::TimeColumns>>>,
+    #[serde(default)]
+    pub unique_columns: std::collections::BTreeMap<String, crate::ops::Given<Option<Vec<String>>>>,
     pub relationships: Option<Vec<Vec<crate::ops::ColumnRef>>>,
     /// What the host read of each table's rows that the schema's advice
     /// needs, by table name: a table with none read gets no advice.

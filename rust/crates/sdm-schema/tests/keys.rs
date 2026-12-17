@@ -46,6 +46,7 @@ fn table(name: &str, key: &str, others: &[&str], declared: bool) -> InferredTabl
         time: TimeChoice::default(),
         time_column: None,
         later_time_columns: Vec::new(),
+        unique_columns: Vec::new(),
         unique: if declared {
             vec![BTreeSet::from([key.to_owned()])]
         } else {

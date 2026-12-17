@@ -31,6 +31,7 @@ fn shop() -> SchemaGraph {
         key: vec!["item_id".into()],
         time_column: Some("created_at".into()),
         later_time_columns: Vec::new(),
+        unique_columns: Vec::new(),
         end_time_column: None,
         columns: [
             ("item_id", Dtype::Int, Stype::Id),

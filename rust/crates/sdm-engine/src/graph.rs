@@ -31,6 +31,8 @@ pub struct Table {
     /// The table's other declared time columns, each blanked on a sampled
     /// row while after its example's anchor.
     pub later_time_columns: Vec<String>,
+    /// The columns declared unique, which a link may point at.
+    pub unique_columns: Vec<String>,
     pub end_time_column: Option<String>,
 }
 
@@ -92,6 +94,7 @@ impl Graph {
                 primary_key,
                 time_column: table.time_column.clone(),
                 later_time_columns: table.later_time_columns.clone(),
+                unique_columns: table.unique_columns.clone(),
                 end_time_column: table.end_time_column.clone(),
             });
         }
@@ -114,11 +117,8 @@ impl Graph {
             if src.column(foreign).is_none() {
                 return Err(invalid("a link names a column its table lacks", "schema"));
             }
-            // A link to a column that is not its table's key goes through
-            // a table of that column's values, which a request whose query
-            // was resolved with it adds with its own links
-            // (`per-value-entities.md`, Decision 7); it is no edge of the
-            // schema's own graph.
+            // A link to a column declared unique, not the key, is no edge:
+            // no read joins on it.
             if dst.primary_key.as_deref() != Some(referenced) {
                 if dst.column(referenced).is_none() {
                     return Err(invalid("a link names a column its table lacks", "schema"));
@@ -214,6 +214,7 @@ impl NativeGraph {
                 primary_key,
                 time_column: table.time_column.clone(),
                 later_time_columns: table.later_time_columns.clone(),
+                unique_columns: table.unique_columns.clone(),
                 end_time_column: table.end_time_column.clone(),
             });
         }

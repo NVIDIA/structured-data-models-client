@@ -6,11 +6,9 @@
 //! `T`'s key; else a table of the column's values (`per-value-entities.md`),
 //! a foreign key's included.
 //!
-//! The tables of values the schema defines ([`SchemaGraph::value_tables`]),
-//! and the entity's where it is one, join the graph a query is resolved
-//! against and searched over: each a table keyed by the value, linked to
-//! every column holding its values, in place of the link between those
-//! columns.
+//! The entity's table of values, where it is one, joins the graph a query
+//! is resolved against and searched over: a table keyed by the value,
+//! linked to the column holding its values.
 
 use sdm_contract::graph::{GraphColumn, GraphLink, GraphTable, SchemaGraph};
 use sdm_contract::names;
@@ -28,28 +26,6 @@ fn element_dtype(dtype: Dtype) -> Option<Dtype> {
         Dtype::Binary | Dtype::Unsupported | Dtype::Timedelta => None,
         other => Some(other),
     }
-}
-
-/// The links of `graph` as their two ends; the graph is folded, so each
-/// is of one column ([`crate::Planner::new`]).
-fn ends(graph: &SchemaGraph) -> Vec<(ColumnRef, ColumnRef)> {
-    graph
-        .links
-        .iter()
-        .filter_map(|link| {
-            let (child, parent) = link.single()?;
-            Some((
-                ColumnRef {
-                    table: link.child.clone(),
-                    column: child.to_owned(),
-                },
-                ColumnRef {
-                    table: link.parent.clone(),
-                    column: parent.to_owned(),
-                },
-            ))
-        })
-        .collect()
 }
 
 /// How the entity `column` resolves against `graph`, and the name of the
@@ -94,46 +70,19 @@ pub(crate) struct Entity {
 /// The entity `column` resolved against `graph`, folded.
 pub(crate) fn entity(graph: &SchemaGraph, column: &ColumnRef) -> Entity {
     let resolved = resolve(graph, column);
-    let mut tables: Vec<QueryTable> = graph
-        .value_tables
-        .iter()
-        .map(|t| QueryTable {
-            name: t.name.clone(),
-            key: t.key.clone(),
-            columns: t.columns.clone(),
-            entity: None,
-        })
-        .collect();
-    // A link the schema made a table of values for joins through it.
-    let mut links: Vec<GraphLink> = Vec::new();
-    for (link, (from, to)) in graph.links.iter().zip(ends(graph)) {
-        let described = tables
-            .iter()
-            .any(|t| t.columns.last() == Some(&to) && t.columns.contains(&from));
-        if !described {
-            links.push(link.clone());
-        }
-    }
+    let mut tables: Vec<QueryTable> = Vec::new();
+    let links: Vec<GraphLink> = graph.links.clone();
     let entity = match resolved {
         Resolved::Key => EntityPlan::Key,
         Resolved::Unresolved => EntityPlan::Unresolved,
         Resolved::Values => {
-            let name = match tables.iter_mut().find(|t| t.columns.contains(column)) {
-                Some(table) => {
-                    table.entity = Some(column.clone());
-                    table.name.clone()
-                }
-                None => {
-                    let name = names::value_table(&column.table, &column.column);
-                    tables.push(QueryTable {
-                        name: name.clone(),
-                        key: column.column.clone(),
-                        columns: vec![column.clone()],
-                        entity: Some(column.clone()),
-                    });
-                    name
-                }
-            };
+            let name = names::value_table(&column.table, &column.column);
+            tables.push(QueryTable {
+                name: name.clone(),
+                key: column.column.clone(),
+                columns: vec![column.clone()],
+                entity: Some(column.clone()),
+            });
             EntityPlan::Values(name)
         }
     };
@@ -189,6 +138,7 @@ pub(crate) fn entity(graph: &SchemaGraph, column: &ColumnRef) -> Entity {
             key: vec![table.key.clone()],
             time_column: timed.then(|| names::VALUE_FIRST.to_owned()),
             later_time_columns: Vec::new(),
+            unique_columns: Vec::new(),
             end_time_column: None,
         });
         values.push(table.name.clone());
@@ -228,6 +178,7 @@ mod tests {
             key: vec![key.to_owned()],
             time_column: time.map(str::to_owned),
             later_time_columns: Vec::new(),
+            unique_columns: Vec::new(),
             end_time_column: None,
         }
     }
@@ -308,5 +259,35 @@ mod tests {
             &table.name,
             "city"
         )));
+    }
+
+    /// FOR EACH a column's values gets its table of values, while a link to
+    /// a column declared unique stays a link of the graph and makes none.
+    ///
+    /// Assumptions:
+    /// - `orders.city` links to `customers.city`, which customers declare
+    ///   unique; `orders` holds no city of its own otherwise.
+    #[test]
+    fn a_link_to_a_unique_column_makes_no_table_of_values() {
+        let mut graph = shop();
+        graph.tables[0].unique_columns = vec!["city".to_owned()];
+        graph.tables[1].columns.push(GraphColumn {
+            name: "city".to_owned(),
+            dtype: Dtype::String,
+            stype: Stype::Categorical,
+        });
+        let to_city = GraphLink::one("orders", "city", "customers", "city");
+        graph.links.push(to_city.clone());
+        let resolved = entity(&graph, &at("orders", "oid"));
+        assert!(resolved.tables.is_empty());
+        assert!(resolved.graph.links.contains(&to_city));
+        let city = at("customers", "city");
+        let resolved = entity(&graph, &city);
+        let [table] = resolved.tables.as_slice() else {
+            panic!("{:?}", resolved.tables)
+        };
+        assert_eq!(table.entity.as_ref(), Some(&city));
+        assert_eq!(table.columns, [city]);
+        assert!(resolved.graph.links.contains(&to_city));
     }
 }

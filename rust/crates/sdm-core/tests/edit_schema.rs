@@ -102,6 +102,7 @@ fn described() -> SourceDescription {
             primary_key: vec!["user_id".into()],
             time_column: None,
             later_time_columns: Vec::new(),
+            unique_columns: Vec::new(),
             end_time_column: None,
             time_column_inferred: None,
             duplicate_keys: None,
@@ -144,6 +145,7 @@ fn held(description: &SourceDescription) -> HeldSchema {
                 primary_key: t.primary_key.clone(),
                 time_column: t.time_column.clone(),
                 later_time_columns: t.later_time_columns.clone(),
+                unique_columns: t.unique_columns.clone(),
                 end_time_column: t.end_time_column.clone(),
                 duplicate_keys: t.duplicate_keys.clone(),
             })

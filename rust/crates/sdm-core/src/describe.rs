@@ -302,7 +302,12 @@ pub(crate) async fn run(
             }
         }
     }
-    assemble::apply_keys_and_times(&mut tables, &spec.primary_keys, &spec.time_columns)?;
+    assemble::apply_keys_and_times(
+        &mut tables,
+        &spec.primary_keys,
+        &spec.time_columns,
+        &spec.unique_columns,
+    )?;
 
     // The keys counted and held to the reference's rules, before the links
     // are inferred: a declined key is one no link can point at.

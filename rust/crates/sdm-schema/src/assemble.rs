@@ -234,7 +234,12 @@ pub fn assemble_converted(
     time_columns: &BTreeMap<String, ops::Given<Option<ops::TimeColumns>>>,
     relationships: Option<&[Link]>,
 ) -> Result<Assembled, CoreError> {
-    apply_described_keys_and_times(&mut description.tables, primary_keys, time_columns)?;
+    apply_described_keys_and_times(
+        &mut description.tables,
+        primary_keys,
+        time_columns,
+        &BTreeMap::new(),
+    )?;
     let timed = time_columns.keys().cloned().collect();
     let mut assembled = assemble_described(
         description.tables,
@@ -263,6 +268,7 @@ pub fn assemble_frames(
     choices: Vec<TimeChoice>,
     primary_keys: &BTreeMap<String, ops::Given<Option<Vec<String>>>>,
     time_columns: &BTreeMap<String, ops::Given<Option<ops::TimeColumns>>>,
+    unique_columns: &BTreeMap<String, ops::Given<Option<Vec<String>>>>,
     relationships: Option<&[Link]>,
 ) -> Result<Assembled, CoreError> {
     if description.tables.len() != choices.len() {
@@ -271,7 +277,12 @@ pub fn assemble_frames(
             "frame schema requires one time observation per table",
         ));
     }
-    apply_described_keys_and_times(&mut description.tables, primary_keys, time_columns)?;
+    apply_described_keys_and_times(
+        &mut description.tables,
+        primary_keys,
+        time_columns,
+        unique_columns,
+    )?;
     let timed = time_columns.keys().cloned().collect();
     let mut assembled = assemble_described(
         description.tables,
@@ -449,11 +460,9 @@ fn assemble_described(
                 Ok(()) => links.push(link),
                 // A link inferred or declared names columns the tables hold.
                 Err(Unjoinable::Missing) => {}
-                // A declared link to one part of a key of several columns
-                // reads that part's values, as one the caller gives does
-                // (`composite-key-fixes.md`, rule 4).
+                // A declared link to a column the caller declares unique.
                 Err(Unjoinable::NotTheKey)
-                    if to_one_part(&described, &link)
+                    if to_a_unique_column(&described, &link)
                         && joins_by_types(&described, &link, &HostTypes::default()) =>
                 {
                     links.push(link);
@@ -501,7 +510,6 @@ fn assemble_described(
             .collect(),
         composite_links: composite,
         left_out: Vec::new(),
-        unique_links: Vec::new(),
     };
     // A lone edit stamp, settled by the links, unless the caller named the
     // table's time column.
@@ -565,6 +573,7 @@ fn described_table(table: InferredTable, duplicates: Option<Scalar>) -> Describe
         primary_key: table.primary_key,
         time_column: table.time_column,
         later_time_columns: table.later_time_columns,
+        unique_columns: table.unique_columns,
         end_time_column: None,
         time_column_inferred: None,
         duplicate_keys: duplicates,
@@ -583,12 +592,9 @@ pub(crate) fn checked(
     let field = "relationships";
     let why = match joins(tables, link, types) {
         Ok(()) => return Ok(()),
-        // A link the caller gives to a column that is not its table's key
-        // goes through a table of the values the two hold, which each
-        // request adds to its graph (`per-value-entities.md`, issue 5):
-        // held to the columns' types like any other, never to a key of
-        // several columns.
-        Err(Unjoinable::NotTheKey) if links_to_a_value(tables, link) => {
+        // A column declared unique is joined as the key is, held to the
+        // columns' types like any other.
+        Err(Unjoinable::NotTheKey) if to_a_unique_column(tables, link) => {
             if joins_by_types(tables, link, types) {
                 return Ok(());
             }
@@ -697,8 +703,9 @@ pub fn apply_keys_and_times(
     tables: &mut [InferredTable],
     primary_keys: &BTreeMap<String, ops::Given<Option<Vec<String>>>>,
     time_columns: &BTreeMap<String, ops::Given<Option<ops::TimeColumns>>>,
+    unique_columns: &BTreeMap<String, ops::Given<Option<Vec<String>>>>,
 ) -> Result<(), CoreError> {
-    if primary_keys.is_empty() && time_columns.is_empty() {
+    if primary_keys.is_empty() && time_columns.is_empty() && unique_columns.is_empty() {
         return Ok(());
     }
     let mut described: Vec<_> = tables
@@ -706,11 +713,12 @@ pub fn apply_keys_and_times(
         .cloned()
         .map(|t| described_table(t, None))
         .collect();
-    apply_described_keys_and_times(&mut described, primary_keys, time_columns)?;
+    apply_described_keys_and_times(&mut described, primary_keys, time_columns, unique_columns)?;
     for (table, updated) in tables.iter_mut().zip(described) {
         table.primary_key = updated.primary_key;
         table.time_column = updated.time_column;
         table.later_time_columns = updated.later_time_columns;
+        table.unique_columns = updated.unique_columns;
         for (column, updated) in table.columns.iter_mut().zip(updated.columns) {
             column.stype = updated.stype;
             column.stype_before_key = updated.stype_before_key;
@@ -723,6 +731,7 @@ fn apply_described_keys_and_times(
     tables: &mut [DescribedTable],
     primary_keys: &BTreeMap<String, ops::Given<Option<Vec<String>>>>,
     time_columns: &BTreeMap<String, ops::Given<Option<ops::TimeColumns>>>,
+    unique_columns: &BTreeMap<String, ops::Given<Option<Vec<String>>>>,
 ) -> Result<(), CoreError> {
     let find =
         |tables: &mut [DescribedTable], name: &str, field: &str| -> Result<usize, CoreError> {
@@ -878,7 +887,62 @@ fn apply_described_keys_and_times(
         timed.stype = Stype::Timestamp;
         table.time_column = Some(column.clone());
     }
+    for (name, columns) in unique_columns {
+        let at = find(tables, name, "unique_columns")?;
+        let table = &mut tables[at];
+        let names = match columns {
+            ops::Given::Unreadable | ops::Given::Spelled(_) => {
+                return Err(columns_not_names(
+                    name,
+                    "unique_columns",
+                    columns.spelled(),
+                    &columns_of(table),
+                ));
+            }
+            ops::Given::Value(None) => &[][..],
+            ops::Given::Value(Some(names)) => names.as_slice(),
+        };
+        table.unique_columns = unique_columns_of(table, names, "unique_columns")?;
+    }
     Ok(())
+}
+
+/// `names`, each a column of `table`, each once: the columns it declares
+/// unique.
+pub(crate) fn unique_columns_of(
+    table: &DescribedTable,
+    names: &[String],
+    field: &str,
+) -> Result<Vec<String>, CoreError> {
+    let mut held: Vec<String> = Vec::new();
+    for name in names {
+        if !table.columns.iter().any(|c| &c.name == name) {
+            let columns: Vec<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
+            return Err(no_column(&table.name, name, field, &columns));
+        }
+        if !held.contains(name) {
+            held.push(name.clone());
+        }
+    }
+    Ok(held)
+}
+
+/// The refusal of unique columns given as no list of names.
+pub(crate) fn columns_not_names<S: AsRef<str>>(
+    table: &str,
+    field: &str,
+    spelled: Option<&str>,
+    columns: &[S],
+) -> CoreError {
+    let refused = |sentence| {
+        invalid(sentence, "a column named is not its table's", field)
+            .with_field("table", Detail::text(table))
+    };
+    match spelled {
+        Some(_) => with_given(refused(Sentence::ColumnNotANameGiven), spelled)
+            .with_field("columns", sorted_names(columns)),
+        None => refused(Sentence::ColumnNotAName),
+    }
 }
 
 /// The time columns `table` names after `first`, each read as a timestamp;
@@ -1197,10 +1261,6 @@ pub fn joins(
     Ok(())
 }
 
-/// Whether `link`, which refers to no key, refers to a column of a table
-/// the schema holds: a link to that column's values, also where the table
-/// is keyed by several columns and the link names one of them
-/// (`composite-keys.md`, point 7).
 /// Whether `link` refers to one column of its target's primary key of
 /// several columns.
 fn to_one_part(tables: &[DescribedTable], link: &[ColumnRef]) -> bool {
@@ -1214,11 +1274,14 @@ fn to_one_part(tables: &[DescribedTable], link: &[ColumnRef]) -> bool {
     })
 }
 
-fn links_to_a_value(tables: &[DescribedTable], link: &[ColumnRef]) -> bool {
+/// Whether `link` refers to a column its table declares unique.
+fn to_a_unique_column(tables: &[DescribedTable], link: &[ColumnRef]) -> bool {
     let [_, referenced] = link else {
         return false;
     };
-    tables.iter().any(|t| t.name == referenced.table)
+    tables
+        .iter()
+        .any(|t| t.name == referenced.table && t.unique_columns.contains(&referenced.column))
 }
 
 /// Whether `link`'s two columns hold values of one family.

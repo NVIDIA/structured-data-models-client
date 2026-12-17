@@ -304,14 +304,26 @@ impl<'a> PredictiveQueryValidator<'a> {
             ));
         }
         let table = self.schema.table_or_empty(fqn_table);
-        if table.pkey.as_ref() == Some(fqn_col) && aggr == AggregationType::ListDistinct {
-            response.errors.push(ValidationError::new(
-                "Aggregation not supported on primary key columns",
+        let is_pkey = table.pkey.as_ref() == Some(fqn_col);
+        // A unique column a link points at is its table's key for that link.
+        let pointed_at = self.schema.links.iter().any(|l| l.to == target_key);
+        if (is_pkey || pointed_at) && aggr == AggregationType::ListDistinct {
+            let message = if is_pkey {
                 format!(
                     "{}: LIST_DISTINCT target aggregations are not supported onprimary key \
                      columns like {target_key}.",
                     loc_start(&target)
-                ),
+                )
+            } else {
+                format!(
+                    "{}: LIST_DISTINCT target aggregations are not supported on {target_key}: \
+                     a link points at it, so it is a key of table {fqn_table}.",
+                    loc_start(&target)
+                )
+            };
+            response.errors.push(ValidationError::new(
+                "Aggregation not supported on primary key columns",
+                message,
                 codes::TARGET_AGGREGATION_ON_PRIMARY_KEY,
                 span(&target),
             ));
@@ -446,19 +458,35 @@ impl<'a> PredictiveQueryValidator<'a> {
         response
     }
 
-    /// The target does not predict the entity's own primary key.
+    /// The target does not predict the entity's own primary key, or a column
+    /// of the entity's table declared unique.
     pub fn target_not_entity_pkey(&self, query: &ParsedQuery) -> ValidationResponse {
         let mut response = ValidationResponse::default();
         let entity = query.entity_column();
+        let mut keys = vec![entity.clone()];
+        if let Some(table) = self.schema.table(&entity.table_name) {
+            keys.extend(
+                table
+                    .unique_cols
+                    .iter()
+                    .map(|column| ColumnKey::new(&entity.table_name, column)),
+            );
+        }
         let mut columns = Vec::new();
-        entity_pkey_columns(&query.target_ast, &entity, &mut columns);
+        entity_pkey_columns(&query.target_ast, &keys, &mut columns);
         for column in columns {
+            let message = if ast::column_name(&column).as_ref() == Some(&entity) {
+                "Predicting the entity primary key column is not allowed.".to_string()
+            } else {
+                format!(
+                    "Predicting {}, a column of the entity's table declared unique, is not \
+                     allowed.",
+                    ast::fqn(&column)
+                )
+            };
             response.errors.push(ValidationError::new(
                 "Predicting entity primary key column",
-                format!(
-                    "{}: Predicting the entity primary key column is not allowed.",
-                    loc_start(&column)
-                ),
+                format!("{}: {message}", loc_start(&column)),
                 codes::TARGET_IS_ENTITY_KEY,
                 span(&column),
             ));
@@ -594,20 +622,20 @@ fn find_filters(node: &NodeRef, out: &mut Vec<NodeRef>) {
     }
 }
 
-/// `_target_not_entity_pkey`: the target's columns that are the entity's
-/// key, outside conditions' values, filters and aggregations.
-fn entity_pkey_columns(node: &NodeRef, entity: &ColumnKey, out: &mut Vec<NodeRef>) {
+/// `_target_not_entity_pkey`: the target's columns that are one of `keys`,
+/// outside conditions' values, filters and aggregations.
+fn entity_pkey_columns(node: &NodeRef, keys: &[ColumnKey], out: &mut Vec<NodeRef>) {
     match &node.borrow().kind {
         Kind::Column { name, .. } => {
-            if name == entity {
+            if keys.contains(name) {
                 out.push(node.clone());
             }
         }
-        Kind::Condition { target, .. } => entity_pkey_columns(target, entity, out),
+        Kind::Condition { target, .. } => entity_pkey_columns(target, keys, out),
         Kind::Filter { .. } | Kind::Aggregation { .. } => {}
         _ => {
             for child in ast::children(node) {
-                entity_pkey_columns(&child, entity, out);
+                entity_pkey_columns(&child, keys, out);
             }
         }
     }

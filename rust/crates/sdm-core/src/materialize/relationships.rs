@@ -2,22 +2,17 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Explicit relationship constraints, checked against current rows before sampling.
-
-use std::collections::{BTreeMap, BTreeSet};
+//! A relationship's column read whole, for the checks of links of several
+//! columns.
 
 use arrow_array::{Array, StringArray};
 use sdm_contract::data::DataRequest;
 use sdm_contract::ops::{ColumnRef, SourceDescription};
-use sdm_contract::{CoreError, CoreWarning, Detail, Scalar, Sentence};
+use sdm_contract::{CoreError, Detail, Scalar, Sentence};
 
 use super::frames::FrameGraph;
-use super::{count, named, one_batch};
+use super::{named, one_batch};
 use crate::run::{Asker, Budget, internal};
-
-fn name(column: &ColumnRef) -> String {
-    format!("{}.{}", column.table, column.column)
-}
 
 fn limit(which: &str, most: u64) -> CoreError {
     CoreError::new(
@@ -108,93 +103,4 @@ pub(super) async fn keys(
         })
         .collect();
     sdm_engine::fold::encode_arrays(&values, &names, &exact)
-}
-
-pub(super) async fn validate(
-    asker: &Asker,
-    schema: &SourceDescription,
-    frames: Option<&FrameGraph>,
-) -> Result<(), CoreError> {
-    let Some(state) = &schema.inference else {
-        return Ok(());
-    };
-    let mut checked = BTreeMap::new();
-    let mut held_bytes = 0_u64;
-    for constraint in &state.unique_links {
-        let [source, target] = constraint.link.as_slice() else {
-            return Err(internal("a unique relationship must have two ends"));
-        };
-        let identity = (target.table.clone(), target.column.clone());
-        if !checked.contains_key(&identity) {
-            let values = keys(
-                asker,
-                schema,
-                frames,
-                std::slice::from_ref(target),
-                held_bytes,
-            )
-            .await?;
-            let mut targets = BTreeSet::new();
-            let mut duplicates = 0;
-            for value in values.iter().flatten() {
-                if targets.insert(value.to_owned()) {
-                    held_bytes = held_bytes.saturating_add(value.len() as u64 + 64);
-                } else {
-                    duplicates += 1;
-                }
-            }
-            if duplicates != 0 {
-                return Err(CoreError::new(
-                    Sentence::RelationshipTargetRepeated,
-                    "relationship target is not unique",
-                )
-                .with_field("target", Detail::text(name(target)))
-                .with_field("duplicates", count(duplicates)));
-            }
-            checked.insert(identity.clone(), targets);
-        }
-        let targets = &checked[&identity];
-        let values = keys(
-            asker,
-            schema,
-            frames,
-            std::slice::from_ref(source),
-            held_bytes,
-        )
-        .await?;
-        let missing = values.null_count();
-        let unmatched = values
-            .iter()
-            .flatten()
-            .filter(|value| !targets.contains(*value))
-            .count();
-        if missing + unmatched == 0 {
-            continue;
-        }
-        let fields = [
-            ("source", Detail::text(name(source))),
-            ("target", Detail::text(name(target))),
-            ("missing", count(missing)),
-            ("unmatched", count(unmatched)),
-        ];
-        if !constraint.allow_unlinked {
-            let mut error = CoreError::new(
-                Sentence::RelationshipUnlinked,
-                "relationship has unlinked source rows",
-            );
-            for (name, value) in fields {
-                error = error.with_field(name, value);
-            }
-            return Err(error);
-        }
-        let mut warning = CoreWarning::new(
-            Sentence::RelationshipUnlinkedAllowed,
-            "relationship has explicitly allowed unlinked rows",
-        );
-        for (name, value) in fields {
-            warning = warning.with_field(name, value);
-        }
-        asker.warn(warning);
-    }
-    Ok(())
 }

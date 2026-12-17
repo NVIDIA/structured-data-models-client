@@ -449,6 +449,9 @@ fn resolve_here(
         }
     };
     let query = checked_query(&validated).map_err(halted)?;
+    if walks_a_unique_link(&query, schema) {
+        return Err(halted(sdm_engine::not_yet("link_to_a_unique_column")));
+    }
     // The checked query keeps the hidden columns; every text written back
     // shows the query as written.
     for written in std::iter::once(&validated.query).chain(validated.asked.as_deref()) {
@@ -942,12 +945,23 @@ struct WrittenPaths<'a>(&'a SchemaGraph);
 
 impl WrittenPaths<'_> {
     /// Reads a path column on its hidden column where a link of the schema
-    /// ends there, as the entity is read ([`entity_on_folded_key`]).
+    /// ends there, as the entity is read ([`entity_on_folded_key`]); and a
+    /// date `ON` names on the hidden copy the run reads that time by.
     fn read_folded(&self, query: &parser::ParsedQuery) {
         Self::each_column(query, |column| {
             let folded = names::folded_key(std::slice::from_ref(&column.col_name));
             if self.linked(&column.table_name, &folded) {
                 column.col_name = folded;
+            }
+        });
+        Self::each_date(query, |date| {
+            let copy = names::derived_time(&date.col_name);
+            if self
+                .0
+                .table(&date.table_name)
+                .is_some_and(|t| t.time_column.as_deref() == Some(copy.as_str()))
+            {
+                date.col_name = copy;
             }
         });
     }
@@ -964,6 +978,16 @@ impl WrittenPaths<'_> {
         if let Kind::Column { name, .. } = &mut query.entity_column_obj().borrow_mut().kind {
             give_back(name);
         }
+        Self::each_date(query, |date| {
+            if let Some(written) = names::derived_time_written(&date.col_name)
+                && self
+                    .0
+                    .table(&date.table_name)
+                    .is_some_and(|t| t.column(&written).is_some())
+            {
+                date.col_name = written;
+            }
+        });
     }
 
     /// `side` as a query writes it: a hidden column of one part as that part.
@@ -993,6 +1017,30 @@ impl WrittenPaths<'_> {
             (l.child == table && l.child_columns == [column])
                 || (l.parent == table && l.parent_columns == [column])
         })
+    }
+
+    /// Calls `visit` on the date each aggregation of `query` names with `ON`.
+    fn each_date(
+        query: &parser::ParsedQuery,
+        mut visit: impl FnMut(&mut parser::schema::ColumnKey),
+    ) {
+        let mut nodes: Vec<NodeRef> = [
+            Some(&query.entity_ast),
+            Some(&query.target_ast),
+            query.whatif_ast.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+        while let Some(node) = nodes.pop() {
+            if let Kind::Aggregation { on, .. } = &mut node.borrow_mut().kind
+                && let Some(date) = on.last_mut()
+            {
+                visit(&mut date.column);
+            }
+            nodes.extend(ast::children(&node));
+        }
     }
 
     /// Calls `visit` on each column an aggregation of `query` writes in its
@@ -1043,6 +1091,7 @@ fn schema_definition(schema: &SchemaGraph) -> Result<parser::SchemaDefinition, C
                     pkey: table.single_key().map(str::to_owned),
                     time_col: name(&table.time_column).filter(|time| !linked(table, time)),
                     later_time_cols: table.later_time_columns.clone(),
+                    unique_cols: table.unique_columns.clone(),
                     end_time_col: name(&table.end_time_column),
                     values_of: None,
                 };
@@ -1282,6 +1331,39 @@ fn linked_date(
     }
     written.push(names::derived_time_written(column).unwrap_or_else(|| column.to_owned()));
     Ok(Some(written.join(".")))
+}
+
+/// Whether a hop of `query` follows a link to a column declared unique, not
+/// the key, which no read joins on yet.
+fn walks_a_unique_link(query: &CheckedQuery, schema: &SchemaGraph) -> bool {
+    let unique = |child: &HopKey, parent: &HopKey| {
+        schema.links.iter().any(|l| {
+            l.child == child.table
+                && l.child_columns == child.columns
+                && l.parent == parent.table
+                && l.parent_columns == parent.columns
+        }) && schema
+            .table(&parent.table)
+            .is_some_and(|t| t.key != parent.columns)
+    };
+    let mut found = false;
+    for part in [
+        Some(&query.target),
+        Some(&query.entity),
+        query.assuming.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        walk(part, &mut |node| {
+            if let NodeKind::Join { hops, .. } = &node.kind {
+                found |= hops
+                    .iter()
+                    .any(|hop| unique(&hop.start, &hop.end) || unique(&hop.end, &hop.start));
+            }
+        });
+    }
+    found
 }
 
 /// Whether `time`, `table`'s time column, is a date the run reads through

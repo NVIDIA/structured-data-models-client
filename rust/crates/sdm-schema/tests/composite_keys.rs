@@ -59,6 +59,7 @@ fn table(name: &str, columns: Vec<DescribedColumn>, key: &[&str]) -> DescribedTa
         primary_key: key.iter().map(|k| (*k).to_owned()).collect(),
         time_column: None,
         later_time_columns: Vec::new(),
+        unique_columns: Vec::new(),
         end_time_column: None,
         time_column_inferred: None,
         duplicate_keys: None,
@@ -177,6 +178,7 @@ fn assembling_keeps_the_link_apart_and_says_it_once() {
         vec![Default::default(), Default::default()],
         &BTreeMap::new(),
         &BTreeMap::new(),
+        &BTreeMap::new(),
         None,
     )
     .unwrap();
@@ -203,6 +205,7 @@ fn explicitly_empty_relationships_suppress_compound_name_inference() {
                 links: declared,
             },
             vec![Default::default(), Default::default()],
+            &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
             Some(given),
@@ -270,6 +273,7 @@ fn a_date_timestamp_or_time_column_may_be_one_part_of_a_key_of_several() {
         vec![Default::default()],
         &key(&["account_id", "snapshot_date"]),
         &BTreeMap::new(),
+        &BTreeMap::new(),
         None,
     )
     .unwrap();
@@ -286,6 +290,7 @@ fn a_date_timestamp_or_time_column_may_be_one_part_of_a_key_of_several() {
             },
             vec![Default::default()],
             &key(&["snapshot_date"]),
+            &BTreeMap::new(),
             &BTreeMap::new(),
             None,
         )

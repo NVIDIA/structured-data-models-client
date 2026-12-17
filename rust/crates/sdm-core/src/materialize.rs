@@ -4121,7 +4121,6 @@ pub(crate) async fn one(
     kept_checks(&description)?;
     date_keys::validate(asker, &description, frames.as_ref()).await?;
     composite::warn_unlinked(asker, &description, frames.as_ref()).await?;
-    relationships::validate(asker, &description, frames.as_ref()).await?;
     let lookup_frames = frames.clone();
     // Each table with no date of its own, dated for this query by the row
     // its windows' `ON` reads through links.
@@ -6564,11 +6563,10 @@ impl Windowed {
 
 /// One hop of a route walked from the entity's table toward the
 /// aggregated one ([`Fetch::hops`]): the column `to` of the rows `read`
-/// reaches from each key held, or, for a pass through a table of values,
-/// the key itself; and whether it is on the climb, where a key reaching
-/// nothing leaves its entity unlabelled.
+/// reaches from each key held; and whether it is on the climb, where a key
+/// reaching nothing leaves its entity unlabelled.
 pub(crate) struct Hop<'a> {
-    pub(crate) read: Option<HopRead<'a>>,
+    pub(crate) read: HopRead<'a>,
     pub(crate) to: String,
     pub(crate) climbing: bool,
 }
@@ -6607,32 +6605,28 @@ impl Fetch<'_> {
         let entity_key = graph_key(entity_table)?;
         if at_entity != entity_key {
             hops.push(Hop {
-                read: Some(HopRead {
+                read: HopRead {
                     table: entity_table,
                     by: None,
                     from: entity_key,
-                }),
+                },
                 to: at_entity,
                 climbing: true,
             });
         }
         for step in (1..=last).rev() {
-            let read = if self.path.steps[step - 1].through_values {
-                None
-            } else {
-                let table = self.tables[step];
-                // From the entity's side, a step walked up from the
-                // aggregated side goes down to its child, one walked down
-                // goes up to its parent.
-                let by = self.path.steps[step]
-                    .up
-                    .then_some(&self.path.steps[step].link);
-                let from = match by {
-                    Some(link) => link.column()?.to_owned(),
-                    None => graph_key(table)?,
-                };
-                Some(HopRead { table, by, from })
+            let table = self.tables[step];
+            // From the entity's side, a step walked up from the aggregated
+            // side goes down to its child, one walked down goes up to its
+            // parent.
+            let by = self.path.steps[step]
+                .up
+                .then_some(&self.path.steps[step].link);
+            let from = match by {
+                Some(link) => link.column()?.to_owned(),
+                None => graph_key(table)?,
             };
+            let read = HopRead { table, by, from };
             hops.push(Hop {
                 read,
                 to: self.joined(step - 1, false)?,
@@ -6642,11 +6636,11 @@ impl Fetch<'_> {
         if climb == self.path.len() {
             let table = self.tables[0];
             hops.push(Hop {
-                read: Some(HopRead {
+                read: HopRead {
                     table,
                     by: None,
                     from: graph_key(table)?,
-                }),
+                },
                 to: self.joined(0, true)?,
                 climbing: true,
             });
@@ -7578,16 +7572,9 @@ async fn walk(
         if !hop.climbing && grouped.is_none() {
             grouped = Some(turned(&mut pairs, examples, current.len()));
         }
-        let (found, of) = match &hop.read {
-            // A table of values: the value held is its key, and the only
-            // column a step joins on there.
-            None => (Arc::clone(&current), (0..current.len()).map(Some).collect()),
-            Some(read) => step_rows(asker, times, read.table, read.by, &current, &hop.to).await?,
-        };
-        let table = hop
-            .read
-            .as_ref()
-            .map_or(fetch.path.goal.as_str(), |read| read.table.name.as_str());
+        let read = &hop.read;
+        let (found, of) = step_rows(asker, times, read.table, read.by, &current, &hop.to).await?;
+        let table = read.table.name.as_str();
         (current, pairs) = paired_with_limit(
             &pairs,
             &found,
@@ -8888,7 +8875,6 @@ mod tests {
             "users",
             vec![GraphLink::one("orders", "user_id", "users", "user_id")],
             vec![true],
-            &|_| false,
         )
     }
 

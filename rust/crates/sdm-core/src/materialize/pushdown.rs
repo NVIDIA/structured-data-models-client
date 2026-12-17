@@ -705,6 +705,7 @@ mod tests {
             primary_key: Some("id".into()),
             time_column: None,
             later_time_columns: Vec::new(),
+            unique_columns: Vec::new(),
             end_time_column: None,
         }
     }
@@ -952,7 +953,6 @@ mod tests {
                 GraphLink::one("cards", "account_id", "accounts", "id"),
             ],
             vec![true, false],
-            &|_| false,
         );
         let cards = graph.table("cards").unwrap();
         let filter = has_rows(&check(path, 3), &graph, cards, &BTreeSet::new(), 0).unwrap();
@@ -982,7 +982,6 @@ mod tests {
                 GraphLink::one("order_promotions", "promotion_id", "promotions", "id"),
             ],
             vec![false, true],
-            &|_| false,
         );
         let promotions = graph.table("promotions").unwrap();
         let filter = has_rows(&check(path, 3), &graph, promotions, &BTreeSet::new(), 0).unwrap();
@@ -1013,7 +1012,6 @@ mod tests {
                 GraphLink::one("orders", "user_id", "users", "id"),
             ],
             vec![true, true],
-            &|_| false,
         );
         let users = graph.table("users").unwrap();
         let filter = has_rows(&check(down, 2), &graph, users, &BTreeSet::new(), 0).unwrap();
@@ -1030,7 +1028,6 @@ mod tests {
             "users",
             vec![GraphLink::one("orders", "user_id", "users", "id")],
             vec![true],
-            &|_| false,
         );
         let filter = has_rows(&check(one, 2), &graph, users, &BTreeSet::new(), 0).unwrap();
         assert_eq!(reads(&filter), [read("id", "orders", "user_id", 2)]);
@@ -1047,7 +1044,6 @@ mod tests {
                 GraphLink::one("users", "city", "cities", "id"),
             ],
             vec![true, false],
-            &|t| t == "cities",
         );
         let users = graph.table("users").unwrap();
         // Passed through by its value, the table of values is never read.
@@ -1060,7 +1056,6 @@ mod tests {
             "orders",
             vec![GraphLink::one("orders", "city", "cities", "id")],
             vec![false],
-            &|t| t == "cities",
         );
         let values = BTreeSet::from(["cities".to_owned()]);
         assert_eq!(has_rows(&check(other, 1), &graph, orders, &values, 0), None);
@@ -1075,7 +1070,6 @@ mod tests {
             "users",
             vec![GraphLink::one("orders", &folded, "users", &folded)],
             vec![true],
-            &|_| false,
         );
         let users = graph.table("users").unwrap();
         assert_eq!(

@@ -55,6 +55,7 @@ fn schema() -> HeldSchema {
             primary_key: vec!["user_id".into()],
             time_column: Some("seen".into()),
             later_time_columns: Vec::new(),
+            unique_columns: Vec::new(),
             end_time_column: None,
             duplicate_keys: Some(Scalar::UInt64(3)),
         }],
@@ -296,5 +297,22 @@ fn a_time_column_held_as_a_path_is_refused() {
     assert_eq!(
         (error.code, error.sentence),
         (ErrorCode::InvalidRequest, Sentence::NoColumn)
+    );
+}
+
+/// A table's unique columns, held, are read into the schema and written
+/// back whole.
+///
+/// Assumptions:
+/// - Users hold `seen`, which is not their key.
+#[test]
+fn unique_columns_held_are_read_and_written_back() {
+    let mut held_schema = schema();
+    held_schema.tables[0].unique_columns = vec!["seen".into()];
+    let read = held::read(held_schema.clone(), &BTreeMap::new(), true).unwrap();
+    assert_eq!(read.description.tables[0].unique_columns, ["seen"]);
+    assert_eq!(
+        held::held(&read.description, &read.unfacted, &read.retyped),
+        held_schema
     );
 }

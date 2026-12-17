@@ -68,6 +68,7 @@ fn shape(tables: &[(&str, &str, &[&str])], links: &[&str]) -> SchemaGraph {
                     key: vec![(*key).into()],
                     time_column: Some("at".into()),
                     later_time_columns: Vec::new(),
+                    unique_columns: Vec::new(),
                     end_time_column: None,
                 }
             })

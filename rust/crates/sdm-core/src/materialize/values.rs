@@ -475,6 +475,7 @@ pub(super) fn add(
             primary_key: Some(table.key.clone()),
             time_column: timed.then(|| FIRST.to_owned()),
             later_time_columns: Vec::new(),
+            unique_columns: Vec::new(),
             end_time_column: None,
         });
         for linked in &table.columns {
@@ -1170,26 +1171,13 @@ impl Built {
 
     /// The warnings of the table: a column read as it is now, the rows
     /// holding no value, values differing only by case or spaces, values
-    /// held by one row each, a mixed condition read at the value's level, a
-    /// list's elements and a link to a column that is not a key.
+    /// held by one row each, a mixed condition read at the value's level and
+    /// a list's elements.
     pub(super) fn warn(&self, asker: &Asker, graph: &Graph) {
         let null_rows = self.null_rows;
         let said = |sentence, message: &str, fields: Vec<(&str, Detail)>| {
             asker.warn(CoreWarning::new(sentence, message).with_fields(fields));
         };
-        if let [source, target] = self.table.columns.as_slice() {
-            said(
-                Sentence::ValuesLinkToAValue,
-                "a link to a column that is not a key goes through a table of its values",
-                vec![
-                    ("source", Detail::text(dotted(source))),
-                    ("target", Detail::text(dotted(target))),
-                    ("source_table", Detail::text(&source.table)),
-                    ("target_table", Detail::text(&target.table)),
-                    ("table", Detail::text(&self.table.name)),
-                ],
-            );
-        }
         let Some(entity) = &self.table.entity else {
             return;
         };

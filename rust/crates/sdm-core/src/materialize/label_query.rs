@@ -146,7 +146,6 @@ pub(crate) async fn extract(
     kept_checks(&inputs.description)?;
     super::date_keys::validate(asker, &inputs.description, frames.as_ref()).await?;
     super::composite::warn_unlinked(asker, &inputs.description, frames.as_ref()).await?;
-    super::relationships::validate(asker, &inputs.description, frames.as_ref()).await?;
     // Each table with no date of its own, dated for this query by the row
     // its windows' `ON` reads through links.
     if let Some(timed) = super::clock::timed(

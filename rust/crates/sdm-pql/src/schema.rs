@@ -20,6 +20,8 @@ pub struct Column {
 pub struct TableDefinition {
     pub cols: Vec<Column>,
     pub pkey: Option<String>,
+    /// The table's columns declared unique, besides its key.
+    pub unique_cols: Vec<String>,
     /// The table's first date: when a row becomes known.
     pub time_col: Option<String>,
     /// The table's other dates, in order.
@@ -69,7 +71,8 @@ pub(crate) struct ColumnKeyGroup {
 }
 
 /// One foreign key followed from a child table up to its parent: `from`, a
-/// column of the child, holds values of the parent's primary key `to`.
+/// column of the child, holds values of `to`, the parent's primary key or a
+/// column of it declared unique.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Link {
     pub from: ColumnKey,
@@ -154,6 +157,7 @@ impl SchemaDefinition {
         self.table(name).cloned().unwrap_or(TableDefinition {
             cols: Vec::new(),
             pkey: None,
+            unique_cols: Vec::new(),
             time_col: None,
             later_time_cols: Vec::new(),
             end_time_col: None,

@@ -757,6 +757,11 @@ pub struct SourceSpec {
     /// as the caller's `None` does, or `unreadable` for a value that is not
     /// a name.
     pub time_columns: BTreeMap<String, Given<Option<TimeColumns>>>,
+    /// Columns declared unique, by the schema's name of the table: a list
+    /// of names, or `null` saying the table has none; a relationship may
+    /// point at one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unique_columns: BTreeMap<String, Given<Option<Vec<String>>>>,
     /// The relationships given, each `[foreign key, referenced key]` by the
     /// schema's names, in place of the declared and inferred ones; an empty
     /// list says there are none. Left out, they are the source's declared
@@ -858,6 +863,10 @@ pub struct DescribedTable {
     /// row while after its example's cut-off.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub later_time_columns: Vec<String>,
+    /// The columns declared unique, in order: a relationship may point at
+    /// one as at the key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unique_columns: Vec<String>,
     /// Optional exclusive end of sampled entity validity. Null cells mean no end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_time_column: Option<String>,
@@ -1035,16 +1044,6 @@ pub struct SchemaInference {
     /// on older saved schemas and where none was left out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<LeftOutColumn>,
-    /// Explicit data constraints, checked before sampling rather than inferred.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unique_links: Vec<UniqueLink>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct UniqueLink {
-    pub link: Vec<ColumnRef>,
-    pub allow_unlinked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1086,6 +1085,9 @@ pub struct HeldTable {
     /// The table's other declared time columns ([`DescribedTable::later_time_columns`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub later_time_columns: Vec<String>,
+    /// The columns declared unique ([`DescribedTable::unique_columns`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unique_columns: Vec<String>,
     /// Optional exclusive end of sampled entity validity. Null cells mean no end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_time_column: Option<String>,
@@ -1201,10 +1203,6 @@ pub enum SchemaEdit {
     AddLink {
         link: Vec<ColumnRef>,
     },
-    AddUniqueLink {
-        link: Vec<ColumnRef>,
-        allow_unlinked: Given<bool>,
-    },
     RemoveLink {
         link: Vec<ColumnRef>,
     },
@@ -1225,6 +1223,11 @@ pub enum SchemaEdit {
     EndTimeColumn {
         table: String,
         column: Given<Option<String>>,
+    },
+    /// A table's unique columns set, a list of names, or cleared (`null`).
+    UniqueColumns {
+        table: String,
+        columns: Given<Option<Vec<String>>>,
     },
     /// A column's meaning set (`schema[table][column].stype = stype`), as
     /// the text the caller gave.

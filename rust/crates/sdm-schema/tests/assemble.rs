@@ -163,6 +163,7 @@ fn table(name: &str, columns: Vec<InferredColumn>, key: Option<&str>) -> Inferre
         time: TimeChoice::default(),
         time_column: None,
         later_time_columns: Vec::new(),
+        unique_columns: Vec::new(),
         unique: Vec::new(),
         declared,
     }
@@ -593,16 +594,10 @@ fn a_link_that_cannot_join_is_refused_by_the_consistency_check() {
     refused(&|s| s.links[0][1].table = "gone".into());
     refused(&|s| s.links[0].pop().map(|_| ()).unwrap());
     refused(&|s| s.links[0].clear());
-    // A link to one column of a key of several goes through a table of
-    // that column's values (`composite-keys.md`, point 7).
-    let mut several = description();
-    several.tables[1].primary_key.push("age".into());
-    assert!(assemble::check_links(&several, &assemble::HostTypes::default()).is_ok());
-    // A link to a table with no key goes through a table of its column's
-    // values (`per-value-entities.md`, issue 5).
-    let mut keyless = description();
-    keyless.tables[1].primary_key.clear();
-    assert!(assemble::check_links(&keyless, &assemble::HostTypes::default()).is_ok());
+    // A link to one column of a key of several, or to a table with no key,
+    // is refused: neither is the key nor a column declared unique.
+    refused(&|s| s.tables[1].primary_key.push("age".into()));
+    refused(&|s| s.tables[1].primary_key.clear());
     refused(&|s| s.tables[0].columns[1].dtype = Dtype::String);
     // A number joins a number.
     let mut widened = description();
@@ -712,7 +707,8 @@ fn keys_and_time_columns_named_are_applied_and_checked() {
                 ((*t).to_owned(), Written::Value(column))
             })
             .collect();
-        assemble::apply_keys_and_times(&mut tables, &keys, &times).map(|()| tables)
+        assemble::apply_keys_and_times(&mut tables, &keys, &times, &BTreeMap::new())
+            .map(|()| tables)
     };
     // A key moved: the new column an identifier, what it meant kept.
     let tables = named(&[("users", &["age"])], &[]).unwrap();
@@ -814,7 +810,8 @@ fn timed(names: &[&str]) -> Result<Vec<InferredTable>, sdm_contract::CoreError> 
         "orders".to_owned(),
         Written::Value(Some(TimeColumns::Several(names))),
     )]);
-    assemble::apply_keys_and_times(&mut tables, &BTreeMap::new(), &times).map(|()| tables)
+    assemble::apply_keys_and_times(&mut tables, &BTreeMap::new(), &times, &BTreeMap::new())
+        .map(|()| tables)
 }
 
 /// Time columns named as a list: the first is the table's time, the others
@@ -880,14 +877,9 @@ fn relationships_given_are_the_schema_s_and_checked() {
     let one = [link(("orders", "user_id"), ("users", "user_id"))];
     let made = given(&one, None).unwrap();
     assert_eq!(links(&made.description).len(), 1);
-    // A link to a column that is not the key goes through a table of its
-    // values (`per-value-entities.md`, issue 5).
-    let to_a_value = [link(("orders", "user_id"), ("users", "age"))];
-    assert_eq!(
-        links(&given(&to_a_value, None).unwrap().description).len(),
-        1
-    );
+    // A link to a column neither the key nor declared unique is refused.
     for bad in [
+        link(("orders", "user_id"), ("users", "age")),
         link(("orders", "gone"), ("users", "user_id")),
         link(("orders", "price"), ("nowhere", "user_id")),
     ] {
@@ -1264,4 +1256,91 @@ fn tied_keys_are_said_after_every_table_is_read_and_before_left_out_columns() {
             ("COLUMNS_LEFT_OUT".to_owned(), Detail::text("zzz")),
         ]
     );
+}
+
+/// Columns declared unique are the tables' as described, each once, and a
+/// relationship the caller gives to one of them is kept.
+///
+/// Assumptions:
+/// - Users hold `age`, which is not their key; it is named twice.
+#[test]
+fn a_relationship_given_to_a_column_declared_unique_is_kept() {
+    let mut tables = vec![orders(Dtype::Int), users()];
+    let unique = BTreeMap::from([(
+        "users".to_owned(),
+        Written::Value(Some(vec!["age".to_owned(), "age".to_owned()])),
+    )]);
+    assemble::apply_keys_and_times(&mut tables, &BTreeMap::new(), &BTreeMap::new(), &unique)
+        .unwrap();
+    let to_age = [link(("orders", "user_id"), ("users", "age"))];
+    let made = assemble::assemble(
+        tables,
+        vec![],
+        Given {
+            time_columns: None,
+            relationships: Some(&to_age),
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        described(&made.description, "users").unique_columns,
+        ["age"]
+    );
+    assert_eq!(
+        links(&made.description),
+        [(
+            "orders".to_owned(),
+            "user_id".to_owned(),
+            "users".to_owned(),
+            "age".to_owned()
+        )]
+    );
+}
+
+/// Unique columns naming no column of the table, or given as no list of
+/// names, are refused, naming the field.
+///
+/// Assumptions:
+/// - Users hold no `nowhere`.
+#[test]
+fn unique_columns_that_name_no_column_are_refused() {
+    for (given, sentence) in [
+        (
+            Written::Value(Some(vec!["nowhere".to_owned()])),
+            Sentence::NoColumn,
+        ),
+        (Written::Unreadable, Sentence::ColumnNotAName),
+    ] {
+        let mut tables = vec![orders(Dtype::Int), users()];
+        let unique = BTreeMap::from([("users".to_owned(), given)]);
+        let error = assemble::apply_keys_and_times(
+            &mut tables,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &unique,
+        )
+        .unwrap_err();
+        assert_eq!(error.sentence, sentence);
+        assert_eq!(
+            error.fields.get("field"),
+            Some(&Detail::text("unique_columns"))
+        );
+    }
+}
+
+/// A relationship to one column of a key of several is refused, as one to
+/// any column neither the key nor unique; that column declared unique, it
+/// is kept.
+///
+/// Assumptions:
+/// - Users are keyed by `user_id` and `age`; orders link to `user_id`.
+#[test]
+fn a_relationship_to_one_column_of_a_key_of_several_needs_it_unique() {
+    let mut several = description();
+    several.tables[1].primary_key.push("age".into());
+    let error = assemble::check_links(&several, &assemble::HostTypes::default()).unwrap_err();
+    assert_eq!(error.sentence, Sentence::LinkCompositeKey);
+    several.tables[1].unique_columns = vec!["user_id".into()];
+    assert!(assemble::check_links(&several, &assemble::HostTypes::default()).is_ok());
 }

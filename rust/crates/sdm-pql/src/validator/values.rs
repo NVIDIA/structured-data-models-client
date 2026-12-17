@@ -417,6 +417,7 @@ mod tests {
         let table = |cols, pkey: &str, values_of| TableDefinition {
             cols,
             pkey: Some(pkey.to_owned()),
+            unique_cols: Vec::new(),
             time_col: None,
             later_time_cols: Vec::new(),
             end_time_col: None,

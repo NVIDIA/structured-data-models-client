@@ -8,7 +8,7 @@
 //! within a kind fewest steps, then fewest role links, then by link
 //! columns; never the schema's order. And the paths a join's hops make.
 
-use sdm_contract::graph::{GraphColumn, GraphLink, GraphTable, SchemaGraph, SchemaValueTable};
+use sdm_contract::graph::{GraphColumn, GraphLink, GraphTable, SchemaGraph};
 use sdm_contract::names;
 use sdm_contract::ops::{ColumnRef, Dtype, Stype};
 use sdm_contract::plan::{EntityPlan, JoinPath};
@@ -57,6 +57,7 @@ fn shape(tables: &[(&str, &str, Option<&str>, &[&str])], links: &[&str]) -> Sche
                     key: vec![(*key).into()],
                     time_column: time.map(Into::into),
                     later_time_columns: Vec::new(),
+                    unique_columns: Vec::new(),
                     end_time_column: None,
                 }
             })
@@ -275,40 +276,6 @@ fn links_as_short_tie_by_their_columns_whatever_their_names() {
     );
 }
 
-#[test]
-fn a_table_of_values_is_passed_as_one_step_up() {
-    let mut values = shape(
-        &[
-            ("regions", "region_id", None, &["name"]),
-            ("shops", "shop_id", None, &["city", "region_id"]),
-            ("facts", "fact_id", Some("at"), &["city", "amount"]),
-        ],
-        &[
-            "shops.region_id->regions.region_id",
-            "facts.city->shops.city",
-        ],
-    );
-    values.value_tables = vec![SchemaValueTable {
-        name: names::value_table("shops", "city"),
-        key: "city".into(),
-        columns: vec![at("facts.city"), at("shops.city")],
-    }];
-    assert_eq!(
-        routes(&values, "regions.region_id", "facts"),
-        found(&["^facts.city vshops.city ^shops.region_id"])
-    );
-    let planner = Planner::new(&values, &at("regions.region_id")).unwrap();
-    let first = planner
-        .path(&planner.candidates("regions", "facts")[0])
-        .unwrap();
-    assert_eq!(first.steps_len(), 2);
-    assert!(first.steps[0].through_values);
-    assert_eq!(
-        routes(&values, "shops.city", "facts"),
-        found(&["^facts.city"])
-    );
-}
-
 /// The hop from `start` to `end`, each `table.column`.
 fn hop(start: &str, end: &str) -> JoinHop {
     let side = |name: &str| {
@@ -353,7 +320,7 @@ fn a_written_route_is_a_candidate_and_reads_into_its_path() {
         ],
     );
     let city = names::value_table("customers", "city");
-    // Each step as (walked up, through a table of values, keyed).
+    // Each step as (walked up, keyed).
     let cases = [
         (
             shop(),
@@ -365,7 +332,7 @@ fn a_written_route_is_a_candidate_and_reads_into_its_path() {
                 hop("customers.customer_id", "transactions.customer_id"),
             ],
             "^transactions.customer_id ^customers.country_id",
-            vec![(true, false, false), (true, false, false)],
+            vec![(true, false), (true, false)],
         ),
         (
             shop(),
@@ -377,7 +344,7 @@ fn a_written_route_is_a_candidate_and_reads_into_its_path() {
                 hop("sale_promotions.sale_id", "sales.sale_id"),
             ],
             "vsale_promotions.sale_id ^sale_promotions.promotion_id",
-            vec![(false, false, false), (true, false, false)],
+            vec![(false, false), (true, false)],
         ),
         (
             managers,
@@ -386,7 +353,7 @@ fn a_written_route_is_a_candidate_and_reads_into_its_path() {
             "employees".to_owned(),
             vec![hop("employees.employee_id", "employees.manager_id")],
             "^employees.manager_id",
-            vec![(true, false, false)],
+            vec![(true, false)],
         ),
         (
             shop(),
@@ -398,7 +365,7 @@ fn a_written_route_is_a_candidate_and_reads_into_its_path() {
                 hop("customers.customer_id", "transactions.customer_id"),
             ],
             "^transactions.customer_id ^customers.city",
-            vec![(true, false, false), (true, false, false)],
+            vec![(true, false), (true, false)],
         ),
         (
             extended,
@@ -410,7 +377,7 @@ fn a_written_route_is_a_candidate_and_reads_into_its_path() {
                 hop("users.user_id", "events.user_id"),
             ],
             "^events.user_id vprofiles.user_id",
-            vec![(true, false, false), (false, false, true)],
+            vec![(true, false), (false, true)],
         ),
     ];
     for (graph, entity, start, goal, hops, walked, steps) in cases {
@@ -424,7 +391,7 @@ fn a_written_route_is_a_candidate_and_reads_into_its_path() {
         assert_eq!(
             path.steps
                 .iter()
-                .map(|s| (s.up, s.through_values, s.keyed))
+                .map(|s| (s.up, s.keyed))
                 .collect::<Vec<_>>(),
             steps,
             "{entity}"

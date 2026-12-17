@@ -53,8 +53,7 @@ pub(super) fn in_one(asker: &Asker, times: &Times, fetch: &Fetch<'_>) -> Result<
     let hops = fetch.hops()?;
     let mut tables = hops
         .iter()
-        .filter_map(|hop| hop.read.as_ref())
-        .map(|read| &read.table.source)
+        .map(|hop| &hop.read.table.source)
         .chain([&fetch.table.source]);
     Ok(!tables
         .clone()
@@ -130,10 +129,7 @@ fn path_read(
     ends: Vec<i64>,
 ) -> Result<PathRead, CoreError> {
     let hops = fetch.hops()?;
-    let read: Vec<_> = hops
-        .iter()
-        .filter_map(|hop| hop.read.as_ref().map(|read| (hop, read)))
-        .collect();
+    let read: Vec<_> = hops.iter().map(|hop| (hop, &hop.read)).collect();
     let climb = read.iter().filter(|(hop, _)| hop.climbing).count();
     let key = fetch.joined(0, true)?;
     let (first, column) = match read.first() {

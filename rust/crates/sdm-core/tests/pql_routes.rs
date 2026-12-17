@@ -15,7 +15,7 @@ use pql_support::{NoZones, facts, link, profile, schema as named_schema, table};
 use sdm_contract::graph::{GraphColumn, GraphLink, GraphTable, SchemaGraph};
 use sdm_contract::names;
 use sdm_contract::ops::{ColumnRef, Dtype, Stype};
-use sdm_contract::pql::{HopKey, JoinHop, NodeKind};
+use sdm_contract::pql::{Dated, HopKey, JoinHop, NodeKind};
 use sdm_contract::question::Question;
 use sdm_core::pql::{Validation, resolve};
 
@@ -48,6 +48,7 @@ fn schema(keys: usize, plain: bool) -> SchemaGraph {
                 key: vec!["user_id".into()],
                 time_column: None,
                 later_time_columns: Vec::new(),
+                unique_columns: Vec::new(),
                 end_time_column: None,
                 columns: vec![column("user_id", Dtype::Int, Stype::Id)],
             },
@@ -56,6 +57,7 @@ fn schema(keys: usize, plain: bool) -> SchemaGraph {
                 key: vec!["event_id".into()],
                 time_column: Some("at".into()),
                 later_time_columns: Vec::new(),
+                unique_columns: Vec::new(),
                 end_time_column: None,
                 columns: events,
             },
@@ -184,6 +186,7 @@ fn branded() -> SchemaGraph {
         key: vec!["brand_id".into()],
         time_column: None,
         later_time_columns: Vec::new(),
+        unique_columns: Vec::new(),
         end_time_column: None,
         columns: vec![
             column("brand_id", Dtype::Int, Stype::Id),
@@ -773,4 +776,176 @@ fn a_counted_window_reads_its_filter_column_from_the_counted_rows() {
         .expect("a reference from the counted rows");
     assert_eq!(brand.path.tables(), ["orders", "products", "brands"]);
     assert_eq!(brand.path.up(), [true, true]);
+}
+
+/// A query whose route follows a link to a column declared unique is not
+/// answered yet, by name: no read joins on such a column.
+///
+/// Assumptions:
+/// - Sales link to `products.code`, which products declare unique; their
+///   key is `product_id`.
+#[test]
+fn a_route_through_a_link_to_a_unique_column_is_not_answered_yet() {
+    let mut products = table(
+        "products",
+        "product_id",
+        None,
+        &[
+            ("product_id", Dtype::Int, Stype::Id),
+            ("code", Dtype::String, Stype::Categorical),
+        ],
+    );
+    products.unique_columns = vec!["code".into()];
+    let sales = table(
+        "sales",
+        "sale_id",
+        Some("at"),
+        &[
+            ("sale_id", Dtype::Int, Stype::Id),
+            ("code", Dtype::String, Stype::Categorical),
+            ("at", Dtype::Time, Stype::Timestamp),
+        ],
+    );
+    let schema = sdm_schema::graph::with_hidden(SchemaGraph {
+        tables: vec![products, sales],
+        links: vec![link(("sales", "code"), ("products", "code"))],
+        ..SchemaGraph::default()
+    });
+    let error = resolve(
+        "PREDICT COUNT(sales.*, 0, 30, days) FOR EACH products.product_id",
+        &schema,
+        &profile("RELATIONAL"),
+        &facts(),
+        &NoZones,
+    )
+    .unwrap_err();
+    assert_eq!(error.sentence, sdm_contract::Sentence::NotYetMaterialize);
+    assert_eq!(
+        error.fields.get("rule"),
+        Some(&sdm_contract::Detail::text("link_to_a_unique_column"))
+    );
+}
+
+/// `ON` names a table's date as written where the run reads that date on a
+/// parsed copy, as it reads a date stored as text on SQLite: accepted, the
+/// window counts by the copy, and the text keeps the name written.
+///
+/// Assumptions:
+/// - Reviews' time is the hidden copy of `review_date`, as a run that
+///   compares stored times gives it; `review_date` stays their column.
+#[test]
+fn on_names_a_date_the_run_reads_on_a_parsed_copy() {
+    let copy = names::derived_time("review_date");
+    let schema = sdm_schema::graph::with_hidden(SchemaGraph {
+        tables: vec![
+            table(
+                "customers",
+                "customer_id",
+                None,
+                &[("customer_id", Dtype::Int, Stype::Id)],
+            ),
+            table(
+                "orders",
+                "order_id",
+                None,
+                &[
+                    ("order_id", Dtype::Int, Stype::Id),
+                    ("customer_id", Dtype::Int, Stype::Id),
+                ],
+            ),
+            table(
+                "reviews",
+                "review_id",
+                Some(&copy),
+                &[
+                    ("review_id", Dtype::Int, Stype::Id),
+                    ("order_id", Dtype::Int, Stype::Id),
+                    ("review_date", Dtype::String, Stype::Timestamp),
+                    (&copy, Dtype::Time, Stype::Timestamp),
+                ],
+            ),
+        ],
+        links: vec![
+            link(("orders", "customer_id"), ("customers", "customer_id")),
+            link(("reviews", "order_id"), ("orders", "order_id")),
+        ],
+        ..SchemaGraph::default()
+    });
+    let query = "PREDICT COUNT(orders.customer_id -> orders.order_id -> reviews.order_id -> \
+                 reviews.*, 0, 30, days ON reviews.review_date) FOR EACH customers.customer_id";
+    let validation = resolved(query, &schema);
+    let checked = validation.query.as_ref().expect("accepted");
+    let NodeKind::Join { target, .. } = &checked.target.kind else {
+        panic!("{:?}", checked.target)
+    };
+    let NodeKind::Aggregation { time_column, .. } = &target.kind else {
+        panic!("{target:?}")
+    };
+    assert_eq!(time_column.as_ref(), Some(&at("reviews", &copy)));
+    assert_eq!(validation.text.as_deref(), Some(query));
+}
+
+/// `ON` names a parent row's date as written where the run reads that date
+/// on a parsed copy: accepted, each item dated by its order's copy, and the
+/// text keeps the name written.
+///
+/// Assumptions:
+/// - Orders' time is the hidden copy of `placed`; `placed` stays their column.
+/// - Items have no date; each reaches its one order by `order_id`.
+#[test]
+fn on_names_a_parent_row_s_date_the_run_reads_on_a_parsed_copy() {
+    let copy = names::derived_time("placed");
+    let schema = sdm_schema::graph::with_hidden(SchemaGraph {
+        tables: vec![
+            table(
+                "products",
+                "product_id",
+                None,
+                &[("product_id", Dtype::Int, Stype::Id)],
+            ),
+            table(
+                "orders",
+                "order_id",
+                Some(&copy),
+                &[
+                    ("order_id", Dtype::Int, Stype::Id),
+                    ("placed", Dtype::String, Stype::Timestamp),
+                    (&copy, Dtype::Time, Stype::Timestamp),
+                ],
+            ),
+            table(
+                "items",
+                "item_id",
+                None,
+                &[
+                    ("item_id", Dtype::Int, Stype::Id),
+                    ("order_id", Dtype::Int, Stype::Id),
+                    ("product_id", Dtype::Int, Stype::Id),
+                ],
+            ),
+        ],
+        links: vec![
+            link(("items", "order_id"), ("orders", "order_id")),
+            link(("items", "product_id"), ("products", "product_id")),
+        ],
+        ..SchemaGraph::default()
+    });
+    let query = "PREDICT COUNT(items.*, 0, 30, days ON orders.placed) FOR EACH products.product_id";
+    let validation = resolved(query, &schema);
+    let checked = validation.query.as_ref().expect("accepted");
+    let NodeKind::Join { target, .. } = &checked.target.kind else {
+        panic!("{:?}", checked.target)
+    };
+    let NodeKind::Aggregation {
+        time_column, dated, ..
+    } = &target.kind
+    else {
+        panic!("{target:?}")
+    };
+    assert_eq!(time_column.as_ref(), Some(&at("orders", &copy)));
+    assert_eq!(
+        dated,
+        &Dated::Row(vec![hop(("items", "order_id"), ("orders", "order_id"))])
+    );
+    assert_eq!(validation.text.as_deref(), Some(query));
 }

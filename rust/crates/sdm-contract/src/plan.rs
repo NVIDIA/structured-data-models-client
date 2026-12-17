@@ -118,10 +118,6 @@ pub struct PathStep {
     /// Whether the step walks the link up, from the child to the parent;
     /// down otherwise.
     pub up: bool,
-    /// Whether the step goes up into a table of values and the next goes
-    /// straight down out of it: the two count as one step, as the link to a
-    /// repeated column they stand for is one link.
-    pub through_values: bool,
     /// Whether the step, walked down, reaches at most one child row: the
     /// link's child columns are the child table's whole key (a one-to-one
     /// table). Never set on a step walked up.
@@ -145,33 +141,17 @@ pub type PathKey = (Vec<GraphLink>, Vec<bool>);
 
 impl JoinPath {
     /// The path of `links` walked from `start` to `goal`, `up` saying how
-    /// each is walked and `values` which tables are tables of values.
-    pub fn new(
-        start: &str,
-        goal: &str,
-        links: Vec<GraphLink>,
-        up: Vec<bool>,
-        values: &dyn Fn(&str) -> bool,
-    ) -> JoinPath {
-        let through: Vec<bool> = (0..links.len())
-            .map(|at| {
-                up[at]
-                    && values(&links[at].parent)
-                    && up.get(at + 1) == Some(&false)
-                    && links[at + 1].parent == links[at].parent
-            })
-            .collect();
+    /// each is walked.
+    pub fn new(start: &str, goal: &str, links: Vec<GraphLink>, up: Vec<bool>) -> JoinPath {
         JoinPath {
             start: start.to_owned(),
             goal: goal.to_owned(),
             steps: links
                 .into_iter()
                 .zip(up)
-                .zip(through)
-                .map(|((link, up), through_values)| PathStep {
+                .map(|(link, up)| PathStep {
                     link,
                     up,
-                    through_values,
                     keyed: false,
                     estimate: None,
                 })
@@ -217,22 +197,14 @@ impl JoinPath {
         self.steps.iter().map(|s| s.up).collect()
     }
 
-    /// How many steps the path takes, a pass through a table of values, up
-    /// into it and straight down out of it, counted as one.
+    /// How many steps the path takes.
     pub fn steps_len(&self) -> usize {
-        self.step_directions().len()
+        self.steps.len()
     }
 
-    /// Whether each step of the path is walked up, a pass through a table
-    /// of values, up into it and straight down out of it, one step up.
+    /// Whether each step of the path is walked up.
     pub fn step_directions(&self) -> Vec<bool> {
-        let mut steps = Vec::with_capacity(self.steps.len());
-        let mut at = 0;
-        while at < self.steps.len() {
-            steps.push(self.steps[at].up);
-            at += if self.steps[at].through_values { 2 } else { 1 };
-        }
-        steps
+        self.steps.iter().map(|step| step.up).collect()
     }
 
     /// The table a path going down and then up turns at: the last table it
@@ -342,13 +314,11 @@ mod tests {
     /// one down to the entity.
     #[test]
     fn the_climb_is_the_entity_ends_links_up_to_a_parent() {
-        let no = |_: &str| false;
         let up = JoinPath::new(
             "facts",
             "branches",
             vec![link("facts", "accounts"), link("accounts", "branches")],
             vec![true, true],
-            &no,
         );
         assert_eq!(up.climb_len(), 0);
         let shared = JoinPath::new(
@@ -360,7 +330,6 @@ mod tests {
                 link("cards", "branches"),
             ],
             vec![true, true, false],
-            &no,
         );
         assert_eq!(shared.climb_len(), 1);
         let down = JoinPath::new(
@@ -368,7 +337,6 @@ mod tests {
             "facts",
             vec![link("facts", "accounts")],
             vec![false],
-            &no,
         );
         assert_eq!(down.climb_len(), 1);
     }
@@ -392,7 +360,7 @@ mod tests {
 
     /// The path of `link` alone from `start` to `goal`, walked up or down.
     fn one_step(start: &str, goal: &str, link: GraphLink, up: bool) -> JoinPath {
-        JoinPath::new(start, goal, vec![link], vec![up], &|_| false)
+        JoinPath::new(start, goal, vec![link], vec![up])
     }
 
     /// A path's hops start at its goal, the entity's table, and each runs
@@ -412,7 +380,6 @@ mod tests {
                 GraphLink::one("orders", "customer_id", "customers", "customer_id"),
             ],
             vec![false, true],
-            &|_| false,
         );
         assert_eq!(
             bought.hops(),
