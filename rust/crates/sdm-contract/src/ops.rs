@@ -1029,11 +1029,16 @@ pub struct SchemaInference {
     pub key_declared: BTreeSet<String>,
     pub time_declared: BTreeSet<String>,
     pub times: BTreeMap<String, InferredTime>,
+    /// Each link's origin: the schema's links of one column, then its links
+    /// of pairs, each as [`Self::composite_links`] holds it. A link of pairs
+    /// is always declared; one saved with no record has an unknown origin.
     pub links: Vec<LinkOrigin>,
     /// The links between keys of several columns (`composite-keys.md`),
     /// each the foreign key's columns, then the referenced key's, both in
-    /// the referenced key's order. Kept here, never among the schema's
-    /// links of one column; absent on older saved schemas, which hold none.
+    /// the referenced key's order. Each is declared, by the caller as pairs
+    /// or by the source's catalog; none is found by names. Kept here, never
+    /// among the schema's links of one column; absent on older saved
+    /// schemas, which hold none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub composite_links: Vec<Vec<ColumnRef>>,
     /// The columns describing the source left out, in table order; absent
@@ -1057,6 +1062,8 @@ pub enum InferenceOrigin {
     Unknown,
 }
 
+/// Where a link came from: `link` as the schema holds it, two columns for a
+/// link of one column, `2n` for a link of pairs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LinkOrigin {

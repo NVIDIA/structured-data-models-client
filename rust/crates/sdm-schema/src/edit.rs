@@ -99,20 +99,11 @@ pub fn edit(
             if crate::fold::is_composite(link) {
                 let kept = checked_pairs(&description.tables, link, types)?;
                 if !state.composite_links.contains(&kept) {
-                    state.composite_links.push(kept);
-                }
-                return finish(description, state, old_links, edit, declared, warnings);
-            }
-            if let Some((whole, said)) = crate::fold::whole_key(&description.tables, link) {
-                match crate::fold::settled(&description.tables, &whole) {
-                    Ok(kept) => {
-                        if !state.composite_links.contains(&kept) {
-                            state.composite_links.push(kept);
-                            warnings.push(said);
-                        }
-                    }
-                    Err(Some(left_out)) => warnings.push(left_out),
-                    Err(None) => {}
+                    state.composite_links.push(kept.clone());
+                    state.links.push(sdm_contract::ops::LinkOrigin {
+                        link: kept,
+                        origin: sdm_contract::ops::InferenceOrigin::Declared,
+                    });
                 }
                 return finish(description, state, old_links, edit, declared, warnings);
             }
@@ -185,46 +176,6 @@ pub fn edit(
         SchemaEdit::PrimaryKey { table, key } => {
             primary_key(&mut description, table, key, types)?;
             state.key_declared.insert(table.clone());
-            // A key of several columns is linked to by each table holding
-            // every one of its columns by name (`composite-keys.md`, point
-            // 6), as a schema built with that key is.
-            let mut found = Vec::new();
-            for link in crate::fold::links_by_name(&description.tables) {
-                let (_, referenced) = crate::fold::ends(&link);
-                if &referenced[0].table != table {
-                    continue;
-                }
-                if let Ok(kept) = crate::fold::settled(&description.tables, &link)
-                    && !state.composite_links.contains(&kept)
-                {
-                    state.composite_links.push(kept.clone());
-                    found.push(kept);
-                }
-            }
-            // A column of a link of several columns refers through it: a
-            // link of its own that a name guessed is dropped, as a schema
-            // built with the key never guesses one. A declared one stays.
-            let covered: std::collections::BTreeSet<(&str, &str)> = found
-                .iter()
-                .flat_map(|link| crate::fold::ends(link).0)
-                .map(|c| (c.table.as_str(), c.column.as_str()))
-                .collect();
-            let guessed = |link: &Vec<ColumnRef>| {
-                covered.contains(&(link[0].table.as_str(), link[0].column.as_str()))
-                    && state.links.iter().any(|origin| {
-                        &origin.link == link
-                            && origin.origin == sdm_contract::ops::InferenceOrigin::Inferred
-                    })
-            };
-            let dropped: Vec<Vec<ColumnRef>> = description
-                .links
-                .iter()
-                .filter(|l| guessed(l))
-                .cloned()
-                .collect();
-            description.links.retain(|l| !dropped.contains(l));
-            state.links.retain(|origin| !dropped.contains(&origin.link));
-            warnings.extend(crate::fold::read(&found));
             // No link is left pointing at a column neither the key nor unique.
             crate::assemble::check_links(&description, types)?;
         }
@@ -278,16 +229,12 @@ pub fn edit(
         }
         SchemaEdit::LeaveOut { table, column } => leave_out(&mut description, table, column)?,
         SchemaEdit::Relationships { links } => {
-            let whole;
-            (warnings, whole) = relationships(&mut description, links, types)?;
-            for kept in whole {
-                if !state.composite_links.contains(&kept) {
-                    state.composite_links.push(kept);
-                }
-            }
+            // The list given replaces every link held, of pairs too.
+            (warnings, state.composite_links) = relationships(&mut description, links, types)?;
             state.links = description
                 .links
                 .iter()
+                .chain(&state.composite_links)
                 .map(|link| sdm_contract::ops::LinkOrigin {
                     link: link.clone(),
                     origin: sdm_contract::ops::InferenceOrigin::Declared,
@@ -774,7 +721,8 @@ fn leave_out(
 /// (`_check_relationships`), a column of exact numbers read as the links
 /// read it ([`read_exact_numbers`]), the links each once in their order, the
 /// warnings of two tables naming each other and of one table reaching
-/// another through several columns, and the schema's marks derived again.
+/// another through several columns, and the schema's marks derived again;
+/// with the links of pairs given, each in its key's order.
 fn relationships(
     description: &mut SourceDescription,
     links: &[Given<Vec<ColumnRef>>],
@@ -789,7 +737,6 @@ fn relationships(
     read_exact_numbers(&mut description.tables, &readable);
     let mut given = Vec::with_capacity(links.len());
     let mut composite = Vec::new();
-    let mut said_whole = Vec::new();
     for link in links {
         let Given::Value(link) = link else {
             let refused = |sentence| {
@@ -806,19 +753,9 @@ fn relationships(
             });
         };
         if crate::fold::is_composite(link) {
-            composite.push(checked_pairs(&description.tables, link, types)?);
-            continue;
-        }
-        // A link to one column of a key of several, its table holding the
-        // others, is the link of the whole key (`composite-keys.md`, point 7).
-        if let Some((whole, said)) = crate::fold::whole_key(&description.tables, link) {
-            match crate::fold::settled(&description.tables, &whole) {
-                Ok(kept) => {
-                    said_whole.push(said);
-                    composite.push(kept);
-                }
-                Err(Some(left_out)) => said_whole.push(left_out),
-                Err(None) => {}
+            let kept = checked_pairs(&description.tables, link, types)?;
+            if !composite.contains(&kept) {
+                composite.push(kept);
             }
             continue;
         }
@@ -826,8 +763,7 @@ fn relationships(
         given.push(link.clone());
     }
     let settled = once(given);
-    let mut warnings = said_whole;
-    warnings.extend(name_each_other(&settled));
+    let mut warnings = name_each_other(&settled);
     warnings.extend(two_ways(&settled));
     description.links = settled;
     mark_keys(description);

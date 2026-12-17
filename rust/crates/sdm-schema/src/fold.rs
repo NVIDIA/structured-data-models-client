@@ -13,9 +13,10 @@
 //! ([`names::folded_key`]), so the engine's graph and the labels see one
 //! column at each end of every link ([`operational`]). The
 //! values are folded by `sdm-engine` alone; this module names the columns,
-//! and decides which links are kept.
+//! and decides which links are kept. A link of several columns exists only
+//! where the caller or the source's catalog declares it, never by names.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use sdm_contract::graph::FoldedKey;
 use sdm_contract::names::{self, columns_text};
@@ -259,105 +260,6 @@ fn ordered(
         }
     }
     Ok(ordered)
-}
-
-/// The composite links `tables` make by name (`composite-keys.md`, point
-/// 6): each table holding every column of another table's primary key of
-/// several columns, by name, refers to it. A key of several columns that
-/// more than one table is keyed by, as a set, links nothing, as a name
-/// several tables are keyed by links nothing among links of one column;
-/// and two tables keyed by the same columns do not refer to each other.
-pub fn links_by_name(tables: &[DescribedTable]) -> Vec<Link> {
-    let set = |key: &[String]| key.iter().cloned().collect::<BTreeSet<_>>();
-    let mut keyed: BTreeMap<BTreeSet<String>, Vec<&DescribedTable>> = BTreeMap::new();
-    for target in tables.iter().filter(|t| t.primary_key.len() > 1) {
-        keyed
-            .entry(set(&target.primary_key))
-            .or_default()
-            .push(target);
-    }
-    let mut links = Vec::new();
-    for (columns, targets) in keyed {
-        let [target] = targets.as_slice() else {
-            continue;
-        };
-        for source in tables {
-            if source.name == target.name
-                || set(&source.primary_key) == columns
-                || !target
-                    .primary_key
-                    .iter()
-                    .all(|c| source.columns.iter().any(|held| &held.name == c))
-            {
-                continue;
-            }
-            links.push(
-                target
-                    .primary_key
-                    .iter()
-                    .map(|c| ColumnRef {
-                        table: source.name.clone(),
-                        column: c.clone(),
-                    })
-                    .chain(target.primary_key.iter().map(|c| ColumnRef {
-                        table: target.name.clone(),
-                        column: c.clone(),
-                    }))
-                    .collect(),
-            );
-        }
-    }
-    links
-}
-
-/// `link`, a link of one column given to one column of a primary key of
-/// several, read as the link of the whole key where its table holds every
-/// other column of that key by name (`composite-keys.md`, point 7), with
-/// the warning saying so; none otherwise.
-pub fn whole_key(tables: &[DescribedTable], link: &[ColumnRef]) -> Option<(Link, CoreWarning)> {
-    let [foreign, referenced] = link else {
-        return None;
-    };
-    let target = table(tables, &referenced.table)?;
-    let source = table(tables, &foreign.table)?;
-    if target.primary_key.len() < 2 || !target.primary_key.contains(&referenced.column) {
-        return None;
-    }
-    let mut foreign_columns = Vec::with_capacity(target.primary_key.len());
-    for part in &target.primary_key {
-        let named = if part == &referenced.column {
-            &foreign.column
-        } else {
-            part
-        };
-        if !source.columns.iter().any(|c| &c.name == named) {
-            return None;
-        }
-        foreign_columns.push(ColumnRef {
-            table: source.name.clone(),
-            column: named.clone(),
-        });
-    }
-    let whole: Link = foreign_columns
-        .into_iter()
-        .chain(target.primary_key.iter().map(|c| ColumnRef {
-            table: target.name.clone(),
-            column: c.clone(),
-        }))
-        .collect();
-    let said = warning(
-        Sentence::CompositeLinkWhole,
-        "a link to one column of a key of several columns is read as the whole key",
-        vec![
-            ("source_table", Detail::text(&foreign.table)),
-            ("source_column", Detail::text(&foreign.column)),
-            ("target_table", Detail::text(&referenced.table)),
-            ("target_column", Detail::text(&referenced.column)),
-            ("key", texts(&target.primary_key)),
-            ("link", Detail::text(link_text(&whole))),
-        ],
-    );
-    Some((whole, said))
 }
 
 /// The warning naming the composite links a schema was built with, by

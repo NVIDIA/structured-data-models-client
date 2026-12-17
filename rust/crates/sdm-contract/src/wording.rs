@@ -519,10 +519,10 @@ pub fn template(sentence: Sentence) -> Template {
         ),
         S::NoTable => said(r#"no table {table!r} in this schema; it has {tables!r}"#),
         S::KeyNotNames => said(
-            r#"a primary key of {table!r} names a column or a sequence of them, and the one given is neither"#,
+            r#"a primary key of {table!r} names one column or several columns together, and the one given is neither"#,
         ),
         S::KeyNotNamesGiven => {
-            said(r#"a primary key names a column or a sequence of them, got {given}"#)
+            said(r#"a primary key names one column or several columns together, got {given}"#)
         }
         S::TimeColumnNotAName => said(
             r#"table {table!r} has no column of the name given: a time column is named by its name, as text"#,
@@ -576,7 +576,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"{source_table}.{source_column} -> {target_table}.{target_column} does not join to a primary key or a unique column: table {target_table!r} has no primary key. Declare {target_column!r} unique, or remove the relationship"#,
         ),
         S::LinkCompositeKey => said(
-            r#"{source_table}.{source_column} -> {target_table}.{target_column} points at {target_table!r}, whose primary key is {key!r}. An edge joins one column to one key, so a table with a composite key cannot be the target of a relationship. To link a key of several columns, name the referring columns as the key's columns are named, or declare the foreign key in the source; to link one of its columns, declare that column unique"#,
+            r#"{source_table}.{source_column} -> {target_table}.{target_column} points at one column of the primary key of {target_table!r}, which is {key!r}. One column of a key of several columns cannot be the target of a relationship. To link the key, give the relationship as pairs, each referring column with the key column it refers to, or declare the foreign key in the source; to link that one column, declare that column unique"#,
         ),
         S::LinkTypes => said(
             r#"{source_table}.{source_column} -> {target_table}.{target_column} joins {source_dtype!r} to {target_dtype!r}, which cannot match. Give both columns the same kind of value"#,
@@ -1160,9 +1160,6 @@ pub fn template(sentence: Sentence) -> Template {
         S::RelationshipTargetRepeated => said(
             "{target} assigns the same non-missing key to more than one row ({duplicates:,} extra rows). A unique relationship requires one target row per key.",
         ),
-        S::RelationshipUnlinked => said(
-            "{source} has {missing:,} missing and {unmatched:,} unmatched keys for {target}. Fix these rows or explicitly allow them to remain unlinked. Unlinked rows contribute to no linked total.",
-        ),
         S::RelationshipUnlinkedAllowed => said(
             "{source} has {missing:,} missing and {unmatched:,} unmatched keys for {target}. These rows remain unlinked and contribute to no linked total.",
         ),
@@ -1259,10 +1256,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"{column} is read on each '{home}' row as the '{table}' row it reaches is now, whatever the anchor time, so a value changed after it is seen. To read the value as it was, keep it on '{home}' itself."#,
         ),
         S::CompositeLinksRead => said(
-            r#"Read {links!a} as link(s) between keys of several columns. A query follows each through all of its columns together; the schema's relationships list links of one column only, so these are not among them."#,
-        ),
-        S::CompositeLinkWhole => said(
-            r#"{source_table}.{source_column} -> {target_table}.{target_column} names one column of the primary key of {target_table!r}, which is {key!l}. {source_table!r} holds every column of that key by name, so the link is read as the whole key: {link}."#,
+            r#"Read {links!a} as link(s) between keys of several columns. A query follows each through all of its columns together."#,
         ),
         S::CompositeLinkTypes => said(
             r#"{link} is left out: {source_table}.{source_column} holds {source_dtype!r} where {target_table}.{target_column} holds {target_dtype!r}, which cannot match. Store the two as one type if they are the same identifier."#,

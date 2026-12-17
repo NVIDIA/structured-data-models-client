@@ -105,16 +105,23 @@ fn tables() -> Vec<(&'static str, RecordBatch)> {
 fn edits() -> Vec<Value> {
     let key = |table: &str, columns: &[&str]| json!({"edit": "primary_key", "table": table, "key": {"value": columns}});
     let link = |child: &str, column: &str, parent: &str| json!({"value": [{"table": child, "column": column}, {"table": parent, "column": column}]});
+    let date = link("facts", "date_id", "dates");
+    let pairs = json!({"value": [
+        {"table": "facts", "column": "p1_id"},
+        {"table": "facts", "column": "part"},
+        {"table": "p1", "column": "p1_id"},
+        {"table": "p1", "column": "part"}
+    ]});
     vec![
         key("dates", &["date_id"]),
         key("facts", &["fid"]),
+        // A link a name found to one column of `p1`'s key stops that key
+        // being set: the links go first, the link of pairs after the key.
+        json!({"edit": "relationships", "links": [date.clone()]}),
         key("p1", &["p1_id", "part"]),
         json!({"edit": "time_column", "table": "dates", "column": {"value": "date"}}),
         json!({"edit": "time_column", "table": "facts", "column": {"value": null}}),
-        json!({"edit": "relationships", "links": [
-            link("facts", "date_id", "dates"),
-            link("facts", "p1_id", "p1"),
-        ]}),
+        json!({"edit": "relationships", "links": [date, pairs]}),
     ]
 }
 

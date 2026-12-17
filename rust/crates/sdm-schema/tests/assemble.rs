@@ -1344,3 +1344,36 @@ fn a_relationship_to_one_column_of_a_key_of_several_needs_it_unique() {
     several.tables[1].unique_columns = vec!["user_id".into()];
     assert!(assemble::check_links(&several, &assemble::HostTypes::default()).is_ok());
 }
+
+/// Tables read from a source whose catalog declares no foreign key get no
+/// link of pairs from matching names: a table holding every column of
+/// another's key of several columns is not linked to it.
+///
+/// Assumptions:
+/// - `offers` is keyed by `(offer_id, product_id)`; `lines` holds both
+///   columns; the catalog declares no link.
+#[test]
+fn tables_read_from_a_source_get_no_link_of_pairs_from_names() {
+    let mut offers = table(
+        "offers",
+        vec![
+            column("offer_id", Dtype::Int, Stype::Id),
+            column("product_id", Dtype::Int, Stype::Id),
+            column("price", Dtype::Float, Stype::Numerical),
+        ],
+        None,
+    );
+    offers.primary_key = vec!["offer_id".into(), "product_id".into()];
+    let lines = table(
+        "lines",
+        vec![
+            column("line_id", Dtype::Int, Stype::Id),
+            column("offer_id", Dtype::Int, Stype::Numerical),
+            column("product_id", Dtype::Int, Stype::Numerical),
+        ],
+        Some("line_id"),
+    );
+    let made = made_of(vec![lines, offers], vec![]);
+    assert!(sdm_schema::fold::composite_links(made.description.inference.as_ref()).is_empty());
+    assert!(made.description.links.is_empty());
+}

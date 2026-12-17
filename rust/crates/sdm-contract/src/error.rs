@@ -1105,7 +1105,6 @@ sentences! {
     ReservedNames = "reserved_names", E::InvalidRequest;
     SchemaRefinement = "schema_refinement", E::InvalidRequest;
     RelationshipTargetRepeated = "relationship_target_repeated", E::InvalidRequest;
-    RelationshipUnlinked = "relationship_unlinked", E::InvalidRequest;
     RelationshipUnlinkedAllowed = "relationship_unlinked_allowed", W::FrameSchema;
     RelationshipUnlinkedUncounted = "relationship_unlinked_uncounted", W::FrameSchema;
     SchemaLinkUnread = "schema_link_unread", E::InvalidRequest;
@@ -1141,7 +1140,6 @@ sentences! {
     NoUniqueForeignKey = "no_unique_foreign_key", E::InvalidRequest;
     ReferenceReadAsNow = "reference_read_as_now", W::RouteChosen;
     CompositeLinksRead = "composite_links_read", W::CompositeLinks;
-    CompositeLinkWhole = "composite_link_whole", W::CompositeLinks;
     CompositeLinkTypes = "composite_link_types", W::CompositeLinks;
     CompositeLinkNotTheKey = "composite_link_not_the_key", W::CompositeLinks;
     ValuesReadAsNow = "values_read_as_now", W::ValueEntity;

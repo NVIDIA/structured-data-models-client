@@ -308,29 +308,11 @@ fn assemble_described(
     infer_by_name: bool,
 ) -> Result<Assembled, CoreError> {
     let mut warnings = Vec::new();
-    // The composite links kept (`composite-keys.md`), and those read from a
-    // link given to one column of a key of several, which their own
-    // warning names.
+    // The links of several columns kept (`composite-keys.md`): the caller's,
+    // or else the catalog's. None is found by names.
     let mut composite: Vec<Link> = Vec::new();
-    let mut whole: Vec<Link> = Vec::new();
-    // Those the caller stated as pairs, which need no word either.
+    // Those the caller stated as pairs, which need no word.
     let mut stated: Vec<Link> = Vec::new();
-    fn keep(
-        described: &[DescribedTable],
-        link: &[ColumnRef],
-        composite: &mut Vec<Link>,
-        warnings: &mut Vec<CoreWarning>,
-    ) {
-        match fold::settled(described, link) {
-            Ok(kept) => {
-                if !composite.contains(&kept) {
-                    composite.push(kept);
-                }
-            }
-            Err(Some(said)) => warnings.push(said),
-            Err(None) => {}
-        }
-    }
     let links = if let Some(given) = given.relationships {
         // The caller's, each held to the columns and the join as given,
         // each column of exact numbers read as the links given read it.
@@ -378,6 +360,9 @@ fn assemble_described(
                 ));
             }
         }
+        // The given replace the catalog's links, of pairs too. A link to
+        // one column of a key of several is refused unless that column is
+        // declared unique ([`checked`]).
         for link in given {
             if fold::is_composite(link) {
                 let kept = checked_pairs(&described, link, &HostTypes::default())?;
@@ -387,37 +372,8 @@ fn assemble_described(
                 stated.push(kept);
                 continue;
             }
-            if let Some((link, said)) = fold::whole_key(&described, link) {
-                let before = composite.len();
-                keep(&described, &link, &mut composite, &mut warnings);
-                if composite.len() > before {
-                    warnings.push(said);
-                    whole.extend(composite.last().cloned());
-                }
-                continue;
-            }
             checked(&described, link, &HostTypes::default())?;
             kept.push(link.clone());
-        }
-        // A link of several columns the source declares is kept beside
-        // the given ones.
-        for link in declared.iter().filter(|link| fold::is_composite(link)) {
-            keep(&described, link, &mut composite, &mut warnings);
-        }
-        // A nonempty scalar relationship list retains the existing compound
-        // name-inference behavior. An explicit empty list requests no inferred
-        // links; authoritative catalog declarations above remain intact.
-        if infer_by_name && !given.is_empty() {
-            for link in fold::links_by_name(&described) {
-                let (foreign, referenced) = fold::ends(&link);
-                let held_already = composite.iter().any(|kept| {
-                    let (f, r) = fold::ends(kept);
-                    f[0].table == foreign[0].table && r[0].table == referenced[0].table
-                });
-                if !held_already {
-                    keep(&described, &link, &mut composite, &mut warnings);
-                }
-            }
         }
         kept
     } else {
@@ -426,25 +382,20 @@ fn assemble_described(
             .cloned()
             .partition(|link| fold::is_composite(link));
         for link in &several {
-            keep(&described, link, &mut composite, &mut warnings);
-        }
-        if infer_by_name {
-            for link in fold::links_by_name(&described) {
-                let (foreign, referenced) = fold::ends(&link);
-                let declared_already = composite.iter().any(|kept| {
-                    let (f, r) = fold::ends(kept);
-                    f[0].table == foreign[0].table && r[0].table == referenced[0].table
-                });
-                if !declared_already {
-                    keep(&described, &link, &mut composite, &mut warnings);
+            match fold::settled(&described, link) {
+                Ok(kept) => {
+                    if !composite.contains(&kept) {
+                        composite.push(kept);
+                    }
                 }
+                Err(Some(said)) => warnings.push(said),
+                Err(None) => {}
             }
         }
         // The declared, then those inferred by name whose foreign key no
         // declared one covers, each kept only where it can join. A column
-        // of a link of several columns kept is covered too, declared or
-        // found by its names: what it refers to is settled, so no name
-        // guesses another.
+        // of a link of several columns kept is covered too: what it refers
+        // to is settled, so no name guesses another.
         let covered: BTreeSet<(&str, &str)> = declared
             .iter()
             .chain(&composite)
@@ -479,7 +430,7 @@ fn assemble_described(
     };
     let unsaid: Vec<Link> = composite
         .iter()
-        .filter(|link| !whole.contains(link) && !stated.contains(link))
+        .filter(|link| !stated.contains(link))
         .cloned()
         .collect();
     warnings.extend(fold::read(&unsaid));
@@ -502,6 +453,7 @@ fn assemble_described(
                 )
             })
             .collect(),
+        // A link of pairs is declared, by the caller or the catalog.
         links: links
             .iter()
             .map(|link| ops::LinkOrigin {
@@ -512,6 +464,10 @@ fn assemble_described(
                     ops::InferenceOrigin::Inferred
                 },
             })
+            .chain(composite.iter().map(|link| ops::LinkOrigin {
+                link: link.clone(),
+                origin: ops::InferenceOrigin::Declared,
+            }))
             .collect(),
         composite_links: composite,
         left_out: Vec::new(),
@@ -1085,7 +1041,7 @@ pub(crate) fn no_table<'a>(
     .with_field("tables", sorted_names(tables))
 }
 
-/// A key the host could not write as a column or a sequence of them
+/// A key the host could not write as one column or several columns
 /// (`unreadable`), refused alike by `describe_source` and `edit_schema`,
 /// `field` each operation's own, naming the value as the
 /// host spelled it, where it did (`given`).
@@ -1093,7 +1049,7 @@ pub(crate) fn key_not_names(table: &str, field: &str, spelled: Option<&str>) -> 
     let refused = |sentence| {
         invalid(
             sentence,
-            "a primary key names a column or a sequence of them",
+            "a primary key names one column or several columns together",
             field,
         )
         .with_field("table", Detail::text(table))
