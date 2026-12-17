@@ -7,10 +7,7 @@
 //! `FOR EACH T.c`, where `c` is not `T`'s primary key,
 //! predicts once per distinct value of `c`: the entity is a table of the
 //! values, `V(T.c)`, which joins the schema a query is
-//! resolved against, with a link `T.c -> V`. A link the schema holds to a
-//! column that is not its table's key (issue 5) goes through the same kind
-//! of table: `A.x -> V(B.y)` and `B.y -> V(B.y)`, so a value no row of `B`
-//! holds still has a row of its own.
+//! resolved against, with a link `T.c -> V`.
 //!
 //! The caller resolves `FOR EACH T.c` and joins the tables of values into
 //! the schema before the query is resolved (`sdm-plan`), and hands both in
@@ -45,10 +42,8 @@ pub struct ValueTable {
     /// The table's key: the values, under the name of the column holding
     /// them.
     pub key: String,
-    /// The columns linked to the table, each of whose distinct values is a
-    /// row of it: the entity's column alone, or both ends of a link to a
-    /// column that is not unique, the referenced end last. The last
-    /// column's rows are the members its size feature counts.
+    /// The column linked to the table, whose distinct values are its rows:
+    /// the entity's. Its rows are the members its size feature counts.
     pub columns: Vec<ColumnKey>,
     /// The entity's column, where the query predicts for each value.
     pub entity: Option<ColumnKey>,

@@ -332,12 +332,12 @@ impl ModelValidator<'_> {
         if let Some(aggr) = ast::aggr(node) {
             let target = ast::target(node).expect("an aggregation has a target");
             let numerical = ast::dtype(&target).is_some_and(|d| d.is_numerical());
-            // What a target asks is predicted, so a value it returns must be
-            // one a model predicts: a number, a category or an ID. A count
-            // is a number whatever its column holds. Inside a condition the
-            // client computes the aggregation and nothing is predicted, so
-            // every column it can read is allowed (`aggregation-types.md`).
+            // A target predicts a number, a category or an ID; a count is a
+            // number. A condition computes its value from any column, but
+            // `MIN` and `MAX` order no category or ID held as text anywhere.
             let stype = ast::stype(&target);
+            let ordered_as_text = matches!(aggr, AggregationType::Min | AggregationType::Max)
+                && matches!(stype, Some(Stype::Categorical | Stype::Id));
             let predicted = matches!(
                 stype,
                 Some(Stype::Numerical | Stype::Categorical | Stype::Id)
@@ -354,7 +354,7 @@ impl ModelValidator<'_> {
                 };
             if !numerical
                 && aggr != AggregationType::ListDistinct
-                && !any_predicted
+                && (!any_predicted || ordered_as_text)
                 && !self.permits.non_numeric_aggregation
             {
                 response.errors.push(ValidationError::new(

@@ -581,7 +581,7 @@ impl TypeValidator<'_> {
         if matches!(aggr, A::Min | A::Max)
             && !matches!(
                 target_stype,
-                Stype::Numerical | Stype::Text | Stype::Timestamp | Stype::Categorical | Stype::Id
+                Stype::Numerical | Stype::Text | Stype::Timestamp
             )
         {
             response.warnings.push(ValidationWarning::new(
