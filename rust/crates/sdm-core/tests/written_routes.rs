@@ -4,7 +4,8 @@
 
 //! A route written in the query, customers to their orders to the orders'
 //! items, read over in-memory frames: its labels, and the rows its model
-//! input holds, against the times of every table on the way.
+//! input holds, against the times of every table on the way. Also the
+//! labels of a route through a link to a timestamp key.
 
 #[allow(
     dead_code,
@@ -172,29 +173,7 @@ impl Shop {
     /// The schema the frames are described with, the orders' `placed`
     /// their time column where `orders_dated`, a plain column otherwise.
     fn schema(&self, orders_dated: bool) -> Value {
-        let tables = self.tables();
-        let names: Vec<&str> = tables.iter().map(|(name, _)| *name).collect();
-        let mut attached: Attachments = [(AttachmentId(1), bytes(&names))].into();
-        for (at, (_, data)) in tables.into_iter().enumerate() {
-            attached.insert(AttachmentId(2 + at as u32), Attachment::Arrow(data));
-        }
-        let mut run = start(
-            Operation::DescribeFrameTables(DescribeFrameTables {
-                names: AttachmentId(1),
-                tables: (0..3).map(|at| AttachmentId(2 + at)).collect(),
-            }),
-            attached,
-        );
-        let Step::Done {
-            result: OperationResult::DirectValue(value),
-        } = run.next().unwrap()
-        else {
-            panic!("the frames were not described")
-        };
-        let Some(Attachment::Bytes(schema)) = run.take_attachment(value.value) else {
-            panic!("no schema")
-        };
-        let mut schema: Value = serde_json::from_slice(&schema).unwrap();
+        let mut schema = described(self.tables());
         let orders = schema["tables"]
             .as_array_mut()
             .unwrap()
@@ -211,31 +190,150 @@ impl Shop {
 
     /// The frame graph of these rows under `schema`.
     fn graph(&self, schema: &Value) -> Attachment {
-        let tables = self.tables();
-        let names: Vec<&str> = tables.iter().map(|(name, _)| *name).collect();
-        let mut attached: Attachments = [
-            (AttachmentId(1), bytes(schema)),
-            (AttachmentId(2), bytes(&names)),
-        ]
-        .into();
-        for (at, (_, data)) in tables.into_iter().enumerate() {
-            attached.insert(AttachmentId(3 + at as u32), Attachment::Arrow(data));
+        prepared(self.tables(), schema)
+    }
+}
+
+/// The schema the frames `tables` are described with.
+fn described(tables: Vec<(&'static str, ArrowData)>) -> Value {
+    let names: Vec<&str> = tables.iter().map(|(name, _)| *name).collect();
+    let count = tables.len() as u32;
+    let mut attached: Attachments = [(AttachmentId(1), bytes(&names))].into();
+    for (at, (_, data)) in tables.into_iter().enumerate() {
+        attached.insert(AttachmentId(2 + at as u32), Attachment::Arrow(data));
+    }
+    let mut run = start(
+        Operation::DescribeFrameTables(DescribeFrameTables {
+            names: AttachmentId(1),
+            tables: (0..count).map(|at| AttachmentId(2 + at)).collect(),
+        }),
+        attached,
+    );
+    let Step::Done {
+        result: OperationResult::DirectValue(value),
+    } = run.next().unwrap()
+    else {
+        panic!("the frames were not described")
+    };
+    let Some(Attachment::Bytes(schema)) = run.take_attachment(value.value) else {
+        panic!("no schema")
+    };
+    serde_json::from_slice(&schema).unwrap()
+}
+
+/// The frame graph of the frames `tables` under `schema`.
+fn prepared(tables: Vec<(&'static str, ArrowData)>, schema: &Value) -> Attachment {
+    let names: Vec<&str> = tables.iter().map(|(name, _)| *name).collect();
+    let count = tables.len() as u32;
+    let mut attached: Attachments = [
+        (AttachmentId(1), bytes(schema)),
+        (AttachmentId(2), bytes(&names)),
+    ]
+    .into();
+    for (at, (_, data)) in tables.into_iter().enumerate() {
+        attached.insert(AttachmentId(3 + at as u32), Attachment::Arrow(data));
+    }
+    let mut run = start(
+        Operation::PrepareFrameGraph(PrepareFrameGraph {
+            schema: AttachmentId(1),
+            names: AttachmentId(2),
+            tables: (0..count).map(|at| AttachmentId(3 + at)).collect(),
+        }),
+        attached,
+    );
+    let Step::Done {
+        result: OperationResult::PreparedFrameGraph(prepared),
+    } = run.next().unwrap()
+    else {
+        panic!("the frame graph was not prepared")
+    };
+    run.take_attachment(prepared.graph).expect("a frame graph")
+}
+
+/// Accounts; balances, one each day, keyed by their snapshot timestamp,
+/// which is also their time, each of one account, as `(day, account)`;
+/// and events pointing at a snapshot by its key, as `(event, day)`, with
+/// no time of their own. Days are counted from the anchor.
+struct Snapshots {
+    balances: Vec<(i64, i64)>,
+    events: Vec<(i64, i64)>,
+}
+
+impl Snapshots {
+    /// Snapshots inside the 30 days after the anchor, and before and after
+    /// them, of each account.
+    fn new() -> Snapshots {
+        Snapshots {
+            balances: vec![(-5, 1), (2, 1), (10, 2), (20, 3), (25, 1), (31, 2), (40, 3)],
+            events: vec![
+                (1, 2),
+                (2, 2),
+                (3, 10),
+                (4, 20),
+                (5, 25),
+                (6, -5),
+                (7, 31),
+                (8, 40),
+                (9, 25),
+            ],
         }
-        let mut run = start(
-            Operation::PrepareFrameGraph(PrepareFrameGraph {
-                schema: AttachmentId(1),
-                names: AttachmentId(2),
-                tables: (0..3).map(|at| AttachmentId(3 + at)).collect(),
-            }),
-            attached,
-        );
-        let Step::Done {
-            result: OperationResult::PreparedFrameGraph(prepared),
-        } = run.next().unwrap()
-        else {
-            panic!("the frame graph was not prepared")
-        };
-        run.take_attachment(prepared.graph).expect("a frame graph")
+    }
+
+    fn tables(&self) -> Vec<(&'static str, ArrowData)> {
+        let accounts = arrow(vec![(
+            "account_id",
+            Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+        )]);
+        let balances = arrow(vec![
+            (
+                "snapshot",
+                days(&self.balances.iter().map(|b| b.0).collect::<Vec<_>>()),
+            ),
+            (
+                "account_id",
+                Arc::new(Int64Array::from_iter_values(
+                    self.balances.iter().map(|b| b.1),
+                )),
+            ),
+        ]);
+        let events = arrow(vec![
+            (
+                "event_id",
+                Arc::new(Int64Array::from_iter_values(
+                    self.events.iter().map(|e| e.0),
+                )),
+            ),
+            (
+                "snapshot",
+                days(&self.events.iter().map(|e| e.1).collect::<Vec<_>>()),
+            ),
+        ]);
+        vec![
+            ("accounts", accounts),
+            ("balances", balances),
+            ("events", events),
+        ]
+    }
+
+    /// The frame graph with balances keyed by their snapshot, the events
+    /// linked to it, and no time on the events.
+    fn graph(&self) -> Attachment {
+        let mut schema = described(self.tables());
+        for table in schema["tables"].as_array_mut().unwrap() {
+            match table["name"].as_str() {
+                Some("balances") => table["primary_key"] = serde_json::json!(["snapshot"]),
+                Some("events") => table["time_column"] = Value::Null,
+                _ => {}
+            }
+        }
+        schema["links"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!([
+                {"table": "events", "column": "snapshot"},
+                {"table": "balances", "column": "snapshot"}
+            ]));
+        prepared(self.tables(), &schema)
     }
 }
 
@@ -247,11 +345,11 @@ fn anchor() -> Scalar {
     }
 }
 
-/// Each customer's label at the anchor, by customer, as the labels
-/// operation reads them over `graph`.
-fn labels(graph: Attachment) -> Vec<(i64, f64)> {
+/// Each entity's label at the anchor, by entity, as the labels operation
+/// reads `query` over `graph`.
+fn labels(graph: Attachment, query: &str) -> Vec<(i64, f64)> {
     let call = LabelsCall {
-        query: Question::text(QUERY),
+        query: Question::text(query),
         size: 10,
         max_iterations: 1,
         anchor_time: Some(anchor()),
@@ -407,8 +505,8 @@ fn dated(payload: &Value, half: &str, table: &str, column: &str) -> Vec<(i64, i6
 #[test]
 fn a_middle_table_s_time_changes_no_label() {
     let shop = Shop::new();
-    let undated = labels(shop.graph(&shop.schema(false)));
-    let dated = labels(shop.graph(&shop.schema(true)));
+    let undated = labels(shop.graph(&shop.schema(false)), QUERY);
+    let dated = labels(shop.graph(&shop.schema(true)), QUERY);
     assert_eq!(dated, undated);
     assert_eq!(dated[2], (3, 13.0));
 }
@@ -427,7 +525,7 @@ fn a_middle_table_s_time_changes_no_label() {
 fn a_written_route_labels_each_entity_along_it() {
     let shop = Shop::new();
     assert_eq!(
-        labels(shop.graph(&shop.schema(true))),
+        labels(shop.graph(&shop.schema(true)), QUERY),
         [(1, 8.0), (2, 2.0), (3, 13.0)]
     );
 }
@@ -505,4 +603,26 @@ fn a_middle_row_after_the_anchor_is_still_followed_into_an_earlier_label() {
         before["context"]["related_tables"]
     );
     assert_eq!(after["predict"], before["predict"]);
+}
+
+/// A path written through a link to a timestamp key labels each account by
+/// its events whose snapshot falls in the 30 days after the anchor.
+///
+/// Assumptions:
+/// - Balances are keyed by their snapshot timestamp, which is also their
+///   time; events have no time, so they count by their snapshot's.
+/// - The expected values were counted by hand from the rows in
+///   [`Snapshots::new`]: account 1's snapshots on days 2 and 25 hold events
+///   1, 2, 5 and 9, while its day -5 (event 6) is before the window, so 4;
+///   account 2's day 10 holds event 3 and its day 31 (event 7) is after,
+///   so 1; account 3's day 20 holds event 4 and its day 40 (event 8) is
+///   after, so 1.
+#[test]
+fn a_written_path_through_a_timestamp_key_labels_each_account() {
+    let query = "PREDICT COUNT(balances.account_id -> balances.snapshot -> \
+                 events.snapshot -> events.*, 0, 30, days) FOR EACH accounts.account_id";
+    assert_eq!(
+        labels(Snapshots::new().graph(), query),
+        [(1, 4.0), (2, 1.0), (3, 1.0)]
+    );
 }

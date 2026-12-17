@@ -46,7 +46,7 @@ pub fn profile(name: &str) -> Profile {
     })
 }
 
-fn table(
+pub fn table(
     name: &str,
     key: &str,
     time: Option<&str>,
@@ -68,7 +68,7 @@ fn table(
     }
 }
 /// A link: `child.column` holds values of `parent`'s key column.
-fn link(child: (&str, &str), parent: (&str, &str)) -> GraphLink {
+pub fn link(child: (&str, &str), parent: (&str, &str)) -> GraphLink {
     GraphLink {
         child: child.0.into(),
         child_columns: vec![child.1.into()],

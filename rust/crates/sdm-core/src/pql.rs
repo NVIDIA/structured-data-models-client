@@ -408,6 +408,8 @@ fn resolve_here(
             name.col_name = folded;
         }
     }
+    let paths = WrittenPaths(schema);
+    paths.read_folded(&parsed.query);
     let entity = parsed.query.entity_column();
     let planner = sdm_plan::Planner::new(schema, &column_ref(&entity)).map_err(halted)?;
     let joined = joined_definition(&planner).map_err(halted)?;
@@ -445,6 +447,8 @@ fn resolve_here(
             return Ok(Validation::refused(diagnostics(&response), warnings));
         }
     };
+    // The hops keep the hidden columns; every text written back shows the path as written.
+    paths.give_back(&validated.query);
     let query = checked_query(&validated).map_err(halted)?;
     let mut found = diagnostics(&validated.validation_response);
     // Each condition of the entity filter on a column many rows hold for
@@ -951,6 +955,85 @@ fn entity_on_folded_key(schema: &SchemaGraph, node: &NodeRef) {
         .is_some_and(|key| key == folded);
     if keyed && let Kind::Column { name, .. } = &mut node.borrow_mut().kind {
         name.col_name = folded;
+    }
+}
+
+/// The columns a query's paths write, over a schema whose keys of one date
+/// or timestamp column are folded into hidden columns (`date-keys.md`).
+struct WrittenPaths<'a>(&'a SchemaGraph);
+
+impl WrittenPaths<'_> {
+    /// Reads a path column on its hidden column where a link of the schema
+    /// ends there, as the entity is read ([`entity_on_folded_key`]).
+    fn read_folded(&self, query: &parser::ParsedQuery) {
+        Self::each_column(query, |column| {
+            let folded = names::folded_key(std::slice::from_ref(&column.col_name));
+            if self.linked(&column.table_name, &folded) {
+                column.col_name = folded;
+            }
+        });
+    }
+
+    /// Gives each path column read on a hidden column its written name back.
+    fn give_back(&self, query: &parser::ParsedQuery) {
+        Self::each_column(query, |column| {
+            if let Some(written) = self.written(&column.table_name, &column.col_name) {
+                column.col_name = written;
+            }
+        });
+    }
+
+    /// `side` as a query writes it: a hidden column of one part as that part.
+    fn side(&self, side: &HopKey) -> HopKey {
+        match side.columns.as_slice() {
+            [column] => self.written(&side.table, column).map_or_else(
+                || side.clone(),
+                |written| HopKey {
+                    table: side.table.clone(),
+                    columns: vec![written],
+                },
+            ),
+            _ => side.clone(),
+        }
+    }
+
+    /// The column `table.column` was folded from, where it is a hidden
+    /// column of one part.
+    fn written(&self, table: &str, column: &str) -> Option<String> {
+        let columns = &self.0.table(table)?.columns;
+        crate::folding::folded_from(column, columns.iter().map(|c| c.name.as_str()))
+    }
+
+    /// Whether a link of the schema ends at `table.column`.
+    fn linked(&self, table: &str, column: &str) -> bool {
+        self.0.links.iter().any(|l| {
+            (l.child == table && l.child_columns == [column])
+                || (l.parent == table && l.parent_columns == [column])
+        })
+    }
+
+    /// Calls `visit` on each column an aggregation of `query` writes in its
+    /// path.
+    fn each_column(
+        query: &parser::ParsedQuery,
+        mut visit: impl FnMut(&mut parser::schema::ColumnKey),
+    ) {
+        let mut nodes: Vec<NodeRef> = [
+            Some(&query.entity_ast),
+            Some(&query.target_ast),
+            query.whatif_ast.as_ref(),
+            query.rfm_entity_ids.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+        while let Some(node) = nodes.pop() {
+            if let Kind::Aggregation { path, .. } = &mut node.borrow_mut().kind {
+                path.iter_mut().for_each(|item| visit(&mut item.column));
+            }
+            nodes.extend(ast::children(&node));
+        }
     }
 }
 
@@ -1565,10 +1648,27 @@ impl PlannedRoutes<'_> {
 
 impl parser::Routes for PlannedRoutes<'_> {
     fn candidates(&self, home: &str, table: &str) -> Vec<Vec<parser::ast::JoinHop>> {
+        // Each route as a query writes it; the first hop starts at the
+        // entity's key, which the query does not write.
+        let paths = WrittenPaths(self.planner.graph());
         self.planner
             .candidates(home, table)
             .iter()
-            .map(|hops| hops.iter().map(parser_hop).collect())
+            .map(|hops| {
+                hops.iter()
+                    .enumerate()
+                    .map(|(at, hop)| {
+                        parser_hop(&JoinHop {
+                            start: if at == 0 {
+                                hop.start.clone()
+                            } else {
+                                paths.side(&hop.start)
+                            },
+                            end: paths.side(&hop.end),
+                        })
+                    })
+                    .collect()
+            })
             .collect()
     }
 

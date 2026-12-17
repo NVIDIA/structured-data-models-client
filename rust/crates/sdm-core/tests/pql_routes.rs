@@ -3,16 +3,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Parallel relationships require a choice, offered by link column name
-//! regardless of schema order; each written path follows that route.
+//! regardless of schema order; each written path follows that route. A
+//! path through a key folded into a hidden column is written with the
+//! key's own columns.
 #[allow(
     dead_code,
     reason = "shared helpers include schemas used by other test binaries"
 )]
 mod pql_support;
-use pql_support::{NoZones, facts, profile, schema as named_schema};
+use pql_support::{NoZones, facts, link, profile, schema as named_schema, table};
 use sdm_contract::graph::{GraphColumn, GraphLink, GraphTable, SchemaGraph};
-use sdm_contract::ops::{Dtype, Stype};
-use sdm_contract::pql::NodeKind;
+use sdm_contract::names;
+use sdm_contract::ops::{ColumnRef, Dtype, Stype};
+use sdm_contract::pql::{HopKey, JoinHop, NodeKind};
 use sdm_contract::question::Question;
 use sdm_core::pql::{Validation, resolve};
 
@@ -407,4 +410,226 @@ fn candidate_questions_inherit_the_selected_event_and_its_clock() {
         assert_eq!(category.path.tables(), [event, "products"]);
         assert_eq!(category.uses, sdm_contract::plan::Use::Read);
     }
+}
+
+/// Accounts; balances, one each day, keyed by their snapshot, which is
+/// also their time, each of one account; and events, each pointing at a
+/// snapshot, dated by `at` where `timed`. A snapshot of `dtype` time is
+/// folded into a hidden key column at the key and at the link to it; one
+/// of text, as SQLite holds dates, is not.
+fn snapshots(dtype: Dtype, timed: bool) -> SchemaGraph {
+    sdm_schema::graph::with_hidden(SchemaGraph {
+        tables: vec![
+            table(
+                "accounts",
+                "account_id",
+                None,
+                &[("account_id", Dtype::Int, Stype::Id)],
+            ),
+            table(
+                "balances",
+                "snapshot",
+                Some("snapshot"),
+                &[
+                    ("snapshot", dtype, Stype::Timestamp),
+                    ("account_id", Dtype::Int, Stype::Id),
+                ],
+            ),
+            table(
+                "events",
+                "event_id",
+                timed.then_some("at"),
+                &[
+                    ("event_id", Dtype::Int, Stype::Id),
+                    ("snapshot", dtype, Stype::Timestamp),
+                    ("kind", Dtype::String, Stype::Categorical),
+                    ("at", Dtype::Time, Stype::Timestamp),
+                ],
+            ),
+        ],
+        links: vec![
+            link(("balances", "account_id"), ("accounts", "account_id")),
+            link(("events", "snapshot"), ("balances", "snapshot")),
+        ],
+        ..SchemaGraph::default()
+    })
+}
+
+/// Each account's events, through its balances' snapshots.
+const THROUGH_SNAPSHOTS: &str = "PREDICT COUNT(balances.account_id -> balances.snapshot -> \
+                                 events.snapshot -> events.*, 0, 30, days) FOR EACH \
+                                 accounts.account_id";
+
+fn resolved(query: &str, schema: &SchemaGraph) -> Validation {
+    resolve(query, schema, &profile("RELATIONAL"), &facts(), &NoZones).unwrap()
+}
+
+fn at(table: &str, column: &str) -> ColumnRef {
+    ColumnRef {
+        table: table.into(),
+        column: column.into(),
+    }
+}
+
+fn hop(start: (&str, &str), end: (&str, &str)) -> JoinHop {
+    let side = |(table, column): (&str, &str)| HopKey {
+        table: table.into(),
+        columns: vec![column.into()],
+    };
+    JoinHop {
+        start: side(start),
+        end: side(end),
+    }
+}
+
+/// The checked query's join: its two keys and its hops.
+fn join(validation: &Validation) -> (ColumnRef, ColumnRef, Vec<JoinHop>) {
+    let query = validation.query.as_ref().expect("the query is accepted");
+    let NodeKind::Join {
+        lhs_key,
+        rhs_key,
+        hops,
+        ..
+    } = &query.target.kind
+    else {
+        panic!("the target is not joined: {:?}", query.target.kind);
+    };
+    (lhs_key.clone(), rhs_key.clone(), hops.clone())
+}
+
+/// The hidden column a snapshot is folded into.
+fn hidden() -> String {
+    names::folded_key(&["snapshot".to_owned()])
+}
+
+/// A path written through a link to a timestamp key joins on the key's
+/// hidden column at both ends, as the engine reads it; the query's text
+/// keeps the path as written.
+///
+/// Assumptions:
+/// - Balances are keyed by a timestamp, so the key and the events' link to
+///   it are folded into a hidden column.
+#[test]
+fn a_written_path_through_a_timestamp_key_joins_on_its_hidden_column() {
+    let validation = resolved(THROUGH_SNAPSHOTS, &snapshots(Dtype::Time, false));
+    let hidden = hidden();
+    assert_eq!(
+        join(&validation),
+        (
+            at("accounts", "account_id"),
+            at("events", &hidden),
+            vec![
+                hop(("accounts", "account_id"), ("balances", "account_id")),
+                hop(("balances", &hidden), ("events", &hidden)),
+            ]
+        )
+    );
+    assert_eq!(validation.text.as_deref(), Some(THROUGH_SNAPSHOTS));
+}
+
+/// The same path over a key of text joins on the columns as written.
+///
+/// Assumptions:
+/// - The snapshot is text, as SQLite holds a date, so nothing is folded.
+#[test]
+fn a_written_path_through_a_text_date_key_joins_on_its_own_columns() {
+    let validation = resolved(THROUGH_SNAPSHOTS, &snapshots(Dtype::String, false));
+    assert_eq!(
+        join(&validation),
+        (
+            at("accounts", "account_id"),
+            at("events", "snapshot"),
+            vec![
+                hop(("accounts", "account_id"), ("balances", "account_id")),
+                hop(("balances", "snapshot"), ("events", "snapshot")),
+            ]
+        )
+    );
+}
+
+/// With no path written, the refusal offers the path through the
+/// timestamp key as a query writes it, not by its hidden column.
+///
+/// Assumptions:
+/// - No foreign key of events points at accounts; the one route runs
+///   through balances and the folded link to their key.
+#[test]
+fn an_unwritten_path_through_a_timestamp_key_is_offered_as_written() {
+    let validation = resolved(
+        "PREDICT COUNT(events.*, 0, 30, days) FOR EACH accounts.account_id",
+        &snapshots(Dtype::Time, false),
+    );
+    assert!(validation.query.is_none());
+    let [diagnostic] = validation.diagnostics.as_slice() else {
+        panic!("{:?}", validation.diagnostics);
+    };
+    assert_eq!(diagnostic.code, "PQL_JOIN_MISSING_FOREIGN_KEY");
+    assert!(
+        diagnostic.message.contains(
+            "Write one of these in place of 'events.*': 'balances.account_id -> \
+             balances.snapshot -> events.snapshot -> events.*'."
+        ),
+        "{}",
+        diagnostic.message
+    );
+}
+
+/// A path written from a timestamp key's own entity joins its first hop on
+/// the hidden columns, as the same query with no path does.
+///
+/// Assumptions:
+/// - The entity is the timestamp key, read on its hidden column.
+/// - Events are dated by `at`, the window's clock.
+#[test]
+fn a_written_first_hop_from_a_timestamp_key_entity_joins_on_its_hidden_column() {
+    let schema = snapshots(Dtype::Time, true);
+    let written = resolved(
+        "PREDICT COUNT(events.snapshot -> events.*, 0, 30, days) FOR EACH balances.snapshot",
+        &schema,
+    );
+    let hidden = hidden();
+    assert_eq!(
+        join(&written),
+        (
+            at("balances", &hidden),
+            at("events", &hidden),
+            vec![hop(("balances", &hidden), ("events", &hidden))]
+        )
+    );
+    let unwritten = resolved(
+        "PREDICT COUNT(events.*, 0, 30, days) FOR EACH balances.snapshot",
+        &schema,
+    );
+    assert_eq!(join(&written), join(&unwritten));
+}
+
+/// A forecast's steps and a ranking's candidate questions write a path
+/// through a timestamp key as the query wrote it.
+///
+/// Assumptions:
+/// - Each step and each candidate is a new query text, validated again.
+#[test]
+fn steps_and_candidates_write_a_path_through_a_timestamp_key_as_written() {
+    let schema = snapshots(Dtype::Time, false);
+    let forecast = resolved(
+        &THROUGH_SNAPSHOTS.replace(") FOR EACH", ") FORECAST 2 TIMEFRAMES FOR EACH"),
+        &schema,
+    );
+    assert_eq!(
+        forecast.steps.expect("a forecast").step(1),
+        THROUGH_SNAPSHOTS
+    );
+    let ranking = resolved(
+        "PREDICT LIST_DISTINCT(balances.account_id -> balances.snapshot -> events.snapshot -> \
+         events.kind, 0, 30, days) RANK TOP 2 FOR EACH accounts.account_id",
+        &schema,
+    );
+    let ranked = ranking.ranking.and_then(|r| r.ranked).expect("a ranking");
+    assert_eq!(
+        ranked.question("'x'", str::to_owned).as_deref(),
+        Some(
+            "PREDICT COUNT(balances.account_id -> balances.snapshot -> events.snapshot -> \
+             events.* WHERE events.kind='x', 0, 30, days) > 0 FOR EACH accounts.account_id"
+        )
+    );
 }
