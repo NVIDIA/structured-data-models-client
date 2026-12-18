@@ -254,4 +254,34 @@ class GroupsAcrossTablesTest {
           + "are dropped to keep 6 hops."), neighbors::toString);
     }
   }
+
+  /**
+   * The built-in DuckDB source is asked for the group's membership rows itself, as a scan whose
+   * relation carries the membership: the core's steps, as Java's trace sees them, name it.
+   *
+   * <p>Assumptions: the kit behind the built-in source declares group memberships; both groups
+   * asked at 2024-03-01.
+   */
+  @Test void theBuiltInDuckDbSourceIsAskedForTheMembershipRows() throws Exception {
+    try (Connection connection = shop(false)) {
+      Schema schema = described("duckdb", connection, false);
+      List<String> steps = new ArrayList<>();
+      com.nvidia.sdm.internal.Trace.install(new com.nvidia.sdm.internal.Trace() {
+        @Override public void stepped(Map<String, Object> step) {
+          try {
+            steps.add(new String(com.nvidia.sdm.internal.Json.write(step), java.nio.charset.StandardCharsets.UTF_8));
+          } catch (com.nvidia.sdm.internal.Json.JsonException e) {
+            throw new IllegalStateException(e);
+          }
+        }
+      });
+      try {
+        PredictiveQuery.parse(GENDER_AND_PROMOTION).materialize(schema, relational(BOTH).build());
+      } finally {
+        com.nvidia.sdm.internal.Trace.install(null);
+      }
+      assertTrue(steps.stream().anyMatch(step -> step.contains("\"membership\":")),
+          () -> steps.size() + " steps, none naming a membership");
+    }
+  }
 }

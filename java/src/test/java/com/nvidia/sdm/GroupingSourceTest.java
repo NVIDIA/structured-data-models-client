@@ -63,7 +63,7 @@ class GroupingSourceTest {
     private final boolean memberships;
     /** The scans of a table of groups or of membership rows this source built. */
     final List<DataRequest.Scan> built = new ArrayList<>();
-    /** The rows this source answered each scan of a table of groups with, in the columns it asked. */
+    /** The rows this source answered each scan of a table of groups or of membership rows with. */
     final Map<DataRequest.Scan, List<List<Object>>> answered = new LinkedHashMap<>();
 
     /** Takes {@code tables}' rows; declares grouped relations, their parts and group memberships as given. */
@@ -200,6 +200,7 @@ class GroupingSourceTest {
           out.add(done);
         }
       }
+      answered.put(scan, new ArrayList<>(out));
       return written(scan.columns(), typed, new ArrayList<>(out), allocator);
     }
 
@@ -506,6 +507,56 @@ class GroupingSourceTest {
             GroupsAcrossTablesTest.labels(schema, GroupsAcrossTablesTest.GENDER_AND_PROMOTION,
                 "2023-12-02", "2024-01-01", "2024-01-31", "2024-03-01"));
         assertEquals(declared, !source.built.isEmpty(), source.built::toString);
+      }
+    }
+  }
+
+  /**
+   * The source declaring group memberships answers the membership scan of a part that goes down
+   * into the bridge of the promotions each sale had: one row for each sale and promotion it had,
+   * each once. The labels are those counted by hand, as in memory: sale 3 counts once in (F, 1) and
+   * once in (F, 2).
+   *
+   * <p>Assumptions: the bridge shop of {@link GroupsAcrossTablesTest}: sale 1 had promotions 1 and
+   * 2, sale 2 promotion 2, sale 3 promotion 1 twice and promotion 2, sale 4 none and sale 5
+   * promotion 1. By hand, (F, 1) and (F, 2) are 0, 0 and 40 at 2023-12-02, 2024-01-01 and
+   * 2024-01-31; (M, 2) is no example before its first sale, 2024-02-10.
+   */
+  @org.junit.jupiter.api.Test
+  void aSourceBuildingMembershipRowsThroughTheBridgeGivesTheLabelsInMemory() throws Exception {
+    try (Connection connection = GroupsAcrossTablesTest.shop(true); RootAllocator allocator = new RootAllocator()) {
+      Map<String, Table> tables = new LinkedHashMap<>();
+      GroupingSource source;
+      try {
+        for (String name : List.of("customers", "promotions", "sales", "sale_promotions"))
+          tables.put(name, Readers.readTable(connection, name, allocator));
+        source = new GroupingSource(tables, false, false, true);
+      } finally {
+        tables.values().forEach(Table::close);
+      }
+      try (source) {
+        List<Relationship> links = new ArrayList<>(GroupsAcrossTablesTest.LINKS);
+        links.addAll(GroupsAcrossTablesTest.BRIDGE_LINKS);
+        Schema schema = Schema.fromSource(source, FromSourceOptions.builder().primaryKey("customers", "customer_id")
+            .primaryKey("promotions", "promotion_id").primaryKey("sales", "sale_id")
+            .primaryKey("sale_promotions", "link_id").noTimeColumn("customers").noTimeColumn("promotions")
+            .noTimeColumn("sale_promotions").timeColumn("sales", "sold_at").relationships(links).checkKeys(false)
+            .build());
+        Map<String, Map<String, Double>> byHand = Map.of(
+            "2023-12-02", Map.of("[F, 1]", 0.0, "[F, 2]", 0.0),
+            "2024-01-01", Map.of("[F, 1]", 0.0, "[F, 2]", 0.0),
+            "2024-01-31", Map.of("[F, 1]", 40.0, "[F, 2]", 40.0));
+        String[] days = {"2023-12-02", "2024-01-01", "2024-01-31"};
+        assertEquals(byHand, GroupsAcrossTablesTest.labels(schema, GroupsAcrossTablesTest.THROUGH_THE_BRIDGE, days));
+        assertEquals(byHand, GroupsAcrossTablesTest.labels(GroupsAcrossTablesTest.described("frames", connection, true),
+            GroupsAcrossTablesTest.THROUGH_THE_BRIDGE, days));
+        List<List<Object>> full = List.of(List.of(1L, "F", 1L), List.of(1L, "F", 2L), List.of(2L, "M", 2L),
+            List.of(3L, "F", 1L), List.of(3L, "F", 2L), List.of(5L, "F", 1L));
+        List<List<List<Object>>> sent = source.answered.entrySet().stream()
+            .filter(entry -> entry.getKey().table().membership().isPresent())
+            .map(entry -> entry.getValue().stream().map(row -> row.subList(0, 3)).sorted(
+                java.util.Comparator.comparing(Object::toString)).toList()).toList();
+        assertTrue(sent.contains(full), sent::toString);
       }
     }
   }

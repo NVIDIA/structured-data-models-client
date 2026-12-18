@@ -253,4 +253,31 @@ class GroupsAcrossTablesMoreTest {
             + "its own dates: sales.sold_at, sales.paid_at."), refused.getMessage());
     }
   }
+
+  /**
+   * A forecast moves the window of an aggregation nested in its target's filter with each step: a
+   * sale counts only where it was returned in the same step's window.
+   *
+   * <p>Assumptions: the dated shop; its sales have two dates, so the window names the day sold. By
+   * hand: sale 3 (40, 2024-02-20) was returned on 2024-03-26, after every window it is in, so it
+   * never counts; sale 5 (160, 2024-03-11) was returned on 2024-03-21, inside every window it is in:
+   * 160 at 2024-03-01 in step 1, at 2024-01-31 in step 2 and at 2024-01-01 in step 3, and 0
+   * elsewhere. Were the inner window left at days 0 to 30, steps 2 and 3 would give 0 there.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"frames", "duckdb"})
+  void aForecastMovesTheWindowOfANestedFilterWithEachStep(String route) throws Exception {
+    try (Connection connection = datedShop()) {
+      Request request = PredictiveQuery.parse("PREDICT SUM(sales.amount WHERE COUNT(returns.*, 0, 30, days) > 0, "
+          + "0, 30, days ON sales.sold_at) FORECAST 3 TIMEFRAMES FOR EACH " + GROUP)
+          .materialize(dated(route, connection), bothGroups().build());
+      List<List<String>> steps = new ArrayList<>();
+      for (Request step : request.parts().orElseThrow()) steps.add(labels(payload(step)));
+      assertEquals(List.of(
+          List.of("F 1 2023-12-02 0.0", "F 1 2024-01-01 0.0", "F 1 2024-01-31 0.0", "F 1 2024-03-01 160.0",
+              "M 2 2024-03-01 0.0"),
+          List.of("F 1 2023-12-02 0.0", "F 1 2024-01-01 0.0", "F 1 2024-01-31 160.0"),
+          List.of("F 1 2023-12-02 0.0", "F 1 2024-01-01 160.0")), steps);
+    }
+  }
 }
