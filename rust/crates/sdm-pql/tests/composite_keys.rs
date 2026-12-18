@@ -587,3 +587,42 @@ fn a_value_s_route_leaves_by_the_whole_key() {
         )
     );
 }
+
+/// A sum or an average of a part of a key of several columns, stored as
+/// whole numbers and in no link of one column, is accepted: it adds up as
+/// the numbers it holds.
+///
+/// Assumptions:
+/// - `Stock.Day` is a whole number, part of `Stock`'s key of three columns,
+///   typed as an ID as a key's parts are, and in no link.
+#[test]
+fn a_sum_or_an_average_of_a_number_key_part_is_accepted() {
+    for aggr in ["SUM", "AVG"] {
+        accepted(&format!(
+            "PREDICT {aggr}(Stock.Day, 0, 30, days) FOR EACH Stores.StoreKey"
+        ));
+    }
+}
+
+/// A sum of a one-column key, or of a key part that also ends a link of one
+/// column, is refused as an aggregation of a key; one of a key part stored
+/// as text is refused as a sum of what is no number.
+///
+/// Assumptions:
+/// - `Sales.SaleKey` is a key of one column; `Stock.StoreKey`, a part of
+///   `Stock`'s key, also links it to its store; `Stock.Bin` is a text part.
+#[test]
+fn a_sum_of_a_key_a_linked_part_or_a_text_part_stays_refused() {
+    for (column, code) in [
+        ("Sales.SaleKey", "PQL_TYPE_AGGREGATION_ON_KEY_COLUMN"),
+        ("Stock.StoreKey", "PQL_TYPE_AGGREGATION_ON_KEY_COLUMN"),
+        ("Stock.Bin", "PQL_TYPE_AGGREGATION_NEEDS_NUMERIC"),
+    ] {
+        let text = format!("PREDICT SUM({column}, 0, 30, days) FOR EACH Stores.StoreKey");
+        let codes: Vec<_> = refused_with(&text, Vec::new())
+            .into_iter()
+            .map(|(code, _, _)| code)
+            .collect();
+        assert_eq!(codes, [code], "{text}");
+    }
+}

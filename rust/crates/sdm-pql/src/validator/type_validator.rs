@@ -561,11 +561,22 @@ impl TypeValidator<'_> {
         if self.schema.all_keys().contains(&name) {
             target_is_key = true;
         }
+        // A part of a key of several columns stored as numbers adds up as
+        // them, where no link of one column ends at it.
+        let number_part = !target_is_key
+            && dt(&target)
+                .plain()
+                .is_some_and(|d| d.is_int() || d.is_float())
+            && self
+                .schema
+                .table(&name.table_name)
+                .is_some_and(|t| t.key.len() > 1 && t.key.contains(&name.col_name));
         use AggregationType as A;
         if !matches!(
             aggr,
             A::ListDistinct | A::Last | A::First | A::Count | A::CountDistinct | A::Min | A::Max
         ) && (target_stype == Stype::Id || target_is_key)
+            && !number_part
         {
             response.errors.push(ValidationError::new(
                 "Semantic Type Mismatch",

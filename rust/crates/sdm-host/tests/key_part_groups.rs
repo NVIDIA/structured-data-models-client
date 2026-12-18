@@ -5,9 +5,10 @@
 //! A part of a key of several columns reads as the identifier the schema
 //! shows it as, on the source route and on frames alike, whatever it meant
 //! before it was made part of the key: `FOR EACH` one part labels alike on
-//! both routes, a sum of a part is refused alike, the largest of a part is
-//! a number alike, and the model is given the parts as identifiers on both.
-//! A column no key holds keeps its own meaning on both.
+//! both routes, a sum and an average of a part stored as numbers are
+//! answered alike, the largest of a part is a number alike, and the model
+//! is given the parts as identifiers on both. A column no key holds keeps
+//! its own meaning on both.
 
 use std::sync::Arc;
 
@@ -418,24 +419,51 @@ fn day_is_an_identifier(routes: &Routes) {
     );
 }
 
-/// A sum of a key part is refused alike on both routes: the part is an
-/// identifier, whatever it meant before.
+/// A sum and an average of a key part stored as numbers are answered alike
+/// on both routes, adding up the numbers the part holds.
 ///
 /// Assumptions:
-/// - Both routes show `stock.day` as an identifier.
+/// - Both routes show `stock.day` as an identifier, stored as whole numbers;
+///   it is part of `stock`'s key and ends no link of one column.
+/// - The context is anchored at 2024-03-01, then 2024-01-31 (30 days back,
+///   not before the first row, 2024-01-05). By hand, after 03-01 shop 2 has
+///   the row of 03-02, day 1, and shop 1 none; after 01-31 shop 1 has the
+///   row of 02-02, day 2, and shop 2 none. So the sums are 0 for shop 1 and
+///   1 for shop 2 at 03-01, 2 and 0 at 01-31; the averages are 1 for shop 2
+///   at 03-01 and 2 for shop 1 at 01-31, a shop with no row being no
+///   example of an average.
 #[test]
-fn a_sum_of_a_key_part_is_refused_alike_on_both_routes() {
+fn a_sum_and_an_average_of_a_number_key_part_are_answered_alike_on_both_routes() {
     let routes = stock();
     day_is_an_identifier(&routes);
-
-    let found = refused(
-        &routes,
-        "PREDICT SUM(stock.day, 0, 30, days) FOR EACH shops.shop",
-        &indices(ints(vec![1, 2])),
-    );
-
-    let on_a_key = vec![Scalar::Utf8("PQL_TYPE_AGGREGATION_ON_KEY_COLUMN".into())];
-    assert_eq!(found, [on_a_key.clone(), on_a_key]);
+    let asked = indices(ints(vec![1, 2]));
+    for (aggr, by_hand) in [
+        (
+            "SUM",
+            vec![
+                ("1", "2024-01-31", 2),
+                ("1", "2024-03-01", 0),
+                ("2", "2024-01-31", 0),
+                ("2", "2024-03-01", 1),
+            ],
+        ),
+        ("AVG", vec![("1", "2024-01-31", 2), ("2", "2024-03-01", 1)]),
+    ] {
+        let query = format!("PREDICT {aggr}(stock.day, 0, 30, days) FOR EACH shops.shop");
+        let source = routes
+            .on_the_source(&query, &asked, &options(), ANCHOR)
+            .unwrap_or_else(|error| panic!("{aggr} on the source route: {error:?}"));
+        let frames = routes
+            .on_frames(&query, &asked, &options(), ANCHOR)
+            .unwrap_or_else(|error| panic!("{aggr} on frames: {error:?}"));
+        let found = examples(&source);
+        assert_eq!(found, examples(&frames), "{aggr}");
+        let by_hand: Vec<(String, i64, i64)> = by_hand
+            .into_iter()
+            .map(|(shop, day, label)| (shop.to_owned(), ns(day), label))
+            .collect();
+        assert_eq!(found, by_hand, "{aggr}");
+    }
 }
 
 /// The largest of a key part is predicted as a number, a regression, alike

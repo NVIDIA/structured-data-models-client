@@ -10,7 +10,9 @@ use crate::fixtures::{link, table};
 
 /// Stores; budgets keyed `(StoreKey, Month)`, dated by the month and linked
 /// to their store; sales and undated visits linked to a budget by pairs;
-/// notes keyed by those pairs, declared `(Month, StoreKey)`, one a budget.
+/// notes keyed by those pairs, declared `(Month, StoreKey)`, one a budget;
+/// dated stock keyed `(StoreKey, Day, Bin)`, the day a whole number and the
+/// bin text, linked to its store by `StoreKey` alone.
 pub fn schema() -> SchemaDefinition {
     let id = |name| (name, "int", "ID");
     let month = ("Month", "time", "timestamp");
@@ -58,6 +60,20 @@ pub fn schema() -> SchemaDefinition {
                     &[month, id("StoreKey"), ("Tone", "string", "categorical")],
                 ),
             ),
+            (
+                "Stock".into(),
+                table(
+                    "(StoreKey, Day, Bin)",
+                    Some("At"),
+                    &[
+                        id("StoreKey"),
+                        id("Day"),
+                        ("Bin", "string", "ID"),
+                        ("Units", "float", "numerical"),
+                        ("At", "time", "timestamp"),
+                    ],
+                ),
+            ),
         ],
         links: vec![
             link("Budget.StoreKey", "Stores.StoreKey"),
@@ -65,6 +81,7 @@ pub fn schema() -> SchemaDefinition {
             link("Visits.StoreKey", "Stores.StoreKey"),
             link("Visits.(StoreKey, Month)", "Budget.(StoreKey, Month)"),
             link("Notes.(StoreKey, Month)", "Budget.(StoreKey, Month)"),
+            link("Stock.StoreKey", "Stores.StoreKey"),
         ],
         left_out: vec![],
     }

@@ -805,12 +805,13 @@ fn what_the_core_does_not_materialize_yet_is_refused_by_name() {
         );
     }
     // A float among a key's columns is kept; the query, which sums that
-    // key's column, is refused by the language's own rule, not the key.
+    // key's column, reaches its first read: a part of a key of several
+    // columns stored as numbers adds up as them.
     let mut composite = shop();
     composite.tables[0].primary_key = vec!["order_id".into(), "price".into()];
     let mut run = materialize(host(), &composite, QUERY, None).unwrap();
-    let err = run.next().unwrap_err();
-    assert_eq!(err.sentence, Sentence::Unresolved, "{err:?}");
+    let next = run.next();
+    assert!(matches!(next, Ok(Step::Fetch { .. })), "{next:?}");
 }
 
 /// The shop with items, each order naming one by `item_id`.
