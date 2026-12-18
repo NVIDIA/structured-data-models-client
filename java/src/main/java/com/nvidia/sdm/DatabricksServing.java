@@ -323,7 +323,7 @@ public final class DatabricksServing {
   /** Keep the SDK's identity without mutating its process-wide product setting. */
   private static String userAgent() {
     String version = DatabricksServing.class.getPackage().getImplementationVersion();
-    return "structured-data-models-client/" + (version == null ? "development" : version)
+    return "nvidia_structured-data-models-client/" + (version == null ? "development" : version)
         + " " + UserAgent.asString();
   }
 
