@@ -29,9 +29,9 @@ use arrow_array::RecordBatch;
 use sdm_contract::catalog::CatalogAnswer;
 use sdm_contract::data::{
     BATCH_COLUMN, DataRequest, DerivedTimeColumn, DescribePart, ExpectedSchema, FailureFacts,
-    Filter, Grouped, KeySet, Masked, OptionalRequest, ProviderCapabilities, ProviderError,
-    Relation, RelationColumn, SEED_BATCH, TableColumn, TableKey, TieBreak, TieTerm, TimeReading,
-    Window, refuse_derived, refuse_relation, refused, seed_key_columns,
+    Filter, Grouped, KeySet, OptionalRequest, ProviderCapabilities, ProviderError, Relation,
+    SEED_BATCH, TableColumn, TableKey, TieBreak, TieTerm, TimeReading, Window, refuse_derived,
+    refuse_relation, refused, seed_key_columns,
 };
 
 use sdm_contract::ops::Dtype;
@@ -633,12 +633,12 @@ pub(crate) fn from(
     field: &str,
     relation: &Relation,
 ) -> Result<String, CoreError> {
-    // The core's own relations: a grouping of rows by value, and a column
-    // read only where a member filter holds (`per-value-entities.md`).
+    // The core's own relation: a grouping of rows by value
+    // (`per-value-entities.md`).
     if relation.is_the_cores() && !dialect.capabilities().grouped_relations {
         return Err(CoreError::new(
             Sentence::Internal,
-            "a grouped or masked relation reached a dialect that reads none",
+            "a grouped relation reached a dialect that reads none",
         )
         .with_field("request", Detail::text(request.name()))
         .with_field("field", Detail::text(field)));
@@ -658,14 +658,6 @@ pub(crate) fn from(
     if let Some(group) = &relation.group {
         let text = grouped(dialect, request, group)?;
         return Ok(dialect.subquery(request, text));
-    }
-    if let Some(mask) = &relation.mask {
-        return from(
-            dialect,
-            request,
-            field,
-            &masked(dialect, request, relation, mask)?,
-        );
     }
     if let Some(refusal) = refuse_relation(request, field, relation, dialect.most_parts()) {
         return Err(refusal);
@@ -798,59 +790,10 @@ pub(crate) fn yyyymmdd_date(d: &dyn SqlDialect, value: &str) -> String {
     )
 }
 
-/// The internal error of a grouped or masked relation the rendering cannot
-/// write.
+/// The internal error of a grouped relation the rendering cannot write.
 fn unwritten(request: &DataRequest, message: &str) -> CoreError {
     CoreError::new(Sentence::Internal, message.to_owned())
         .with_field("request", Detail::text(request.name()))
-}
-
-/// `relation` with its masked column read as `CASE WHEN <filter> THEN
-/// column END`: a derived relation of its columns, every other read as it
-/// stands.
-fn masked(
-    d: &dyn SqlDialect,
-    request: &DataRequest,
-    relation: &Relation,
-    mask: &Masked,
-) -> Result<Relation, CoreError> {
-    let mut plain = relation.plain();
-    let names: Vec<String> = if plain.columns.is_empty() {
-        mask.columns.clone()
-    } else if plain
-        .columns
-        .iter()
-        .all(|c| c.column.as_deref() == Some(c.name.as_str()))
-    {
-        plain.columns.iter().map(|c| c.name.clone()).collect()
-    } else {
-        return Err(unwritten(request, "a masked relation computes its columns"));
-    };
-    let condition = value_condition(d, request, &mask.filter.0)
-        .ok_or_else(|| unwritten(request, "a member filter the dialect cannot write"))?;
-    plain.found = false;
-    plain.columns = names
-        .into_iter()
-        .map(|name| {
-            if name == mask.column {
-                RelationColumn {
-                    expression: Some(format!(
-                        "CASE WHEN {condition} THEN {} END",
-                        d.identifier(&name)
-                    )),
-                    column: None,
-                    name,
-                }
-            } else {
-                RelationColumn {
-                    column: Some(name.clone()),
-                    expression: None,
-                    name,
-                }
-            }
-        })
-        .collect();
-    Ok(plain)
 }
 
 /// The rows of a grouped relation as one `GROUP BY` subquery: each side's

@@ -233,7 +233,7 @@ pub(crate) async fn extract(
         .plan
         .clone()
         .ok_or_else(|| internal("an accepted query has no plan"))?;
-    let value_tables = values::tables(&plan.tables, validated.value_entity.as_ref());
+    let value_tables = values::tables(&plan.tables);
     let pushdown = frames.is_none() && asker.capabilities()?.grouped_relations;
     let grouped = values::add(&mut graph, &value_tables, pushdown)?;
     let asked = asked(&target_query, &plan)?;

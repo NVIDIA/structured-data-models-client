@@ -266,7 +266,6 @@ pub fn answer(
             filter,
             found: false,
             group: None,
-            mask: None,
             derived_time: None,
         }),
     }

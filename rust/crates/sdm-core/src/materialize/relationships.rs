@@ -215,9 +215,9 @@ impl Report<'_> {
             .iter()
             .find(|c| c.name == link.fkey)
             .is_some_and(|c| matches!(c.received, ColumnType::Float32 | ColumnType::Float64));
-        // A member filter's table, which the run holds, is read in memory,
-        // where no filter reads another table's rows
-        // ([`crate::value_filter`]): a link to it is read whole.
+        // A table the run holds is read in memory, where no filter reads
+        // another table's rows ([`crate::value_filter`]): a link to it is
+        // read whole.
         let held = self.asker.holds(&link.parent.source);
         let (missing, unmatched) = if self.counts && !float && !link.folded && !held {
             counted(self.asker, link.child, link.parent, link.fkey, link.to).await?

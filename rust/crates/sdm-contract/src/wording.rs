@@ -1327,9 +1327,6 @@ pub fn template(sentence: Sentence) -> Template {
         S::ValuesNearUnique => said(
             r#"Most values of {column} are held by one row of {table!r} each, so a prediction per value is nearly one per row; FOR EACH {table}.{key} predicts for each row."#,
         ),
-        S::ValuesMixedCondition => said(
-            r#"The entity filter tests {columns!a} with the value of {column} in one OR or NOT, so it is read at the value's level: a value is kept where some member row holds each condition on {columns!a} by the anchor time, and every member of a kept value counts. Join the conditions with AND to count only the members that hold them."#,
-        ),
         S::ValuesHopTaken => said(
             r#"The hop from each value of {column} to its rows is one of the {hops} hops the model is shown, so the neighborhood of {table!r} is one hop shallower than for a prediction per row."#,
         ),

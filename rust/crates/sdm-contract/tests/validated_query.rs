@@ -189,8 +189,6 @@ fn sample() -> CheckedQuery {
                 table: "users".into(),
                 column: "city".into(),
             },
-            member: Some(column("users", "age")),
-            lifted: vec![],
         }),
     }
 }

@@ -61,8 +61,7 @@ pub struct CheckedQuery {
     pub value_entity: Option<ValueEntity>,
 }
 
-/// The table of a column's values a query predicts for, and the rows of
-/// the column's table that count toward each value.
+/// The table of a column's values a query predicts for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ValueEntity {
@@ -70,14 +69,6 @@ pub struct ValueEntity {
     pub table: String,
     /// The column whose values the query predicts for.
     pub entity: ColumnRef,
-    /// The member part of the entity filter, over the entity's table:
-    /// which of its rows count toward a value.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub member: Option<PqlNode>,
-    /// The member columns a condition mixing both parts read at the
-    /// value's level.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub lifted: Vec<ColumnRef>,
 }
 
 /// One node of a checked query.

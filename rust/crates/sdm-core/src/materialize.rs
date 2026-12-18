@@ -1083,21 +1083,6 @@ fn planned(plan: &Plan, table: &str, entity_table: &str) -> Result<JoinPath, Cor
         .ok_or_else(|| invariant(Invariant::PathReachesEntity))
 }
 
-/// A filter's column, which validation guarantees is one of `table`'s own.
-fn own_column(node: &PqlNode, table: &str) -> Result<Shape, CoreError> {
-    match column_of(node) {
-        Some(column) if column.table == table && column.column != "*" => {
-            Ok(Shape::Column(column.column.clone()))
-        }
-        _ => Err(invariant(Invariant::FilterOperandOnItsTable)),
-    }
-}
-
-/// A condition of `table`'s own columns as a [`Shape`] (a member filter).
-fn own_condition(node: &PqlNode, table: &str) -> Result<Shape, CoreError> {
-    condition_shape(node, &|node| own_column(node, table))
-}
-
 /// A condition's column read on the rows of `home`: one of its own; or a
 /// column of another table, one value for each row, read along the plan's
 /// reference to it by its join's hops ([`Plan::reference`],
@@ -4619,7 +4604,7 @@ pub(crate) async fn one(
     };
     // The tables of a column's values the query was resolved with, each
     // added to the graph with its links (`per-value-entities.md`).
-    let value_tables = values::tables(&plan.tables, validated.value_entity.as_ref());
+    let value_tables = values::tables(&plan.tables);
     // A provider reading the core's grouped relations builds each table
     // itself; any other source's rows are read and grouped here.
     let pushdown = frames.is_none() && asker.capabilities()?.grouped_relations;

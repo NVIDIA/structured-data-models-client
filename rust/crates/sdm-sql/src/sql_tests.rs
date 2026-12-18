@@ -32,7 +32,6 @@ fn relation(parts: &[&str]) -> Relation {
         filter: None,
         found: false,
         group: None,
-        mask: None,
         derived_time: None,
         source: parts.iter().map(|p| (*p).to_owned()).collect(),
     }
@@ -594,24 +593,14 @@ fn only_postgres_normalizes_keyless_string_tie_terms() {
     );
 }
 
-/// A table of a city's values over `customers`, its member filter a mask.
+/// A table of a city's values over `customers`.
 fn grouped_city(parts: &[&str]) -> Relation {
-    use sdm_contract::data::{CompareOp, Grouped, GroupedSide, Masked, MemberFilter};
-    let mut customers = relation(parts);
-    customers.mask = Some(Box::new(Masked {
-        column: "city".into(),
-        columns: names(&["cid", "city", "segment", "joined"]),
-        filter: MemberFilter(Filter::Compare {
-            column: "segment".into(),
-            op: CompareOp::Eq,
-            value: Scalar::Utf8("retail".into()),
-        }),
-    }));
+    use sdm_contract::data::{Grouped, GroupedSide};
     Relation {
         group: Some(Box::new(Grouped {
             columns: names(&["city"]),
             sides: vec![GroupedSide {
-                table: customers,
+                table: relation(parts),
                 columns: names(&["city"]),
             }],
             binary_order: true,
@@ -653,7 +642,6 @@ fn every_dialect_builds_and_draws_a_table_of_values_in_one_statement() {
         for part in [
             "GROUP BY",
             "ROW_NUMBER() OVER (ORDER BY",
-            "CASE WHEN",
             "IS NOT NULL",
             "% 2147483647",
             "LIMIT 4",
@@ -680,11 +668,11 @@ fn every_dialect_builds_and_draws_a_table_of_values_in_one_statement() {
 }
 
 /// Every dialect reads a table of values as the values alone, each once:
-/// no count of the rows holding a value and no earliest time of them.
+/// no count of the rows holding a value, no earliest time of them, and no
+/// condition on the rows holding it.
 ///
 /// Assumptions:
-/// - The table groups `customers.city`, read through a member filter's
-///   mask, which renders a `CASE WHEN` of its own and no aggregate.
+/// - The table groups `customers.city`.
 #[test]
 fn every_dialect_reads_a_table_of_values_as_its_values_alone() {
     for name in ["duckdb", "sqlite", "postgres", "snowflake", "databricks"] {
@@ -705,7 +693,7 @@ fn every_dialect_reads_a_table_of_values_as_its_values_alone() {
             text.contains(&format!("GROUP BY {value})")),
             "{name}: {text}"
         );
-        for aggregate in ["MIN(", "SUM(", "COUNT("] {
+        for aggregate in ["MIN(", "SUM(", "COUNT(", "CASE WHEN"] {
             assert!(
                 !text.contains(aggregate),
                 "{name} reads {aggregate}: {text}"

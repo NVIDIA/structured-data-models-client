@@ -812,26 +812,37 @@ fn a_suggested_window_names_one_of_several_dates() {
     );
 }
 
-/// For each value of a column, a condition mixing the value with other
-/// columns of its table is counted by that table's first date where it has
-/// several.
+/// For each value of a column, a condition on another column of its table
+/// is refused with no count to write where that table has several dates:
+/// the count would have to name one.
 ///
 /// Assumptions:
-/// - The caller joined the table of `sales.product_id`'s values in and
-///   predicts for them; `sales` has two dates, `sold_at` first.
+/// - The caller joined the table of `sales.product_id`'s values in, predicts
+///   for them, and lists the route down to sales; `sales` has two dates.
 #[test]
-fn a_mixed_value_condition_counts_by_the_first_date() {
+fn a_condition_on_a_table_of_several_dates_has_no_count_to_write() {
     let schema = schema();
     let (joined, values) = with_values(&schema, "sales.product_id");
+    let down = Stated {
+        candidates: vec![vec![hop(
+            &format!("{}.{}", values.name, values.key),
+            "sales.product_id",
+        )]],
+    };
     let text = "PREDICT COUNT(sales.*, 0, 30, days ON sales.sold_at) \
                 FOR EACH sales.product_id WHERE sales.product_id = 1 OR sales.amount > 5";
-    let validated = paths::accepted(
-        paths::resolved(text, &schema, &joined, vec![values], &Stated::new()),
+    let got = paths::refusals(
+        paths::resolved(text, &schema, &joined, vec![values], &down),
         text,
     );
-    let counted = dates(&validated.query.entity_ast);
-    let first = column("sales.sold_at");
-    assert_eq!(counted, [(Some(first.clone()), vec![first], Dated::Own)]);
+    let [(code, message, _)] = got.as_slice() else {
+        panic!("{got:?}");
+    };
+    assert_eq!(*code, "PQL_JOIN_EVENT_COLUMN_IN_ENTITY_FILTER");
+    assert!(
+        message.ends_with("Move this condition inside an aggregation."),
+        "{message}"
+    );
 }
 
 /// The route of a basket query: customers down to their orders, down to the

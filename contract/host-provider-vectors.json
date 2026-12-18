@@ -1253,39 +1253,7 @@
                   "table": {
                     "source": [
                       "events"
-                    ],
-                    "mask": {
-                      "column": "category",
-                      "columns": [
-                        "category",
-                        "day"
-                      ],
-                      "filter": {
-                        "filter": "key_in",
-                        "columns": [
-                          "category"
-                        ],
-                        "keys": {
-                          "attachment": 3,
-                          "columns": [
-                            {
-                              "name": "key",
-                              "type": {
-                                "type": "int64"
-                              },
-                              "nullable": true
-                            },
-                            {
-                              "name": "batch",
-                              "type": {
-                                "type": "int64"
-                              },
-                              "nullable": false
-                            }
-                          ]
-                        }
-                      }
-                    }
+                    ]
                   },
                   "columns": [
                     "category"

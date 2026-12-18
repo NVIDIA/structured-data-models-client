@@ -272,12 +272,6 @@ pub struct Relation {
     /// table of values, never a table of the source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<Box<Grouped>>,
-    /// One column of the relation is read only where a condition holds, and
-    /// is null elsewhere (a member filter, `per-value-entities.md`). Asked
-    /// only of a provider declaring
-    /// [`ProviderCapabilities::grouped_relations`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mask: Option<Box<Masked>>,
     /// The relation holds one more column, the table's time as the core
     /// derives it (`sdm_schema::derive`): read through links, or from
     /// whole numbers written `YYYYMMDD`. Asked only of a provider
@@ -358,48 +352,6 @@ pub struct GroupedSide {
     pub columns: Vec<String>,
 }
 
-/// A column read only where `filter` holds ([`Relation::mask`]); `columns`
-/// every column of the relation, in order.
-#[derive(
-    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
-)]
-#[serde(deny_unknown_fields)]
-pub struct Masked {
-    pub column: String,
-    pub columns: Vec<String>,
-    pub filter: MemberFilter,
-}
-
-/// A value filter that holds exactly where a condition does, as a
-/// [`Masked`] column reads it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(transparent)]
-pub struct MemberFilter(pub Filter);
-
-impl MemberFilter {
-    fn text(&self) -> String {
-        serde_json::to_string(&self.0).unwrap_or_default()
-    }
-}
-
-impl PartialOrd for MemberFilter {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for MemberFilter {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.text().cmp(&other.text())
-    }
-}
-
-impl std::hash::Hash for MemberFilter {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.text().hash(state);
-    }
-}
-
 /// One column of a derived relation: the name the relation gives it, and
 /// what it reads, exactly one of a column of the source (`column`) or an
 /// expression in the source's SQL over its columns (`expression`).
@@ -430,7 +382,6 @@ impl Relation {
             filter: None,
             found: false,
             group: None,
-            mask: None,
             derived_time: None,
         }
     }
@@ -448,12 +399,11 @@ impl Relation {
         self.source.join(".")
     }
 
-    /// The relation as the source names it: without the core's grouping or
-    /// mask of its rows.
+    /// The relation as the source names it: without the core's grouping of
+    /// its rows.
     pub fn plain(&self) -> Relation {
         Relation {
             group: None,
-            mask: None,
             derived_time: None,
             ..self.clone()
         }
@@ -472,11 +422,10 @@ impl Relation {
         nested
     }
 
-    /// Whether the relation is the core's own: grouped or masked, which
-    /// only a provider declaring
-    /// [`ProviderCapabilities::grouped_relations`] reads.
+    /// Whether the relation is the core's own: grouped, which only a
+    /// provider declaring [`ProviderCapabilities::grouped_relations`] reads.
     pub fn is_the_cores(&self) -> bool {
-        self.group.is_some() || self.mask.is_some()
+        self.group.is_some()
     }
 
     /// The one part of a relation of one part; `None` for any other.
@@ -1720,10 +1669,9 @@ pub struct ProviderCapabilities {
     /// [`DERIVED_RULE`]).
     #[serde(default, skip_serializing_if = "is_false")]
     pub derived_relations: bool,
-    /// The provider reads the core's grouped and masked relations
-    /// ([`Relation::group`], [`Relation::mask`]), applying every member
-    /// filter exactly. Left out, `false`: the core builds such
-    /// tables from its own bounded reads.
+    /// The provider reads the core's grouped relations
+    /// ([`Relation::group`]) exactly. Left out, `false`: the core builds
+    /// such tables from its own bounded reads.
     #[serde(default, skip_serializing_if = "is_false")]
     pub grouped_relations: bool,
     /// The provider answers the core's own join path totals

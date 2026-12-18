@@ -6,17 +6,16 @@
 //! (`docs/development/designs/per-value-entities.md`).
 //!
 //! The query's validation writes each table into the validated query
-//! (the parser's `validator::values`): its name, its key, the columns linked to
-//! it and the member filter. A run adds each to its graph ([`add`]) and
+//! (the parser's `validator::values`): its name, its key and the columns
+//! linked to it. A run adds each to its graph ([`add`]) and
 //! builds its rows once ([`build`]): one row per distinct non-null value
 //! the linked columns hold, grouped by the row format's order of the
 //! values as SQL compares them (`-0.0` and `0.0` one value, every NaN one),
 //! text by its bytes. A row holds the value alone; the request sends it
 //! twice, as the key, which the model reads as an identifier, and as a
 //! feature of the grouping column's own semantic type
-//! ([`Values::attributed`]). The member filter nulls the column of each member
-//! row it does not hold for, so the graph, the table and the labels see the
-//! same members.
+//! ([`Values::attributed`]). Every row holding a value is one of its
+//! members; the query's entity filter only picks values.
 //!
 //! A value is an example at an anchor only where one of its member rows
 //! exists by then, by the members' own time column, read as the examples
@@ -26,8 +25,7 @@
 //! In memory, the frames are grouped and the graph's snapshot prepared
 //! again with the tables. A provider's rows are read by a `scan` of the
 //! columns the tables need, and the tables held in memory for the run
-//! ([`Asker::hold`]); a table whose column a member filter nulls is held
-//! too (the design's `Scan` fallback, every path's).
+//! ([`Asker::hold`]) (the design's `Scan` fallback, every path's).
 //!
 //! The draw of values is the same on every path ([`Values::draw`]): each
 //! value's rank in that order, from 1, ordered by RS-2's seeded hash of the
@@ -39,12 +37,10 @@ use arrow_row::{OwnedRow, RowConverter, SortField};
 use sdm_contract::data::{Relation, TieBreak, TieTerm};
 use sdm_contract::ops::DescribedColumn;
 use sdm_contract::plan::QueryTable;
-use sdm_contract::pql::{PqlNode, ValueEntity};
 use sdm_engine::random::hash;
 
 /// A table of a column's values as a run builds it: its definition, the
-/// plan's, and, for the one the query predicts for, what the query reads of
-/// the rows of its column's table.
+/// plan's.
 #[derive(Debug, Clone)]
 pub(super) struct ValueTable {
     pub name: String,
@@ -54,28 +50,17 @@ pub(super) struct ValueTable {
     pub columns: Vec<ColumnRef>,
     /// The entity's column, where the query predicts for each value.
     pub entity: Option<ColumnRef>,
-    /// The member part of the entity filter, over the entity's table.
-    pub member: Option<PqlNode>,
-    /// The member columns a condition mixing both parts read at the
-    /// value's level.
-    pub lifted: Vec<ColumnRef>,
 }
 
-/// The tables of values a run adds to its graph: the plan's `tables`, the
-/// one the query predicts for (`entity`) with what the query reads of it.
-pub(super) fn tables(tables: &[QueryTable], entity: Option<&ValueEntity>) -> Vec<ValueTable> {
+/// The tables of values a run adds to its graph: the plan's `tables`.
+pub(super) fn tables(tables: &[QueryTable]) -> Vec<ValueTable> {
     tables
         .iter()
-        .map(|t| {
-            let read = entity.filter(|e| e.table == t.name);
-            ValueTable {
-                name: t.name.clone(),
-                key: t.key.clone(),
-                columns: t.columns.clone(),
-                entity: t.entity.clone(),
-                member: read.and_then(|e| e.member.clone()),
-                lifted: read.map(|e| e.lifted.clone()).unwrap_or_default(),
-            }
+        .map(|t| ValueTable {
+            name: t.name.clone(),
+            key: t.key.clone(),
+            columns: t.columns.clone(),
+            entity: t.entity.clone(),
         })
         .collect()
 }
@@ -85,128 +70,11 @@ fn dotted(column: &ColumnRef) -> String {
     format!("{}.{}", column.table, column.column)
 }
 
-/// What a value filter on a column of `received` compares exactly as the
-/// labels do: integers, booleans and text, by equality for text.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Exact {
-    Integer,
-    Bool,
-    Text,
-}
-
-impl Exact {
-    fn of(received: &ColumnType) -> Option<Exact> {
-        Some(match received {
-            ColumnType::Int8
-            | ColumnType::Int16
-            | ColumnType::Int32
-            | ColumnType::Int64
-            | ColumnType::Uint8
-            | ColumnType::Uint16
-            | ColumnType::Uint32
-            | ColumnType::Uint64 => Exact::Integer,
-            ColumnType::Bool => Exact::Bool,
-            ColumnType::Utf8 | ColumnType::LargeUtf8 => Exact::Text,
-            _ => return None,
-        })
-    }
-}
-
-/// `shape`, a member filter over `table`'s columns, as a value filter
-/// holding exactly where it does (or, `negated`, exactly where it does
-/// not): a null meets no comparison, and a negated condition holds where
-/// the column is null, as the labels read it. `None` where that is not
-/// certain, the table then built from the run's own reads.
-fn exact(shape: &Shape, table: &Table, negated: bool) -> Option<Filter> {
-    use sdm_contract::data::CompareOp;
-    let scalar = |constant: &labels::Constant, kind: Exact| match (constant, kind) {
-        (labels::Constant::Int(v), Exact::Integer) => i64::try_from(*v).ok().map(Scalar::Int64),
-        (labels::Constant::Bool(v), Exact::Bool) => Some(Scalar::Bool(*v)),
-        (labels::Constant::Text(v), Exact::Text) => Some(Scalar::Utf8(v.clone())),
-        _ => None,
-    };
-    match shape {
-        Shape::Condition { target, test } => {
-            let Shape::Column(column) = target.as_ref() else {
-                return None;
-            };
-            let kind = Exact::of(&table.column(column)?.received)?;
-            let compare = |op: labels::RelOp, value: Scalar| -> Option<Filter> {
-                let (op, flipped) = match op {
-                    labels::RelOp::Eq => (CompareOp::Eq, CompareOp::Ne),
-                    labels::RelOp::Ne => (CompareOp::Ne, CompareOp::Eq),
-                    _ if kind == Exact::Text => return None,
-                    labels::RelOp::Lt => (CompareOp::Lt, CompareOp::Ge),
-                    labels::RelOp::Le => (CompareOp::Le, CompareOp::Gt),
-                    labels::RelOp::Gt => (CompareOp::Gt, CompareOp::Le),
-                    labels::RelOp::Ge => (CompareOp::Ge, CompareOp::Lt),
-                };
-                Some(Filter::Compare {
-                    column: column.clone(),
-                    op: if negated { flipped } else { op },
-                    value,
-                })
-            };
-            let held = match test {
-                Test::Compare(op, Some(constant)) => compare(*op, scalar(constant, kind)?)?,
-                Test::Compare(_, None) | Test::Text(..) => return None,
-                Test::In(values) => {
-                    let values = values
-                        .iter()
-                        .map(|v| scalar(v, kind))
-                        .collect::<Option<Vec<_>>>()?;
-                    if negated {
-                        Filter::AllOf {
-                            filters: values
-                                .into_iter()
-                                .map(|value| Filter::Compare {
-                                    column: column.clone(),
-                                    op: CompareOp::Ne,
-                                    value,
-                                })
-                                .collect(),
-                        }
-                    } else {
-                        Filter::In {
-                            column: column.clone(),
-                            values,
-                        }
-                    }
-                }
-            };
-            Some(if negated {
-                Filter::AnyOf {
-                    filters: vec![
-                        held,
-                        Filter::IsNull {
-                            column: column.clone(),
-                        },
-                    ],
-                }
-            } else {
-                held
-            })
-        }
-        Shape::Not(inner) => exact(inner, table, !negated),
-        Shape::Both { op, left, right } => {
-            let filters = vec![exact(left, table, negated)?, exact(right, table, negated)?];
-            Some(if matches!(op, labels::BoolOp::And) != negated {
-                Filter::AllOf { filters }
-            } else {
-                Filter::AnyOf { filters }
-            })
-        }
-        Shape::Column(_) | Shape::Aggregated(_) | Shape::Links(_) => None,
-    }
-}
-
 /// The grouped relation the provider builds `table` by, where it reads
-/// the core's grouped relations (`pushdown`) and the table's member
-/// filter, if any, is one it writes exactly; with the member filter
-/// written as a mask on the entity's table in `graph`. `None` where the run
-/// builds the table from its own reads.
+/// the core's grouped relations (`pushdown`). `None` where the run builds
+/// the table from its own reads.
 fn pushed(
-    graph: &mut Graph,
+    graph: &Graph,
     table: &ValueTable,
     pushdown: bool,
 ) -> Result<Option<Relation>, CoreError> {
@@ -222,27 +90,6 @@ fn pushed(
             .is_some_and(sdm_contract::names::is_reserved)
         {
             return Ok(None);
-        }
-    }
-    if let (Some(member), Some(entity)) = (&table.member, &table.entity) {
-        let holding = graph
-            .table(&entity.table)
-            .ok_or_else(|| internal("the entity's table is not the graph's"))?;
-        if holding.source.is_derived() {
-            return Ok(None);
-        }
-        let shape = own_condition(member, &entity.table)?;
-        let Some(filter) = exact(&shape, holding, false) else {
-            return Ok(None);
-        };
-        let columns = holding.columns.iter().map(|c| c.name.clone()).collect();
-        let masked = sdm_contract::data::Masked {
-            column: entity.column.clone(),
-            columns,
-            filter: sdm_contract::data::MemberFilter(filter),
-        };
-        if let Some(holding) = graph.tables.iter_mut().find(|t| t.name == entity.table) {
-            holding.source.mask = Some(Box::new(masked));
         }
     }
     let members = table
@@ -282,8 +129,8 @@ fn pushed(
 
 /// Each table of values added to `graph`, with a link from each column
 /// holding its values: read through the grouped relation the provider
-/// builds it by, where `pushdown` and its member filter allow
-/// ([`pushed`]). The grouped relations, in the tables' order.
+/// builds it by, where `pushdown` allows ([`pushed`]). The grouped
+/// relations, in the tables' order.
 pub(super) fn add(
     graph: &mut Graph,
     tables: &[ValueTable],
@@ -401,22 +248,6 @@ async fn rows_of(
     times.read(asker, table, read)
 }
 
-/// `batch` with `column` null where `keep` does not hold.
-fn nulled(batch: &RecordBatch, column: &str, keep: &[bool]) -> Result<RecordBatch, CoreError> {
-    let at = batch
-        .schema()
-        .index_of(column)
-        .map_err(|_| internal("a member filter's column is not its table's"))?;
-    let mask = arrow_array::BooleanArray::from(keep.to_vec());
-    let null = arrow_array::new_null_array(batch.column(at).data_type(), batch.num_rows());
-    let kept = arrow_select::zip::zip(&mask, batch.column(at), &null)
-        .map_err(|_| internal("a member filter does not null its column"))?;
-    let mut columns = batch.columns().to_vec();
-    columns[at] = kept;
-    RecordBatch::try_new(batch.schema(), columns)
-        .map_err(|_| internal("a member filter's rows do not keep their schema"))
-}
-
 /// Builds each table of values over the rows of the columns linked to it,
 /// and the graph the run reads them through: for frames, the frames with
 /// the tables added; for a provider, the tables held in memory.
@@ -445,43 +276,17 @@ pub(super) async fn build(
             let holding = graph
                 .table(&column.table)
                 .ok_or_else(|| internal("a linked column's table is not the graph's"))?;
-            let is_entity = table.entity.as_ref() == Some(column);
-            let filter = match (&table.member, is_entity) {
-                (Some(member), true) => Some(own_condition(member, &column.table)?),
-                _ => None,
-            };
-            // A member filter's table is held whole, its column nulled
-            // where the filter does not hold; any other only by the
-            // columns the table of values reads.
+            // The columns the table of values reads: its values, and the
+            // members' time.
             let mut wanted: BTreeSet<String> = BTreeSet::from([column.column.clone()]);
             if let Some(time) = &holding.time_column {
                 wanted.insert(time.clone());
             }
-            if let Some(filter) = &filter {
-                filter.entity_columns(&mut wanted);
-                wanted.extend(holding.columns.iter().map(|c| c.name.clone()));
-            }
             let wanted = holding.ordered(&wanted);
             let rows = rows_of(asker, frames, times, holding, &wanted).await?;
-            if is_entity {
+            if table.entity.as_ref() == Some(column) {
                 null_rows = named(&rows, &column.column)?.null_count();
             }
-            let rows = match &filter {
-                Some(filter) => {
-                    let keep = labels::truth(&row_condition(filter, &rows)?)?.values;
-                    let kept = nulled(&rows, &column.column, &keep)?;
-                    // Held as read, its times read as the run reads them, so
-                    // the in-memory fallback compares them on any source.
-                    match frames {
-                        Some(_) => {
-                            replaced.insert(holding.name.clone(), kept.clone());
-                        }
-                        None => asker.hold(holding.source.clone(), kept.clone()),
-                    }
-                    kept
-                }
-                None => rows,
-            };
             linked.push(Linked {
                 column: column.clone(),
                 rows,
@@ -1013,9 +818,8 @@ impl Built {
     }
 
     /// The warnings of the table: a column read as it is now, the rows
-    /// holding no value, values differing only by case or spaces, values
-    /// held by one row each (where the run counted the rows) and a mixed
-    /// condition read at the value's level.
+    /// holding no value, values differing only by case or spaces, and
+    /// values held by one row each (where the run counted the rows).
     pub(super) fn warn(&self, asker: &Asker, graph: &Graph) {
         let null_rows = self.null_rows;
         let said = |sentence, message: &str, fields: Vec<(&str, Detail)>| {
@@ -1104,25 +908,6 @@ impl Built {
                     ("column", Detail::text(&column)),
                     ("table", Detail::text(&entity.table)),
                     ("key", Detail::text(key)),
-                ],
-            );
-        }
-        if !self.table.lifted.is_empty() {
-            said(
-                Sentence::ValuesMixedCondition,
-                "a condition mixing member columns with the value is read at the value's level",
-                vec![
-                    ("column", Detail::text(&column)),
-                    (
-                        "columns",
-                        Detail::List(
-                            self.table
-                                .lifted
-                                .iter()
-                                .map(|c| Scalar::Utf8(dotted(c)))
-                                .collect(),
-                        ),
-                    ),
                 ],
             );
         }

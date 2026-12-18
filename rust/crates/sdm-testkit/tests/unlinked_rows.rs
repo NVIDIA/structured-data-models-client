@@ -506,29 +506,35 @@ const TRANSACTIONS: [(i64, Option<i64>, f64, &str, i64); 12] = [
     (12, Some(3), 2048.0, "paid", 5),
 ];
 
-/// Each city's retail customers' spending in the 30 days after an anchor.
-const RETAIL: &str = "PREDICT SUM(transactions.amount, 0, 30, days) FOR EACH customers.city \
-                      WHERE customers.segment=\"retail\"";
+/// Each city's retail customers' spending in the 30 days after an anchor:
+/// the condition on the customers counted is inside the aggregation, as
+/// `FOR EACH ... WHERE` only picks cities.
+const RETAIL: &str = "PREDICT SUM(transactions.amount WHERE customers.segment=\"retail\", 0, 30, \
+                      days) FOR EACH customers.city";
 
-/// The same customers, chosen also by their score, a float, which no
-/// source filters exactly as the labels do.
-const SCORED: &str = "PREDICT SUM(transactions.amount, 0, 30, days) FOR EACH customers.city \
-                      WHERE customers.segment=\"retail\" AND customers.score > 0.5";
+/// The same customers, chosen also by their score, a float.
+const SCORED: &str = "PREDICT SUM(transactions.amount WHERE customers.segment=\"retail\" AND \
+                      customers.score > 0.5, 0, 30, days) FOR EACH customers.city";
 
 /// The statuses of each city's retail customers' transactions, ranked.
-const RANKED: &str = "PREDICT LIST_DISTINCT(transactions.status, 0, 30, days) RANK TOP 1 FOR \
-                      EACH customers.city WHERE customers.segment=\"retail\"";
+const RANKED: &str = "PREDICT LIST_DISTINCT(transactions.status WHERE \
+                      customers.segment=\"retail\", 0, 30, days) RANK TOP 1 FOR EACH \
+                      customers.city";
 
 /// [`RETAIL`]'s label for each city at each context anchor's day, worked
 /// out by hand from [`TRANSACTIONS`] for the retail customers, 1 in Paris
 /// and 3 in Lyon: transactions 3 and 4 at 2023-12-02; 6 at 2024-01-01,
 /// Lyon's corporate 5 left out; 7 at 2024-01-31, Paris's corporate 8 left
-/// out.
+/// out. Nice, whose one customer is corporate, is a city all the same,
+/// labelled 0 at each.
 fn retail_labels() -> Vec<(String, String, f64)> {
     [
         ("Lyon", "2023-12-02", 4.0),
         ("Lyon", "2024-01-01", 32.0),
         ("Lyon", "2024-01-31", 0.0),
+        ("Nice", "2023-12-02", 0.0),
+        ("Nice", "2024-01-01", 0.0),
+        ("Nice", "2024-01-31", 0.0),
         ("Paris", "2023-12-02", 8.0),
         ("Paris", "2024-01-01", 0.0),
         ("Paris", "2024-01-31", 64.0),
@@ -622,20 +628,20 @@ fn one_empty_one_unmatched() -> [[Value; 4]; 1] {
     ]]
 }
 
-/// A run that holds a member filter's table, customers, in memory answers
-/// on DuckDB, a source that counts a link's rows itself: the link to
-/// customers is counted by its columns read whole, and each city's label
-/// sums only its retail customers' transactions.
+/// A run that holds customers in memory answers on SQLite, a source that
+/// counts a link's rows itself: the link to customers is counted by its
+/// columns read whole, and each city's label sums only its retail
+/// customers' transactions.
 ///
 /// Assumptions:
-/// - customers.joined is a bare TIMESTAMP, which DuckDB's grouped values do
-///   not compare, so the run builds the table of values from its own reads
-///   and holds customers, `city` null where a customer is not retail.
+/// - SQLite holds customers.joined as text, which the run reads into times
+///   itself, so it holds customers and builds the table of values from its
+///   own reads.
 /// - The labels are worked out by hand ([`retail_labels`]).
 #[test]
 fn a_link_to_a_table_the_run_holds_is_counted_and_the_run_answers() {
     let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
-    let observed = host::run(&members(RETAIL, "TIMESTAMP"), &bases).unwrap();
+    let observed = host::run_sqlite(&members(RETAIL, "TIMESTAMP"), &bases, &repository()).unwrap();
     assert_eq!(
         observed.answer.outcome().0,
         "success",
@@ -651,18 +657,16 @@ fn a_link_to_a_table_the_run_holds_is_counted_and_the_run_answers() {
     assert_eq!(city_labels(&observed), retail_labels());
 }
 
-/// A member filter that no source writes exactly, here through a float in
-/// a condition of two parts, has the run hold its table where DuckDB would
-/// build the values itself: the run answers with the same report and the
-/// same labels.
+/// A condition of two parts on the customers counted, one a float, inside
+/// the aggregation, on DuckDB, which builds the table of values itself:
+/// the run answers with the same report and the same labels.
 ///
 /// Assumptions:
-/// - customers.joined is a TIMESTAMP_NS, which DuckDB's grouped values
-///   compare, so only the filter's float part has the run hold customers.
+/// - customers.joined is a TIMESTAMP_NS.
 /// - Only the retail customers score above 0.5, so the labels are
 ///   [`retail_labels`].
 #[test]
-fn a_member_filter_no_source_writes_holds_its_table_and_the_run_answers() {
+fn a_condition_of_two_parts_inside_the_aggregation_labels_as_one_part() {
     let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
     let observed = host::run(&members(SCORED, "TIMESTAMP_NS"), &bases).unwrap();
     assert_eq!(
@@ -680,18 +684,18 @@ fn a_member_filter_no_source_writes_holds_its_table_and_the_run_answers() {
     assert_eq!(city_labels(&observed), retail_labels());
 }
 
-/// A ranking over the values a member filter keeps asks one question per
-/// candidate in one run: the run answers, and the link to the held
-/// customers is reported once.
+/// A ranking over the values of a column asks one question per candidate
+/// in one run: the run answers, and the link to the held customers is
+/// reported once.
 ///
 /// Assumptions:
-/// - customers.joined is a bare TIMESTAMP, so the run holds customers
+/// - SQLite holds customers.joined as text, so the run holds customers
 ///   from the first question on.
 /// - The candidates are the statuses "paid" and "open".
 /// - The scripted endpoint says how sure each answer is, as it does for
 ///   the ranking cases.
 #[test]
-fn a_ranking_over_values_a_member_filter_keeps_counts_the_link_once_and_answers() {
+fn a_ranking_over_values_counts_the_link_once_and_answers() {
     let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
     let mut given = members(RANKED, "TIMESTAMP");
     given.input.materialize.candidates = Some(vec![
@@ -699,7 +703,7 @@ fn a_ranking_over_values_a_member_filter_keeps_counts_the_link_once_and_answers(
         case::Index::Text("open".into()),
     ]);
     given.input.probabilities = Some(true);
-    let observed = host::run(&given, &bases).unwrap();
+    let observed = host::run_sqlite(&given, &bases, &repository()).unwrap();
     assert_eq!(
         observed.answer.outcome().0,
         "success",
@@ -712,4 +716,74 @@ fn a_ranking_over_values_a_member_filter_keeps_counts_the_link_once_and_answers(
         "{:?}",
         observed.warnings
     );
+}
+
+/// `FOR EACH ... WHERE` with a condition on another column of the table
+/// holding the values is refused: many rows hold each value, so the
+/// condition says nothing of a value until it is written as a count.
+///
+/// Assumptions:
+/// - customers, holding the cities, are dated by `joined`.
+#[test]
+fn a_condition_on_the_members_after_for_each_is_refused() {
+    let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
+    let query = "PREDICT SUM(transactions.amount, 0, 30, days) FOR EACH customers.city \
+                 WHERE customers.segment=\"retail\"";
+    let observed = host::run(&members(query, "TIMESTAMP"), &bases).unwrap();
+    let host::Answer::Error { fields, .. } = &observed.answer else {
+        panic!("{:?}", observed.answer)
+    };
+    assert_eq!(
+        fields["reason"], "PQL_JOIN_EVENT_COLUMN_IN_ENTITY_FILTER",
+        "{fields:?}"
+    );
+}
+
+/// The condition written as a count picks the cities one of whose
+/// customers holds it by the anchor, and each label sums every customer's
+/// transactions of a picked city, on each source.
+///
+/// Assumptions:
+/// - Every customer joined on 2023-06-01; Paris and Lyon each have a retail
+///   customer, Nice none, so Nice is never an example.
+/// - The labels are worked out by hand from [`TRANSACTIONS`]: Paris
+///   (customers 1 and 2) 8.0 at 2023-12-02 (transaction 4), 0.0 at
+///   2024-01-01, 192.0 at 2024-01-31 (7 and 8); Lyon (3 and 4) 4.0 at
+///   2023-12-02 (3), 48.0 at 2024-01-01 (5 and 6), 0.0 at 2024-01-31.
+#[test]
+fn a_condition_on_the_members_written_as_a_count_picks_the_cities() {
+    let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
+    let query = "PREDICT SUM(transactions.amount, 0, 30, days) FOR EACH customers.city \
+                 WHERE COUNT(customers.* WHERE customers.segment=\"retail\", -INF, 0, days) > 0";
+    let given = members(query, "TIMESTAMP");
+    let expected: Vec<(String, String, f64)> = [
+        ("Lyon", "2023-12-02", 4.0),
+        ("Lyon", "2024-01-01", 48.0),
+        ("Lyon", "2024-01-31", 0.0),
+        ("Paris", "2023-12-02", 8.0),
+        ("Paris", "2024-01-01", 0.0),
+        ("Paris", "2024-01-31", 192.0),
+    ]
+    .iter()
+    .map(|(city, day, label)| ((*city).to_owned(), (*day).to_owned(), *label))
+    .collect();
+    for (source, observed) in [
+        ("duckdb", host::run(&given, &bases).unwrap()),
+        (
+            "sqlite",
+            host::run_sqlite(&given, &bases, &repository()).unwrap(),
+        ),
+        (
+            "memory",
+            host::run_memory(&given, &bases, &layer::root()).unwrap(),
+        ),
+    ] {
+        assert_eq!(
+            observed.answer.outcome().0,
+            "success",
+            "{source}: {:?}",
+            observed.answer
+        );
+        assert_eq!(city_labels(&observed), expected, "{source}");
+    }
 }

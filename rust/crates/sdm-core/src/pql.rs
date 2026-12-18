@@ -443,8 +443,6 @@ fn resolve_here(
                 key: t.key.clone(),
                 columns: t.columns.iter().map(column_key).collect(),
                 entity: t.entity.as_ref().map(column_key),
-                member: None,
-                lifted: Vec::new(),
             })
             .collect(),
         routes: &routes,
@@ -1856,9 +1854,6 @@ impl HiddenKeys<'_> {
         {
             self.node(part);
         }
-        if let Some(member) = query.value_entity.as_mut().and_then(|v| v.member.as_mut()) {
-            self.node(member);
-        }
     }
 
     /// `plan`'s paths and references; its clocks hold the engine's keys
@@ -1875,8 +1870,7 @@ impl HiddenKeys<'_> {
 }
 
 /// The table of a column's values the query predicts for, in the
-/// checked-query format: what the query reads of it, its definition being
-/// the plan's.
+/// checked-query format, its definition being the plan's.
 fn value_entity(table: &parser::validator::values::ValueTable) -> Result<ValueEntity, CoreError> {
     Ok(ValueEntity {
         table: table.name.clone(),
@@ -1885,8 +1879,6 @@ fn value_entity(table: &parser::validator::values::ValueTable) -> Result<ValueEn
             .as_ref()
             .map(column_ref)
             .ok_or_else(|| internal("a table of values predicted for names no column"))?,
-        member: table.member.as_ref().map(node).transpose()?,
-        lifted: table.lifted.iter().map(column_ref).collect(),
     })
 }
 

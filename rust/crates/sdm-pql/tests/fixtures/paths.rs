@@ -75,8 +75,6 @@ pub fn with_values(schema: &SchemaDefinition, entity: &str) -> (SchemaDefinition
         key: held.col_name.clone(),
         columns: vec![held.clone()],
         entity: Some(held),
-        member: None,
-        lifted: Vec::new(),
     };
     (joined, values)
 }

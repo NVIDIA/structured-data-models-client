@@ -1215,7 +1215,6 @@ sentences! {
     ValuesNullsLeftOut = "values_nulls_left_out", W::ValueEntity;
     ValuesNearDuplicates = "values_near_duplicates", W::ValueEntity;
     ValuesNearUnique = "values_near_unique", W::ValueEntity;
-    ValuesMixedCondition = "values_mixed_condition", W::ValueEntity;
     ValuesHopTaken = "values_hop_taken", W::ValueEntity;
     ValuesNeighborDropped = "values_neighbor_dropped", W::ValueEntity;
     ValuesAbsent = "values_absent", E::InvalidRequest, reason UnknownValue;

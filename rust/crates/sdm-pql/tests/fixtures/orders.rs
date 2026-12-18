@@ -8,7 +8,8 @@ use sdm_pql::schema::SchemaDefinition;
 
 use crate::fixtures::{link, table};
 
-/// Customers; their dated orders, with a text category, a text ID, a
+/// Customers, with a region and a tier; their dated orders, with a text
+/// category, a text ID, a
 /// boolean, a date, free text, a category and an ID held as integers, an ID
 /// held as a float, a float and an integer amount, a list, a text ID
 /// declared unique, and an integer declared unique, which returns link to;
@@ -45,7 +46,18 @@ pub fn schema() -> SchemaDefinition {
     visits.key.clear();
     SchemaDefinition {
         tables: vec![
-            ("customers".into(), table("cid", None, &[id("cid")])),
+            (
+                "customers".into(),
+                table(
+                    "cid",
+                    None,
+                    &[
+                        id("cid"),
+                        ("region", "string", "categorical"),
+                        ("tier", "string", "categorical"),
+                    ],
+                ),
+            ),
             ("orders".into(), orders),
             (
                 "lines".into(),

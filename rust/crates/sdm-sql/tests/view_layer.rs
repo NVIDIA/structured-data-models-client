@@ -165,7 +165,6 @@ fn a_question_of_a_view_s_text_is_answered_in_the_dialect() {
             filter: Some("source.status = 'VALID'".into()),
             found: false,
             group: None,
-            mask: None,
             derived_time: None,
         })
     );

@@ -96,8 +96,9 @@ pub fn parse_held(text: &str, mode: Mode, reader: Reader, held: Option<Held>) ->
 /// out first: the schema as it holds it, the schema with the tables of a
 /// column's values joined in, and those tables.
 pub struct Resolving<'a> {
-    /// The schema as the caller holds it: an entity filter's member part
-    /// is checked against it.
+    /// The schema as the caller holds it, before its tables of values are
+    /// joined in. Nothing reads it since the entity filter is no longer
+    /// split.
     pub schema: &'a SchemaDefinition,
     /// `schema` with its tables of values joined in, each naming the
     /// column it holds the values of ([`crate::schema::TableDefinition::values_of`]),
@@ -120,16 +121,16 @@ pub struct Resolving<'a> {
 /// `PQL_VALUE_INT_OUT_OF_RANGE` error.
 pub fn resolve(parsed: Parsed, resolving: Resolving<'_>, mode: Mode, permits: Permits) -> Resolved {
     let Resolving {
-        schema,
         joined,
-        mut tables,
+        tables,
         routes,
+        ..
     } = resolving;
     let mut asked = None;
     let mut query = parsed.query;
     let mut value_entity = None;
-    if let Some(table) = tables.iter_mut().find(|t| t.entity.is_some()) {
-        match values::rewrite(&query, schema, table) {
+    if let Some(table) = tables.iter().find(|t| t.entity.is_some()) {
+        match values::rewrite(&query, table) {
             Ok(rewritten) => asked = Some(std::mem::replace(&mut query, rewritten)),
             Err(response) => return Resolved::Refused(response),
         }
