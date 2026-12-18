@@ -12,7 +12,7 @@ import java.util.OptionalLong;
 /**
  * One table of a schema, as Python's {@code SourceTable}: its name in the schema, the name its
  * source holds it under, its columns in order, its primary key (its columns, empty for none), its
- * time column, the columns declared unique, and, where keys were checked, how many rows share a
+ * time columns, the columns declared unique, and, where keys were checked, how many rows share a
  * key value. A table is plain data: change one with the schema's edits ({@link
  * Schema#withPrimaryKey} and the rest).
  */
@@ -26,6 +26,7 @@ public final class Table {
   private final Long duplicateKeys;
   private final List<java.util.Map<String, Object>> calculatedColumns;
   private final List<String> uniqueColumns;
+  private final List<String> laterTimeColumns;
 
   Table(String name, String sourceName, List<Column> columns, List<String> primaryKey, String timeColumn, Long duplicateKeys) {
     this(name, sourceName, columns, primaryKey, timeColumn, null, duplicateKeys);
@@ -49,8 +50,16 @@ public final class Table {
   Table(String name, String sourceName, List<Column> columns, List<String> primaryKey, String timeColumn,
       String endTimeColumn, Long duplicateKeys, List<java.util.Map<String, Object>> calculatedColumns,
       List<String> uniqueColumns) {
+    this(name, sourceName, columns, primaryKey, timeColumn, endTimeColumn, duplicateKeys, calculatedColumns,
+        uniqueColumns, List.of());
+  }
+
+  Table(String name, String sourceName, List<Column> columns, List<String> primaryKey, String timeColumn,
+      String endTimeColumn, Long duplicateKeys, List<java.util.Map<String, Object>> calculatedColumns,
+      List<String> uniqueColumns, List<String> laterTimeColumns) {
     this.calculatedColumns = calculatedColumns.stream().map(java.util.Map::copyOf).toList();
     this.uniqueColumns = List.copyOf(uniqueColumns);
+    this.laterTimeColumns = List.copyOf(laterTimeColumns);
     this.name = Objects.requireNonNull(name, "name");
     this.sourceName = sourceName;
     this.columns = List.copyOf(columns);
@@ -123,9 +132,17 @@ public final class Table {
   /** Its exclusive end-time column, when declared. */
   public Optional<String> endTimeColumn() { return Optional.ofNullable(endTimeColumn); }
 
-  /** Its time column, when it has one. */
+  /** Its time column, when it has one: the first, which says when a row is known. */
   public Optional<String> timeColumn() {
     return Optional.ofNullable(timeColumn);
+  }
+
+  /**
+   * Its other time columns, after {@link #timeColumn()}, in order; empty when it has none. A query's
+   * {@code ON} can name one, and its values after an example's date are blanked in the model input.
+   */
+  public List<String> laterTimeColumns() {
+    return laterTimeColumns;
   }
 
   /** How many rows share a key value, when keys were checked. */
@@ -147,14 +164,15 @@ public final class Table {
         && primaryKey.equals(table.primaryKey)
         && uniqueColumns.equals(table.uniqueColumns)
         && Objects.equals(timeColumn, table.timeColumn)
+        && laterTimeColumns.equals(table.laterTimeColumns)
         && Objects.equals(endTimeColumn, table.endTimeColumn)
         && Objects.equals(duplicateKeys, table.duplicateKeys);
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(name, sourceName, columns, primaryKey, uniqueColumns, timeColumn, endTimeColumn, duplicateKeys,
-        calculatedColumns);
+    return Objects.hash(name, sourceName, columns, primaryKey, uniqueColumns, timeColumn, laterTimeColumns,
+        endTimeColumn, duplicateKeys, calculatedColumns);
   }
 
   @Override

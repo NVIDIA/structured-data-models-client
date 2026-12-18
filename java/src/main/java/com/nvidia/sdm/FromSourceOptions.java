@@ -15,10 +15,9 @@ import java.util.Objects;
  * What {@link Schema#fromSource(Source, FromSourceOptions)} is told beside its source, as Python's
  * {@code Schema.from_source} takes it: the tables to describe (each by the name the schema gives
  * it and the name the source holds it under; none named, every table the source holds), the
- * primary keys, unique columns and time columns the caller declares, the relationships in place of
- * the declared
- * and inferred ones, and whether keys are checked against every row. The core takes or refuses
- * each, by name; this holds them as given.
+ * primary keys, unique columns and time columns (one or several) the caller declares, the
+ * relationships in place of the declared and inferred ones, and whether keys are checked against
+ * every row. The core takes or refuses each, by name; this holds them as given.
  *
  * <pre>{@code
  * FromSourceOptions options = FromSourceOptions.builder()
@@ -32,7 +31,8 @@ public final class FromSourceOptions {
   private final Map<String, String> tables;
   private final Map<String, List<String>> primaryKeys;
   private final Map<String, List<String>> uniqueColumns;
-  private final Map<String, String> timeColumns;
+  /** Each table's time column, its time columns as a list, or null for none. */
+  private final Map<String, Object> timeColumns;
   private final Map<String, Map<String, String>> timestampFormats;
   private final List<Relationship> relationships;
   private final boolean checkKeys;
@@ -112,7 +112,7 @@ public final class FromSourceOptions {
     private final Map<String, String> tables = new LinkedHashMap<>();
     private final Map<String, List<String>> primaryKeys = new LinkedHashMap<>();
     private final Map<String, List<String>> uniqueColumns = new LinkedHashMap<>();
-    private final Map<String, String> timeColumns = new LinkedHashMap<>();
+    private final Map<String, Object> timeColumns = new LinkedHashMap<>();
     private final Map<String, Map<String, String>> timestampFormats = new LinkedHashMap<>();
     private List<Relationship> relationships;
     private boolean checkKeys = true;
@@ -148,6 +148,16 @@ public final class FromSourceOptions {
     /** Declares {@code table}'s time column. */
     public Builder timeColumn(String table, String column) {
       timeColumns.put(Objects.requireNonNull(table, "table"), Objects.requireNonNull(column, "column"));
+      return this;
+    }
+
+    /**
+     * Declares {@code table}'s time columns, in order. The first says when a row is known: the
+     * anchor cuts by it, and a query that needs a date and names none uses it. A query's {@code ON}
+     * can name a later one, and its values after an example's date are blanked in the model input.
+     */
+    public Builder timeColumns(String table, String... columns) {
+      timeColumns.put(Objects.requireNonNull(table, "table"), List.copyOf(Arrays.asList(columns)));
       return this;
     }
 

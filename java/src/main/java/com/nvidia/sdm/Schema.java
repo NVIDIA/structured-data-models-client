@@ -11,6 +11,7 @@ import com.nvidia.sdm.internal.Results;
 import com.nvidia.sdm.internal.Wording;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -389,7 +390,7 @@ public final class Schema {
     List<Table> changed = new ArrayList<>(tables);
     changed.set(changed.indexOf(table), new Table(table.name(), table.sourceName(), columns,
         table.primaryKey(), table.timeColumn().orElse(null), table.endTimeColumn().orElse(null),
-        table.duplicateKeysOrNull(), table.calculatedColumns(), table.uniqueColumns()));
+        table.duplicateKeysOrNull(), table.calculatedColumns(), table.uniqueColumns(), table.laterTimeColumns()));
     Schema result = new Schema(changed, relationships, source, conversionNotes);
     result.data = data;
     result.inference = inference;
@@ -429,12 +430,26 @@ public final class Schema {
     return edited(edit);
   }
 
-  /** This schema with {@code table}'s time column set to {@code column}. */
+  /** This schema with {@code table}'s one time column set to {@code column}; later ones are cleared. */
   public Schema withTimeColumn(String table, String column) {
     Map<String, Object> edit = new LinkedHashMap<>();
     edit.put("edit", "time_column");
     edit.put("table", table);
     edit.put("column", FromSourceOptions.given(Objects.requireNonNull(column, "column")));
+    return edited(edit);
+  }
+
+  /**
+   * This schema with {@code table}'s time columns set to {@code columns}, in order. The first says
+   * when a row is known: the anchor cuts by it, and a query that needs a date and names none uses
+   * it. A query's {@code ON} can name a later one, and its values after an example's date are
+   * blanked in the model input.
+   */
+  public Schema withTimeColumns(String table, String... columns) {
+    Map<String, Object> edit = new LinkedHashMap<>();
+    edit.put("edit", "time_column");
+    edit.put("table", table);
+    edit.put("column", FromSourceOptions.given(List.copyOf(Arrays.asList(columns))));
     return edited(edit);
   }
 
@@ -652,6 +667,7 @@ public final class Schema {
       held.put("primary_key", table.primaryKey());
       if (!table.uniqueColumns().isEmpty()) held.put("unique_columns", table.uniqueColumns());
       held.put("time_column", table.timeColumn().orElse(null));
+      if (!table.laterTimeColumns().isEmpty()) held.put("later_time_columns", table.laterTimeColumns());
       held.put("end_time_column", table.endTimeColumn().orElse(null));
       if (table.duplicateKeysOrNull() != null) {
         Map<String, Object> count = new LinkedHashMap<>();
@@ -804,7 +820,8 @@ public final class Schema {
         (String) table.get("end_time_column"),
         duplicates,
         (List<Map<String, Object>>) table.getOrDefault("calculated_columns", List.of()),
-        (List<String>) table.getOrDefault("unique_columns", List.of()));
+        (List<String>) table.getOrDefault("unique_columns", List.of()),
+        (List<String>) table.getOrDefault("later_time_columns", List.of()));
   }
 
   /**
