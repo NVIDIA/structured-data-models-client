@@ -413,9 +413,11 @@ pub(crate) async fn extract(
             ));
         }
         None => {
+            // Far enough back that every window a label reads, nested ones
+            // too, ends inside the data.
             let latest = bounds.as_ref().map_or(TIME_MIN, |b| b.max);
-            match span {
-                Some((_, end)) => Offset {
+            match asked.reach {
+                Some(end) => Offset {
                     count: end
                         .count
                         .checked_mul(

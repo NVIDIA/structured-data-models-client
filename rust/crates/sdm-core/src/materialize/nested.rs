@@ -668,9 +668,13 @@ mod tests {
     /// | 31    | 3    | 2     | paid   | 15  | 301 X 1 d12              |
     /// | 32    | 3    | 4     | paid   | 25  | 302 X 1 d8               |
     /// | 33    | 3    | 8     | paid   | 28  | 303 X 1 d27              |
+    /// | 40    | 4    | 16    | paid   | 18  | 400 X 1 d30              |
+    /// | 41    | 4    | 32    | paid   | 9   | 401 X 1 d2               |
+    /// | 42    | 4    | 64    | paid   | 30  | 402 X 1 d33              |
     ///
     /// Item flags: 100 `fraud` on day 4, 102 `fraud` on day 38, 103 `ok`
-    /// on day 37; 300, 301, 302 and 303 `fraud` on days 7, 14, 9 and 29.
+    /// on day 37; 300, 301, 302 and 303 `fraud` on days 7, 14, 9 and 29;
+    /// 400 and 401 `fraud` on days 31 and 3.
     fn shop() -> (Graph, BTreeMap<String, RecordBatch>) {
         use arrow_array::Float64Array;
         let table = |name: &str, key: &str, time: Option<&str>| Table {
@@ -704,25 +708,32 @@ mod tests {
         };
         let batch = |columns: Vec<(&str, ArrayRef)>| RecordBatch::try_from_iter(columns).unwrap();
         let tables = BTreeMap::from([
-            ("users".into(), batch(vec![("user_id", ids(vec![1, 2, 3]))])),
+            (
+                "users".into(),
+                batch(vec![("user_id", ids(vec![1, 2, 3, 4]))]),
+            ),
             (
                 "orders".into(),
                 batch(vec![
-                    ("order_id", ids(vec![10, 11, 12, 13, 20, 30, 31, 32, 33])),
-                    ("user_id", ids(vec![1, 1, 1, 1, 2, 3, 3, 3, 3])),
+                    (
+                        "order_id",
+                        ids(vec![10, 11, 12, 13, 20, 30, 31, 32, 33, 40, 41, 42]),
+                    ),
+                    ("user_id", ids(vec![1, 1, 1, 1, 2, 3, 3, 3, 3, 4, 4, 4])),
                     (
                         "total",
                         Arc::new(Float64Array::from(vec![
-                            5.0, 7.0, 11.0, 2.0, 3.0, 1.0, 2.0, 4.0, 8.0,
+                            5.0, 7.0, 11.0, 2.0, 3.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0,
                         ])),
                     ),
                     (
                         "status",
                         texts(vec![
                             "paid", "open", "paid", "open", "paid", "paid", "paid", "paid", "paid",
+                            "paid", "paid", "paid",
                         ]),
                     ),
-                    ("at", days(vec![5, 15, 35, 20, 8, 5, 15, 25, 28])),
+                    ("at", days(vec![5, 15, 35, 20, 8, 5, 15, 25, 28, 18, 9, 30])),
                 ]),
             ),
             (
@@ -730,15 +741,22 @@ mod tests {
                 batch(vec![
                     (
                         "item_id",
-                        ids(vec![100, 101, 102, 103, 200, 300, 301, 302, 303]),
+                        ids(vec![
+                            100, 101, 102, 103, 200, 300, 301, 302, 303, 400, 401, 402,
+                        ]),
                     ),
-                    ("order_id", ids(vec![10, 10, 11, 12, 20, 30, 31, 32, 33])),
+                    (
+                        "order_id",
+                        ids(vec![10, 10, 11, 12, 20, 30, 31, 32, 33, 40, 41, 42]),
+                    ),
                     (
                         "sku",
-                        texts(vec!["X", "Y", "X", "Y", "X", "X", "X", "X", "X"]),
+                        texts(vec![
+                            "X", "Y", "X", "Y", "X", "X", "X", "X", "X", "X", "X", "X",
+                        ]),
                     ),
-                    ("qty", ids(vec![2, 5, 1, 4, 1, 1, 1, 1, 1])),
-                    ("at", days(vec![3, 12, 35, 36, 45, 6, 12, 8, 27])),
+                    ("qty", ids(vec![2, 5, 1, 4, 1, 1, 1, 1, 1, 1, 1, 1])),
+                    ("at", days(vec![3, 12, 35, 36, 45, 6, 12, 8, 27, 30, 2, 33])),
                 ]),
             ),
             (
@@ -746,16 +764,20 @@ mod tests {
                 batch(vec![
                     (
                         "flag_id",
-                        ids(vec![1000, 1001, 1002, 3000, 3001, 3002, 3003]),
+                        ids(vec![1000, 1001, 1002, 3000, 3001, 3002, 3003, 4000, 4001]),
                     ),
-                    ("item_id", ids(vec![100, 102, 103, 300, 301, 302, 303])),
+                    (
+                        "item_id",
+                        ids(vec![100, 102, 103, 300, 301, 302, 303, 400, 401]),
+                    ),
                     (
                         "kind",
                         texts(vec![
-                            "fraud", "fraud", "ok", "fraud", "fraud", "fraud", "fraud",
+                            "fraud", "fraud", "ok", "fraud", "fraud", "fraud", "fraud", "fraud",
+                            "fraud",
                         ]),
                     ),
-                    ("at", days(vec![4, 38, 37, 7, 14, 9, 29])),
+                    ("at", days(vec![4, 38, 37, 7, 14, 9, 29, 31, 3])),
                 ]),
             ),
         ]);
@@ -1427,5 +1449,305 @@ mod tests {
                  FOR EACH users.user_id"
             ))
         );
+    }
+
+    /// The context a run draws for `query` over the shop at its default
+    /// anchor, day 35, the latest order's: each example's user and anchor
+    /// day, and its label. The dates are stepped as a run steps them: by
+    /// the target's own window, from the latest date its reach allows.
+    fn context(query: &str) -> BTreeMap<(i64, i64), f32> {
+        let query = query.to_owned();
+        let slot = Arc::new(Mutex::new(None));
+        let answered = Arc::clone(&slot);
+        let mut run = Run::new(move |asker| async move {
+            let validation = resolved(&query);
+            let (Some(checked), Some(plan)) = (validation.query, validation.plan) else {
+                panic!("{query}: {:?}", validation.diagnostics)
+            };
+            let asked = asked(&checked, &plan)?;
+            let (graph, tables) = shop();
+            let mut times = Times::for_frames(Reader::new(2024));
+            times.frames = Some(frames::FrameGraph::for_test(&graph, tables)?);
+            let span = target_span(asked.range.as_ref())?.expect("a windowed target");
+            let mut windows = Vec::new();
+            asked.target.windowed(&mut windows);
+            let target_fetches = fetches(&graph, "users", &windows, &plan)?;
+            let bounded: Vec<&Table> = target_fetches
+                .iter()
+                .filter_map(|fetch| graph.table(&fetch.table.name))
+                .collect();
+            let mut memo = Memo {
+                asker: &asker,
+                memo: SamplerMemo::default(),
+            };
+            let (anchor, context_anchor, earliest) = anchors_checked(
+                &asker,
+                &mut memo,
+                &times,
+                &bounded,
+                asked.reach,
+                None,
+                &AskedAnchor::Absent,
+                false,
+            )
+            .await?;
+            let unknown = coverage::Coverage::default();
+            let schedule = coverage::Schedule::new(
+                &asker,
+                &unknown,
+                &asked,
+                span,
+                anchor,
+                context_anchor,
+                false,
+                earliest.unwrap_or(TIME_MAX),
+            )?;
+            let mut rng = default_rng(&Entropy::from_hex("7").unwrap());
+            let validity = sample::Validity {
+                start: None,
+                end: None,
+            };
+            let (examples, _, _) = schedule.examples(&mut rng, 4, validity, 100, || false)?;
+            let users = RecordBatch::try_from_iter([(
+                "user_id",
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4])) as ArrayRef,
+            )])
+            .unwrap();
+            let labelling = Labelling {
+                graph: &graph,
+                plan: &plan,
+                asker: &asker,
+                times: &times,
+                sampled: &users,
+                entity_rows: &examples.index,
+                entity_key: users.column(0),
+                examples: &examples,
+            };
+            let every = asked.every_windowed();
+            let folded = labelling
+                .read(&fetches(&graph, "users", &every, &plan)?, &every)
+                .await?;
+            let labelled = labels::label(&labelling.build(&asked.target, &folded, true)?)?;
+            let labels::Labels::Float(values) = labelled.labels else {
+                panic!("a sum is a number")
+            };
+            let mut values = values.into_iter();
+            let drawn: BTreeMap<(i64, i64), f32> = examples
+                .index
+                .iter()
+                .zip(&examples.anchors)
+                .zip(&labelled.mask)
+                .filter(|(_, labelled)| **labelled)
+                .map(|((&user, &at), _)| ((user as i64 + 1, at / DAY), values.next().unwrap()))
+                .collect();
+            *answered.lock().unwrap() = Some(drawn);
+            Ok(OperationResult::ValidateQuery(QueryValidation {
+                accepted: true,
+                diagnostics: vec![],
+                query: None,
+            }))
+        });
+        match run.next() {
+            Ok(Step::Done { .. }) => {}
+            other => panic!("the shop's context was not drawn: {other:?}"),
+        }
+        slot.lock().unwrap().take().expect("a context")
+    }
+
+    /// `(user, day) -> label` for users 1 to 4 at each of `days`, the
+    /// labels `labels` lists by day, then by user.
+    fn by_day(days: &[i64], labels: &[[f32; 4]]) -> BTreeMap<(i64, i64), f32> {
+        days.iter()
+            .zip(labels)
+            .flat_map(|(&day, labels)| {
+                labels
+                    .iter()
+                    .enumerate()
+                    .map(move |(user, &label)| ((user as i64 + 1, day), label))
+            })
+            .collect()
+    }
+
+    /// With an inner window equal to the outer one, the context is drawn
+    /// as before: from day 25, ten days before the latest order (day 35),
+    /// back by 10 days while not before the first order (day 5).
+    ///
+    /// Assumptions:
+    /// - `SUM(orders.total WHERE COUNT(items.* WHERE items.sku = 'X', 0,
+    ///   10, days) > 0, 0, 10, days)`.
+    /// - Day 25: order 33 (X on day 27), 8; order 42 (X on day 33), 64.
+    ///   Day 15: no order holds an X in its window. Day 5: order 31 (X on
+    ///   day 12), 2; order 41's X is on day 2, outside.
+    #[test]
+    fn an_inner_window_equal_to_the_outer_draws_the_context_as_before() {
+        let drawn = context(
+            "PREDICT SUM(orders.total WHERE COUNT(items.* WHERE items.sku = 'X', 0, 10, days) \
+             > 0, 0, 10, days) FOR EACH users.user_id",
+        );
+        assert_eq!(
+            drawn,
+            by_day(
+                &[25, 15, 5],
+                &[
+                    [0.0, 0.0, 8.0, 64.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 2.0, 0.0]
+                ]
+            )
+        );
+    }
+
+    /// An inner window open to the past is answered: the context steps by
+    /// the outer window, 10 days, from day 25.
+    ///
+    /// Assumptions:
+    /// - The inner count reads every X item up to 10 days after the
+    ///   example's anchor.
+    /// - Day 25: orders 33 and 42, 8 and 64. Day 15: order 32 (X on day 8),
+    ///   4. Day 5: order 31 (X on day 12), 2; order 41 (X on day 2), 32.
+    #[test]
+    fn an_inner_window_open_to_the_past_steps_by_the_outer_window() {
+        let drawn = context(
+            "PREDICT SUM(orders.total WHERE COUNT(items.* WHERE items.sku = 'X', -INF, 10, \
+             days) > 0, 0, 10, days) FOR EACH users.user_id",
+        );
+        assert_eq!(
+            drawn,
+            by_day(
+                &[25, 15, 5],
+                &[
+                    [0.0, 0.0, 8.0, 64.0],
+                    [0.0, 0.0, 4.0, 0.0],
+                    [0.0, 0.0, 2.0, 32.0]
+                ]
+            )
+        );
+    }
+
+    /// An inner window wider than the outer one steps the context by the
+    /// outer window, 10 days; its latest date, day 15, is the latest whose
+    /// inner window, to 20 days after it, ends inside the data (day 35).
+    ///
+    /// Assumptions:
+    /// - The inner window runs from 5 days before the anchor to 20 after.
+    /// - Day 15: order 40 (day 18, X on day 30), 16; order 32's X on day 8
+    ///   is outside. Day 5: order 31 (X on day 12), 2; order 41 (X on day
+    ///   2), 32.
+    #[test]
+    fn an_inner_window_wider_than_the_outer_steps_by_the_outer_window() {
+        let drawn = context(
+            "PREDICT SUM(orders.total WHERE COUNT(items.* WHERE items.sku = 'X', -5, 20, \
+             days) > 0, 0, 10, days) FOR EACH users.user_id",
+        );
+        assert_eq!(
+            drawn,
+            by_day(&[15, 5], &[[0.0, 0.0, 0.0, 16.0], [0.0, 0.0, 2.0, 32.0]])
+        );
+    }
+
+    /// Two deep, the context steps by the outer window from the latest
+    /// date every nested window allows.
+    ///
+    /// Assumptions:
+    /// - Items from 10 days before the anchor to 20 after, each with a
+    ///   fraud flag up to 20 days after the anchor.
+    /// - Day 15: order 32 (item on day 8, flag on day 9), 4; order 40 (item
+    ///   on day 30, flag on day 31), 16. Day 5: order 31 (item on day 12,
+    ///   flag on day 14), 2; order 41 (item on day 2, flag on day 3), 32.
+    #[test]
+    fn a_filter_nested_two_deep_steps_by_the_outer_window() {
+        let drawn = context(
+            "PREDICT SUM(orders.total WHERE COUNT(items.* WHERE COUNT(flags.* WHERE \
+             flags.kind = 'fraud', -INF, 20, days) > 0, -10, 20, days) > 0, 0, 10, days) \
+             FOR EACH users.user_id",
+        );
+        assert_eq!(
+            drawn,
+            by_day(&[15, 5], &[[0.0, 0.0, 4.0, 16.0], [0.0, 0.0, 2.0, 32.0]])
+        );
+    }
+
+    /// The model input for the context the wider inner window draws holds
+    /// no row dated after its example's anchor: each linked row, the inner
+    /// table's items among them, is cut at the example's own anchor.
+    ///
+    /// Assumptions:
+    /// - Users 1 to 4 at days 15 and 5, the dates of
+    ///   [`an_inner_window_wider_than_the_outer_steps_by_the_outer_window`],
+    ///   walked over the run mode's two hops: orders, then items.
+    /// - User 3 at day 15 reaches orders 30 and 31 (days 5 and 15) and
+    ///   their items 300 and 301 (days 6 and 12); user 4 reaches order 41
+    ///   (day 9) and its item 401 (day 2). Their other orders, placed after
+    ///   day 15, and those orders' items are not reached.
+    #[test]
+    fn the_model_input_holds_no_row_after_its_example_s_anchor() {
+        use sdm_request::payload::SampledColumn;
+        let slot = Arc::new(Mutex::new(None));
+        let answered = Arc::clone(&slot);
+        let mut run = Run::new(move |_| async move {
+            let (graph, tables) = shop();
+            let frames = frames::FrameGraph::for_test(&graph, tables)?;
+            let users: Vec<i64> = [1, 2, 3, 4].repeat(2);
+            let anchors: Vec<i64> = [15, 5].into_iter().flat_map(|day| [day * DAY; 4]).collect();
+            let keys: ArrayRef = Arc::new(Int64Array::from(users));
+            let hops = options::neighbors(&options::values(None)?, options::RunMode::Fast)?;
+            let walked = frames.walk(
+                &graph,
+                frames::SeedRows {
+                    entity: graph.table("users").expect("users"),
+                    keys: &keys,
+                    anchors: &anchors,
+                },
+                &hops,
+                &[],
+                Some(7),
+            )?;
+            let mut items: BTreeMap<usize, BTreeSet<i64>> = BTreeMap::new();
+            for table in walked.tables {
+                let column =
+                    |name: &str| {
+                        table.columns.iter().find(|(c, _)| c == name).map(
+                            |(_, column)| match column {
+                                SampledColumn::Arrow(array) => Arc::clone(array),
+                                SampledColumn::Words(_) => panic!("{name} is no text"),
+                            },
+                        )
+                    };
+                if let Some(at) = column("at") {
+                    let at = times_ns(&at, "at")?;
+                    for (row, &example) in table.batch.iter().enumerate() {
+                        let time = at[row].expect("a dated row");
+                        assert!(
+                            time <= anchors[example],
+                            "{} row {row} on day {} after its anchor, day {}",
+                            table.name,
+                            time / DAY,
+                            anchors[example] / DAY
+                        );
+                    }
+                }
+                if table.name == "items" {
+                    let ids = column("item_id").expect("the items' key");
+                    let ids = ids.as_primitive::<arrow_array::types::Int64Type>();
+                    for (row, &example) in table.batch.iter().enumerate() {
+                        items.entry(example).or_default().insert(ids.value(row));
+                    }
+                }
+            }
+            *answered.lock().unwrap() = Some(items);
+            Ok(OperationResult::ValidateQuery(QueryValidation {
+                accepted: true,
+                diagnostics: vec![],
+                query: None,
+            }))
+        });
+        match run.next() {
+            Ok(Step::Done { .. }) => {}
+            other => panic!("the shop's model input was not walked: {other:?}"),
+        }
+        let items = slot.lock().unwrap().take().expect("the items walked");
+        // Examples 2 and 3 are users 3 and 4 at day 15.
+        assert_eq!(items.get(&2), Some(&BTreeSet::from([300, 301])));
+        assert_eq!(items.get(&3), Some(&BTreeSet::from([401])));
     }
 }

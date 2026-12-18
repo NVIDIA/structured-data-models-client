@@ -887,7 +887,8 @@ fn per_candidate(validated: &parser::ValidatedQuery) -> Option<RankingPlan> {
                     None => (text.clone(), String::new()),
                 },
             };
-            let window = ast::date_offset_range(&aggregation).map(|window| {
+            // The aggregation's own window, not its merge with the nested ones.
+            let window = ast::aggr_time_range(&aggregation).map(|window| {
                 let window = window.borrow();
                 sdm_request::ranking::Window {
                     start: window.start,
@@ -1879,6 +1880,55 @@ fn window(range: &parser::dor::DateOffsetRange) -> Result<Window, CoreError> {
             t::TimeUnit::Months => TimeUnit::Months,
         },
     })
+}
+
+/// The window `target`'s own aggregations span together, merged as
+/// validation merges a node's windows ([`parser::dor::DateOffsetRange::merge_ranges`]),
+/// leaving out the windows nested in their filters; none where it
+/// aggregates nothing. Validation's merged `range` on the target holds the
+/// nested windows too.
+pub(crate) fn own_window(target: &PqlNode) -> Result<Option<Window>, CoreError> {
+    fn own<'a>(node: &'a PqlNode, into: &mut Vec<&'a Window>) {
+        match &node.kind {
+            NodeKind::Aggregation { window, .. } => into.extend(window),
+            _ => {
+                for child in children(node) {
+                    own(child, into);
+                }
+            }
+        }
+    }
+    let mut windows = Vec::new();
+    own(target, &mut windows);
+    let mut merged: Option<parser::dor::DorRef> = None;
+    for window in windows {
+        let range = parser::dor::DateOffsetRange::from_i64(
+            window.start.map(i64::from),
+            i64::from(window.end),
+            language_unit(window.unit),
+        )
+        .map_err(|_| internal("an aggregation's window does not read back"))?;
+        merged = Some(match merged {
+            None => range,
+            Some(before) => parser::dor::DateOffsetRange::merge_ranges(&before, &range)
+                .map_err(|_| internal("a target's windows do not merge"))?,
+        });
+    }
+    merged
+        .map(|range| self::window(&range.borrow()))
+        .transpose()
+}
+
+/// `unit` as the language holds it.
+fn language_unit(unit: TimeUnit) -> t::TimeUnit {
+    match unit {
+        TimeUnit::Seconds => t::TimeUnit::Seconds,
+        TimeUnit::Minutes => t::TimeUnit::Minutes,
+        TimeUnit::Hours => t::TimeUnit::Hours,
+        TimeUnit::Days => t::TimeUnit::Days,
+        TimeUnit::Weeks => t::TimeUnit::Weeks,
+        TimeUnit::Months => t::TimeUnit::Months,
+    }
 }
 
 fn condition_op(op: t::Op) -> ConditionOp {

@@ -504,10 +504,18 @@ struct Asked {
     entity_table: String,
     entity_column: String,
     target: Shape,
-    /// The window the target's aggregations span together, merged as the
-    /// query's validation merges them (`target_ast.date_offset_range`);
-    /// none for a static target.
+    /// The window the target's own aggregations span together, merged as
+    /// the query's validation merges windows, the windows nested in their
+    /// filters left out ([`crate::pql::own_window`]): the window a label
+    /// counts, whose length steps the context's dates back. None for a
+    /// static target.
     range: Option<sdm_contract::pql::Window>,
+    /// How far after its anchor an example's label reads rows: the end of
+    /// the target's window merged with every window nested in its filters
+    /// (`target_ast.date_offset_range`). The context's latest date and the
+    /// lags keep this far before the predictions' anchor, so no label reads
+    /// a row past it.
+    reach: Option<Offset>,
     task: Task,
     /// The conditions that choose the examples, each over the entity's row
     /// and its windowed aggregations: the entity filter (`WHERE`), then
@@ -597,16 +605,23 @@ fn asked(query: &CheckedQuery, plan: &Plan) -> Result<Asked, CoreError> {
     };
     let mut windows = Vec::new();
     target.windowed(&mut windows);
-    let range = match (windows.is_empty(), query.target.range) {
-        (true, _) => None,
-        (false, Some(range)) => Some(range),
-        (false, None) => return Err(internal("a windowed target spans no window")),
+    let (range, reach) = match (
+        windows.is_empty(),
+        crate::pql::own_window(&query.target)?,
+        query.target.range,
+    ) {
+        (true, ..) => (None, None),
+        (false, Some(range), Some(merged)) => {
+            (Some(range), Some(Offset::of(merged.end, merged.unit)))
+        }
+        (false, ..) => return Err(internal("a windowed target spans no window")),
     };
     Ok(Asked {
         entity_table: entity.table.clone(),
         entity_column: entity.column.clone(),
         target,
         range,
+        reach,
         task,
         choosing,
     })
@@ -4511,9 +4526,8 @@ pub(crate) async fn one(
             .filter_map(|f| graph.table(&f.table.name))
             .collect()
     };
-    // The window the target spans (`target_ast.date_offset_range`), whose
-    // end steps the context's anchor back and whose length steps the
-    // examples back.
+    // The target's own window, whose length steps the examples back; its
+    // reach (`Asked::reach`) steps the context's anchor back.
     let span = target_span(asked.range.as_ref())?;
     let confirmed_coverage = data_coverage.known(&asked);
     let explicit_context_anchor = matches!(context_anchor, AskedAnchor::At(_));
@@ -4551,7 +4565,7 @@ pub(crate) async fn one(
             &mut memo,
             &read_times,
             &bounded,
-            span.map(|(_, end)| end),
+            asked.reach,
             anchor_time,
             &context_anchor,
             confirmed_coverage,
@@ -5317,8 +5331,11 @@ pub(crate) async fn one(
         0 => None,
         steps => {
             // Each step moves by the target's window's end
-            // (`target_timeframe.end_date_offset`).
-            let (_, end) = span.ok_or_else(|| internal("a lag without its target's window"))?;
+            // (`target_timeframe.end_date_offset`), its nested windows' too:
+            // no lag reads a row past its example's anchor.
+            let end = asked
+                .reach
+                .ok_or_else(|| internal("a lag without its target's window"))?;
             let context: Vec<usize> = labelled_rows[..gathered]
                 .iter()
                 .map(|&row| examples.index[row])
