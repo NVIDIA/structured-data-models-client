@@ -23,6 +23,8 @@ A rename that sweeps the tree will change these, and nothing will fail:
 - `DATABRICKS_PRODUCT`, kept twice because the connectors never import the
   client: `sdm_client/core/databricks_user_agent.py` and
   `sdm_connectors/_databricks_partner.py`, held to the same value by a test.
+  The Java client spells the identifier out in `DatabricksServing.java`, and
+  `DatabricksServingTest` holds it to the Python value.
   `SAMPLING_QUERY_TAG` sits beside the second. They are what a warehouse sees,
   so changing them splits Databricks partner telemetry and query history at
   that version.
