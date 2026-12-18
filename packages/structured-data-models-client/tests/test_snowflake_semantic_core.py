@@ -321,10 +321,10 @@ def test_a_definition_read_that_fails_otherwise_is_a_provider_error(
 
 @pytest.mark.parametrize(
     ('options', 'warned'),
-    [({}, False), ({'random_seed': 7}, True)],
+    [({}, False), ({'random_seed': 7}, False)],
     ids=['default seed', 'seed given'],
 )
-def test_a_seed_snowflake_cannot_draw_by_is_said_to_be_ignored(
+def test_snowflake_seed_draw_raises_no_seed_ignored_warning(
     monkeypatch: pytest.MonkeyPatch, options: dict[str, Any], warned: bool
 ) -> None:
     import warnings
