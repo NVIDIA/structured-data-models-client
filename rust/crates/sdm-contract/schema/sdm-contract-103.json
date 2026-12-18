@@ -17158,6 +17158,8 @@
         "values_near_unique",
         "values_hop_taken",
         "values_neighbor_dropped",
+        "group_hops_taken",
+        "group_neighbors_dropped",
         "values_absent",
         "values_absent_near",
         "context_too_restrictive",

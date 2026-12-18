@@ -840,8 +840,15 @@
           "type": "string"
         },
         "entity": {
-          "description": "The columns whose values, or combinations of values, the query\npredicts for, in the order the query writes them.",
+          "description": "The columns whose values, or combinations of values, the query\npredicts for, in the order the query writes them; for a group\nacross tables, the table whose rows each group counts, no column.",
           "$ref": "#/$defs/HopKey"
+        },
+        "parts": {
+          "description": "The columns of a group across tables, in the order the query writes\nthem; none for any other table of values.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ColumnRef"
+          }
         }
       },
       "additionalProperties": false,
