@@ -664,9 +664,13 @@ mod tests {
     /// | 12    | 1    | 11    | paid   | 35  | 103 Y 4 d36              |
     /// | 13    | 1    | 2     | open   | 20  | none                     |
     /// | 20    | 2    | 3     | paid   | 8   | 200 X 1 d45              |
+    /// | 30    | 3    | 1     | paid   | 5   | 300 X 1 d6               |
+    /// | 31    | 3    | 2     | paid   | 15  | 301 X 1 d12              |
+    /// | 32    | 3    | 4     | paid   | 25  | 302 X 1 d8               |
+    /// | 33    | 3    | 8     | paid   | 28  | 303 X 1 d27              |
     ///
     /// Item flags: 100 `fraud` on day 4, 102 `fraud` on day 38, 103 `ok`
-    /// on day 37.
+    /// on day 37; 300, 301, 302 and 303 `fraud` on days 7, 14, 9 and 29.
     fn shop() -> (Graph, BTreeMap<String, RecordBatch>) {
         use arrow_array::Float64Array;
         let table = |name: &str, key: &str, time: Option<&str>| Table {
@@ -700,40 +704,58 @@ mod tests {
         };
         let batch = |columns: Vec<(&str, ArrayRef)>| RecordBatch::try_from_iter(columns).unwrap();
         let tables = BTreeMap::from([
-            ("users".into(), batch(vec![("user_id", ids(vec![1, 2]))])),
+            ("users".into(), batch(vec![("user_id", ids(vec![1, 2, 3]))])),
             (
                 "orders".into(),
                 batch(vec![
-                    ("order_id", ids(vec![10, 11, 12, 13, 20])),
-                    ("user_id", ids(vec![1, 1, 1, 1, 2])),
+                    ("order_id", ids(vec![10, 11, 12, 13, 20, 30, 31, 32, 33])),
+                    ("user_id", ids(vec![1, 1, 1, 1, 2, 3, 3, 3, 3])),
                     (
                         "total",
-                        Arc::new(Float64Array::from(vec![5.0, 7.0, 11.0, 2.0, 3.0])),
+                        Arc::new(Float64Array::from(vec![
+                            5.0, 7.0, 11.0, 2.0, 3.0, 1.0, 2.0, 4.0, 8.0,
+                        ])),
                     ),
                     (
                         "status",
-                        texts(vec!["paid", "open", "paid", "open", "paid"]),
+                        texts(vec![
+                            "paid", "open", "paid", "open", "paid", "paid", "paid", "paid", "paid",
+                        ]),
                     ),
-                    ("at", days(vec![5, 15, 35, 20, 8])),
+                    ("at", days(vec![5, 15, 35, 20, 8, 5, 15, 25, 28])),
                 ]),
             ),
             (
                 "items".into(),
                 batch(vec![
-                    ("item_id", ids(vec![100, 101, 102, 103, 200])),
-                    ("order_id", ids(vec![10, 10, 11, 12, 20])),
-                    ("sku", texts(vec!["X", "Y", "X", "Y", "X"])),
-                    ("qty", ids(vec![2, 5, 1, 4, 1])),
-                    ("at", days(vec![3, 12, 35, 36, 45])),
+                    (
+                        "item_id",
+                        ids(vec![100, 101, 102, 103, 200, 300, 301, 302, 303]),
+                    ),
+                    ("order_id", ids(vec![10, 10, 11, 12, 20, 30, 31, 32, 33])),
+                    (
+                        "sku",
+                        texts(vec!["X", "Y", "X", "Y", "X", "X", "X", "X", "X"]),
+                    ),
+                    ("qty", ids(vec![2, 5, 1, 4, 1, 1, 1, 1, 1])),
+                    ("at", days(vec![3, 12, 35, 36, 45, 6, 12, 8, 27])),
                 ]),
             ),
             (
                 "flags".into(),
                 batch(vec![
-                    ("flag_id", ids(vec![1000, 1001, 1002])),
-                    ("item_id", ids(vec![100, 102, 103])),
-                    ("kind", texts(vec!["fraud", "fraud", "ok"])),
-                    ("at", days(vec![4, 38, 37])),
+                    (
+                        "flag_id",
+                        ids(vec![1000, 1001, 1002, 3000, 3001, 3002, 3003]),
+                    ),
+                    ("item_id", ids(vec![100, 102, 103, 300, 301, 302, 303])),
+                    (
+                        "kind",
+                        texts(vec![
+                            "fraud", "fraud", "ok", "fraud", "fraud", "fraud", "fraud",
+                        ]),
+                    ),
+                    ("at", days(vec![4, 38, 37, 7, 14, 9, 29])),
                 ]),
             ),
         ]);
@@ -1189,6 +1211,221 @@ mod tests {
         assert_eq!(
             columns[1].values,
             LagValues::Float(vec![Some(5.0), Some(0.0)])
+        );
+    }
+
+    struct NoZones;
+
+    impl sdm_engine::time::Zones for NoZones {
+        fn zone(&self, _: &str) -> Result<jiff::tz::TimeZone, sdm_engine::time::UnknownZone> {
+            Err(sdm_engine::time::UnknownZone)
+        }
+    }
+
+    /// The shop's schema, as a query is validated against it.
+    fn shop_schema() -> sdm_contract::graph::SchemaGraph {
+        use serde_json::{Value, json};
+        let column = |name: &str, dtype: &str, stype: &str| -> Value {
+            json!({"name": name, "dtype": dtype, "stype": stype})
+        };
+        let id = |name: &str| column(name, "int", "ID");
+        let at = || column("at", "time", "timestamp");
+        let table = |name: &str, key: &str, columns: Vec<Value>| -> Value {
+            json!({"name": name, "source": {"source": [name]}, "primary_key": [key],
+                "time_column": (name != "users").then_some("at"), "end_time_column": null,
+                "columns": columns})
+        };
+        let link = |child: &str, column: &str, parent: &str| -> Value {
+            json!([{"table": child, "column": column}, {"table": parent, "column": column}])
+        };
+        let held = json!({
+            "tables": [
+                table("users", "user_id", vec![id("user_id")]),
+                table("orders", "order_id", vec![
+                    id("order_id"), id("user_id"), column("total", "float", "numerical"),
+                    column("status", "string", "categorical"), at(),
+                ]),
+                table("items", "item_id", vec![
+                    id("item_id"), id("order_id"), column("sku", "string", "categorical"),
+                    column("qty", "int", "numerical"), at(),
+                ]),
+                table("flags", "flag_id", vec![
+                    id("flag_id"), id("item_id"), column("kind", "string", "categorical"), at(),
+                ]),
+            ],
+            "links": [
+                link("orders", "user_id", "users"),
+                link("items", "order_id", "orders"),
+                link("flags", "item_id", "items"),
+            ],
+        });
+        sdm_schema::graph::from_held(&serde_json::from_value(held).unwrap()).unwrap()
+    }
+
+    /// `query` validated against the shop for a model trained on it, which
+    /// refuses no nested aggregation.
+    fn resolved(query: &str) -> crate::pql::Validation {
+        let profile = crate::profiles::Profile::named(sdm_contract::ops::ProfileName::FineTuning);
+        let facts = HostFacts {
+            now: Scalar::Timestamp {
+                unit: Unit::Us,
+                zone: Some("UTC".into()),
+                value: 0,
+            },
+            local_zone: None,
+            zone_roots: vec![],
+            date_literal_range: None,
+            memory: None,
+            platform: sdm_contract::facts::PlatformFacts {
+                os: "linux".into(),
+                strftime_pads_year: false,
+            },
+        };
+        let schema = shop_schema();
+        crate::pql::resolve(query, &schema, &profile, &facts, &NoZones)
+            .unwrap()
+            .for_engine(&schema)
+    }
+
+    /// Each step of the forecast `query`: its text, and its labels for
+    /// user 3 at day 0.
+    fn forecast(query: &str) -> Vec<(String, labels::Labels)> {
+        let steps = resolved(query).steps.expect("a forecast");
+        (1..=steps.count)
+            .map(|step| {
+                let text = steps.step(step);
+                let validation = resolved(&text);
+                let (Some(checked), Some(plan)) = (&validation.query, &validation.plan) else {
+                    panic!("{text}: {:?}", validation.diagnostics)
+                };
+                let target = asked(checked, plan).unwrap().target;
+                let whole = target.clone();
+                let labelled = in_shop(&[(3, 0)], &target, move |labelling, folded| {
+                    labels::label(&labelling.build(&whole, folded, true)?)
+                });
+                (text, labelled.labels)
+            })
+            .collect()
+    }
+
+    /// `SUM(orders.total WHERE COUNT(items.* WHERE items.sku = 'X', 0, 10,
+    /// days) > 0, 0, 10, days) FORECAST 3 TIMEFRAMES`: each step moves the
+    /// inner window with the outer one; the entity filter's window stays
+    /// as written.
+    ///
+    /// Assumptions:
+    /// - User 3 at day 0. Step 1, days 0 to 10: order 30 (day 5, X on day
+    ///   6), 1. Step 2, days 10 to 20: order 31 (day 15, X on day 12), 2.
+    ///   Step 3, days 20 to 30: order 32 (day 25) has its X on day 8,
+    ///   outside; order 33 (day 28, X on day 27), 8.
+    /// - With the inner window left at days 0 to 10, steps 2 and 3 would
+    ///   give 0 and 4.
+    #[test]
+    fn a_forecast_moves_its_nested_windows_with_each_step() {
+        let steps = forecast(
+            "PREDICT SUM(orders.total WHERE COUNT(items.* WHERE items.sku = 'X', 0, 10, days) \
+             > 0, 0, 10, days) FORECAST 3 TIMEFRAMES FOR EACH users.user_id \
+             WHERE COUNT(orders.*, -INF, 0, days) > 0",
+        );
+        let step = |window: &str| {
+            format!(
+                "PREDICT SUM(orders.total WHERE COUNT(items.* WHERE items.sku = 'X', {window}, \
+                 days) > 0, {window}, days) FOR EACH users.user_id \
+                 WHERE COUNT(orders.*, -INF, 0, days) > 0"
+            )
+        };
+        assert_eq!(
+            steps,
+            [
+                (step("0, 10"), labels::Labels::Float(vec![1.0])),
+                (step("10, 20"), labels::Labels::Float(vec![2.0])),
+                (step("20, 30"), labels::Labels::Float(vec![8.0])),
+            ]
+        );
+    }
+
+    /// Two deep, every nested window moves with each step.
+    ///
+    /// Assumptions:
+    /// - User 3 at day 0, each item flagged `fraud` the day after it or
+    ///   two: step 1 keeps order 30 (item on day 6, flag on day 7), 1;
+    ///   step 2 order 31 (item on day 12, flag on day 14), 2; step 3 order
+    ///   33 (item on day 27, flag on day 29), 8.
+    /// - With only the middle window moved, step 2's flag on day 14 would
+    ///   be outside days 0 to 10, and step 2 would give 0.
+    #[test]
+    fn a_forecast_moves_every_nested_window_two_deep() {
+        let steps = forecast(
+            "PREDICT SUM(orders.total WHERE COUNT(items.* WHERE COUNT(flags.* WHERE \
+             flags.kind = 'fraud', 0, 10, days) > 0, 0, 10, days) > 0, 0, 10, days) \
+             FORECAST 3 TIMEFRAMES FOR EACH users.user_id",
+        );
+        let step = |window: &str| {
+            format!(
+                "PREDICT SUM(orders.total WHERE COUNT(items.* WHERE COUNT(flags.* WHERE \
+                 flags.kind = 'fraud', {window}, days) > 0, {window}, days) > 0, {window}, \
+                 days) FOR EACH users.user_id"
+            )
+        };
+        assert_eq!(
+            steps,
+            [
+                (step("0, 10"), labels::Labels::Float(vec![1.0])),
+                (step("10, 20"), labels::Labels::Float(vec![2.0])),
+                (step("20, 30"), labels::Labels::Float(vec![8.0])),
+            ]
+        );
+    }
+
+    /// A nested window open to the past stays open; only its end moves.
+    ///
+    /// Assumptions:
+    /// - User 3 at day 0, the X items counted up to each step's end: step
+    ///   1 order 30, 1; step 2 order 31 (X on day 12), 2; step 3 orders 32
+    ///   (X on day 8) and 33 (X on day 27), 4 + 8.
+    #[test]
+    fn a_forecast_keeps_a_nested_open_start_open() {
+        let steps = forecast(
+            "PREDICT SUM(orders.total WHERE COUNT(items.* WHERE items.sku = 'X', -INF, 10, \
+             days) > 0, 0, 10, days) FORECAST 3 TIMEFRAMES FOR EACH users.user_id",
+        );
+        let step = |end: u32, window: &str| {
+            format!(
+                "PREDICT SUM(orders.total WHERE COUNT(items.* WHERE items.sku = 'X', -INF, \
+                 {end}, days) > 0, {window}, days) FOR EACH users.user_id"
+            )
+        };
+        assert_eq!(
+            steps,
+            [
+                (step(10, "0, 10"), labels::Labels::Float(vec![1.0])),
+                (step(20, "10, 20"), labels::Labels::Float(vec![2.0])),
+                (step(30, "20, 30"), labels::Labels::Float(vec![12.0])),
+            ]
+        );
+    }
+
+    /// With no aggregation in its filter, a forecast writes the steps it
+    /// wrote before: the filter as written, the window moved.
+    ///
+    /// Assumptions:
+    /// - The steps of `SUM(orders.total WHERE orders.status = 'paid', 0,
+    ///   10, days) FORECAST 3 TIMEFRAMES`.
+    #[test]
+    fn a_forecast_with_no_nested_filter_writes_its_steps_as_before() {
+        let steps: Vec<String> = forecast(
+            "PREDICT SUM(orders.total WHERE orders.status = 'paid', 0, 10, days) \
+             FORECAST 3 TIMEFRAMES FOR EACH users.user_id",
+        )
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect();
+        assert_eq!(
+            steps,
+            ["0, 10", "10, 20", "20, 30"].map(|window| format!(
+                "PREDICT SUM(orders.total WHERE orders.status = 'paid', {window}, days) \
+                 FOR EACH users.user_id"
+            ))
         );
     }
 }

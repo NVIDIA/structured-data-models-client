@@ -11,6 +11,8 @@
 //! the date `ON` names a window by: of the table, of a row it links to, or
 //! of a row the route's turn links to, whose rows the window then counts.
 //! Also routes over a link of several columns, written as column tuples.
+//! Also `MIN` and `MAX` of an integer typed as an ID or a category, which
+//! are predicted as numbers.
 
 #[allow(
     dead_code,
@@ -3017,4 +3019,94 @@ fn a_repeated_budget_key_is_read_as_a_key_of_one_column() {
         pair_labels(budgets.graph(), BY_BUDGET).1,
         pair_labels(Budgets::new().graph(), BY_BUDGET).1
     );
+}
+
+/// Customers; orders of a customer, each with a code, an integer that is
+/// no key, placed on its day.
+struct Coded;
+
+impl Coded {
+    fn tables() -> Vec<(&'static str, ArrowData)> {
+        let ints = |values: &[i64]| Arc::new(Int64Array::from(values.to_vec())) as ArrayRef;
+        vec![
+            ("customers", arrow(vec![("customer_id", ints(&[1, 2]))])),
+            (
+                "orders",
+                arrow(vec![
+                    ("order_id", ints(&[10, 11, 12, 13])),
+                    ("customer_id", ints(&[1, 1, 1, 2])),
+                    ("code", ints(&[7, 3, 5, 9])),
+                    ("placed", days(&[-20, -10, -40, -5])),
+                ]),
+            ),
+        ]
+    }
+
+    /// The frame graph: each table's key, the orders' time and link, and
+    /// the code typed as `stype`.
+    fn graph(stype: &str) -> Attachment {
+        let mut schema = described(Self::tables());
+        for table in schema["tables"].as_array_mut().unwrap() {
+            let orders = table["name"] == "orders";
+            let (key, time) = if orders {
+                ("order_id", Some("placed"))
+            } else {
+                ("customer_id", None)
+            };
+            table["primary_key"] = serde_json::json!([key]);
+            table["time_column"] = time.map_or(Value::Null, Value::from);
+            for column in table["columns"].as_array_mut().unwrap() {
+                if column["name"] == "code" {
+                    column["stype"] = stype.into();
+                }
+            }
+        }
+        schema["links"] = serde_json::json!([[
+            {"table": "orders", "column": "customer_id"},
+            {"table": "customers", "column": "customer_id"}
+        ]]);
+        if let Some(inference) = schema.get_mut("inference") {
+            inference["links"] = serde_json::json!([]);
+        }
+        prepared(Self::tables(), &schema)
+    }
+}
+
+/// `MAX` and `MIN` of an integer typed as an ID that is no key, or as a
+/// category, are predicted as numbers: a regression whose labels are the
+/// greatest and least code of each window.
+///
+/// Assumptions:
+/// - The context example of each customer 30 days before the anchor
+///   counts the orders of the 30 days after it: customer 1's orders 10
+///   (code 7, day -20) and 11 (code 3, day -10); customer 2's order 13
+///   (code 9, day -5).
+/// - `MAX`: 7 and 9. `MIN`: 3 and 9.
+#[test]
+fn min_and_max_of_an_integer_typed_id_or_category_are_numbers() {
+    for stype in ["ID", "categorical"] {
+        for (aggregation, labels) in [("MAX", [7.0, 9.0]), ("MIN", [3.0, 9.0])] {
+            let query = format!(
+                "PREDICT {aggregation}(orders.code, 0, 30, days) FOR EACH customers.customer_id"
+            );
+            let payload = payload_of(Coded::graph(stype), &query, "customer_id", &[1, 2]);
+            assert_eq!(
+                payload["task"]["kind"], "regression",
+                "{stype} {aggregation}"
+            );
+            assert_eq!(
+                payload["task"]["target"],
+                serde_json::json!({"column_name": "TARGET", "dtype": "float32"}),
+                "{stype} {aggregation}"
+            );
+            assert_eq!(
+                [
+                    context_label(&payload, 1, -30),
+                    context_label(&payload, 2, -30)
+                ],
+                labels,
+                "{stype} {aggregation}"
+            );
+        }
+    }
 }

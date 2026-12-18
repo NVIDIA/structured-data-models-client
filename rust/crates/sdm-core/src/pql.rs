@@ -585,7 +585,7 @@ pub struct ForecastPlan {
     pub count: u64,
     pub(crate) has_entity_list: bool,
     aggr: &'static str,
-    target: String,
+    target: TargetText,
     start: i128,
     end: i128,
     unit: &'static str,
@@ -596,8 +596,9 @@ pub struct ForecastPlan {
 
 impl ForecastPlan {
     /// Step `step`'s regression (from 1): the same aggregation of what it
-    /// aggregates, filter and all, its window moved along by `step - 1`
-    /// times its span, and the same entity clause, filter and all.
+    /// aggregates, filter and all, its window and every window nested in
+    /// its filter moved along by `step - 1` times its span, and the same
+    /// entity clause, filter and all, its windows as written.
     pub fn step(&self, step: u64) -> String {
         let span = self.end - self.start;
         let moved = i128::from(step.saturating_sub(1)) * span;
@@ -605,7 +606,7 @@ impl ForecastPlan {
             "{}PREDICT {}({}, {}, {}, {}{}) {}",
             if self.explain { "EXPLAIN " } else { "" },
             self.aggr,
-            self.target,
+            self.target.at(moved),
             self.start + moved,
             self.end + moved,
             self.unit,
@@ -614,6 +615,139 @@ impl ForecastPlan {
                 .map_or_else(String::new, |on| format!(" ON {on}")),
             self.entity,
         )
+    }
+}
+
+/// A forecast target's text as the query writes it, each window bound of
+/// an aggregation nested in its filter held apart, so that each step moves
+/// it with the outer window and asks the same question one window later.
+/// An open start (`-INF`) stays open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TargetText(Vec<Piece>);
+
+/// A piece of a [`TargetText`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Piece {
+    Text(String),
+    /// A nested window's start or end, as written.
+    Bound(i64),
+}
+
+impl TargetText {
+    /// The outer aggregation's `target`, after its `path`; every nested
+    /// window in `unit`, the outer window's, which validation holds them to.
+    fn of(path: &[parser::ast::PathItem], target: &NodeRef, unit: &str) -> Result<Self, CoreError> {
+        let mut text = TargetText(Vec::new());
+        let prefix = written_path(path);
+        if let Some(prefix) = &prefix {
+            text.0.push(Piece::Text(prefix.clone()));
+        }
+        text.write(target, unit)?;
+        let written = format!("{}{}", prefix.unwrap_or_default(), ast::to_string(target));
+        if text.at(0) != written {
+            return Err(internal(
+                "a forecast's target is not written as the query writes it",
+            ));
+        }
+        Ok(text)
+    }
+
+    /// `node` as [`ast::to_string`] writes it, the bounds of the windows
+    /// in it held apart.
+    fn write(&mut self, node: &NodeRef, unit: &str) -> Result<(), CoreError> {
+        if !Self::nests(node) {
+            self.0.push(Piece::Text(ast::to_string(node)));
+            return Ok(());
+        }
+        let text = |text: &str| Piece::Text(text.to_owned());
+        match &node.borrow().kind {
+            Kind::Filter { target, condition } => {
+                self.write(target, unit)?;
+                self.0.push(text(" WHERE "));
+                self.write(condition, unit)?;
+            }
+            Kind::Logical {
+                left, right: None, ..
+            } => {
+                self.0.push(text("NOT ("));
+                self.write(left, unit)?;
+                self.0.push(text(")"));
+            }
+            Kind::Logical {
+                left,
+                op,
+                right: Some(right),
+            } => {
+                self.0.push(text("("));
+                self.write(left, unit)?;
+                self.0.push(Piece::Text(format!(") {} (", op.value())));
+                self.write(right, unit)?;
+                self.0.push(text(")"));
+            }
+            Kind::Condition { target, .. } => {
+                self.write(target, unit)?;
+                // The test and its value, as the query writes them.
+                let whole = ast::to_string(node);
+                let test = whole
+                    .strip_prefix(&ast::to_string(target))
+                    .ok_or_else(|| internal("a condition is not written after its operand"))?;
+                self.0.push(text(test));
+            }
+            Kind::Aggregation {
+                target,
+                aggr,
+                aggr_time_range,
+                path,
+                on,
+                ..
+            } => {
+                self.0.push(Piece::Text(format!(
+                    "{}({}",
+                    aggr.value(),
+                    written_path(path).unwrap_or_default()
+                )));
+                self.write(target, unit)?;
+                let Some(window) = aggr_time_range else {
+                    self.0.push(text(")"));
+                    return Ok(());
+                };
+                let window = window.borrow();
+                if window.unit.value() != unit {
+                    return Err(internal("a nested window's unit is not its forecast's"));
+                }
+                self.0.push(text(", "));
+                self.0
+                    .push(window.start.map_or_else(|| text("-INF"), Piece::Bound));
+                self.0.push(text(", "));
+                self.0.push(Piece::Bound(window.end));
+                self.0.push(Piece::Text(format!(
+                    ", {}{})",
+                    window.unit.value(),
+                    written_on(on).map_or_else(String::new, |on| format!(" ON {on}"))
+                )));
+            }
+            Kind::Join { rhs_target, .. } => self.write(rhs_target, unit)?,
+            Kind::Column { .. } | Kind::Constant { .. } => {
+                self.0.push(Piece::Text(ast::to_string(node)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `node` holds an aggregation.
+    fn nests(node: &NodeRef) -> bool {
+        ast::is_aggregation(node) || ast::children(node).iter().any(Self::nests)
+    }
+
+    /// The text, each nested window's bounds moved by `moved`.
+    fn at(&self, moved: i128) -> String {
+        self.0
+            .iter()
+            .map(|piece| match piece {
+                Piece::Text(text) => text.clone(),
+                Piece::Bound(bound) => (i128::from(*bound) + moved).to_string(),
+            })
+            .collect()
     }
 }
 
@@ -633,21 +767,8 @@ fn per_step(validated: &parser::ValidatedQuery) -> Result<Option<ForecastPlan>, 
     let aggregation = validated
         .get_final_target_aggregation()
         .ok_or_else(|| sdm_engine::not_yet("problem_type"))?;
-    let (aggr, target, on) = match &aggregation.borrow().kind {
-        Kind::Aggregation {
-            aggr,
-            target,
-            path,
-            on,
-            ..
-        } => {
-            let mut written: Vec<String> = path.iter().map(|item| item.key.written()).collect();
-            written.push(ast::to_string(target));
-            (aggr.value(), written.join(" -> "), written_on(on))
-        }
-        _ => return Err(internal("a final aggregation is not an aggregation")),
-    };
-    let window = ast::date_offset_range(&aggregation)
+    // The aggregation's own window, not its merge with the nested ones.
+    let window = ast::aggr_time_range(&aggregation)
         .ok_or_else(|| internal("a forecast's aggregation has no window"))?;
     let window = window.borrow();
     let start = i128::from(
@@ -655,6 +776,21 @@ fn per_step(validated: &parser::ValidatedQuery) -> Result<Option<ForecastPlan>, 
             .start
             .ok_or_else(|| internal("a forecast's window has no start"))?,
     );
+    let unit = window.unit.value();
+    let (aggr, target, on) = match &aggregation.borrow().kind {
+        Kind::Aggregation {
+            aggr,
+            target,
+            path,
+            on,
+            ..
+        } => (
+            aggr.value(),
+            TargetText::of(path, target, unit)?,
+            written_on(on),
+        ),
+        _ => return Err(internal("a final aggregation is not an aggregation")),
+    };
     let count = query
         .num_forecasts
         .to_i64()
@@ -667,10 +803,20 @@ fn per_step(validated: &parser::ValidatedQuery) -> Result<Option<ForecastPlan>, 
         target,
         start,
         end: i128::from(window.end),
-        unit: window.unit.value(),
+        unit,
         on,
         entity: query.render_entity(false),
     }))
+}
+
+/// The items written before an aggregated column, each followed by `->`;
+/// none where none is written.
+fn written_path(path: &[parser::ast::PathItem]) -> Option<String> {
+    (!path.is_empty()).then(|| {
+        path.iter()
+            .map(|item| format!("{} -> ", item.key.written()))
+            .collect()
+    })
 }
 
 /// `ON` as the query writes it, its date last; none where none is written.

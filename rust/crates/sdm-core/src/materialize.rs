@@ -585,13 +585,8 @@ fn asked(query: &CheckedQuery, plan: &Plan) -> Result<Asked, CoreError> {
             Some(Stype::Numerical) => Task::Regression,
             _ => return Err(not_yet("target_stype")),
         },
-        // `MIN` or `MAX` of an ID stored as numbers is one of its values;
-        // of a category stored as numbers, still a number (Q7,
-        // `aggregation-types.md`).
-        Shape::Aggregated(Windowed {
-            aggregation: Some(labels::Aggregation::Min | labels::Aggregation::Max),
-            ..
-        }) if query.target.stype == Some(Stype::Id) => Task::Multiclass,
+        // Any other aggregation is a number, as on main: `MIN` and `MAX`
+        // of numbers stored as an ID or a category too.
         Shape::Aggregated(_) | Shape::Links(_) => Task::Regression,
         Shape::Column(_) => match query.target.stype {
             Some(Stype::Id | Stype::Categorical) => Task::Multiclass,
