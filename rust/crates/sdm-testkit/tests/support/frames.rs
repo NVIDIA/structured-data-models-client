@@ -36,7 +36,7 @@ fn bytes(value: &Value) -> Attachment {
 
 /// Runs `operation` to its result or its error, the warnings it gave added
 /// to `warnings`.
-fn run(
+pub fn run(
     operation: Value,
     attachments: Attachments,
     warnings: &mut Vec<Value>,
@@ -72,17 +72,9 @@ fn run(
     (handle, outcome)
 }
 
-/// Materializes `query` over `frames`, each keyed and timed as it says,
-/// linked by `links` (the contract's pairs), for the entities `indices`
-/// holds, anchored at `anchor` (a `ts` scalar, or null): the warnings it
-/// gave, each as `{"code", "fields"}`, and its result, or the core's error.
-pub fn materialize(
-    frames: &[Frame<'_>],
-    links: Value,
-    query: &str,
-    indices: &RecordBatch,
-    anchor: Value,
-) -> (Vec<Value>, Result<OperationResult, CoreError>) {
+/// The graph of `frames`, each keyed and timed as it says, linked by
+/// `links` (the contract's pairs).
+pub fn graph(frames: &[Frame<'_>], links: Value) -> Attachment {
     let names: Vec<&str> = frames.iter().map(|f| f.name).collect();
     let tables = |first: u32| -> Vec<(AttachmentId, Attachment)> {
         frames
@@ -129,7 +121,21 @@ pub fn materialize(
     let Ok(OperationResult::PreparedFrameGraph(prepared)) = prepared else {
         panic!("the frame graph was not prepared: {prepared:?}")
     };
-    let graph = handle.take_attachment(prepared.graph).unwrap().unwrap();
+    handle.take_attachment(prepared.graph).unwrap().unwrap()
+}
+
+/// Materializes `query` over `frames`, each keyed and timed as it says,
+/// linked by `links` (the contract's pairs), for the entities `indices`
+/// holds, anchored at `anchor` (a `ts` scalar, or null): the warnings it
+/// gave, each as `{"code", "fields"}`, and its result, or the core's error.
+pub fn materialize(
+    frames: &[Frame<'_>],
+    links: Value,
+    query: &str,
+    indices: &RecordBatch,
+    anchor: Value,
+) -> (Vec<Value>, Result<OperationResult, CoreError>) {
+    let graph = graph(frames, links);
     let call = json!({"candidate_prediction": null, "query": query, "candidates": null,
         "anchor_time": anchor, "seed": null, "unseeded": false, "anchor_entity": false,
         "options": [], "most_parts": null});

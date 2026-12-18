@@ -897,10 +897,23 @@ fn a_link_target_without_candidates_is_refused_as_a_part_not_served() {
 ///   is a ranking.
 #[test]
 fn the_labels_of_a_ranking_are_refused_as_a_part_not_served() {
+    let query = "PREDICT LIST_DISTINCT(orders.item_id, 0, 30, days) RANK TOP 3 FOR EACH \
+                 users.user_id";
+    let mut run = labels_of(&with_items(), query, None);
+
+    let err = run.next().unwrap_err();
+
+    assert_eq!(rule(&err), "ranking_labels");
+    assert_eq!(err.refusal_reason, Some(RefusalReason::UnsupportedTheme));
+}
+
+/// `labels_source` of `query` over `description`, ten labels at `anchor`
+/// (nanoseconds since the epoch), or at the call's default where none.
+fn labels_of(description: &SourceDescription, query: &str, anchor: Option<i64>) -> Run {
+    let anchor = anchor
+        .map(|at| serde_json::json!({"t": "ts", "v": at.to_string(), "unit": "ns", "zone": null}));
     let call = serde_json::json!({
-        "query": "PREDICT LIST_DISTINCT(orders.item_id, 0, 30, days) RANK TOP 3 FOR EACH \
-                  users.user_id",
-        "size": 10, "max_iterations": 1, "anchor_time": null, "seed": null,
+        "query": query, "size": 10, "max_iterations": 1, "anchor_time": anchor, "seed": null,
     });
     let operation = Operation::LabelsSource(sdm_contract::labels::LabelsSource {
         provider: host(),
@@ -910,19 +923,14 @@ fn the_labels_of_a_ranking_are_refused_as_a_part_not_served() {
     let attachments = Attachments::from([
         (
             AttachmentId(1),
-            Attachment::Bytes(serde_json::to_vec(&held_of(&with_items())).unwrap()),
+            Attachment::Bytes(serde_json::to_vec(&held_of(description)).unwrap()),
         ),
         (
             AttachmentId(2),
             Attachment::Bytes(serde_json::to_vec(&call).unwrap()),
         ),
     ]);
-    let mut run = materialize_on(Arc::new(Plain), operation, attachments).unwrap();
-
-    let err = run.next().unwrap_err();
-
-    assert_eq!(rule(&err), "ranking_labels");
-    assert_eq!(err.refusal_reason, Some(RefusalReason::UnsupportedTheme));
+    materialize_on(Arc::new(Plain), operation, attachments).unwrap()
 }
 
 /// A query refused for a part the model does not serve gives that part's
@@ -993,6 +1001,14 @@ fn anchored_at(anchor: i64) -> Run {
 
 /// Runs `run`, answering what `catalog` answers, to its refusal.
 fn refusal_after_the_catalog(run: &mut Run) -> CoreError {
+    refusal_answering(run, &catalog)
+}
+
+/// Runs `run`, answering what `answer` answers, to its refusal.
+fn refusal_answering(
+    run: &mut Run,
+    answer: &dyn Fn(&DataRequest) -> Option<FetchResult>,
+) -> CoreError {
     loop {
         let requests = match run.next() {
             Ok(Step::Fetch { requests }) => requests,
@@ -1000,11 +1016,27 @@ fn refusal_after_the_catalog(run: &mut Run) -> CoreError {
             Err(err) => return err,
         };
         for asked in requests {
-            let answer = catalog(&asked.request)
+            let answer = answer(&asked.request)
                 .unwrap_or_else(|| panic!("asked before the refusal: {:?}", asked.request));
             run.submit_fetch(asked.id, answer).unwrap();
         }
     }
+}
+
+/// What the labels read before they label: the catalog, the report of
+/// each link's unlinked rows, and a lookup of keys, which finds no row.
+fn before_labels(request: &DataRequest) -> Option<FetchResult> {
+    catalog(request)
+        .or_else(|| unlinked(request))
+        .or_else(|| match request {
+            DataRequest::Lookup { columns, .. } => Some(data(
+                columns
+                    .iter()
+                    .map(|c| (c.as_str(), shop_column(c, 0, None)))
+                    .collect(),
+            )),
+            _ => None,
+        })
 }
 
 /// An anchor before the data's first time is refused with the reason
@@ -1026,6 +1058,49 @@ fn an_anchor_before_the_data_is_refused_for_lack_of_history() {
         Detail::List(vec![Scalar::Utf8("orders".into())])
     );
     assert_eq!(err.fields["reason"], Detail::text("anchor_before_data"));
+}
+
+/// The labels of an anchor before the data's first time are refused with
+/// the reason `not_enough_history`, as `materialize` refuses it; their
+/// sentence and words stay the labels' own.
+///
+/// Assumptions:
+/// - The catalog gives orders' times from 2023-01-01 to 2024-07-07; the
+///   anchor, 2022-01-01 (1,640,995,200 seconds), is before them.
+#[test]
+fn the_labels_of_an_anchor_before_the_data_are_refused_for_lack_of_history() {
+    let mut run = labels_of(&shop(), QUERY, Some(1_640_995_200_000_000_000));
+
+    let err = refusal_answering(&mut run, &before_labels);
+
+    assert_eq!(err.sentence, Sentence::LabelsInvalid, "{err:?}");
+    assert_eq!(err.refusal_reason, Some(RefusalReason::NotEnoughHistory));
+    assert_eq!(
+        err.fields["reason"],
+        Detail::text("anchor precedes available data")
+    );
+}
+
+/// The labels of a forecast for an entity the query names, not in the
+/// table, are refused with the reason `unknown_value`, as `materialize`
+/// refuses it; their sentence and words stay the labels' own.
+///
+/// Assumptions:
+/// - The query names user 99, and the lookup of its key finds no row.
+#[test]
+fn the_labels_of_a_forecast_for_an_entity_not_in_the_table_are_refused_as_unknown() {
+    let query =
+        "PREDICT SUM(orders.price, 0, 7, days) FORECAST 2 TIMEFRAMES FOR users.user_id = 99";
+    let mut run = labels_of(&shop(), query, Some(ANCHOR));
+
+    let err = refusal_answering(&mut run, &before_labels);
+
+    assert_eq!(err.sentence, Sentence::LabelsInvalid, "{err:?}");
+    assert_eq!(err.refusal_reason, Some(RefusalReason::UnknownValue));
+    assert_eq!(
+        err.fields["reason"],
+        Detail::text("no eligible entity exists")
+    );
 }
 
 /// A window that reaches back before the data's first time is refused
@@ -1055,7 +1130,13 @@ const PER_COUNTRY: &str = "PREDICT SUM(orders.price, 0, 30, days) FOR EACH users
 /// `materialize` of [`PER_COUNTRY`] over the shop for `groups`, with the
 /// call's option values `options` (JSON), where given.
 fn for_groups(groups: Vec<String>, options: Option<&str>) -> Run {
-    let (mut operation, mut attachments) = materialize_start(host(), &shop(), PER_COUNTRY, None);
+    asking(PER_COUNTRY, Arc::new(StringArray::from(groups)), options)
+}
+
+/// `materialize` of `query` over the shop for the entities `indices`, with
+/// the call's option values `options` (JSON), where given.
+fn asking(query: &str, indices: ArrayRef, options: Option<&str>) -> Run {
+    let (mut operation, mut attachments) = materialize_start(host(), &shop(), query, None);
     let Operation::Materialize(asked) = &mut operation else {
         unreachable!("a materialize start")
     };
@@ -1069,10 +1150,10 @@ fn for_groups(groups: Vec<String>, options: Option<&str>) -> Run {
     let indices = RecordBatch::try_new(
         Arc::new(Schema::new(vec![Field::new(
             "indices",
-            DataType::Utf8,
+            indices.data_type().clone(),
             false,
         )])),
-        vec![Arc::new(StringArray::from(groups)) as ArrayRef],
+        vec![indices],
     )
     .unwrap();
     attachments.insert(
@@ -1124,6 +1205,58 @@ fn the_default_limit_is_ten_thousand_groups() {
     assert_eq!(err.fields["groups"], Detail::Scalar(Scalar::UInt64(10_001)));
     assert_eq!(err.fields["calls"], Detail::Scalar(Scalar::UInt64(2)));
     assert_eq!(err.fields["limit"], Detail::Scalar(Scalar::UInt64(10_000)));
+}
+
+/// A forecast for each value of `users.country`.
+const FORECAST_PER_COUNTRY: &str =
+    "PREDICT SUM(orders.price, 0, 7, days) FORECAST 2 TIMEFRAMES FOR EACH users.country";
+
+/// A forecast for groups past `max_groups` is refused for the whole
+/// request, before any step runs: the refusal names no step.
+///
+/// Assumptions:
+/// - Four countries asked over 2 steps, `max_groups` 3: 2 model calls,
+///   one a step.
+#[test]
+fn a_forecast_for_groups_past_its_limit_names_no_step() {
+    let countries = ["US", "DE", "IN", "FR"].map(String::from).to_vec();
+    let mut run = asking(
+        FORECAST_PER_COUNTRY,
+        Arc::new(StringArray::from(countries)),
+        Some(r#"{"max_groups": 3}"#),
+    );
+
+    let err = refusal_after_the_catalog(&mut run);
+
+    assert_eq!(err.sentence, Sentence::TooManyGroups, "{err:?}");
+    assert_eq!(err.fields["calls"], Detail::Scalar(Scalar::UInt64(2)));
+    assert_eq!(err.part, None);
+    assert!(!err.fields.contains_key("forecast_step"), "{err:?}");
+}
+
+/// A forecast over more entities than one call scores, all named in the
+/// query, is refused for the whole request, before any step runs: the
+/// refusal names no step.
+///
+/// Assumptions:
+/// - Users 0, 1 and 2 asked and named (`IN (0, 1, 2)`), `rows_per_call`
+///   2: three entities, more than one call's two.
+#[test]
+fn a_forecast_past_one_call_for_the_entities_it_names_names_no_step() {
+    let query = "PREDICT SUM(orders.price, 0, 7, days) FORECAST 2 TIMEFRAMES FOR users.user_id \
+                 IN (0, 1, 2)";
+    let mut run = asking(
+        query,
+        Arc::new(Int64Array::from(vec![0, 1, 2])),
+        Some(r#"{"rows_per_call": 2}"#),
+    );
+
+    let err = refusal_after_the_catalog(&mut run);
+
+    assert_eq!(err.sentence, Sentence::BatchedPartForecast, "{err:?}");
+    assert_eq!(err.fields["entities"], Detail::Scalar(Scalar::UInt64(3)));
+    assert_eq!(err.part, None);
+    assert!(!err.fields.contains_key("forecast_step"), "{err:?}");
 }
 
 /// The schema `materialize` is handed is held as the reference holds a

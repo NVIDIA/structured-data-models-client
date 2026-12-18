@@ -6,8 +6,9 @@
 //! data gives `unknown_value`, naming the column it was looked for in; no
 //! entity at the anchor, and an anchor that leaves the window no room,
 //! give `not_enough_history`; no entity passing the filter with room left
-//! gives none. On DuckDB, and on frames where their own lookup refuses.
-//! Each refusal keeps its internal tag, `fields.reason`.
+//! gives none. On DuckDB, and on frames where their own lookup refuses;
+//! the labels of such an anchor are refused for the same reason. Each
+//! refusal keeps its internal tag, `fields.reason`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -16,7 +17,10 @@ use arrow_array::{
     ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, TimestampNanosecondArray,
 };
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
-use sdm_contract::{Detail, RefusalReason, Sentence};
+use sdm_contract::data::AttachmentId;
+use sdm_contract::ops::OperationResult;
+use sdm_contract::{CoreError, Detail, RefusalReason, Sentence};
+use sdm_host::Attachment;
 use sdm_testkit::case::Case;
 use sdm_testkit::host::{self, Answer};
 use serde_json::{Value, json};
@@ -115,6 +119,60 @@ fn shop_frames() -> Vec<frames::Frame<'static>> {
     ]
 }
 
+/// The shop's link: each order to its user.
+fn shop_links() -> Value {
+    json!([[
+        {"table": "orders", "column": "user_id"},
+        {"table": "users", "column": "user_id"}
+    ]])
+}
+
+/// The shop's frames, every user dated by `joined`, 2030-01-01.
+fn joined_in_2030() -> Vec<frames::Frame<'static>> {
+    let mut tables = shop_frames();
+    let users = &tables[0].rows;
+    let mut fields: Vec<Field> = users
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.as_ref().clone())
+        .collect();
+    fields.push(Field::new(
+        "joined",
+        DataType::Timestamp(TimeUnit::Nanosecond, None),
+        true,
+    ));
+    let mut columns = users.columns().to_vec();
+    let joined: i64 = JANUARY_2030.parse().unwrap();
+    columns.push(Arc::new(TimestampNanosecondArray::from(vec![joined; 8])));
+    tables[0].rows = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+    tables[0].time = Some("joined");
+    tables
+}
+
+/// The labels `labels_frames` gives of `query` over `tables`, linked as
+/// the shop is, ten of them at `anchor`, or the core's error.
+fn labelled_on_frames(
+    tables: &[frames::Frame<'_>],
+    query: &str,
+    anchor: &str,
+) -> Result<OperationResult, CoreError> {
+    let call = json!({"query": query, "size": 10, "max_iterations": 1,
+        "anchor_time": {"t": "ts", "v": anchor, "unit": "ns", "zone": null}, "seed": null});
+    let (_, outcome) = frames::run(
+        json!({"op": "labels_frames", "graph": 1, "input": 2}),
+        BTreeMap::from([
+            (AttachmentId(1), frames::graph(tables, shop_links())),
+            (
+                AttachmentId(2),
+                Attachment::Bytes(serde_json::to_vec(&call).unwrap()),
+            ),
+        ]),
+        &mut Vec::new(),
+    );
+    outcome
+}
+
 /// IDs not in the entity table are refused with the reason
 /// `unknown_value`, naming the key column; the internal tag stays
 /// `not_in_table`.
@@ -150,13 +208,9 @@ fn ids_not_in_the_frames_are_refused_as_unknown_values() {
         vec![Arc::new(Int64Array::from(vec![0, 99])) as ArrayRef],
     )
     .unwrap();
-    let links = json!([[
-        {"table": "orders", "column": "user_id"},
-        {"table": "users", "column": "user_id"}
-    ]]);
     let anchor = json!({"t": "ts", "v": MARCH_2024, "unit": "ns", "zone": null});
 
-    let (_, outcome) = frames::materialize(&shop_frames(), links, QUERY, &indices, anchor);
+    let (_, outcome) = frames::materialize(&shop_frames(), shop_links(), QUERY, &indices, anchor);
 
     let error = outcome.unwrap_err();
     assert_eq!(error.sentence, Sentence::NotInTable, "{error:?}");
@@ -215,6 +269,27 @@ fn no_entity_at_the_anchor_is_refused_for_lack_of_history() {
     assert_eq!(reason.as_deref(), Some("not_enough_history"), "{fields:?}");
     assert_eq!(fields["reason"], "no_entity_at_anchor");
     assert_eq!(fields["entity_table"], "users");
+}
+
+/// The labels of an anchor at which no entity exists yet are refused with
+/// the reason `not_enough_history`, as `materialize` refuses it
+/// ([`no_entity_at_the_anchor_is_refused_for_lack_of_history`]); their
+/// sentence and words stay the labels' own.
+///
+/// Assumptions:
+/// - Held as frames, every user joined on 2030-01-01, after the anchor
+///   (2024-03-01), and `joined` is the users' time column.
+#[test]
+fn labels_with_no_entity_at_the_anchor_are_refused_for_lack_of_history() {
+    let outcome = labelled_on_frames(&joined_in_2030(), QUERY, MARCH_2024);
+
+    let error = outcome.unwrap_err();
+    assert_eq!(error.sentence, Sentence::LabelsInvalid, "{error:?}");
+    assert_eq!(error.refusal_reason, Some(RefusalReason::NotEnoughHistory));
+    assert_eq!(
+        error.fields["reason"],
+        Detail::text("no entity is eligible at the anchor")
+    );
 }
 
 /// An anchor that leaves the window no room in the data, where no entity

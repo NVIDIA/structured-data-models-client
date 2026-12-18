@@ -306,6 +306,16 @@ pub(crate) fn in_step(error: CoreError, step: u32, steps: u32) -> CoreError {
         })
 }
 
+/// Whether `error` is a limit on a whole forecast that its first step
+/// checks once the entities are known: the groups (`max_groups`) and the
+/// entities one call scores. Nothing has run, so no step is named.
+fn of_the_whole_forecast(error: &CoreError) -> bool {
+    matches!(
+        error.sentence,
+        Sentence::TooManyGroups | Sentence::TooManyGroupsOne | Sentence::BatchedPartForecast
+    )
+}
+
 fn invalid(sentence: Sentence, message: &str, field: &str) -> CoreError {
     CoreError::new(sentence, message).with_field("field", Detail::text(field))
 }
@@ -4051,7 +4061,13 @@ pub(crate) async fn run(asker: Asker, mut inputs: Inputs) -> Result<OperationRes
         // Each step's text writes the paths and the `ON`.
         asked.query.text = steps.step(u64::from(step));
         asked.memo = None;
-        let tagged = |e: CoreError| in_step(e, step, bound);
+        let tagged = |e: CoreError| {
+            if of_the_whole_forecast(&e) {
+                e
+            } else {
+                in_step(e, step, bound)
+            }
+        };
         let calls = Calls::Parts {
             parts: steps.count,
             first: step == 1,

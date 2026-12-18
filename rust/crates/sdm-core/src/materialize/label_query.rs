@@ -9,6 +9,7 @@ use arrow_array::{
 };
 use arrow_buffer::{OffsetBuffer, ScalarBuffer};
 use arrow_schema::Field as ArrowField;
+use sdm_contract::RefusalReason;
 use sdm_contract::question::Question;
 
 /// Only label inputs: no model options, request state, neighbors or scoring rows.
@@ -460,11 +461,13 @@ pub(crate) async fn extract(
             }
         }
     };
+    // No history before the data starts: `materialize`'s reason for the
+    // same anchor (`anchor_before_data`).
     if bounds.as_ref().is_some_and(|b| anchor < b.min) {
-        return Err(invalid_option(
-            "anchor_time",
-            "anchor precedes available data",
-        ));
+        return Err(
+            invalid_option("anchor_time", "anchor precedes available data")
+                .with_refusal_reason(Some(RefusalReason::NotEnoughHistory)),
+        );
     }
     let mut columns = BTreeSet::from([key.to_owned()]);
     if let Some(time) = &entity.time_column {
@@ -536,8 +539,11 @@ pub(crate) async fn extract(
         )?
     };
     let sampled = super::extended(asker, &times, &entity_reads, sampled).await?;
+    // A forecast's entity the query names, found nowhere, is a value not in
+    // the data, as `materialize` refuses it (`not_in_table`).
     if sampled.num_rows() == 0 {
-        return Err(invalid_option("query", "no eligible entity exists"));
+        return Err(invalid_option("query", "no eligible entity exists")
+            .with_refusal_reason(explicit_forecast.then_some(RefusalReason::UnknownValue)));
     }
     let mut seen = BTreeSet::new();
     let keys = crate::subgraph::key_values(entity, key, named(&sampled, key)?)?;
@@ -600,11 +606,15 @@ pub(crate) async fn extract(
     } else {
         sample::static_examples_with_validity(&mut rng, kept.len(), validity, anchor)?
     };
+    // No entity at the anchor asked: no history then, as `materialize`
+    // says it (`no_entity_at_anchor`).
     if examples.index.is_empty() {
-        return Err(invalid_option(
-            "anchor_time",
-            "no entity is eligible at the anchor",
-        ));
+        return Err(
+            invalid_option("anchor_time", "no entity is eligible at the anchor")
+                .with_refusal_reason(
+                    (!inputs.anchor_entity).then_some(RefusalReason::NotEnoughHistory),
+                ),
+        );
     }
     if validation.steps.is_some() {
         let selected = examples.index[0];
