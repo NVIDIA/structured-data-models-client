@@ -816,6 +816,7 @@ warning_codes! {
     RouteChosen = "ROUTE_CHOSEN",
     ValueEntity = "VALUE_ENTITY",
     CompositeLinks = "COMPOSITE_LINKS",
+    UnlinkedRows = "UNLINKED_ROWS",
 }
 
 sentences! {
@@ -1162,8 +1163,15 @@ sentences! {
     ReservedNames = "reserved_names", E::InvalidRequest;
     SchemaRefinement = "schema_refinement", E::InvalidRequest;
     RelationshipTargetRepeated = "relationship_target_repeated", E::InvalidRequest;
-    RelationshipUnlinkedAllowed = "relationship_unlinked_allowed", W::FrameSchema;
-    RelationshipUnlinkedUncounted = "relationship_unlinked_uncounted", W::FrameSchema;
+    UnlinkedRowsMissingOne = "unlinked_rows_missing_one", W::UnlinkedRows;
+    UnlinkedRowsMissingSeveral = "unlinked_rows_missing_several", W::UnlinkedRows;
+    UnlinkedRowsUnmatchedOne = "unlinked_rows_unmatched_one", W::UnlinkedRows;
+    UnlinkedRowsUnmatchedSeveral = "unlinked_rows_unmatched_several", W::UnlinkedRows;
+    UnlinkedRowsMissingOneUnmatchedOne = "unlinked_rows_missing_one_unmatched_one", W::UnlinkedRows;
+    UnlinkedRowsMissingOneUnmatchedSeveral = "unlinked_rows_missing_one_unmatched_several", W::UnlinkedRows;
+    UnlinkedRowsMissingSeveralUnmatchedOne = "unlinked_rows_missing_several_unmatched_one", W::UnlinkedRows;
+    UnlinkedRowsMissingSeveralUnmatchedSeveral = "unlinked_rows_missing_several_unmatched_several", W::UnlinkedRows;
+    UnlinkedRowsUncounted = "unlinked_rows_uncounted", W::UnlinkedRows;
     SchemaLinkUnread = "schema_link_unread", E::InvalidRequest;
     WireReservedOne = "wire_reserved_one", E::InvalidSchema;
     WireReservedSeveral = "wire_reserved_several", E::InvalidSchema;

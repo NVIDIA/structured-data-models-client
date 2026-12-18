@@ -13,6 +13,8 @@
 //! Also routes over a link of several columns, written as column tuples.
 //! Also `MIN` and `MAX` of an integer typed as an ID or a category, which
 //! are predicted as numbers.
+//! Also the report of the rows a followed link leaves unlinked, and its
+//! words.
 
 #[allow(
     dead_code,
@@ -565,10 +567,16 @@ fn refusal(graph: Attachment, query: &str) -> sdm_contract::CoreError {
 /// The labels operation reading `query` over `graph` run to its end, and
 /// the links it reports rows of, as `(source, target, missing, unmatched)`.
 fn unlinked(graph: Attachment, query: &str) -> Vec<(String, String, u64, u64)> {
+    reported(graph, query).unlinked()
+}
+
+/// The warnings of the labels operation reading `query` over `graph`, run
+/// to its end.
+fn reported(graph: Attachment, query: &str) -> Reports {
     let mut run = labels_run(graph, query);
     let step = run.next().unwrap();
     assert!(matches!(step, Step::Done { .. }), "{step:?}");
-    Reports(run.take_warnings()).unlinked()
+    Reports(run.take_warnings())
 }
 
 /// The warnings a run gave, read for its report of unlinked rows.
@@ -594,7 +602,7 @@ impl Reports {
     fn unlinked(&self) -> Vec<(String, String, u64, u64)> {
         self.0
             .iter()
-            .filter(|w| w.sentence == Sentence::RelationshipUnlinkedAllowed)
+            .filter(|w| w.code == "UNLINKED_ROWS" && w.fields.contains_key("missing"))
             .map(|w| {
                 (
                     Self::text(&w.fields["source"]),
@@ -610,7 +618,7 @@ impl Reports {
     fn uncounted(&self) -> Vec<(String, String, String, u64)> {
         self.0
             .iter()
-            .filter(|w| w.sentence == Sentence::RelationshipUnlinkedUncounted)
+            .filter(|w| w.sentence == Sentence::UnlinkedRowsUncounted)
             .map(|w| {
                 (
                     Self::text(&w.fields["source"]),
@@ -618,6 +626,42 @@ impl Reports {
                     Self::text(&w.fields["limit"]),
                     Self::number(&w.fields["most"]),
                 )
+            })
+            .collect()
+    }
+
+    /// Each report of unlinked rows, counted or not, as a host shows it:
+    /// `[CODE]` and its sentence's template, each field filled as a host
+    /// fills it, text as it is and a count with its thousands grouped.
+    fn said(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .filter(|w| w.code == "UNLINKED_ROWS")
+            .map(|w| {
+                let mut text = sdm_contract::wording::template(w.sentence).text.to_owned();
+                for (name, value) in &w.fields {
+                    let (plain, grouped) = match value {
+                        sdm_contract::Detail::Scalar(Scalar::Utf8(text)) => {
+                            (text.clone(), text.clone())
+                        }
+                        sdm_contract::Detail::Scalar(Scalar::UInt64(n)) => {
+                            let digits = n.to_string();
+                            let mut grouped = String::new();
+                            for (at, digit) in digits.chars().enumerate() {
+                                if at > 0 && (digits.len() - at).is_multiple_of(3) {
+                                    grouped.push(',');
+                                }
+                                grouped.push(digit);
+                            }
+                            (digits, grouped)
+                        }
+                        other => panic!("not a text or a count: {other:?}"),
+                    };
+                    text = text
+                        .replace(&format!("{{{name}:,}}"), &grouped)
+                        .replace(&format!("{{{name}}}"), &plain);
+                }
+                format!("[{}] {text}", w.code)
             })
             .collect()
     }
@@ -2505,6 +2549,50 @@ fn empty_and_unmatched_link_values_are_reported_and_count_for_nobody() {
     );
 }
 
+/// A link's report says each count in its own number, leaves out a count
+/// of none, and closes on one row or on several, under its own code.
+///
+/// Assumptions:
+/// - Each case adds only the sales listed: one naming no code is a row with
+///   no value; one naming 998 or 999, which no product holds, matches no
+///   row of `products.product_code`.
+/// - Every other sale names a product's code, so this link alone is
+///   reported, once.
+#[test]
+fn the_report_of_unlinked_rows_says_each_count_in_its_number() {
+    for (codes, said) in [
+        (
+            vec![None, Some(999)],
+            "1 row has no value and 1 row matches no row of products.product_code. These \
+             rows count for no entity.",
+        ),
+        (
+            vec![None, None],
+            "2 rows have no value. These rows count for no entity.",
+        ),
+        (
+            vec![Some(998), Some(999)],
+            "2 rows match no row of products.product_code. These rows count for no entity.",
+        ),
+        (
+            vec![None],
+            "1 row has no value. This row counts for no entity.",
+        ),
+    ] {
+        let mut catalogue = Codes::new();
+        for (at, code) in (0_i64..).zip(&codes) {
+            catalogue
+                .sales
+                .push((21 + at, 908 + at, 1, *code, 1, 50.0, 3));
+        }
+        assert_eq!(
+            reported(catalogue.graph(), SOLD).said(),
+            [format!("[UNLINKED_ROWS] sales.product_code: {said}")],
+            "{codes:?}"
+        );
+    }
+}
+
 /// An item naming an order that no row holds no longer stops the run: the
 /// link the route follows from items to orders reports it, and the item
 /// counts for no customer.
@@ -2920,6 +3008,66 @@ fn a_sale_with_an_empty_key_part_counts_for_nobody_and_is_reported() {
     );
 }
 
+/// The report of a link of several columns names each end by its table
+/// and its columns, `table.(a, b)`, in the same words as a link of one.
+///
+/// Assumptions:
+/// - Sale 16 names no month; sale 17 names month 9, which no budget holds,
+///   as in `a_sale_with_an_empty_key_part_counts_for_nobody_and_is_reported`.
+#[test]
+fn the_report_of_a_link_of_several_columns_names_its_columns() {
+    assert_eq!(
+        reported(Budgets::new().graph(), BY_STORE).said(),
+        [
+            "[UNLINKED_ROWS] sales.(store_key, month): 1 row has no value and 1 row matches no \
+             row of budget.(store_key, month). These rows count for no entity."
+        ]
+    );
+}
+
+/// The labels of the stores' route and the run's reports, the run held to
+/// `memory` bytes: 2,000 more sales of store 1 name month 77, which no
+/// budget holds.
+fn budgets_held_to_memory(memory: u64) -> (Vec<(i64, f64)>, Reports) {
+    let mut budgets = Budgets::new();
+    budgets
+        .sales
+        .extend((0..2000).map(|sale| (1000 + sale, 1, Some(77), 1.0, 5)));
+    let mut run = labels_run(budgets.graph(), BY_STORE).held_to(Some(MemoryFact {
+        available: memory,
+        read_from: MemoryReading::Cgroup,
+    }));
+    let labels = labels_of(&mut run);
+    (labels, Reports(run.take_warnings()))
+}
+
+/// Rows not counted within a read limit are said so, naming the limit and
+/// its size, under the same code, for a link of one column and of several.
+///
+/// Assumptions:
+/// - As in `a_link_s_rows_past_the_memory_left_are_said_uncounted` and
+///   `a_link_of_several_columns_past_the_memory_left_is_said_uncounted`,
+///   100,000 bytes do not hold the link's columns read whole.
+#[test]
+fn rows_not_counted_are_said_with_the_limit_they_would_pass() {
+    assert_eq!(
+        held_to_memory(100_000).1.said(),
+        [
+            "[UNLINKED_ROWS] items.order_id: the rows that match no row of orders.order_id were \
+             not counted, because reading them would pass max_bytes (100,000). Such rows count \
+             for no entity."
+        ]
+    );
+    assert_eq!(
+        budgets_held_to_memory(100_000).1.said(),
+        [
+            "[UNLINKED_ROWS] sales.(store_key, month): the rows that match no row of \
+             budget.(store_key, month) were not counted, because reading them would pass \
+             max_bytes (100,000). Such rows count for no entity."
+        ]
+    );
+}
+
 /// Where reading a link of several columns whole would pass the memory the
 /// run may take, its rows are said uncounted, naming the limit, and the run
 /// answers with the same labels.
@@ -2932,16 +3080,8 @@ fn a_sale_with_an_empty_key_part_counts_for_nobody_and_is_reported() {
 ///   reads them, and hold everything else the run reads.
 #[test]
 fn a_link_of_several_columns_past_the_memory_left_is_said_uncounted() {
-    let mut budgets = Budgets::new();
-    budgets
-        .sales
-        .extend((0..2000).map(|sale| (1000 + sale, 1, Some(77), 1.0, 5)));
-    let mut run = labels_run(budgets.graph(), BY_STORE).held_to(Some(MemoryFact {
-        available: 100_000,
-        read_from: MemoryReading::Cgroup,
-    }));
-    assert_eq!(labels_of(&mut run), [(1, 12.0), (2, 5.0)]);
-    let reports = Reports(run.take_warnings());
+    let (labels, reports) = budgets_held_to_memory(100_000);
+    assert_eq!(labels, [(1, 12.0), (2, 5.0)]);
     assert!(reports.unlinked().is_empty());
     assert_eq!(
         reports.uncounted(),

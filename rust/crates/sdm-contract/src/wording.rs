@@ -1163,11 +1163,34 @@ pub fn template(sentence: Sentence) -> Template {
         S::RelationshipTargetRepeated => said(
             "{target} assigns the same non-missing key to more than one row ({duplicates:,} extra rows). A unique relationship requires one target row per key.",
         ),
-        S::RelationshipUnlinkedAllowed => said(
-            "{source} has {missing:,} missing and {unmatched:,} unmatched keys for {target}. These rows remain unlinked and contribute to no linked total.",
+        // One sentence for each count of one row, of several, or of none,
+        // so each reads in the right number.
+        S::UnlinkedRowsMissingOne => {
+            said("{source}: {missing:,} row has no value. This row counts for no entity.")
+        }
+        S::UnlinkedRowsMissingSeveral => {
+            said("{source}: {missing:,} rows have no value. These rows count for no entity.")
+        }
+        S::UnlinkedRowsUnmatchedOne => said(
+            "{source}: {unmatched:,} row matches no row of {target}. This row counts for no entity.",
         ),
-        S::RelationshipUnlinkedUncounted => said(
-            "The rows of {source} that link to no row of {target} were not counted: reading them would pass {limit} ({most:,}). Such rows contribute to no linked total.",
+        S::UnlinkedRowsUnmatchedSeveral => said(
+            "{source}: {unmatched:,} rows match no row of {target}. These rows count for no entity.",
+        ),
+        S::UnlinkedRowsMissingOneUnmatchedOne => said(
+            "{source}: {missing:,} row has no value and {unmatched:,} row matches no row of {target}. These rows count for no entity.",
+        ),
+        S::UnlinkedRowsMissingOneUnmatchedSeveral => said(
+            "{source}: {missing:,} row has no value and {unmatched:,} rows match no row of {target}. These rows count for no entity.",
+        ),
+        S::UnlinkedRowsMissingSeveralUnmatchedOne => said(
+            "{source}: {missing:,} rows have no value and {unmatched:,} row matches no row of {target}. These rows count for no entity.",
+        ),
+        S::UnlinkedRowsMissingSeveralUnmatchedSeveral => said(
+            "{source}: {missing:,} rows have no value and {unmatched:,} rows match no row of {target}. These rows count for no entity.",
+        ),
+        S::UnlinkedRowsUncounted => said(
+            "{source}: the rows that match no row of {target} were not counted, because reading them would pass {limit} ({most:,}). Such rows count for no entity.",
         ),
         S::SchemaLinkUnread => said(
             r#"a relationship of the schema cannot be sampled: it does not join a foreign key to its table's primary key"#,

@@ -231,17 +231,8 @@ impl Report<'_> {
                 }
             }
         };
-        if missing + unmatched > 0 {
-            self.asker.warn(
-                CoreWarning::new(
-                    Sentence::RelationshipUnlinkedAllowed,
-                    "empty or unmatched link values remain unlinked",
-                )
-                .with_field("source", Detail::text(&link.source))
-                .with_field("target", Detail::text(&link.target))
-                .with_field("missing", count(missing))
-                .with_field("unmatched", count(unmatched)),
-            );
+        if let Some(warning) = unlinked(&link.source, &link.target, missing, unmatched) {
+            self.asker.warn(warning);
         }
         Ok(())
     }
@@ -286,6 +277,39 @@ impl Report<'_> {
     }
 }
 
+/// The warning that `missing` rows of `source` hold no value and
+/// `unmatched` name no row of `target`, said in the number each count
+/// takes and leaving out a count of none; none where both are none.
+pub(super) fn unlinked(
+    source: &str,
+    target: &str,
+    missing: usize,
+    unmatched: usize,
+) -> Option<CoreWarning> {
+    use Sentence as S;
+    let sentence = match (missing, unmatched) {
+        (0, 0) => return None,
+        (1, 0) => S::UnlinkedRowsMissingOne,
+        (_, 0) => S::UnlinkedRowsMissingSeveral,
+        (0, 1) => S::UnlinkedRowsUnmatchedOne,
+        (0, _) => S::UnlinkedRowsUnmatchedSeveral,
+        (1, 1) => S::UnlinkedRowsMissingOneUnmatchedOne,
+        (1, _) => S::UnlinkedRowsMissingOneUnmatchedSeveral,
+        (_, 1) => S::UnlinkedRowsMissingSeveralUnmatchedOne,
+        _ => S::UnlinkedRowsMissingSeveralUnmatchedSeveral,
+    };
+    Some(
+        CoreWarning::new(
+            sentence,
+            "empty or unmatched link values count for no entity",
+        )
+        .with_field("source", Detail::text(source))
+        .with_field("target", Detail::text(target))
+        .with_field("missing", count(missing))
+        .with_field("unmatched", count(unmatched)),
+    )
+}
+
 /// The warning that the rows of `source` linking to no row of `target`
 /// were not counted, where `error` is a column read whole past its limit
 /// ([`limit`]); none for any other error.
@@ -295,7 +319,7 @@ pub(super) fn uncounted(error: &CoreError, source: &str, target: &str) -> Option
     }
     Some(
         CoreWarning::new(
-            Sentence::RelationshipUnlinkedUncounted,
+            Sentence::UnlinkedRowsUncounted,
             "a link's unlinked rows were not counted within a read limit",
         )
         .with_field("source", Detail::text(source))
@@ -347,4 +371,35 @@ async fn counted(
         as_count(missing)?,
         as_count(present)?.saturating_sub(as_count(matched)?),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each count of none, one row or several picks the sentence of its
+    /// number, under the code `UNLINKED_ROWS`; none is said where both
+    /// counts are none.
+    #[test]
+    fn each_count_picks_the_sentence_of_its_number() {
+        use Sentence as S;
+        assert!(unlinked("a.b", "c.d", 0, 0).is_none());
+        for (missing, unmatched, said) in [
+            (1, 0, S::UnlinkedRowsMissingOne),
+            (3, 0, S::UnlinkedRowsMissingSeveral),
+            (0, 1, S::UnlinkedRowsUnmatchedOne),
+            (0, 3, S::UnlinkedRowsUnmatchedSeveral),
+            (1, 1, S::UnlinkedRowsMissingOneUnmatchedOne),
+            (1, 3, S::UnlinkedRowsMissingOneUnmatchedSeveral),
+            (3, 1, S::UnlinkedRowsMissingSeveralUnmatchedOne),
+            (3, 3, S::UnlinkedRowsMissingSeveralUnmatchedSeveral),
+        ] {
+            let warning = unlinked("a.b", "c.d", missing, unmatched).unwrap();
+            assert_eq!(
+                (warning.sentence, warning.code.as_str()),
+                (said, "UNLINKED_ROWS"),
+                "{missing} {unmatched}"
+            );
+        }
+    }
 }

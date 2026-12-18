@@ -80,19 +80,11 @@ pub(super) async fn warn_unlinked(
                 continue;
             }
         };
-        if missing + unmatched == 0 {
-            continue;
+        if let Some(warning) =
+            super::relationships::unlinked(&name(source), &name(target), missing, unmatched)
+        {
+            asker.warn(warning);
         }
-        asker.warn(
-            CoreWarning::new(
-                Sentence::RelationshipUnlinkedAllowed,
-                "incomplete or unmatched composite keys remain unlinked",
-            )
-            .with_field("source", Detail::text(name(source)))
-            .with_field("target", Detail::text(name(target)))
-            .with_field("missing", count(missing))
-            .with_field("unmatched", count(unmatched)),
-        );
     }
     Ok(())
 }
