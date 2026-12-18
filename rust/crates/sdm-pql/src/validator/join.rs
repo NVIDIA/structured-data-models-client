@@ -8,6 +8,7 @@
 
 use crate::ast::{self, Dated, HopKey, JoinHop, Kind, Location, NodeRef, PathItem};
 use crate::codes;
+use crate::dor::DateOffsetRange;
 use crate::names;
 use crate::query::ParsedQuery;
 use crate::response::{Span, ValidationError, ValidationResponse};
@@ -33,13 +34,14 @@ pub struct JoinValidator<'a> {
 /// Where a column of another table is read, one value for each row: on
 /// the entity's row, for the target or `ASSUMING`; on the entity's row,
 /// in the entity filter; or in an aggregation's `WHERE`, on the rows it
-/// aggregates. Each refuses a column many rows hold in words of its own.
+/// aggregates, with that aggregation's window as written. Each refuses a
+/// column many rows hold in words of its own.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Context {
     Target,
     Assuming,
     EntityFilter,
-    Aggregation,
+    Aggregation(Option<DateOffsetRange>),
 }
 
 type Joined = Result<(NodeRef, ValidationResponse), JoinFailure>;
@@ -332,13 +334,20 @@ impl<'a> JoinValidator<'a> {
                     span(column),
                 ))
             }
-            Context::Aggregation => missing(
-                column,
-                &format!(
+            Context::Aggregation(_) => {
+                let mut explanation = format!(
                     "Table {table} holds many rows for one row of table {home}, so '{fqn}' has no \
                      single value there."
-                ),
-            ),
+                );
+                if let (Some(rewrite), Some(condition)) = (rewrite, condition) {
+                    explanation.push_str(&format!(
+                        " To keep the {home} rows that have a matching {table} row, write \
+                         '{rewrite}' in place of '{}'.",
+                        ast::to_string(condition)
+                    ));
+                }
+                missing(column, &explanation)
+            }
         }
     }
 
@@ -379,10 +388,14 @@ impl<'a> JoinValidator<'a> {
                 end.table, start.table
             );
             match self.rewrite(name, path, home, context, condition) {
-                Some(rewrite) if context == Context::EntityFilter => message.push_str(&format!(
-                    " Write the condition as a count over those rows instead, for example \
-                     '{rewrite}'."
-                )),
+                Some(rewrite)
+                    if matches!(context, Context::EntityFilter | Context::Aggregation(_)) =>
+                {
+                    message.push_str(&format!(
+                        " Write the condition as a count over those rows instead, for example \
+                         '{rewrite}'."
+                    ));
+                }
                 Some(rewrite) => message.push_str(&format!(
                     " Aggregate the values instead, for example '{rewrite}'."
                 )),
@@ -394,7 +407,8 @@ impl<'a> JoinValidator<'a> {
     }
 
     /// What runs in place of `name`, many rows away from `home`: a count of
-    /// the rows meeting `condition` in the entity filter, else their last value.
+    /// the rows meeting `condition` in the entity filter, or over the window
+    /// of the aggregation whose filter holds it; else their last value.
     fn rewrite(
         &self,
         name: &ColumnKey,
@@ -419,6 +433,11 @@ impl<'a> JoinValidator<'a> {
         match (context, condition) {
             (Context::EntityFilter, Some(condition)) => Some(format!(
                 "COUNT({route}{}.* WHERE {}, -INF, 0) > 0",
+                names::quote_name(table),
+                without_path(condition, path)
+            )),
+            (Context::Aggregation(Some(window)), Some(condition)) => Some(format!(
+                "COUNT({route}{}.* WHERE {}, {window}) > 0",
                 names::quote_name(table),
                 without_path(condition, path)
             )),
@@ -587,7 +606,7 @@ impl<'a> JoinValidator<'a> {
     ) -> Result<Dated, ValidationResponse> {
         if path.first().is_some_and(|first| first.key.table == table) {
             return self
-                .column_path(column, date, path, table, Context::Aggregation, None)
+                .column_path(column, date, path, table, Context::Aggregation(None), None)
                 .map(Dated::Row);
         }
         // The route table the date's chain starts at: the path's first, else
@@ -620,7 +639,7 @@ impl<'a> JoinValidator<'a> {
                 if let Some(refused) = self.own_date(from, first.location, then) {
                     return Err(refused);
                 }
-                self.column_path(column, date, path, from, Context::Aggregation, None)?
+                self.column_path(column, date, path, from, Context::Aggregation(None), None)?
             }
             None => Vec::new(),
         };
@@ -1086,7 +1105,7 @@ impl<'a> JoinValidator<'a> {
                 let (new_target, target_response) = self.infer_joins(
                     &target,
                     counted.as_deref().unwrap_or(&target_table),
-                    Context::Aggregation,
+                    Context::Aggregation(ast::written_range(node)),
                 )?;
                 if let Kind::Aggregation { target, .. } = &mut node.borrow_mut().kind {
                     *target = new_target;
@@ -1127,7 +1146,8 @@ impl<'a> JoinValidator<'a> {
                 let target_table = ast::column_name(&target)
                     .map(|c| c.table_name)
                     .unwrap_or_default();
-                if context == Context::Aggregation
+                let in_aggregation = matches!(context, Context::Aggregation(_));
+                if in_aggregation
                     && contains_aggregation(&condition)
                     && self
                         .schema
@@ -1137,10 +1157,14 @@ impl<'a> JoinValidator<'a> {
                     return Ok((
                         node.clone(),
                         ValidationResponse::error(ValidationError::new(
-                            "Nested count needs row identity",
+                            "Nested aggregation needs row identity",
                             format!(
-                                "{}: Nested COUNT needs a primary key on '{target_table}' to match each row to its own related rows. Configure that table's primary key before asking this query.",
-                                loc_start(node)
+                                "{}: The filter '{}' holds an aggregation, which is read for each \
+                                 row of table {target_table} through a link to its primary key. \
+                                 Table {target_table} has no primary key. Declare its primary \
+                                 key, and link the inner aggregation's table to it.",
+                                loc_start(node),
+                                ast::to_string(&condition)
                             ),
                             codes::JOIN_AMBIGUOUS_TARGET_VALUE,
                             span(node),
@@ -1149,7 +1173,7 @@ impl<'a> JoinValidator<'a> {
                 }
                 // The filter's own column, the aggregated or the entity's, is
                 // read as it stands, where a window counts another table's rows too.
-                let filter_home = if context == Context::Aggregation {
+                let filter_home = if in_aggregation {
                     source_table
                 } else {
                     &target_table

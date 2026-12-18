@@ -591,10 +591,11 @@ fn an_entity_filter_aggregation_joins_from_the_entity() {
 /// Assumptions:
 /// - `order_promotions.order_id` is the one key to `orders.order_id`, and
 ///   `order_promotions` has the time column the nested window needs.
+/// - The nested window covers the window it is in.
 #[test]
 fn a_nested_count_joins_from_the_outer_table() {
     let validated = accepted(
-        "PREDICT COUNT(orders.* WHERE COUNT(order_promotions.*, -INF, 0, days) > 0, \
+        "PREDICT COUNT(orders.* WHERE COUNT(order_promotions.*, -INF, 30, days) > 0, \
          0, 30, days) FOR EACH customers.customer_id",
     );
     let outer = ast::target(&validated.query.target_ast).unwrap();

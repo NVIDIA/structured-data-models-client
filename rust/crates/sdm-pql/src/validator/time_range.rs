@@ -7,6 +7,7 @@
 
 use crate::ast::{self, JoinHop, Kind, NodeRef, PathItem};
 use crate::codes;
+use crate::dor::DateOffsetRange;
 use crate::profiles::Mode;
 use crate::query::ParsedQuery;
 use crate::response::{Span, ValidationError, ValidationResponse, ValidationWarning};
@@ -575,6 +576,7 @@ impl TimeRangeValidator<'_> {
             },
             true,
         ));
+        response = response.merge(nested_windows(&query.target_ast));
         if let Some(whatif) = &query.whatif_ast {
             response = response.merge(self.validate_tree(
                 whatif,
@@ -658,6 +660,154 @@ pub(super) fn adds(node: &NodeRef) -> bool {
             ast::get_target_column_name(node).is_some_and(|column| !column.is_wildcard())
         }
         _ => false,
+    }
+}
+
+/// The windows in the filters of the target's aggregations, each against the
+/// window of the aggregation whose filter holds it: in the same unit, and
+/// covering it. A forecast's later steps are not checked here.
+fn nested_windows(target: &NodeRef) -> ValidationResponse {
+    let mut pairs = Vec::new();
+    nested_pairs(target, None, &mut pairs);
+    let mut response = ValidationResponse::default();
+    for (node, window, outer) in &pairs {
+        if window.unit != outer.unit {
+            response.errors.push(units_differ(node, window, outer));
+        }
+    }
+    // Covering compares bounds in one unit.
+    if response.ok() {
+        uncovered(target, None, &mut response);
+    }
+    response
+}
+
+/// Each aggregation under `node` with its window and the window of the
+/// aggregation whose filter holds it, `outer`, both as written.
+fn nested_pairs(
+    node: &NodeRef,
+    outer: Option<DateOffsetRange>,
+    out: &mut Vec<(NodeRef, DateOffsetRange, DateOffsetRange)>,
+) {
+    let mut holder = outer;
+    if ast::is_aggregation(node) {
+        holder = ast::written_range(node);
+        if let (Some(window), Some(outer)) = (holder, outer) {
+            out.push((node.clone(), window, outer));
+        }
+    }
+    for child in ast::children(node) {
+        nested_pairs(&child, holder, out);
+    }
+}
+
+/// Refuses each aggregation under `node` whose window does not cover
+/// `outer`, the window of the aggregation whose filter holds it. Nothing
+/// under a refused one is checked: the text it is given widens those too.
+fn uncovered(node: &NodeRef, outer: Option<DateOffsetRange>, response: &mut ValidationResponse) {
+    let mut holder = outer;
+    if ast::is_aggregation(node) {
+        holder = ast::written_range(node);
+        if let (Some(window), Some(outer)) = (holder, outer)
+            && !window.covers(&outer)
+        {
+            response.errors.push(not_covered(node, &window, &outer));
+            return;
+        }
+    }
+    for child in ast::children(node) {
+        uncovered(&child, holder, response);
+    }
+}
+
+/// The refusal of `node`, whose `window` does not cover `outer`, the window
+/// of the aggregation whose filter holds it, with the text to write instead.
+fn not_covered(
+    node: &NodeRef,
+    window: &DateOffsetRange,
+    outer: &DateOffsetRange,
+) -> ValidationError {
+    let bound = |start: Option<i64>| start.map_or_else(|| "-INF".to_owned(), |s| s.to_string());
+    let mut wrong = Vec::new();
+    if !window.starts_by(outer) {
+        wrong.push(format!(
+            "starts at {}, after {}",
+            bound(window.start),
+            bound(outer.start)
+        ));
+    }
+    if window.end < outer.end {
+        wrong.push(format!("ends at {}, before {}", window.end, outer.end));
+    }
+    ValidationError::new(
+        "Nested window does not cover",
+        format!(
+            "{}: '{}' is in the filter of an aggregation whose window is ({outer}), so its own \
+             window must cover that one: start at or before {} and end at or after {}. Its \
+             window {}. Write '{}' instead.",
+            loc_start(node),
+            written_text(node, None),
+            bound(outer.start),
+            outer.end,
+            wrong.join(" and "),
+            written_text(node, Some(*outer))
+        ),
+        codes::TIME_NESTED_WINDOW_NOT_COVERED,
+        span(node),
+    )
+}
+
+/// The refusal of `node`, whose `window` is in another unit than `outer`,
+/// the window of the aggregation whose filter holds it.
+fn units_differ(
+    node: &NodeRef,
+    window: &DateOffsetRange,
+    outer: &DateOffsetRange,
+) -> ValidationError {
+    let (unit, other) = (window.unit.value(), outer.unit.value());
+    ValidationError::new(
+        "Nested window in another unit",
+        format!(
+            "{}: The window of '{}' is in {unit}, and the window of the aggregation whose filter \
+             holds it is in {other}. In the target, an aggregation in another's filter takes the \
+             unit of that one's window. Write both windows in {other}, or both in {unit}.",
+            loc_start(node),
+            written_text(node, None)
+        ),
+        codes::TIME_NESTED_WINDOW_UNITS_DIFFER,
+        span(node),
+    )
+}
+
+/// `node` as the query writes it, each window widened, where `outer` is
+/// given, to cover the window of the aggregation whose filter holds it:
+/// `node`'s to cover `outer`.
+fn written_text(node: &NodeRef, outer: Option<DateOffsetRange>) -> String {
+    match ast::copy(node, &|_| None) {
+        Ok(copied) => {
+            rewindow(&copied, outer, outer.is_some());
+            ast::to_string(&copied)
+        }
+        Err(_) => ast::to_string(node),
+    }
+}
+
+/// Sets each window under `node`, a copy, to the one the query writes,
+/// widened where `widen` to cover `outer`, the window of the aggregation
+/// whose filter holds it.
+fn rewindow(node: &NodeRef, outer: Option<DateOffsetRange>, widen: bool) {
+    let mut holder = outer;
+    if ast::is_aggregation(node) {
+        holder = match (ast::written_range(node), outer) {
+            (Some(written), Some(outer)) if widen => Some(written.covering(&outer)),
+            (written, _) => written,
+        };
+        if let (Some(window), Some(range)) = (holder, ast::aggr_time_range(node)) {
+            *range.borrow_mut() = window;
+        }
+    }
+    for child in ast::children(node) {
+        rewindow(&child, holder, widen);
     }
 }
 

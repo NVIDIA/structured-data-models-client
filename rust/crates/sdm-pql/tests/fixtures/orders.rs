@@ -12,7 +12,9 @@ use crate::fixtures::{link, table};
 /// boolean, a date, free text, a category and an ID held as integers, an ID
 /// held as a float, a float and an integer amount, a list, a text ID
 /// declared unique, and an integer declared unique, which returns link to;
-/// the orders' dated lines, with a text category, a text ID and a boolean.
+/// the orders' dated lines, with a text category, a text ID, a boolean, a
+/// number and a date; each line's dated marks; and the customers' dated
+/// visits, which have no key.
 pub fn schema() -> SchemaDefinition {
     let id = |name| (name, "int", "ID");
     let time = ("t", "time", "timestamp");
@@ -39,6 +41,8 @@ pub fn schema() -> SchemaDefinition {
         ],
     );
     orders.unique_cols = vec!["number".into(), "serial".into()];
+    let mut visits = table("cid", Some("t"), &[id("cid"), time]);
+    visits.key.clear();
     SchemaDefinition {
         tables: vec![
             ("customers".into(), table("cid", None, &[id("cid")])),
@@ -54,10 +58,17 @@ pub fn schema() -> SchemaDefinition {
                         ("kind", "string", "categorical"),
                         ("sku", "string", "ID"),
                         ("gift", "bool", "categorical"),
+                        ("units", "int", "numerical"),
+                        ("shipped", "date", "timestamp"),
                         time,
                     ],
                 ),
             ),
+            (
+                "marks".into(),
+                table("mark_id", Some("t"), &[id("mark_id"), id("line_id"), time]),
+            ),
+            ("visits".into(), visits),
             (
                 "returns".into(),
                 table(
@@ -70,6 +81,8 @@ pub fn schema() -> SchemaDefinition {
         links: vec![
             link("orders.cid", "customers.cid"),
             link("lines.order_id", "orders.order_id"),
+            link("marks.line_id", "lines.line_id"),
+            link("visits.cid", "customers.cid"),
             link("returns.order_number", "orders.number"),
         ],
         left_out: vec![],

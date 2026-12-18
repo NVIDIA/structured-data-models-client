@@ -339,6 +339,9 @@ pub enum Kind {
         target: NodeRef,
         aggr: AggregationType,
         aggr_time_range: Option<DorRef>,
+        /// The window as written: merging windows may rewrite
+        /// `aggr_time_range`'s unit in place, as Python does.
+        written_range: Option<DateOffsetRange>,
         /// The date the window counts by, of the aggregated table or another.
         time_col: Option<ColumnKey>,
         /// `ON` as written, the date last; empty where none is written. Not
@@ -605,12 +608,14 @@ pub fn aggregation(
         location,
         ..Base::default()
     };
+    let written_range = aggr_time_range.as_ref().map(|range| *range.borrow());
     finish(wrap(
         base,
         Kind::Aggregation {
             target,
             aggr,
             aggr_time_range,
+            written_range,
             time_col: None,
             on,
             dated: Dated::Own,
@@ -730,20 +735,32 @@ pub fn copy(node: &NodeRef, rename: &dyn Fn(&ColumnKey) -> Option<ColumnKey>) ->
             target,
             aggr,
             aggr_time_range,
+            written_range,
             path,
             on,
             ..
-        } => aggregation(
-            copy(target, rename)?,
-            *aggr,
-            aggr_time_range
-                .as_ref()
-                .map(|range| Rc::new(RefCell::new(range.borrow().clone()))),
-            // A path's columns are as written, never renamed.
-            path.clone(),
-            on.clone(),
-            location,
-        ),
+        } => {
+            let copied = aggregation(
+                copy(target, rename)?,
+                *aggr,
+                aggr_time_range
+                    .as_ref()
+                    .map(|range| Rc::new(RefCell::new(*range.borrow()))),
+                // A path's columns are as written, never renamed.
+                path.clone(),
+                on.clone(),
+                location,
+            )?;
+            // The window as written, not as merging left it.
+            if let Kind::Aggregation {
+                written_range: slot,
+                ..
+            } = &mut copied.borrow_mut().kind
+            {
+                *slot = *written_range;
+            }
+            Ok(copied)
+        }
         Kind::Join {
             rhs_target, hops, ..
         } => join(copy(rhs_target, rename)?, hops.clone()),
@@ -877,6 +894,14 @@ pub fn aggr_time_range(node: &NodeRef) -> Option<DorRef> {
         Kind::Aggregation {
             aggr_time_range, ..
         } => aggr_time_range.clone(),
+        _ => None,
+    }
+}
+
+/// An aggregation's window as the query writes it.
+pub fn written_range(node: &NodeRef) -> Option<DateOffsetRange> {
+    match &node.borrow().kind {
+        Kind::Aggregation { written_range, .. } => *written_range,
         _ => None,
     }
 }
@@ -1283,7 +1308,7 @@ mod tests {
         .0
         .unwrap();
         let target = &query.target_ast;
-        let range = |r: Option<DorRef>| r.map(|r| r.borrow().clone());
+        let range = |r: Option<DorRef>| r.map(|r| *r.borrow());
         let hours = |start, end| {
             Some(crate::dor::DateOffsetRange {
                 start,

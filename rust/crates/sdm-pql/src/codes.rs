@@ -61,6 +61,12 @@ pub const TIME_PAST_NOT_ALLOWED: &str = "PQL_TIME_PAST_NOT_ALLOWED";
 pub const TIME_STATIC_CONDITION_NOT_ALLOWED: &str = "PQL_TIME_STATIC_CONDITION_NOT_ALLOWED";
 pub const TIME_ASSUMING_REQUIRES_TEMPORAL: &str = "PQL_TIME_ASSUMING_REQUIRES_TEMPORAL";
 pub const TIME_POTENTIAL_LEAKAGE: &str = "PQL_TIME_POTENTIAL_LEAKAGE";
+/// A window in the filter of a target aggregation that does not cover the
+/// window of the aggregation whose filter holds it: no `codes.py` counterpart.
+pub const TIME_NESTED_WINDOW_NOT_COVERED: &str = "PQL_TIME_NESTED_WINDOW_NOT_COVERED";
+/// A window in the filter of a target aggregation in another unit than the
+/// window of the aggregation whose filter holds it: no `codes.py` counterpart.
+pub const TIME_NESTED_WINDOW_UNITS_DIFFER: &str = "PQL_TIME_NESTED_WINDOW_UNITS_DIFFER";
 pub const TYPE_AGGREGATION_NEEDS_NUMERIC: &str = "PQL_TYPE_AGGREGATION_NEEDS_NUMERIC";
 pub const TYPE_AGGREGATION_ON_BOOL: &str = "PQL_TYPE_AGGREGATION_ON_BOOL";
 pub const TYPE_AGGREGATION_ON_KEY_COLUMN: &str = "PQL_TYPE_AGGREGATION_ON_KEY_COLUMN";
@@ -131,7 +137,7 @@ pub const VALUE_INT_OUT_OF_RANGE: &str = "PQL_VALUE_INT_OUT_OF_RANGE";
 pub const VALUE_INVALID_LITERAL: &str = "PQL_VALUE_INVALID_LITERAL";
 
 /// Every code, in the order `codes.py` defines them.
-pub const ALL: [&str; 98] = [
+pub const ALL: [&str; 100] = [
     PARSE_SYNTAX,
     SCHEMA_UNKNOWN_TABLE,
     SCHEMA_UNKNOWN_COLUMN,
@@ -171,6 +177,8 @@ pub const ALL: [&str; 98] = [
     TIME_STATIC_CONDITION_NOT_ALLOWED,
     TIME_ASSUMING_REQUIRES_TEMPORAL,
     TIME_POTENTIAL_LEAKAGE,
+    TIME_NESTED_WINDOW_NOT_COVERED,
+    TIME_NESTED_WINDOW_UNITS_DIFFER,
     TYPE_AGGREGATION_NEEDS_NUMERIC,
     TYPE_AGGREGATION_ON_BOOL,
     TYPE_AGGREGATION_ON_KEY_COLUMN,

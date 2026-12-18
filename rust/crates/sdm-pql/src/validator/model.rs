@@ -189,8 +189,10 @@ impl ModelValidator<'_> {
         for part in &parts {
             response = response.merge(self.find_disabled_ops(part));
         }
+        // An aggregation may be in another's filter in the entity filter and
+        // in the target, not in `ASSUMING`.
         response = response.merge(self.find_disabled_aggrs(&query.entity_ast, false, None, true));
-        response = response.merge(self.find_disabled_aggrs(&query.target_ast, true, None, false));
+        response = response.merge(self.find_disabled_aggrs(&query.target_ast, true, None, true));
         if let Some(whatif) = &query.whatif_ast {
             response = response.merge(self.find_disabled_aggrs(whatif, false, None, false));
         }
@@ -368,7 +370,7 @@ impl ModelValidator<'_> {
         node: &NodeRef,
         mut permit_list_distinct: bool,
         mut parent: Option<AggregationType>,
-        nested_counts: bool,
+        nesting: bool,
     ) -> ValidationResponse {
         let mut response = ValidationResponse::default();
         if let Some(aggr) = ast::aggr(node) {
@@ -413,18 +415,16 @@ impl ModelValidator<'_> {
                     span(node),
                 ));
             }
-            if parent.is_some()
-                && !self.permits.nested_aggregation
-                && !(nested_counts
-                    && parent == Some(AggregationType::Count)
-                    && aggr == AggregationType::Count)
-            {
+            if parent.is_some() && !nesting && !self.permits.nested_aggregation {
                 response.errors.push(ValidationError::new(
                     "Unsupported nested aggregation",
                     format!(
-                        "{}: Nested aggregations are supported only as COUNT inside COUNT \
-                         in an entity filter. Other nested aggregations are not supported in foundation model queries.",
-                        loc_start(node)
+                        "{}: '{}' is in the filter of another aggregation, in ASSUMING. An \
+                         aggregation can be in another's filter in the entity filter and in the \
+                         target, not in ASSUMING. Write that filter with conditions on columns \
+                         only.",
+                        loc_start(node),
+                        ast::to_string(node)
                     ),
                     codes::MODEL_NO_NESTED_AGGREGATION,
                     span(node),
@@ -440,7 +440,7 @@ impl ModelValidator<'_> {
                 &child,
                 permit_list_distinct,
                 parent,
-                nested_counts,
+                nesting,
             ));
         }
         response

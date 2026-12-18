@@ -511,12 +511,14 @@ fn a_target_column_of_many_rows_suggests_its_last_value_where_it_runs() {
 }
 
 /// A column many rows hold for one aggregated row, in the aggregation's
-/// filter, is refused plainly: a nested count does not run there.
+/// filter, is refused with a count over the aggregation's window to write
+/// in its place.
 ///
 /// Assumptions:
-/// - The caller's one route walks down from orders to their lines.
+/// - The caller's one route walks down from orders to their lines, which
+///   have one date.
 #[test]
-fn an_aggregation_filter_column_of_many_rows_is_refused_plainly() {
+fn an_aggregation_filter_column_of_many_rows_is_refused_with_a_count() {
     let got = refused_with(
         "PREDICT SUM(orders.amount WHERE order_lines.qty > 5, 0, 30, days) \
          FOR EACH customers.customer_id",
@@ -527,7 +529,9 @@ fn an_aggregation_filter_column_of_many_rows_is_refused_plainly() {
     assert!(
         got[0].1.ends_with(
             "Table order_lines holds many rows for one row of table orders, so \
-             'order_lines.qty' has no single value there."
+             'order_lines.qty' has no single value there. To keep the orders rows that have a \
+             matching order_lines row, write 'COUNT(order_lines.* WHERE order_lines.qty > 5, 0, \
+             30, days) > 0' in place of 'order_lines.qty > 5'."
         ),
         "{}",
         got[0].1
@@ -578,7 +582,7 @@ fn a_column_path_that_does_not_hold_is_refused_where_it_fails() {
 
 /// A written hop that reaches many rows is refused at that hop, showing
 /// what runs instead: a count in the entity filter, the last value in the
-/// target, and nothing in an aggregation's filter.
+/// target, and a count over the aggregation's window in its filter.
 ///
 /// Assumptions:
 /// - Each path leaves the table read on by its key, and orders have a
@@ -604,7 +608,9 @@ fn a_written_hop_to_many_rows_is_refused_with_what_runs() {
             "PREDICT SUM(orders.amount WHERE orders.order_id -> order_lines.order_id -> \
              order_lines.qty > 5, 0, 30, days) FOR EACH customers.customer_id",
             "WHERE",
-            "reaches many rows of table order_lines for one row of table orders.",
+            "Write the condition as a count over those rows instead, for example \
+             'COUNT(order_lines.order_id -> order_lines.* WHERE order_lines.qty > 5, 0, 30, \
+             days) > 0'.",
         ),
     ];
     for (text, from, ending) in cases {

@@ -157,33 +157,32 @@ fn min_and_max_of_unordered_columns_are_refused_in_assuming() {
 
 /// `MIN` or `MAX` of a text category, a text ID or a boolean nested in an
 /// aggregation's filter is refused, in the target and in the entity
-/// filter, by a model that takes nested aggregations and in training.
+/// filter, for a pretrained model and in training.
 ///
 /// Assumptions:
 /// - Lines link to orders, orders to customers.
-/// - The model permits nested aggregations and nothing else beyond the
-///   default; training has every permit, as the core gives it.
+/// - In the target, the inner window covers the outer one.
+/// - Training has every permit, as the core gives it.
 #[test]
 fn min_and_max_of_unordered_columns_are_refused_in_a_nested_filter() {
-    let nested = Permits {
-        nested_aggregation: true,
-        ..Permits::default()
-    };
     for aggr in ["MIN", "MAX"] {
         for (column, value) in UNORDERED_LINES {
-            let inner = format!("{aggr}({column}, -INF, 0, days) = {value}");
+            let inner = |window: &str| format!("{aggr}({column}, {window}) = {value}");
             for text in [
                 format!(
-                    "PREDICT COUNT(orders.* WHERE {inner}, 0, 30, days) FOR EACH customers.cid"
+                    "PREDICT COUNT(orders.* WHERE {}, 0, 30, days) FOR EACH customers.cid",
+                    inner("-INF, 30, days")
                 ),
                 format!(
                     "PREDICT COUNT(orders.*, 0, 30, days) FOR EACH customers.cid \
-                     WHERE COUNT(orders.* WHERE {inner}, -INF, 0, days) > 0"
+                     WHERE COUNT(orders.* WHERE {}, -INF, 0, days) > 0",
+                    inner("-INF, 0, days")
                 ),
             ] {
-                let refused = Err(vec!["PQL_MODEL_UNSUPPORTED_AGGREGATION_COLUMN"]);
-                assert_eq!(outcome(&text, Mode::Inference, nested), refused, "{text}");
-                assert_eq!(training(&text), refused, "training: {text}");
+                assert_in_either_mode(
+                    &text,
+                    &Err(vec!["PQL_MODEL_UNSUPPORTED_AGGREGATION_COLUMN"]),
+                );
             }
         }
     }

@@ -706,6 +706,7 @@ fn a_linked_row_on_the_route_dates_each_row_by_its_link() {
 /// Assumptions:
 /// - `sales` has two dates; `order_lines` has none, and each belongs to one
 ///   order.
+/// - The nested window covers the window it is in.
 #[test]
 fn on_names_the_date_in_every_clause() {
     let shipped = column("sales.shipped_at");
@@ -718,7 +719,7 @@ fn on_names_the_date_in_every_clause() {
         [(Some(shipped.clone()), vec![shipped.clone()], Dated::Own)]
     );
     let nested = accepted(
-        "PREDICT COUNT(orders.* WHERE COUNT(order_lines.*, -INF, 0, days ON orders.ordered_at) \
+        "PREDICT COUNT(orders.* WHERE COUNT(order_lines.*, -INF, 30, days ON orders.ordered_at) \
          > 0, 0, 30, days) FOR EACH customers.customer_id",
     );
     assert_eq!(

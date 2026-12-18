@@ -22,12 +22,22 @@ pub type DorRef = Rc<RefCell<DateOffsetRange>>;
 const INT32_MIN: i64 = i32::MIN as i64;
 const INT32_MAX: i64 = i32::MAX as i64;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DateOffsetRange {
     /// `None` for an open start, `-INF`.
     pub start: Option<i64>,
     pub end: i64,
     pub unit: TimeUnit,
+}
+
+/// As a query writes the window: `0, 30, days`, or `-INF, 0, days`.
+impl std::fmt::Display for DateOffsetRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.start {
+            Some(start) => write!(f, "{start}, {}, {}", self.end, self.unit.value()),
+            None => write!(f, "-INF, {}, {}", self.end, self.unit.value()),
+        }
+    }
 }
 
 /// `validate_int(value, int32 bounds)` as the `ValueError` it raises.
@@ -79,11 +89,37 @@ impl DateOffsetRange {
         DateOffset::of(self.unit, self.end)
     }
 
+    /// Whether this window starts at or before `other` starts, an open start
+    /// the earliest; both in one unit.
+    pub fn starts_by(&self, other: &DateOffsetRange) -> bool {
+        match (self.start, other.start) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(start), Some(other)) => start <= other,
+        }
+    }
+
+    /// Whether this window covers `other`, both in one unit: it starts at or
+    /// before `other` starts and ends at or after `other` ends.
+    pub fn covers(&self, other: &DateOffsetRange) -> bool {
+        self.starts_by(other) && self.end >= other.end
+    }
+
+    /// This window, widened as little as covering `other` takes; both in one
+    /// unit.
+    pub fn covering(&self, other: &DateOffsetRange) -> DateOffsetRange {
+        DateOffsetRange {
+            start: self.start.zip(other.start).map(|(a, b)| a.min(b)),
+            end: self.end.max(other.end),
+            unit: self.unit,
+        }
+    }
+
     /// `merge_ranges`: the earlier start and the later end, in one unit.
     /// Both ranges are first moved to the same unit, in place.
     pub fn merge_ranges(a: &DorRef, b: &DorRef) -> Result<DorRef, String> {
         Self::move_to_same_unit(a, b);
-        let (a, b) = (a.borrow().clone(), b.borrow().clone());
+        let (a, b) = (*a.borrow(), *b.borrow());
         let start = match (a.start, b.start) {
             (Some(x), Some(y)) => Some(x.min(y)),
             _ => None,
