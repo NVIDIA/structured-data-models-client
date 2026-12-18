@@ -239,6 +239,7 @@ impl SqlDialect for Sqlite {
             derived_relations: true,
             grouped_relations: true,
             group_memberships: true,
+            grouped_parts: true,
             derived_times: false,
             join_paths: true,
             neighbor_lookback: false,

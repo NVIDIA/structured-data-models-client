@@ -245,6 +245,8 @@ fn a_source_grouping_the_values_gives_each_city_s_count_and_first_join() {
         assert_eq!(side["columns"], json!(["city", "joined"]), "{group}");
         assert_eq!(side["members"], json!(true), "{group}");
         assert!(group.get("cutoff").is_none(), "{group}");
+        // One column's grouping names no parts: its wire as before.
+        assert!(group.get("parts").is_none(), "{group}");
     }
     assert!(
         texts

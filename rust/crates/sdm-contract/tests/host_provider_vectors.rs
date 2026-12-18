@@ -179,3 +179,57 @@ fn a_grouped_relation_reads_back_each_field_a_provider_is_given() {
         mask.filter
     );
 }
+
+/// A grouping of several columns names one entry for each part, in the
+/// key's order, and a source declares that it reads one; a grouping of
+/// one column names none, its wire as before.
+///
+/// Assumptions:
+/// - The round trip `grouped-combinations` groups `events.(category, tier)`,
+///   the category text and the tier a float; `optimized-relations` groups
+///   one column; `optimized-non-sql` declares every optimized read.
+#[test]
+fn a_grouping_of_several_columns_names_each_part_and_one_column_none() {
+    use sdm_contract::data::GroupedPart;
+    let vectors = vectors();
+    let trips = &vectors["round_trips"];
+    let group = |name: &str| {
+        let case = cases(trips, "requests")
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap_or_else(|| panic!("no round trip {name}"));
+        let read: DataRequest = serde_json::from_value(case["wire"].clone()).unwrap();
+        let DataRequest::Scan { table, .. } = read else {
+            panic!("not a scan: {read:?}")
+        };
+        (
+            *table.group.expect("a grouped relation"),
+            case["wire"].clone(),
+        )
+    };
+    let (several, _) = group("grouped-combinations");
+    assert_eq!(several.columns, ["category", "tier", "count", "first"]);
+    assert_eq!(several.sides[0].columns, ["category", "tier", "day"]);
+    assert_eq!(
+        several.parts,
+        [
+            GroupedPart {
+                binary_order: true,
+                floats: false,
+            },
+            GroupedPart {
+                binary_order: false,
+                floats: true,
+            },
+        ]
+    );
+    let (one, wire) = group("optimized-relations");
+    assert!(one.parts.is_empty());
+    assert!(wire["table"]["group"].get("parts").is_none(), "{wire}");
+    let declared = cases(trips, "capabilities")
+        .iter()
+        .find(|c| c["name"] == "optimized-non-sql")
+        .expect("the optimized-non-sql capabilities");
+    let read: ProviderCapabilities = serde_json::from_value(declared["wire"].clone()).unwrap();
+    assert!(read.grouped_parts);
+}

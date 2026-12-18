@@ -410,6 +410,30 @@ pub struct Grouped {
     /// The values are floats, `-0.0` read as `0.0`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub floats: bool,
+    /// A grouping by several columns' combinations: one entry for each
+    /// column, in the key's order. The key is then the first as many of
+    /// `columns`, and each side's values the first as many of its
+    /// `columns`, before the count and time columns; each part is ordered
+    /// and read as its entry says, and `binary_order` and `floats` are left
+    /// out. Left out for one column. Asked only of a provider declaring
+    /// [`ProviderCapabilities::grouped_parts`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<GroupedPart>,
+}
+
+/// How one part of a grouping by several columns is ordered and read
+/// ([`Grouped::parts`]), as `binary_order` and `floats` say of one column.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct GroupedPart {
+    /// The part is text, ordered by its bytes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub binary_order: bool,
+    /// The part is a float, `-0.0` read as `0.0`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub floats: bool,
 }
 
 /// One relation whose column's values a [`Grouped`] relation holds: its
@@ -1846,6 +1870,11 @@ pub struct ProviderCapabilities {
     /// the core builds such tables from its own bounded reads.
     #[serde(default, skip_serializing_if = "is_false")]
     pub group_memberships: bool,
+    /// The provider reads grouped relations of several columns
+    /// ([`Grouped::parts`]) exactly. Left out, `false`: the core builds
+    /// such tables itself and never asks the provider for one.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub grouped_parts: bool,
     /// The provider answers the core's own join path totals
     /// ([`DataRequest::PathTotals`]), applying every join and seed window
     /// exactly. Aggregate answers cannot be corrected locally. Left out,

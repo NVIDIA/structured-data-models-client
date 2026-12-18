@@ -188,6 +188,7 @@ impl SqlDialect for Plain {
             derived_relations: false,
             grouped_relations: false,
             group_memberships: false,
+            grouped_parts: false,
             derived_times: false,
             join_paths: false,
             neighbor_lookback: false,
@@ -621,8 +622,99 @@ fn grouped_city(parts: &[&str], cutoff: Option<i64>) -> Relation {
             stored: None,
             binary_order: true,
             floats: false,
+            parts: vec![],
         })),
         ..relation(&["__kumo_values_city"])
+    }
+}
+
+/// A table of the combinations of `customers.(city, tier)` over
+/// `customers`: the city text, the tier a whole number.
+fn grouped_city_and_tier(parts: &[&str]) -> Relation {
+    use sdm_contract::data::{Grouped, GroupedPart, GroupedSide};
+    Relation {
+        group: Some(Box::new(Grouped {
+            columns: names(&["city", "tier", "__kumo_rows", "__kumo_first"]),
+            sides: vec![GroupedSide {
+                table: relation(parts),
+                columns: names(&["city", "tier", "joined"]),
+                members: true,
+            }],
+            cutoff: None,
+            stored: None,
+            binary_order: false,
+            floats: false,
+            parts: vec![
+                GroupedPart {
+                    binary_order: true,
+                    floats: false,
+                },
+                GroupedPart {
+                    binary_order: false,
+                    floats: false,
+                },
+            ],
+        })),
+        ..relation(&["__kumo_values_city_tier"])
+    }
+}
+
+/// Every dialect builds a table of two columns' combinations in one
+/// statement, grouped by both, each combination with no part missing, its
+/// count and earliest time; and draws it ordered part by part, the text
+/// part by its bytes.
+///
+/// Assumptions:
+/// - Postgres alone spells a binary order (`COLLATE "C"`), on the city
+///   only; the tier, a number, is ordered as it is.
+#[test]
+fn every_dialect_builds_and_draws_a_table_of_combinations_in_one_statement() {
+    for name in ["duckdb", "sqlite", "postgres", "snowflake", "databricks"] {
+        let d = dialect(name);
+        let parts: &[&str] = match name {
+            "postgres" => &["public", "customers"],
+            "snowflake" | "databricks" => &["db", "public", "customers"],
+            _ => &["customers"],
+        };
+        assert!(d.capabilities().grouped_parts, "{name}");
+        let id = |name: &str| d.identifier(name);
+        let (k0, k1) = (id("__kumo_k0"), id("__kumo_k1"));
+        let scan = DataRequest::Scan {
+            table: grouped_city_and_tier(parts),
+            columns: names(&["city", "tier", "__kumo_rows", "__kumo_first"]),
+            filters: vec![],
+            limit: None,
+        };
+        let text = &sql::plan(d, &scan, &[], 0).unwrap().statements[0].text;
+        for part in [
+            format!("{} AS {k0}, {} AS {k1}", id("city"), id("tier")),
+            format!(
+                "WHERE {} IS NOT NULL AND {} IS NOT NULL",
+                id("city"),
+                id("tier")
+            ),
+            format!("GROUP BY {k0}, {k1})"),
+            format!("{k0} AS {}, {k1} AS {}", id("city"), id("tier")),
+            "SUM(CASE WHEN".to_owned(),
+            "MIN(".to_owned(),
+        ] {
+            assert!(text.contains(&part), "{name} lacks {part}: {text}");
+        }
+        let sample = DataRequest::SampleEntities {
+            table: grouped_city_and_tier(parts),
+            key: names(&["city", "tier"]),
+            n: 4,
+            seed: Scalar::Int64(11),
+            columns: names(&["city", "tier"]),
+            filters: vec![],
+            key_dtype: None,
+            rows: None,
+        };
+        let text = &sql::plan(d, &sample, &[], 0).unwrap().statements[0].text;
+        let city = d.binary_order(&id("city"), true);
+        let order = format!("ROW_NUMBER() OVER (ORDER BY {city}, {})", id("tier"));
+        assert!(text.contains(&order), "{name} lacks {order}: {text}");
+        assert_eq!(text.contains("COLLATE \"C\""), name == "postgres", "{name}");
     }
 }
 

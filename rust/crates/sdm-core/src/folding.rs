@@ -148,10 +148,32 @@ impl Folds {
         self.of(relation).is_some_and(|f| !f.is_empty())
     }
 
+    /// These folds and the hidden column `column` of the relation `source`
+    /// names, folded from `parts`, each held as the exact text of numbers
+    /// where `exact` says, of the types `types`: a table of several
+    /// columns' combinations a provider builds, read as any other table of
+    /// a key of several columns.
+    pub(crate) fn with_column(
+        mut self,
+        source: &[String],
+        column: &str,
+        parts: &[String],
+        exact: &[bool],
+        types: &[DataType],
+    ) -> Folds {
+        self.by_source.entry(source.to_vec()).or_default().insert(
+            column.to_owned(),
+            Folded {
+                parts: parts.to_vec(),
+                exact: exact.to_vec(),
+                types: types.to_vec(),
+                times: None,
+            },
+        );
+        self
+    }
+
     fn of(&self, relation: &Relation) -> Option<&BTreeMap<String, Folded>> {
-        if relation.group.is_some() {
-            return None;
-        }
         self.by_source.get(&relation.source)
     }
 }

@@ -4688,20 +4688,11 @@ pub(crate) async fn one(
     // columns, by the column they fold into: read as a key of several
     // columns is, by the engine and from a source.
     let value_folds = values::folds(&value_tables);
-    if !value_folds.is_empty() {
-        let timed = values::timed_parts(&value_tables, &graph, &folds);
+    let timed = values::timed_parts(&value_tables, &graph, &folds);
+    let combined = !value_folds.is_empty();
+    if combined {
         folds.extend(value_folds.iter().cloned());
         query_schema.folds.extend(value_folds);
-        if frames.is_none() {
-            let reader = crate::describe::text_reader(&facts)?;
-            let utc = asker.capabilities()?.text_times == Some(TextTimes::ClientRules);
-            asker.fold(crate::folding::Folds::new(&folds, &description).times_of(
-                &description,
-                &timed,
-                reader,
-                utc,
-            ));
-        }
     }
     let validation = validation.for_engine(&query_schema);
     // Literal warnings belong to validate_query: a public call validates its query
@@ -4715,7 +4706,32 @@ pub(crate) async fn one(
     // A provider reading the core's grouped relations builds each table
     // itself; any other source's rows are read and grouped here.
     let pushdown = frames.is_none() && asker.capabilities()?.grouped_relations;
-    let grouped = values::add(&mut graph, &value_tables, pushdown, frames.as_ref())?;
+    let parts = pushdown && asker.capabilities()?.grouped_parts;
+    let grouped = values::add(&mut graph, &value_tables, pushdown, parts, frames.as_ref())?;
+    // Each key of several columns' combinations read from a source: the
+    // table holding the columns', its parts the source stores as text read
+    // as times, and the table of combinations' own where the source builds
+    // it.
+    if combined && frames.is_none() {
+        let reader = crate::describe::text_reader(&facts)?;
+        let utc = asker.capabilities()?.text_times == Some(TextTimes::ClientRules);
+        let mut read = crate::folding::Folds::new(&folds, &description).times_of(
+            &description,
+            &timed,
+            reader,
+            utc,
+        );
+        for pushed in values::pushed_folds(&value_tables, &grouped, &graph) {
+            read = read.with_column(
+                &pushed.source,
+                &pushed.column,
+                &pushed.parts,
+                &pushed.exact,
+                &pushed.types,
+            );
+        }
+        asker.fold(read);
+    }
     // The tables of values the run added, by name: the graph's tables the
     // caller never named.
     let value_names: BTreeSet<String> = value_tables.iter().map(|t| t.name.clone()).collect();

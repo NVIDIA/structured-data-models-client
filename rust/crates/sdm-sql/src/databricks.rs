@@ -166,6 +166,7 @@ impl SqlDialect for Databricks {
             derived_relations: true,
             grouped_relations: true,
             group_memberships: true,
+            grouped_parts: true,
             derived_times: true,
             join_paths: true,
             sample_rows: true,

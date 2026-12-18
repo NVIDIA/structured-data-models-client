@@ -19,7 +19,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Float64Type};
 use arrow_schema::{DataType, Field, Schema};
 use sdm_contract::{RefusalReason, Sentence, names};
-use sdm_testkit::{bases, host};
+use sdm_testkit::{bases, host, layer};
 use serde_json::{Value, json};
 
 #[path = "support/groups.rs"]
@@ -306,4 +306,131 @@ fn the_labels_at_an_anchor_give_each_combination_as_a_tuple() {
             ("Paris retail".to_owned(), 4.0),
         ]
     );
+}
+
+/// The grouped tables a run's requests name, as `(request, group)`.
+fn grouped_reads(observed: &host::Observed) -> Vec<(String, Value)> {
+    observed
+        .fetches
+        .iter()
+        .filter_map(|f| {
+            let group = f["request"]["table"].get("group")?;
+            Some((
+                f["request"]["request"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                group.clone(),
+            ))
+        })
+        .collect()
+}
+
+/// A source reading groupings of several columns builds the table of
+/// combinations itself, each part ordered by its own bytes, its count and
+/// earliest member time in the same statement: DuckDB, and SQLite where
+/// customers have no time; where SQLite stores the customers' time, or a
+/// part, as text the run reads as times, the run builds it.
+///
+/// Assumptions:
+/// - Both cities and segments are text; customers are dated by `joined`
+///   where `dated`.
+#[test]
+fn a_source_builds_the_combinations_itself_where_it_can() {
+    let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
+    let segments = Asked::cities_and_segments("Paris", "retail");
+    let duckdb = host::run(&segments.case(true), &bases).unwrap();
+    let pushed = grouped_reads(&duckdb);
+    assert!(
+        pushed.iter().any(|(request, _)| request == "scan"),
+        "{pushed:?}"
+    );
+    for (_, group) in &pushed {
+        assert_eq!(
+            group["columns"],
+            json!(["city", "segment", "__kumo_rows", "__kumo_first"]),
+            "{group}"
+        );
+        assert_eq!(
+            group["parts"],
+            json!([{"binary_order": true}, {"binary_order": true}]),
+            "{group}"
+        );
+        assert_eq!(
+            group["sides"][0]["columns"],
+            json!(["city", "segment", "joined"]),
+            "{group}"
+        );
+        assert!(group.get("binary_order").is_none(), "{group}");
+    }
+    let undated = host::run_sqlite(&segments.case(false), &bases, &repository()).unwrap();
+    let pushed = grouped_reads(&undated);
+    assert!(!pushed.is_empty(), "{:?}", undated.fetches);
+    for (_, group) in &pushed {
+        assert_eq!(
+            group["columns"],
+            json!(["city", "segment", "__kumo_rows"]),
+            "{group}"
+        );
+    }
+    let dated = host::run_sqlite(&segments.case(true), &bases, &repository()).unwrap();
+    assert!(grouped_reads(&dated).is_empty(), "{:?}", dated.fetches);
+    let cohorts = Asked::cities_and_cohorts("Paris", "2023-08-01");
+    let text_time = host::run_sqlite(&cohorts.case(false), &bases, &repository()).unwrap();
+    assert!(
+        grouped_reads(&text_time).is_empty(),
+        "{:?}",
+        text_time.fetches
+    );
+}
+
+/// A customer with no segment holds no combination on either route: its
+/// transactions count for no group, and it is said as a row holding no
+/// value; the labels are those of every other customer, the same whether
+/// the source builds the table (DuckDB, SQLite) or the run does (the
+/// non-SQL provider).
+///
+/// Assumptions:
+/// - Customer 6, of Paris, has no segment and one transaction, 512.0 on
+///   day -20, inside the window after 2024-01-31.
+/// - Customers have no time column; the labels are [`undated_labels`],
+///   which customer 6's transaction would change for Paris.
+#[test]
+fn a_customer_missing_a_part_holds_no_combination_on_either_route() {
+    let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
+    let mut given = Asked::cities_and_segments("Paris", "retail").case(false);
+    given.input.setup.as_mut().unwrap().extend([
+        "INSERT INTO customers VALUES (6, 'Paris', TIMESTAMP '2024-03-01' + INTERVAL (-200) DAY, \
+         TIMESTAMP '2023-08-01', NULL, DATE '2023-08-01')"
+            .to_owned(),
+        "INSERT INTO transactions VALUES (10, 6, 512.0, TIMESTAMP '2024-03-01' + INTERVAL (-20) DAY)"
+            .to_owned(),
+    ]);
+    for (source, observed) in [
+        ("duckdb", host::run(&given, &bases).unwrap()),
+        (
+            "sqlite",
+            host::run_sqlite(&given, &bases, &repository()).unwrap(),
+        ),
+        (
+            "memory",
+            host::run_memory(&given, &bases, &layer::root()).unwrap(),
+        ),
+    ] {
+        let materialized = observed
+            .materialized
+            .as_ref()
+            .unwrap_or_else(|| panic!("{source}: not materialized: {:?}", observed.answer));
+        assert_eq!(
+            combination_labels(&materialized["payload"]),
+            undated_labels(),
+            "{source}"
+        );
+        let left_out = observed.warnings.iter().any(|w| {
+            w["code"] == "VALUE_ENTITY"
+                && w["fields"]["column"]["v"] == "customers.(city, segment)"
+                && w["fields"]["rows"]["v"] == "1"
+        });
+        assert!(left_out, "{source}: {:?}", observed.warnings);
+    }
 }

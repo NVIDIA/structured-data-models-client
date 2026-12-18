@@ -1332,6 +1332,56 @@
         }
       },
       {
+        "name": "grouped-combinations",
+        "wire": {
+          "request": "scan",
+          "table": {
+            "source": [
+              "combinations"
+            ],
+            "group": {
+              "columns": [
+                "category",
+                "tier",
+                "count",
+                "first"
+              ],
+              "sides": [
+                {
+                  "table": {
+                    "source": [
+                      "events"
+                    ]
+                  },
+                  "columns": [
+                    "category",
+                    "tier",
+                    "day"
+                  ],
+                  "members": true
+                }
+              ],
+              "parts": [
+                {
+                  "binary_order": true
+                },
+                {
+                  "floats": true
+                }
+              ]
+            }
+          },
+          "columns": [
+            "category",
+            "tier",
+            "count",
+            "first"
+          ],
+          "filters": [],
+          "limit": null
+        }
+      },
+      {
         "name": "path-totals",
         "wire": {
           "request": "path_totals",
@@ -1480,6 +1530,7 @@
           "null_order": "last",
           "index_advice": null,
           "grouped_relations": true,
+          "grouped_parts": true,
           "derived_times": true,
           "join_paths": true
         }

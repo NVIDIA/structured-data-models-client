@@ -218,6 +218,7 @@ impl Memory {
             derived_relations: false,
             grouped_relations: false,
             group_memberships: false,
+            grouped_parts: false,
             derived_times: false,
             join_paths: false,
             neighbor_lookback: false,

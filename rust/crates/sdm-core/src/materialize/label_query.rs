@@ -225,22 +225,11 @@ pub(crate) async fn extract(
     // A table of several columns' combinations is read by the column they
     // fold into, as a key of several columns is.
     let value_folds = values::folds(&value_tables);
-    if !value_folds.is_empty() {
-        let timed = values::timed_parts(&value_tables, &graph, &folds);
+    let timed = values::timed_parts(&value_tables, &graph, &folds);
+    let combined = !value_folds.is_empty();
+    if combined {
         folds.extend(value_folds.iter().cloned());
         schema.folds.extend(value_folds);
-        if frames.is_none() {
-            let reader = crate::describe::text_reader(&inputs.facts)?;
-            let utc = asker.capabilities()?.text_times == Some(TextTimes::ClientRules);
-            asker.fold(
-                crate::folding::Folds::new(&folds, &inputs.description).times_of(
-                    &inputs.description,
-                    &timed,
-                    reader,
-                    utc,
-                ),
-            );
-        }
     }
     let validation = validation.for_engine(&schema);
     for warning in &validation.warnings {
@@ -267,7 +256,30 @@ pub(crate) async fn extract(
         .clone()
         .ok_or_else(|| internal("an accepted query has no plan"))?;
     let pushdown = frames.is_none() && asker.capabilities()?.grouped_relations;
-    let grouped = values::add(&mut graph, &value_tables, pushdown, frames.as_ref())?;
+    let parts = pushdown && asker.capabilities()?.grouped_parts;
+    let grouped = values::add(&mut graph, &value_tables, pushdown, parts, frames.as_ref())?;
+    // Each key of several columns' combinations read from a source, as
+    // `one` registers them.
+    if combined && frames.is_none() {
+        let reader = crate::describe::text_reader(&inputs.facts)?;
+        let utc = asker.capabilities()?.text_times == Some(TextTimes::ClientRules);
+        let mut read = crate::folding::Folds::new(&folds, &inputs.description).times_of(
+            &inputs.description,
+            &timed,
+            reader,
+            utc,
+        );
+        for pushed in values::pushed_folds(&value_tables, &grouped, &graph) {
+            read = read.with_column(
+                &pushed.source,
+                &pushed.column,
+                &pushed.parts,
+                &pushed.exact,
+                &pushed.types,
+            );
+        }
+        asker.fold(read);
+    }
     let asked = asked(&target_query, &plan)?;
     for warning in super::routes::read_as_now(&asked, &plan) {
         asker.warn(warning);
