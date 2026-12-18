@@ -198,6 +198,26 @@ class GroupShopTest {
   }
 
   /**
+   * An ID of the group with no city is refused saying what an ID of a group holds, its columns named
+   * as the query writes them, in memory and on DuckDB alike.
+   *
+   * <p>Assumptions: the core's {@code group_combinations.rs}: the ID (no city, retail) names no city;
+   * the refusal's reason is the sentence said.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"frames", "duckdb"})
+  void anIdMissingAPartIsRefusedSayingWhatAnIdOfTheGroupHolds(String route) throws Exception {
+    try (Connection connection = shop()) {
+      Schema schema = described(route, connection);
+      var refused = assertThrows(StructuredDataException.class, () -> PredictiveQuery.parse(COMBINATIONS)
+          .materialize(schema, relational(List.of(java.util.Arrays.asList(null, "retail"))).build()));
+      assertEquals("INVALID_REQUEST", refused.code(), refused.getMessage());
+      assertEquals("Each ID of customers.(city, segment) must hold one value for each of its columns, in the order "
+          + "the query writes them, each of that column's type.", refused.details().get("reason"), refused.getMessage());
+    }
+  }
+
+  /**
    * {@code maxGroups} counts combinations: four asked, past a limit of three, is refused before
    * any model call as too many combinations.
    *

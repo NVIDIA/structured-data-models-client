@@ -284,4 +284,117 @@ class GroupsAcrossTablesTest {
           () -> steps.size() + " steps, none naming a membership");
     }
   }
+
+  /** Each request the core sent a source while {@code action} ran, as the core wrote it. */
+  @SuppressWarnings("unchecked")
+  static List<Map<String, Object>> fetched(java.util.concurrent.Callable<?> action) throws Exception {
+    List<Map<String, Object>> sent = java.util.Collections.synchronizedList(new ArrayList<>());
+    com.nvidia.sdm.internal.Trace.install(new com.nvidia.sdm.internal.Trace() {
+      @Override public void stepped(Map<String, Object> step) {
+        if (!"fetch".equals(step.get("step"))) return;
+        for (Object each : (List<Object>) step.get("requests")) sent.add((Map<String, Object>) ((Map<String, Object>) each).get("request"));
+      }
+    });
+    try {
+      action.call();
+    } finally {
+      com.nvidia.sdm.internal.Trace.install(null);
+    }
+    return List.copyOf(sent);
+  }
+
+  /** The relation {@code request} names; empty for a request of none. */
+  @SuppressWarnings("unchecked")
+  static Map<String, Object> relationOf(Map<String, Object> request) {
+    return request.get("table") instanceof Map<?, ?> table ? (Map<String, Object>) table : Map.of();
+  }
+
+  /** Whether {@code request} groups a membership relation: a side of its grouping is one. */
+  static boolean groupsMembers(Map<String, Object> request) {
+    return relationOf(request).get("group") instanceof Map<?, ?> group && group.get("sides") instanceof List<?> sides
+        && sides.stream().anyMatch(side -> side instanceof Map<?, ?> each && each.get("table") instanceof Map<?, ?> table
+            && table.containsKey("membership"));
+  }
+
+  /**
+   * On the full route, the built-in DuckDB source is sent a grouping of the membership rows and
+   * otherwise reads them only by seeds, in {@code neighbors} and {@code lookup}: never a scan of
+   * them all.
+   *
+   * <p>Assumptions: the kit behind the built-in source declares group memberships and every read of
+   * them; both groups asked at 2024-03-01.
+   */
+  @Test void theBuiltInDuckDbSourceIsNeverSentAScanOfAllTheMembershipRows() throws Exception {
+    try (Connection connection = shop(false)) {
+      Schema schema = described("duckdb", connection, false);
+      List<Map<String, Object>> sent = fetched(
+          () -> PredictiveQuery.parse(GENDER_AND_PROMOTION).materialize(schema, relational(BOTH).build()));
+      List<Map<String, Object>> members = sent.stream().filter(request -> relationOf(request).containsKey("membership"))
+          .toList();
+      assertTrue(sent.stream().anyMatch(GroupsAcrossTablesTest::groupsMembers), sent::toString);
+      assertFalse(members.isEmpty(), sent::toString);
+      assertTrue(members.stream().allMatch(request -> List.of("neighbors", "lookup").contains(request.get("request"))),
+          members::toString);
+    }
+  }
+
+  /**
+   * A sale with no bridge row is said with a count: one row of {@code sales.sale_id} matches no row
+   * of {@code sale_promotions.sale_id} and counts for no group, in memory and on DuckDB alike.
+   *
+   * <p>Assumptions: the core's {@code group_rows_reaching_nothing.rs}: the promotion is read through
+   * the bridge; sale 4 alone has no bridge row; no bridge row names a sale that does not exist, so
+   * the link's own report says nothing; both groups asked at 2024-03-01.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"frames", "duckdb"})
+  void aSaleWithNoBridgeRowIsSaidToCountForNoGroup(String route) throws Exception {
+    try (Connection connection = shop(true)) {
+      Schema schema = described(route, connection, true);
+      var said = AmbiguousLinksTest.warningsOf("UNLINKED_ROWS",
+          () -> PredictiveQuery.parse(THROUGH_THE_BRIDGE).materialize(schema, relational(BOTH).build()));
+      assertEquals(List.of("[UNLINKED_ROWS] sales.sale_id: 1 row matches no row of sale_promotions.sale_id. "
+          + "This row counts for no group."),
+          said.stream().map(line -> line.substring(line.indexOf("[UNLINKED_ROWS]"))).toList());
+    }
+  }
+
+  /** The shop above in SQLite, without the bridge, its days sold stored as ISO text, as SQLite stores a time. */
+  static Connection sqliteShop() throws Exception {
+    Connection connection = DriverManager.getConnection("jdbc:sqlite::memory:");
+    try (Statement sql = connection.createStatement()) {
+      sql.execute("CREATE TABLE customers (customer_id INTEGER, gender TEXT)");
+      sql.execute("INSERT INTO customers VALUES (1, 'F'), (2, 'M'), (3, 'F')");
+      sql.execute("CREATE TABLE promotions (promotion_id INTEGER, name TEXT)");
+      sql.execute("INSERT INTO promotions VALUES (1, 'spring'), (2, 'summer')");
+      sql.execute("CREATE TABLE sales (sale_id INTEGER, customer_id INTEGER, promotion_id INTEGER, amount REAL, "
+          + "sold_at TEXT)");
+      sql.execute("INSERT INTO sales VALUES (1, 1, 1, 10.0, '2023-11-22 00:00:00'), (2, 2, 2, 20.0, "
+          + "'2024-02-10 00:00:00'), (3, 3, 1, 40.0, '2024-02-20 00:00:00'), (4, 1, NULL, 80.0, "
+          + "'2024-02-25 00:00:00'), (5, 3, 1, 160.0, '2024-03-11 00:00:00')");
+    }
+    return connection;
+  }
+
+  /**
+   * On the built-in SQLite source, each group is labelled by the sales it reaches, as in memory and
+   * on DuckDB.
+   *
+   * <p>Assumptions: the hand counts of {@link #eachGroupIsLabelledByTheSalesItReaches}; the days
+   * sold are stored as ISO text.
+   */
+  @Test void aGroupAcrossTablesOnSqliteGivesTheLabelsInMemory() throws Exception {
+    try (Connection connection = sqliteShop()) {
+      Schema schema = Schema.fromSource(SqliteSource.of(connection), FromSourceOptions.builder()
+          .primaryKey("customers", "customer_id").primaryKey("promotions", "promotion_id")
+          .primaryKey("sales", "sale_id").noTimeColumn("customers").noTimeColumn("promotions")
+          .timeColumn("sales", "sold_at").relationships(LINKS).build());
+      assertEquals(Map.of(
+          "2023-12-02", Map.of("[F, 1]", 0.0),
+          "2024-01-01", Map.of("[F, 1]", 0.0),
+          "2024-01-31", Map.of("[F, 1]", 40.0),
+          "2024-03-01", Map.of("[F, 1]", 160.0, "[M, 2]", 0.0)),
+          labels(schema, GENDER_AND_PROMOTION, "2023-12-02", "2024-01-01", "2024-01-31", "2024-03-01"));
+    }
+  }
 }
