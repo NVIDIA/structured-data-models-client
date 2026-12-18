@@ -9,6 +9,9 @@ operate on small pandas tables before schema creation. Save the prepared data
 and use the same keys on every read. For large tables, perform these joins in
 the source and preserve the same rules.
 
+For lifetime totals, prepared reports, prior model scores and changing status,
+see [Prepare historical features](prepared-features.md).
+
 ## Keep sale IDs stable
 
 Two purchases by the same customer need different sale IDs, even when all
