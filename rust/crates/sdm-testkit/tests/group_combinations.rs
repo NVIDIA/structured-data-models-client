@@ -11,7 +11,6 @@
 //! holds its key and each column as a feature of the column's own type;
 //! a combination no customer holds is refused as absent.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
@@ -29,70 +28,12 @@ use serde_json::{Value, json};
 )]
 mod groups;
 use groups::{
-    ANCHOR_NS, Asked, DAY_NS, at, context_labels, frames, graph_of, repository, shop, text,
+    ANCHOR_NS, Asked, DAY_NS, combination_labels, combinations, combinations_in, frames, graph_of,
+    labelled, repository, shop,
 };
 
 /// Every source a group is asked on.
 const SOURCES: [&str; 4] = ["frames", "duckdb", "sqlite", "memory"];
-
-/// The table of the combinations of `customers.(first, second)`.
-fn combinations(first: &str, second: &str) -> String {
-    names::value_table(
-        "customers",
-        &names::folded_key(&[first.to_owned(), second.to_owned()]),
-    )
-}
-
-/// The table of combinations of `customers.(first, second)` in the
-/// payload's `half`.
-fn combinations_in<'p>(payload: &'p Value, half: &str, first: &str, second: &str) -> &'p Value {
-    &payload[half]["related_tables"][combinations(first, second)]
-}
-
-/// Each key of the combinations of `customers.(city, segment)` in
-/// `payload`, read back as `city segment` from the columns sent beside it.
-fn shown_keys(payload: &Value) -> BTreeMap<String, String> {
-    let mut shown = BTreeMap::new();
-    for half in ["context", "predict"] {
-        let table = combinations_in(payload, half, "city", "segment");
-        let key = at(
-            table,
-            &names::folded_key(&["city".to_owned(), "segment".to_owned()]),
-        );
-        let city = at(table, &names::group_attribute("city"));
-        let segment = at(table, &names::group_attribute("segment"));
-        for row in table["rows"].as_array().unwrap() {
-            shown.insert(
-                text(&row[key]),
-                format!("{} {}", text(&row[city]), text(&row[segment])),
-            );
-        }
-    }
-    shown
-}
-
-/// The context examples of `payload` as `(city segment, anchor's day,
-/// label)`, sorted.
-fn combination_labels(payload: &Value) -> Vec<(String, String, f64)> {
-    let shown = shown_keys(payload);
-    let mut labels: Vec<(String, String, f64)> = context_labels(payload)
-        .into_iter()
-        .map(|(key, day, label)| {
-            let combination = shown
-                .get(&key)
-                .unwrap_or_else(|| panic!("no combination sent for {key:?}"));
-            (combination.clone(), day, label)
-        })
-        .collect();
-    labels.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
-    labels
-}
-
-fn labelled(rows: &[(&str, &str, f64)]) -> Vec<(String, String, f64)> {
-    rows.iter()
-        .map(|(group, day, label)| ((*group).to_owned(), (*day).to_owned(), *label))
-        .collect()
-}
 
 /// The context examples where customers have no time column, as `(city
 /// segment, anchor's day, label)`, worked out by hand from the shop's

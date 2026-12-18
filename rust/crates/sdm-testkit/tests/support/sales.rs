@@ -54,6 +54,21 @@ pub const SALE_PROMOTIONS: [(i64, i64, i64); 7] = [
     (7, 5, 1),
 ];
 
+/// The day each sale of [`SALES`] was paid, in their order, where the shop
+/// is dated ([`Asked::dated`]): two days after it was sold, but sale 2,
+/// sold on 2024-02-10, paid on 2024-03-06, after the anchor.
+pub const PAID: [i64; 5] = [-98, 5, -8, -3, 12];
+
+/// The day each promotion of [`PROMOTIONS`] started, its date, in their
+/// order, where the shop is dated: with the first sale, so before every
+/// anchor.
+pub const STARTS: [i64; 2] = [-100, -100];
+
+/// Returns, as `(return_id, sale_id, day)`, where the shop is dated: sale 3,
+/// sold on 2024-02-20, returned on 2024-03-26; sale 5, sold on 2024-03-11,
+/// returned on 2024-03-21.
+pub const RETURNS: [(i64, i64, i64); 2] = [(1, 3, 25), (2, 5, 20)];
+
 /// What every query here predicts: each group's sales in the 30 days
 /// after an anchor.
 pub const SPEND: &str = "PREDICT SUM(sales.amount, 0, 30, days)";
@@ -66,15 +81,23 @@ pub struct Asked {
     parts: Vec<(String, String)>,
     index: ArrayRef,
     bridge: bool,
+    /// Whether sales hold the day each was paid ([`PAID`]), a later date
+    /// `ON` may name, promotions the day each started ([`STARTS`]), and
+    /// sales have returns ([`RETURNS`]).
+    dated: bool,
+    /// The day each sale was paid where the shop is dated: [`PAID`] unless
+    /// moved ([`Asked::paid_on`]).
+    paid: [i64; 5],
 }
 
 /// What a materialize on one source gave: its payload, its warnings, each
 /// as `{"code", "fields"}`, and the requests it read the source with, none
-/// on frames; and what the source's driver ran, none on frames and the
-/// memory provider.
+/// on frames; what the source's driver ran, none on frames and the
+/// memory provider; and, for a forecast, the payload of each later step.
 pub struct Run {
     pub source: &'static str,
     pub payload: Value,
+    pub steps: Vec<Value>,
     pub warnings: Vec<Value>,
     pub fetches: Vec<Value>,
     driver: Option<Value>,
@@ -112,6 +135,12 @@ impl Run {
             })
             .filter_map(|bound| bound["rows"].as_u64())
             .collect()
+    }
+
+    /// Each step's payload, in step order: the one payload where the query
+    /// asks no forecast.
+    pub fn payloads(&self) -> Vec<&Value> {
+        std::iter::once(&self.payload).chain(&self.steps).collect()
     }
 
     /// Each request read, as `(kind, table's name parts joined by dots,
@@ -201,7 +230,24 @@ impl Asked {
             parts: vec![("customers".into(), "gender".into())],
             index: Arc::new(StringArray::from(genders.to_vec())),
             bridge: false,
+            dated: false,
+            paid: PAID,
         }
+    }
+
+    /// This query asked of the dated shop: sales paid ([`PAID`]),
+    /// promotions started ([`STARTS`]) and returns ([`RETURNS`]).
+    pub fn dated(self) -> Asked {
+        Asked {
+            dated: true,
+            ..self
+        }
+    }
+
+    /// This query asked of the dated shop, sale `sale` paid on `day`.
+    pub fn paid_on(mut self, sale: i64, day: i64) -> Asked {
+        self.paid[usize::try_from(sale - 1).unwrap()] = day;
+        self.dated()
     }
 
     /// `query`, grouped by the customer's gender and `promotions`'
@@ -228,6 +274,8 @@ impl Asked {
             ],
             index: Arc::new(index),
             bridge,
+            dated: false,
+            paid: PAID,
         }
     }
 
@@ -266,6 +314,15 @@ impl Asked {
         let mut given = case::load(&[path]).unwrap().remove(0).case;
         let day = |at: i64| format!("TIMESTAMP '2024-03-01' + INTERVAL ({at}) DAY");
         let rows = |rows: Vec<String>| rows.join(", ");
+        // The dated shop's further column, and each row's value of it.
+        let (started, paid) = match self.dated {
+            true => (", starts TIMESTAMP", ", paid_at TIMESTAMP"),
+            false => ("", ""),
+        };
+        let dated = |at: i64| match self.dated {
+            true => format!(", {}", day(at)),
+            false => String::new(),
+        };
         let mut setup = vec![
             "DROP TABLE orders".to_owned(),
             "DROP TABLE users".to_owned(),
@@ -279,27 +336,34 @@ impl Asked {
                         .collect()
                 )
             ),
-            "CREATE TABLE promotions (promotion_id BIGINT, name VARCHAR)".to_owned(),
+            format!("CREATE TABLE promotions (promotion_id BIGINT, name VARCHAR{started})"),
             format!(
                 "INSERT INTO promotions VALUES {}",
                 rows(
                     PROMOTIONS
                         .iter()
-                        .map(|(id, n)| format!("({id}, '{n}')"))
+                        .zip(STARTS)
+                        .map(|((id, n), starts)| format!("({id}, '{n}'{})", dated(starts)))
                         .collect()
                 )
             ),
-            "CREATE TABLE sales (sale_id BIGINT, customer_id BIGINT, promotion_id BIGINT, \
-             amount DOUBLE, sold_at TIMESTAMP)"
-                .to_owned(),
+            format!(
+                "CREATE TABLE sales (sale_id BIGINT, customer_id BIGINT, promotion_id BIGINT, \
+                 amount DOUBLE, sold_at TIMESTAMP{paid})"
+            ),
             format!(
                 "INSERT INTO sales VALUES {}",
                 rows(
                     SALES
                         .iter()
-                        .map(|(id, customer, promotion, amount, at)| {
+                        .zip(self.paid)
+                        .map(|((id, customer, promotion, amount, at), paid)| {
                             let promotion = promotion.map_or("NULL".to_owned(), |p| p.to_string());
-                            format!("({id}, {customer}, {promotion}, {amount:?}, {})", day(*at))
+                            format!(
+                                "({id}, {customer}, {promotion}, {amount:?}, {}{})",
+                                day(*at),
+                                dated(paid)
+                            )
                         })
                         .collect()
                 )
@@ -314,6 +378,23 @@ impl Asked {
             link(("sales", "customer_id"), ("customers", "customer_id")),
             link(("sales", "promotion_id"), ("promotions", "promotion_id")),
         ];
+        if self.dated {
+            setup.push(
+                "CREATE TABLE returns (return_id BIGINT, sale_id BIGINT, returned_at TIMESTAMP)"
+                    .to_owned(),
+            );
+            setup.push(format!(
+                "INSERT INTO returns VALUES {}",
+                rows(
+                    RETURNS
+                        .iter()
+                        .map(|(id, sale, at)| format!("({id}, {sale}, {})", day(*at)))
+                        .collect()
+                )
+            ));
+            keys.push(("returns", "return_id"));
+            links.push(link(("returns", "sale_id"), ("sales", "sale_id")));
+        }
         if self.bridge {
             setup.push(
                 "CREATE TABLE sale_promotions (link_id BIGINT, sale_id BIGINT, promotion_id BIGINT)"
@@ -346,7 +427,14 @@ impl Asked {
         core.describe_source.as_mut().unwrap().source = json!({
             "tables": [],
             "primary_keys": primary_keys,
-            "time_columns": {"sales": {"value": "sold_at"}},
+            "time_columns": match self.dated {
+                true => json!({
+                    "sales": {"value": ["sold_at", "paid_at"]},
+                    "promotions": {"value": "starts"},
+                    "returns": {"value": "returned_at"}
+                }),
+                false => json!({"sales": {"value": "sold_at"}}),
+            },
             "relationships": links
         });
         let materialize = core.materialize.as_mut().unwrap();
@@ -388,14 +476,15 @@ impl Asked {
                 let given = self.case(anchor_ns, None);
                 let observed = match source {
                     "frames" => {
-                        let (payload, warnings) = frames::payload_warned(
-                            graph(self.bridge),
+                        let (mut steps, warnings) = frames::steps_warned(
+                            graph(self.bridge, self.dated, &self.paid),
                             &self.call(anchor_ns),
                             &self.index(),
                         );
                         return Run {
                             source,
-                            payload,
+                            payload: steps.remove(0),
+                            steps,
                             warnings,
                             fetches: Vec::new(),
                             driver: None,
@@ -413,6 +502,7 @@ impl Asked {
                 Run {
                     source,
                     payload: materialized["payload"].clone(),
+                    steps: observed.forecast,
                     warnings: observed.warnings,
                     fetches: observed.fetches,
                     driver: observed.driver,
@@ -438,7 +528,7 @@ impl Asked {
                         let values = max_groups
                             .map(|most| json!({"max_groups": most.parse::<u64>().unwrap()}));
                         let refused = frames::refusal_given(
-                            graph(self.bridge),
+                            graph(self.bridge, self.dated, &self.paid),
                             &self.call(ANCHOR_NS),
                             &self.index(),
                             values.as_ref(),
@@ -493,26 +583,34 @@ pub fn labels(query: &str, bridge: bool, anchor_ns: i64) -> RecordBatch {
     let call = json!({"query": query, "size": 10, "max_iterations": 1,
         "anchor_time": {"t": "ts", "v": anchor_ns.to_string(), "unit": "ns", "zone": null},
         "anchor_entity": false, "seed": null, "unseeded": false});
-    frames::labels(graph(bridge), &call)
+    frames::labels(graph(bridge, false, &PAID), &call)
 }
 
-/// The shop as a frame graph, the bridge where asked.
-fn graph(bridge: bool) -> sdm_host::Attachment {
-    shop(bridge).graph(|schema| {
+/// The shop as a frame graph, the bridge where asked, dated where asked
+/// ([`Asked::dated`]), its sales paid on `paid`.
+fn graph(bridge: bool, dated: bool, paid: &[i64]) -> sdm_host::Attachment {
+    shop(bridge, dated, paid).graph(|schema| {
         for table in schema["tables"].as_array_mut().unwrap() {
             let (key, time) = match table["name"].as_str().unwrap() {
                 "customers" => ("customer_id", None),
-                "promotions" => ("promotion_id", None),
+                "promotions" => ("promotion_id", dated.then_some("starts")),
                 "sale_promotions" => ("link_id", None),
+                "returns" => ("return_id", Some("returned_at")),
                 _ => ("sale_id", Some("sold_at")),
             };
             table["primary_key"] = json!([key]);
             table["time_column"] = time.map_or(Value::Null, Value::from);
+            if dated && key == "sale_id" {
+                table["later_time_columns"] = json!(["paid_at"]);
+            }
         }
         let mut links = vec![
             link(("sales", "customer_id"), ("customers", "customer_id")),
             link(("sales", "promotion_id"), ("promotions", "promotion_id")),
         ];
+        if dated {
+            links.push(link(("returns", "sale_id"), ("sales", "sale_id")));
+        }
         if bridge {
             links.push(link(("sale_promotions", "sale_id"), ("sales", "sale_id")));
             links.push(link(
@@ -535,14 +633,33 @@ fn link(child: (&str, &str), parent: (&str, &str)) -> Value {
     ])
 }
 
-/// The shop's rows as frames, the bridge where asked.
-fn shop(bridge: bool) -> Frames {
+/// The shop's rows as frames, the bridge where asked, dated where asked,
+/// its sales paid on `paid`.
+fn shop(bridge: bool, dated: bool, paid: &[i64]) -> Frames {
     let ints = |values: Vec<i64>| Arc::new(Int64Array::from(values)) as ArrayRef;
     let texts = |values: Vec<&str>| Arc::new(StringArray::from(values)) as ArrayRef;
     let batch = |fields: Vec<Field>, columns: Vec<ArrayRef>| {
         RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
     };
     let int = |name: &str| Field::new(name, DataType::Int64, true);
+    let time = |name: &str| Field::new(name, DataType::Timestamp(TimeUnit::Nanosecond, None), true);
+    let days = |days: Vec<i64>| {
+        Arc::new(TimestampNanosecondArray::from(
+            days.into_iter()
+                .map(|d| ANCHOR_NS + d * DAY_NS)
+                .collect::<Vec<_>>(),
+        )) as ArrayRef
+    };
+    // A table's batch, with the dated shop's further date where it is
+    // dated.
+    let dated_batch =
+        |mut fields: Vec<Field>, mut columns: Vec<ArrayRef>, date: &str, at: &[i64]| {
+            if dated {
+                fields.push(time(date));
+                columns.push(days(at.to_vec()));
+            }
+            batch(fields, columns)
+        };
     let customers = batch(
         vec![
             int("customer_id"),
@@ -553,7 +670,7 @@ fn shop(bridge: bool) -> Frames {
             texts(CUSTOMERS.iter().map(|c| c.1).collect()),
         ],
     );
-    let promotions = batch(
+    let promotions = dated_batch(
         vec![
             int("promotion_id"),
             Field::new("name", DataType::Utf8, true),
@@ -562,18 +679,16 @@ fn shop(bridge: bool) -> Frames {
             ints(PROMOTIONS.iter().map(|p| p.0).collect()),
             texts(PROMOTIONS.iter().map(|p| p.1).collect()),
         ],
+        "starts",
+        &STARTS,
     );
-    let sales = batch(
+    let sales = dated_batch(
         vec![
             int("sale_id"),
             int("customer_id"),
             int("promotion_id"),
             Field::new("amount", DataType::Float64, true),
-            Field::new(
-                "sold_at",
-                DataType::Timestamp(TimeUnit::Nanosecond, None),
-                true,
-            ),
+            time("sold_at"),
         ],
         vec![
             ints(SALES.iter().map(|s| s.0).collect()),
@@ -584,19 +699,29 @@ fn shop(bridge: bool) -> Frames {
             Arc::new(Float64Array::from(
                 SALES.iter().map(|s| s.3).collect::<Vec<_>>(),
             )),
-            Arc::new(TimestampNanosecondArray::from(
-                SALES
-                    .iter()
-                    .map(|s| ANCHOR_NS + s.4 * DAY_NS)
-                    .collect::<Vec<_>>(),
-            )),
+            days(SALES.iter().map(|s| s.4).collect()),
         ],
+        "paid_at",
+        paid,
     );
     let mut tables = vec![
         ("customers", customers),
         ("promotions", promotions),
         ("sales", sales),
     ];
+    if dated {
+        tables.push((
+            "returns",
+            batch(
+                vec![int("return_id"), int("sale_id"), time("returned_at")],
+                vec![
+                    ints(RETURNS.iter().map(|r| r.0).collect()),
+                    ints(RETURNS.iter().map(|r| r.1).collect()),
+                    days(RETURNS.iter().map(|r| r.2).collect()),
+                ],
+            ),
+        ));
+    }
     if bridge {
         tables.push((
             "sale_promotions",
@@ -707,6 +832,53 @@ impl Read<'_> {
         sales
     }
 
+    /// Every row sent for the example of `group` at the day `anchor` in the
+    /// payload's `half`, as `(table, its cells by column as JSON)`, the
+    /// example's id left out, sorted: what the model sees of it.
+    pub fn input(&self, half: &str, group: &str, anchor: &str) -> Vec<(String, String)> {
+        let groups = self.shown_groups(half);
+        let example = cells(&self.payload[half]["instance_table"])
+            .into_iter()
+            .find(|row| {
+                let shown =
+                    &groups[&(text(&row["instance_id"]), text(&row["__kumo_entity_ref_0"]))];
+                shown == group && day(&row["__kumo_anchor_time"]) == anchor
+            })
+            .map(|row| row["instance_id"].clone())
+            .unwrap_or_else(|| panic!("no example of {group} at {anchor}"));
+        let tables = self.payload[half]["related_tables"].as_object().unwrap();
+        let mut rows: Vec<(String, String)> = tables
+            .iter()
+            .flat_map(|(table, related)| {
+                cells(related)
+                    .into_iter()
+                    .filter(|row| row["instance_id"] == example)
+                    .map(|mut row| {
+                        row.remove("instance_id");
+                        (table.clone(), serde_json::to_string(&row).unwrap())
+                    })
+            })
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    /// The sales sent in the payload's `half` of the dated shop, as
+    /// `(anchor day, amount, day paid)`, the day paid none where it is
+    /// blank, sorted.
+    pub fn paid(&self, half: &str) -> Vec<(String, String, Option<String>)> {
+        let mut sales: Vec<(String, String, Option<String>)> = self
+            .rows(half, "sales")
+            .into_iter()
+            .map(|(anchor, row)| {
+                let paid = (!row["paid_at"].is_null()).then(|| day(&row["paid_at"]));
+                (anchor, text(&row["amount"]), paid)
+            })
+            .collect();
+        sales.sort();
+        sales
+    }
+
     /// The membership rows sent in the payload's `half`, as `(anchor day,
     /// the example's group, the row's group, amount of the sale it links,
     /// day it is dated)`, sorted: each link read as the payload writes it,
@@ -746,6 +918,24 @@ impl Read<'_> {
                     sales[&(example, text(sale))].clone(),
                     day(&row[&self.date()]),
                 )
+            })
+            .collect();
+        members.sort();
+        members
+    }
+
+    /// The membership rows sent in the payload's `half`, as `(anchor day,
+    /// the row's group, day it is dated)`, sorted: of any summed table.
+    pub fn member_days(&self, half: &str) -> Vec<(String, String, String)> {
+        let groups = self.shown_groups(half);
+        let date = self.date();
+        let mut members: Vec<(String, String, String)> = self
+            .rows(half, &self.members)
+            .into_iter()
+            .map(|(anchor, row)| {
+                let example = text(&row["instance_id"]);
+                let group = groups[&(example, text(&row[names::MEMBER_GROUP]))].clone();
+                (anchor, group, day(&row[&date]))
             })
             .collect();
         members.sort();

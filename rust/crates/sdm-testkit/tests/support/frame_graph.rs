@@ -76,6 +76,17 @@ pub fn payload_warned(
     call: &Value,
     indices: &RecordBatch,
 ) -> (Value, Vec<Value>) {
+    let (mut payloads, warnings) = steps_warned(graph, call, indices);
+    (payloads.remove(0), warnings)
+}
+
+/// [`payload_warned`] of each step of a forecast, in step order: one
+/// payload where the query asks no forecast.
+pub fn steps_warned(
+    graph: Attachment,
+    call: &Value,
+    indices: &RecordBatch,
+) -> (Vec<Value>, Vec<Value>) {
     let (handle, result) = run(
         json!({"op": "materialize_frames", "graph": 1, "input": 2, "indices": 3}),
         BTreeMap::from([
@@ -97,8 +108,17 @@ pub fn payload_warned(
                 .map(|w| json!({"code": w.code, "fields": w.fields})),
         );
     }
-    let payload = host::numbers_as_text(taken(&handle, materialized.state.payload));
-    (payload, warnings)
+    let state = materialized.state;
+    let later = state
+        .forecast
+        .into_iter()
+        .flatten()
+        .map(|step| step.payload);
+    let payloads = std::iter::once(state.payload)
+        .chain(later)
+        .map(|payload| host::numbers_as_text(taken(&handle, payload)))
+        .collect();
+    (payloads, warnings)
 }
 
 /// The error a materialize of `call` for the entities `indices` over

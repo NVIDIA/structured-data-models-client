@@ -6,6 +6,7 @@
 // city, a cohort and a join date, and their transactions. Asked on frames
 // and on sources, and read back from the request each sends.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -14,6 +15,7 @@ use arrow_array::{
     TimestampNanosecondArray,
 };
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
+use sdm_contract::names;
 use sdm_testkit::case::{self, Case};
 use sdm_testkit::{bases, host, layer};
 use serde_json::{Value, json};
@@ -260,6 +262,15 @@ impl Asked {
     /// (`frames`, `duckdb`, `sqlite`, `memory`), customers dated where
     /// `dated`.
     pub fn payloads(&self, dated: bool, sources: &[&'static str]) -> Vec<(&'static str, Value)> {
+        self.steps(dated, sources)
+            .into_iter()
+            .map(|(source, mut steps)| (source, steps.remove(0)))
+            .collect()
+    }
+
+    /// [`Asked::payloads`] of each step of a forecast, in step order: one
+    /// payload where the query asks no forecast.
+    pub fn steps(&self, dated: bool, sources: &[&'static str]) -> Vec<(&'static str, Vec<Value>)> {
         let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
         let given = self.case(dated);
         sources
@@ -277,7 +288,7 @@ impl Asked {
                         )
                         .unwrap();
                         let graph = graph_of(&shop(), dated);
-                        return (source, frames::payload(graph, &self.call(), &index));
+                        return (source, frames::steps_warned(graph, &self.call(), &index).0);
                     }
                     "duckdb" => host::run(&given, &bases),
                     "sqlite" => host::run_sqlite(&given, &bases, &repository()),
@@ -288,7 +299,9 @@ impl Asked {
                 let materialized = observed
                     .materialized
                     .unwrap_or_else(|| panic!("{source}: not materialized: {:?}", observed.answer));
-                (source, materialized["payload"].clone())
+                let mut steps = vec![materialized["payload"].clone()];
+                steps.extend(observed.forecast);
+                (source, steps)
             })
             .collect()
     }
@@ -402,6 +415,65 @@ pub fn context_labels(payload: &Value) -> Vec<(String, String, f64)> {
             .collect();
     labels.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     labels
+}
+
+/// The table of the combinations of `customers.(first, second)`.
+pub fn combinations(first: &str, second: &str) -> String {
+    names::value_table(
+        "customers",
+        &names::folded_key(&[first.to_owned(), second.to_owned()]),
+    )
+}
+
+/// The table of combinations of `customers.(first, second)` in the
+/// payload's `half`.
+pub fn combinations_in<'p>(payload: &'p Value, half: &str, first: &str, second: &str) -> &'p Value {
+    &payload[half]["related_tables"][combinations(first, second)]
+}
+
+/// Each key of the combinations of `customers.(city, segment)` in
+/// `payload`, read back as `city segment` from the columns sent beside it.
+pub fn shown_keys(payload: &Value) -> BTreeMap<String, String> {
+    let mut shown = BTreeMap::new();
+    for half in ["context", "predict"] {
+        let table = combinations_in(payload, half, "city", "segment");
+        let key = at(
+            table,
+            &names::folded_key(&["city".to_owned(), "segment".to_owned()]),
+        );
+        let city = at(table, &names::group_attribute("city"));
+        let segment = at(table, &names::group_attribute("segment"));
+        for row in table["rows"].as_array().unwrap() {
+            shown.insert(
+                text(&row[key]),
+                format!("{} {}", text(&row[city]), text(&row[segment])),
+            );
+        }
+    }
+    shown
+}
+
+/// The context examples of `payload` as `(city segment, anchor's day,
+/// label)`, sorted.
+pub fn combination_labels(payload: &Value) -> Vec<(String, String, f64)> {
+    let shown = shown_keys(payload);
+    let mut labels: Vec<(String, String, f64)> = context_labels(payload)
+        .into_iter()
+        .map(|(key, day, label)| {
+            let combination = shown
+                .get(&key)
+                .unwrap_or_else(|| panic!("no combination sent for {key:?}"));
+            (combination.clone(), day, label)
+        })
+        .collect();
+    labels.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    labels
+}
+
+pub fn labelled(rows: &[(&str, &str, f64)]) -> Vec<(String, String, f64)> {
+    rows.iter()
+        .map(|(group, day, label)| ((*group).to_owned(), (*day).to_owned(), *label))
+        .collect()
 }
 
 /// The position of the column `name` among the columns of `rows`.

@@ -1129,6 +1129,12 @@ pub(crate) async fn warn_unread(
         else {
             continue;
         };
+        // A group's membership rows copy the date of the rows they count.
+        // That date is read, and its missing values counted, on those
+        // rows' own table.
+        if sdm_contract::names::is_core_table(&table.name) {
+            continue;
+        }
         let (steps, read) = steps_up(graph, &table.name, &path)
             .ok_or_else(|| internal("a linked time's path is not the graph's"))?;
         let route = written_route(&table.name, &steps, &read);

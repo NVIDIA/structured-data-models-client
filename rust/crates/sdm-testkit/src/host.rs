@@ -78,6 +78,10 @@ pub struct Observed {
     /// `materialize`'s request state, when it gave one: kept apart from
     /// the answer, which a later `predict` replaces.
     pub materialized: Option<Value>,
+    /// A forecast's later steps, as `materialize` attached them: each
+    /// step's payload, each number as its text, in step order. Written by
+    /// no observation.
+    pub forecast: Vec<Value>,
     /// What `materialize` resolved of the query (`QueryFacts`), as JSON,
     /// when it said; written by no observation.
     pub facts: Option<Value>,
@@ -365,6 +369,7 @@ pub fn run_edited(case: &Case, bases: &Bases, edits: &[SchemaEdit]) -> Result<Ob
         fetches: vec![],
         described: None,
         materialized: None,
+        forecast: vec![],
         facts: None,
         accepted: None,
         answer,
@@ -1236,6 +1241,7 @@ fn describe_on(
         fetches: Vec::new(),
         described: None,
         materialized: None,
+        forecast: Vec::new(),
         facts: None,
         accepted: None,
         answer: Answer::Validated(false),
@@ -1684,6 +1690,10 @@ fn materialize(
                 for step in steps {
                     later.push((step.step, bytes(step.payload)?, bytes(step.query)?));
                 }
+                observed.forecast = later
+                    .iter()
+                    .map(|(_, payload, _)| Ok(numbers_as_text(serde_json::from_slice(payload)?)))
+                    .collect::<Result<_>>()?;
                 forecast = Some(later);
             }
             let mut batches = None;
@@ -2102,6 +2112,7 @@ pub fn materialize_repeatedly_holding(
             fetches: Vec::new(),
             described: None,
             materialized: None,
+            forecast: Vec::new(),
             facts: None,
             accepted: None,
             answer: Answer::Validated(false),
