@@ -561,8 +561,8 @@ impl TypeValidator<'_> {
         if self.schema.all_keys().contains(&name) {
             target_is_key = true;
         }
-        // A part of a key of several columns stored as numbers adds up as
-        // them, where no link of one column ends at it.
+        // A part of a key of several columns stored as numbers, where no
+        // link of one column ends at it, is an ordinary column of numbers.
         let number_part = !target_is_key
             && dt(&target)
                 .plain()
@@ -594,6 +594,7 @@ impl TypeValidator<'_> {
                 target_stype,
                 Stype::Numerical | Stype::Text | Stype::Timestamp
             )
+            && !number_part
         {
             response.warnings.push(ValidationWarning::new(
                 "Semantic Type Mismatch",
@@ -606,7 +607,7 @@ impl TypeValidator<'_> {
                 None,
             ));
         }
-        if matches!(aggr, A::Avg | A::Sum) && target_stype != Stype::Numerical {
+        if matches!(aggr, A::Avg | A::Sum) && target_stype != Stype::Numerical && !number_part {
             response.warnings.push(ValidationWarning::new(
                 "Semantic Type Mismatch",
                 format!(

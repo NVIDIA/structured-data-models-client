@@ -193,8 +193,15 @@ fn unbounded_and_empty_windows_do_not_revive_sanitized_rows() {
     );
 }
 
+/// Through a link of a table to itself, each key reaches the rows whose
+/// link names it, as a source's join does: node 1, its own parent, once
+/// for key 1, with node 2; node 3 for key 2; never node 2's own row.
+///
+/// Assumptions:
+/// - Nodes 1, 2 and 3 name parents 1, 1 and 2; every time is within the
+///   window.
 #[test]
-fn a_temporal_self_edge_keeps_initial_seeds_then_new_nodes_per_example() {
+fn a_temporal_self_edge_reaches_the_rows_naming_each_key() {
     let edge = GraphLink::one("nodes", "parent", "nodes", "id");
     let graph = Graph {
         tables: vec![Table {
@@ -236,10 +243,8 @@ fn a_temporal_self_edge_keeps_initial_seeds_then_new_nodes_per_example() {
             &["id".into()],
         )
         .unwrap();
-    // Native mapper starts with every seed and deduplicates only within
-    // its example. Row 1 remains separately present in examples 0 and 1.
-    assert_eq!(selected.source_rows, [0, 1, 1, 2]);
-    assert_eq!(selected.batch, [0, 1, 0, 1]);
+    assert_eq!(selected.source_rows, [0, 1, 2]);
+    assert_eq!(selected.batch, [0, 0, 1]);
 }
 
 #[test]

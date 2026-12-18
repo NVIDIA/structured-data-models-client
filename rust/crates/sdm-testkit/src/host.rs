@@ -33,7 +33,7 @@ use std::sync::Arc;
 use duckdb::arrow::array::{ArrayRef, RecordBatch};
 use duckdb::arrow::compute::concat_batches;
 use duckdb::arrow::datatypes::{Field, Schema};
-use sdm_contract::data::{AttachmentId, ProviderChoice};
+use sdm_contract::data::{AttachmentId, ProviderCapabilities, ProviderChoice};
 use sdm_contract::facts::PlatformFacts;
 use sdm_contract::ops::{
     DescribeSource, EditSchema, ForecastStep, GivenCandidate, HeldSchema, Materialize, Operation,
@@ -582,6 +582,10 @@ fn validate(
 #[derive(Clone, Copy)]
 enum Source<'a> {
     Duck(&'a duckdb::Connection),
+    /// DuckDB through its kit, the provider declaring what is given in
+    /// place of what the kit declares: every request it does not declare is
+    /// the core's in-memory fallback's.
+    DuckDeclaring(&'a duckdb::Connection, &'a ProviderCapabilities),
     Sqlite(&'a Sqlite),
     Replay {
         answers: &'a Replay<'a>,
@@ -605,6 +609,10 @@ impl Source<'_> {
                 preserve_provider: true,
                 ..
             } => SqlSource::from_json(given)?,
+            Source::DuckDeclaring(_, declared) => {
+                let built = SqlSource::from_json(given)?;
+                return Ok((ProviderChoice::new(declared.clone()), Some(built)));
+            }
             Source::Sqlite(_) => SqlSource::of(Database::Sqlite.name()),
             Source::Replay { .. } => SqlSource::of(Database::Postgres.name()),
             Source::Memory(memory, _) => {
@@ -747,6 +755,24 @@ pub fn labels_on_memory(
     call: &Value,
 ) -> Result<std::result::Result<RecordBatch, Answer>> {
     labels_over(case, Source::Memory(memory, root), call)
+}
+
+/// The case's data copied into the minimal non-SQL provider, as
+/// [`run_memory`] copies it: for [`labels_on_memory`].
+pub fn memory_of(case: &Case, bases: &Bases) -> Result<Memory> {
+    Memory::from_duckdb(&database(case, bases)?)
+}
+
+/// [`labels_on`] on DuckDB, the provider declaring `declared` in place of
+/// what its kit declares ([`run_declaring`]).
+pub fn labels_declaring(
+    case: &Case,
+    bases: &Bases,
+    declared: &ProviderCapabilities,
+    call: &Value,
+) -> Result<std::result::Result<RecordBatch, Answer>> {
+    let connection = database(case, bases)?;
+    labels_over(case, Source::DuckDeclaring(&connection, declared), call)
 }
 
 /// [`labels_on`] over `source`.
@@ -1140,7 +1166,8 @@ fn drive(
                                 }
                                 fetches.push(fetched);
                                 Ok(match source {
-                                    Source::Duck(connection) => {
+                                    Source::Duck(connection)
+                                    | Source::DuckDeclaring(connection, _) => {
                                         duck::run_plan(connection, fetch.plan, fetch.keys, log)
                                     }
                                     Source::Sqlite(source) => {
@@ -1183,6 +1210,27 @@ fn drive(
             ),
         }
     }
+}
+
+/// [`run`] on DuckDB, the provider declaring `declared` in place of what
+/// its kit declares, as a source answering only some requests itself does.
+pub fn run_declaring(
+    case: &Case,
+    bases: &Bases,
+    declared: &ProviderCapabilities,
+) -> Result<Observed> {
+    let Some(spec) = case.core.as_ref().and_then(|c| c.describe_source.as_ref()) else {
+        bail!("{}: names no describe_source", case.id);
+    };
+    let connection = database(case, bases)?;
+    let mut log = DriverLog::default();
+    describe_on(
+        case,
+        spec,
+        Source::DuckDeclaring(&connection, declared),
+        &mut log,
+        &[],
+    )
 }
 
 /// `describe_source` over the case's DuckDB base, each fetch answered by
@@ -1809,11 +1857,15 @@ fn start_materialize(
     };
     let query_bytes = serde_json::to_vec(&query)?;
     // The call's option values, as the client passes them (
-    // `Materialize.values`, `_rust/materialize.py`): the context size, none
-    // here, since the case format carries none, and of the options whose
-    // values the core reads, those the case's call gives: its inference
-    // options as written (for `base.adventureworks`).
-    let mut values = serde_json::Map::from_iter([("num_context_samples".to_owned(), Value::Null)]);
+    // `Materialize.values`, `_rust/materialize.py`): the context size the
+    // case gives, as written, or none, and of the options whose values the
+    // core reads, those the case's call gives: its inference options as
+    // written (for `base.adventureworks`).
+    let context_size = match &case.input.materialize.num_context_samples {
+        Some(written) => serde_json::from_str(&written.0)?,
+        None => Value::Null,
+    };
+    let mut values = serde_json::Map::from_iter([("num_context_samples".to_owned(), context_size)]);
     if let Some(options) = &case.input.materialize.inference_config {
         values.insert(
             "inference_config".to_owned(),

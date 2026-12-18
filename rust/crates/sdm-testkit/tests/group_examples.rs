@@ -11,6 +11,7 @@
 //! column, and at every anchor where customers have no time column; no
 //! customer who joined after an example's anchor is in its model input.
 
+use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Float64Type, Int64Type, TimestampNanosecondType};
 use arrow_schema::DataType;
@@ -25,7 +26,8 @@ use serde_json::{Value, json};
 )]
 mod groups;
 use groups::{
-    ANCHOR_NS, Asked, DAY_NS, context_labels, dated_rows, frames, graph_of, repository, shop,
+    ANCHOR_NS, Asked, DAY_NS, FAR_JOIN, context_labels, dated_rows, frames, frames_of, graph_of,
+    repository, shop,
 };
 
 /// Every source a group is asked on.
@@ -355,6 +357,102 @@ fn the_labels_at_an_anchor_take_a_city_only_once_one_of_its_customers_joined() {
             ("Paris".to_owned(), 80.0)
         ]
     );
+}
+
+/// A city whose earliest customer joined on a day too far to hold, beside
+/// a customer who joined later, is still a city: an example from that
+/// later join on, labelled as frames label it, on DuckDB, which gives each
+/// city's earliest join in the statement that builds the table, on SQLite
+/// and on frames, on both routes.
+///
+/// Assumptions:
+/// - Customer 6 of Lyon joined on 1600-01-01 ([`FAR_JOIN`]) and has no
+///   transaction; Lyon's other customer, 3, joined on day -45.
+/// - Customer 6's row is left out, so the labels are [`dated_labels`]:
+///   Lyon is an example at 2024-01-31 only, labelled 32.0; the labels at
+///   day -30 (2024-01-31) are Lyon 32.0, Nice 0.0 and Paris 80.0, and at
+///   day -60 Lyon has none.
+#[test]
+fn a_city_whose_earliest_join_is_too_far_to_hold_is_an_example_from_the_next() {
+    let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
+    let cities = Asked::cities();
+    let mut given = cities.case(true);
+    given
+        .input
+        .setup
+        .as_mut()
+        .unwrap()
+        .push(FAR_JOIN.to_owned());
+    let index = RecordBatch::try_new(
+        std::sync::Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "city",
+            DataType::Utf8,
+            true,
+        )])),
+        vec![std::sync::Arc::clone(cities.frame_index())],
+    )
+    .unwrap();
+    let held = frames_of(&given);
+    let payloads = [
+        (
+            "frames",
+            frames::payload(graph_of(&held, true), &cities.call(), &index),
+        ),
+        (
+            "duckdb",
+            host::run(&given, &bases).unwrap().materialized.unwrap()["payload"].clone(),
+        ),
+        (
+            "sqlite",
+            host::run_sqlite(&given, &bases, &repository())
+                .unwrap()
+                .materialized
+                .unwrap()["payload"]
+                .clone(),
+        ),
+    ];
+    for (source, payload) in &payloads {
+        assert_eq!(context_labels(payload), dated_labels(), "{source}");
+    }
+    let at = |day: i64, labels: &RecordBatch| {
+        let names = labels.column(0).as_string::<i32>();
+        let values = labels.column(2);
+        let mut found: Vec<(String, f64)> = (0..labels.num_rows())
+            .map(|row| {
+                let label = match values.data_type() {
+                    DataType::Float32 => f64::from(values.as_primitive::<Float32Type>().value(row)),
+                    _ => values.as_primitive::<Float64Type>().value(row),
+                };
+                (names.value(row).to_owned(), label)
+            })
+            .collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        (day, found)
+    };
+    for day in [-60, -30] {
+        let call = json!({"query": cities.query, "size": 10, "max_iterations": 1,
+            "anchor_time": {"t": "ts", "v": (ANCHOR_NS + day * DAY_NS).to_string(),
+                "unit": "ns", "zone": null},
+            "anchor_entity": false, "seed": null, "unseeded": false});
+        let expected = if day == -60 {
+            vec![("Nice".to_owned(), 0.0), ("Paris".to_owned(), 0.0)]
+        } else {
+            vec![
+                ("Lyon".to_owned(), 32.0),
+                ("Nice".to_owned(), 0.0),
+                ("Paris".to_owned(), 80.0),
+            ]
+        };
+        assert_eq!(
+            at(day, &frames::labels(graph_of(&held, true), &call)),
+            (day, expected.clone()),
+            "frames"
+        );
+        let on_duckdb = host::labels_on(&given, &bases, None, &call)
+            .unwrap()
+            .unwrap_or_else(|answer| panic!("duckdb: not labelled: {answer:?}"));
+        assert_eq!(at(day, &on_duckdb), (day, expected), "duckdb");
+    }
 }
 
 /// The warning that a city is read as it is now advises a column of the

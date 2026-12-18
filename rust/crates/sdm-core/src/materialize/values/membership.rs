@@ -263,8 +263,12 @@ impl Membership<'_> {
     /// part's column read as it is now, and the rows holding no value of
     /// it, are said.
     pub(super) async fn build(&self) -> Result<(Built, RecordBatch), CoreError> {
-        let reached = match self.pushed()? {
+        let pushed = match self.pushed()? {
             Some((relation, answer)) => self.read_pushed(relation, &answer).await?,
+            None => None,
+        };
+        let reached = match pushed {
+            Some(reached) => reached,
             None => self.read_here().await?,
         };
         self.made(reached)
@@ -278,6 +282,13 @@ impl Membership<'_> {
     fn pushed(&self) -> Result<Option<(Relation, Table)>, CoreError> {
         if self.frames.is_some() || !self.asker.capabilities()?.group_memberships {
             return Ok(None);
+        }
+        // A table whose key repeats is read by the first row of each key
+        // ([`crate::kept`]), which one statement cannot pick.
+        for name in self.wanted()?.keys() {
+            if self.asker.keeps_first(&self.graph_table(name)?.source) {
+                return Ok(None);
+            }
         }
         let summed = self.graph_table(&self.group.summed)?;
         let Some(key) = summed
@@ -371,8 +382,14 @@ impl Membership<'_> {
 
     /// The membership rows the source builds, by one `scan` of `relation`,
     /// read as `answer` describes them; each part's rows holding no value
-    /// counted by the source.
-    async fn read_pushed(&self, relation: Relation, answer: &Table) -> Result<Reached, CoreError> {
+    /// counted by the source. None where a summed key is held by rows of
+    /// two dates: the source's rows hold the rows of a repeated key apart,
+    /// and the run reads them itself, the first row of each key kept.
+    async fn read_pushed(
+        &self,
+        relation: Relation,
+        answer: &Table,
+    ) -> Result<Option<Reached>, CoreError> {
         let rows = one_batch(
             &ask(
                 self.asker,
@@ -386,6 +403,21 @@ impl Membership<'_> {
             .await?,
         )?;
         let rows = self.times.read(self.asker, answer, rows)?;
+        let keys = Arc::clone(named(&rows, names::MEMBER_ROW)?);
+        let dates = match &answer.time_column {
+            Some(time) => Some(times_ns(named(&rows, time)?, time)?),
+            None => None,
+        };
+        let summed = self.graph_table(&self.group.summed)?;
+        let summed_key = summed
+            .primary_key
+            .as_deref()
+            .ok_or_else(|| internal("the summed table has no key"))?;
+        if let Some(dates) = &dates
+            && repeated(summed, summed_key, &keys, dates)?
+        {
+            return Ok(None);
+        }
         for part in &self.table.columns {
             let holding = self.graph_table(&part.table)?;
             let nulls = ask(
@@ -409,18 +441,14 @@ impl Membership<'_> {
             .iter()
             .map(|name| read_values(answer, name, named(&rows, name)?))
             .collect::<Result<Vec<_>, CoreError>>()?;
-        let dates = match &answer.time_column {
-            Some(time) => Some(times_ns(named(&rows, time)?, time)?),
-            None => None,
-        };
-        Ok(Reached {
-            keys: Arc::clone(named(&rows, names::MEMBER_ROW)?),
+        Ok(Some(Reached {
+            keys,
             dates,
             combinations: (0..rows.num_rows())
                 .map(|row| (row, vec![row; values.len()]))
                 .collect(),
             values,
-        })
+        }))
     }
 
     /// The values the summed rows reach, by the run's own reads of the
@@ -509,7 +537,11 @@ impl Membership<'_> {
         let combinations: Vec<(usize, Vec<usize>)> = combinations
             .into_iter()
             .filter(|(row, at)| {
-                keys.is_valid(*row) && at.iter().zip(&values).all(|(&at, v)| v.is_valid(at))
+                keys.is_valid(*row)
+                    && at.iter().zip(&values).all(|(&at, v)| v.is_valid(at))
+                    // A summed row with no date makes no membership row, as
+                    // frames leave an undated row of a dated table out.
+                    && dates.as_ref().is_none_or(|d| d[*row].is_some())
             })
             .collect();
         let parts = values
@@ -555,8 +587,10 @@ impl Membership<'_> {
                 (row_keys[at].clone(), group, date(at), at)
             })
             .collect();
-        kept.sort();
-        kept.dedup_by(|a, b| (&a.0, a.1, a.2) == (&b.0, b.1, b.2));
+        // Each summed key once for each group, by its first row read, as a
+        // table whose key repeats is kept by its first row.
+        kept.sort_by(|a, b| (&a.0, a.1, a.3).cmp(&(&b.0, b.1, b.3)));
+        kept.dedup_by(|a, b| (&a.0, a.1) == (&b.0, b.1));
         let mut first_at = vec![usize::MAX; order.len()];
         for &(_, group, _, at) in &kept {
             if first_at[group] == usize::MAX {
@@ -744,6 +778,29 @@ impl Membership<'_> {
             );
         }
     }
+}
+
+/// Whether a key of `keys`, of the summed table `summed` keyed by `key`, is
+/// held by rows of two of `dates`: two rows of one key.
+fn repeated(
+    summed: &Table,
+    key: &str,
+    keys: &ArrayRef,
+    dates: &[Option<i64>],
+) -> Result<bool, CoreError> {
+    let mut seen: BTreeMap<Key, Option<i64>> = BTreeMap::new();
+    for (value, date) in crate::subgraph::key_values(summed, key, keys)?
+        .into_iter()
+        .zip(dates)
+    {
+        let Some(value) = value else {
+            continue;
+        };
+        if *seen.entry(value).or_insert(*date) != *date {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A part's values, `values`, as the run compares them: column `name` of

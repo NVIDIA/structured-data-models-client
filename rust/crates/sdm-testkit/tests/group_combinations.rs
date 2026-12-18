@@ -28,8 +28,8 @@ use serde_json::{Value, json};
 )]
 mod groups;
 use groups::{
-    ANCHOR_NS, Asked, DAY_NS, combination_labels, combinations, combinations_in, frames, graph_of,
-    labelled, repository, shop,
+    ANCHOR_NS, Asked, DAY_NS, FAR_JOIN, combination_labels, combinations, combinations_in, frames,
+    frames_of, graph_of, labelled, repository, shop,
 };
 
 /// Every source a group is asked on.
@@ -247,6 +247,115 @@ fn the_labels_at_an_anchor_give_each_combination_as_a_tuple() {
             ("Paris retail".to_owned(), 4.0),
         ]
     );
+}
+
+/// The labels' rows of `rows`, as `(city segment, label)`, sorted.
+fn tuple_labels(rows: &RecordBatch) -> Vec<(String, f64)> {
+    let tuples = rows.column(0).as_struct();
+    let (cities, segments) = (
+        tuples.column(0).as_string::<i32>(),
+        tuples.column(1).as_string::<i32>(),
+    );
+    let labels = rows.column(2);
+    let mut found: Vec<(String, f64)> = (0..rows.num_rows())
+        .map(|row| {
+            let label = match labels.data_type() {
+                DataType::Float32 => f64::from(labels.as_primitive::<Float32Type>().value(row)),
+                _ => labels.as_primitive::<Float64Type>().value(row),
+            };
+            (
+                format!("{} {}", cities.value(row), segments.value(row)),
+                label,
+            )
+        })
+        .collect();
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+}
+
+/// A combination whose earliest customer joined on a day too far to hold,
+/// beside a customer who joined later, is still a combination: an example
+/// from that later join on, labelled as frames label it, on DuckDB, which
+/// gives each combination's earliest join in the statement that builds the
+/// table, on SQLite and on frames, on both routes.
+///
+/// Assumptions:
+/// - Customer 6 of Lyon, retail, joined on 1600-01-01 ([`FAR_JOIN`]) and
+///   has no transaction; Lyon retail's other customer, 3, joined on day
+///   -45.
+/// - Customer 6's row is left out, so the labels are [`dated_labels`]:
+///   Lyon retail is an example at 2024-01-31 only, labelled 32.0; the
+///   labels at day -30 (2024-01-31) are Lyon retail 32.0, Nice retail 0.0,
+///   Paris corporate 16.0 and Paris retail 64.0, and at day -60 Lyon retail
+///   has none.
+#[test]
+fn a_combination_whose_earliest_join_is_too_far_to_hold_is_an_example_from_the_next() {
+    let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
+    let segments = Asked::cities_and_segments("Paris", "retail");
+    let mut given = segments.case(true);
+    given
+        .input
+        .setup
+        .as_mut()
+        .unwrap()
+        .push(FAR_JOIN.to_owned());
+    let index = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new(
+            "group",
+            segments.frame_index().data_type().clone(),
+            true,
+        )])),
+        vec![Arc::clone(segments.frame_index())],
+    )
+    .unwrap();
+    let held = frames_of(&given);
+    let payloads = [
+        (
+            "frames",
+            frames::payload(graph_of(&held, true), &segments.call(), &index),
+        ),
+        (
+            "duckdb",
+            host::run(&given, &bases).unwrap().materialized.unwrap()["payload"].clone(),
+        ),
+        (
+            "sqlite",
+            host::run_sqlite(&given, &bases, &repository())
+                .unwrap()
+                .materialized
+                .unwrap()["payload"]
+                .clone(),
+        ),
+    ];
+    for (source, payload) in &payloads {
+        assert_eq!(combination_labels(payload), dated_labels(), "{source}");
+    }
+    for day in [-60, -30] {
+        let call = json!({"query": segments.query, "size": 10, "max_iterations": 1,
+            "anchor_time": {"t": "ts", "v": (ANCHOR_NS + day * DAY_NS).to_string(),
+                "unit": "ns", "zone": null},
+            "anchor_entity": false, "seed": null, "unseeded": false});
+        let expected: Vec<(String, f64)> = if day == -60 {
+            vec![
+                ("Nice retail".to_owned(), 0.0),
+                ("Paris corporate".to_owned(), 0.0),
+                ("Paris retail".to_owned(), 0.0),
+            ]
+        } else {
+            vec![
+                ("Lyon retail".to_owned(), 32.0),
+                ("Nice retail".to_owned(), 0.0),
+                ("Paris corporate".to_owned(), 16.0),
+                ("Paris retail".to_owned(), 64.0),
+            ]
+        };
+        let on_frames = frames::labels(graph_of(&held, true), &call);
+        assert_eq!(tuple_labels(&on_frames), expected, "frames, day {day}");
+        let on_duckdb = host::labels_on(&given, &bases, None, &call)
+            .unwrap()
+            .unwrap_or_else(|answer| panic!("duckdb: not labelled: {answer:?}"));
+        assert_eq!(tuple_labels(&on_duckdb), expected, "duckdb, day {day}");
+    }
 }
 
 /// The grouped tables a run's requests name, as `(request, group)`.

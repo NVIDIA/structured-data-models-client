@@ -4,11 +4,12 @@
 
 //! The rows a run keeps of a table of a source whose primary key holds a
 //! value in more than one row, as its schema counted: the first row the
-//! source returns of a key is kept, every later read of that key is given
-//! the same row, and the later rows of a key are dropped, as frames drop
-//! them. Each read of such a table asks every one of its columns, so the
-//! row kept answers any later read. A table whose schema counts no repeat,
-//! or holds no count, is read as it was.
+//! source returns of a key is kept for the run; a lookup of that key is
+//! given the same row, and every other row of the key is dropped wherever
+//! a read returns it, as frames drop them. Each read of such a table asks
+//! every one of its columns, so the row kept answers any later lookup and
+//! a row is told from it by all its values. A table whose schema counts no
+//! repeat, or holds no count, is read as it was.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -72,15 +73,15 @@ pub(crate) fn keep_first_of(
 /// The reads that give rows of a table by its key, and so keep one a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Read {
-    /// A sample of entities: each row given its key's kept row; the core
-    /// keeps one row a key at each anchor itself.
+    /// A sample of entities; the core keeps one row a key at each anchor
+    /// itself.
     Sample,
-    /// One row a seed: given its key's kept row, counted as one row.
+    /// One row a seed, by the key: given its key's kept row, counted as one
+    /// row.
     Lookup,
-    /// The rows linked to each seed: a later row of a key a seed already
-    /// holds is dropped.
+    /// The rows linked to each seed: the row kept of a key once a seed.
     Neighbors,
-    /// Rows of the table: a later row of a key is dropped.
+    /// Rows of the table: the row kept of a key once.
     Scan,
 }
 
@@ -128,6 +129,10 @@ pub(crate) struct Repeated {
     pub said: bool,
     kept: Vec<RecordBatch>,
     at: BTreeMap<Vec<u8>, (usize, usize)>,
+    /// The row kept of each key, its columns as compared ([`Repeated::compared`]).
+    compared: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// The types the columns are compared as: those the first read gave.
+    types: Option<Vec<DataType>>,
 }
 
 impl Repeated {
@@ -140,21 +145,28 @@ impl Repeated {
             said: false,
             kept: Vec::new(),
             at: BTreeMap::new(),
+            compared: BTreeMap::new(),
+            types: None,
         }
     }
 
     /// The bytes the rows kept hold.
     pub(crate) fn bytes(&self) -> u64 {
-        self.kept.iter().fold(0u64, |bytes, batch| {
+        let compared = self.compared.iter().fold(0u64, |bytes, (key, row)| {
+            bytes.saturating_add((key.len() + row.len()) as u64)
+        });
+        self.kept.iter().fold(compared, |bytes, batch| {
             bytes.saturating_add(crate::memory::batch_bytes(batch).unwrap_or(u64::MAX))
         })
     }
 
     /// `data`, a page of `read` asked with every column of the table, as the
-    /// run reads it: each row of a key kept before given that row, each
-    /// other row kept as its key's first, and, where `read` drops them, each
-    /// later row of a key `seen` already holds left out; with only the
-    /// columns `asked` and those the read adds of its own.
+    /// run reads it: a lookup's row of a key kept before given that row;
+    /// any other read's row of such a key left out unless it is that row,
+    /// which may belong to another seed; each other row kept as its key's
+    /// first; and, where `read` takes a key once, each row of a key `seen`
+    /// already holds left out. With only the columns `asked` and those the
+    /// read adds of its own.
     pub(crate) fn keep(
         &mut self,
         read: Read,
@@ -173,6 +185,12 @@ impl Repeated {
             Read::Scan => Some(vec![0; batch.num_rows()]),
             Read::Sample | Read::Lookup => None,
         };
+        let own: Vec<usize> = self
+            .columns
+            .iter()
+            .map(|c| at(c))
+            .collect::<Result<_, _>>()?;
+        let compared = self.compared(&batch, &own)?;
         // Each row given: from the answer, or the row kept of its key.
         let mut given: Vec<(usize, Option<(usize, usize)>)> = Vec::with_capacity(keys.len());
         let mut new_rows: Vec<u32> = Vec::new();
@@ -181,6 +199,17 @@ impl Repeated {
                 given.push((row, None));
                 continue;
             };
+            // Another row of a key kept before, read for a seed that is no
+            // lookup of the key: left out, never given the row kept, which
+            // may belong to another seed.
+            if read != Read::Lookup
+                && self
+                    .compared
+                    .get(&key)
+                    .is_some_and(|kept| *kept != compared[row])
+            {
+                continue;
+            }
             if let Some(groups) = &groups
                 && !seen.insert((groups[row], key.clone()))
             {
@@ -189,6 +218,7 @@ impl Repeated {
             match self.at.get(&key) {
                 Some(&kept) => given.push((row, Some(kept))),
                 None => {
+                    self.compared.insert(key.clone(), compared[row].clone());
                     let place = (self.kept.len(), new_rows.len());
                     new_rows.push(u32::try_from(row).map_err(|_| internal("too many rows"))?);
                     self.at.insert(key, place);
@@ -260,6 +290,40 @@ impl Repeated {
             batches: vec![out],
             received,
         })
+    }
+
+    /// Each row of `batch`'s own columns, at `own`, as bytes equal where
+    /// the rows' values are: each column read as the first read gave it.
+    fn compared(&mut self, batch: &RecordBatch, own: &[usize]) -> Result<Vec<Vec<u8>>, CoreError> {
+        let types = self
+            .types
+            .get_or_insert_with(|| {
+                own.iter()
+                    .map(|&at| batch.column(at).data_type().clone())
+                    .collect()
+            })
+            .clone();
+        let columns = own
+            .iter()
+            .zip(&types)
+            .map(|(&at, dtype)| {
+                let column = batch.column(at);
+                if column.data_type() == dtype {
+                    Ok(Arc::clone(column))
+                } else {
+                    arrow_cast::cast(column, dtype)
+                        .map_err(|_| internal("a row read does not read as the row kept"))
+                }
+            })
+            .collect::<Result<Vec<_>, CoreError>>()?;
+        let converter = RowConverter::new(types.into_iter().map(SortField::new).collect())
+            .map_err(|_| internal("a row cannot be compared"))?;
+        let rows = converter
+            .convert_columns(&columns)
+            .map_err(|_| internal("a row cannot be compared"))?;
+        Ok((0..batch.num_rows())
+            .map(|at| rows.row(at).as_ref().to_vec())
+            .collect())
     }
 
     /// The column at `kept_at` of the table, each row as `given` says: from

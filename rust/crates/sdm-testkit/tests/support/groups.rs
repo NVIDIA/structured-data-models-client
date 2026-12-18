@@ -333,6 +333,35 @@ pub fn fallback_source(given: &Case, bases: &bases::Bases) -> Memory {
     memory
 }
 
+/// A customer of Lyon, 6, who joined on 1600-01-01, a day too far to hold
+/// (the years 1677 to 2262), and has no transaction: as a setup statement.
+pub const FAR_JOIN: &str = "INSERT INTO customers VALUES (6, 'Lyon', TIMESTAMP '1600-01-01', \
+                            TIMESTAMP '2024-01-01', 'retail', DATE '2024-01-01')";
+
+/// `given`'s customers and transactions as its base and setup build them in
+/// DuckDB, held as frames: each time as DuckDB hands it over, in
+/// microseconds, which hold a day too far for nanoseconds.
+pub fn frames_of(given: &Case) -> Frames {
+    let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
+    let connection = sdm_testkit::duck::open().unwrap();
+    let base = bases.get(&given.input.base).expect("the case's base");
+    for statement in base.iter().chain(given.input.setup.iter().flatten()) {
+        connection.execute_batch(statement).unwrap();
+    }
+    let held = sdm_testkit::memory::Memory::from_duckdb(&connection).unwrap();
+    let rows = |name: &str| {
+        held.tables
+            .iter()
+            .find(|t| t.name == name)
+            .map(|t| t.rows.clone())
+            .unwrap()
+    };
+    Frames::new(vec![
+        ("customers", rows("customers")),
+        ("transactions", rows("transactions")),
+    ])
+}
+
 /// The shop's rows as frames.
 pub fn shop() -> Frames {
     let ints = |values: Vec<i64>| Arc::new(Int64Array::from(values)) as ArrayRef;
@@ -429,6 +458,23 @@ pub fn text(cell: &Value) -> String {
         }
         other => panic!("not a text or a number: {other}"),
     }
+}
+
+/// What the DuckDB provider declares, but no optional request and the
+/// in-memory fallback: a source that builds a table of groups itself and
+/// answers nothing but scans, every other read the core's, as a source of
+/// the caller's own may ([`host::run_declaring`]).
+pub fn scans_only() -> sdm_contract::data::ProviderCapabilities {
+    let mut declared = sdm_testkit::sql_source::SqlSource::of("duckdb")
+        .provider()
+        .unwrap()
+        .capabilities;
+    declared.optional = Default::default();
+    declared.fallback = Some(sdm_contract::data::FallbackLimits {
+        max_rows: 1_000_000,
+        max_bytes: 1 << 30,
+    });
+    declared
 }
 
 /// Each context example of `payload`, as `(entity, anchor's day, label)`,

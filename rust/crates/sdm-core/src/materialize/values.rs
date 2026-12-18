@@ -717,6 +717,17 @@ async fn scanned(
         )
         .await?,
     )?;
+    // The values in their order, whatever order the source gave them in:
+    // the run draws from them by their ranks in it, as from a table it
+    // builds itself ([`Built::draw`]).
+    let read = in_values_order(
+        &read,
+        if table.several() {
+            &table.parts
+        } else {
+            std::slice::from_ref(&table.key)
+        },
+    )?;
     let counted = arrow_cast::cast(named(&read, names::VALUE_ROWS)?, &DataType::Int64)
         .map_err(|_| internal("a grouped relation's count is not a count"))?;
     let counts = counted
@@ -745,8 +756,15 @@ async fn scanned(
                 vec![Arc::clone(earliest)],
             )
             .map_err(|_| internal("a grouped relation's earliest times do not make a batch"))?;
-            let at = times.read_ordered(asker, members, batch, None)?;
-            Some(times_ns(named(&at, time)?, time)?)
+            let (at, far) = times.read_marking(asker, members, batch, None)?;
+            if far.is_empty() {
+                Some(times_ns(named(&at, time)?, time)?)
+            } else {
+                // An earliest member time too far to hold: that member row
+                // is left out, as frames leave it out, and each value's
+                // earliest time read from the members' own rows.
+                Some(usable_firsts(asker, graph, times, table, &read).await?)
+            }
         }
         _ => None,
     };
@@ -843,6 +861,101 @@ async fn scanned(
         null_rows,
         pushed: Some(relation.clone()),
     })
+}
+
+/// `read`'s rows ordered by the values of `keys`, part by part, as the run
+/// orders the rows of a table it builds ([`grouped`], [`combined`]).
+fn in_values_order(read: &RecordBatch, keys: &[String]) -> Result<RecordBatch, CoreError> {
+    let compared = keys
+        .iter()
+        .map(|key| named(read, key).map(fallback::compared))
+        .collect::<Result<Vec<ArrayRef>, CoreError>>()?;
+    let converter = RowConverter::new(
+        compared
+            .iter()
+            .map(|values| SortField::new(values.data_type().clone()))
+            .collect(),
+    )
+    .map_err(|_| not_yet("value_type"))?;
+    let rows = converter
+        .convert_columns(&compared)
+        .map_err(|_| not_yet("value_type"))?;
+    let mut order: Vec<usize> = (0..read.num_rows()).collect();
+    order.sort_by(|a, b| rows.row(*a).cmp(&rows.row(*b)));
+    super::take_batch(read, &order)
+}
+
+/// The earliest time a member row holding each value of `read`, a grouped
+/// relation's answer, holds, read from the members' rows as the run reads
+/// them building a table itself: a time too far to hold is left out, and a
+/// value with no other member time has none.
+async fn usable_firsts(
+    asker: &Asker,
+    graph: &Graph,
+    times: &Times,
+    table: &ValueTable,
+    read: &RecordBatch,
+) -> Result<Vec<Option<i64>>, CoreError> {
+    let members = table
+        .columns
+        .last()
+        .ok_or_else(|| internal("a table of values links no column"))?;
+    let holding = graph
+        .table(&members.table)
+        .ok_or_else(|| internal("a table of values' members are not the graph's"))?;
+    let time = holding
+        .time_column
+        .as_ref()
+        .ok_or_else(|| internal("the members read for their times have none"))?;
+    // The value's columns on the members' rows, and in the answer: one
+    // column's, or each part's in the key's order.
+    let (held, given): (Vec<String>, Vec<String>) = if table.several() {
+        (
+            table.columns.iter().map(|c| c.column.clone()).collect(),
+            table.parts.clone(),
+        )
+    } else {
+        (vec![members.column.clone()], vec![table.key.clone()])
+    };
+    let mut wanted: BTreeSet<String> = held.iter().cloned().collect();
+    wanted.insert(time.clone());
+    let rows = rows_of(asker, None, times, holding, &holding.ordered(&wanted)).await?;
+    // Each value folded as a key is, on the members' rows and in the
+    // answer alike.
+    let exact: Vec<bool> = held
+        .iter()
+        .map(|c| {
+            holding.column(c).is_some_and(|c| {
+                c.exact_number.is_some() && c.received.to_arrow() == DataType::Utf8
+            })
+        })
+        .collect();
+    let folded = |batch: &RecordBatch, columns: &[String]| {
+        let parts = columns
+            .iter()
+            .map(|c| named(batch, c).map(Arc::clone))
+            .collect::<Result<Vec<_>, CoreError>>()?;
+        sdm_engine::fold::encode_arrays(&parts, &held, &exact)
+    };
+    let values = folded(&rows, &held)?;
+    let dated = times_ns(named(&rows, time)?, time)?;
+    let mut earliest: BTreeMap<&str, i64> = BTreeMap::new();
+    for (at, day) in dated.iter().enumerate() {
+        if let (true, Some(day)) = (values.is_valid(at), *day) {
+            earliest
+                .entry(values.value(at))
+                .and_modify(|first| *first = (*first).min(day))
+                .or_insert(day);
+        }
+    }
+    let keys = folded(read, &given)?;
+    Ok((0..keys.len())
+        .map(|at| {
+            keys.is_valid(at)
+                .then(|| earliest.get(keys.value(at)).copied())
+                .flatten()
+        })
+        .collect())
 }
 
 /// The values `linked` hold, grouped into the rows of `table`.
@@ -1271,9 +1384,55 @@ impl Built {
             .map_err(|_| internal("a draw of values does not make one batch"))
     }
 
-    /// Whether the run built the table and draws its values in memory.
-    pub(super) fn drawn_here(&self) -> bool {
-        self.pushed.is_none()
+    /// At most `limit` of the table's values, `columns` of them, drawn as
+    /// frames draw an entity table's rows: the rows, in the values' order,
+    /// permuted by the legacy generator of `seed`, the first `limit` kept in
+    /// that order; a seed past 32 bits refused as frames refuse it.
+    pub(super) fn permuted(
+        &self,
+        columns: &[String],
+        limit: usize,
+        seed: &Seed,
+    ) -> Result<RecordBatch, CoreError> {
+        let rows = self.rows.num_rows();
+        let drawn: Vec<usize> = if rows > limit {
+            let seed = seed
+                .to_u128()
+                .and_then(|seed| u32::try_from(seed).ok())
+                .ok_or_else(|| {
+                    CoreError::new(
+                        Sentence::SeedPastRange,
+                        "entity seed exceeds the legacy generator range",
+                    )
+                    .with_field("request", Detail::text("sample_entities"))
+                    .with_field("field", Detail::text("seed"))
+                    .with_field("max_seed", Detail::Scalar(Scalar::UInt64(u32::MAX as u64)))
+                })?;
+            sdm_engine::random::Mt19937::seeded(seed)
+                .permutation(rows)
+                .into_iter()
+                .take(limit)
+                .collect()
+        } else {
+            (0..rows).collect()
+        };
+        let indices = super::take_indices(&drawn);
+        let mut fields = Vec::new();
+        let mut arrays = Vec::new();
+        for name in columns {
+            let array = named(&self.rows, name)?;
+            fields.push(arrow_schema::Field::new(
+                name,
+                array.data_type().clone(),
+                true,
+            ));
+            arrays.push(
+                arrow_select::take::take(array.as_ref(), indices.as_ref(), None)
+                    .map_err(|_| internal("a draw of values cannot be taken"))?,
+            );
+        }
+        RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), arrays)
+            .map_err(|_| internal("a draw of values does not make one batch"))
     }
 
     /// The refusal of entities to predict for that are no value of the

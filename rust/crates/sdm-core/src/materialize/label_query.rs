@@ -255,7 +255,9 @@ pub(crate) async fn extract(
         .plan
         .clone()
         .ok_or_else(|| internal("an accepted query has no plan"))?;
-    let pushdown = frames.is_none() && asker.capabilities()?.grouped_relations;
+    let pushdown = frames.is_none()
+        && asker.capabilities()?.grouped_relations
+        && !super::values_keep_first(asker, &graph, &value_tables);
     let parts = pushdown && asker.capabilities()?.grouped_parts;
     let grouped = values::add(&mut graph, &value_tables, pushdown, parts, frames.as_ref())?;
     // Each key of several columns' combinations read from a source, as
@@ -527,11 +529,16 @@ pub(crate) async fn extract(
         None
     };
     let explicit_forecast = explicit.is_some();
+    // A table of groups, whoever built it, is drawn here, as frames draw
+    // it: every source then draws the same groups.
+    let groups = values.as_ref().and_then(|v| v.of(&entity.name));
     let sampled = if let Some(frame) = &frames {
         match &explicit {
             Some(keys) => frame.lookup(entity, keys, &columns)?,
             None => frame.entities(entity, &columns, trials, &seed)?,
         }
+    } else if let (Some(groups), None) = (groups, &explicit) {
+        groups.permuted(&columns, trials, &seed)?
     } else if let Some(keys) = explicit {
         let seeds = key_set(asker, sample::seeds(keys, vec![])?)?;
         let request = sample::by_pkey(entity, columns, seeds, false)?;

@@ -748,3 +748,113 @@ fn both_routes_give_the_same_rows_row_by_row() {
         );
     }
 }
+
+/// The membership rows of the customer's two groups at 2024-03-31, as
+/// [`sales::Read::members`] gives them: each past example's own sales up to
+/// its date.
+fn base_members() -> Vec<(String, String, String, String, String)> {
+    [
+        ["2023-12-02", "F 1", "F 1", "10.0", "2023-11-22"],
+        ["2024-01-01", "F 1", "F 1", "10.0", "2023-11-22"],
+        ["2024-01-31", "F 1", "F 1", "10.0", "2023-11-22"],
+        ["2024-03-01", "F 1", "F 1", "10.0", "2023-11-22"],
+        ["2024-03-01", "F 1", "F 1", "40.0", "2024-02-20"],
+        ["2024-03-01", "M 2", "M 2", "20.0", "2024-02-10"],
+    ]
+    .into_iter()
+    .map(|[a, b, c, d, e]| {
+        let text = |s: &str| s.to_owned();
+        (text(a), text(b), text(c), text(d), text(e))
+    })
+    .collect()
+}
+
+/// The customer's two groups' labels at 2024-03-31
+/// ([`each_group_is_labelled_by_the_sales_it_reaches`]).
+fn base_labels() -> Vec<(String, String, f64)> {
+    labelled(&[
+        ("F 1", "2023-12-02", 0.0),
+        ("F 1", "2024-01-01", 0.0),
+        ("F 1", "2024-01-31", 40.0),
+        ("F 1", "2024-03-01", 160.0),
+        ("M 2", "2024-03-01", 0.0),
+    ])
+}
+
+/// A sale with no date makes no membership row on any route, as frames
+/// leave an undated row of a dated table out: (M, 2), whose one sale is
+/// undated, is refused as absent.
+///
+/// Assumptions:
+/// - Sale 2, the only sale of (M, 2), holds no day; both groups asked.
+#[test]
+fn a_sale_with_no_date_makes_no_membership_row() {
+    let asked = Asked::genders_and_promotions(&BOTH).undated(2);
+    for (source, reason, fields) in asked.refusals(&SOURCES, None) {
+        assert_eq!(
+            reason.as_deref(),
+            Some("unknown_value"),
+            "{source}: {fields}"
+        );
+    }
+}
+
+/// A sale key held by two rows makes one membership row for each group,
+/// from the first row, on every route: sale 3's second row (999, dated
+/// 2024-01-21) makes none, and no example's input holds a membership row
+/// naming no sale.
+///
+/// Assumptions:
+/// - Sale 3 repeated after the other sales, keys left unchecked; asked at
+///   2024-03-31.
+/// - Counted by hand: the membership rows are those of the shop without
+///   the repeat ([`base_members`]).
+#[test]
+fn a_repeated_sale_key_makes_one_membership_row_from_its_first_row() {
+    let asked =
+        Asked::genders_and_promotions(&BOTH).with_row((Some(3), 3, Some(1), 999.0, Some(-40)));
+    for run in asked.runs(A_MONTH_LATER, &SOURCES) {
+        let read = asked.read(&run.payload);
+        assert_eq!(read.members("context"), base_members(), "{}", run.source);
+    }
+}
+
+/// A sale whose link names no customer, and a sale with no key, are in no
+/// group: the labels and membership rows are the shop's own, on every
+/// route.
+///
+/// Assumptions:
+/// - Sale 6 (500, 2024-02-15) of customer 9, who does not exist, and a sale
+///   with no key (700, 2024-02-15) of customer 3, both of promotion 1.
+#[test]
+fn a_sale_linking_no_customer_or_with_no_key_is_in_no_group() {
+    let asked = Asked::genders_and_promotions(&BOTH)
+        .with_row((Some(6), 9, Some(1), 500.0, Some(-15)))
+        .with_row((None, 3, Some(1), 700.0, Some(-15)));
+    for run in asked.runs(A_MONTH_LATER, &SOURCES) {
+        let read = asked.read(&run.payload);
+        assert_eq!(read.labels(), base_labels(), "{}", run.source);
+        assert_eq!(read.members("context"), base_members(), "{}", run.source);
+    }
+}
+
+/// A table on a part's path dated after a sale plays no part in the labels
+/// or in the membership rows' dates: promotion 1 started on 2024-02-25,
+/// after its sales 1 and 3, and (F, 1) is still an example from sale 1's
+/// day.
+///
+/// Assumptions:
+/// - The dated shop: promotions dated by their start; the window names the
+///   day sold, as sales have two dates.
+#[test]
+fn a_path_table_dated_after_a_sale_plays_no_part() {
+    let mut asked = Asked::genders_and_promotions(&BOTH).started_on(1, -5);
+    asked.query = "PREDICT SUM(sales.amount, 0, 30, days ON sales.sold_at) FOR EACH \
+                   (customers.gender, promotions.promotion_id)"
+        .into();
+    for run in asked.runs(A_MONTH_LATER, &SOURCES) {
+        let read = asked.read(&run.payload);
+        assert_eq!(read.labels(), base_labels(), "{}", run.source);
+        assert_eq!(read.members("context"), base_members(), "{}", run.source);
+    }
+}

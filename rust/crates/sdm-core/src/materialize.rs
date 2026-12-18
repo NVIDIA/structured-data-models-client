@@ -4705,7 +4705,9 @@ pub(crate) async fn one(
     };
     // A provider reading the core's grouped relations builds each table
     // itself; any other source's rows are read and grouped here.
-    let pushdown = frames.is_none() && asker.capabilities()?.grouped_relations;
+    let pushdown = frames.is_none()
+        && asker.capabilities()?.grouped_relations
+        && !values_keep_first(asker, &graph, &value_tables);
     let parts = pushdown && asker.capabilities()?.grouped_parts;
     let grouped = values::add(&mut graph, &value_tables, pushdown, parts, frames.as_ref())?;
     // Each key of several columns' combinations read from a source: the
@@ -5024,10 +5026,11 @@ pub(crate) async fn one(
         }
         Some(built)
     };
-    // The entity's table of values, and that table where the run built it
-    // itself and draws from it in memory.
+    // The entity's table of values, which the run draws from in memory
+    // whoever built it: a source building it is never asked to draw from
+    // it, so every source draws as frames draw.
     let values_entity = values.as_ref().and_then(|v| v.of(&entity.name));
-    let value_entity = values_entity.filter(|b| b.drawn_here());
+    let value_entity = values_entity;
 
     // The tables whose times bound the anchor: a temporal query's
     // aggregated tables; for a static query, every table with a time
@@ -6495,6 +6498,20 @@ pub(crate) async fn one(
     // No time, or each entity's own: no one anchor to say.
     let anchor = (!anchor_entity && anchor != TIME_MIN).then_some(anchor);
     Ok(Gathered::Request(gathered, source_query, report, anchor))
+}
+
+/// Whether a table of values reads a table whose key repeats, which the
+/// run keeps to one row a key ([`crate::kept`]): such values are grouped
+/// from the run's own reads, not by the source, which counts every row.
+fn values_keep_first(asker: &Asker, graph: &Graph, tables: &[values::ValueTable]) -> bool {
+    tables
+        .iter()
+        .flat_map(|table| &table.columns)
+        .any(|column| {
+            graph
+                .table(&column.table)
+                .is_some_and(|table| asker.keeps_first(&table.source))
+        })
 }
 
 /// `bounds`, read of the tables `bounded`. Where none of them holds a

@@ -76,7 +76,18 @@ pub fn payload_warned(
     call: &Value,
     indices: &RecordBatch,
 ) -> (Value, Vec<Value>) {
-    let (mut payloads, warnings) = steps_warned(graph, call, indices);
+    payload_given(graph, call, indices, None)
+}
+
+/// [`payload_warned`], the call's option values `values` given where
+/// they are, as [`refusal_given`] gives them.
+pub fn payload_given(
+    graph: Attachment,
+    call: &Value,
+    indices: &RecordBatch,
+    values: Option<&Value>,
+) -> (Value, Vec<Value>) {
+    let (mut payloads, warnings) = steps_given(graph, call, indices, values);
     (payloads.remove(0), warnings)
 }
 
@@ -87,14 +98,28 @@ pub fn steps_warned(
     call: &Value,
     indices: &RecordBatch,
 ) -> (Vec<Value>, Vec<Value>) {
-    let (handle, result) = run(
-        json!({"op": "materialize_frames", "graph": 1, "input": 2, "indices": 3}),
-        BTreeMap::from([
-            (AttachmentId(1), graph),
-            (AttachmentId(2), bytes(call)),
-            (AttachmentId(3), arrow(indices)),
-        ]),
-    );
+    steps_given(graph, call, indices, None)
+}
+
+/// [`steps_warned`], the call's option values `values` given where they
+/// are.
+fn steps_given(
+    graph: Attachment,
+    call: &Value,
+    indices: &RecordBatch,
+    values: Option<&Value>,
+) -> (Vec<Value>, Vec<Value>) {
+    let mut operation = json!({"op": "materialize_frames", "graph": 1, "input": 2, "indices": 3});
+    let mut attachments = BTreeMap::from([
+        (AttachmentId(1), graph),
+        (AttachmentId(2), bytes(call)),
+        (AttachmentId(3), arrow(indices)),
+    ]);
+    if let Some(values) = values {
+        operation["values"] = json!(4);
+        attachments.insert(AttachmentId(4), bytes(values));
+    }
+    let (handle, result) = run(operation, attachments);
     let OperationResult::Materialize(materialized) = result else {
         panic!("not materialized")
     };

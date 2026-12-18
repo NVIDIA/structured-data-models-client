@@ -1071,7 +1071,9 @@ impl Snapshot {
     /// A complete temporal neighborhood for label computation, without a
     /// provider, random draw, source scan or second adjacency index.
     /// The original LocalSampler query hop uses this same sanitized CSC
-    /// order and a native mapper keyed by (example, original source row).
+    /// order. Each key reaches the rows whose link names it, as a source's
+    /// join does: through a link of a table to itself, a key's own row is
+    /// none of them unless it names itself.
     pub fn temporal_rows(
         &self,
         edge: &GraphLink,
@@ -1111,15 +1113,6 @@ impl Snapshot {
                 .collect::<Result<Vec<_>, _>>()?
         };
         let mut selected = Vec::new();
-        let mut seen = BTreeSet::new();
-        if edge.child == edge.parent {
-            // The native mapper starts with all entity seeds, even for a
-            // self relationship, before appending reached temporal nodes.
-            for (batch, &row) in entities.iter().enumerate() {
-                selected.push((batch, row));
-                seen.insert((batch, row));
-            }
-        }
         for (batch, (&entity, window)) in entities.iter().zip(windows).enumerate() {
             let group = &adjacency.groups[entity];
             let held: Vec<usize> = if sorted {
@@ -1142,11 +1135,7 @@ impl Snapshot {
                     .filter(|&row| time[row].is_some_and(|at| window.holds(at)))
                     .collect()
             };
-            for row in held {
-                if edge.child != edge.parent || seen.insert((batch, row)) {
-                    selected.push((batch, row));
-                }
-            }
+            selected.extend(held.into_iter().map(|row| (batch, row)));
         }
         let source_rows = selected.iter().map(|&(_, row)| row).collect::<Vec<_>>();
         Ok(WalkedTable {

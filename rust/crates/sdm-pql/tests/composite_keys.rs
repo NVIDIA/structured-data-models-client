@@ -6,7 +6,7 @@
 //! a path, matched to links as sets and held in each link's pair order.
 
 use sdm_pql::ast::{self, Dated, JoinHop, Kind};
-use sdm_pql::{Mode, Permits, Unparsed, ValidatedQuery, parse};
+use sdm_pql::{Mode, Permits, Resolved, Unparsed, ValidatedQuery, parse};
 
 mod fixtures;
 #[path = "fixtures/paths.rs"]
@@ -624,5 +624,95 @@ fn a_sum_of_a_key_a_linked_part_or_a_text_part_stays_refused() {
             .map(|(code, _, _)| code)
             .collect();
         assert_eq!(codes, [code], "{text}");
+    }
+}
+
+/// A sum or an average of a number part of a key of several columns gives
+/// no warning that it is meant for numerical columns: the part is an
+/// ordinary column of numbers to the checks.
+///
+/// Assumptions:
+/// - `Stock.Day` is a whole number, part of `Stock`'s key of three columns,
+///   typed as an ID as a key's parts are, and in no link.
+#[test]
+fn a_sum_or_an_average_of_a_number_key_part_gives_no_type_warning() {
+    for aggr in ["SUM", "AVG"] {
+        let text = format!("PREDICT {aggr}(Stock.Day, 0, 30, days) FOR EACH Stores.StoreKey");
+        let warnings: Vec<_> = accepted(&text)
+            .validation_response
+            .warnings
+            .iter()
+            .map(|w| w.code)
+            .collect();
+        assert_eq!(warnings, Vec::<&str>::new(), "{text}");
+    }
+}
+
+/// A sum of an ID column that is no part of its table's key is still
+/// refused, and still warned that a sum is meant for numerical columns.
+///
+/// Assumptions:
+/// - `Sales.StoreKey` is an ID that `Sales`' key of one column does not
+///   hold; it ends only a link of several columns.
+#[test]
+fn a_sum_of_an_id_column_no_key_holds_is_still_warned() {
+    let text = "PREDICT SUM(Sales.StoreKey, 0, 30, days) FOR EACH Stores.StoreKey";
+    let schema = stores::schema();
+    let Resolved::Refused(response) =
+        paths::resolved(text, &schema, &schema, Vec::new(), &Stated::new())
+    else {
+        panic!("{text} was accepted");
+    };
+    let errors: Vec<_> = response.errors.iter().map(|e| e.code).collect();
+    let warnings: Vec<_> = response.warnings.iter().map(|w| w.code).collect();
+    assert_eq!(errors, ["PQL_TYPE_AGGREGATION_ON_KEY_COLUMN"]);
+    assert_eq!(warnings, ["PQL_TYPE_AGGREGATION_WANTS_NUMERIC"]);
+}
+
+/// The smallest or largest of a number part of a key of several columns
+/// gives no warning that it is meant for numerical, text and timestamp
+/// columns: the part is an ordinary column of numbers to the checks.
+///
+/// Assumptions:
+/// - `Stock.Day` is a whole number, part of `Stock`'s key of three columns,
+///   typed as an ID as a key's parts are, and in no link.
+#[test]
+fn the_smallest_or_largest_number_key_part_gives_no_type_warning() {
+    for aggr in ["MIN", "MAX"] {
+        let text = format!("PREDICT {aggr}(Stock.Day, 0, 30, days) FOR EACH Stores.StoreKey");
+        let warnings: Vec<_> = accepted(&text)
+            .validation_response
+            .warnings
+            .iter()
+            .map(|w| w.code)
+            .collect();
+        assert_eq!(warnings, Vec::<&str>::new(), "{text}");
+    }
+}
+
+/// The smallest or largest of an ID column that is no part of its table's
+/// key is still warned that it is meant for numerical, text and timestamp
+/// columns.
+///
+/// Assumptions:
+/// - `Sales.StoreKey` is an ID that `Sales`' key of one column does not
+///   hold; sales link to a budget by a pair, so a budget reaches them.
+#[test]
+fn the_smallest_or_largest_id_column_no_key_holds_is_still_warned() {
+    for aggr in ["MIN", "MAX"] {
+        let text = format!(
+            "PREDICT {aggr}(Sales.StoreKey, 0, 30, days) FOR EACH Budget.(StoreKey, Month)"
+        );
+        let warnings: Vec<_> = accepted(&text)
+            .validation_response
+            .warnings
+            .iter()
+            .map(|w| w.code)
+            .collect();
+        assert_eq!(
+            warnings,
+            ["PQL_TYPE_AGGREGATION_WANTS_NUMERIC_TEXT_OR_TIME"],
+            "{text}"
+        );
     }
 }

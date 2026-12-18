@@ -1039,12 +1039,12 @@ pub(crate) fn members(
         selects.push(format!("{value} AS {}", named(part + 1)));
         held.push(format!("{value} IS NOT NULL"));
     }
+    // A summed row with no date makes no membership row, as frames leave
+    // an undated row of a dated table out.
     if let Some(time) = &membership.time {
-        selects.push(format!(
-            "{summed}.{} AS {}",
-            d.identifier(time),
-            named(membership.columns.len() - 1)
-        ));
+        let date = format!("{summed}.{}", d.identifier(time));
+        selects.push(format!("{date} AS {}", named(membership.columns.len() - 1)));
+        held.push(format!("{date} IS NOT NULL"));
     }
     Ok(format!(
         "(SELECT DISTINCT {}\n{joined}\nWHERE {})",

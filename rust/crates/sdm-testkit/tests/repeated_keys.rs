@@ -10,6 +10,10 @@
 
 use std::path::PathBuf;
 
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Float32Type, Float64Type};
+use arrow_schema::DataType;
+
 use sdm_contract::data::{FallbackLimits, OptionalRequest};
 use sdm_testkit::case::{self, Case};
 use sdm_testkit::host::{self, Observed};
@@ -316,5 +320,172 @@ fn an_aggregation_counts_a_repeated_key_s_first_row_only() {
     assert_eq!(
         dropped(&observed),
         ["[orders: 1 of 101 rows dropped (1 with a repeated primary key)]"]
+    );
+}
+
+/// Each product's sales in the 30 days after an anchor.
+const SOLD: &str = "PREDICT SUM(lines.amount, 0, 30, days) FOR EACH products.pid";
+
+/// Products 1 to 3; lines 10 to 14, as `(lid, pid, amount, day)`: 10 of
+/// product 1, 5.0 on 2024-03-05; 11 of product 2, 3.0 on 03-06; 12 of
+/// product 1, 2.0 on 03-07; 13 of product 1 and 14 of product 2, 1.0 each
+/// on 02-20; lines 100 to 199 of product 3, 0.0 on 2023-06-01; then a
+/// second row of line 10, of product 2, 7.0 on 03-08. So one row in 106
+/// repeats a key.
+fn lines() -> Vec<String> {
+    vec![
+        "CREATE TABLE products AS SELECT i::BIGINT AS pid FROM range(1, 4) t(i)".into(),
+        "CREATE TABLE lines (lid BIGINT, pid BIGINT, amount DOUBLE, sold_at TIMESTAMP)".into(),
+        "INSERT INTO lines VALUES (10, 1, 5.0, TIMESTAMP '2024-03-05'), (11, 2, 3.0, TIMESTAMP \
+         '2024-03-06'), (12, 1, 2.0, TIMESTAMP '2024-03-07'), (13, 1, 1.0, TIMESTAMP \
+         '2024-02-20'), (14, 2, 1.0, TIMESTAMP '2024-02-20')"
+            .into(),
+        "INSERT INTO lines SELECT i::BIGINT, 3, 0.0, TIMESTAMP '2023-06-01' FROM range(100, 200) \
+         t(i)"
+            .into(),
+        "INSERT INTO lines VALUES (10, 2, 7.0, TIMESTAMP '2024-03-08')".into(),
+    ]
+}
+
+/// [`SOLD`] over [`lines`] on DuckDB, keys counted, for products 1 and 2,
+/// anchored at 2024-04-01.
+fn sold() -> Observed {
+    let mut given = asked(
+        lines(),
+        json!({"products": {"value": ["pid"]}, "lines": {"value": ["lid"]}}),
+        json!([[{"table": "lines", "column": "pid"}, {"table": "products", "column": "pid"}]]),
+        SOLD,
+        &[1, 2],
+    );
+    let core = given.core.as_mut().unwrap();
+    core.describe_source.as_mut().unwrap().source["time_columns"] =
+        json!({"lines": {"value": "sold_at"}, "products": {"value": null}});
+    core.materialize.as_mut().unwrap().anchor_time =
+        json!({"t": "ts", "v": "1711929600000000000", "unit": "ns", "zone": null});
+    host::run(&given, &bases()).unwrap()
+}
+
+/// The amounts of the lines in product `pid`'s prediction input, sorted.
+fn input_amounts(observed: &Observed, pid: &str) -> Vec<String> {
+    let materialized = observed.materialized.as_ref().expect("materialized");
+    let examples: Vec<String> = materialized["payload"]["predict"]["instance_table"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| text(&row[1]) == pid)
+        .map(|row| text(&row[0]))
+        .collect();
+    let mut amounts: Vec<String> = rows_of(observed, "predict", "lines")
+        .iter()
+        .filter(|row| examples.contains(&text(&row["instance_id"])))
+        .map(|row| text(&row["amount"]))
+        .collect();
+    amounts.sort();
+    amounts
+}
+
+/// A later row of a repeated key read for another parent is left out, not
+/// given the row kept, which is another parent's: each product's label
+/// and input hold its own lines only.
+///
+/// Assumptions:
+/// - [`lines`]; the source returns line 10's rows in the order they were
+///   written, so its first row, product 1's, is kept.
+/// - By hand, the 30 days after 2024-03-02: product 1 lines 10 (5.0) and
+///   12 (2.0), so 7.0; product 2 line 11, so 3.0, where giving it the row
+///   kept of line 10 would make 8.0.
+/// - Product 2's prediction input holds lines 14 (1.0) and 11 (3.0).
+#[test]
+fn a_later_row_of_a_repeated_key_read_for_another_parent_is_left_out() {
+    let observed = sold();
+    let label = |pid: &str| {
+        labels_of(&observed, pid)
+            .into_iter()
+            .find(|(anchor, _)| anchor.starts_with("2024-03-02"))
+            .map(|(_, label)| label)
+    };
+    assert_eq!(label("1").as_deref(), Some("7.0"), "{:?}", observed.answer);
+    assert_eq!(label("2").as_deref(), Some("3.0"));
+    assert_eq!(input_amounts(&observed, "2"), ["1.0", "3.0"]);
+    assert_eq!(input_amounts(&observed, "1"), ["1.0", "2.0", "5.0"]);
+    assert_eq!(
+        dropped(&observed),
+        ["[lines: 1 of 106 rows dropped (1 with a repeated primary key)]"]
+    );
+}
+
+/// Each gender's customers who joined in the 365 days after an anchor.
+const JOINED: &str = "PREDICT COUNT(customers.*, 0, 365, days) FOR EACH customers.gender";
+
+/// Customers 0 to 199, the even ones `M` and the odd ones `F`, customer `i`
+/// joined on 2023-07-01 plus `i` days; then a second row of customer 41,
+/// `M`, joined on 2023-08-20, and of customer 50, `X`, joined on
+/// 2023-07-02. So two rows in 202 repeat a key.
+fn genders() -> Vec<String> {
+    vec![
+        "CREATE TABLE customers AS SELECT i::BIGINT AS cid, CASE WHEN i % 2 = 0 THEN 'M' ELSE \
+         'F' END AS gender, TIMESTAMP '2023-07-01' + INTERVAL (i) DAY AS joined FROM range(0, \
+         200) t(i)"
+            .into(),
+        "INSERT INTO customers VALUES (41, 'M', TIMESTAMP '2023-08-20'), (50, 'X', TIMESTAMP \
+         '2023-07-02')"
+            .into(),
+    ]
+}
+
+/// The labels of [`JOINED`] over [`genders`] on DuckDB, keys counted, at
+/// 2023-08-01: each gender and its count.
+fn joined_labels() -> Vec<(String, f64)> {
+    let mut given = asked(
+        genders(),
+        json!({"customers": {"value": ["cid"]}}),
+        json!([]),
+        JOINED,
+        &[],
+    );
+    given
+        .core
+        .as_mut()
+        .unwrap()
+        .describe_source
+        .as_mut()
+        .unwrap()
+        .source["time_columns"] = json!({"customers": {"value": "joined"}});
+    let call = json!({"query": JOINED, "size": 100, "max_iterations": 1,
+        "anchor_time": {"t": "ts", "v": "1690848000000000000", "unit": "ns", "zone": null},
+        "anchor_entity": false, "seed": null, "unseeded": false});
+    let rows = host::labels_on(&given, &bases(), None, &call)
+        .unwrap()
+        .unwrap_or_else(|answer| panic!("no labels: {answer:?}"));
+    let entities = rows.column(0).as_string::<i32>();
+    let targets = rows.column(2);
+    let target = |row: usize| match targets.data_type() {
+        DataType::Float32 => f64::from(targets.as_primitive::<Float32Type>().value(row)),
+        DataType::Float64 => targets.as_primitive::<Float64Type>().value(row),
+        other => panic!("a count as {other}"),
+    };
+    let mut labels: Vec<(String, f64)> = (0..rows.num_rows())
+        .map(|row| (entities.value(row).to_owned(), target(row)))
+        .collect();
+    labels.sort_by(|a, b| a.0.cmp(&b.0));
+    labels
+}
+
+/// A count grouped by a column of a table whose key repeats counts each
+/// key's first row only, and a value only a dropped row holds is no group,
+/// on a source that groups the values itself.
+///
+/// Assumptions:
+/// - [`genders`] on DuckDB, which builds the table of genders itself and
+///   returns customer 41's rows in the order written.
+/// - By hand, the 365 days after 2023-08-01 hold customers 32 to 199: 84
+///   `M` and 84 `F`, customer 41 counted once, as `F`, its first row; its
+///   second row, `M`, would make `M` 85.
+/// - `X` is held by customer 50's second row alone, which is dropped.
+#[test]
+fn a_count_grouped_by_a_column_counts_each_key_s_first_row_only() {
+    assert_eq!(
+        joined_labels(),
+        [("F".to_owned(), 84.0), ("M".to_owned(), 84.0)]
     );
 }
