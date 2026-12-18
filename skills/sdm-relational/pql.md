@@ -74,6 +74,13 @@ the label of the last completed month. Match each result by `id` and
 `forecast_step` to the corresponding prediction window. Limit the chart's
 history separately from the data available for prediction.
 
+For several measures over the same groups and dates, build one query per
+measure. For example, sum quantities to predict units sold. Counting orders
+answers a different question. Check the requests against the same IDs,
+filters and prediction windows before calling the model. Match results by
+ID and period, label each measure with its unit and leave missing values
+blank. Keep successful predictions when another measure fails.
+
 A forecast takes one call per step, up to the 10,000-step maximum. In Python,
 set `sdm_client.decompose.MOST_PARTS = 30` to limit a forecast to 30 calls.
 For either clause, the entities scored in each part must fit in one call.
