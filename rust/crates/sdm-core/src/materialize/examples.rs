@@ -278,7 +278,11 @@ async fn run(
         .iter()
         .filter(|t| t.time_column.is_some())
         .collect::<Vec<_>>();
-    let default = time_bounds(&mut memo, &times, &bounded).await?.max;
+    // Where no table holds a time the engine can hold, the examples are
+    // refused as frames refuse such a table, as `materialize` refuses
+    // them, before an anchor is taken from the times.
+    let bounds = time_bounds(&mut memo, &times, &bounded).await?;
+    let default = dated(&asker, &times, &bounded, bounds).await?.max;
     let train_anchors = anchors(&context, temporal, default)?;
     let predict_anchors = anchors(&predict, temporal, default)?;
     if let Some((step, count)) = forecast {

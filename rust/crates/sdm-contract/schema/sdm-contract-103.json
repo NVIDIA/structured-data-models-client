@@ -16002,6 +16002,10 @@
           "description": "The provider reads the core's membership relations of a group\nacross tables ([`Relation::membership`]) exactly. Left out, `false`:\nthe core builds such tables from its own bounded reads.",
           "type": "boolean"
         },
+        "group_member_reads": {
+          "description": "The provider answers every read of a membership relation as of a\ntable: a grouping of it, and its rows by seeds, windows and limits,\nbeside the `scan` [`ProviderCapabilities::group_memberships`]\ndeclares. Left out, `false`: the provider is sent only that `scan`,\nand the core holds the group's rows.",
+          "type": "boolean"
+        },
         "grouped_parts": {
           "description": "The provider reads grouped relations of several columns\n([`Grouped::parts`]) exactly. Left out, `false`: the core builds\nsuch tables itself and never asks the provider for one.",
           "type": "boolean"
@@ -17583,6 +17587,9 @@
         "unlinked_rows_missing_several_unmatched_one",
         "unlinked_rows_missing_several_unmatched_several",
         "unlinked_rows_uncounted",
+        "unlinked_rows_unmatched_one_group",
+        "unlinked_rows_unmatched_several_group",
+        "unlinked_rows_uncounted_group",
         "schema_link_unread",
         "wire_reserved_one",
         "wire_reserved_several",

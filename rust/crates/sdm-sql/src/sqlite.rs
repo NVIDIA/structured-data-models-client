@@ -239,6 +239,7 @@ impl SqlDialect for Sqlite {
             derived_relations: true,
             grouped_relations: true,
             group_memberships: true,
+            group_member_reads: true,
             grouped_parts: true,
             derived_times: false,
             join_paths: true,
@@ -427,7 +428,7 @@ impl SqlDialect for Sqlite {
             ordered(""),
             identifier(BATCH_COLUMN),
             ordered("t."),
-            table = read.table,
+            table = numbered(read),
         )
     }
 
@@ -444,7 +445,7 @@ impl SqlDialect for Sqlite {
         if unique {
             return read.joined();
         }
-        let table = &read.table;
+        let table = &numbered(read);
         let matching = read.seed_join("", "==");
         let counted = if marked(read.seeds, SEED_BATCH, SEED_COUNT_UNREAD) {
             String::new()
@@ -600,6 +601,24 @@ fn draw_order(table: &Relation, key: &[String], key_dtype: Option<Dtype>) -> Dra
         text(one),
         u8::from(integer),
     ))
+}
+
+/// `read`'s table as a statement picking rows by `rowid` reads it: a
+/// membership relation, a subquery holding none, with its rows numbered by
+/// all its columns, so each read of it numbers them alike.
+fn numbered(read: &SeedRead<'_>) -> String {
+    match &read.relation.membership {
+        Some(membership) => {
+            let all: Vec<String> = membership.columns.iter().map(|c| identifier(c)).collect();
+            format!(
+                "(SELECT ROW_NUMBER() OVER (ORDER BY {}) AS rowid, * FROM {} AS {})",
+                all.join(", "),
+                read.table,
+                identifier("__kumo_n")
+            )
+        }
+        None => read.table.clone(),
+    }
 }
 
 /// Normalize the clock without letting SQLite round fractional seconds to milliseconds.

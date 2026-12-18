@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 mod groups;
 use groups::{
     ANCHOR_NS, Asked, DAY_NS, FAR_JOIN, context_labels, dated_rows, frames, frames_of, graph_of,
-    repository, shop,
+    grouped_requests, repository, scans_only, shop,
 };
 
 /// Every source a group is asked on.
@@ -357,6 +357,63 @@ fn the_labels_at_an_anchor_take_a_city_only_once_one_of_its_customers_joined() {
             ("Paris".to_owned(), 80.0)
         ]
     );
+}
+
+/// A source that builds the table of cities itself and answers nothing
+/// but scans is asked each read of the table once in a run: the read with
+/// each city's count and first join, on both routes, and on the
+/// materialize route the cities the examples name. The run draws the
+/// cities itself, so the source is asked for no sample of them. The labels
+/// are those of every other source.
+///
+/// Assumptions:
+/// - The source is DuckDB declaring no optional request and the in-memory
+///   fallback ([`scans_only`]), which reads the cities by scans; it was
+///   asked for the cities alone three times on each route before.
+/// - Customers are dated by `joined`; the labels are [`dated_labels`], and
+///   at day -90 (2023-12-02) Nice's 0.0 and Paris's 6.0, Lyon's one
+///   customer not yet joined.
+#[test]
+fn a_source_building_the_cities_is_asked_each_read_of_them_once() {
+    let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
+    let cities = Asked::cities();
+    let counted = json!({"request": "scan", "columns": ["city", "__kumo_rows", "__kumo_first"],
+        "filters": [], "limit": null});
+    let observed = host::run_declaring(&cities.case(true), &bases, &scans_only()).unwrap();
+    let materialized = observed
+        .materialized
+        .as_ref()
+        .unwrap_or_else(|| panic!("not materialized: {:?}", observed.answer));
+    assert_eq!(context_labels(&materialized["payload"]), dated_labels());
+    assert_eq!(
+        grouped_requests(&observed.fetches),
+        [
+            counted.clone(),
+            json!({"request": "scan", "columns": ["city"], "filters": ["key_in"],
+                "limit": 1_000_001}),
+        ]
+    );
+    let call = json!({"query": cities.query, "size": 10, "max_iterations": 1,
+        "anchor_time": {"t": "ts", "v": (ANCHOR_NS - 90 * DAY_NS).to_string(), "unit": "ns",
+            "zone": null},
+        "anchor_entity": false, "seed": null, "unseeded": false});
+    let (fetches, labels) =
+        host::labels_fetched(&cities.case(true), &bases, Some(&scans_only()), &call).unwrap();
+    let rows = labels.unwrap_or_else(|answer| panic!("not labelled: {answer:?}"));
+    let names = rows.column(0).as_string::<i32>();
+    let values = rows.column(2);
+    let mut found: Vec<(String, f64)> = (0..rows.num_rows())
+        .map(|row| {
+            let label = match values.data_type() {
+                DataType::Float32 => f64::from(values.as_primitive::<Float32Type>().value(row)),
+                _ => values.as_primitive::<Float64Type>().value(row),
+            };
+            (names.value(row).to_owned(), label)
+        })
+        .collect();
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(found, [("Nice".to_owned(), 0.0), ("Paris".to_owned(), 6.0)]);
+    assert_eq!(grouped_requests(&fetches), [counted]);
 }
 
 /// A city whose earliest customer joined on a day too far to hold, beside

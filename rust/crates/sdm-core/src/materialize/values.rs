@@ -40,6 +40,8 @@
 
 mod membership;
 
+pub(super) use membership::{member_folds, serve};
+
 use super::*;
 use crate::fallback;
 use arrow_row::{OwnedRow, RowConverter, SortField};
@@ -69,6 +71,9 @@ pub(super) struct ValueTable {
     /// Where the table is a group across tables: how its rows are made
     /// ([`membership`]).
     pub group: Option<GroupPlan>,
+    /// Whether the source serves the group's membership table on every
+    /// read, and groups it into the group's table ([`membership::serve`]).
+    pub served: bool,
 }
 
 impl ValueTable {
@@ -126,6 +131,7 @@ pub(super) fn tables(tables: &[QueryTable]) -> Vec<ValueTable> {
             columns: t.columns.clone(),
             entity: t.entity.clone(),
             group: t.group.clone(),
+            served: false,
         })
         .collect()
 }
@@ -625,6 +631,11 @@ pub(super) async fn build(
                 table,
                 group,
             };
+            // The membership rows are the source's, read on demand.
+            if table.served {
+                built.push(made.served().await?);
+                continue;
+            }
             let (table_built, members) = made.build().await?;
             // The membership table is read as the group's table is.
             if frames.is_none() {
@@ -828,26 +839,8 @@ async fn scanned(
                 .table(&entity.table)
                 .ok_or_else(|| internal("the entity's table is not the graph's"))?;
             // A row missing a part of a combination holds none.
-            let missing: Vec<Filter> = table
-                .columns
-                .iter()
-                .map(|c| Filter::IsNull {
-                    column: c.column.clone(),
-                })
-                .collect();
-            let filters = match <[Filter; 1]>::try_from(missing) {
-                Ok(one) => one.to_vec(),
-                Err(several) => vec![Filter::AnyOf { filters: several }],
-            };
-            let nulls = ask(
-                asker,
-                DataRequest::CountRows {
-                    table: holding.source.plain(),
-                    filters,
-                },
-            )
-            .await?;
-            usize::try_from(row_count(&nulls)?).unwrap_or(usize::MAX)
+            let columns: Vec<String> = table.columns.iter().map(|c| c.column.clone()).collect();
+            null_count(asker, holding, &columns).await?.unwrap_or(0)
         }
         None => 0,
     };
@@ -956,6 +949,84 @@ async fn usable_firsts(
                 .flatten()
         })
         .collect())
+}
+
+/// How many rows of `holding` hold no value in some one of `columns`:
+/// counted by the source where it declares the null test (and `any_of`
+/// for several columns); else by a read of the columns within the
+/// fallback's limits where it declares them, none past them; else not
+/// counted.
+async fn null_count(
+    asker: &Asker,
+    holding: &Table,
+    columns: &[String],
+) -> Result<Option<usize>, CoreError> {
+    use sdm_contract::data::FilterKind;
+    let can = asker.capabilities()?;
+    let missing: Vec<Filter> = columns
+        .iter()
+        .map(|column| Filter::IsNull {
+            column: column.clone(),
+        })
+        .collect();
+    if can.filters.contains(&FilterKind::IsNull)
+        && (missing.len() == 1 || can.filters.contains(&FilterKind::AnyOf))
+    {
+        let filters = match <[Filter; 1]>::try_from(missing) {
+            Ok(one) => one.to_vec(),
+            Err(several) => vec![Filter::AnyOf { filters: several }],
+        };
+        let nulls = ask(
+            asker,
+            DataRequest::CountRows {
+                table: holding.source.plain(),
+                filters,
+            },
+        )
+        .await?;
+        return Ok(Some(
+            usize::try_from(row_count(&nulls)?).unwrap_or(usize::MAX),
+        ));
+    }
+    if can.fallback.is_none() {
+        return Ok(None);
+    }
+    let limits = asker.fallback_limits()?;
+    let request = DataRequest::Scan {
+        table: holding.source.plain(),
+        columns: columns.to_vec(),
+        filters: Vec::new(),
+        limit: Some(limits.max_rows.saturating_add(1)),
+    };
+    let budget = |rows: u64| Budget {
+        rows: limits.max_rows.saturating_add(1).saturating_sub(rows),
+        bytes: limits.max_bytes,
+        copies: 1,
+        per_row: 0,
+        past_rows: fallback::over(&request, "max_rows", limits.max_rows),
+        past_bytes: fallback::over(&request, "max_bytes", limits.max_bytes),
+    };
+    let mut scan = asker.fetch_within(request.clone(), budget(0))?;
+    let (mut rows, mut nulls) = (0u64, 0usize);
+    while let Some(reply) = scan.next_page(budget(rows)).await {
+        let data = match crate::describe::data(reply, "scan") {
+            Ok(data) => data,
+            // Rows past the limits are not read.
+            Err(error) if error.sentence == Sentence::FallbackLimit => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        for batch in data.batches {
+            rows = rows.saturating_add(batch.num_rows() as u64);
+            let held = columns
+                .iter()
+                .map(|column| named(&batch, column))
+                .collect::<Result<Vec<_>, CoreError>>()?;
+            nulls += (0..batch.num_rows())
+                .filter(|&row| held.iter().any(|values| values.is_null(row)))
+                .count();
+        }
+    }
+    Ok((rows <= limits.max_rows).then_some(nulls))
 }
 
 /// The values `linked` hold, grouped into the rows of `table`.

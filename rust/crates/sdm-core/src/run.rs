@@ -804,6 +804,12 @@ impl Asker {
         folds.is_some_and(|folds| relations.any(|relation| folds.folds(relation)))
     }
 
+    /// Whether `column` of `relation` is a hidden column of a folded key.
+    pub(crate) fn folds_column(&self, relation: &Relation, column: &str) -> bool {
+        let folds = lock(&self.shared).folds.clone();
+        folds.is_some_and(|folds| folds.folds_column(relation, column))
+    }
+
     pub(crate) fn holds(&self, relation: &Relation) -> bool {
         lock(&self.shared).held.contains_key(relation)
     }

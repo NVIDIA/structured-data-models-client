@@ -174,17 +174,23 @@ pub(crate) async fn extract(
         }
     }
     // Each key of several columns folded into one hidden column, which
-    // every read of a source folds alike (`composite-keys.md`). A frame
-    // graph's description was folded as the graph was prepared.
+    // every read of a source folds alike (`composite-keys.md`). A part the
+    // source stores as text, and the run reads as a time, is folded as that
+    // time. A frame graph's description was folded as the graph was
+    // prepared.
     let mut folds = match &frames {
         Some(frames) => frames.folds().to_vec(),
         None => {
             super::derived::validate_paths(asker, &inputs.description).await?;
             let folded = sdm_schema::fold::operational(&inputs.description);
-            asker.fold(crate::folding::Folds::new(
-                &folded.folds,
-                &folded.description,
-            ));
+            asker.fold(
+                crate::folding::Folds::new(&folded.folds, &folded.description).times_of(
+                    &folded.description,
+                    &crate::folding::timed_keys(&folded.folds, &folded.description),
+                    crate::describe::text_reader(&inputs.facts)?,
+                    asker.capabilities()?.text_times == Some(TextTimes::ClientRules),
+                ),
+            );
             inputs.description = folded.description;
             folded.folds
         }
@@ -221,11 +227,24 @@ pub(crate) async fn extract(
     )?;
     // A key of several columns the entity names, in declared order.
     let composite_parts = validation.entity_parts();
-    let value_tables = values::tables(validation.plan.as_ref().map_or(&[], |p| &p.tables));
+    let mut value_tables = values::tables(validation.plan.as_ref().map_or(&[], |p| &p.tables));
+    // A group whose membership rows the source serves is read through them.
+    if frames.is_none() {
+        values::serve(
+            &mut value_tables,
+            &graph,
+            asker.capabilities()?,
+            &inputs.description,
+        )?;
+    }
+    let served = value_tables.iter().any(|t| t.served);
     // A table of several columns' combinations is read by the column they
     // fold into, as a key of several columns is.
     let value_folds = values::folds(&value_tables);
-    let timed = values::timed_parts(&value_tables, &graph, &folds);
+    // The parts read as times from a source's text: of each key of several
+    // columns, then of each group's.
+    let mut timed = crate::folding::timed_keys(&folds, &inputs.description);
+    timed.extend(values::timed_parts(&value_tables, &graph, &folds));
     let combined = !value_folds.is_empty();
     if combined {
         folds.extend(value_folds.iter().cloned());
@@ -262,7 +281,7 @@ pub(crate) async fn extract(
     let grouped = values::add(&mut graph, &value_tables, pushdown, parts, frames.as_ref())?;
     // Each key of several columns' combinations read from a source, as
     // `one` registers them.
-    if combined && frames.is_none() {
+    if (combined || served) && frames.is_none() {
         let reader = crate::describe::text_reader(&inputs.facts)?;
         let utc = asker.capabilities()?.text_times == Some(TextTimes::ClientRules);
         let mut read = crate::folding::Folds::new(&folds, &inputs.description).times_of(
@@ -272,6 +291,15 @@ pub(crate) async fn extract(
             utc,
         );
         for pushed in values::pushed_folds(&value_tables, &grouped, &graph) {
+            read = read.with_column(
+                &pushed.source,
+                &pushed.column,
+                &pushed.parts,
+                &pushed.exact,
+                &pushed.types,
+            );
+        }
+        for pushed in values::member_folds(&value_tables, &graph)? {
             read = read.with_column(
                 &pushed.source,
                 &pushed.column,

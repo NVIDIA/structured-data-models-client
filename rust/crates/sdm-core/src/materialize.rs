@@ -4621,17 +4621,22 @@ pub(crate) async fn one(
     // Each key of several columns, and each foreign key of several, folded
     // into one hidden column of its table, which the graph, the query and
     // the labels read as any other key; a source's rows are read with the
-    // key's columns and folded alike (`composite-keys.md`).
-    // A frame graph's description was folded as the graph was prepared.
+    // key's columns and folded alike (`composite-keys.md`). A part the
+    // source stores as text, and the run reads as a time, is folded as that
+    // time. A frame graph's description was folded as the graph was prepared.
     let mut folds = if let Some(frames) = &frames {
         frames.folds().to_vec()
     } else {
         derived::validate_paths(asker, &description).await?;
         let folded = sdm_schema::fold::operational(&description);
-        asker.fold(crate::folding::Folds::new(
-            &folded.folds,
-            &folded.description,
-        ));
+        asker.fold(
+            crate::folding::Folds::new(&folded.folds, &folded.description).times_of(
+                &folded.description,
+                &crate::folding::timed_keys(&folded.folds, &folded.description),
+                crate::describe::text_reader(&facts)?,
+                asker.capabilities()?.text_times == Some(TextTimes::ClientRules),
+            ),
+        );
         description = folded.description;
         folded.folds
     };
@@ -4683,12 +4688,25 @@ pub(crate) async fn one(
     let composite_parts = validation.entity_parts();
     // The tables of a column's values the query was resolved with, each
     // added to the graph with its links (`per-value-entities.md`).
-    let value_tables = values::tables(validation.plan.as_ref().map_or(&[], |p| &p.tables));
+    let mut value_tables = values::tables(validation.plan.as_ref().map_or(&[], |p| &p.tables));
+    // A group whose membership rows the source serves is read through them.
+    if frames.is_none() {
+        values::serve(
+            &mut value_tables,
+            &graph,
+            asker.capabilities()?,
+            &description,
+        )?;
+    }
+    let served = value_tables.iter().any(|t| t.served);
     // A table of several columns' combinations is keyed, and linked to the
     // columns, by the column they fold into: read as a key of several
     // columns is, by the engine and from a source.
     let value_folds = values::folds(&value_tables);
-    let timed = values::timed_parts(&value_tables, &graph, &folds);
+    // The parts read as times from a source's text: of each key of several
+    // columns, then of each group's.
+    let mut timed = crate::folding::timed_keys(&folds, &description);
+    timed.extend(values::timed_parts(&value_tables, &graph, &folds));
     let combined = !value_folds.is_empty();
     if combined {
         folds.extend(value_folds.iter().cloned());
@@ -4713,8 +4731,8 @@ pub(crate) async fn one(
     // Each key of several columns' combinations read from a source: the
     // table holding the columns', its parts the source stores as text read
     // as times, and the table of combinations' own where the source builds
-    // it.
-    if combined && frames.is_none() {
+    // it. Each key's parts read as times are registered again with them.
+    if (combined || served) && frames.is_none() {
         let reader = crate::describe::text_reader(&facts)?;
         let utc = asker.capabilities()?.text_times == Some(TextTimes::ClientRules);
         let mut read = crate::folding::Folds::new(&folds, &description).times_of(
@@ -4724,6 +4742,15 @@ pub(crate) async fn one(
             utc,
         );
         for pushed in values::pushed_folds(&value_tables, &grouped, &graph) {
+            read = read.with_column(
+                &pushed.source,
+                &pushed.column,
+                &pushed.parts,
+                &pushed.exact,
+                &pushed.types,
+            );
+        }
+        for pushed in values::member_folds(&value_tables, &graph)? {
             read = read.with_column(
                 &pushed.source,
                 &pushed.column,
@@ -4820,6 +4847,12 @@ pub(crate) async fn one(
         Err(err) => return Err(err),
     };
     let asked = asked(&validated, &plan)?;
+    // The group the query asks for, as it writes it, which a refused ID of
+    // it is said against.
+    let group_written = validated
+        .value_entity
+        .as_ref()
+        .map(composite::group_written);
     let mut original_indices = indices.clone();
     let indices = if composite_parts.is_empty() {
         indices
@@ -4831,7 +4864,13 @@ pub(crate) async fn one(
         if validated.value_entity.is_none() {
             composite::validate(asker, table, frames.as_ref(), &composite_parts).await?;
         }
-        composite::indices(&indices, table, frames.as_ref(), &composite_parts)?
+        composite::indices(
+            &indices,
+            table,
+            frames.as_ref(),
+            &composite_parts,
+            group_written.as_deref(),
+        )?
     };
     // A column of the entity's row in a windowed target is read as it is
     // now at every anchor (D4, owner, 3 Dec), which can leak; said.
@@ -5291,7 +5330,13 @@ pub(crate) async fn one(
                 }
             }
             if !composite_parts.is_empty() {
-                return composite::indices(&indices, entity, frames.as_ref(), &composite_parts);
+                return composite::indices(
+                    &indices,
+                    entity,
+                    frames.as_ref(),
+                    &composite_parts,
+                    group_written.as_deref(),
+                );
             }
             let held = match &frames {
                 Some(frames) => frames.column_type(&entity.name, &key)?,

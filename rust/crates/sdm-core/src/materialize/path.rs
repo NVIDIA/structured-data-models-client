@@ -45,21 +45,26 @@ pub(super) type TotalKey = (labels::Aggregation, Option<String>, Option<Offset>,
 /// declares join path reads, the run reads no frames, and no table of the
 /// route is one the run holds (answered in memory, a step at a time), one
 /// whose time the run derives (a column no source holds), one whose key
-/// repeats (kept to one row a key, a step at a time), or one whose key of
-/// several columns the run folds.
+/// repeats (kept to one row a key, a step at a time); nor where it joins on
+/// a column the run folds from several, or aggregates a table folding one.
 pub(super) fn in_one(asker: &Asker, times: &Times, fetch: &Fetch<'_>) -> Result<bool, CoreError> {
     if times.frames.is_some() || !asker.capabilities()?.join_paths {
         return Ok(false);
     }
     let hops = fetch.hops()?;
-    let mut tables = hops
+    let tables = hops
         .iter()
         .map(|hop| &hop.read.table.source)
         .chain([&fetch.table.source]);
+    let joins_folded = hops.iter().any(|hop| {
+        let table = &hop.read.table.source;
+        asker.folds_column(table, &hop.read.from) || asker.folds_column(table, &hop.to)
+    });
     Ok(!tables
         .clone()
         .any(|table| asker.holds(table) || asker.derives(table) || asker.keeps_first(table))
-        && !asker.folds_any(&mut tables))
+        && !joins_folded
+        && !asker.folds_any(std::iter::once(&fetch.table.source)))
 }
 
 /// The key of `windowed`'s answer where the source sums it exactly

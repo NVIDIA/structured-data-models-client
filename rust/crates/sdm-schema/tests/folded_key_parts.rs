@@ -29,21 +29,16 @@ fn column(name: &str, dtype: Dtype, stype: Stype) -> DescribedColumn {
     }
 }
 
-/// `lanes`, keyed by `(shop, name)`, a number and text before they are
-/// key parts, with its keys marked.
-fn marked() -> SourceDescription {
-    let mut description = SourceDescription {
+/// `lanes` of `columns`, keyed by `key`, its keys not marked yet.
+fn lanes(columns: Vec<DescribedColumn>, key: [&str; 2]) -> SourceDescription {
+    SourceDescription {
         inference: None,
         tables: vec![DescribedTable {
             calculated_columns: Vec::new(),
             name: "lanes".into(),
             source: Relation::of(vec!["lanes".into()]),
-            columns: vec![
-                column("shop", Dtype::Int, Stype::Numerical),
-                column("name", Dtype::String, Stype::Text),
-                column("size", Dtype::Int, Stype::Numerical),
-            ],
-            primary_key: vec!["shop".into(), "name".into()],
+            columns,
+            primary_key: key.map(str::to_owned).to_vec(),
             time_column: None,
             later_time_columns: Vec::new(),
             unique_columns: Vec::new(),
@@ -52,7 +47,20 @@ fn marked() -> SourceDescription {
             duplicate_keys: None,
         }],
         links: Vec::new(),
-    };
+    }
+}
+
+/// `lanes`, keyed by `(shop, name)`, a number and text before they are
+/// key parts, with its keys marked.
+fn marked() -> SourceDescription {
+    let mut description = lanes(
+        vec![
+            column("shop", Dtype::Int, Stype::Numerical),
+            column("name", Dtype::String, Stype::Text),
+            column("size", Dtype::Int, Stype::Numerical),
+        ],
+        ["shop", "name"],
+    );
     assemble::mark_keys(&mut description);
     description
 }
@@ -63,7 +71,7 @@ fn meanings(description: &SourceDescription) -> Vec<(&str, Stype, Option<Stype>)
     description.tables[0]
         .columns
         .iter()
-        .filter(|c| ["shop", "name", "size"].contains(&c.name.as_str()))
+        .filter(|c| ["shop", "name", "size", "opened"].contains(&c.name.as_str()))
         .map(|c| (c.name.as_str(), c.stype, c.stype_before_key))
         .collect()
 }
@@ -97,4 +105,34 @@ fn the_parts_of_a_folded_key_stay_identifiers_when_a_run_marks_the_keys_again() 
             ("size", Stype::Numerical, None),
         ]
     );
+}
+
+/// A part held as text the run reads as a time, as SQLite holds a
+/// timestamp, keeps its meaning, as a date part does. One an earlier
+/// marking made an identifier gets its meaning back. Being a key part, it
+/// does not become the table's time column.
+///
+/// Assumptions:
+/// - `opened` is text meaning a timestamp; `shop` a number.
+#[test]
+fn a_part_held_as_text_read_as_a_time_keeps_its_meaning() {
+    let columns = vec![
+        column("shop", Dtype::Int, Stype::Numerical),
+        column("opened", Dtype::String, Stype::Timestamp),
+    ];
+    let mut fresh = lanes(columns.clone(), ["shop", "opened"]);
+    let mut earlier = lanes(columns, ["shop", "opened"]);
+    earlier.tables[0].columns[1].stype = Stype::Id;
+    earlier.tables[0].columns[1].stype_before_key = Some(Stype::Timestamp);
+
+    assemble::mark_keys(&mut fresh);
+    assemble::mark_keys(&mut earlier);
+
+    let kept = [
+        ("shop", Stype::Id, Some(Stype::Numerical)),
+        ("opened", Stype::Timestamp, None),
+    ];
+    assert_eq!(meanings(&fresh), kept);
+    assert_eq!(meanings(&earlier), kept);
+    assert_eq!(earlier.tables[0].time_column, None);
 }

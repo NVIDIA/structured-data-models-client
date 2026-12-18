@@ -54,6 +54,25 @@ pub const SALE_PROMOTIONS: [(i64, i64, i64); 7] = [
     (7, 5, 1),
 ];
 
+/// One row of the bridge with the channel it came by, where the shop holds
+/// channels: `(link_id, sale_id, promotion_id, channel)`, none for a
+/// missing channel.
+pub type Link = (i64, i64, i64, Option<&'static str>);
+
+/// [`SALE_PROMOTIONS`], each with the channel it came by: sale 1 had
+/// promotion 1 on the web and 2 on the app; sale 2 had 2 on the web; sale 3
+/// had 1 on the app, 2 on the web and 1 on the web; sale 5 had 1 on the
+/// app.
+pub const CHANNELS: [Link; 7] = [
+    (1, 1, 1, Some("web")),
+    (2, 1, 2, Some("app")),
+    (3, 2, 2, Some("web")),
+    (4, 3, 1, Some("app")),
+    (5, 3, 2, Some("web")),
+    (6, 3, 1, Some("web")),
+    (7, 5, 1, Some("app")),
+];
+
 /// The day each sale of [`SALES`] was paid, in their order, where the shop
 /// is dated ([`Asked::dated`]): two days after it was sold, but sale 2,
 /// sold on 2024-02-10, paid on 2024-03-06, after the anchor.
@@ -98,6 +117,9 @@ pub struct Asked {
     /// The day each promotion started where the shop is dated: [`STARTS`]
     /// unless moved ([`Asked::started_on`]).
     starts: [i64; 2],
+    /// The bridge's rows with their channels, where the shop holds them
+    /// ([`Asked::promotions_and_channels`]).
+    channels: Option<Vec<Link>>,
 }
 
 /// The shop's sales as [`SALES`] holds them.
@@ -124,6 +146,36 @@ pub struct Run {
 }
 
 impl Run {
+    /// What the source's driver returned for reads of a membership
+    /// relation: `(rows returned, seed rows bound for them, statements
+    /// bound no seeds)`. None on frames and the memory provider.
+    pub fn membership_reads(&self) -> Option<(u64, u64, u64)> {
+        let capture = &self.driver.as_ref()?["capture"];
+        let listed = |field: &str| capture[field].as_array().cloned().unwrap_or_default();
+        let (mut rows, mut seeds, mut unseeded) = (0, 0, 0);
+        let bindings = listed("bindings");
+        for statement in listed("statements") {
+            let sql = statement["sql"].as_str().unwrap_or_default();
+            if !sql.contains("AS \"__kumo_member_row\"") {
+                continue;
+            }
+            rows += statement["results"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r["rows"].as_u64())
+                .sum::<u64>();
+            let bound: u64 = bindings
+                .iter()
+                .filter(|b| b["handle"] == statement["handle"])
+                .filter_map(|b| b["rows"].as_u64())
+                .sum();
+            seeds += bound;
+            unseeded += u64::from(bound == 0);
+        }
+        Some((rows, seeds, unseeded))
+    }
+
     /// How many keys each windowed read of `table` was seeded with, in the
     /// order read: each key set the source's driver bound with a window's
     /// `end` among its columns, for a statement joining `table`. None on
@@ -161,6 +213,31 @@ impl Run {
     /// asks no forecast.
     pub fn payloads(&self) -> Vec<&Value> {
         std::iter::once(&self.payload).chain(&self.steps).collect()
+    }
+
+    /// The columns read by each `scan` of a grouping of a membership
+    /// relation: the group's table as the source groups it.
+    pub fn groupings(&self) -> Vec<Vec<String>> {
+        self.fetches
+            .iter()
+            .map(|fetch| &fetch["request"])
+            .filter(|request| {
+                request["request"] == "scan"
+                    && request["table"]["group"]["sides"]
+                        .as_array()
+                        .is_some_and(|sides| {
+                            sides.iter().any(|s| !s["table"]["membership"].is_null())
+                        })
+            })
+            .map(|request| {
+                request["columns"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|c| c.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .collect()
     }
 
     /// Each request read, as `(kind, table's name parts joined by dots,
@@ -254,7 +331,71 @@ impl Asked {
             paid: PAID,
             rows: sales(),
             starts: STARTS,
+            channels: None,
         }
+    }
+
+    /// Each promotion a sale had through the bridge and the channel of the
+    /// same bridge row, both written along the bridge, asked for the group
+    /// `(promotion, channel)`.
+    pub fn promotions_and_channels(promotion: i64, channel: &str) -> Asked {
+        Asked::paired(
+            "sales.sale_id -> sale_promotions.sale_id -> sale_promotions.promotion_id",
+            ("sale_promotions", "promotion_id"),
+            Arc::new(Int64Array::from(vec![promotion])),
+            channel,
+        )
+    }
+
+    /// [`Asked::promotions_and_channels`], the promotion read by its name,
+    /// one step past the bridge row, asked for the group `(name, channel)`.
+    pub fn names_and_channels(name: &str, channel: &str) -> Asked {
+        Asked::paired(
+            "sales.sale_id -> sale_promotions.sale_id -> sale_promotions.promotion_id -> \
+             promotions.promotion_id -> promotions.name",
+            ("promotions", "name"),
+            Arc::new(StringArray::from(vec![name])),
+            channel,
+        )
+    }
+
+    /// The group of the promotion `written` reaches and the channel of the
+    /// same bridge row ([`CHANNELS`]), asked for `(first, channel)`.
+    fn paired(written: &str, part: (&str, &str), first: ArrayRef, channel: &str) -> Asked {
+        let index = StructArray::from(vec![
+            (
+                Arc::new(Field::new(part.1, first.data_type().clone(), true)),
+                first,
+            ),
+            (
+                Arc::new(Field::new("channel", DataType::Utf8, true)),
+                Arc::new(StringArray::from(vec![channel])) as ArrayRef,
+            ),
+        ]);
+        Asked {
+            query: format!(
+                "{SPEND} FOR EACH ({written}, sales.sale_id -> sale_promotions.sale_id -> \
+                 sale_promotions.channel)"
+            ),
+            parts: vec![
+                (part.0.into(), part.1.into()),
+                ("sale_promotions".into(), "channel".into()),
+            ],
+            index: Arc::new(index),
+            bridge: true,
+            dated: false,
+            paid: PAID,
+            rows: sales(),
+            starts: STARTS,
+            channels: Some(CHANNELS.to_vec()),
+        }
+    }
+
+    /// This query asked of the shop with the bridge row `link` added after
+    /// the others.
+    pub fn with_link(mut self, link: Link) -> Asked {
+        self.channels.get_or_insert_with(Vec::new).push(link);
+        self
     }
 
     /// This query asked of the dated shop: sales paid ([`PAID`]),
@@ -324,6 +465,7 @@ impl Asked {
             paid: PAID,
             rows: sales(),
             starts: STARTS,
+            channels: None,
         }
     }
 
@@ -446,7 +588,25 @@ impl Asked {
             keys.push(("returns", "return_id"));
             links.push(link(("returns", "sale_id"), ("sales", "sale_id")));
         }
-        if self.bridge {
+        if let (true, Some(channels)) = (self.bridge, &self.channels) {
+            setup.push(
+                "CREATE TABLE sale_promotions (link_id BIGINT, sale_id BIGINT, promotion_id \
+                 BIGINT, channel VARCHAR)"
+                    .to_owned(),
+            );
+            setup.push(format!(
+                "INSERT INTO sale_promotions VALUES {}",
+                rows(
+                    channels
+                        .iter()
+                        .map(|(id, sale, promotion, channel)| {
+                            let channel = channel.map_or("NULL".to_owned(), |c| format!("'{c}'"));
+                            format!("({id}, {sale}, {promotion}, {channel})")
+                        })
+                        .collect()
+                )
+            ));
+        } else if self.bridge {
             setup.push(
                 "CREATE TABLE sale_promotions (link_id BIGINT, sale_id BIGINT, promotion_id BIGINT)"
                     .to_owned(),
@@ -460,6 +620,8 @@ impl Asked {
                         .collect()
                 )
             ));
+        }
+        if self.bridge {
             keys.push(("sale_promotions", "link_id"));
             links.push(link(("sale_promotions", "sale_id"), ("sales", "sale_id")));
             links.push(link(
@@ -522,7 +684,8 @@ impl Asked {
     }
 
     /// A materialize of this query at `anchor_ns` on each of `sources`
-    /// (`frames`, `duckdb`, `sqlite`, `memory`).
+    /// (`frames`, `duckdb`, `sqlite`, `memory`, and `memory_full`, the
+    /// memory provider answering the group in full).
     pub fn runs(&self, anchor_ns: i64, sources: &[&'static str]) -> Vec<Run> {
         let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
         sources
@@ -538,6 +701,7 @@ impl Asked {
                                 &self.paid,
                                 &self.rows,
                                 &self.starts,
+                                self.channels.as_deref(),
                             ),
                             &self.call(anchor_ns),
                             &self.index(),
@@ -554,6 +718,11 @@ impl Asked {
                     "duckdb" => host::run(&given, &bases),
                     "sqlite" => host::run_sqlite(&given, &bases, &repository()),
                     "memory" => host::run_memory(&given, &bases, &layer::root()),
+                    "memory_full" => host::run_memory_over(
+                        &given,
+                        &crate::groups::grouping_source(&given, &bases),
+                        &layer::root(),
+                    ),
                     other => panic!("no source {other}"),
                 }
                 .unwrap();
@@ -595,6 +764,7 @@ impl Asked {
                                 &self.paid,
                                 &self.rows,
                                 &self.starts,
+                                self.channels.as_deref(),
                             ),
                             &self.call(ANCHOR_NS),
                             &self.index(),
@@ -617,6 +787,11 @@ impl Asked {
                     "duckdb" => host::run(&given, &bases),
                     "sqlite" => host::run_sqlite(&given, &bases, &repository()),
                     "memory" => host::run_memory(&given, &bases, &layer::root()),
+                    "memory_full" => host::run_memory_over(
+                        &given,
+                        &crate::groups::grouping_source(&given, &bases),
+                        &layer::root(),
+                    ),
                     other => panic!("no source {other}"),
                 }
                 .unwrap();
@@ -650,7 +825,7 @@ pub fn labels(query: &str, bridge: bool, anchor_ns: i64) -> RecordBatch {
     let call = json!({"query": query, "size": 10, "max_iterations": 1,
         "anchor_time": {"t": "ts", "v": anchor_ns.to_string(), "unit": "ns", "zone": null},
         "anchor_entity": false, "seed": null, "unseeded": false});
-    frames::labels(graph(bridge, false, &PAID, &sales(), &STARTS), &call)
+    frames::labels(graph(bridge, false, &PAID, &sales(), &STARTS, None), &call)
 }
 
 /// The shop as a frame graph, the bridge where asked, dated where asked
@@ -661,8 +836,9 @@ fn graph(
     paid: &[i64],
     rows: &[Row],
     starts: &[i64],
+    channels: Option<&[Link]>,
 ) -> sdm_host::Attachment {
-    shop(bridge, dated, paid, rows, starts).graph(|schema| {
+    shop(bridge, dated, paid, rows, starts, channels).graph(|schema| {
         for table in schema["tables"].as_array_mut().unwrap() {
             let (key, time) = match table["name"].as_str().unwrap() {
                 "customers" => ("customer_id", None),
@@ -708,7 +884,14 @@ fn link(child: (&str, &str), parent: (&str, &str)) -> Value {
 
 /// The shop's rows as frames, the bridge where asked, dated where asked,
 /// its sales paid on `paid`.
-fn shop(bridge: bool, dated: bool, paid: &[i64], rows: &[Row], starts: &[i64]) -> Frames {
+fn shop(
+    bridge: bool,
+    dated: bool,
+    paid: &[i64],
+    rows: &[Row],
+    starts: &[i64],
+    channels: Option<&[Link]>,
+) -> Frames {
     let ints = |values: Vec<i64>| Arc::new(Int64Array::from(values)) as ArrayRef;
     let texts = |values: Vec<&str>| Arc::new(StringArray::from(values)) as ArrayRef;
     let batch = |fields: Vec<Field>, columns: Vec<ArrayRef>| {
@@ -801,7 +984,27 @@ fn shop(bridge: bool, dated: bool, paid: &[i64], rows: &[Row], starts: &[i64]) -
             ),
         ));
     }
-    if bridge {
+    if let (true, Some(channels)) = (bridge, channels) {
+        tables.push((
+            "sale_promotions",
+            batch(
+                vec![
+                    int("link_id"),
+                    int("sale_id"),
+                    int("promotion_id"),
+                    Field::new("channel", DataType::Utf8, true),
+                ],
+                vec![
+                    ints(channels.iter().map(|l| l.0).collect()),
+                    ints(channels.iter().map(|l| l.1).collect()),
+                    ints(channels.iter().map(|l| l.2).collect()),
+                    Arc::new(StringArray::from(
+                        channels.iter().map(|l| l.3).collect::<Vec<_>>(),
+                    )),
+                ],
+            ),
+        ));
+    } else if bridge {
         tables.push((
             "sale_promotions",
             batch(

@@ -775,12 +775,38 @@ pub fn labels_declaring(
     labels_over(case, Source::DuckDeclaring(&connection, declared), call)
 }
 
+/// [`labels_on`] on DuckDB, the provider declaring `declared` where given
+/// ([`run_declaring`]), with each fetch the labels run asked, as
+/// [`Observed::fetches`] records them.
+pub fn labels_fetched(
+    case: &Case,
+    bases: &Bases,
+    declared: Option<&ProviderCapabilities>,
+    call: &Value,
+) -> Result<(Vec<Value>, std::result::Result<RecordBatch, Answer>)> {
+    let connection = database(case, bases)?;
+    let source = match declared {
+        Some(declared) => Source::DuckDeclaring(&connection, declared),
+        None => Source::Duck(&connection),
+    };
+    labels_observed(case, source, call)
+}
+
 /// [`labels_on`] over `source`.
 fn labels_over(
     case: &Case,
     source: Source<'_>,
     call: &Value,
 ) -> Result<std::result::Result<RecordBatch, Answer>> {
+    labels_observed(case, source, call).map(|(_, labels)| labels)
+}
+
+/// [`labels_over`], with each fetch the labels run asked.
+fn labels_observed(
+    case: &Case,
+    source: Source<'_>,
+    call: &Value,
+) -> Result<(Vec<Value>, std::result::Result<RecordBatch, Answer>)> {
     let Some(spec) = case.core.as_ref().and_then(|c| c.describe_source.as_ref()) else {
         bail!("{}: names no describe_source", case.id);
     };
@@ -792,10 +818,12 @@ fn labels_over(
     let mut log = DriverLog::default();
     let mut observed = describe_on(&described_only, spec, source, &mut log, &[])?;
     let Answer::Described(described) = &observed.answer else {
-        return Ok(Err(observed.answer));
+        return Ok((observed.fetches, Err(observed.answer)));
     };
     let schema: SourceDescription = serde_json::from_value(described.clone())
         .map_err(|_| anyhow!("{}: the description is not a SourceDescription", case.id))?;
+    // The labels run's own fetches, apart from the description's.
+    observed.fetches.clear();
     let (provider, kit) = source
         .provider(&spec.provider)
         .map_err(|error| anyhow!("{}: core.describe_source.provider: {error}", case.id))?;
@@ -821,18 +849,19 @@ fn labels_over(
     ]);
     let handle = match HostRun::start(&source.root(), &message, attachments) {
         Ok(handle) => handle,
-        Err(refused) => return Ok(Err(error_of(&refused)?)),
+        Err(refused) => return Ok((Vec::new(), Err(error_of(&refused)?))),
     };
-    match drive(case, &handle, source, kit.as_ref(), &mut observed, &mut log)? {
-        Err(answer) => Ok(Err(answer)),
+    let labels = match drive(case, &handle, source, kit.as_ref(), &mut observed, &mut log)? {
+        Err(answer) => Err(answer),
         Ok(OperationResult::Labels(rows)) => {
             let Ok(Some(Attachment::Arrow(data))) = handle.take_attachment(rows.data) else {
                 bail!("{}: the labels are not attached", case.id);
             };
-            Ok(Ok(concat_batches(&data.schema, &data.batches)?))
+            Ok(concat_batches(&data.schema, &data.batches)?)
         }
         Ok(_) => bail!("{}: labels answered another operation", case.id),
-    }
+    };
+    Ok((observed.fetches, labels))
 }
 
 /// Runs `case` on Postgres as [`run`] runs it on DuckDB, each fetch
@@ -1035,6 +1064,75 @@ pub fn labels_memory(
         Err(refused) => return Ok((observed.warnings, Err(error_of(&refused)?))),
     };
     let outcome = drive(case, &handle, source, None, &mut observed, &mut log)?;
+    Ok((observed.warnings, outcome))
+}
+
+/// `case`'s `describe_source` on DuckDB, then the examples route of `call`
+/// over the same source, `context` and `predict` the caller's examples, as
+/// the clients' `materialize_examples` sends them: the warnings the route
+/// gave, and its result or the core's error.
+pub fn examples_on(
+    case: &Case,
+    bases: &Bases,
+    call: &sdm_contract::examples::ExampleCall,
+    context: &RecordBatch,
+    predict: &RecordBatch,
+) -> Result<(Vec<Value>, std::result::Result<OperationResult, Answer>)> {
+    let Some(spec) = case.core.as_ref().and_then(|c| c.describe_source.as_ref()) else {
+        bail!("{}: names no describe_source", case.id);
+    };
+    let connection = database(case, bases)?;
+    let source = Source::Duck(&connection);
+    let mut described_only = case.clone();
+    if let Some(core) = described_only.core.as_mut() {
+        core.materialize = None;
+        core.predict = None;
+    }
+    let mut log = DriverLog::default();
+    let mut observed = describe_on(&described_only, spec, source, &mut log, &[])?;
+    let Answer::Described(described) = &observed.answer else {
+        return Ok((observed.warnings, Err(observed.answer)));
+    };
+    let schema: SourceDescription = serde_json::from_value(described.clone())
+        .map_err(|_| anyhow!("{}: the description is not a SourceDescription", case.id))?;
+    let (provider, kit) = source.provider(&spec.provider)?;
+    let start = ControlMessage::Start(Box::new(StartRun {
+        contract: CONTRACT_VERSION,
+        facts: facts()?,
+        operation: Operation::MaterializeExamples(sdm_contract::examples::MaterializeExamples {
+            source: sdm_contract::examples::ExampleSource::Sql {
+                provider: Box::new(provider),
+                schema: AttachmentId(1),
+            },
+            input: AttachmentId(2),
+            context: AttachmentId(3),
+            predict: AttachmentId(4),
+            inference: None,
+        }),
+    }));
+    let message = encode(&start).map_err(|_| anyhow!("{}: its start does not encode", case.id))?;
+    let rows = |batch: &RecordBatch| {
+        Attachment::Arrow(ArrowData::new(batch.schema(), vec![batch.clone()]))
+    };
+    let attachments = BTreeMap::from([
+        (
+            AttachmentId(1),
+            Attachment::Bytes(serde_json::to_vec(&edits::held(&schema))?),
+        ),
+        (
+            AttachmentId(2),
+            Attachment::Bytes(serde_json::to_vec(call)?),
+        ),
+        (AttachmentId(3), rows(context)),
+        (AttachmentId(4), rows(predict)),
+    ]);
+    // The route's own warnings, apart from the description's.
+    observed.warnings.clear();
+    let handle = match HostRun::start(&source.root(), &message, attachments) {
+        Ok(handle) => handle,
+        Err(refused) => return Ok((observed.warnings, Err(error_of(&refused)?))),
+    };
+    let outcome = drive(case, &handle, source, kit.as_ref(), &mut observed, &mut log)?;
     Ok((observed.warnings, outcome))
 }
 

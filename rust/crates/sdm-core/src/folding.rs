@@ -13,10 +13,11 @@
 //! requests it already answers, and the folded values never differ by how
 //! the rows were read.
 //!
-//! A group of several columns of one table is folded alike, but a part the
-//! source stores as text the run reads as a time is folded as that time
-//! ([`Folds::times_of`]), as frames hold it, so a group is the same on
-//! every source.
+//! A part the source stores as text, and the run reads as a time, is
+//! folded as that time ([`Folds::times_of`]), as frames hold it: a part of
+//! a key or link of several columns ([`timed_keys`]), or of a group of
+//! several columns of one table. So the key or group is the same on every
+//! source.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -26,8 +27,8 @@ use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field as ArrowField, Schema};
 use sdm_contract::data::{DataRequest, Filter, KeySet, Relation, SEED_KEY, TieBreak, TieTerm};
 use sdm_contract::graph::FoldedKey as Fold;
-use sdm_contract::ops::SourceDescription;
-use sdm_contract::{CoreError, Detail, Sentence};
+use sdm_contract::ops::{DescribedColumn, SourceDescription, Stype};
+use sdm_contract::{ColumnType, CoreError, Detail, Sentence};
 
 use crate::run::{ArrowData, Asker, FetchResult, Reply, internal};
 use sdm_engine::time::text::Reader;
@@ -57,6 +58,46 @@ struct TimesRead {
 /// What a part read as a time is folded and asked as: a time of no zone.
 fn time_type() -> DataType {
     DataType::Timestamp(arrow_schema::TimeUnit::Nanosecond, None)
+}
+
+/// Whether the run reads `column` as a time though the source holds it
+/// otherwise, as SQLite holds a time as text.
+pub(crate) fn read_as_time(column: &DescribedColumn) -> bool {
+    column.stype == Stype::Timestamp
+        && !matches!(
+            column.received,
+            ColumnType::Timestamp { .. } | ColumnType::Date32
+        )
+}
+
+/// For each key, or link, of several columns in `folds` whose table, in
+/// `description`, holds a part the run reads as a time ([`read_as_time`]):
+/// the table, the column the key folds into, and which parts it reads so,
+/// to fold as those times ([`Folds::times_of`]).
+pub(crate) fn timed_keys(
+    folds: &[Fold],
+    description: &SourceDescription,
+) -> Vec<(String, String, Vec<bool>)> {
+    let mut timed = Vec::new();
+    for fold in folds.iter().filter(|f| f.parts.len() > 1) {
+        let Some(table) = description.tables.iter().find(|t| t.name == fold.table) else {
+            continue;
+        };
+        let read: Vec<bool> = fold
+            .parts
+            .iter()
+            .map(|p| {
+                table
+                    .columns
+                    .iter()
+                    .any(|c| &c.name == p && read_as_time(c))
+            })
+            .collect();
+        if read.contains(&true) {
+            timed.push((fold.table.clone(), fold.column.clone(), read));
+        }
+    }
+    timed
 }
 
 /// The hidden columns of a run, by the source relation of their table.
@@ -146,6 +187,11 @@ impl Folds {
     /// Whether `relation` holds a hidden column of a folded key.
     pub(crate) fn folds(&self, relation: &Relation) -> bool {
         self.of(relation).is_some_and(|f| !f.is_empty())
+    }
+
+    /// Whether `column` of `relation` is a hidden column of a folded key.
+    pub(crate) fn folds_column(&self, relation: &Relation, column: &str) -> bool {
+        self.of(relation).is_some_and(|f| f.contains_key(column))
     }
 
     /// These folds and the hidden column `column` of the relation `source`
@@ -596,14 +642,15 @@ pub(crate) fn rewrite(
 ) -> Result<Option<(DataRequest, Option<Unfold>)>, CoreError> {
     let named = |relation: &Relation| folds.of(relation).filter(|f| !f.is_empty());
     Ok(Some(match request {
-        // The core reads a route in one statement only where no table of it
-        // folds a key ([`crate::run::Asker::folds_any`]).
-        DataRequest::PathTotals { .. } => {
-            if request
-                .relations()
-                .iter()
-                .any(|(_, relation)| named(relation).is_some())
-            {
+        // The core reads a route in one statement only where it joins on
+        // no folded column, and the aggregated table folds none
+        // ([`crate::materialize::path::in_one`]).
+        DataRequest::PathTotals { path, .. } => {
+            let joins_folded = path.hops.iter().any(|hop| {
+                folds.folds_column(&hop.table, &hop.key)
+                    || folds.folds_column(&hop.table, &hop.column)
+            });
+            if joins_folded || named(&path.table).is_some() {
                 return Err(crate::run::internal(
                     "a join path read names a table whose key is folded",
                 ));

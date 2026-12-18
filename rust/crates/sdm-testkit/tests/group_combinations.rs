@@ -13,11 +13,11 @@
 
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Float64Type};
+use arrow_array::{ArrayRef, RecordBatch, StringArray, StructArray};
 use arrow_schema::{DataType, Field, Schema};
-use sdm_contract::{RefusalReason, Sentence, names};
+use sdm_contract::{Detail, RefusalReason, Sentence, names};
 use sdm_testkit::{bases, host, layer};
 use serde_json::{Value, json};
 
@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 mod groups;
 use groups::{
     ANCHOR_NS, Asked, DAY_NS, FAR_JOIN, combination_labels, combinations, combinations_in, frames,
-    frames_of, graph_of, labelled, repository, shop,
+    frames_of, graph_of, grouped_requests, labelled, repository, scans_only, shop,
 };
 
 /// Every source a group is asked on.
@@ -273,6 +273,60 @@ fn tuple_labels(rows: &RecordBatch) -> Vec<(String, f64)> {
     found
 }
 
+/// A source that builds the table of combinations itself and answers
+/// nothing but scans is asked each read of the table once in a run: the
+/// read with each combination's count and first join, on both routes, and
+/// on the materialize route the combinations the examples name. The run
+/// draws the combinations itself, so the source is asked for no sample of
+/// them. The labels are those of every other source.
+///
+/// Assumptions:
+/// - The source is DuckDB declaring no optional request and the in-memory
+///   fallback ([`scans_only`]), which reads the combinations by scans; it
+///   was asked for the combinations alone three times on each route
+///   before.
+/// - Customers are dated by `joined`; the labels are [`dated_labels`], and
+///   at day -90 (2023-12-02) those of that anchor: Nice retail 0.0, Paris
+///   corporate 2.0, Paris retail 4.0.
+#[test]
+fn a_source_building_the_combinations_is_asked_each_read_of_them_once() {
+    let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
+    let segments = Asked::cities_and_segments("Paris", "retail");
+    let counted = json!({"request": "scan",
+        "columns": ["city", "segment", "__kumo_rows", "__kumo_first"], "filters": [],
+        "limit": null});
+    let observed = host::run_declaring(&segments.case(true), &bases, &scans_only()).unwrap();
+    let materialized = observed
+        .materialized
+        .as_ref()
+        .unwrap_or_else(|| panic!("not materialized: {:?}", observed.answer));
+    assert_eq!(combination_labels(&materialized["payload"]), dated_labels());
+    assert_eq!(
+        grouped_requests(&observed.fetches),
+        [
+            counted.clone(),
+            json!({"request": "scan", "columns": ["city", "segment"], "filters": ["key_in"],
+                "limit": 1_000_001}),
+        ]
+    );
+    let call = json!({"query": segments.query, "size": 10, "max_iterations": 1,
+        "anchor_time": {"t": "ts", "v": (ANCHOR_NS - 90 * DAY_NS).to_string(), "unit": "ns",
+            "zone": null},
+        "anchor_entity": false, "seed": null, "unseeded": false});
+    let (fetches, labels) =
+        host::labels_fetched(&segments.case(true), &bases, Some(&scans_only()), &call).unwrap();
+    let rows = labels.unwrap_or_else(|answer| panic!("not labelled: {answer:?}"));
+    assert_eq!(
+        tuple_labels(&rows),
+        [
+            ("Nice retail".to_owned(), 0.0),
+            ("Paris corporate".to_owned(), 2.0),
+            ("Paris retail".to_owned(), 4.0),
+        ]
+    );
+    assert_eq!(grouped_requests(&fetches), [counted]);
+}
+
 /// A combination whose earliest customer joined on a day too far to hold,
 /// beside a customer who joined later, is still a combination: an example
 /// from that later join on, labelled as frames label it, on DuckDB, which
@@ -356,6 +410,59 @@ fn a_combination_whose_earliest_join_is_too_far_to_hold_is_an_example_from_the_n
             .unwrap_or_else(|answer| panic!("duckdb: not labelled: {answer:?}"));
         assert_eq!(tuple_labels(&on_duckdb), expected, "duckdb, day {day}");
     }
+}
+
+/// An ID of the group with no city is refused saying what an ID of a
+/// group holds, its columns named as the query writes them, on frames and
+/// on DuckDB alike: not a key's declared order, which a group has none of.
+///
+/// Assumptions:
+/// - The ID `(None, "retail")` names no city.
+/// - The refusal is the sentence a key's tuple is refused with, its reason
+///   the text said.
+#[test]
+fn an_id_missing_a_part_is_refused_saying_what_an_id_of_the_group_holds() {
+    let said = "Each ID of customers.(city, segment) must hold one value for each of its \
+                columns, in the order the query writes them, each of that column's type.";
+    let segments = Asked::cities_and_segments("Paris", "retail");
+    let missing: ArrayRef = Arc::new(StructArray::from(vec![
+        (
+            Arc::new(Field::new("city", DataType::Utf8, true)),
+            Arc::new(StringArray::from(vec![None::<&str>])) as ArrayRef,
+        ),
+        (
+            Arc::new(Field::new("segment", DataType::Utf8, true)),
+            Arc::new(StringArray::from(vec![Some("retail")])) as ArrayRef,
+        ),
+    ]));
+    let index = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new(
+            "group",
+            missing.data_type().clone(),
+            true,
+        )])),
+        vec![Arc::clone(&missing)],
+    )
+    .unwrap();
+    let on_frames = frames::refusal(graph_of(&shop(), true), &segments.call(), &index);
+    assert_eq!(on_frames.sentence, Sentence::SchemaRefinement);
+    assert_eq!(on_frames.fields.get("reason"), Some(&Detail::text(said)));
+    let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
+    let mut given = segments.case(true);
+    given
+        .core
+        .as_mut()
+        .unwrap()
+        .materialize
+        .as_mut()
+        .unwrap()
+        .tuples = Some(missing);
+    let observed = host::run(&given, &bases).unwrap();
+    let host::Answer::Error { code, fields, .. } = &observed.answer else {
+        panic!("{:?}", observed.answer)
+    };
+    assert_eq!(code, "INVALID_REQUEST");
+    assert_eq!(fields.get("reason").map(String::as_str), Some(said));
 }
 
 /// The grouped tables a run's requests name, as `(request, group)`.

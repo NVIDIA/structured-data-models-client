@@ -1175,6 +1175,9 @@ sentences! {
     UnlinkedRowsMissingSeveralUnmatchedOne = "unlinked_rows_missing_several_unmatched_one", W::UnlinkedRows;
     UnlinkedRowsMissingSeveralUnmatchedSeveral = "unlinked_rows_missing_several_unmatched_several", W::UnlinkedRows;
     UnlinkedRowsUncounted = "unlinked_rows_uncounted", W::UnlinkedRows;
+    UnlinkedRowsUnmatchedOneGroup = "unlinked_rows_unmatched_one_group", W::UnlinkedRows;
+    UnlinkedRowsUnmatchedSeveralGroup = "unlinked_rows_unmatched_several_group", W::UnlinkedRows;
+    UnlinkedRowsUncountedGroup = "unlinked_rows_uncounted_group", W::UnlinkedRows;
     SchemaLinkUnread = "schema_link_unread", E::InvalidRequest;
     WireReservedOne = "wire_reserved_one", E::InvalidSchema;
     WireReservedSeveral = "wire_reserved_several", E::InvalidSchema;

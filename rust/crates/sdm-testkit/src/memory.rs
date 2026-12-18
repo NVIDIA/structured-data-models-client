@@ -39,6 +39,11 @@
 //! [`Memory::from_duckdb`] copies a DuckDB database's tables and catalog
 //! into one, once, to build a fixture (the kit's dataset, a case's base);
 //! the provider itself never runs a statement.
+//!
+//! Where a test declares [`memberships::capabilities`], it also answers a
+//! group across tables in full: the membership and grouped relations the
+//! engine names are read as tables of the rows they name
+//! ([`memberships`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -68,6 +73,8 @@ use sdm_contract::data::{
 };
 use sdm_contract::types::Unit;
 use sdm_contract::{ErrorKind, Scalar};
+
+pub mod memberships;
 
 /// A DuckDB constraint as [`Memory::from_duckdb`] reads it: its type, its
 /// columns as JSON, its number, and what a foreign key refers to.
@@ -218,6 +225,7 @@ impl Memory {
             derived_relations: false,
             grouped_relations: false,
             group_memberships: false,
+            group_member_reads: false,
             grouped_parts: false,
             derived_times: false,
             join_paths: false,
@@ -270,6 +278,17 @@ impl Memory {
     /// number written `YYYYMMDD` of its own row read as that date's
     /// midnight, none where it names no date.
     fn rows(&self, relation: &Relation) -> Result<RecordBatch, ProviderError> {
+        // The core's own relations, read as tables of the rows they name;
+        // a member filter's mask is not read.
+        if let Some(membership) = &relation.membership {
+            return memberships::membership_rows(self, membership);
+        }
+        if let Some(group) = &relation.group {
+            return memberships::grouped_rows(self, group);
+        }
+        if relation.mask.is_some() {
+            return Err(not_read());
+        }
         let rows = self.table(relation)?.rows.clone();
         let Some(time) = relation.derived_time.as_deref() else {
             return Ok(rows);
@@ -336,15 +355,15 @@ impl Memory {
                 table,
                 columns,
                 limit,
-            } => Ok(first(&project(&self.table(table)?.rows, columns)?, *limit)),
+            } => Ok(first(&project(&self.rows(table)?, columns)?, *limit)),
             DataRequest::CountRows { table, filters } => {
-                let rows = filtered(&self.table(table)?.rows, filters, keys)?;
+                let rows = filtered(&self.rows(table)?, filters, keys)?;
                 counts(&[("rows", vec![count(rows.num_rows())])])
             }
             DataRequest::KeyCounts { keys: asked } => {
                 let (mut n, mut d, mut z) = (vec![], vec![], vec![]);
                 for key in asked {
-                    let rows = &self.table(&key.table)?.rows;
+                    let rows = &self.rows(&key.table)?;
                     let arrays = named(rows, &key.columns)?;
                     let present = present(&arrays);
                     let held: BTreeSet<OwnedRow> = row_values(&arrays)?
@@ -381,7 +400,7 @@ impl Memory {
                 .map_err(arrow_failed)
             }
             DataRequest::RepeatedKey { table, key } => {
-                let rows = project(&self.table(table)?.rows, key)?;
+                let rows = project(&self.rows(table)?, key)?;
                 let present = present(rows.columns());
                 let mut seen: BTreeMap<OwnedRow, (u32, usize)> = BTreeMap::new();
                 for (at, row) in row_values(rows.columns())?.into_iter().enumerate() {
@@ -406,7 +425,7 @@ impl Memory {
                 per_seed,
                 order,
             } => {
-                let rows = &self.table(table)?.rows;
+                let rows = &self.rows(table)?;
                 let seeds = key_set(seeds)?;
                 let mut pairs = joined(rows, key, seeds)?;
                 if let Some(window) = window {
@@ -432,7 +451,7 @@ impl Memory {
                 columns,
                 seeds,
             } => {
-                let rows = &self.table(table)?.rows;
+                let rows = &self.rows(table)?;
                 let seeds = key_set(seeds)?;
                 let pairs = joined(rows, key, seeds)?;
                 // One row per batch, its first match, with the count of
@@ -457,7 +476,7 @@ impl Memory {
             DataRequest::TimeBounds { columns } => {
                 let (mut lows, mut highs) = (vec![], vec![]);
                 for at in columns {
-                    let rows = &self.table(&at.table)?.rows;
+                    let rows = &self.rows(&at.table)?;
                     let times = wall_us(&named(rows, std::slice::from_ref(&at.column))?[0])?;
                     lows.push(times.iter().flatten().min().copied());
                     highs.push(times.iter().flatten().max().copied());
@@ -489,7 +508,7 @@ impl Memory {
                 filters,
                 ..
             } => {
-                let rows = project(&filtered(&self.table(table)?.rows, filters, keys)?, columns)?;
+                let rows = project(&filtered(&self.rows(table)?, filters, keys)?, columns)?;
                 let seed = seed_integer(seed)
                     .and_then(|seed| u64::try_from(seed).ok())
                     .ok_or_else(not_read)?;
@@ -501,7 +520,7 @@ impl Memory {
                 // `_full_range` reads it: the table's rows, then each
                 // column's smallest and largest value, of its own type, and
                 // the rows holding one (P2--2).
-                let rows = &self.table(table)?.rows;
+                let rows = &self.rows(table)?;
                 let mut fields = vec![Field::new("count", DataType::Int64, false)];
                 let mut arrays: Vec<ArrayRef> =
                     vec![Arc::new(Int64Array::from(vec![count(rows.num_rows())]))];
@@ -831,8 +850,10 @@ fn taken(rows: &RecordBatch, at: &[u32]) -> Result<RecordBatch, ProviderError> {
 /// filter (the rows whose columns are one of the key set's rows, compared
 /// as a join compares them) and a time range (the column read as
 /// `CAST(column AS TIMESTAMP)` reads it, against bounds of zone-less
-/// times), the filters every provider applies; a value filter is not
-/// read.
+/// times), the filters every provider applies; of the value filters, a
+/// null test and any or all of these, which the engine counts a group's
+/// rows holding no value by, where a test declares them
+/// ([`memberships::capabilities`]); no other is read.
 fn filtered(
     rows: &RecordBatch,
     filters: &[Filter],
@@ -840,46 +861,72 @@ fn filtered(
 ) -> Result<RecordBatch, ProviderError> {
     let mut kept = vec![true; rows.num_rows()];
     for filter in filters {
-        match filter {
-            Filter::NotNull { column } => {
-                let column = &named(rows, std::slice::from_ref(column))?[0];
-                for (at, kept) in kept.iter_mut().enumerate() {
-                    *kept &= column.is_valid(at);
-                }
+        for (kept, held) in kept.iter_mut().zip(meets(rows, filter, key_sets)?) {
+            *kept &= held;
+        }
+    }
+    filter_record_batch(rows, &BooleanArray::from(kept)).map_err(arrow_failed)
+}
+
+/// Whether each row of `rows` meets `filter` ([`filtered`]).
+fn meets(
+    rows: &RecordBatch,
+    filter: &Filter,
+    key_sets: &BTreeMap<AttachmentId, RecordBatch>,
+) -> Result<Vec<bool>, ProviderError> {
+    let each = |filters: &[Filter], any: bool| -> Result<Vec<bool>, ProviderError> {
+        let mut met = vec![!any; rows.num_rows()];
+        for filter in filters {
+            for (met, held) in met.iter_mut().zip(meets(rows, filter, key_sets)?) {
+                *met = if any { *met || held } else { *met && held };
             }
-            Filter::KeyIn { columns, keys } => {
-                let held = key_sets.get(&keys.attachment).ok_or_else(not_held)?;
-                let mut found = vec![false; rows.num_rows()];
-                for (_, row) in pairs(&named(rows, columns)?, held.columns())? {
-                    found[row as usize] = true;
-                }
-                for (kept, found) in kept.iter_mut().zip(found) {
-                    *kept &= found;
-                }
+        }
+        Ok(met)
+    };
+    Ok(match filter {
+        Filter::NotNull { column } => {
+            let column = &named(rows, std::slice::from_ref(column))?[0];
+            (0..rows.num_rows()).map(|at| column.is_valid(at)).collect()
+        }
+        Filter::IsNull { column } => {
+            let column = &named(rows, std::slice::from_ref(column))?[0];
+            (0..rows.num_rows()).map(|at| column.is_null(at)).collect()
+        }
+        Filter::AnyOf { filters } => each(filters, true)?,
+        Filter::AllOf { filters } => each(filters, false)?,
+        Filter::KeyIn { columns, keys } => {
+            let held = key_sets.get(&keys.attachment).ok_or_else(not_held)?;
+            let mut found = vec![false; rows.num_rows()];
+            for (_, row) in pairs(&named(rows, columns)?, held.columns())? {
+                found[row as usize] = true;
             }
-            Filter::TimeRange {
-                column,
-                lower,
-                upper,
-            } => {
-                let times = wall_us(&named(rows, std::slice::from_ref(column))?[0])?;
-                let bound = |bound: &sdm_contract::data::Bound| match bound.value {
-                    Scalar::Timestamp {
-                        unit: Unit::Ns,
-                        zone: None,
-                        value,
-                    } => Ok((value.div_euclid(1_000), bound.inclusive)),
-                    Scalar::Timestamp {
-                        unit: Unit::Us,
-                        zone: None,
-                        value,
-                    } => Ok((value, bound.inclusive)),
-                    _ => Err(not_read()),
-                };
-                let lower = lower.as_ref().map(bound).transpose()?;
-                let upper = upper.as_ref().map(bound).transpose()?;
-                for (kept, time) in kept.iter_mut().zip(times) {
-                    *kept &= time.is_some_and(|time| {
+            found
+        }
+        Filter::TimeRange {
+            column,
+            lower,
+            upper,
+        } => {
+            let times = wall_us(&named(rows, std::slice::from_ref(column))?[0])?;
+            let bound = |bound: &sdm_contract::data::Bound| match bound.value {
+                Scalar::Timestamp {
+                    unit: Unit::Ns,
+                    zone: None,
+                    value,
+                } => Ok((value.div_euclid(1_000), bound.inclusive)),
+                Scalar::Timestamp {
+                    unit: Unit::Us,
+                    zone: None,
+                    value,
+                } => Ok((value, bound.inclusive)),
+                _ => Err(not_read()),
+            };
+            let lower = lower.as_ref().map(bound).transpose()?;
+            let upper = upper.as_ref().map(bound).transpose()?;
+            times
+                .into_iter()
+                .map(|time| {
+                    time.is_some_and(|time| {
                         lower.is_none_or(
                             |(at, inclusive)| {
                                 if inclusive { time >= at } else { time > at }
@@ -889,13 +936,12 @@ fn filtered(
                                 if inclusive { time <= at } else { time < at }
                             },
                         )
-                    });
-                }
-            }
-            _ => return Err(not_read()),
+                    })
+                })
+                .collect()
         }
-    }
-    filter_record_batch(rows, &BooleanArray::from(kept)).map_err(arrow_failed)
+        _ => return Err(not_read()),
+    })
 }
 
 /// `n` of `rows` row positions drawn under `seed`, in the rows' order, the

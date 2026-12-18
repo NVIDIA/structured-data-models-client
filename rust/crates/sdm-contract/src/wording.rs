@@ -1214,6 +1214,15 @@ pub fn template(sentence: Sentence) -> Template {
         S::UnlinkedRowsUncounted => said(
             "{source}: the rows that match no row of {target} were not counted, because reading them would pass {limit} ({most:,}). Such rows count for no entity.",
         ),
+        S::UnlinkedRowsUnmatchedOneGroup => said(
+            "{source}: {unmatched:,} row matches no row of {target}. This row counts for no group.",
+        ),
+        S::UnlinkedRowsUnmatchedSeveralGroup => said(
+            "{source}: {unmatched:,} rows match no row of {target}. These rows count for no group.",
+        ),
+        S::UnlinkedRowsUncountedGroup => said(
+            "{source}: the rows that match no row of {target} were not counted, because reading them would pass {limit} ({most:,}). Such rows count for no group.",
+        ),
         S::SchemaLinkUnread => said(
             r#"a relationship of the schema cannot be sampled: it does not join a foreign key to its table's primary key"#,
         ),

@@ -29,9 +29,10 @@ use arrow_array::RecordBatch;
 use sdm_contract::catalog::CatalogAnswer;
 use sdm_contract::data::{
     BATCH_COLUMN, DataRequest, DerivedTimeColumn, DescribePart, ExpectedSchema, FailureFacts,
-    Filter, Grouped, KeySet, Masked, Membership, OptionalRequest, ProviderCapabilities,
-    ProviderError, Relation, RelationColumn, SEED_BATCH, TableColumn, TableKey, TieBreak, TieTerm,
-    TimeReading, Window, refuse_derived, refuse_relation, refused, seed_key_columns,
+    Filter, Grouped, KeySet, Masked, Membership, MembershipStep, OptionalRequest,
+    ProviderCapabilities, ProviderError, Relation, RelationColumn, SEED_BATCH, TableColumn,
+    TableKey, TieBreak, TieTerm, TimeReading, Window, refuse_derived, refuse_relation, refused,
+    seed_key_columns,
 };
 
 use sdm_contract::ops::Dtype;
@@ -985,7 +986,13 @@ pub(crate) fn grouped(
         d.identifier(rows)
     ));
     if let (Some(first), true) = (first, timed) {
-        selects.push(format!("MIN({t}) AS {}", d.identifier(first)));
+        // A source comparing times as their stored text compares them as
+        // times, at UTC.
+        let earliest = match d.capabilities().compares_stored_times {
+            true => d.as_time(&t),
+            false => t.clone(),
+        };
+        selects.push(format!("MIN({earliest}) AS {}", d.identifier(first)));
     }
     Ok(format!(
         "(SELECT {}\nFROM ({}) {}\nGROUP BY {})",
@@ -998,8 +1005,9 @@ pub(crate) fn grouped(
 
 /// The rows of a group's membership relation as one `SELECT DISTINCT`
 /// subquery: each row of the summed table joined along each part's steps,
-/// one row for each row and the part values it reaches; none where its key
-/// or a part's value is null or a step's link names no row.
+/// parts sharing first steps joined along them once, so read on the same
+/// rows; one row for each row and the part values it reaches; none where
+/// its key or a part's value is null or a step's link names no row.
 pub(crate) fn members(
     d: &dyn SqlDialect,
     request: &DataRequest,
@@ -1023,9 +1031,17 @@ pub(crate) fn members(
     let key = format!("{summed}.{}", d.identifier(&membership.key));
     let mut selects = vec![format!("{key} AS {}", named(0))];
     let mut held = vec![format!("{key} IS NOT NULL")];
+    // The joins each part's first steps made: a part whose first steps are
+    // another's reads its value on the same rows of them.
+    let mut walked: Vec<(&[MembershipStep], String)> = Vec::new();
     for (part, read) in membership.parts.iter().enumerate() {
         let mut rows = summed.clone();
         for (step, link) in read.steps.iter().enumerate() {
+            let prefix = &read.steps[..=step];
+            if let Some((_, alias)) = walked.iter().find(|(steps, _)| *steps == prefix) {
+                rows = alias.clone();
+                continue;
+            }
             let alias = d.identifier(&format!("__kumo_m{part}_{step}"));
             joined.push_str(&format!(
                 "\nJOIN {} ON {alias}.{} = {rows}.{}",
@@ -1033,6 +1049,7 @@ pub(crate) fn members(
                 d.identifier(&link.to),
                 d.identifier(&link.from),
             ));
+            walked.push((prefix, alias.clone()));
             rows = alias;
         }
         let value = format!("{rows}.{}", d.identifier(&read.column));

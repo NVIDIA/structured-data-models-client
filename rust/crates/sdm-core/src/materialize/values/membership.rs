@@ -7,8 +7,10 @@
 //!
 //! Each row of the summed table is followed along each part's path to the
 //! values it reaches; each combination of one value of each part is a
-//! group it counts for, once however many paths reach it. A row reaching
-//! no value of some part belongs to no group. The group's table holds one
+//! group it counts for, once however many paths reach it. Parts whose
+//! paths share their first steps are read on the same rows of those
+//! steps: a bridge row's promotion with that row's channel, never another
+//! row's. A row reaching no value of some part belongs to no group. The group's table holds one
 //! row for each group, keyed by its one part's value or by its parts
 //! folded as a key of several columns is, ordered part by part; where it
 //! has several parts it holds each, typed as its column. The membership
@@ -35,6 +37,11 @@ pub(super) fn add(
     group: &GroupPlan,
     frames: Option<&frames::FrameGraph>,
 ) -> Result<(), CoreError> {
+    // The membership relation the source serves the membership table by.
+    let served = match table.served {
+        true => relation(graph, table, group, &member_names(table))?,
+        false => None,
+    };
     let received = |table: &str, column: &DescribedColumn| -> Result<ColumnType, CoreError> {
         if column.stype == Stype::Timestamp {
             return Ok(nanoseconds());
@@ -88,18 +95,22 @@ pub(super) fn add(
         ..column.clone()
     };
     let mut members = vec![
-        DescribedColumn {
-            name: names::MEMBER_KEY.to_owned(),
-            received: ColumnType::Int64,
-            dtype: Dtype::Int,
-            stype: Stype::Id,
-            timestamp_format: None,
-            stype_before_key: None,
-            nullable: false,
-            unique: true,
-            declared_type: None,
-            catalog: None,
-            exact_number: None,
+        match served {
+            // Folded from the summed row's key and the group's.
+            Some(_) => folded_column(names::MEMBER_KEY, true),
+            None => DescribedColumn {
+                name: names::MEMBER_KEY.to_owned(),
+                received: ColumnType::Int64,
+                dtype: Dtype::Int,
+                stype: Stype::Id,
+                timestamp_format: None,
+                stype_before_key: None,
+                nullable: false,
+                unique: true,
+                declared_type: None,
+                catalog: None,
+                exact_number: None,
+            },
         },
         id(
             names::MEMBER_ROW,
@@ -119,11 +130,18 @@ pub(super) fn add(
             .as_ref()
             .and_then(|t| summed.column(t))
             .ok_or_else(|| internal("the summed table's time is not its column"))?;
-        members.push(DescribedColumn {
-            name: time.clone(),
-            received: nanoseconds(),
-            timestamp_format: None,
-            ..held.clone()
+        members.push(match &served {
+            // As the source holds it.
+            Some((_, answer)) => answer
+                .column(time)
+                .cloned()
+                .ok_or_else(|| internal("a membership relation holds no date"))?,
+            None => DescribedColumn {
+                name: time.clone(),
+                received: nanoseconds(),
+                timestamp_format: None,
+                ..held.clone()
+            },
         });
     }
     let summed_name = summed.name.clone();
@@ -153,10 +171,113 @@ pub(super) fn add(
     graph
         .tables
         .push(made(&table.name, columns, &table.key, None));
-    graph
-        .tables
-        .push(made(&group.members, members, names::MEMBER_KEY, time));
+    let mut membership = made(&group.members, members, names::MEMBER_KEY, time);
+    if let Some((relation, _)) = served {
+        membership.source = relation;
+    }
+    graph.tables.push(membership);
     Ok(())
+}
+
+/// Marks each group of `tables` the source serves ([`ValueTable::served`]):
+/// it reads every read of the group's membership relation and groups it
+/// (by several parts where there are several), the relation can be
+/// written, no part is a time read from text, and the summed table and
+/// each table on the paths hold their keys once, as `description` counted
+/// them.
+pub(in crate::materialize) fn serve(
+    tables: &mut [ValueTable],
+    graph: &Graph,
+    can: &sdm_contract::data::ProviderCapabilities,
+    description: &sdm_contract::ops::SourceDescription,
+) -> Result<(), CoreError> {
+    if !(can.group_memberships && can.group_member_reads && can.grouped_relations) {
+        return Ok(());
+    }
+    let counted_once = |name: &str| {
+        description.tables.iter().any(|t| {
+            t.name == name && matches!(t.duplicate_keys, Some(sdm_contract::Scalar::UInt64(0)))
+        })
+    };
+    for table in tables.iter_mut() {
+        let Some(group) = &table.group else {
+            continue;
+        };
+        if table.several() && !can.grouped_parts {
+            continue;
+        }
+        let once = counted_once(&group.summed)
+            && group
+                .paths
+                .iter()
+                .all(|path| path.tables().iter().all(|t| counted_once(t)));
+        let readable = relation(graph, table, group, &table.parts)?.is_some_and(|(_, answer)| {
+            table
+                .parts
+                .iter()
+                .all(|part| answer.column(part).is_some_and(|c| !read_as_times(c)))
+        });
+        table.served = once && readable;
+    }
+    Ok(())
+}
+
+/// The names the membership relation gives the parts where the source
+/// serves the membership table: the group's key itself for one part; each
+/// part, folded into the group's key, for several.
+fn member_names(table: &ValueTable) -> Vec<String> {
+    match table.several() {
+        true => table.parts.clone(),
+        false => vec![names::MEMBER_GROUP.to_owned()],
+    }
+}
+
+/// The hidden columns of each membership table the source serves, folded
+/// by the run from the relation's columns: its key, from the summed row's
+/// key and the group's; and, for several parts, the group's key from the
+/// parts.
+pub(in crate::materialize) fn member_folds(
+    tables: &[ValueTable],
+    graph: &Graph,
+) -> Result<Vec<PushedFold>, CoreError> {
+    let mut folds = Vec::new();
+    for table in tables.iter().filter(|t| t.served) {
+        let Some(group) = &table.group else {
+            continue;
+        };
+        let names = member_names(table);
+        let Some((relation, answer)) = relation(graph, table, group, &names)? else {
+            continue;
+        };
+        let fold = |column: &str, parts: Vec<String>| {
+            let held: Vec<Option<&DescribedColumn>> =
+                parts.iter().map(|p| answer.column(p)).collect();
+            PushedFold {
+                source: relation.source.clone(),
+                column: column.to_owned(),
+                exact: held
+                    .iter()
+                    .map(|c| {
+                        c.is_some_and(|c| {
+                            c.exact_number.is_some() && c.received.to_arrow() == DataType::Utf8
+                        })
+                    })
+                    .collect(),
+                types: held
+                    .iter()
+                    .map(|c| c.map_or(DataType::Null, |c| c.received.to_arrow()))
+                    .collect(),
+                parts,
+            }
+        };
+        let mut key = vec![names::MEMBER_ROW.to_owned()];
+        key.extend(names.iter().cloned());
+        folds.push(fold(names::MEMBER_KEY, key));
+        if table.several() {
+            folds.push(fold(names::MEMBER_GROUP, names));
+        }
+    }
+    Ok(folds)
 }
 
 /// The name the membership table's date takes: the summed table's time
@@ -181,6 +302,14 @@ struct Read {
     table: String,
     rows: RecordBatch,
 }
+
+/// A summed row, or a value's position, with the rows its path passed to
+/// it, one for each step.
+type Passed = (usize, Vec<usize>);
+
+/// For each summed row, one part's values it reaches: each value's
+/// position with the rows of the steps the part shares with another.
+type Reaching = Vec<Vec<Passed>>;
 
 /// What the summed rows reach, however it was read: each summed row's key
 /// and date, each part's values, and each combination, a summed row and one
@@ -263,15 +392,246 @@ impl Membership<'_> {
     /// part's column read as it is now, and the rows holding no value of
     /// it, are said.
     pub(super) async fn build(&self) -> Result<(Built, RecordBatch), CoreError> {
-        let pushed = match self.pushed()? {
-            Some((relation, answer)) => self.read_pushed(relation, &answer).await?,
+        let Some((relation, answer)) = self.pushed()? else {
+            return self.made(self.read_here().await?);
+        };
+        let Some(reached) = self.read_pushed(relation.clone(), &answer).await? else {
+            return self.made(self.read_here().await?);
+        };
+        // The groups as the source groups the membership relation, where
+        // it reads every read of it.
+        let grouped = match self.groups_itself(&answer)? {
+            true => Some(self.grouped_read(&relation, &answer).await?),
+            false => None,
+        };
+        let (built, members) = self.made(reached)?;
+        Ok((grouped.unwrap_or(built), members))
+    }
+
+    /// The group's table where the source serves the membership table
+    /// ([`ValueTable::served`]): grouped by the source, the membership rows
+    /// left with it; each part's rows holding no value counted by the
+    /// source.
+    pub(super) async fn served(&self) -> Result<Built, CoreError> {
+        let (relation, answer) =
+            relation(self.graph, self.table, self.group, &self.table.parts)?
+                .ok_or_else(|| internal("a group the source serves has no membership relation"))?;
+        let built = self.grouped_read(&relation, &answer).await?;
+        self.warn_parts().await?;
+        Ok(built)
+    }
+
+    /// Says each part read as it is now, and its table's rows holding no
+    /// value of it: counted by the source where it declares the null test,
+    /// else by a read of the column within the fallback's limits where it
+    /// declares them, else not counted and not said.
+    async fn warn_parts(&self) -> Result<(), CoreError> {
+        for part in &self.table.columns {
+            let holding = self.graph_table(&part.table)?;
+            let nulls = null_count(self.asker, holding, std::slice::from_ref(&part.column)).await?;
+            self.warn_part(part, nulls);
+        }
+        // The summed rows a step down into a table leaves with no row,
+        // counted on the summed table, the membership rows left with the
+        // source.
+        let summed = self.graph_table(&self.group.summed)?;
+        super::super::relationships::warn_unreached(
+            self.asker,
+            &summed.source.plain(),
+            &self.down_steps()?,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Each step of the parts' paths going down into a table, once by its
+    /// two columns, with the filters on the summed rows that reach it with a
+    /// value to follow and that reach a row past it.
+    fn down_steps(&self) -> Result<Vec<super::super::relationships::DownStep>, CoreError> {
+        let mut steps: Vec<super::super::relationships::DownStep> = Vec::new();
+        for path in &self.group.paths {
+            let tables = path.tables();
+            // Each step so far: a link's column, the table it reaches and
+            // that table's column.
+            let mut walked: Vec<(String, Relation, String)> = Vec::new();
+            for (step, (from_table, next)) in path.steps.iter().zip(tables.iter().zip(&tables[1..]))
+            {
+                let (from, to) = (link_column(step)?, reached_column(step)?);
+                let followed = (
+                    from.clone(),
+                    self.graph_table(next)?.source.plain(),
+                    to.clone(),
+                );
+                let (source, target) = (format!("{from_table}.{from}"), format!("{next}.{to}"));
+                if !step.up
+                    && !steps
+                        .iter()
+                        .any(|s| s.source == source && s.target == target)
+                {
+                    let mut through = walked.clone();
+                    through.push(followed.clone());
+                    steps.push(super::super::relationships::DownStep {
+                        source,
+                        target,
+                        reached: reaching(
+                            &walked,
+                            vec![Filter::NotNull {
+                                column: from.clone(),
+                            }],
+                        ),
+                        past: reaching(&through, Vec::new()),
+                        first: walked.is_empty().then(|| followed.clone()),
+                    });
+                }
+                walked.push(followed);
+            }
+        }
+        Ok(steps)
+    }
+
+    /// Whether the source groups the membership relation, read as `answer`
+    /// describes it: it reads every read of it, groups by several parts
+    /// where there are several, and holds each part as the run compares
+    /// it, a time not read from text.
+    fn groups_itself(&self, answer: &Table) -> Result<bool, CoreError> {
+        let can = self.asker.capabilities()?;
+        let as_held = self
+            .table
+            .parts
+            .iter()
+            .all(|part| answer.column(part).is_some_and(|c| !read_as_times(c)));
+        Ok(can.group_member_reads
+            && can.grouped_relations
+            && (!self.table.several() || can.grouped_parts)
+            && as_held)
+    }
+
+    /// The group's table as the source groups `members`, the membership
+    /// relation read as `answer` describes it: by one `scan` of the
+    /// grouping, each group with how many membership rows it has and the
+    /// earliest of their dates; the groups in their parts' order, keyed as
+    /// [`Membership::made`] keys them.
+    async fn grouped_read(&self, members: &Relation, answer: &Table) -> Result<Built, CoreError> {
+        let parts = self
+            .table
+            .parts
+            .iter()
+            .map(|part| {
+                answer
+                    .column(part)
+                    .ok_or_else(|| internal("a group's part is not its membership relation's"))
+            })
+            .collect::<Result<Vec<_>, CoreError>>()?;
+        let text =
+            |c: &DescribedColumn| matches!(c.received, ColumnType::Utf8 | ColumnType::LargeUtf8);
+        let float =
+            |c: &DescribedColumn| matches!(c.received, ColumnType::Float32 | ColumnType::Float64);
+        let several = self.table.several();
+        let mut side = self.table.parts.clone();
+        side.extend(answer.time_column.clone());
+        let mut columns = self.table.parts.clone();
+        columns.push(names::VALUE_ROWS.to_owned());
+        columns.extend(
+            answer
+                .time_column
+                .as_ref()
+                .map(|_| names::VALUE_FIRST.to_owned()),
+        );
+        let grouping = Relation {
+            group: Some(Box::new(sdm_contract::data::Grouped {
+                columns: columns.clone(),
+                sides: vec![sdm_contract::data::GroupedSide {
+                    table: members.clone(),
+                    columns: side,
+                    members: true,
+                }],
+                cutoff: None,
+                stored: None,
+                binary_order: !several && text(parts[0]),
+                floats: !several && float(parts[0]),
+                parts: match several {
+                    true => parts
+                        .iter()
+                        .map(|c| sdm_contract::data::GroupedPart {
+                            binary_order: text(c),
+                            floats: float(c),
+                        })
+                        .collect(),
+                    false => Vec::new(),
+                },
+            })),
+            ..Relation::named(self.table.name.clone())
+        };
+        let read = one_batch(
+            &ask(
+                self.asker,
+                DataRequest::Scan {
+                    table: grouping,
+                    columns,
+                    filters: Vec::new(),
+                    limit: None,
+                },
+            )
+            .await?,
+        )?;
+        let values = self
+            .table
+            .parts
+            .iter()
+            .map(|name| read_values(answer, name, named(&read, name)?))
+            .collect::<Result<Vec<_>, CoreError>>()?;
+        // The groups in their parts' order, part by part.
+        let compared: Vec<ArrayRef> = values.iter().map(fallback::compared).collect();
+        let converter = RowConverter::new(
+            compared
+                .iter()
+                .map(|a| SortField::new(a.data_type().clone()))
+                .collect(),
+        )
+        .map_err(|_| not_yet("value_type"))?;
+        let converted = converter
+            .convert_columns(&compared)
+            .map_err(|_| not_yet("value_type"))?;
+        let mut order: Vec<usize> = (0..read.num_rows()).collect();
+        order.sort_by(|&a, &b| converted.row(a).cmp(&converted.row(b)));
+        let rows = self.grouped(&values, &order)?;
+        let counted = arrow_cast::cast(named(&read, names::VALUE_ROWS)?, &DataType::Int64)
+            .map_err(|_| internal("a grouping's count is not a count"))?;
+        let counted = counted.as_primitive::<arrow_array::types::Int64Type>();
+        let counts = order
+            .iter()
+            .map(|&at| usize::try_from(counted.value(at)).unwrap_or(0))
+            .collect();
+        // Each group's earliest date, read as the membership rows' dates are.
+        let firsts = match &answer.time_column {
+            Some(time) => {
+                let earliest = named(&read, names::VALUE_FIRST)?;
+                let batch = RecordBatch::try_new(
+                    Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                        time,
+                        earliest.data_type().clone(),
+                        true,
+                    )])),
+                    vec![Arc::clone(earliest)],
+                )
+                .map_err(|_| internal("a grouping's earliest dates do not make a batch"))?;
+                let at = self.times.read_ordered(self.asker, answer, batch, None)?;
+                let dates = times_ns(named(&at, time)?, time)?;
+                Some(order.iter().map(|&at| dates[at]).collect())
+            }
             None => None,
         };
-        let reached = match pushed {
-            Some(reached) => reached,
-            None => self.read_here().await?,
-        };
-        self.made(reached)
+        let (index, converter) = indexed(rows.column(0))?;
+        Ok(Built {
+            table: self.table.clone(),
+            rows,
+            firsts,
+            counts,
+            pushed: None,
+            index,
+            converter,
+            null_rows: 0,
+        })
     }
 
     /// The membership relation the source builds the group's rows by,
@@ -290,94 +650,7 @@ impl Membership<'_> {
                 return Ok(None);
             }
         }
-        let summed = self.graph_table(&self.group.summed)?;
-        let Some(key) = summed
-            .primary_key
-            .clone()
-            .filter(|k| !names::is_reserved(k))
-        else {
-            return Ok(None);
-        };
-        let column = |table: &Table, name: &str, as_name: &str| {
-            table
-                .column(name)
-                .map(|c| DescribedColumn {
-                    name: as_name.to_owned(),
-                    ..c.clone()
-                })
-                .ok_or_else(|| internal("a column of a group's path is not its table's"))
-        };
-        let mut columns = vec![column(summed, &key, names::MEMBER_ROW)?];
-        let mut parts = Vec::with_capacity(self.group.paths.len());
-        for ((path, part), name) in self
-            .group
-            .paths
-            .iter()
-            .zip(&self.table.columns)
-            .zip(&self.table.parts)
-        {
-            let tables = path.tables();
-            let mut steps = Vec::with_capacity(path.steps.len());
-            for (step, next) in path.steps.iter().zip(&tables[1..]) {
-                let (from, to) = (link_column(step)?, reached_column(step)?);
-                if names::is_reserved(&from) || names::is_reserved(&to) {
-                    return Ok(None);
-                }
-                steps.push(MembershipStep {
-                    from,
-                    table: self.graph_table(next)?.source.clone(),
-                    to,
-                });
-            }
-            columns.push(column(self.graph_table(&part.table)?, &part.column, name)?);
-            parts.push(MembershipPart {
-                steps,
-                column: part.column.clone(),
-            });
-        }
-        // The date as the source holds it: the summed table's own time, one
-        // the source derives, or the text a time is read from.
-        let time = match &summed.time_column {
-            None => None,
-            Some(time) if !names::is_reserved(time) || summed.source.derived_time.is_some() => {
-                Some((time.clone(), time.clone()))
-            }
-            Some(time) => match names::derived_time_written(time) {
-                Some(written)
-                    if !written.contains('.')
-                        && summed.column(&written).is_some_and(|c| {
-                            matches!(c.received, ColumnType::Utf8 | ColumnType::LargeUtf8)
-                        }) =>
-                {
-                    Some((written, time.clone()))
-                }
-                _ => return Ok(None),
-            },
-        };
-        if let Some((read, time)) = &time {
-            columns.push(column(summed, read, &sent_time(time))?);
-        }
-        let relation = Relation {
-            membership: Some(Box::new(sdm_contract::data::Membership {
-                summed: summed.source.clone(),
-                key,
-                time: time.map(|(read, _)| read),
-                parts,
-                columns: columns.iter().map(|c| c.name.clone()).collect(),
-            })),
-            ..Relation::named(self.group.members.clone())
-        };
-        let answer = Table {
-            name: summed.name.clone(),
-            source: relation.clone(),
-            time_column: summed.time_column.as_deref().map(sent_time),
-            primary_key: None,
-            later_time_columns: Vec::new(),
-            unique_columns: Vec::new(),
-            end_time_column: None,
-            columns,
-        };
-        Ok(Some((relation, answer)))
+        relation(self.graph, self.table, self.group, &self.table.parts)
     }
 
     /// The membership rows the source builds, by one `scan` of `relation`,
@@ -418,23 +691,7 @@ impl Membership<'_> {
         {
             return Ok(None);
         }
-        for part in &self.table.columns {
-            let holding = self.graph_table(&part.table)?;
-            let nulls = ask(
-                self.asker,
-                DataRequest::CountRows {
-                    table: holding.source.plain(),
-                    filters: vec![Filter::IsNull {
-                        column: part.column.clone(),
-                    }],
-                },
-            )
-            .await?;
-            self.warn_part(
-                part,
-                usize::try_from(row_count(&nulls)?).unwrap_or(usize::MAX),
-            );
-        }
+        self.warn_parts().await?;
         let values = self
             .table
             .parts
@@ -464,47 +721,80 @@ impl Membership<'_> {
         };
         let summed = self.graph_table(&self.group.summed)?;
         let summed_rows = rows(&summed.name)?;
+        // How many first steps each two parts' paths share: their values
+        // are then read on the same row of the last table shared.
+        let shared = shared_steps(&self.group.paths);
         // Each part's values, and the values each summed row reaches,
-        // positions in them, each value once.
+        // positions in them with the rows of its shared steps, each value
+        // once on those rows.
         let mut values: Vec<ArrayRef> = Vec::new();
-        let mut reached: Vec<Vec<Vec<usize>>> = Vec::new();
-        for (path, part) in self.group.paths.iter().zip(&self.table.columns) {
-            let (held, pairs) = self.followed(path, part, summed_rows, &rows)?;
-            self.warn_part(part, held.null_count());
+        let mut reached: Vec<Reaching> = Vec::new();
+        let mut lost = Vec::new();
+        for (index, (path, part)) in self.group.paths.iter().zip(&self.table.columns).enumerate() {
+            let (held, pairs) = self.followed(path, part, summed_rows, &rows, &mut lost)?;
+            self.warn_part(part, Some(held.null_count()));
             let compared = fallback::compared(&held);
             let converter = RowConverter::new(vec![SortField::new(compared.data_type().clone())])
                 .map_err(|_| not_yet("value_type"))?;
             let converted = converter
                 .convert_columns(&[compared])
                 .map_err(|_| not_yet("value_type"))?;
-            let mut each: Vec<Vec<usize>> = vec![Vec::new(); summed_rows.num_rows()];
-            let mut seen: BTreeSet<(usize, OwnedRow)> = BTreeSet::new();
-            for (summed_row, at) in pairs {
-                if held.is_valid(at) && seen.insert((summed_row, converted.row(at).owned())) {
-                    each[summed_row].push(at);
+            let kept = shared[index].iter().copied().max().unwrap_or(0);
+            let mut each: Reaching = vec![Vec::new(); summed_rows.num_rows()];
+            let mut seen: BTreeSet<(usize, Vec<usize>, OwnedRow)> = BTreeSet::new();
+            for (summed_row, passed) in pairs {
+                let at = passed.last().copied().unwrap_or(summed_row);
+                let on = passed[..kept].to_vec();
+                if held.is_valid(at)
+                    && seen.insert((summed_row, on.clone(), converted.row(at).owned()))
+                {
+                    each[summed_row].push((at, on));
                 }
             }
             values.push(held);
             reached.push(each);
         }
+        // The summed rows a step down into a table leaves with no row: they
+        // count for no group. Each step once a run.
+        for (source, target, rows) in &lost {
+            if self.asker.first_count(source, target)
+                && let Some(warning) =
+                    super::super::relationships::unreached(source, target, rows.len())
+            {
+                self.asker.warn(warning);
+            }
+        }
         // Each summed row's combinations: one value of each part, every
-        // combination of them.
+        // combination of them whose parts sharing steps were read on the
+        // same rows of those steps.
         let mut combinations: Vec<(usize, Vec<usize>)> = Vec::new();
         for summed_row in 0..summed_rows.num_rows() {
-            let mut made: Vec<Vec<usize>> = vec![Vec::new()];
-            for each in &reached {
+            let mut made: Vec<Vec<&Passed>> = vec![Vec::new()];
+            for (index, each) in reached.iter().enumerate() {
+                let shared = &shared[index];
                 made = made
                     .iter()
                     .flat_map(|before| {
-                        each[summed_row].iter().map(move |&at| {
-                            let mut next = before.clone();
-                            next.push(at);
-                            next
-                        })
+                        each[summed_row]
+                            .iter()
+                            .filter(move |(_, on)| {
+                                before.iter().enumerate().all(|(earlier, (_, was))| {
+                                    let steps = shared[earlier];
+                                    was[..steps] == on[..steps]
+                                })
+                            })
+                            .map(move |entry| {
+                                let mut next = before.clone();
+                                next.push(entry);
+                                next
+                            })
                     })
                     .collect();
             }
-            combinations.extend(made.into_iter().map(|parts| (summed_row, parts)));
+            combinations.extend(
+                made.into_iter()
+                    .map(|parts| (summed_row, parts.iter().map(|(at, _)| *at).collect())),
+            );
         }
         let key = summed
             .primary_key
@@ -699,16 +989,23 @@ impl Membership<'_> {
 
     /// The values of `part` along `path` from the summed rows `summed`:
     /// the part's column of the last table's rows, a date as nanoseconds,
-    /// and each (summed row, row of it) pair the path reaches. A null or a
-    /// key naming no row reaches nothing.
+    /// and each (summed row, rows passed) pair the path reaches, the rows
+    /// passed one for each step, the last the row the value is read on (the
+    /// summed row where the path has no step). A null or a key naming no
+    /// row reaches nothing.
+    ///
+    /// Each step going down into a table records in `lost` the summed rows
+    /// that reached its first table with a value to follow but no row past
+    /// it, by the step's two columns.
     fn followed<'b>(
         &self,
         path: &JoinPath,
         part: &ColumnRef,
         summed: &'b RecordBatch,
         rows: &impl Fn(&str) -> Result<&'b RecordBatch, CoreError>,
-    ) -> Result<(ArrayRef, Vec<(usize, usize)>), CoreError> {
-        let mut pairs: Vec<(usize, usize)> = (0..summed.num_rows()).map(|r| (r, r)).collect();
+        lost: &mut Vec<(String, String, BTreeSet<usize>)>,
+    ) -> Result<(ArrayRef, Vec<Passed>), CoreError> {
+        let mut pairs: Vec<Passed> = (0..summed.num_rows()).map(|r| (r, Vec::new())).collect();
         let mut at = self.graph_table(&self.group.summed)?;
         let mut held = summed;
         let tables = path.tables();
@@ -735,17 +1032,39 @@ impl Membership<'_> {
                     by_key.entry(key).or_default().push(row);
                 }
             }
+            let reached: BTreeSet<usize> = pairs
+                .iter()
+                .filter(|(summed_row, passed)| {
+                    keys[passed.last().copied().unwrap_or(*summed_row)].is_some()
+                })
+                .map(|(summed_row, _)| *summed_row)
+                .collect();
             pairs = pairs
                 .into_iter()
-                .flat_map(|(summed_row, row)| {
+                .flat_map(|(summed_row, passed)| {
+                    let row = passed.last().copied().unwrap_or(summed_row);
                     keys[row]
                         .as_ref()
                         .and_then(|key| by_key.get(key))
                         .into_iter()
                         .flatten()
-                        .map(move |&next_row| (summed_row, next_row))
+                        .map(move |&next_row| {
+                            let mut passed = passed.clone();
+                            passed.push(next_row);
+                            (summed_row, passed)
+                        })
+                        .collect::<Vec<_>>()
                 })
                 .collect();
+            if !step.up {
+                let past: BTreeSet<usize> =
+                    pairs.iter().map(|(summed_row, _)| *summed_row).collect();
+                lost.push((
+                    format!("{}.{from}", at.name),
+                    format!("{next}.{to}"),
+                    reached.difference(&past).copied().collect(),
+                ));
+            }
             at = next_table;
             held = next_rows;
         }
@@ -754,8 +1073,9 @@ impl Membership<'_> {
     }
 
     /// Says `part` is read as it is now, and the `nulls` rows of its table
-    /// holding no value of it, which reach no group.
-    fn warn_part(&self, part: &ColumnRef, nulls: usize) {
+    /// holding no value of it, which reach no group, where they were
+    /// counted.
+    fn warn_part(&self, part: &ColumnRef, nulls: Option<usize>) {
         let column = format!("{}.{}", part.table, part.column);
         self.asker.warn(
             CoreWarning::new(
@@ -764,7 +1084,7 @@ impl Membership<'_> {
             )
             .with_fields([("column", Detail::text(&column))]),
         );
-        if nulls > 0 {
+        if let Some(nulls) = nulls.filter(|n| *n > 0) {
             self.asker.warn(
                 CoreWarning::new(
                     Sentence::ValuesNullsLeftOut,
@@ -778,6 +1098,148 @@ impl Membership<'_> {
             );
         }
     }
+}
+
+/// The group's membership relation, where the source can read one, and the
+/// table its rows are read as: the summed row's key, each part's value,
+/// named by `names`, and the summed row's date, each typed as its column.
+/// None where a key, a link or the date is one the run makes itself, which
+/// no source holds.
+fn relation(
+    graph: &Graph,
+    table: &ValueTable,
+    group: &GroupPlan,
+    names: &[String],
+) -> Result<Option<(Relation, Table)>, CoreError> {
+    let at = |name: &str| {
+        graph
+            .table(name)
+            .ok_or_else(|| internal("a table of a group's path is not the graph's"))
+    };
+    let summed = at(&group.summed)?;
+    let Some(key) = summed
+        .primary_key
+        .clone()
+        .filter(|k| !names::is_reserved(k))
+    else {
+        return Ok(None);
+    };
+    let column = |table: &Table, name: &str, as_name: &str| {
+        table
+            .column(name)
+            .map(|c| DescribedColumn {
+                name: as_name.to_owned(),
+                ..c.clone()
+            })
+            .ok_or_else(|| internal("a column of a group's path is not its table's"))
+    };
+    let mut columns = vec![column(summed, &key, names::MEMBER_ROW)?];
+    let mut parts = Vec::with_capacity(group.paths.len());
+    for ((path, part), name) in group.paths.iter().zip(&table.columns).zip(names) {
+        let tables = path.tables();
+        let mut steps = Vec::with_capacity(path.steps.len());
+        for (step, next) in path.steps.iter().zip(&tables[1..]) {
+            let (from, to) = (link_column(step)?, reached_column(step)?);
+            if names::is_reserved(&from) || names::is_reserved(&to) {
+                return Ok(None);
+            }
+            steps.push(MembershipStep {
+                from,
+                table: at(next)?.source.clone(),
+                to,
+            });
+        }
+        columns.push(column(at(&part.table)?, &part.column, name)?);
+        parts.push(MembershipPart {
+            steps,
+            column: part.column.clone(),
+        });
+    }
+    // The date as the source holds it: the summed table's own time, one
+    // the source derives, or the text a time is read from.
+    let time = match &summed.time_column {
+        None => None,
+        Some(time) if !names::is_reserved(time) || summed.source.derived_time.is_some() => {
+            Some((time.clone(), time.clone()))
+        }
+        Some(time) => match names::derived_time_written(time) {
+            Some(written)
+                if !written.contains('.')
+                    && summed.column(&written).is_some_and(|c| {
+                        matches!(c.received, ColumnType::Utf8 | ColumnType::LargeUtf8)
+                    }) =>
+            {
+                Some((written, time.clone()))
+            }
+            _ => return Ok(None),
+        },
+    };
+    if let Some((read, time)) = &time {
+        columns.push(column(summed, read, &sent_time(time))?);
+    }
+    let relation = Relation {
+        membership: Some(Box::new(sdm_contract::data::Membership {
+            summed: summed.source.clone(),
+            key,
+            time: time.map(|(read, _)| read),
+            parts,
+            columns: columns.iter().map(|c| c.name.clone()).collect(),
+        })),
+        ..Relation::named(group.members.clone())
+    };
+    let answer = Table {
+        name: summed.name.clone(),
+        source: relation.clone(),
+        time_column: summed.time_column.as_deref().map(sent_time),
+        primary_key: None,
+        later_time_columns: Vec::new(),
+        unique_columns: Vec::new(),
+        end_time_column: None,
+        columns,
+    };
+    Ok(Some((relation, answer)))
+}
+
+/// The filters on the summed rows that reach, along `steps` (each a link's
+/// column, the table it reaches and that table's column), a row meeting
+/// `last`: `last` itself where there is no step.
+fn reaching(steps: &[(String, Relation, String)], last: Vec<Filter>) -> Vec<Filter> {
+    steps
+        .iter()
+        .rev()
+        .fold(last, |filters, (column, table, key)| {
+            vec![Filter::HasRows {
+                column: column.clone(),
+                table: table.clone(),
+                key: key.clone(),
+                filters,
+                at_least: 1,
+            }]
+        })
+}
+
+/// For each two of `paths`, how many first steps they share, the same link
+/// walked the same way; none for a path with itself.
+fn shared_steps(paths: &[JoinPath]) -> Vec<Vec<usize>> {
+    paths
+        .iter()
+        .enumerate()
+        .map(|(one, a)| {
+            paths
+                .iter()
+                .enumerate()
+                .map(|(other, b)| match one == other {
+                    true => 0,
+                    false => a
+                        .steps
+                        .iter()
+                        .zip(&b.steps)
+                        .take_while(|(x, y)| x.link == y.link && x.up == y.up)
+                        .count(),
+                })
+                .collect()
+        })
+        .collect()
 }
 
 /// Whether a key of `keys`, of the summed table `summed` keyed by `key`, is

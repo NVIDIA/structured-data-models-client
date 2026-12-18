@@ -1382,6 +1382,59 @@
         }
       },
       {
+        "name": "membership-rows",
+        "wire": {
+          "request": "scan",
+          "table": {
+            "source": [
+              "__kumo_members"
+            ],
+            "membership": {
+              "summed": {
+                "source": [
+                  "sales"
+                ]
+              },
+              "key": "sale_id",
+              "time": "sold_at",
+              "parts": [
+                {
+                  "steps": [
+                    {
+                      "from": "customer_id",
+                      "table": {
+                        "source": [
+                          "customers"
+                        ]
+                      },
+                      "to": "customer_id"
+                    }
+                  ],
+                  "column": "gender"
+                },
+                {
+                  "column": "promotion_id"
+                }
+              ],
+              "columns": [
+                "sale_id",
+                "gender",
+                "promotion_id",
+                "sold_at"
+              ]
+            }
+          },
+          "columns": [
+            "sale_id",
+            "gender",
+            "promotion_id",
+            "sold_at"
+          ],
+          "filters": [],
+          "limit": null
+        }
+      },
+      {
         "name": "path-totals",
         "wire": {
           "request": "path_totals",
@@ -1530,6 +1583,7 @@
           "null_order": "last",
           "index_advice": null,
           "grouped_relations": true,
+          "group_memberships": true,
           "grouped_parts": true,
           "derived_times": true,
           "join_paths": true

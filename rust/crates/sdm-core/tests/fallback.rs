@@ -94,6 +94,7 @@ fn host(optional: &[OptionalRequest], fallback: Option<FallbackLimits>) -> Provi
             derived_relations: false,
             grouped_relations: false,
             group_memberships: false,
+            group_member_reads: false,
             grouped_parts: false,
             derived_times: false,
             join_paths: false,

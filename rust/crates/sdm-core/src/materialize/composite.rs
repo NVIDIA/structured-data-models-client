@@ -89,14 +89,46 @@ pub(super) async fn warn_unlinked(
     Ok(())
 }
 
+/// The group `value` asks for, as the query writes it:
+/// `customers.(city, segment)`, or `(customers.gender,
+/// promotions.promotion_id)` across tables.
+pub(super) fn group_written(value: &sdm_contract::pql::ValueEntity) -> String {
+    if value.parts.is_empty() {
+        format!(
+            "{}.{}",
+            value.entity.table,
+            names::columns_text(&value.entity.columns)
+        )
+    } else {
+        let parts: Vec<(String, String)> = value
+            .parts
+            .iter()
+            .map(|c| (c.table.clone(), c.column.clone()))
+            .collect();
+        names::group_shown(&parts)
+    }
+}
+
+/// The IDs of `input`, tuples of `parts`, each folded as the key is; a
+/// tuple missing a part, of another number of parts or of a part of
+/// another type refused: for a key of several columns, as its declared
+/// order says, and for `group`, a group the query writes, as its columns
+/// say.
 pub(super) fn indices(
     input: &ArrayRef,
     entity: &Table,
     frames: Option<&frames::FrameGraph>,
     parts: &[String],
+    group: Option<&str>,
 ) -> Result<ArrayRef, CoreError> {
-    let refused = || {
-        invalid_tuple("Scoring IDs must be complete typed tuples in declared primary-key order.")
+    let refused = || match group {
+        Some(group) => invalid_tuple(&format!(
+            "Each ID of {group} must hold one value for each of its columns, in the order the \
+             query writes them, each of that column's type."
+        )),
+        None => invalid_tuple(
+            "Scoring IDs must be complete typed tuples in declared primary-key order.",
+        ),
     };
     let rows = input
         .as_any()

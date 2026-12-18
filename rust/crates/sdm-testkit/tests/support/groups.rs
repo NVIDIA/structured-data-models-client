@@ -299,6 +299,11 @@ impl Asked {
                         &fallback_source(&given, &bases),
                         &layer::root(),
                     ),
+                    "memory_full" => host::run_memory_over(
+                        &given,
+                        &grouping_source(&given, &bases),
+                        &layer::root(),
+                    ),
                     other => panic!("no source {other}"),
                 }
                 .unwrap();
@@ -360,6 +365,21 @@ pub fn frames_of(given: &Case) -> Frames {
         ("customers", rows("customers")),
         ("transactions", rows("transactions")),
     ])
+}
+
+/// `given`'s base and setup in the minimal non-SQL provider declaring a
+/// group across tables answered in full
+/// ([`sdm_testkit::memory::memberships`]): it builds the membership and
+/// grouped relations itself and answers every read of them.
+pub fn grouping_source(given: &Case, bases: &bases::Bases) -> Memory {
+    let connection = sdm_testkit::duck::open().unwrap();
+    let base = bases.get(&given.input.base).expect("the case's base");
+    for statement in base.iter().chain(given.input.setup.iter().flatten()) {
+        connection.execute_batch(statement).unwrap();
+    }
+    let mut memory = Memory::from_duckdb(&connection).unwrap();
+    memory.declared = Some(sdm_testkit::memory::memberships::capabilities());
+    memory
 }
 
 /// The shop's rows as frames.
@@ -475,6 +495,24 @@ pub fn scans_only() -> sdm_contract::data::ProviderCapabilities {
         max_bytes: 1 << 30,
     });
     declared
+}
+
+/// Each request among `fetches` that reads a grouped relation, as
+/// `{"request", "columns", "filters", "limit"}`, each filter by its kind.
+pub fn grouped_requests(fetches: &[Value]) -> Vec<Value> {
+    fetches
+        .iter()
+        .map(|f| &f["request"])
+        .filter(|r| r["table"].get("group").is_some())
+        .map(|r| {
+            let kinds: Vec<&Value> = r["filters"]
+                .as_array()
+                .map(|filters| filters.iter().map(|f| &f["filter"]).collect())
+                .unwrap_or_default();
+            json!({"request": r["request"], "columns": r["columns"], "filters": kinds,
+                "limit": r["limit"]})
+        })
+        .collect()
 }
 
 /// Each context example of `payload`, as `(entity, anchor's day, label)`,

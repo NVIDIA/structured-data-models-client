@@ -613,15 +613,16 @@ fn the_labels_at_an_anchor_give_each_group_as_a_tuple_in_the_order_written() {
     }
 }
 
-/// A source reading membership relations builds the group's rows itself:
-/// DuckDB and SQLite read one membership relation, by one scan, and never
-/// scan the sales' keys or a part's values, which a run building the rows
-/// in memory reads; the memory provider, which reads no membership
-/// relation, is sent none and scans them.
+/// A source serving membership relations leaves the membership rows with
+/// itself: DuckDB and SQLite are sent no scan of the relation but SQLite's
+/// one probe of a stored date (a scan of one row), every other read of it
+/// seeded, and never a scan of the sales' keys or a part's values, which a
+/// run building the rows in memory reads; the memory provider, which reads
+/// no membership relation, is sent none and scans them.
 ///
 /// Assumptions:
-/// - DuckDB and SQLite declare `group_memberships`; the memory provider
-///   does not.
+/// - DuckDB and SQLite declare `group_member_reads`, and count every key
+///   once; the memory provider declares neither membership capability.
 /// - Only building the rows scans `sales.sale_id` beside other columns,
 ///   `customers.gender` or `sale_promotions.promotion_id`; SQLite's other
 ///   scans read dates, and one link column each, counted for unlinked rows.
@@ -646,18 +647,33 @@ fn a_source_reading_membership_relations_builds_the_group_s_rows() {
     for asked in &shops {
         for run in asked.runs(ANCHOR_NS, &["duckdb", "sqlite", "memory"]) {
             let requests = run.requests();
-            let members = requests
+            let unseeded: Vec<&serde_json::Value> = run
+                .fetches
                 .iter()
-                .filter(|(kind, _, membership, _)| kind == "scan" && *membership)
-                .count();
-            let pushed = run.source != "memory";
+                .map(|fetch| &fetch["request"])
+                .filter(|request| {
+                    !request["table"]["membership"].is_null()
+                        && request["seeds"].is_null()
+                        && request["limit"] != json!(1)
+                })
+                .collect();
+            let served = run.source != "memory";
             assert_eq!(
-                (members, built_here(&requests)),
-                (usize::from(pushed), !pushed),
+                (unseeded.len(), built_here(&requests)),
+                (0, !served),
                 "{} {}: {requests:?}",
                 run.source,
                 asked.query
             );
+            let seeded = run
+                .fetches
+                .iter()
+                .filter(|fetch| {
+                    !fetch["request"]["table"]["membership"].is_null()
+                        && !fetch["request"]["seeds"].is_null()
+                })
+                .count();
+            assert_eq!(seeded > 0, served, "{} {}", run.source, asked.query);
         }
     }
 }
@@ -695,6 +711,41 @@ fn the_label_read_is_seeded_only_with_the_sales_in_the_examples_widest_window() 
                 run.source,
                 asked.query
             );
+        }
+    }
+}
+
+/// A source reading every read of a membership relation groups it into
+/// the group's table itself: one `scan` of the grouping, each group with
+/// how many membership rows it has and the earliest of their dates; the
+/// memory provider, reading none, sends none.
+///
+/// Assumptions:
+/// - DuckDB and SQLite declare `group_member_reads`; the memory provider
+///   does not.
+/// - The groups of two parts, on the shop and through the bridge, and of
+///   one part, written with its path.
+#[test]
+fn a_source_groups_the_membership_relation_into_the_group_s_table() {
+    let shops = [
+        Asked::genders_and_promotions(&BOTH),
+        Asked::genders_and_bridged_promotions(&[("F", 1), ("F", 2), ("M", 2)]),
+        Asked::genders(&["F", "M"]),
+    ];
+    for asked in &shops {
+        let parts: Vec<&str> = if asked.query.contains("promotion_id") {
+            vec!["gender", "promotion_id"]
+        } else {
+            vec!["gender"]
+        };
+        let mut read: Vec<String> = parts.iter().map(|p| (*p).to_owned()).collect();
+        read.extend(["__kumo_rows".to_owned(), "__kumo_first".to_owned()]);
+        for run in asked.runs(ANCHOR_NS, &["duckdb", "sqlite", "memory"]) {
+            let expected = match run.source {
+                "memory" => vec![],
+                _ => vec![read.clone()],
+            };
+            assert_eq!(run.groupings(), expected, "{} {}", run.source, asked.query);
         }
     }
 }
@@ -856,5 +907,91 @@ fn a_path_table_dated_after_a_sale_plays_no_part() {
         let read = asked.read(&run.payload);
         assert_eq!(read.labels(), base_labels(), "{}", run.source);
         assert_eq!(read.members("context"), base_members(), "{}", run.source);
+    }
+}
+
+/// An exact label of a group of one part is totalled by the source in one
+/// statement through the membership relation; the labels are the same on
+/// every route.
+///
+/// Assumptions:
+/// - Each gender's sales counted in the 30 days after each anchor, asked at
+///   2024-03-31: sales 1, 3, 4 and 5 are female customers', sale 2 a male
+///   customer's.
+/// - Counted by hand: F 0, 0, 2 (sales 3 and 4), 1 (sale 5); M 0 at
+///   2024-03-01, its one sale on 2024-02-10.
+/// - DuckDB reads join paths in one statement; SQLite and the memory
+///   provider declare no such reads, and frames read none.
+#[test]
+fn an_exact_label_of_one_part_is_totalled_through_the_membership_relation() {
+    let mut asked = Asked::genders(&["F", "M"]);
+    asked.query = "PREDICT COUNT(sales.*, 0, 30, days) FOR EACH sales.customer_id -> \
+                   customers.customer_id -> customers.gender"
+        .into();
+    for run in asked.runs(A_MONTH_LATER, &SOURCES) {
+        assert_eq!(
+            asked.read(&run.payload).labels(),
+            labelled(&[
+                ("F", "2023-12-02", 0.0),
+                ("F", "2024-01-01", 0.0),
+                ("F", "2024-01-31", 2.0),
+                ("F", "2024-03-01", 1.0),
+                ("M", "2024-03-01", 0.0),
+            ]),
+            "{}",
+            run.source
+        );
+        let totalled = run.fetches.iter().any(|fetch| {
+            fetch["request"]["request"] == "path_totals"
+                && fetch["request"]["path"]["hops"]
+                    .as_array()
+                    .is_some_and(|hops| {
+                        hops.iter().any(|hop| !hop["table"]["membership"].is_null())
+                    })
+        });
+        assert_eq!(totalled, run.source == "duckdb", "{}", run.source);
+    }
+}
+
+/// The served route returns membership rows by its seeds alone: with 3,000
+/// more sales of (F, 1), each after every example's window and input,
+/// DuckDB and SQLite return at most 2 membership rows for each seed and 2
+/// for each read with none (the grouping, SQLite's one-row probe), far below
+/// the 3,005 sales; the memory provider, building the rows itself, scans
+/// every sale.
+///
+/// Assumptions:
+/// - Asked at 2024-03-01; the added sales are of customer 3 and promotion
+///   1, dated 2024-04-10, so they make membership rows that no read seeded
+///   by an example returns.
+/// - Counted by hand: a group holds at most 2 sales up to 2024-03-01 ((F,
+///   1): sales 1 and 3), a sale at most 1 group, and there are 2 groups.
+#[test]
+fn the_served_route_returns_membership_rows_bounded_by_its_seeds() {
+    let mut asked = Asked::genders_and_promotions(&BOTH);
+    for sale in 100..3100 {
+        asked = asked.with_row((Some(sale), 3, Some(1), 1.0, Some(40)));
+    }
+    for run in asked.runs(ANCHOR_NS, &["duckdb", "sqlite", "memory"]) {
+        match run.membership_reads() {
+            Some((rows, seeds, unseeded)) => {
+                assert!(
+                    rows <= 2 * seeds + 2 * unseeded && rows < 100,
+                    "{}: {rows} rows, {seeds} seeds, {unseeded} unseeded",
+                    run.source
+                );
+                assert!(seeds > 0, "{}", run.source);
+            }
+            None => assert!(
+                run.requests()
+                    .iter()
+                    .any(|(kind, table, _, columns)| kind == "scan"
+                        && table == "sales"
+                        && columns.iter().any(|c| c == "sale_id")
+                        && columns.len() > 1),
+                "{}",
+                run.source
+            ),
+        }
     }
 }

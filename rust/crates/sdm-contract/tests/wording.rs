@@ -305,6 +305,34 @@ fn the_fallback_s_refusal_of_seeds_names_the_times_it_joins() {
     );
 }
 
+/// Rows of a group's summed table that reach no row down a step of a
+/// part's path are said in the words of a link's report, counting for no
+/// group rather than no entity.
+///
+/// Assumptions:
+/// - The hosts fill the templates; the core picks one or several by the
+///   count.
+#[test]
+fn rows_reaching_no_row_down_a_group_s_path_count_for_no_group() {
+    for (sentence, text) in [
+        (
+            Sentence::UnlinkedRowsUnmatchedOneGroup,
+            "{source}: {unmatched:,} row matches no row of {target}. This row counts for no group.",
+        ),
+        (
+            Sentence::UnlinkedRowsUnmatchedSeveralGroup,
+            "{source}: {unmatched:,} rows match no row of {target}. These rows count for no group.",
+        ),
+        (
+            Sentence::UnlinkedRowsUncountedGroup,
+            "{source}: the rows that match no row of {target} were not counted, because reading \
+             them would pass {limit} ({most:,}). Such rows count for no group.",
+        ),
+    ] {
+        assert_eq!(wording::template(sentence).text, text, "{sentence:?}");
+    }
+}
+
 #[test]
 fn every_advice_is_used_and_named_once() {
     let mut used = BTreeSet::new();

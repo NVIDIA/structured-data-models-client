@@ -233,3 +233,61 @@ fn a_grouping_of_several_columns_names_each_part_and_one_column_none() {
     let read: ProviderCapabilities = serde_json::from_value(declared["wire"].clone()).unwrap();
     assert!(read.grouped_parts);
 }
+
+/// A group's membership rows read back each field a provider building them
+/// is given: the summed table, its key and time, each part's steps and
+/// column, and the columns in order; and a source declares that it builds
+/// them.
+///
+/// Assumptions:
+/// - The round trip `membership-rows` reads `sales` by `sale_id`, dated by
+///   `sold_at`, its parts `gender`, reached through `customer_id` to
+///   `customers.customer_id`, and its own `promotion_id`.
+/// - `optimized-non-sql` declares every optimized read.
+#[test]
+fn a_membership_relation_reads_back_each_field_a_provider_is_given() {
+    use sdm_contract::data::{MembershipPart, MembershipStep, Relation};
+    let vectors = vectors();
+    let trips = &vectors["round_trips"];
+    let case = cases(trips, "requests")
+        .iter()
+        .find(|c| c["name"] == "membership-rows")
+        .expect("the membership-rows round trip");
+    let read: DataRequest = serde_json::from_value(case["wire"].clone()).unwrap();
+    let DataRequest::Scan { table, columns, .. } = read else {
+        panic!("not a scan: {read:?}")
+    };
+    assert_eq!(table.source, ["__kumo_members"]);
+    let membership = table.membership.expect("a membership relation");
+    assert_eq!(membership.summed, Relation::named("sales"));
+    assert_eq!(membership.key, "sale_id");
+    assert_eq!(membership.time.as_deref(), Some("sold_at"));
+    assert_eq!(
+        membership.parts,
+        [
+            MembershipPart {
+                steps: vec![MembershipStep {
+                    from: "customer_id".into(),
+                    table: Relation::named("customers"),
+                    to: "customer_id".into(),
+                }],
+                column: "gender".into(),
+            },
+            MembershipPart {
+                steps: Vec::new(),
+                column: "promotion_id".into(),
+            },
+        ]
+    );
+    assert_eq!(
+        membership.columns,
+        ["sale_id", "gender", "promotion_id", "sold_at"]
+    );
+    assert_eq!(columns, membership.columns);
+    let declared = cases(trips, "capabilities")
+        .iter()
+        .find(|c| c["name"] == "optimized-non-sql")
+        .expect("the optimized-non-sql capabilities");
+    let read: ProviderCapabilities = serde_json::from_value(declared["wire"].clone()).unwrap();
+    assert!(read.group_memberships);
+}

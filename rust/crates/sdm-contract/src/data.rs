@@ -1870,6 +1870,13 @@ pub struct ProviderCapabilities {
     /// the core builds such tables from its own bounded reads.
     #[serde(default, skip_serializing_if = "is_false")]
     pub group_memberships: bool,
+    /// The provider answers every read of a membership relation as of a
+    /// table: a grouping of it, and its rows by seeds, windows and limits,
+    /// beside the `scan` [`ProviderCapabilities::group_memberships`]
+    /// declares. Left out, `false`: the provider is sent only that `scan`,
+    /// and the core holds the group's rows.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub group_member_reads: bool,
     /// The provider reads grouped relations of several columns
     /// ([`Grouped::parts`]) exactly. Left out, `false`: the core builds
     /// such tables itself and never asks the provider for one.

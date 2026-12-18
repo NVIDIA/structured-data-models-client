@@ -1500,13 +1500,16 @@ pub fn mark_keys(description: &mut SourceDescription) {
                 // the table's time, and a part that cannot identify a row
                 // alone keeps its meaning (`composite-keys.md`, point 9); a
                 // key of one column that is also the time stays the key.
+                // A part holding a time as text, as SQLite holds one, keeps
+                // its meaning too.
                 .filter(|k| table.primary_key.len() == 1 || table.time_column.as_ref() != Some(*k))
                 .filter(|k| {
                     table.primary_key.len() == 1
-                        || table
-                            .columns
-                            .iter()
-                            .any(|c| &c.name == *k && can_identify(c.dtype))
+                        || table.columns.iter().any(|c| {
+                            &c.name == *k
+                                && can_identify(c.dtype)
+                                && c.stype_before_key.unwrap_or(c.stype) != Stype::Timestamp
+                        })
                 })
                 .cloned()
                 .collect(),

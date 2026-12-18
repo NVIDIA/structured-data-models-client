@@ -391,6 +391,58 @@ fn users_with_no_usable_day_are_refused_as_frames_refuse_them() {
     }
 }
 
+/// Examples given with no anchor over a table whose every date is too far
+/// to hold are refused as holding no dated row, as `materialize` refuses
+/// them, its rows said left out first: no anchor is taken from dates the
+/// engine cannot hold.
+///
+/// Assumptions:
+/// - [`all_far`]'s orders, read on DuckDB through the examples route,
+///   each user's spending given as its example's label, with no
+///   `ANCHOR_TIMESTAMP`: the route takes its anchor from the data's times.
+/// - Users have no time column; the orders are the one table with one.
+/// - Hand count: 80 of the 80 orders hold a far date.
+#[test]
+fn examples_over_a_table_whose_every_date_is_far_are_refused_as_holding_no_dated_row() {
+    use sdm_contract::examples::{ExampleCall, ExampleKind, RelationalTask};
+    let call = ExampleCall {
+        rows_per_call: None,
+        task: RelationalTask {
+            kind: ExampleKind::Regression,
+            entity_table: "users".into(),
+            link_target_table: None,
+            step_size_ns: None,
+            num_forecasts: None,
+        },
+        num_neighbors: None,
+        random_seed: 7u128.into(),
+    };
+    let batch = |columns: Vec<(&str, ArrayRef)>| {
+        let fields: Vec<Field> = columns
+            .iter()
+            .map(|(name, values)| Field::new(*name, values.data_type().clone(), true))
+            .collect();
+        let arrays = columns.into_iter().map(|(_, values)| values).collect();
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap()
+    };
+    let context = batch(vec![
+        ("ENTITY", Arc::new(Int64Array::from(vec![0, 1])) as ArrayRef),
+        ("TARGET", Arc::new(Float64Array::from(vec![4.0, 6.0]))),
+    ]);
+    let predict = batch(vec![(
+        "ENTITY",
+        Arc::new(Int64Array::from(vec![2])) as ArrayRef,
+    )]);
+    let (warnings, outcome) =
+        host::examples_on(&all_far(), &shop(), &call, &context, &predict).unwrap();
+    let Err(host::Answer::Error { code, fields, .. }) = &outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(code, "INVALID_REQUEST");
+    assert_eq!(fields, &no_dated_orders());
+    assert_eq!(unread(&warnings), [far("orders", "orders.ts", 80)]);
+}
+
 /// The day of each `dates` row, by its key 0 to 9: 2024-01-01 plus the
 /// key in days, key 4 on 9999-01-01 and key 7, where `with_missing`, on
 /// none; as SQL writes it, and in microseconds since the epoch.
