@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Reviewed SkillSpector exceptions for sdm-tabular, applied by the NVSkills
+# Tier 1 runner. Suppressed findings stay in the report JSON, marked
+# `suppressed: true` with the reason below. Re-review when SKILL.md's
+# description or its examples change.
+version: 2
+rules:
+  - id: "TP4"
+    path: "SKILL.md"
+    message: "*description-behavior mismatch*"
+    reason: >-
+      Reviewed 2026-12-18 (structured-data-models-client#132). TP4 compares the
+      description with one example at a time and reports that the example does
+      not do everything the description says, for instance that a snippet
+      connects to a URL while the description also mentions running in
+      process. This skill is instructions for an agent, not a program: each
+      example shows one step, and the description covers all of them
+      together. Both ways of running the model (a NIM URL and
+      SDMClient.in_process()) are documented in SKILL.md. Pipeline 86746912
+      reported no TP4 findings on the same content. They started when the
+      Tier 1 judge moved to openai/gpt-5.2 (pipeline 87733093).
