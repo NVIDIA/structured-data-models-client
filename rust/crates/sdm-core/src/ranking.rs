@@ -189,9 +189,20 @@ pub(crate) async fn materialize(
         ..SamplerMemo::default()
     });
     if inputs.candidate_prediction.is_some() {
-        return prediction::run(asker, inputs, questions, values, after_intersection, top_k).await;
+        return prediction::run(
+            asker,
+            inputs,
+            questions,
+            values,
+            after_intersection,
+            top_k,
+            facts,
+        )
+        .await;
     }
     let mut gathered = Vec::with_capacity(questions.len());
+    // A ranking's anchor is its first question's.
+    let mut first_anchor = None;
     for (position, named, question) in questions {
         let mut asked = inputs.clone();
         // Each candidate's text writes the path and the `ON`.
@@ -217,14 +228,19 @@ pub(crate) async fn materialize(
             Gathered::Done(result) => return Ok(result),
             // A question scores no more rows than one call (refused above),
             // so it is gathered as one call.
-            Gathered::Request(calls, query, report) => match <[Call; 1]>::try_from(calls) {
-                Ok([(payload, _)]) => gathered.push((position, named, payload, query, report)),
-                Err(_) => {
-                    return Err(crate::run::internal(
-                        "a ranking's question gathered as several calls",
-                    ));
+            Gathered::Request(calls, query, report, anchor) => {
+                if gathered.is_empty() {
+                    first_anchor = anchor;
                 }
-            },
+                match <[Call; 1]>::try_from(calls) {
+                    Ok([(payload, _)]) => gathered.push((position, named, payload, query, report)),
+                    Err(_) => {
+                        return Err(crate::run::internal(
+                            "a ranking's question gathered as several calls",
+                        ));
+                    }
+                }
+            }
         }
     }
     // The candidates no entity of their context reaches in the window:
@@ -278,7 +294,7 @@ pub(crate) async fn materialize(
                 parts: attached,
             }),
         },
-        query: facts,
+        query: crate::materialize::anchored(facts, first_anchor),
         context,
     }))
 }

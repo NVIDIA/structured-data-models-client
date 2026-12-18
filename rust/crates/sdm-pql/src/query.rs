@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::ast::{self, HopKey, Kind, Location, NodeDtype, NodeRef};
+use crate::ast::{self, HopKey, Kind, Location, NodeDtype, NodeRef, Writer};
 use crate::dor::{DateOffsetRange, DorRef};
 use crate::literal::Literal;
 use crate::pyint::PyInt;
@@ -110,28 +110,35 @@ impl ParsedQuery {
 
     /// The complete entity clause, including explicit IDs and a retained filter.
     pub fn render_entity(&self, rich: bool) -> String {
-        let bold = |t: &str| ast::maybe_bold(t, rich);
-        let mut text = bold(&self.for_each);
+        self.entity_written(Writer {
+            rich,
+            followed: false,
+        })
+    }
+
+    /// [`Self::render_entity`], written by `writer`.
+    fn entity_written(&self, writer: Writer) -> String {
+        let mut text = writer.bold(&self.for_each);
         if self.entity_key.columns.len() > 1 {
             text.push_str(&format!(" {}", self.entity_key.written()));
             if let Kind::Filter { condition, .. } = &self.entity_ast.borrow().kind {
                 text.push_str(&format!(
                     " {} {}",
-                    bold("WHERE"),
-                    ast::render(condition, rich)
+                    writer.bold("WHERE"),
+                    writer.node(condition)
                 ));
             }
             return text;
         }
         match &self.rfm_entity_ids {
-            None => text.push_str(&format!(" {}", ast::render(&self.entity_ast, rich))),
+            None => text.push_str(&format!(" {}", writer.node(&self.entity_ast))),
             Some(ids) => {
-                text.push_str(&format!(" {}", ast::render(ids, rich)));
+                text.push_str(&format!(" {}", writer.node(ids)));
                 if let Kind::Filter { condition, .. } = &self.entity_ast.borrow().kind {
                     text.push_str(&format!(
                         " {} {}",
-                        bold("WHERE"),
-                        ast::render(condition, rich)
+                        writer.bold("WHERE"),
+                        writer.node(condition)
                     ));
                 }
             }
@@ -142,13 +149,37 @@ impl ParsedQuery {
     /// The query written back, `PREDICT` first unless left out, and its
     /// keywords in bold for a rich console when `rich`.
     pub fn to_string_with(&self, rich: bool, exclude_predict: bool) -> String {
+        self.written(
+            Writer {
+                rich,
+                followed: false,
+            },
+            exclude_predict,
+        )
+    }
+
+    /// The query as the engine read it: written back with each path the
+    /// validator followed, where none was written, written out.
+    pub fn read_as(&self) -> String {
+        self.written(
+            Writer {
+                rich: false,
+                followed: true,
+            },
+            false,
+        )
+    }
+
+    /// The query written back by `writer`, `PREDICT` first unless left out.
+    fn written(&self, writer: Writer, exclude_predict: bool) -> String {
+        let rich = writer.rich;
         let bold = |t: &str| ast::maybe_bold(t, rich);
         let mut text = if exclude_predict {
             String::new()
         } else {
             format!("{} ", bold("PREDICT"))
         };
-        text.push_str(&ast::render(&self.target_ast, rich));
+        text.push_str(&writer.node(&self.target_ast));
         if self.evaluate && !exclude_predict {
             text = format!("EVALUATE {text}");
         }
@@ -171,13 +202,9 @@ impl ParsedQuery {
             text.push_str(&format!(" {}", bold(&format!("TOP {top_k}"))));
         }
         text.push(' ');
-        text.push_str(&self.render_entity(rich));
+        text.push_str(&self.entity_written(writer));
         if let Some(whatif) = &self.whatif_ast {
-            text.push_str(&format!(
-                " {} {}",
-                bold("ASSUMING"),
-                ast::render(whatif, rich)
-            ));
+            text.push_str(&format!(" {} {}", bold("ASSUMING"), writer.node(whatif)));
         }
         text
     }

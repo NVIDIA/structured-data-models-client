@@ -3372,12 +3372,41 @@ pub const MOST_PARTS: u32 = crate::pql::MAX_TIMEFRAMES as u32;
 pub(crate) type Call = (Vec<u8>, u64);
 
 /// What one question's run gathered: each call's payload, in order (one
-/// for a request of no more rows than one call scores), and its query's
-/// text; or, for the test-only `labels` operation, its result.
+/// for a request of no more rows than one call scores), its query's text,
+/// how its context was drawn, and the time its predictions are made at,
+/// in nanoseconds since the epoch (none for a query with no time and for
+/// an anchor at each entity's own time); or, for the test-only `labels`
+/// operation, its result.
 pub(crate) enum Gathered {
-    Request(Vec<Call>, String, ContextReport),
+    Request(Vec<Call>, String, ContextReport, Option<i64>),
     #[cfg_attr(not(feature = "test-ops"), allow(dead_code))]
     Done(OperationResult),
+}
+
+/// `facts` with the time the predictions are made at, `anchor`, written
+/// as a result gives it ([`iso_time`]).
+pub(crate) fn anchored(facts: Option<QueryFacts>, anchor: Option<i64>) -> Option<QueryFacts> {
+    facts.map(|mut facts| {
+        facts.result_query.anchor_time = anchor.map(iso_time);
+        facts
+    })
+}
+
+/// `nanos` since the epoch as ISO text in UTC, as pandas'
+/// `Timestamp.isoformat` writes it: `2024-03-01T00:00:00`, then six
+/// digits where it has microseconds and nine where it has nanoseconds.
+fn iso_time(nanos: i64) -> String {
+    let at = sdm_engine::time::Instant::from_nanos(i128::from(nanos)).civil(0);
+    let mut text = format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        at.year, at.month, at.day, at.hour, at.minute, at.second
+    );
+    match at.nanosecond {
+        0 => {}
+        n if n % 1_000 == 0 => text.push_str(&format!(".{:06}", n / 1_000)),
+        n => text.push_str(&format!(".{n:09}")),
+    }
+    text
 }
 
 /// Source lookup seeds contain any training prefix followed by the scored
@@ -3610,7 +3639,7 @@ pub(crate) async fn run(asker: Asker, mut inputs: Inputs) -> Result<OperationRes
     let Some(steps) = steps else {
         return match one(&asker, inputs, None).await? {
             Gathered::Done(result) => Ok(result),
-            Gathered::Request(calls, query, report) => {
+            Gathered::Request(calls, query, report, anchor) => {
                 // The first call's payload is the state's, and each later
                 // call's a batch of it, in order (`main`'s multi-call
                 // `predict`): `predict` sends them one after another.
@@ -3637,7 +3666,7 @@ pub(crate) async fn run(asker: Asker, mut inputs: Inputs) -> Result<OperationRes
                         batches: (!batches.is_empty()).then_some(batches),
                         ranking: None,
                     },
-                    query: facts,
+                    query: anchored(facts, anchor),
                     context: vec![report],
                 }))
             }
@@ -3689,6 +3718,8 @@ pub(crate) async fn run(asker: Asker, mut inputs: Inputs) -> Result<OperationRes
     // Within the checked bound, a `u32` (the limit's type).
     let bound = u32::try_from(steps.count).map_err(|_| internal("a forecast's steps past u32"))?;
     let mut gathered = Vec::with_capacity(bound as usize);
+    // A forecast's anchor is its first step's.
+    let mut first_anchor = None;
     for step in 1..=bound {
         let mut asked = inputs.clone();
         // Each step's text writes the paths and the `ON`.
@@ -3701,10 +3732,15 @@ pub(crate) async fn run(asker: Asker, mut inputs: Inputs) -> Result<OperationRes
             Gathered::Done(result) => return Ok(result),
             // A step scores no more rows than one call (refused above), so
             // it is gathered as one call.
-            Gathered::Request(calls, query, report) => match <[Call; 1]>::try_from(calls) {
-                Ok([(payload, _)]) => gathered.push((step, payload, query, report)),
-                Err(_) => return Err(internal("a forecast's step gathered as several calls")),
-            },
+            Gathered::Request(calls, query, report, anchor) => {
+                if step == 1 {
+                    first_anchor = anchor;
+                }
+                match <[Call; 1]>::try_from(calls) {
+                    Ok([(payload, _)]) => gathered.push((step, payload, query, report)),
+                    Err(_) => return Err(internal("a forecast's step gathered as several calls")),
+                }
+            }
         }
     }
     let mut attached = Vec::with_capacity(gathered.len());
@@ -3739,7 +3775,7 @@ pub(crate) async fn run(asker: Asker, mut inputs: Inputs) -> Result<OperationRes
             batches: None,
             ranking: None,
         },
-        query: facts,
+        query: anchored(facts, first_anchor),
         context,
     }))
 }
@@ -5942,7 +5978,9 @@ pub(crate) async fn one(
         answering,
         asked.range.is_some(),
     );
-    Ok(Gathered::Request(gathered, source_query, report))
+    // No time, or each entity's own: no one anchor to say.
+    let anchor = (!anchor_entity && anchor != TIME_MIN).then_some(anchor);
+    Ok(Gathered::Request(gathered, source_query, report, anchor))
 }
 
 /// The refusal of a query that does not resolve against the schema, with

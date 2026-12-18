@@ -212,11 +212,13 @@ fn base_regression_s_schema_completes_on_the_pure_rust_host() {
         ]
     );
     assert!(tables.iter().all(|t| t["duplicate_keys"]["v"] == "0"));
-    // Inferred provenance follows the authored source schema.
+    // Inferred provenance follows the authored source schema: both keys
+    // found by name and values, no type given.
     assert_eq!(
         described["inference"],
         serde_json::json!({
             "unknown_tables": [], "key_declared": [], "time_declared": [],
+            "key_inferred": ["orders", "users"], "stype_declared": [],
             "times": {
                 "orders": {"column": "ts", "only_unlinked": false},
                 "users": {"column": null, "only_unlinked": false}

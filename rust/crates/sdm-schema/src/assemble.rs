@@ -170,6 +170,7 @@ pub fn key_by_reference(tables: &mut [InferredTable], declared: &[Link]) -> Resu
             keyed.stype = Stype::Id;
         }
         table.primary_key = vec![column];
+        table.key_inferred = true;
     }
     Ok(())
 }
@@ -213,6 +214,11 @@ pub fn assemble(
             })
         })
         .collect();
+    let key_inferred = tables
+        .iter()
+        .filter(|t| t.key_inferred && !t.primary_key.is_empty())
+        .map(|t| t.name.clone())
+        .collect();
     let described = tables
         .into_iter()
         .map(|t| described_table(t, duplicates.clone()))
@@ -220,6 +226,7 @@ pub fn assemble(
     let mut assembled = assemble_described(described, choices, declared, given, true)?;
     if let Some(state) = &mut assembled.description.inference {
         state.left_out = left_out;
+        state.key_inferred = key_inferred;
     }
     Ok(assembled)
 }
@@ -296,6 +303,15 @@ pub fn assemble_frames(
     )?;
     if let Some(state) = &mut assembled.description.inference {
         state.key_declared.extend(primary_keys.keys().cloned());
+        // A frame has no catalog: every key the caller did not name was
+        // chosen by its name and values.
+        state.key_inferred = assembled
+            .description
+            .tables
+            .iter()
+            .filter(|t| !t.primary_key.is_empty() && !primary_keys.contains_key(&t.name))
+            .map(|t| t.name.clone())
+            .collect();
     }
     Ok(assembled)
 }
@@ -471,6 +487,8 @@ fn assemble_described(
             .collect(),
         composite_links: composite,
         left_out: Vec::new(),
+        key_inferred: BTreeSet::new(),
+        stype_declared: Some(named_times(&described, given)),
     };
     // A lone edit stamp, settled by the links, unless the caller named the
     // table's time column.
@@ -506,6 +524,30 @@ fn assemble_described(
         description,
         warnings,
     })
+}
+
+/// The time columns `given` names that naming assigns `timestamp`: each
+/// later one, and the first unless it is the key or whole numbers, which
+/// keep what they mean, as an edit naming them assigns it.
+fn named_times(tables: &[DescribedTable], given: Given<'_>) -> BTreeSet<ColumnRef> {
+    let mut named = BTreeSet::new();
+    for table in tables.iter().filter(|t| given.names_time_of(&t.name)) {
+        let at = |name: &String| ColumnRef {
+            table: table.name.clone(),
+            column: name.clone(),
+        };
+        if let Some(first) = &table.time_column
+            && table.primary_key != std::slice::from_ref(first)
+            && table
+                .columns
+                .iter()
+                .any(|c| &c.name == first && c.stype == Stype::Timestamp)
+        {
+            named.insert(at(first));
+        }
+        named.extend(table.later_time_columns.iter().map(at));
+    }
+    named
 }
 
 /// A table's inferred source facts as the common schema description.
@@ -750,6 +792,10 @@ pub fn apply_keys_and_times(
         .collect();
     apply_described_keys_and_times(&mut described, primary_keys, time_columns, unique_columns)?;
     for (table, updated) in tables.iter_mut().zip(described) {
+        // A key the caller names is no pick of the client's.
+        if primary_keys.contains_key(&table.name) {
+            table.key_inferred = false;
+        }
         table.primary_key = updated.primary_key;
         table.time_column = updated.time_column;
         table.later_time_columns = updated.later_time_columns;

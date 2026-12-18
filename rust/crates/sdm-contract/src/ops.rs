@@ -1049,6 +1049,19 @@ pub struct SchemaInference {
     /// on older saved schemas and where none was left out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<LeftOutColumn>,
+    /// The tables whose key the client picked itself: the one column the
+    /// catalog declares unique, a column chosen by its name and values, or
+    /// the column declared links point at. A key the caller named, or the
+    /// source's own primary key, is not listed. Absent where none is, and
+    /// on older saved schemas.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub key_inferred: BTreeSet<String>,
+    /// The columns whose semantic type the caller gave: assigned, or named
+    /// a time column, which assigns `timestamp`. Every other column's type
+    /// was inferred. Absent where nothing is known of it: on older saved
+    /// schemas, and on a schema handed to the core with no record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stype_declared: Option<BTreeSet<ColumnRef>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1201,7 +1214,7 @@ pub struct SourceFacts {
 pub enum SchemaEdit {
     /// Merge fresh observations into missing metadata or infer missing links.
     Infer {
-        candidate: HeldSchema,
+        candidate: Box<HeldSchema>,
         links: bool,
     },
     RemoveTable {
@@ -1737,6 +1750,46 @@ pub struct QueryFacts {
     /// each question's text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// What a result of this query says of it: the value of a result's
+    /// `metadata['query']`, key for key, in every host.
+    pub result_query: Box<ResultQuery>,
+}
+
+/// What a result says of the query that produced it. A host gives it as
+/// the result's `metadata['query']`, as it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResultQuery {
+    /// The query as the engine read it: a path the query left out, where
+    /// one route was followed, is written out.
+    pub text: String,
+    /// What the query predicts for, as the query writes it:
+    /// `Customers.CustomerKey`, or `Budget.(StoreKey, Month)` for a key of
+    /// several columns.
+    pub entity: String,
+    /// The entity's filter, then each aggregation's, each as `text` writes
+    /// it; empty where nothing is filtered.
+    pub filters: Vec<String>,
+    /// The window of each aggregation of the target, in the order written;
+    /// empty for a query with no window.
+    pub window: Vec<ResultWindow>,
+    /// The date each of those aggregations counts by, in the same order,
+    /// as `Table.Column`: the one `ON` names, else its table's own.
+    pub on: Vec<String>,
+    /// When the predictions are made, as ISO text in UTC
+    /// (`2024-03-01T00:00:00`): `materialize`'s, a forecast's first step's.
+    /// Null for a query with no time, for an anchor at each entity's own
+    /// time, and before `materialize`.
+    pub anchor_time: Option<String>,
+}
+
+/// An aggregation's window: from `start` to `end` units after the anchor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResultWindow {
+    pub start: i32,
+    pub end: i32,
+    pub unit: crate::pql::TimeUnit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

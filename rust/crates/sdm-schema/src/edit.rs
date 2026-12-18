@@ -81,7 +81,7 @@ pub fn edit(
     let mut warnings = Vec::new();
     match edit {
         SchemaEdit::Infer { candidate, links } => {
-            let candidate = crate::held::read_frame(candidate.clone(), true)?.description;
+            let candidate = crate::held::read_frame((**candidate).clone(), true)?.description;
             crate::refine::infer(&mut description, &mut state, &candidate, *links, types)?;
         }
         SchemaEdit::RemoveTable { table } => {
@@ -181,6 +181,7 @@ pub fn edit(
         }
         SchemaEdit::EndTimeColumn { table, column } => {
             declared = end_time_column(&mut description, table, column, supports, types)?;
+            typed(&mut state, declared.iter().cloned());
         }
         SchemaEdit::UniqueColumns { table, columns } => {
             let at = table_at(&description, table, "unique_columns")?;
@@ -204,6 +205,17 @@ pub fn edit(
         SchemaEdit::TimeColumn { table, column } => {
             declared = time_column(&mut description, table, column, supports, types)?;
             state.time_declared.insert(table.clone());
+            // The later time columns named are assigned `timestamp` too.
+            let later = description
+                .tables
+                .iter()
+                .filter(|t| &t.name == table)
+                .flat_map(|t| &t.later_time_columns)
+                .map(|column| ColumnRef {
+                    table: table.clone(),
+                    column: column.clone(),
+                });
+            typed(&mut state, declared.iter().cloned().chain(later));
         }
         SchemaEdit::Stype {
             table,
@@ -226,6 +238,7 @@ pub fn edit(
                 table: table.clone(),
                 column: column.clone(),
             });
+            typed(&mut state, declared.iter().cloned());
         }
         SchemaEdit::LeaveOut { table, column } => leave_out(&mut description, table, column)?,
         SchemaEdit::Relationships { links } => {
@@ -243,6 +256,17 @@ pub fn edit(
         }
     }
     finish(description, state, old_links, edit, declared, warnings)
+}
+
+/// Records `columns` as columns whose semantic type the caller gave, where
+/// the schema's record says which those are.
+fn typed(
+    state: &mut sdm_contract::ops::SchemaInference,
+    columns: impl IntoIterator<Item = ColumnRef>,
+) {
+    if let Some(declared) = &mut state.stype_declared {
+        declared.extend(columns);
+    }
 }
 
 /// The edit's end: the end times held, the inference retained and the

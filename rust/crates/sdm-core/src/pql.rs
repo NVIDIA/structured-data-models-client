@@ -28,8 +28,8 @@ use sdm_contract::facts::LocalZone;
 use sdm_contract::graph::{GraphLink, SchemaGraph};
 use sdm_contract::names;
 use sdm_contract::ops::{
-    ColumnRef, Dtype, PqlDiagnostic, QueryColumns, QueryFacts, QueryValidation, Severity, Span,
-    Stype,
+    ColumnRef, Dtype, PqlDiagnostic, QueryColumns, QueryFacts, QueryValidation, ResultQuery,
+    ResultWindow, Severity, Span, Stype,
 };
 use sdm_contract::plan::{JoinPath, Plan, Reference};
 use sdm_contract::pql::{
@@ -82,6 +82,9 @@ pub struct Validation {
     /// The query's plan, when it has no errors: the path each aggregation
     /// follows and the tables of values it is answered with.
     pub plan: Option<Plan>,
+    /// What a result says of the query, when it has no errors; its anchor
+    /// is `materialize`'s to give.
+    pub result_query: Option<ResultQuery>,
 }
 
 impl Validation {
@@ -95,6 +98,7 @@ impl Validation {
             ranking: None,
             entity_filter: None,
             plan: None,
+            result_query: None,
         }
     }
 
@@ -115,6 +119,7 @@ impl Validation {
     /// ); `None` when the query was refused.
     pub fn facts(&self, schema: &SchemaGraph) -> Option<QueryFacts> {
         let query = self.query.as_ref()?;
+        let result_query = Box::new(self.result_query.clone()?);
         let features = features(query, self.plan.as_ref(), schema);
         Some(QueryFacts {
             composite_entity: self.entity_parts().len() > 1,
@@ -145,6 +150,7 @@ impl Validation {
             windowed: features.temporal_target,
             num_forecasts: query.num_forecasts,
             text: None,
+            result_query,
         })
     }
 
@@ -528,6 +534,7 @@ fn resolve_here(
             ..validated.clone()
         };
         let steps = per_step(&written).map_err(halted)?;
+        let result_query = result_query(&validated, &dates).map_err(halted)?;
         return Ok(Validation {
             diagnostics: found,
             query: Some(query),
@@ -537,6 +544,7 @@ fn resolve_here(
             ranking: per_candidate(&written),
             entity_filter: entity_filter(&written),
             plan: Some(plan),
+            result_query: Some(result_query),
         });
     }
     let later = found.split_off(found.iter().take_while(|d| is_error(d)).count());
@@ -924,6 +932,68 @@ fn entity_filter(validated: &parser::ValidatedQuery) -> Option<String> {
     }
 }
 
+/// What a result says of `validated` ([`ResultQuery`]), each date by its
+/// written name (`dates`); the anchor is `materialize`'s. A query rewritten
+/// onto a table of values keeps its entity clause as written.
+fn result_query(
+    validated: &parser::ValidatedQuery,
+    dates: &WrittenDates<'_>,
+) -> Result<ResultQuery, CoreError> {
+    let resolved = &validated.query;
+    let read = match validated.asked.as_deref() {
+        Some(asked) => parser::ParsedQuery {
+            target_ast: resolved.target_ast.clone(),
+            whatif_ast: resolved.whatif_ast.clone(),
+            ..asked.clone()
+        },
+        None => resolved.clone(),
+    };
+    let writer = ast::Writer {
+        rich: false,
+        followed: true,
+    };
+    let mut filters: Vec<String> = match &read.entity_ast.borrow().kind {
+        Kind::Filter { condition, .. } => vec![writer.node(condition)],
+        _ => Vec::new(),
+    };
+    let mut windows = Vec::new();
+    let mut on = Vec::new();
+    for aggregation in validated.get_all_target_aggregations() {
+        let node = aggregation.borrow();
+        let Kind::Aggregation {
+            target,
+            aggr_time_range,
+            time_col,
+            ..
+        } = &node.kind
+        else {
+            continue;
+        };
+        if let Kind::Filter { condition, .. } = &target.borrow().kind {
+            filters.push(writer.node(condition));
+        }
+        let (Some(range), Some(date)) = (aggr_time_range, time_col) else {
+            continue;
+        };
+        let Window { start, end, unit } = window(&range.borrow())?;
+        windows.push(ResultWindow {
+            // Validation refuses a target window reaching back.
+            start: start.ok_or_else(|| internal("a target's window has no start"))?,
+            end,
+            unit,
+        });
+        on.push(ast::HopKey::column(&dates.written(date)).written());
+    }
+    Ok(ResultQuery {
+        text: read.read_as(),
+        entity: read.entity_key.written(),
+        filters,
+        window: windows,
+        on,
+        anchor_time: None,
+    })
+}
+
 fn is_error(diagnostic: &PqlDiagnostic) -> bool {
     diagnostic.severity == Severity::Error
 }
@@ -1127,15 +1197,29 @@ impl WrittenDates<'_> {
     fn give_back(&self, query: &parser::ParsedQuery) {
         Self::each_date(query, |date| {
             if let [column] = date.columns.as_mut_slice()
-                && let Some(written) = names::derived_time_written(column)
-                && self
-                    .0
-                    .table(&date.table)
-                    .is_some_and(|t| t.column(&written).is_some())
+                && let Some(written) = self.written_name(&date.table, column)
             {
                 *column = written;
             }
         });
+    }
+
+    /// `date`, by its written name where the run reads it on a copy.
+    fn written(&self, date: &parser::schema::ColumnKey) -> parser::schema::ColumnKey {
+        match self.written_name(&date.table_name, &date.col_name) {
+            Some(written) => parser::schema::ColumnKey::new(&date.table_name, &written),
+            None => date.clone(),
+        }
+    }
+
+    /// The written name of `column` of `table`, where it is a copy the run
+    /// reads a date on and the table holds the column copied.
+    fn written_name(&self, table: &str, column: &str) -> Option<String> {
+        names::derived_time_written(column).filter(|written| {
+            self.0
+                .table(table)
+                .is_some_and(|t| t.column(written).is_some())
+        })
     }
 
     /// Calls `visit` on the date each aggregation of `query` names with `ON`.

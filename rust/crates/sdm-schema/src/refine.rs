@@ -81,6 +81,22 @@ pub fn retain(schema: &SourceDescription, state: &mut SchemaInference) {
                     .is_none_or(|column| table.columns.iter().any(|c| &c.name == column))
         })
     });
+    // A pick stands while the table keeps a key the caller did not name.
+    let declared = &state.key_declared;
+    state.key_inferred.retain(|name| {
+        !declared.contains(name)
+            && schema
+                .tables
+                .iter()
+                .any(|table| &table.name == name && !table.primary_key.is_empty())
+    });
+    if let Some(typed) = &mut state.stype_declared {
+        typed.retain(|at| {
+            schema.tables.iter().any(|table| {
+                table.name == at.table && table.columns.iter().any(|c| c.name == at.column)
+            })
+        });
+    }
 }
 
 pub fn settle(schema: &mut SourceDescription, state: &SchemaInference) {
@@ -197,6 +213,14 @@ pub fn infer(
             {
                 table.primary_key.clone_from(&fresh.primary_key);
                 table.duplicate_keys.clone_from(&fresh.duplicate_keys);
+                // As fresh inference took it: the source's key, or a pick.
+                if candidate
+                    .inference
+                    .as_ref()
+                    .is_some_and(|s| s.key_inferred.contains(&table.name))
+                {
+                    state.key_inferred.insert(table.name.clone());
+                }
             }
             if table.time_column.is_none()
                 && !state.time_declared.contains(&table.name)

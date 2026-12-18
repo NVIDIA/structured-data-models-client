@@ -241,6 +241,8 @@ pub fn infer_with_time(
         name: name.into(),
         source: Relation::named(name),
         columns,
+        // A key chosen by its name and values.
+        key_inferred: !primary_key.is_empty(),
         primary_key,
         time_column: time.column.clone(),
         later_time_columns: Vec::new(),

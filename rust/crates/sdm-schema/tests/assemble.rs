@@ -160,6 +160,7 @@ fn table(name: &str, columns: Vec<InferredColumn>, key: Option<&str>) -> Inferre
         day_first: Vec::new(),
         tied_keys: Vec::new(),
         primary_key: key.map(Into::into).into_iter().collect(),
+        key_inferred: false,
         time: TimeChoice::default(),
         time_column: None,
         later_time_columns: Vec::new(),

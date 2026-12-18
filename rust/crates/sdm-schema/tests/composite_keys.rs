@@ -779,7 +779,7 @@ fn inferring_links_finds_no_link_of_pairs_by_name() {
         shop(Dtype::Int),
         Vec::new(),
         SchemaEdit::Infer {
-            candidate: saved(shop(Dtype::Int), None),
+            candidate: Box::new(saved(shop(Dtype::Int), None)),
             links: true,
         },
     )
@@ -819,7 +819,7 @@ fn inferring_links_takes_a_link_of_pairs_the_catalog_declares() {
         tables,
         Vec::new(),
         SchemaEdit::Infer {
-            candidate,
+            candidate: Box::new(candidate),
             links: true,
         },
     )
@@ -1005,7 +1005,7 @@ fn inferring_links_finds_no_link_by_name_for_a_column_of_a_link_of_pairs() {
         tables,
         Vec::new(),
         SchemaEdit::Infer {
-            candidate,
+            candidate: Box::new(candidate),
             links: true,
         },
     )

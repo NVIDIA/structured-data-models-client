@@ -416,6 +416,8 @@ pub fn observe(input: SchemaObservation) -> Result<(ObservedSchema, Vec<CoreWarn
                 name: table.clone(),
                 source: Relation::named(&table),
                 columns,
+                // The host's pick among the candidates the core named.
+                key_inferred: primary_key.is_some(),
                 primary_key: primary_key.into_iter().collect(),
                 time_column: time_column.clone(),
                 later_time_columns: Vec::new(),

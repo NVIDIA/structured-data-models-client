@@ -43,6 +43,8 @@ fn table(name: &str, key: &str, others: &[&str], declared: bool) -> InferredTabl
         day_first: vec![],
         tied_keys: vec![],
         primary_key: vec![key.into()],
+        // A key the catalog does not declare is inference's pick.
+        key_inferred: !declared,
         time: TimeChoice::default(),
         time_column: None,
         later_time_columns: Vec::new(),

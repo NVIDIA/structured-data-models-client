@@ -78,6 +78,9 @@ pub struct Observed {
     /// `materialize`'s request state, when it gave one: kept apart from
     /// the answer, which a later `predict` replaces.
     pub materialized: Option<Value>,
+    /// What `materialize` resolved of the query (`QueryFacts`), as JSON,
+    /// when it said; written by no observation.
+    pub facts: Option<Value>,
     /// `validate_query`'s acceptance where the call went on past it (off
     /// DuckDB): kept apart from the answer, which a later
     /// `materialize` replaces, as python-core records both.
@@ -362,6 +365,7 @@ pub fn run_edited(case: &Case, bases: &Bases, edits: &[SchemaEdit]) -> Result<Ob
         fetches: vec![],
         described: None,
         materialized: None,
+        facts: None,
         accepted: None,
         answer,
         warnings: vec![],
@@ -1081,6 +1085,7 @@ fn describe_on(
         fetches: Vec::new(),
         described: None,
         materialized: None,
+        facts: None,
         accepted: None,
         answer: Answer::Validated(false),
         warnings: Vec::new(),
@@ -1510,6 +1515,11 @@ fn materialize(
             Ok(None)
         }
         Ok(OperationResult::Materialize(materialized)) => {
+            observed.facts = materialized
+                .query
+                .as_ref()
+                .map(serde_json::to_value)
+                .transpose()?;
             let state = materialized.state;
             let bytes = |id| -> Result<Vec<u8>> {
                 match handle.take_attachment(id) {
@@ -1924,6 +1934,7 @@ pub fn materialize_repeatedly_holding(
             fetches: Vec::new(),
             described: None,
             materialized: None,
+            facts: None,
             accepted: None,
             answer: Answer::Validated(false),
             warnings: Vec::new(),

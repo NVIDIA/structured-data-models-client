@@ -312,6 +312,9 @@ pub enum Kind {
         /// The items written before this column, its first on the table it
         /// is read on; empty where none is written. Not children.
         path: Vec<PathItem>,
+        /// The path the validator followed where none was written and one
+        /// route was found, as `path` would write it; empty otherwise.
+        followed: Vec<PathItem>,
     },
     Constant {
         value: ConstValue,
@@ -352,6 +355,13 @@ pub enum Kind {
         /// The items written before the aggregated column, in order; empty
         /// where none is written. Not children: no check reads them as such.
         path: Vec<PathItem>,
+        /// The path the validator followed where none was written and one
+        /// route was found, as `path` would write it; empty otherwise.
+        followed: Vec<PathItem>,
+        /// The path to the date `ON` names that the validator followed where
+        /// only the date was written and one route was found, the date not
+        /// among them; empty otherwise.
+        followed_on: Vec<PathItem>,
     },
     Join {
         rhs_target: NodeRef,
@@ -428,6 +438,7 @@ pub fn column(name: ColumnKey, path: Vec<PathItem>, location: Option<Location>) 
             name,
             count_col: false,
             path,
+            followed: Vec::new(),
         },
     ))
 }
@@ -620,6 +631,8 @@ pub fn aggregation(
             on,
             dated: Dated::Own,
             path,
+            followed: Vec::new(),
+            followed_on: Vec::new(),
         },
     ))
 }
@@ -945,92 +958,141 @@ pub fn maybe_bold(text: &str, rich: bool) -> String {
 /// `node.to_string(rich=rich)`: the query text that would build the node,
 /// its keywords in bold for a rich console when `rich`.
 pub fn render(node: &NodeRef, rich: bool) -> String {
-    let n = node.borrow();
-    match &n.kind {
-        Kind::Column { name, path, .. } => {
-            let mut written: Vec<String> = path.iter().map(|item| item.key.written()).collect();
-            written.push(names::fqn(name));
-            written.join(" -> ")
-        }
-        Kind::Constant { value, .. } => match value {
-            ConstValue::Text(text) => text.clone(),
-            ConstValue::List(items) => format!(
-                "({})",
-                items.iter().map(to_string).collect::<Vec<_>>().join(", ")
-            ),
-        },
-        Kind::Condition {
-            target, op, value, ..
-        } => {
-            let mut op_text = op.value().to_string();
-            let value_text = if value.borrow().base.dtype.is_none() {
-                if *op == Op::Rel(RelOp::Eq) {
-                    op_text = "IS".to_string();
-                }
-                if *op == Op::Rel(RelOp::Neq) {
-                    op_text = "IS NOT".to_string();
-                }
-                op_text = maybe_bold(&op_text, rich);
-                maybe_bold("NULL", rich)
-            } else {
-                render(value, rich)
-            };
-            format!("{} {op_text} {value_text}", render(target, rich))
-        }
-        Kind::Logical { left, op, right } => match right {
-            None => format!("{} ({})", maybe_bold("NOT", rich), render(left, rich)),
-            Some(right) => format!(
-                "({}) {} ({})",
-                render(left, rich),
-                maybe_bold(op.value(), rich),
-                render(right, rich)
-            ),
-        },
-        Kind::Filter { target, condition } => format!(
-            "{} {} {}",
-            render(target, rich),
-            maybe_bold("WHERE", rich),
-            render(condition, rich)
-        ),
-        Kind::Aggregation {
-            target,
-            aggr,
-            aggr_time_range,
-            path,
-            on,
-            ..
-        } => {
-            let name = maybe_bold(aggr.value(), rich);
-            let mut target = render(target, rich);
-            if !path.is_empty() {
-                let written: Vec<String> = path.iter().map(|item| item.key.written()).collect();
-                target = format!("{} -> {target}", written.join(" -> "));
-            }
-            match aggr_time_range {
-                None => format!("{name}({target})"),
-                Some(range) => {
-                    let range = range.borrow();
-                    let start = range
-                        .start
-                        .map_or_else(|| "-INF".to_string(), |s| s.to_string());
-                    let on = match on.as_slice() {
-                        [] => String::new(),
-                        items => {
-                            let written: Vec<String> =
-                                items.iter().map(|item| item.key.written()).collect();
-                            format!(" {} {}", maybe_bold("ON", rich), written.join(" -> "))
-                        }
-                    };
-                    format!(
-                        "{name}({target}, {start}, {}, {}{on})",
-                        range.end,
-                        range.unit.value()
-                    )
-                }
-            }
-        }
-        Kind::Join { rhs_target, .. } => render(rhs_target, rich),
+    Writer {
+        rich,
+        followed: false,
     }
+    .node(node)
+}
+
+/// How nodes are written back as query text.
+#[derive(Debug, Clone, Copy)]
+pub struct Writer {
+    /// Keywords in bold, for a rich console.
+    pub rich: bool,
+    /// Each path the validator followed where none was written, written
+    /// out: the query as the engine read it.
+    pub followed: bool,
+}
+
+impl Writer {
+    /// The query text that would build `node`.
+    pub fn node(self, node: &NodeRef) -> String {
+        let n = node.borrow();
+        match &n.kind {
+            Kind::Column {
+                name,
+                path,
+                followed,
+                ..
+            } => {
+                let mut written = items_written(self.path(path, followed));
+                written.push(names::fqn(name));
+                written.join(" -> ")
+            }
+            Kind::Constant { value, .. } => match value {
+                ConstValue::Text(text) => text.clone(),
+                ConstValue::List(items) => format!(
+                    "({})",
+                    items.iter().map(to_string).collect::<Vec<_>>().join(", ")
+                ),
+            },
+            Kind::Condition {
+                target, op, value, ..
+            } => {
+                let mut op_text = op.value().to_string();
+                let value_text = if value.borrow().base.dtype.is_none() {
+                    if *op == Op::Rel(RelOp::Eq) {
+                        op_text = "IS".to_string();
+                    }
+                    if *op == Op::Rel(RelOp::Neq) {
+                        op_text = "IS NOT".to_string();
+                    }
+                    op_text = self.bold(&op_text);
+                    self.bold("NULL")
+                } else {
+                    self.node(value)
+                };
+                format!("{} {op_text} {value_text}", self.node(target))
+            }
+            Kind::Logical { left, op, right } => match right {
+                None => format!("{} ({})", self.bold("NOT"), self.node(left)),
+                Some(right) => format!(
+                    "({}) {} ({})",
+                    self.node(left),
+                    self.bold(op.value()),
+                    self.node(right)
+                ),
+            },
+            Kind::Filter { target, condition } => format!(
+                "{} {} {}",
+                self.node(target),
+                self.bold("WHERE"),
+                self.node(condition)
+            ),
+            Kind::Aggregation {
+                target,
+                aggr,
+                aggr_time_range,
+                path,
+                on,
+                followed,
+                followed_on,
+                ..
+            } => {
+                let name = self.bold(aggr.value());
+                let mut target = self.node(target);
+                let path = self.path(path, followed);
+                if !path.is_empty() {
+                    target = format!("{} -> {target}", items_written(path).join(" -> "));
+                }
+                match aggr_time_range {
+                    None => format!("{name}({target})"),
+                    Some(range) => {
+                        let range = range.borrow();
+                        let start = range
+                            .start
+                            .map_or_else(|| "-INF".to_string(), |s| s.to_string());
+                        let route: &[PathItem] = if self.followed { followed_on } else { &[] };
+                        let on = match on.as_slice() {
+                            [] => String::new(),
+                            items => {
+                                let mut written = items_written(route);
+                                written.extend(items_written(items));
+                                format!(" {} {}", self.bold("ON"), written.join(" -> "))
+                            }
+                        };
+                        format!(
+                            "{name}({target}, {start}, {}, {}{on})",
+                            range.end,
+                            range.unit.value()
+                        )
+                    }
+                }
+            }
+            Kind::Join { rhs_target, .. } => self.node(rhs_target),
+        }
+    }
+
+    /// `text`, in bold for a rich console.
+    pub fn bold(self, text: &str) -> String {
+        maybe_bold(text, self.rich)
+    }
+
+    /// The path written before a column: the one written, else the one the
+    /// validator followed where those are written out.
+    fn path<'a>(self, written: &'a [PathItem], followed: &'a [PathItem]) -> &'a [PathItem] {
+        if self.followed && written.is_empty() {
+            followed
+        } else {
+            written
+        }
+    }
+}
+
+/// Each item of a path as a query writes it.
+fn items_written(items: &[PathItem]) -> Vec<String> {
+    items.iter().map(|item| item.key.written()).collect()
 }
 
 /// `Constant.typed_value`: what the constant stands for.

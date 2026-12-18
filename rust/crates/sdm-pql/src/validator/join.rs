@@ -144,8 +144,8 @@ impl<'a> JoinValidator<'a> {
     }
 
     /// The hops of the one route from `home` the caller finds that `column`'s
-    /// path can follow, each hop to one row, as if written; none where
-    /// there are several or none.
+    /// path can follow, each hop to one row, as if written, kept on the
+    /// column as the path it followed; none where there are several or none.
     fn one_column_route(
         &self,
         column: &NodeRef,
@@ -155,11 +155,17 @@ impl<'a> JoinValidator<'a> {
         condition: Option<&NodeRef>,
     ) -> Option<Vec<JoinHop>> {
         let routes = self.routes.candidates(home, &name.table_name);
-        only(routes.iter().filter_map(|hops| {
+        let hops = only(routes.iter().filter_map(|hops| {
             let path = written_path(self.column_items(hops)?);
             self.column_path(column, name, &path, home, context, condition)
                 .ok()
-        }))
+        }))?;
+        if let Some(items) = self.column_items(&hops)
+            && let Kind::Column { followed, .. } = &mut column.borrow_mut().kind
+        {
+            *followed = written_path(items);
+        }
+        Some(hops)
     }
 
     /// The hops from `home` to `table` that reach one row, sorted by foreign key:
@@ -713,8 +719,9 @@ impl<'a> JoinValidator<'a> {
     }
 
     /// How each row of `table` reaches `date` along the one route the caller
-    /// finds from one of `homes` that `ON` can follow, as if written; none
-    /// where there are several or none.
+    /// finds from one of `homes` that `ON` can follow, as if written, kept
+    /// on `node` as the path to its date it followed; none where there are
+    /// several or none.
     fn one_date_route(
         &self,
         node: &NodeRef,
@@ -728,10 +735,23 @@ impl<'a> JoinValidator<'a> {
             .iter()
             .flat_map(|home| self.routes.candidates(home, &date.table_name))
             .collect();
-        only(routes.iter().filter_map(|route| {
-            let path = written_path(self.column_items(route)?);
-            self.date_reach(node, hops, table, date, &path, column).ok()
-        }))
+        let reached: Vec<(Dated, Vec<PathItem>)> = routes
+            .iter()
+            .filter_map(|route| {
+                let path = written_path(self.column_items(route)?);
+                let dated = self
+                    .date_reach(node, hops, table, date, &path, column)
+                    .ok()?;
+                Some((dated, path))
+            })
+            .collect();
+        let dated = only(reached.iter().map(|(dated, _)| dated))?.clone();
+        if let Some((_, path)) = reached.into_iter().find(|(each, _)| *each == dated)
+            && let Kind::Aggregation { followed_on, .. } = &mut node.borrow_mut().kind
+        {
+            *followed_on = path;
+        }
+        Some(dated)
     }
 
     /// The index, among the route's tables, of its turn: the end of its last
@@ -856,7 +876,8 @@ impl<'a> JoinValidator<'a> {
 
     /// The hop from the key the one link of `table` to `key`'s table points
     /// at, else the hops of the one route the caller finds that can be
-    /// written; refused where there are several links or routes, or none.
+    /// written, kept on `node` as the path it followed; refused where there
+    /// are several links or routes, or none.
     fn one_key(
         &self,
         node: &NodeRef,
@@ -870,11 +891,17 @@ impl<'a> JoinValidator<'a> {
             }]),
             [] => {
                 let routes = self.routes.candidates(&key.table, table);
-                only(routes.iter().filter_map(|hops| {
+                let hops = only(routes.iter().filter_map(|hops| {
                     let path = written_path(self.path_items(hops, key)?);
                     self.route(node, key, &path, table).ok()
                 }))
-                .ok_or_else(|| self.no_key(node, key, table))
+                .ok_or_else(|| self.no_key(node, key, table))?;
+                if let Some(items) = self.path_items(&hops, key)
+                    && let Kind::Aggregation { followed, .. } = &mut node.borrow_mut().kind
+                {
+                    *followed = written_path(items);
+                }
+                Ok(hops)
             }
             several => Err(self.several_keys(node, key, table, several)),
         }
