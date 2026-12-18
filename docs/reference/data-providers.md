@@ -296,7 +296,7 @@ Each default is a plain source of tables, so a source declares only what differs
 | `index_advice` | `indexAdvice` | Which indexes serve the sampler's reads, for its warning of missing ones |
 | `sample_by_row_count` | `sampleByRowCount` | Size a sample by the table's rows, which the client counts first |
 | `sample_by_key_type` | `sampleByKeyType` | Order a seeded sample by the key's data type, which the client names |
-| `neighbor_lookback` | `neighborLookback` | Look back from each seed only as far as the table's rate of rows says |
+| `neighbor_lookback` | `neighborLookback` | Limit neighbor history using the table's average event rate |
 | `keys_optional` | `keysOptional` | Read a failed read of declared keys as no declared keys |
 | `key_enforcement` | `keyEnforcement` | The catalog answers which tables enforce their keys |
 | `compares_stored_times` | `comparesStoredTimes` | Compare a window's bounds with the stored text of its column |
@@ -305,6 +305,11 @@ Each default is a plain source of tables, so a source declares only what differs
 | `fallback_text_order` | `fallbackTextOrder` | How the source compares text, where the fallback compares it by its bytes; needed only by a source that also answers a request comparing text itself |
 
 A built-in source's `capabilities()` returns what its engine declares, in the same type.
+
+Leave `neighbor_lookback` disabled to keep older purchases for customers who
+buy infrequently. Databricks and Snowflake apply each customer's time cutoff
+before selecting the most recent rows up to the requested limit. A busy
+table can have years of gaps for an individual customer.
 
 For `compares_stored_times` sources, including SQLite, the client parses text
 clocks before time bounds, windows or ordering can discard rows. The parsed

@@ -84,6 +84,18 @@ class HostFactsTest {
     Files.writeString(cgroups.resolve("memory.max"), "4096\n");
     assertEquals(Map.of("available", 3096L, "read_from", "cgroup"),
         HostFacts.memory(proc, dir.resolve("cgroup")));
+    Path worker = Files.createDirectory(cgroups.resolve("worker"));
+    Files.writeString(proc.resolve("self/cgroup"), "0::/user.slice/worker\n");
+    Files.writeString(worker.resolve("memory.max"), "max");
+    Files.writeString(worker.resolve("memory.current"), "100");
+    assertEquals(Map.of("available", 3096L, "read_from", "cgroup"),
+        HostFacts.memory(proc, dir.resolve("cgroup")));
+    Files.writeString(worker.resolve("memory.max"), "150");
+    assertEquals(Map.of("available", 50L, "read_from", "cgroup"),
+        HostFacts.memory(proc, dir.resolve("cgroup")));
+    Files.writeString(cgroups.resolve("memory.current"), "4100");
+    assertEquals(Map.of("available", 0L, "read_from", "cgroup"),
+        HostFacts.memory(proc, dir.resolve("cgroup")));
     // Nothing to read: none.
     assertNull(HostFacts.memory(dir.resolve("none"), dir.resolve("none")));
   }

@@ -161,5 +161,10 @@ python scripts/benchmarks/client_cost.py scale --rows 10000000 \
 ```
 
 Pass `--python` to measure another environment's client.
-DuckDB reads each route of links in one statement; `--steps` reads it a link at a time instead, as a source of one's own is read, so the two can be measured on the same data and their label digests compared (with `--threads 1`, so a float sum adds its rows in the same order).
+DuckDB can compute exact totals in one statement. Use `--steps` to read one link at a time and `--threads 1` to keep the order stable. Compare the label digests before comparing costs.
+
+- `materialize_reads` counts driver results or custom Source scans during materialization. `materialize_rows_returned` counts the rows they returned. The database may scan more rows.
+- `path_totals_reads` counts requests for source totals. A step-by-step run fails if it uses any.
+- `materialize_seconds` excludes schema setup. `process_highwater_rss_bytes` includes setup and ends before the optional label check. The coordinator also measures the whole process, including that check.
+
 The pull-request suite runs the same shapes at 100,000 rows (`test_cost_at_scale.py`, `CostAtScaleTest.java`) and checks labels only.

@@ -162,3 +162,21 @@ fn every_dialect_keeps_the_walk_s_rules() {
         }
     }
 }
+
+#[test]
+fn snowflake_qualifies_the_clock_inside_the_utc_conversion() {
+    for kind in ["TIMESTAMP_LTZ(6)", "TIMESTAMP_TZ(9)"] {
+        let mut route = path("snowflake", true);
+        route["window"]["source_type"] = serde_json::json!(kind);
+        let request = serde_json::from_value(serde_json::json!({
+            "request": "path_totals", "path": route,
+            "total": {"aggregation": "sum", "column": "qty"}
+        }))
+        .unwrap();
+        let sql = &plan("snowflake", &request).statements[0].text;
+        let utc = r#"CONVERT_TIMEZONE('UTC', t."ts")::TIMESTAMP_NTZ"#;
+        assert!(sql.contains(&format!("{utc} <= k.\"hi\"")), "{sql}");
+        assert!(sql.contains(&format!("{utc} > k.\"lo\"")), "{sql}");
+        assert!(!sql.contains("t.CONVERT_TIMEZONE"));
+    }
+}

@@ -7873,10 +7873,9 @@ async fn chunk_rows(
         bounds,
     )?;
     let kept: Vec<usize> = timed
-        .iter()
-        .zip(&used)
-        .filter(|(_, used)| **used)
-        .map(|(&row, _)| row)
+        .into_iter()
+        .zip(used)
+        .filter_map(|(row, keep)| keep.then_some(row))
         .collect();
     let kept_seeds = seeds_of(&kept);
     // A target row can belong to many dated route groups. Its sorted row
@@ -7901,8 +7900,16 @@ async fn chunk_rows(
         &group_of_example,
         walked.groups,
     )?;
-    let rows = take_batch(&read.rows, &kept)?;
-    drop(read);
+    drop((read.seed, read.times, kept_seeds));
+    // Filtering 0..num_rows preserves order, so a full selection is the original batch.
+    let rows = if kept.len() == read.rows.num_rows() {
+        read.rows
+    } else {
+        let selected = take_batch(&read.rows, &kept)?;
+        drop(read.rows);
+        selected
+    };
+    drop(kept);
     Ok(Some(Fetched {
         rows: extended(asker, times, &fetch.references, rows).await?,
         groups,
@@ -8616,7 +8623,7 @@ async fn windowed_rows(
     }))
 }
 
-/// How many times a label read holds its rows' Arrow data: as read, and
+/// At most two copies of a label read's Arrow data: as read, and
 /// once more as the rows some window holds are kept ([`chunk_rows`]),
 /// before the read is dropped.
 const HELD_COPIES: u64 = 2;

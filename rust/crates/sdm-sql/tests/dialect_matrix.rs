@@ -887,10 +887,8 @@ fn provider_capabilities_and_namespace_probes_have_explicit_contracts() {
         );
         assert!(capabilities.derived_relations);
         assert_eq!(capabilities.sample_rows, dialect == "databricks");
-        assert_eq!(
-            capabilities.neighbor_lookback,
-            matches!(dialect, "databricks" | "snowflake")
-        );
+        // A table-wide rate cannot bound a sparse entity's last N rows.
+        assert!(!capabilities.neighbor_lookback, "{dialect}");
         assert_eq!(capabilities.keys_optional, dialect == "databricks");
         assert_eq!(capabilities.key_enforcement, dialect == "snowflake");
         assert_eq!(

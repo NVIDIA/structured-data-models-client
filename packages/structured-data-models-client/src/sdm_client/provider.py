@@ -399,7 +399,8 @@ class Capabilities:
             :class:`SampleEntities`.
         neighbor_lookback: Whether neighbor reads by a foreign key over a
             table with a time column look back from each seed only as far
-            as the table's rate of rows says, as warehouse samplers do.
+            as the table's rate of rows suggests. Leave this disabled to
+            keep older eligible rows for infrequent keys.
         keys_optional: Whether a failed read of a table's declared keys is
             read as no declared keys, rather than failing the description.
         key_enforcement: Whether the catalog answers which tables enforce

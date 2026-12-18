@@ -168,7 +168,8 @@ impl SqlDialect for Databricks {
             derived_times: true,
             join_paths: true,
             sample_rows: true,
-            neighbor_lookback: true,
+            // Rank all eligible rows per seed. A table-wide rate misses sparse keys.
+            neighbor_lookback: false,
             // The reference carries on without keys its catalog fails to
             // read (`DatabricksTable`'s key reads).
             keys_optional: true,

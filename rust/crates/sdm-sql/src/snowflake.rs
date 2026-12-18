@@ -157,9 +157,8 @@ impl SqlDialect for Snowflake {
             join_paths: true,
             // The sample's size is its own `n ROWS`.
             sample_rows: false,
-            // A neighbor read looks back by the tables' rows and time span
-            // (`SNOW/sampler.py:281-305`).
-            neighbor_lookback: true,
+            // Rank all eligible rows per seed. A table-wide rate misses sparse keys.
+            neighbor_lookback: false,
             keys_optional: false,
             key_enforcement: true,
             database: None,
@@ -298,7 +297,7 @@ impl SqlDialect for Snowflake {
 
     /// The window's column as the reference compares it ([`window_column`]).
     fn path_time(&self, read: &SeedRead<'_>, alias: &str) -> String {
-        format!("{alias}{}", window_column(read))
+        window_column(read, alias)
     }
 
     /// The unpacked key set, `TMP`, as the reference unpacks it
@@ -418,7 +417,10 @@ impl SqlDialect for Snowflake {
         let bounds = bounds(read);
         let mut text = format!("{}\n", joined(read));
         for (name, op, _) in &bounds {
-            text.push_str(&format!(" AND {} {op} TMP.{name}\n", window_column(read)));
+            text.push_str(&format!(
+                " AND {} {op} TMP.{name}\n",
+                window_column(read, "")
+            ));
         }
         if !bounds.is_empty() {
             text.push_str(&format!("WHERE {}\n", global(read, &bounds, "\n  AND ")));
@@ -446,7 +448,10 @@ impl SqlDialect for Snowflake {
         let mut text = joined(read);
         for (at, (name, op, _)) in bounds.iter().enumerate() {
             let lead = if at == 0 { "\n AND" } else { "\nAND" };
-            text.push_str(&format!("{lead} {} {op} TMP.{name}", window_column(read)));
+            text.push_str(&format!(
+                "{lead} {} {op} TMP.{name}",
+                window_column(read, "")
+            ));
         }
         if !bounds.is_empty() {
             text.push_str(&format!("\nWHERE {}", global(read, &bounds, "\nAND ")));
@@ -607,9 +612,9 @@ fn bounds<'a>(read: &SeedRead<'a>) -> Vec<(&'static str, &'static str, &'a str)>
 }
 
 /// The window's column, quoted.
-fn window_column(read: &SeedRead<'_>) -> String {
+fn window_column(read: &SeedRead<'_>, alias: &str) -> String {
     read.window.map_or_else(String::new, |w| {
-        let column = identifier(&w.column);
+        let column = format!("{alias}{}", identifier(&w.column));
         if w.source_type.as_deref().is_some_and(|t| {
             let kind = t.trim().to_uppercase();
             kind.starts_with("TIMESTAMP_LTZ") || kind.starts_with("TIMESTAMP_TZ")
@@ -624,7 +629,7 @@ fn window_column(read: &SeedRead<'_>) -> String {
 /// The window's bounds over every seed, one bound parameter each, joined by
 /// `between`.
 fn global(read: &SeedRead<'_>, bounds: &[(&str, &str, &str)], between: &str) -> String {
-    let column = window_column(read);
+    let column = window_column(read, "");
     bounds
         .iter()
         .map(|(_, op, _)| format!("{column} {op} ?"))
