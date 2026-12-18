@@ -459,7 +459,7 @@ class GroupingSourceTest {
         var said = AmbiguousLinksTest.warningsOf("VALUE_ENTITY", () -> got.add(GroupShopTest.labels(schema,
             GroupShopTest.COMBINATIONS)));
         assertEquals(byHand, got.get(0));
-        assertTrue(said.stream().anyMatch(line -> line.contains("2 rows of \"customers\" hold null in")), said::toString);
+        assertTrue(said.stream().anyMatch(line -> line.contains("2 row(s) of \"customers\" hold null in")), said::toString);
         assertEquals(byHand, GroupShopTest.labels(GroupShopTest.described("frames", connection),
             GroupShopTest.COMBINATIONS));
         assertFalse(source.answered.isEmpty(), source.built::toString);

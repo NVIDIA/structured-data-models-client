@@ -94,6 +94,29 @@ class GroupShopTest {
     }
   }
 
+  /**
+   * The shop's tables in a caller's own source that declares no grouped relations and no joins, so
+   * every read of it goes through the fallback. The caller closes it, then {@code allocator}.
+   */
+  static GeneratedCasesTest.TablesSource fallback(Connection connection, RootAllocator allocator) throws Exception {
+    Map<String, Table> tables = new LinkedHashMap<>();
+    try {
+      for (String name : List.of("customers", "transactions"))
+        tables.put(name, Readers.readTable(connection, name, allocator));
+      return new GeneratedCasesTest.TablesSource(tables);
+    } finally {
+      tables.values().forEach(Table::close);
+    }
+  }
+
+  /** The shop's schema on {@code route}, the {@code custom} route over {@code fallback}. */
+  static Schema described(String route, Connection connection, Source fallback) throws Exception {
+    if (!route.equals("custom")) return described(route, connection);
+    return Schema.fromSource(fallback, FromSourceOptions.builder().primaryKey("customers", "cid")
+        .primaryKey("transactions", "tid").noTimeColumn("customers").timeColumn("transactions", "paid")
+        .relationships(List.of(LINK)).build());
+  }
+
   /** {@code query}'s labels at each context anchor, by the anchor's day, then by group as text. */
   static Map<String, Map<String, Double>> labels(Schema schema, String query) throws Exception {
     Map<String, Map<String, Double>> out = new TreeMap<>();
@@ -196,18 +219,20 @@ class GroupShopTest {
 
   /**
    * Each date of a {@code DATE} column is one group, asked for by its date: the request sends the
-   * same groups and labels on DuckDB as in memory, each group named by its date's midnight.
+   * same groups and labels on DuckDB, and on a caller's own source read through the fallback, as in
+   * memory, each group named by its date's midnight.
    *
    * <p>Assumptions: by hand, cohort 2023-08-01 (customers 1, 2 and 4) holds 2 + 4 = 6 at
    * 2023-12-02, 0 at 2024-01-01 and 16 at 2024-01-31; cohort 2024-01-01 (customer 3) 0, 8 and 32;
    * cohort 2024-02-01 (customer 5) 0, 0 and 64.
    */
   @ParameterizedTest
-  @ValueSource(strings = {"frames", "duckdb"})
+  @ValueSource(strings = {"frames", "duckdb", "custom"})
   void aDateColumnGroupsOnDuckDbAsInMemory(String route) throws Exception {
-    try (Connection connection = shop()) {
-      Request asked = PredictiveQuery.parse(COHORTS)
-          .materialize(described(route, connection), relational(List.of(LocalDate.of(2023, 8, 1))).build());
+    try (Connection connection = shop(); RootAllocator allocator = new RootAllocator();
+        GeneratedCasesTest.TablesSource custom = route.equals("custom") ? fallback(connection, allocator) : null) {
+      Request asked = PredictiveQuery.parse(COHORTS).materialize(described(route, connection, custom),
+          relational(List.of(LocalDate.of(2023, 8, 1))).build());
       var payload = (Map<String, Object>) Json.read(asked.payloads().get(0).getBytes(StandardCharsets.UTF_8));
       Map<String, Map<String, Double>> byAnchor = new TreeMap<>();
       for (var row : PerValueEntitiesTest.rows((Map<String, Object>) ((Map<String, Object>) payload.get("context"))
@@ -227,18 +252,19 @@ class GroupShopTest {
   }
 
   /**
-   * The labels of a {@code DATE} group name each group by its date's midnight, on DuckDB as in
-   * memory.
+   * The labels of a {@code DATE} group name each group by its date's midnight, on DuckDB and on a
+   * caller's own source read through the fallback as in memory.
    *
    * <p>Assumptions: as above, at 2023-12-02; a midnight reads back as a {@code LocalDateTime}.
    */
   @ParameterizedTest
-  @ValueSource(strings = {"frames", "duckdb"})
+  @ValueSource(strings = {"frames", "duckdb", "custom"})
   void theLabelsOfADateGroupNameItsMidnight(String route) throws Exception {
-    try (Connection connection = shop()) {
+    try (Connection connection = shop(); RootAllocator allocator = new RootAllocator();
+        GeneratedCasesTest.TablesSource custom = route.equals("custom") ? fallback(connection, allocator) : null) {
       assertEquals(Map.of(LocalDateTime.of(2023, 8, 1, 0, 0), 6.0, LocalDateTime.of(2024, 1, 1, 0, 0), 0.0,
-          LocalDateTime.of(2024, 2, 1, 0, 0), 0.0), CompositePathsTest.labels(described(route, connection), COHORTS,
-          LabelsOptions.builder(10).anchorTime(ANCHORS.get(0)).build()));
+          LocalDateTime.of(2024, 2, 1, 0, 0), 0.0), CompositePathsTest.labels(described(route, connection, custom),
+          COHORTS, LabelsOptions.builder(10).anchorTime(ANCHORS.get(0)).build()));
     }
   }
 
