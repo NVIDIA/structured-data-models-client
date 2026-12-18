@@ -1,6 +1,6 @@
 ---
 name: sdm-relational
-description: "Ask kumo-relational a question about an entity and the records linked to it: write the question as a predictive query over a schema of related tables, covering classification, regression, forecasting and ranking the candidates an entity may link to. Triggers: kumo-relational, KumoRelational, PREDICT, FOR EACH, predictive query, PQL, Schema.from_data, Schema.from_source, Relationship, ranking, forecast, link prediction, explanation, Snowflake, Databricks, warehouse, metric view, semantic view, SQL, catalog, SDMClient.in_process, run the model in this process, no NIM."
+description: "Ask kumo-relational a question about an entity and the records linked to it: write the question as a predictive query over a schema of related tables, covering classification, regression, forecasting and ranking the candidates an entity may link to. Triggers: kumo-relational, KumoRelational, PREDICT, FOR EACH, predictive query, PQL, Schema.from_data, Schema.from_source, Relationship, link prediction, PQL ranking, PQL forecast, kumo-relational explanation, Snowflake or Databricks source, metric view, semantic view, SDMClient.in_process, run the model in this process, no NIM. Not for general SQL or warehouse questions, or rows of one table (sdm-tabular)."
 ---
 
 # Asking kumo-relational
@@ -174,7 +174,11 @@ the order they were asked for. Pass `rows_per_call=` to ask in batches of
 another size.
 
 Every batch is built before the first is sent, each with its own context, so
-the whole population is held in memory at once. A question asked
+the whole population is held in memory at once. For a population that will not
+fit, such as tens of thousands of entities with deep neighbourhoods,
+materialize and predict a slice of the indices at a time and concatenate the
+`to_pandas()` frames; `rows_per_call=` changes how many calls are sent, not how
+much is built. A question asked
 in parts is not batched at all: a ranking is already a call per candidate and
 a forecast one per step, and batching a part would send that many times as
 many calls.
@@ -256,6 +260,11 @@ names which of them differs. Another question over the same tables is another
 
 A session lives in one process's memory on the endpoint, so a deployment
 behind several replicas needs the calls for one session to reach the same one.
+Its calls go to `/v1/sessions/{session_id}/predictions`, with the id from
+`fitted.session_id`, so route on that path or pin each client to one replica
+(sticky sessions on the load balancer). A call that reaches a replica without
+the session is refused, since that replica holds no such session: fit again,
+and check the routing.
 
 The context is chosen once, when it is pinned, so a row scored later is sitting
 in it with its answer already shown. `fit(request, model=..., holdout=ids)`
