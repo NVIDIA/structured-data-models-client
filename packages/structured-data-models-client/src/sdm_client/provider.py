@@ -393,6 +393,13 @@ class Capabilities:
             membership relations of a group across tables exactly
             (:attr:`Relation.membership`). Left out, the core builds them
             from its own bounded reads.
+        group_member_reads: Whether the source answers every read of a
+            membership relation as of a table: its grouping, and its rows
+            by seeds, windows and limits. With ``group_memberships`` and
+            ``grouped_relations``, and ``grouped_parts`` for a group of
+            several parts, the core never holds the group's rows. Left out,
+            the source is sent only the one ``scan`` of them
+            ``group_memberships`` declares.
         grouped_parts: Whether the source reads grouped relations of
             several columns exactly (:attr:`Grouped.parts`). Left out, the
             core builds such tables itself and never asks the source for
@@ -460,6 +467,7 @@ class Capabilities:
     join_paths: bool = False
     group_memberships: bool = False
     grouped_parts: bool = False
+    group_member_reads: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -508,6 +516,7 @@ class Capabilities:
             'derived_relations',
             'grouped_relations',
             'group_memberships',
+            'group_member_reads',
             'grouped_parts',
             'derived_times',
             'join_paths',
@@ -629,7 +638,8 @@ class Relation:
         mask: A typed exact column mask; requires ``grouped_relations``.
         derived_time: A typed appended clock; requires ``derived_times``.
         membership: The typed membership rows of a group across tables;
-            requires ``group_memberships``.
+            requires ``group_memberships``, and any read of them but one
+            ``scan``, ``group_member_reads``.
     """
 
     parts: tuple[str, ...]

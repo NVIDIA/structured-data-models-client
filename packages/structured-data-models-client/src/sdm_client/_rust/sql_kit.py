@@ -50,14 +50,15 @@ class KitRun(p.Source):
     def _cores_capabilities(self) -> dict[str, bool]:
         r"""The kit's capability selection for grouped and masked
         relations, groupings of several columns, memberships of groups
-        across tables, derived times, and join path totals, retained for its
-        direct wire path."""
+        across tables and every read of them, derived times, and join path
+        totals, retained for its direct wire path."""
         declared = json.loads(self._kit.capabilities())
         return {
             name: True
             for name in (
                 'grouped_relations',
                 'group_memberships',
+                'group_member_reads',
                 'grouped_parts',
                 'derived_times',
                 'join_paths',

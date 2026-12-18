@@ -20,6 +20,8 @@ the returns. Each label is counted by hand.
 from __future__ import annotations
 
 import dataclasses
+import datetime as dt
+import hashlib
 import warnings
 from collections.abc import Iterator
 from contextlib import ExitStack
@@ -28,6 +30,7 @@ from typing import Any
 
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 from generated_sources import InMemorySource, _holds, arrow
 from test_groups_of_several_columns import predicted
@@ -981,9 +984,10 @@ def test_a_source_not_declaring_memberships_gives_the_labels_by_the_fallback(
 def test_duckdb_is_asked_for_the_membership_rows(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The built-in DuckDB source builds the membership rows in its own
-    SQL: its request log holds the membership scan, and the labels are the
-    ones counted by hand.
+    """The built-in DuckDB source answers a group across tables in full in
+    its own SQL: its request log holds one grouped scan of the membership
+    rows, for the table of groups, and otherwise reads them only by seeds.
+    The labels are the ones counted by hand.
 
     Assumptions:
     - The source's kit answers the core's own relations through
@@ -1004,7 +1008,578 @@ def test_duckdb_is_asked_for_the_membership_rows(
         got = labels_at(BY_GROUP, Shop('duckdb', tmp_path, held).schema())
     assert got == AT_ANCHOR
     assert [
-        wire['table']['membership']['parts'][0]['column']
+        side['table']['membership']['parts'][0]['column']
         for wire in log
-        if wire.get('request') == 'scan' and 'membership' in wire['table']
+        if wire.get('request') == 'scan' and 'group' in wire['table']
+        for side in wire['table']['group']['sides']
+        if 'membership' in side['table']
     ] == ['gender']
+    assert [
+        wire['request'] for wire in log if 'membership' in wire['table']
+    ] == ['neighbors']
+
+
+# --- a source of the caller's own that answers a group in full ---------------
+
+#: Each bridge row with the channel it came by, as `(link_id, sale_id,
+#: promotion_id, channel)`: sale 1 had promotion 1 on the web and 2 on the
+#: app; sale 2 had 2 on the web; sale 3 had 1 on the app, 2 on the web and
+#: 1 on the web; sale 5 had 1 on the app.
+CHANNELS = [
+    (1, 1, 1, 'web'),
+    (2, 1, 2, 'app'),
+    (3, 2, 2, 'web'),
+    (4, 3, 1, 'app'),
+    (5, 3, 2, 'web'),
+    (6, 3, 1, 'web'),
+    (7, 5, 1, 'app'),
+]
+#: Each promotion a sale had and the channel of the same bridge row.
+PAIRED = (
+    f'{SPEND}({BRIDGE_PATH}, sales.sale_id -> sale_promotions.sale_id -> '
+    'sale_promotions.channel)'
+)
+#: The pairs' context labels at ANCHOR, counted by hand. (1, web) and
+#: (2, app) are sale 1's pairs, examples from 2023-11-22 on; (1, web) holds
+#: sale 3's web row, 40 in the 30 days after 2024-01-31. (2, web) and
+#: (1, app) first appear on 2024-02-10 and 2024-02-20, after every date.
+PAIRED_CONTEXT = [
+    ((1, 'web'), pd.Timestamp('2023-12-02'), 0.0),
+    ((1, 'web'), pd.Timestamp('2024-01-01'), 0.0),
+    ((1, 'web'), JANUARY_31, 40.0),
+    ((2, 'app'), pd.Timestamp('2023-12-02'), 0.0),
+    ((2, 'app'), pd.Timestamp('2024-01-01'), 0.0),
+    ((2, 'app'), JANUARY_31, 0.0),
+]
+
+
+def paired_tables() -> dict[str, pd.DataFrame]:
+    """The bridge shop, each bridge row with its channel (`CHANNELS`)."""
+    data = tables(True)
+    data['sale_promotions'] = pd.DataFrame(
+        CHANNELS, columns=['link_id', 'sale_id', 'promotion_id', 'channel']
+    )
+    return data
+
+
+class FullSource(InMemorySource):
+    """Tables in memory, as a source of the caller's own that is not SQL
+    and answers a group across tables in full. It declares
+    `group_memberships`, `group_member_reads`, `grouped_relations` and
+    `grouped_parts`; builds the membership rows and the table of groups
+    from its own rows; and answers each read of them as of a table:
+    `scan`, `neighbors`, `lookup`, `count_rows`, `sample_entities` and
+    `time_bounds`. Where `nulls`, it also declares the `is_null`, `any_of`
+    and `all_of` filters. Every request it is sent is kept."""
+
+    def __init__(
+        self, data: dict[str, pd.DataFrame], *, nulls: bool = True
+    ) -> None:
+        super().__init__({n: arrow(f) for n, f in data.items()})
+        self.nulls = nulls
+        self.requests: list[Any] = []
+
+    def capabilities(self) -> p.Capabilities:
+        kinds = (p.FilterKind.IS_NULL, p.FilterKind.ANY_OF, p.FilterKind.ALL_OF)
+        return dataclasses.replace(
+            super().capabilities(),
+            optional=frozenset(
+                {
+                    p.OptionalRequest.NEIGHBORS,
+                    p.OptionalRequest.LOOKUP,
+                    p.OptionalRequest.COUNT_ROWS,
+                    p.OptionalRequest.SAMPLE_ENTITIES,
+                    p.OptionalRequest.TIME_BOUNDS,
+                }
+            ),
+            filters=frozenset(kinds if self.nulls else ()),
+            group_memberships=True,
+            group_member_reads=True,
+            grouped_relations=True,
+            grouped_parts=True,
+        )
+
+    def answer(self, request: Any, expected: Any) -> Any:
+        self.requests.append(request)
+        if isinstance(request, p.Scan):
+            rows = self.kept(self.rows(request.table), request.filters)
+            rows = rows.select(list(request.columns))
+            return (
+                rows if request.limit is None else rows.slice(0, request.limit)
+            )
+        if isinstance(request, p.CountRows):
+            counted = self.kept(self.rows(request.table), request.filters)
+            name = 'count' if expected is None else expected.field(0).name
+            return pa.table({name: pa.array([counted.num_rows], pa.int64())})
+        if isinstance(request, p.Neighbors):
+            return self.neighbors(request)
+        if isinstance(request, p.Lookup):
+            return self.lookup(request)
+        if isinstance(request, p.SampleEntities):
+            return self.sample(request)
+        if isinstance(request, p.TimeBounds):
+            return self.bounds(request)
+        return super().answer(request, expected)
+
+    def rows(self, relation: p.Relation) -> pa.Table:
+        """The rows of `relation`: a group's membership rows, a table of
+        groups, or a table's own."""
+        if relation.membership is not None:
+            return self.members(relation.membership)
+        if relation.group is not None:
+            return self.grouped(relation.group)
+        return self.tables[relation.table]
+
+    def kept(self, rows: pa.Table, filters: Any) -> pa.Table:
+        """The rows meeting every one of `filters`."""
+        for condition in filters:
+            rows = rows.filter(self.meets(rows, condition))
+        return rows
+
+    def meets(self, rows: pa.Table, condition: Any) -> Any:
+        """Which of `rows` meet `condition`."""
+        if isinstance(condition, p.IsNull):
+            return pc.is_null(rows[condition.column])
+        if isinstance(condition, (p.AnyOf, p.AllOf)):
+            either = isinstance(condition, p.AnyOf)
+            met = pa.array([not either] * rows.num_rows)
+            for each in condition.filters:
+                one = self.meets(rows, each)
+                met = pc.or_(met, one) if either else pc.and_(met, one)
+            return met
+        if isinstance(condition, p.KeyIn) and len(condition.columns) > 1:
+            keys = condition.keys.reader.read_all()
+            held = set(zip(*keys.to_pydict().values(), strict=True))
+            values = zip(
+                *(rows[c].to_pylist() for c in condition.columns), strict=True
+            )
+            return pa.array([row in held for row in values])
+        return _holds(rows, condition)
+
+    def members(self, rows: p.Membership) -> pa.Table:
+        """One row per summed row's key, each combination of the parts'
+        values its paths reach, and its date: parts whose next step is the
+        same are read on the same rows of it. A row missing its key, any
+        part or its date makes none."""
+        summed = self.tables[rows.summed.table]
+        parts = [
+            (at, tuple(part.steps), part.column)
+            for at, part in enumerate(rows.parts)
+        ]
+        found = set()
+        for row in summed.to_pylist():
+            dated = (row[rows.time],) if rows.time is not None else ()
+            if row[rows.key] is None or None in dated:
+                continue
+            for values in self.reached(row, parts):
+                ordered = tuple(values[at] for at, _, _ in parts)
+                if None not in ordered:
+                    found.add((row[rows.key], *ordered, *dated))
+        types = [summed.schema.field(rows.key).type]
+        for _, steps, column in parts:
+            last = self.tables[steps[-1].table.table] if steps else summed
+            types.append(last.schema.field(column).type)
+        if rows.time is not None:
+            types.append(summed.schema.field(rows.time).type)
+        listed = sorted(found, key=repr)
+        return pa.Table.from_arrays(
+            [
+                pa.array([r[at] for r in listed], type=kind)
+                for at, kind in enumerate(types)
+            ],
+            names=list(rows.columns),
+        )
+
+    def reached(
+        self, row: dict[str, Any], parts: list[tuple[int, tuple, str]]
+    ) -> list[dict[int, Any]]:
+        """Each combination of `parts`' values `row` reaches, by part:
+        parts whose next step is the same read the same rows of it, by an
+        inner join; parts of different next steps combine every value with
+        every value."""
+        here: dict[int, Any] = {}
+        onward: dict[tuple[str, str, str], list[tuple[int, tuple, str]]] = {}
+        for at, steps, column in parts:
+            if not steps:
+                here[at] = row[column]
+                continue
+            step = steps[0]
+            onward.setdefault(
+                (step.from_, step.table.table, step.to), []
+            ).append((at, steps[1:], column))
+        combinations = [here]
+        for (from_, table, to), rest in onward.items():
+            if row[from_] is None:
+                return []
+            branch = [
+                found
+                for target in self.tables[table].to_pylist()
+                if target[to] == row[from_]
+                for found in self.reached(target, rest)
+            ]
+            combinations = [
+                {**done, **found} for done in combinations for found in branch
+            ]
+        return combinations
+
+    def grouped(self, group: p.Grouped) -> pa.Table:
+        """Each combination of the parts' values a side's row holds, with
+        the member rows holding it (up to `cutoff`) and the earliest of
+        their times; `-0.0` is `0.0`, and a row missing a part is in no
+        group."""
+        width = list(group.columns).index('__kumo_rows')
+        found: dict[tuple[Any, ...], list[Any]] = {}
+        types: list[pa.DataType] = []
+        timed_type = None
+        for side in group.sides:
+            rows = self.rows(side.table)
+            types = [rows.schema.field(c).type for c in side.columns[:width]]
+            timed = side.columns[width] if len(side.columns) > width else None
+            if timed is not None:
+                timed_type = rows.schema.field(timed).type
+            for row in rows.to_pylist():
+                values = tuple(
+                    0.0 if isinstance(v, float) and v == 0 else v
+                    for v in (row[c] for c in side.columns[:width])
+                )
+                if None in values:
+                    continue
+                times = found.setdefault(values, [])
+                at = None if timed is None else row[timed]
+                late = (
+                    group.cutoff is not None
+                    and at is not None
+                    and pd.Timestamp(at).value > group.cutoff
+                )
+                if side.members and not late:
+                    times.append(at)
+        listed = list(found)
+        arrays = [
+            pa.array([values[at] for values in listed], type=types[at])
+            for at in range(width)
+        ]
+        arrays.append(pa.array([len(found[v]) for v in listed], pa.int64()))
+        if len(group.columns) > width + 1:
+            arrays.append(
+                pa.array(
+                    [
+                        min(
+                            (t for t in found[v] if t is not None), default=None
+                        )
+                        for v in listed
+                    ],
+                    type=timed_type,
+                )
+            )
+        return pa.Table.from_arrays(arrays, names=list(group.columns))
+
+    def neighbors(self, request: p.Neighbors) -> pa.Table:
+        """Each seed's rows within its window, after the seed's batch
+        position; with `per_seed`, the first so many in `order`."""
+        rows = self.rows(request.table)
+        seeds = request.seeds.reader.read_all()
+        found = []
+        for seed, mine in self.seeded(rows, request.key, seeds):
+            mine = [r for r in mine if within(r, seed, request.window)]
+            if request.per_seed is not None:
+                mine = ordered(mine, request.order)[
+                    : most(request.per_seed, mine)
+                ]
+            found += [(seed[p.SEED_BATCH], row) for row in mine]
+        found.sort(key=lambda each: each[0])
+        return pa.Table.from_arrays(
+            [
+                pa.array(
+                    [batch for batch, _ in found],
+                    seeds.schema.field(p.SEED_BATCH).type,
+                ),
+                *(
+                    pa.array(
+                        [row[c] for _, row in found], rows.schema.field(c).type
+                    )
+                    for c in request.columns
+                ),
+            ],
+            names=[p.BATCH_COLUMN, *request.columns],
+        )
+
+    def lookup(self, request: p.Lookup) -> pa.Table:
+        """One row per seed whose key the rows hold: its batch position,
+        how many rows hold it, and the first such row's columns."""
+        rows = self.rows(request.table)
+        seeds = request.seeds.reader.read_all()
+        found = [
+            (seed[p.SEED_BATCH], len(mine), mine[0])
+            for seed, mine in self.seeded(rows, request.key, seeds)
+            if mine
+        ]
+        found.sort(key=lambda each: each[0])
+        return pa.Table.from_arrays(
+            [
+                pa.array(
+                    [batch for batch, _, _ in found],
+                    seeds.schema.field(p.SEED_BATCH).type,
+                ),
+                pa.array([count for _, count, _ in found], pa.int64()),
+                *(
+                    pa.array(
+                        [row[c] for _, _, row in found],
+                        rows.schema.field(c).type,
+                    )
+                    for c in request.columns
+                ),
+            ],
+            names=[p.BATCH_COLUMN, p.MATCHES_COLUMN, *request.columns],
+        )
+
+    def seeded(
+        self, rows: pa.Table, key: tuple[str, ...], seeds: pa.Table
+    ) -> Iterator[tuple[dict[str, Any], list[dict[str, Any]]]]:
+        """Each seed, with the rows holding its key."""
+        held: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+        for row in rows.to_pylist():
+            values = tuple(row[c] for c in key)
+            if None not in values:
+                held.setdefault(values, []).append(row)
+        named = (
+            [p.SEED_KEY]
+            if len(key) == 1
+            else [f'{p.SEED_KEY}_{at}' for at in range(1, len(key) + 1)]
+        )
+        for seed in seeds.to_pylist():
+            yield seed, held.get(tuple(seed[n] for n in named), [])
+
+    def sample(self, request: p.SampleEntities) -> pa.Table:
+        """`n` entities of the rows meeting the filters, the same for the
+        same seed: each entity's first row, ordered by a digest of its key
+        and the seed."""
+        rows = self.kept(self.rows(request.table), request.filters)
+        first: dict[tuple[Any, ...], dict[str, Any]] = {}
+        for row in rows.to_pylist():
+            values = tuple(row[c] for c in request.key)
+            if None not in values:
+                first.setdefault(values, row)
+        drawn = sorted(
+            first,
+            key=lambda values: hashlib.sha256(
+                repr((values, request.seed.value)).encode()
+            ).digest(),
+        )[: request.n]
+        return pa.Table.from_arrays(
+            [
+                pa.array(
+                    [first[values][c] for values in drawn],
+                    rows.schema.field(c).type,
+                )
+                for c in request.columns
+            ],
+            names=list(request.columns),
+        )
+
+    def bounds(self, request: p.TimeBounds) -> pa.Table:
+        """Each column's position, smallest and largest time."""
+        columns = [self.rows(c.table)[c.column] for c in request.columns]
+        kind = columns[0].type
+        found = [pc.min_max(column).as_py() for column in columns]
+        return pa.table(
+            {
+                'table_index': pa.array(range(len(found)), type=pa.int32()),
+                'min_date': pa.array([f['min'] for f in found], type=kind),
+                'max_date': pa.array([f['max'] for f in found], type=kind),
+            }
+        )
+
+
+def within(row: dict[str, Any], seed: dict[str, Any], window: Any) -> bool:
+    """Whether `row` is in `seed`'s `window`: a row or a seed bound with no
+    time keeps none."""
+    if window is None:
+        return True
+    at = row[window.column]
+    if at is None:
+        return False
+    for bound, after in ((window.lower, True), (window.upper, False)):
+        if bound is None:
+            continue
+        edge = seed[bound.seed_column]
+        if edge is None:
+            return False
+        at_, edge_ = pd.Timestamp(at), pd.Timestamp(edge)
+        if at_ == edge_:
+            if not bound.inclusive:
+                return False
+        elif (at_ > edge_) != after:
+            return False
+    return True
+
+
+def ordered(rows: list[dict[str, Any]], order: Any) -> list[dict[str, Any]]:
+    """`rows` in `order`, its first term first, each term's nulls where it
+    says."""
+    for term in reversed(order):
+        present = [r for r in rows if r[term.column] is not None]
+        missing = [r for r in rows if r[term.column] is None]
+        present.sort(
+            key=lambda r, c=term.column: sortable(r[c]),
+            reverse=term.descending,
+        )
+        rows = present + missing if term.nulls_last else missing + present
+    return rows
+
+
+def sortable(value: Any) -> Any:
+    """`value` as its order compares it: a time as an instant, text by its
+    bytes."""
+    if isinstance(value, (dt.date, dt.datetime)):
+        return pd.Timestamp(value)
+    if isinstance(value, str):
+        return value.encode()
+    return value
+
+
+def most(limit: Any, rows: list[Any]) -> int:
+    """How many rows of a seed `limit` keeps."""
+    if isinstance(limit, p.Count):
+        return limit.count
+    if isinstance(limit, p.AllBut):
+        return max(0, len(rows) - abs(int(limit.value)))
+    raise NotImplementedError(type(limit).__name__)
+
+
+def reads_members(request: Any) -> bool:
+    """Whether `request` reads a membership relation, or a grouping of
+    one."""
+    table = getattr(request, 'table', None)
+    if not isinstance(table, p.Relation):
+        return False
+    if table.membership is not None:
+        return True
+    return table.group is not None and any(
+        side.table.membership is not None for side in table.group.sides
+    )
+
+
+def counts_nulls(condition: Any) -> bool:
+    """Whether `condition` is an `is_null` filter, or holds one."""
+    if isinstance(condition, p.IsNull):
+        return True
+    if isinstance(condition, (p.AnyOf, p.AllOf)):
+        return any(counts_nulls(each) for each in condition.filters)
+    return False
+
+
+def full_schema(source: FullSource, bridge: bool) -> Schema:
+    """The schema of the shop over `source`, the bridge's where asked."""
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        return Schema.from_source(source, **options(bridge))
+
+
+@BRIDGED
+def test_a_source_answering_a_group_in_full_gives_the_shop_s_labels(
+    bridge: bool,
+) -> None:
+    """A source declaring the full set for a group across tables answers
+    it itself, and gives the labels counted by hand, which frames give.
+
+    Assumptions:
+    - The source builds the membership rows and the table of groups from
+      its own tables, and answers every read of them (`FullSource`).
+    - The labels are counted by hand (`BY_ROUTE`).
+    """
+    query, at, labels = BY_ROUTE[bridge]
+
+    got = labels_at(query, full_schema(FullSource(tables(bridge)), bridge), at)
+
+    assert got == labels
+
+
+def test_a_source_answering_a_group_in_full_gives_the_shop_s_context() -> None:
+    """The context a source answering in full gives holds each group's
+    hand-counted label at each date, as frames' does.
+
+    Assumptions:
+    - The context's dates step back from ANCHOR by 30 days (`CONTEXT`).
+    """
+    held = full_schema(FullSource(tables(False)), False)
+
+    request, _ = materialize(BY_GROUP, held, [('F', 1)])
+
+    assert context_labels(request) == CONTEXT
+
+
+def test_the_membership_rows_are_read_only_by_seeds_on_the_full_route() -> None:
+    """A source answering a group in full is sent one grouped scan of the
+    membership rows, for the table of groups, and otherwise reads them
+    only by seeds, in `neighbors` and `lookup`: never a scan of them all.
+    A part's rows holding no value are counted with `is_null`.
+
+    Assumptions:
+    - The base shop's labels at ANCHOR.
+    - The source declares the `is_null` filter.
+    """
+    source = FullSource(tables(False))
+
+    labels_at(BY_GROUP, full_schema(source, False))
+
+    reads = [r for r in source.requests if reads_members(r)]
+    scans = [r for r in reads if isinstance(r, p.Scan)]
+    seeded = [r for r in reads if isinstance(r, (p.Neighbors, p.Lookup))]
+    assert [r.table.group is not None for r in scans] == [True]
+    assert seeded
+    assert all(r.table.membership is not None for r in seeded)
+    assert any(
+        isinstance(r, p.CountRows) and any(map(counts_nulls, r.filters))
+        for r in source.requests
+    )
+
+
+def test_a_source_not_declaring_is_null_is_sent_no_count_of_nulls() -> None:
+    """A source that does not declare the `is_null` filter is never sent a
+    `count_rows` with it, and still gives the labels counted by hand.
+
+    Assumptions:
+    - The source of the full route, declaring no value filter.
+    - The labels are counted by hand (`AT_ANCHOR`).
+    """
+    source = FullSource(tables(False), nulls=False)
+
+    got = labels_at(BY_GROUP, full_schema(source, False))
+
+    assert got == AT_ANCHOR
+    assert not [
+        r
+        for r in source.requests
+        if isinstance(r, p.CountRows) and any(map(counts_nulls, r.filters))
+    ]
+
+
+@pytest.mark.parametrize('route', ['frames', 'full'])
+def test_each_promotion_is_paired_with_the_channel_of_its_own_bridge_row(
+    route: str, tmp_path: Path
+) -> None:
+    """Two parts read along one bridge are paired by its rows: a sale with
+    bridge rows (1, web) and (2, app) is in those two groups, never in
+    (1, app) or (2, web). Frames and a source answering in full give the
+    hand counts.
+
+    Assumptions:
+    - Both parts are written along the bridge (`PAIRED`).
+    - Asked at ANCHOR for (1, web); the labels are counted by hand
+      (`PAIRED_CONTEXT`).
+    """
+    with ExitStack() as held:
+        schema = (
+            held.enter_context(
+                described('frames', paired_tables(), options(True), tmp_path)
+            )
+            if route == 'frames'
+            else full_schema(FullSource(paired_tables()), True)
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            request = PredictiveQuery(PAIRED, schema).materialize(
+                indices=[(1, 'web')], anchor_time=ANCHOR
+            )
+
+    assert context_labels(request) == PAIRED_CONTEXT

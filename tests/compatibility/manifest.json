@@ -4529,6 +4529,8 @@
           "packages/structured-data-models-client/tests/test_source_boolean_flags.py",
           "packages/structured-data-models-client/tests/test_groups_across_tables.py::test_a_source_building_the_membership_rows_gives_the_shop_s_labels",
           "packages/structured-data-models-client/tests/test_groups_across_tables.py::test_a_source_not_declaring_memberships_gives_the_labels_by_the_fallback",
+          "packages/structured-data-models-client/tests/test_groups_across_tables.py::test_a_source_answering_a_group_in_full_gives_the_shop_s_labels",
+          "packages/structured-data-models-client/tests/test_groups_across_tables.py::test_the_membership_rows_are_read_only_by_seeds_on_the_full_route",
           "packages/structured-data-models-client/tests/test_groups_of_several_columns.py::test_a_source_building_the_table_of_combinations_gives_the_hand_counts",
           "packages/structured-data-models-client/tests/test_groups_of_several_columns.py::test_a_source_without_grouped_parts_is_never_sent_parts"
         ]
@@ -6415,7 +6417,7 @@
       }
     }
   ],
-  "public_api_snapshot_sha256": "2a96ec712183d82d06871b633665b25680389089f3653fae987077c435531816",
+  "public_api_snapshot_sha256": "e4601cc13c893b4c91f7318a6f74c5758b0f8c0dcc275cb3667b2363fd7a76a7",
   "api_inventory": {
     "python": {
       "sdm_api.Endpoint": {
@@ -9809,6 +9811,19 @@
           {
             "test": "packages/structured-data-models-client/tests/test_groups_across_tables.py::test_a_source_not_declaring_memberships_gives_the_labels_by_the_fallback",
             "behavior": "A source that does not declare group_memberships is never asked for membership rows, and gives the same labels through the core's own reads."
+          }
+        ]
+      },
+      "sdm_client.provider.Capabilities.group_member_reads": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_groups_across_tables.py::test_a_source_answering_a_group_in_full_gives_the_shop_s_labels",
+            "behavior": "A non-SQL source declaring group_member_reads beside group_memberships, grouped_relations and grouped_parts answers a group across tables itself, and gives the labels counted by hand that frames give."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_groups_across_tables.py::test_the_membership_rows_are_read_only_by_seeds_on_the_full_route",
+            "behavior": "Such a source is sent one grouped scan of the membership rows, for the table of groups, and otherwise reads them only by seeds, in neighbors and lookup, never a scan of them all."
           }
         ]
       },
@@ -14428,7 +14443,7 @@
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "public_api_snapshot_sha256",
-      "reason": "PredictiveQuery no longer takes via or window_on: a query writes the path an aggregation follows in its own text, its columns joined by ->, and names the date a window counts by with ON after the window. time_columns takes a list for a table, and its tables gain later_time_columns. Schema.from_data and Schema.from_source take unique_columns, a list of columns for a table, and tables gain unique_columns; Schema.with_unique_columns replaces Schema.with_unique_relationship. A primary key is a column name or a tuple of names (primary_keys and the tables' primary_key take str | tuple[str, ...]), and Relationship takes column pairs: Relationship(source_table, {source: target, ...}, target_table), its target_column optional. PredictiveQuery gains accuracy_report, and AccuracyReport is exported. Every StructuredDataError has a reason, which its constructor takes; ColumnMetadata gains stype_inferred and TableMetadata primary_key_inferred; provider.Grouped loses cutoff and stored, and provider.GroupedSide members, as the table of groups holds only its key. provider.Masked and Relation.mask are removed: the engine has no member filter any more. The provider API is the base's again, with additions: Masked, Relation.mask, GroupedSide.members, Grouped.cutoff and Grouped.stored are back as the base had them; Capabilities.group_memberships (last), Relation.membership (last) and Membership, MembershipPart and MembershipStep are new, for a source that builds a group across tables' membership rows. Grouped gains parts (last) and Capabilities grouped_parts (last), with the new GroupedPart, for a source that builds a table of groups of several columns."
+      "reason": "PredictiveQuery no longer takes via or window_on: a query writes the path an aggregation follows in its own text, its columns joined by ->, and names the date a window counts by with ON after the window. time_columns takes a list for a table, and its tables gain later_time_columns. Schema.from_data and Schema.from_source take unique_columns, a list of columns for a table, and tables gain unique_columns; Schema.with_unique_columns replaces Schema.with_unique_relationship. A primary key is a column name or a tuple of names (primary_keys and the tables' primary_key take str | tuple[str, ...]), and Relationship takes column pairs: Relationship(source_table, {source: target, ...}, target_table), its target_column optional. PredictiveQuery gains accuracy_report, and AccuracyReport is exported. Every StructuredDataError has a reason, which its constructor takes; ColumnMetadata gains stype_inferred and TableMetadata primary_key_inferred; provider.Grouped loses cutoff and stored, and provider.GroupedSide members, as the table of groups holds only its key. provider.Masked and Relation.mask are removed: the engine has no member filter any more. The provider API is the base's again, with additions: Masked, Relation.mask, GroupedSide.members, Grouped.cutoff and Grouped.stored are back as the base had them; Capabilities.group_memberships (last), Relation.membership (last) and Membership, MembershipPart and MembershipStep are new, for a source that builds a group across tables' membership rows. Grouped gains parts (last) and Capabilities grouped_parts (last), with the new GroupedPart, for a source that builds a table of groups of several columns. Capabilities gains group_member_reads (last), for a source that answers every read of a group across tables' membership rows, with an assertion."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
@@ -14483,7 +14498,7 @@
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_contracts/data-providers",
-      "reason": "A source may declare group_memberships and build a group across tables' membership rows itself (Relation.membership); one that does not is never asked for them. test_groups_across_tables.py checks both give the labels counted by hand. The Python tests also gain a non-SQL source that builds a table of groups of several columns itself, and one never sent parts."
+      "reason": "A source may declare group_memberships and build a group across tables' membership rows itself (Relation.membership); one that does not is never asked for them. test_groups_across_tables.py checks both give the labels counted by hand. The Python tests also gain a non-SQL source that builds a table of groups of several columns itself, and one never sent parts. A non-SQL source declaring group_member_reads beside group_memberships, grouped_relations and grouped_parts answers a group across tables in full; test_groups_across_tables.py checks its labels and that it reads the membership rows only by seeds and one grouped scan."
     }
   ],
   "capabilities": [

@@ -22,7 +22,6 @@ import copy
 import datetime as dt
 import math
 import pickle
-import re
 import unicodedata
 import warnings
 from collections.abc import Callable, Iterator, Sequence
@@ -76,30 +75,6 @@ def on(routes: Sequence[tuple[str, str]]) -> pytest.MarkDecorator:
     return pytest.mark.parametrize(
         'route', routes, ids=[f'{s}-{d}' for s, d in routes]
     )
-
-
-# --- cases a source cannot hold the same way ---------------------------------
-#
-# SQLite has no date or time type: it stores each as the text it was given.
-# A child's date '2024-01-01' and a parent's timestamp '2024-01-01 00:00:00'
-# are two different texts, and SQLite's own join of the two tables matches
-# neither, so no link reaches a parent there. The client reads what SQLite
-# holds; this case's typed join does not apply to it.
-
-LABEL = r'test_each_label_is_the_plain_join\['
-NOT_APPLICABLE = {
-    rf'{LABEL}\w+ date to timestamp-sqlite-': (
-        'SQLite stores a date and a timestamp as two different texts, '
-        'which its own join does not match'
-    ),
-}
-
-
-@pytest.fixture(autouse=True)
-def _not_applicable(request: pytest.FixtureRequest) -> None:
-    for pattern, reason in NOT_APPLICABLE.items():
-        if re.search(pattern, request.node.name):
-            pytest.skip(reason)
 
 
 # --- worlds of tables ----------------------------------------------------------
