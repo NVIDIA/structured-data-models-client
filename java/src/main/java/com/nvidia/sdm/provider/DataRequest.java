@@ -279,13 +279,12 @@ public sealed interface DataRequest {
    */
   record Relation(
       List<String> parts, List<RelationColumn> columns, Optional<String> filter, boolean found,
-      Optional<Grouped> group, Optional<Masked> mask, Optional<DerivedTimeColumn> derivedTime) {
+      Optional<Grouped> group, Optional<DerivedTimeColumn> derivedTime) {
     public Relation {
       parts = List.copyOf(parts);
       columns = List.copyOf(columns);
       Objects.requireNonNull(filter, "filter");
       Objects.requireNonNull(group, "group");
-      Objects.requireNonNull(mask, "mask");
       Objects.requireNonNull(derivedTime, "derivedTime");
       if (parts.isEmpty()) {
         throw new IllegalArgumentException("a relation has at least one name part");
@@ -294,7 +293,7 @@ public sealed interface DataRequest {
 
     /** A plain or SQL-derived relation, without optimized relation forms. */
     public Relation(List<String> parts, List<RelationColumn> columns, Optional<String> filter, boolean found) {
-      this(parts, columns, filter, found, Optional.empty(), Optional.empty(), Optional.empty());
+      this(parts, columns, filter, found, Optional.empty(), Optional.empty());
     }
 
     /** The table {@code parts} names, read whole. */
@@ -316,11 +315,6 @@ public sealed interface DataRequest {
   /** A relation whose column's values a {@link Grouped} relation holds: columns names the value's. */
   record GroupedSide(Relation table, List<String> columns) {
     public GroupedSide { columns = List.copyOf(columns); }
-  }
-
-  /** Read column as null wherever filter does not hold exactly; columns names all columns. */
-  record Masked(String column, List<String> columns, Filter filter) {
-    public Masked { columns = List.copyOf(columns); }
   }
 
   /** Append column from read after following steps; missing links yield null times. */

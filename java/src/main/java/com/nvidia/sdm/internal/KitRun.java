@@ -56,7 +56,7 @@ public final class KitRun implements Source {
 
   /**
    * What the kit declares that the public capabilities have no place for: that it reads the core's
-   * grouped and masked relations and its derived times, and answers its join path totals.
+   * grouped relations and its derived times, and answers its join path totals.
    */
   @SuppressWarnings("unchecked")
   Map<String, Object> coresCapabilities() {

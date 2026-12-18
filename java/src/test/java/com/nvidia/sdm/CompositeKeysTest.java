@@ -734,6 +734,56 @@ class CompositeKeysTest {
     }
   }
 
+  // --- a part of the key as a number -----------------------------------------------------------
+
+  /** {@code frames} or DuckDB's catalog: the fixture with every link. */
+  static Schema routed(String route, Connection connection) throws Exception {
+    return route.equals("duckdb") ? Schema.fromSource(DuckDbSource.of(connection), timed()) : frames(LINKS);
+  }
+
+  /**
+   * The sum and the mean of {@code offers.offer_id}, a numeric part of the key of two columns that
+   * is no link of its own, are answered, in memory and on DuckDB.
+   *
+   * <p>Assumptions: by hand, the offers listed in the 30 days after March 1 (on days 5, 15 and 25)
+   * are, by product: 0, offer ids 2 and 5; 1, offer ids 0, 2, 3 and 5; 2, offer ids 0 and 3; 3,
+   * offer ids 0, 1, 3 and 4; product 4 has no offers.
+   */
+  @ParameterizedTest @ValueSource(strings = {"frames", "duckdb"})
+  void aSumOrMeanOfANumericPartOfTheKeyIsAnswered(String route) throws Exception {
+    try (Connection connection = duckdb(DDL, true)) {
+      Schema schema = routed(route, connection);
+      LabelsOptions atAnchor = LabelsOptions.builder(10).anchorTime(ANCHOR).build();
+      assertEquals(Map.of(0L, 7.0, 1L, 10.0, 2L, 3.0, 3L, 8.0, 4L, 0.0), CompositePathsTest.labels(schema,
+          "PREDICT SUM(offers.offer_id, 0, 30, days) FOR EACH products.product_id", atAnchor));
+      Map<Object, Double> means = CompositePathsTest.labels(schema,
+          "PREDICT AVG(offers.offer_id, 0, 30, days) FOR EACH products.product_id", atAnchor);
+      assertEquals(Map.of(0L, 3.5, 1L, 2.5, 2L, 1.5, 3L, 2.0),
+          Map.of(0L, means.get(0L), 1L, means.get(1L), 2L, means.get(2L), 3L, means.get(3L)), means::toString);
+    }
+  }
+
+  /**
+   * A part of the key that is also a link of one column, and a key of one column, are still
+   * refused as a key's aggregation.
+   *
+   * <p>Assumptions: {@code offers.product_id} links offers to products; {@code lines.line_id} is the
+   * lines' key.
+   */
+  @ParameterizedTest @ValueSource(strings = {"frames", "duckdb"})
+  void aSumOfALinkPartOrOfAKeyOfOneColumnIsRefused(String route) throws Exception {
+    try (Connection connection = duckdb(DDL, true)) {
+      Schema schema = routed(route, connection);
+      for (String query : List.of("PREDICT SUM(offers.product_id, 0, 30, days) FOR EACH sellers.seller_id",
+          "PREDICT SUM(lines.line_id, 0, 30, days) FOR EACH sellers.seller_id")) {
+        var refused = assertThrows(StructuredDataException.class, () -> CompositePathsTest.labels(schema, query,
+            LabelsOptions.builder(10).anchorTime(ANCHOR).build()));
+        assertEquals("PQL_TYPE_AGGREGATION_ON_KEY_COLUMN", refused.details().get("reason"), query + ": "
+            + refused.getMessage());
+      }
+    }
+  }
+
   // --- the one route ---------------------------------------------------------------------------
 
   /**

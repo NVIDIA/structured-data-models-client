@@ -498,7 +498,7 @@ public final class Capabilities {
     }
 
     /** Whether the source reads a derived {@link DataRequest.Relation}. */
-    /** Whether the source reads grouped and masked relations with exact filters. Aggregate answers cannot be repaired locally. */
+    /** Whether the source reads grouped relations exactly. Aggregate answers cannot be repaired locally. */
     public Builder groupedRelations(boolean value) { groupedRelations = value; return this; }
 
     /** Whether the source computes derived clocks through every link, preserving missing values. Aggregate answers cannot be repaired locally. */

@@ -70,6 +70,23 @@ class RefusalReasonsTest {
   }
 
   /**
+   * The labels of an anchor before the first sale are refused for want of history, as {@code
+   * materialize} refuses it.
+   *
+   * <p>Assumptions: the first sale is in late 2023; the anchor is in 2020.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"frames", "duckdb"})
+  void theLabelsOfAnAnchorBeforeTheDataHaveNotEnoughHistory(String route) throws Exception {
+    try (AccuracyReportTest.Shop shop = new AccuracyReportTest.Shop()) {
+      Schema schema = shop.schema(route);
+      var refused = assertThrows(StructuredDataException.class, () -> PredictiveQuery.parse(AccuracyReportTest.SPENT)
+          .labels(schema, LabelsOptions.builder(10).anchorTime(LocalDateTime.of(2020, 1, 1, 0, 0)).build()));
+      assertEquals(Optional.of("not_enough_history"), refused.reason(), refused.getMessage());
+    }
+  }
+
+  /**
    * Text compared by order is refused as a theme the model does not serve, by {@code materialize}
    * and by {@code labels}; {@code labels} keeps the code in {@code details}' {@code reason}.
    *

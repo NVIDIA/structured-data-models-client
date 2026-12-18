@@ -100,6 +100,21 @@ class MaxGroupsTest {
   }
 
   /**
+   * A forecast for more groups than {@code maxGroups} is refused before any step runs, naming no
+   * step.
+   *
+   * <p>Assumptions: seven cities asked, {@code maxGroups(6)}, two steps.
+   */
+  @Test void aForecastPastTheLimitIsRefusedNamingNoStep() {
+    var refused = assertThrows(StructuredDataException.class, () -> asked("frames",
+        "PREDICT SUM(transactions.amount, 0, 30, days) FORECAST 2 TIMEFRAMES FOR EACH " + PerValueEntitiesTest.CITY,
+        PerValueEntitiesTest.ALL_CITIES, options -> options.maxGroups(6)));
+    assertEquals(Optional.of("too_many_combinations"), refused.reason(), refused.getMessage());
+    assertEquals(7L, ((Number) refused.details().get("groups")).longValue(), refused.getMessage());
+    assertFalse(refused.getMessage().contains("forecast step"), refused.getMessage());
+  }
+
+  /**
    * A {@code maxGroups} below one is refused, naming the field, in the core's words.
    *
    * <p>Assumptions: in memory; one city asked, within any valid limit.

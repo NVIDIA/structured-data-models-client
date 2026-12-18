@@ -14,9 +14,9 @@ import org.junit.jupiter.api.Test;
 
 /**
  * A key of several columns repeated on the entity's table behaves as a key of one column does:
- * frames keep the first row and report the rows dropped; a database drops nothing, gives one label
- * for the key, and refuses to predict for it, since which row is meant would be a guess. The same
- * budgets as the Python test of the same name.
+ * frames keep the first row and report the rows dropped; a database keeps one row of the key for
+ * the whole run, the first it returns, says what it dropped where keys were checked, and predicts
+ * for the key. The same budgets as the Python test of the same name.
  */
 class CompositeEntitiesTest {
   static final String QUERY = "PREDICT Budget.Target FOR EACH Budget.(StoreKey, Month)";
@@ -65,19 +65,37 @@ class CompositeEntitiesTest {
   }
 
   /**
-   * A database's repeated key is left in place: it gives one label, and scoring it is refused.
-   * Other budgets are scored.
+   * A database's repeated key is read as one of its rows: it gives one label, and predicting for it
+   * answers, as for any other budget.
    *
    * <p>Assumptions: (S0, 0) is held twice with the same target; keys are not checked.
    */
-  @Test void aRepeatedTupleKeyInADatabaseIsOneExampleAndNeverScored() throws Exception {
+  @Test void aRepeatedTupleKeyInADatabaseIsOneExampleAndIsScored() throws Exception {
     try (Connection connection = budgets(0.0)) {
       Schema schema = Schema.fromSource(DuckDbSource.of(connection), FromSourceOptions.builder()
           .primaryKey("Budget", "StoreKey", "Month").checkKeys(false).build());
       assertEquals(targets(), CompositePathsTest.labels(schema, QUERY, LabelsOptions.builder(1000).build()));
-      var refused = assertThrows(StructuredDataException.class, () -> materialize(schema, List.of("S0", 0L)));
-      assertEquals("held_by_several_rows", refused.details().get("reason"), refused.getMessage());
+      assertEquals(1, materialize(schema, List.of("S0", 0L)).predictRows());
       assertEquals(1, materialize(schema, List.of("S1", 1L)).predictRows());
+    }
+  }
+
+  /**
+   * With keys checked, a database keeps the first row of a repeated key for the whole run and says
+   * once what it dropped, in the words frames use; predicting for that key answers.
+   *
+   * <p>Assumptions: (S0, 0) is held twice, first with target 0, last with 99; the database returns
+   * the rows in the order they were written.
+   */
+  @Test void aRepeatedTupleKeyInADatabaseKeepsItsFirstRowAndSaysSo() throws Exception {
+    try (Connection connection = budgets(99.0)) {
+      Schema schema = Schema.fromSource(DuckDbSource.of(connection), FromSourceOptions.builder()
+          .primaryKey("Budget", "StoreKey", "Month").build());
+      List<Request> made = new ArrayList<>();
+      var said = CompositeKeysTest.warnings(() -> made.add(materialize(schema, List.of("S0", 0L))));
+      assertEquals(1, made.get(0).predictRows());
+      assertEquals(1, said.stream().filter(line -> line.contains("[FRAME_SCHEMA]") && line.contains(
+          "[Budget: 1 of 601 rows dropped (1 with a repeated primary key)]")).count(), said::toString);
     }
   }
 }

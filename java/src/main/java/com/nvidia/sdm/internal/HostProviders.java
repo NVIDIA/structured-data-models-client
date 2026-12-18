@@ -157,7 +157,7 @@ public final class HostProviders {
         return true;
       }
       if (wire instanceof Map<?, ?> map) {
-        if (map.containsKey("group") || map.containsKey("mask") || map.containsKey("derived_time")) {
+        if (map.containsKey("group") || map.containsKey("derived_time")) {
           return true;
         }
         return map.values().stream().anyMatch(Adapter::namesTheCores);
@@ -618,11 +618,6 @@ public final class HostProviders {
           Optional.ofNullable((String) relation.get("filter")),
           Boolean.TRUE.equals(relation.get("found")),
           Optional.ofNullable(relation.get("group")).map(g -> grouped((Map<String,Object>) g, keys)),
-          Optional.ofNullable(relation.get("mask")).map(m -> {
-            Map<String,Object> mask = (Map<String,Object>) m;
-            return new DataRequest.Masked((String) mask.get("column"), strings(mask.get("columns")),
-                filter((Map<String,Object>) mask.get("filter"), keys));
-          }),
           Optional.ofNullable(relation.get("derived_time")).map(d -> derivedTime((Map<String,Object>) d, keys)));
     }
 
@@ -821,7 +816,6 @@ public final class HostProviders {
         if (g.floats()) group.put("floats", true);
         wire.put("group", group);
       });
-      relation.mask().ifPresent(m -> wire.put("mask", Map.of("column", m.column(), "columns", m.columns(), "filter", writeFilter(m.filter(), sets))));
       relation.derivedTime().ifPresent(d -> {
         var time = new LinkedHashMap<String,Object>();
         time.put("column", d.column()); time.put("read", d.read()); time.put("reading", named(d.reading()));
