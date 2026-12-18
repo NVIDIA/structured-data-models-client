@@ -224,6 +224,10 @@ pub struct Asker {
     /// Clone-local so a recursive read cannot spend its parent's allowance
     /// again, and dropping it restores the parent's unchanged allowance.
     retained_memory: u64,
+    /// Whether this scope reads every row of a table whose key repeats, as
+    /// the source holds them, not one a key ([`crate::kept`]): a count of
+    /// the table's rows ([`Asker::say_dropped`]). Clone-local.
+    whole: bool,
 }
 
 impl crate::Zones for Asker {
@@ -411,6 +415,7 @@ impl Asker {
         // A table whose key repeats is read with every column, each key
         // given the row kept of it ([`crate::kept`]).
         if let Some((read, relation, asked)) = crate::kept::Read::of(&request)
+            && !self.whole
             && !self.holds(relation)
             && let Some(columns) = self.kept_columns(relation)
         {
@@ -566,12 +571,17 @@ impl Asker {
     /// The warning frames give of a table's dropped rows, for the table
     /// `relation` names: `repeats` rows of its rows, which one count of the
     /// source gives, drop as repeating a key. Unsaid where the count fails.
+    /// The count reads every row, the in-memory fallback's scans too.
     async fn say_dropped(&self, relation: &Relation, table: String, repeats: u64) {
         let counted = DataRequest::CountRows {
             table: relation.clone(),
             filters: Vec::new(),
         };
-        let rows = match self.fetch(counted) {
+        let whole = Asker {
+            whole: true,
+            ..self.clone()
+        };
+        let rows = match whole.fetch(counted) {
             Ok(ask) => match ask.await {
                 Reply::Fetch(FetchResult::Data(data)) => crate::materialize::row_count(&data).ok(),
                 _ => None,
@@ -1977,6 +1987,7 @@ impl Run {
             shared: Arc::clone(&shared),
             data,
             retained_memory: 0,
+            whole: false,
         });
         Self {
             state: State::Ready,

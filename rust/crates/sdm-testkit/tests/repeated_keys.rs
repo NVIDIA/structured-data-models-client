@@ -10,9 +10,11 @@
 
 use std::path::PathBuf;
 
-use sdm_testkit::bases;
+use sdm_contract::data::{FallbackLimits, OptionalRequest};
 use sdm_testkit::case::{self, Case};
 use sdm_testkit::host::{self, Observed};
+use sdm_testkit::memory::Memory;
+use sdm_testkit::{bases, layer};
 use serde_json::{Value, json};
 
 fn repository() -> PathBuf {
@@ -219,6 +221,37 @@ fn the_rows_a_repeated_key_drops_are_said_for_their_table() {
     assert_eq!(
         dropped(&scored(&[2])),
         ["[customers: 1 of 101 rows dropped (1 with a repeated primary key)]"]
+    );
+}
+
+/// The rows a repeated key drops are said with the table's every row
+/// counted, on a source that counts no rows itself: the core's in-memory
+/// fallback counts them by a scan.
+///
+/// Assumptions:
+/// - [`customers`], read by the minimal non-SQL provider, which declares
+///   every read it answers but the count of rows, and fallback limits.
+/// - Customers hold 101 rows, one of them a second row of customer 7.
+#[test]
+fn the_rows_a_repeated_key_drops_are_said_of_every_row_on_a_source_that_counts_none() {
+    let connection = sdm_testkit::duck::open().unwrap();
+    connection.execute_batch(&customers().join(";")).unwrap();
+    let mut memory = Memory::from_duckdb(&connection).unwrap();
+    let mut declared = Memory::capabilities();
+    declared.optional.remove(&OptionalRequest::CountRows);
+    declared.fallback = Some(FallbackLimits {
+        max_rows: 1_000_000,
+        max_bytes: 1 << 30,
+    });
+    memory.declared = Some(declared);
+    let keys = json!({"customers": {"value": ["cid"]}});
+    let given = asked(customers(), keys, json!([]), SCORE, &[2]);
+    let observed = host::run_memory_over(&given, &memory, &layer::root()).unwrap();
+    assert_eq!(
+        dropped(&observed),
+        ["[customers: 1 of 101 rows dropped (1 with a repeated primary key)]"],
+        "{:?}",
+        observed.answer
     );
 }
 
