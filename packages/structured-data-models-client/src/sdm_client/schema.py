@@ -15,12 +15,15 @@ Everything is inferred. You override only where inference is wrong:
 >>> schema['users'].primary_key = 'user_id'
 >>> schema['users']['churn'].stype = 'categorical'
 
-**Inference reads values, so a code stored as a number reads as a number.** A
-postcode, a store number or a status code is ``numerical`` here, and the model
-will treat its distances as meaningful. No amount of inference settles that.
-Only you know the column is a label. Correct it:
+**:meth:`Schema.from_data` reads values, so a code stored as a number reads
+as a number.** A postcode, a store number or a status code is ``numerical``
+there, and the model will treat its distances as meaningful. No amount of
+inference settles that. Only you know the column is a label. Correct it:
 
 >>> schema['users']['zip_code'].stype = 'categorical'
+
+:meth:`Schema.from_source` guesses by other rules, so it can read the same
+column differently. Declare types where the guess matters.
 
 Relationship inference is deliberately conservative in the same spirit: it
 links a column only to a primary key of exactly the same name, so
@@ -1232,6 +1235,12 @@ class Schema:
     ) -> Schema:
         r"""Infer a schema from frames.
 
+        Each column's semantic type is guessed from its stored type, and a
+        table's key from a column's name ending (``id`` or ``key``).
+        :meth:`from_source` takes a catalog's keys and links first and
+        guesses by other rules, so the two can guess differently for the same
+        data: declare keys, links and types where the guess matters.
+
         Args:
             tables: Frames by table name. The name matters: a predictive query
                 names columns through it.
@@ -1322,12 +1331,16 @@ class Schema:
 
         Nothing is read into memory. Column types come from the source's
         catalog and semantic types from a preview of at most 1,000 rows. Keys
-        and relationships come from the constraints the catalog declares, and
-        where it declares none, from names, by the same rule as
-        :meth:`from_data`; a link of several columns comes only from the
-        catalog. When a query is materialized, Rust plans sampling of
-        the tables with SQL, a hop at a time, and only the rows it samples
-        leave the source.
+        and relationships come first from the constraints the catalog
+        declares. Where it declares none, they are guessed from column names:
+        a key by a scored match of its name, checked against the table's
+        rows, and a link from a column named as another table's key. A link
+        of several columns comes only from the catalog. :meth:`from_data`
+        guesses by other rules, from each column's stored type and name
+        ending, so the two can guess differently for the same data: declare
+        keys, links and types where the guess matters. When a query is
+        materialized, Rust plans sampling of the tables with SQL, a hop at a
+        time, and only the rows it samples leave the source.
 
         Each key is then checked against every row, by the rules
         :meth:`from_data` applies to a frame. Databricks and Snowflake do not
