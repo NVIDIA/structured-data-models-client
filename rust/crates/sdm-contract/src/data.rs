@@ -330,10 +330,8 @@ pub enum TimeReading {
 }
 
 /// A relation grouping rows by value ([`Relation::group`]): one row per
-/// distinct non-null value the sides' columns hold. Its `columns`, in
-/// order: the value, its key; how many rows of the member side hold it, up
-/// to `cutoff` where given, by the member side's time column; and, where
-/// named, the earliest such time.
+/// distinct non-null value the sides' columns hold, and nothing else. Its
+/// `columns` name the value, its key.
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
@@ -341,15 +339,6 @@ pub enum TimeReading {
 pub struct Grouped {
     pub columns: Vec<String>,
     pub sides: Vec<GroupedSide>,
-    /// The latest time, in nanoseconds of a zone-less timestamp, a member
-    /// counted holds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cutoff: Option<i64>,
-    /// One value of the member side's time column as the source stores
-    /// it, for a source comparing times as their stored text
-    /// ([`ProviderCapabilities::compares_stored_times`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stored: Option<StoredTime>,
     /// The values are text, ordered by their bytes.
     #[serde(default, skip_serializing_if = "is_false")]
     pub binary_order: bool,
@@ -359,8 +348,7 @@ pub struct Grouped {
 }
 
 /// One relation whose column's values a [`Grouped`] relation holds: its
-/// `columns`, the value's, then, on the member side where its rows are
-/// counted by time, their time column.
+/// `columns`, the value's.
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
@@ -368,46 +356,6 @@ pub struct Grouped {
 pub struct GroupedSide {
     pub table: Relation,
     pub columns: Vec<String>,
-    /// Its rows are the members a grouped relation counts.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub members: bool,
-}
-
-/// A stored time, as a scalar of the source's own type ([`Grouped::stored`]).
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(transparent)]
-pub struct StoredTime(pub Scalar);
-
-impl StoredTime {
-    fn text(&self) -> String {
-        serde_json::to_string(&self.0).unwrap_or_default()
-    }
-}
-
-impl PartialEq for StoredTime {
-    fn eq(&self, other: &Self) -> bool {
-        self.text() == other.text()
-    }
-}
-
-impl Eq for StoredTime {}
-
-impl PartialOrd for StoredTime {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for StoredTime {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.text().cmp(&other.text())
-    }
-}
-
-impl std::hash::Hash for StoredTime {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.text().hash(state);
-    }
 }
 
 /// A column read only where `filter` holds ([`Relation::mask`]); `columns`
@@ -1774,7 +1722,7 @@ pub struct ProviderCapabilities {
     pub derived_relations: bool,
     /// The provider reads the core's grouped and masked relations
     /// ([`Relation::group`], [`Relation::mask`]), applying every member
-    /// filter and cutoff exactly. Left out, `false`: the core builds such
+    /// filter exactly. Left out, `false`: the core builds such
     /// tables from its own bounded reads.
     #[serde(default, skip_serializing_if = "is_false")]
     pub grouped_relations: bool,

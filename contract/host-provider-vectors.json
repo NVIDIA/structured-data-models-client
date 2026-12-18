@@ -1246,9 +1246,7 @@
             ],
             "group": {
               "columns": [
-                "value",
-                "count",
-                "first"
+                "value"
               ],
               "sides": [
                 {
@@ -1290,17 +1288,10 @@
                     }
                   },
                   "columns": [
-                    "category",
-                    "day"
-                  ],
-                  "members": true
+                    "category"
+                  ]
                 }
               ],
-              "cutoff": 1700000000000000000,
-              "stored": {
-                "t": "utf8",
-                "v": "2023-11-14"
-              },
               "binary_order": true,
               "floats": true
             },
@@ -1323,8 +1314,6 @@
           },
           "columns": [
             "value",
-            "count",
-            "first",
             "clock"
           ],
           "filters": [],

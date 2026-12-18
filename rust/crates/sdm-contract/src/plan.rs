@@ -275,7 +275,7 @@ pub struct QueryTable {
     /// The columns linked to the table, each of whose distinct values is a
     /// row of it: the entity's column alone, or both ends of a link to a
     /// column that is not unique, the referenced end last. The last
-    /// column's rows are the members its size feature counts.
+    /// column's rows are the table's members.
     pub columns: Vec<ColumnRef>,
     /// The entity's column, where the query predicts for each value.
     pub entity: Option<ColumnRef>,

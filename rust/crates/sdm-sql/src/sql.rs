@@ -225,17 +225,6 @@ pub(crate) trait SqlDialect: Sync {
         column.to_owned()
     }
 
-    /// The latest time a grouped relation's size counts, `nanos`, as a
-    /// literal its time column compares with; `stored`, one value of that
-    /// column as the source stores it, for a source comparing stored text.
-    fn cutoff_literal(&self, nanos: i64, _stored: Option<&str>) -> Option<String> {
-        self.time_literal(&Scalar::Timestamp {
-            unit: sdm_contract::Unit::Ns,
-            zone: None,
-            value: nanos,
-        })
-    }
-
     /// Provider-specific projection constraints, before rendering any SQL.
     fn validate_projection(&self, _relation: &Relation) -> Result<(), CoreError> {
         Ok(())
@@ -865,27 +854,21 @@ fn masked(
 }
 
 /// The rows of a grouped relation as one `GROUP BY` subquery: each side's
-/// non-null values, `UNION ALL`, grouped by value; the size counting the
-/// member side's rows, up to the cutoff where given, and the earliest of
-/// their times where asked.
+/// non-null values, `UNION ALL`, grouped by value, the value alone.
 pub(crate) fn grouped(
     d: &dyn SqlDialect,
     request: &DataRequest,
     group: &Grouped,
 ) -> Result<String, CoreError> {
-    let [key, rows, rest @ ..] = group.columns.as_slice() else {
+    let [key] = group.columns.as_slice() else {
         return Err(unwritten(
             request,
-            "a grouped relation names no key and size",
+            "a grouped relation names other than its key",
         ));
     };
-    let first = rest.first();
-    let timed = group.sides.iter().any(|side| side.columns.len() > 1);
     // Aliases local to this statement, never a column the core reads or a
     // name a caller is shown.
     let k = d.identifier("__kumo_k");
-    let m = d.identifier("__kumo_m");
-    let t = d.identifier("__kumo_t");
     let mut sides = Vec::with_capacity(group.sides.len());
     for (at, side) in group.sides.iter().enumerate() {
         let Some(value) = side.columns.first() else {
@@ -905,47 +888,13 @@ pub(crate) fn grouped(
         } else {
             column.clone()
         };
-        let mut read = vec![
-            format!("{read} AS {k}"),
-            format!("{} AS {m}", u8::from(side.members)),
-        ];
-        if timed {
-            read.push(match side.columns.get(1) {
-                Some(time) => format!("{} AS {t}", d.identifier(time)),
-                None => format!("NULL AS {t}"),
-            });
-        }
         sides.push(format!(
-            "SELECT {} FROM {table} WHERE {column} IS NOT NULL",
-            read.join(", ")
+            "SELECT {read} AS {k} FROM {table} WHERE {column} IS NOT NULL"
         ));
     }
-    let counted = match group.cutoff {
-        Some(cutoff) if timed => {
-            let stored = group.stored.as_ref().and_then(|s| match &s.0 {
-                Scalar::Utf8(text) => Some(text.as_str()),
-                _ => None,
-            });
-            let at = d
-                .cutoff_literal(cutoff, stored)
-                .ok_or_else(|| unwritten(request, "a grouped relation's cutoff is unwritten"))?;
-            format!("{m} = 1 AND {} <= {at}", d.as_time(&t))
-        }
-        _ => format!("{m} = 1"),
-    };
-    let mut selects = vec![
-        format!("{k} AS {}", d.identifier(key)),
-        format!(
-            "CAST(SUM(CASE WHEN {counted} THEN 1 ELSE 0 END) AS BIGINT) AS {}",
-            d.identifier(rows)
-        ),
-    ];
-    if let (Some(first), true) = (first, timed) {
-        selects.push(format!("MIN({t}) AS {}", d.identifier(first)));
-    }
     Ok(format!(
-        "(SELECT {}\nFROM ({}) {}\nGROUP BY {k})",
-        selects.join(", "),
+        "(SELECT {k} AS {}\nFROM ({}) {}\nGROUP BY {k})",
+        d.identifier(key),
         sides.join("\nUNION ALL\n"),
         d.identifier("__kumo_u")
     ))

@@ -334,7 +334,9 @@ pub(crate) async fn extract(
     times.name_routes(&graph);
     super::derived::register(asker, &graph, &times, &derived_times)?;
     super::derived::warn_unread(asker, &graph, frames.is_none()).await?;
-    if !value_tables.is_empty() {
+    let values = if value_tables.is_empty() {
+        None
+    } else {
         let built = values::build(
             asker,
             frames.as_ref(),
@@ -351,11 +353,13 @@ pub(crate) async fn extract(
         for table in &built.built {
             table.warn(asker, &graph);
         }
-    }
+        Some(built)
+    };
     let key_type = column_type(&graph, frames.as_ref(), &entity.name, key)?;
     let output_type = target_type(&asked, &plan, &graph, frames.as_ref())?;
+    let mut nulls = NullOrder::Last;
     if frames.is_none() {
-        sampling_capabilities(asker)?;
+        nulls = sampling_capabilities(asker)?;
         if asker.capabilities()?.sample_rows {
             table_rows(
                 &mut memo,
@@ -533,14 +537,20 @@ pub(crate) async fn extract(
             None => entity_key.clone(),
         }
     };
-    let entity_time = entity
-        .time_column
-        .as_ref()
-        .map(|time| {
+    // A value of a column's values exists once its first member row does.
+    let values_entity = values.as_ref().and_then(|v| v.of(&entity.name));
+    let entity_time = match (&entity.time_column, values_entity) {
+        (Some(time), _) => {
             let values = times_ns(named(&sampled, time)?, time)?;
-            Ok::<_, CoreError>(kept.iter().map(|i| values[*i]).collect::<Vec<_>>())
-        })
-        .transpose()?;
+            Some(kept.iter().map(|i| values[*i]).collect::<Vec<_>>())
+        }
+        (None, Some(built)) => {
+            values::Firsts::new(built, &graph, anchor, nulls)
+                .of(asker, &times, &entity_key)
+                .await?
+        }
+        (None, None) => None,
+    };
     let entity_end = entity
         .end_time_column
         .as_ref()

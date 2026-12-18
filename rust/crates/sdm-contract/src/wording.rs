@@ -1330,12 +1330,6 @@ pub fn template(sentence: Sentence) -> Template {
         S::ValuesMixedCondition => said(
             r#"The entity filter tests {columns!a} with the value of {column} in one OR or NOT, so it is read at the value's level: a value is kept where some member row holds each condition on {columns!a} by the anchor time, and every member of a kept value counts. Join the conditions with AND to count only the members that hold them."#,
         ),
-        S::ValuesListElements => {
-            said(r#"{column} holds lists, so each row counts toward each of its elements."#)
-        }
-        S::ValuesLinkToAValue => said(
-            r#"The link from {source} to {target} refers to a column that is not the key of {target_table!r}, so it goes through a table of the values the two hold: each {source_table!r} row reaches every {target_table!r} row holding its value, and one whose value no {target_table!r} row holds reaches none."#,
-        ),
         S::ValuesHopTaken => said(
             r#"The hop from each value of {column} to its rows is one of the {hops} hops the model is shown, so the neighborhood of {table!r} is one hop shallower than for a prediction per row."#,
         ),

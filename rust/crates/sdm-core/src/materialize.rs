@@ -5215,6 +5215,11 @@ pub(crate) async fn one(
     let mut answering: usize;
     let mut selected_context: Option<RecordBatch> = None;
     let mut skipped_coverage_windows = 0;
+    // When each value of a table of values first has a member row, read
+    // for the values drawn: a value is an example at an anchor only where
+    // one of its member rows exists by then.
+    let mut firsts =
+        values_entity.map(|built| values::Firsts::new(built, &graph, context_anchor, nulls));
     let (kept, entity_key, indices, examples, labelled, labelled_rows, mut report) = loop {
         let mut context_timed_out = false;
         // Seeds are optional. An unseeded provider warns only of a seed the
@@ -5384,8 +5389,8 @@ pub(crate) async fn one(
             })
             .collect();
         let entity_key = take(named(&sampled, &key)?, &kept)?;
-        let entity_time = match &entity.time_column {
-            Some(time) => {
+        let entity_time = match (&entity.time_column, firsts.as_mut()) {
+            (Some(time), _) => {
                 let column = named(&sampled, time)?;
                 // A time of day holds no instant: the reference's engine reads
                 // each as none (`to_datetime`, see `times_of_day_unread`), so no
@@ -5403,7 +5408,9 @@ pub(crate) async fn one(
                 };
                 Some(kept.iter().map(|&r| all[r]).collect::<Vec<_>>())
             }
-            None => None,
+            // A value's time is when its first member row exists.
+            (None, Some(firsts)) => firsts.of(asker, &read_times, &entity_key).await?,
+            (None, None) => None,
         };
         // The entities, cast to the sampled key's type under the core's rule
         // table, where the reference casts them, after its sample
@@ -5644,7 +5651,7 @@ pub(crate) async fn one(
             ),
         }
         .with_field("reason", Detail::text("no_label"));
-        return Err(values::members_named(refused, &graph, &entity.name));
+        return Err(refused);
     }
     if gathered == 0 {
         let ends: Vec<Offset> = windows.iter().map(|w| w.end).collect();
@@ -5657,18 +5664,21 @@ pub(crate) async fn one(
             }
         }
         aggregated.sort_by(|a, b| a.name.cmp(&b.name));
-        let refused = empty_sample(
+        // A value exists once a member row does: its members' table is
+        // dated in its place.
+        let dated = values_entity
+            .and_then(|built| built.members(&graph))
+            .unwrap_or(entity);
+        return Err(empty_sample(
             &mut memo,
             &read_times,
-            entity,
+            dated,
             &aggregated,
             &ends,
             (!anchor_entity).then_some(context_anchor),
             validation.entity_filter.as_deref(),
         )
-        .await;
-        // A table of values' rows are its members' values.
-        return Err(values::members_named(refused, &graph, &entity.name));
+        .await);
     }
     // A first draw as large as asked for (the table holds more), which
     // still gave too few: drawn again or not.
@@ -6206,11 +6216,6 @@ pub(crate) async fn one(
         let mut walked = walked;
         if !composite_parts.is_empty() {
             composite::wire_parts(&mut walked.tables, &folds)?;
-        }
-        if let (Some(values), Some(&earliest)) = (&values, anchors.iter().min()) {
-            values
-                .sized(asker, &graph, &read_times, &mut walked.tables, earliest)
-                .await?;
         }
         keep_stored_times(&mut memo, &read_times);
         sent.extend(walked.tables.iter().map(|t| t.name.clone()));

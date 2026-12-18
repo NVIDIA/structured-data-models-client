@@ -7,8 +7,8 @@
 //! column's values (`per-value-entities.md`), a foreign key's included.
 //!
 //! The entity's table of values, where it is one, joins the graph a query
-//! is resolved against and searched over: a table keyed by the value,
-//! linked to the column holding its values.
+//! is resolved against and searched over: a table holding only the value,
+//! its key, linked to the column holding its values.
 
 use sdm_contract::graph::{GraphColumn, GraphLink, GraphTable, SchemaGraph};
 use sdm_contract::names;
@@ -16,17 +16,9 @@ use sdm_contract::ops::{ColumnRef, Dtype, Stype};
 use sdm_contract::plan::{EntityPlan, QueryTable};
 use sdm_contract::pql::HopKey;
 
-/// The type of a table of values' key over a column of `dtype`: its own,
-/// or its elements' for a list, each of whose elements is a value; `None`
-/// for a type no value of which keys a table.
-fn element_dtype(dtype: Dtype) -> Option<Dtype> {
-    match dtype {
-        Dtype::Floatlist => Some(Dtype::Float),
-        Dtype::Intlist => Some(Dtype::Int),
-        Dtype::Stringlist => Some(Dtype::String),
-        Dtype::Binary | Dtype::Unsupported | Dtype::Timedelta => None,
-        other => Some(other),
-    }
+/// Whether a value of a column of `dtype` keys a table of values.
+fn keys_values(dtype: Dtype) -> bool {
+    !matches!(dtype, Dtype::Binary | Dtype::Unsupported | Dtype::Timedelta)
 }
 
 /// How the entity `key` resolves against `graph`: its table's key, in any
@@ -42,14 +34,7 @@ fn resolve(graph: &SchemaGraph, key: &HopKey) -> Resolved {
         return Resolved::Key;
     }
     match key.columns.as_slice() {
-        [column]
-            if table
-                .column(column)
-                .and_then(|c| element_dtype(c.dtype))
-                .is_some() =>
-        {
-            Resolved::Values
-        }
+        [column] if table.column(column).is_some_and(|c| keys_values(c.dtype)) => Resolved::Values,
         _ => Resolved::Unresolved,
     }
 }
@@ -112,43 +97,22 @@ pub(crate) fn entity(graph: &SchemaGraph, key: &HopKey) -> Entity {
     };
     let mut values = Vec::new();
     for table in &tables {
-        let holding = table.columns.last().and_then(|c| {
-            let definition = graph.table(&c.table)?;
-            let column = definition.column(&c.column)?;
-            Some((definition, column))
-        });
-        let Some((definition, column)) = holding else {
+        let Some(column) = table
+            .columns
+            .last()
+            .and_then(|c| graph.table(&c.table)?.column(&c.column))
+        else {
             continue;
         };
-        let timed = table.columns.len() == 1
-            && definition
-                .time_column
-                .as_deref()
-                .is_some_and(|t| !t.is_empty());
-        let mut columns = vec![
-            GraphColumn {
-                name: table.key.clone(),
-                stype: Stype::Id,
-                dtype: element_dtype(column.dtype).unwrap_or(column.dtype),
-            },
-            GraphColumn {
-                name: names::VALUE_ROWS.to_owned(),
-                stype: Stype::Numerical,
-                dtype: Dtype::Int,
-            },
-        ];
-        if timed {
-            columns.push(GraphColumn {
-                name: names::VALUE_FIRST.to_owned(),
-                stype: Stype::Timestamp,
-                dtype: Dtype::Date,
-            });
-        }
         joined.tables.push(GraphTable {
             name: table.name.clone(),
-            columns,
+            columns: vec![GraphColumn {
+                name: table.key.clone(),
+                stype: Stype::Id,
+                dtype: column.dtype,
+            }],
             key: vec![table.key.clone()],
-            time_column: timed.then(|| names::VALUE_FIRST.to_owned()),
+            time_column: None,
             later_time_columns: Vec::new(),
             unique_columns: Vec::new(),
             end_time_column: None,
@@ -259,6 +223,11 @@ mod tests {
         assert_eq!(resolved("customers", "nowhere"), EntityPlan::Unresolved);
     }
 
+    /// A table of values holds only the value, its key, and has no time
+    /// column, though the customers holding the values are dated.
+    ///
+    /// Assumptions:
+    /// - `customers.joined` is the customers' time column.
     #[test]
     fn a_table_of_values_is_keyed_by_the_column_and_linked_to_it() {
         let graph = shop();
@@ -271,7 +240,15 @@ mod tests {
         assert_eq!(table.entity.as_ref(), Some(&city));
         let joined = resolved.graph.table(&table.name).unwrap();
         assert_eq!(joined.single_key(), Some("city"));
-        assert_eq!(joined.time_column.as_deref(), Some(names::VALUE_FIRST));
+        assert_eq!(
+            joined.columns,
+            [GraphColumn {
+                name: "city".to_owned(),
+                dtype: Dtype::String,
+                stype: Stype::Id,
+            }]
+        );
+        assert_eq!(joined.time_column, None);
         assert_eq!(resolved.values, std::slice::from_ref(&table.name));
         assert!(resolved.graph.links.contains(&GraphLink::one(
             "customers",
