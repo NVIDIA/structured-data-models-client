@@ -7,7 +7,8 @@
 //! (`sdm_testkit::memory`) and frames: its row is left out and said with
 //! a count, and an entity asked for whose own date it is refused as frames
 //! refuse it; a table left with no dated
-//! row is refused saying so; and a date read through links is said once,
+//! row is refused saying so, the entity's as frames refuse it; and a date
+//! read through links is said once,
 //! by the rows dated through it, apart from the rows whose date is missing.
 
 use std::collections::BTreeMap;
@@ -151,13 +152,13 @@ fn text_fields(error: &CoreError) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// The refusal `materialize` of [`SPENT`] for user 3 at [`ANCHOR`] gives
-/// over the shop's users and orders held as frames: users joined on
-/// 2022-06-01, user 3 on 9999-01-01; order `i` of user `i % 8` on
-/// 2023-01-01 plus `7 * i` days, priced `10 + 1.5 * i`.
-fn far_joined_on_frames() -> CoreError {
+/// The shop's users and orders as frames: users 0 to 7, user `i` joined
+/// at `joined(i)`, microseconds since the epoch, or on no day; order `i` of
+/// user `i % 8` on 2023-01-01 plus `7 * i` days, priced `10 + 1.5 * i`.
+fn shop_frames(joined: impl Fn(i64) -> Option<i64>) -> [frames::Frame<'static>; 2] {
     let ints = |values: Vec<i64>| Arc::new(Int64Array::from(values)) as ArrayRef;
-    let micros = |values: Vec<i64>| Arc::new(TimestampMicrosecondArray::from(values)) as ArrayRef;
+    let micros =
+        |values: Vec<Option<i64>>| Arc::new(TimestampMicrosecondArray::from(values)) as ArrayRef;
     let batch = |fields: Vec<Field>, columns: Vec<ArrayRef>| {
         RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
     };
@@ -166,14 +167,7 @@ fn far_joined_on_frames() -> CoreError {
         |name: &str| Field::new(name, DataType::Timestamp(TimeUnit::Microsecond, None), true);
     let users = batch(
         vec![id("user_id"), time("joined")],
-        vec![
-            ints((0..8).collect()),
-            micros(
-                (0..8)
-                    .map(|i| if i == 3 { YEAR_9999 } else { JUNE_2022 })
-                    .collect(),
-            ),
-        ],
+        vec![ints((0..8).collect()), micros((0..8).map(joined).collect())],
     );
     let orders = batch(
         vec![
@@ -190,29 +184,48 @@ fn far_joined_on_frames() -> CoreError {
                     .map(|i| 10.0 + 1.5 * f64::from(i))
                     .collect::<Vec<_>>(),
             )),
-            micros((0..80).map(|i| JANUARY_2023 + 7 * i * DAY).collect()),
+            micros((0..80).map(|i| Some(JANUARY_2023 + 7 * i * DAY)).collect()),
         ],
     );
-    let indices = batch(vec![id("user_id")], vec![ints(vec![3])]);
+    [
+        frames::Frame {
+            name: "users",
+            rows: users,
+            key: "user_id",
+            time: Some("joined"),
+        },
+        frames::Frame {
+            name: "orders",
+            rows: orders,
+            key: "order_id",
+            time: Some("ts"),
+        },
+    ]
+}
+
+/// The shop's one link: each order to its user.
+fn shop_links() -> Value {
+    json!([[
+        {"table": "orders", "column": "user_id"},
+        {"table": "users", "column": "user_id"}
+    ]])
+}
+
+/// The refusal `materialize` of [`SPENT`] for user 3 at [`ANCHOR`] gives
+/// over [`shop_frames`], users joined on 2022-06-01, user 3 on 9999-01-01.
+fn far_joined_on_frames() -> CoreError {
+    let indices = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new(
+            "user_id",
+            DataType::Int64,
+            true,
+        )])),
+        vec![Arc::new(Int64Array::from(vec![3])) as ArrayRef],
+    )
+    .unwrap();
     let (_, outcome) = frames::materialize(
-        &[
-            frames::Frame {
-                name: "users",
-                rows: users,
-                key: "user_id",
-                time: Some("joined"),
-            },
-            frames::Frame {
-                name: "orders",
-                rows: orders,
-                key: "order_id",
-                time: Some("ts"),
-            },
-        ],
-        json!([[
-            {"table": "orders", "column": "user_id"},
-            {"table": "users", "column": "user_id"}
-        ]]),
+        &shop_frames(|i| Some(if i == 3 { YEAR_9999 } else { JUNE_2022 })),
+        shop_links(),
         SPENT,
         &indices,
         json!({"t": "ts", "v": ANCHOR, "unit": "ns", "zone": null}),
@@ -324,6 +337,57 @@ fn labels_of_a_table_whose_every_date_is_far_are_refused_as_holding_no_dated_row
             [far("orders", "orders.ts", 80)],
             "anchor {anchor}"
         );
+    }
+}
+
+/// The shop's users asked [`SPENT`] for users 0 and 1, every user joined
+/// at `joined`, as SQL writes it.
+fn users_joined_at(joined: &str) -> Case {
+    shop_with(
+        &[
+            "ALTER TABLE users ADD COLUMN joined TIMESTAMP",
+            &format!("UPDATE users SET joined = {joined}"),
+        ],
+        json!({"users": {"value": "joined"}, "orders": {"value": "ts"}}),
+        SPENT,
+        &[0, 1],
+    )
+}
+
+/// Users none of whom joined on a usable day, each on no day or on one too
+/// far to hold, are refused on every source as frames refuse them: no
+/// valid row in the users' table, the far days said left out first.
+///
+/// Assumptions:
+/// - `joined` is the users' time, `ts` the orders'; the orders' days are
+///   usable, so the data's bounds are.
+/// - Hand count: 8 of the 8 users have no usable time.
+/// - This host reads a refusal's text fields only; the counts are checked
+///   on frames.
+#[test]
+fn users_with_no_usable_day_are_refused_as_frames_refuse_them() {
+    let count = |n: u64| Detail::Scalar(Scalar::UInt64(n));
+    for (joined, day, far_rows) in [
+        ("NULL", None, vec![]),
+        (
+            "TIMESTAMP '9999-01-01'",
+            Some(YEAR_9999),
+            vec![far("users", "users.joined", 8)],
+        ),
+    ] {
+        let on_frames = frames::prepared(&shop_frames(|_| day), shop_links())
+            .expect_err("frames refuse the users");
+        assert_eq!(on_frames.sentence, Sentence::FrameNoValidRows, "{joined}");
+        assert_eq!(on_frames.fields["input_rows"], count(8), "{joined}");
+        assert_eq!(on_frames.fields["null_time_rows"], count(8), "{joined}");
+        for (source, observed) in on_sources(&users_joined_at(joined)) {
+            let host::Answer::Error { code, fields, .. } = &observed.answer else {
+                panic!("{source}, {joined}: {:?}", observed.answer)
+            };
+            assert_eq!(code, "INVALID_REQUEST", "{source}, {joined}");
+            assert_eq!(fields, &text_fields(&on_frames), "{source}, {joined}");
+            assert_eq!(unread(&observed.warnings), far_rows, "{source}, {joined}");
+        }
     }
 }
 

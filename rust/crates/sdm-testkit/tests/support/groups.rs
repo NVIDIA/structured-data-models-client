@@ -17,6 +17,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use sdm_contract::names;
 use sdm_testkit::case::{self, Case};
+use sdm_testkit::memory::Memory;
 use sdm_testkit::{bases, host, layer};
 use serde_json::{Value, json};
 
@@ -259,7 +260,7 @@ impl Asked {
     }
 
     /// The payload a materialize of this query sends on each of `sources`
-    /// (`frames`, `duckdb`, `sqlite`, `memory`), customers dated where
+    /// (`frames`, `duckdb`, `sqlite`, `memory`, `fallback`), customers dated where
     /// `dated`.
     pub fn payloads(&self, dated: bool, sources: &[&'static str]) -> Vec<(&'static str, Value)> {
         self.steps(dated, sources)
@@ -293,6 +294,11 @@ impl Asked {
                     "duckdb" => host::run(&given, &bases),
                     "sqlite" => host::run_sqlite(&given, &bases, &repository()),
                     "memory" => host::run_memory(&given, &bases, &layer::root()),
+                    "fallback" => host::run_memory_over(
+                        &given,
+                        &fallback_source(&given, &bases),
+                        &layer::root(),
+                    ),
                     other => panic!("no source {other}"),
                 }
                 .unwrap();
@@ -305,6 +311,26 @@ impl Asked {
             })
             .collect()
     }
+}
+
+/// `given`'s base and setup in the minimal non-SQL provider, which then
+/// answers scans alone: every other read is the core's in-memory
+/// fallback's, of its scans.
+pub fn fallback_source(given: &Case, bases: &bases::Bases) -> Memory {
+    let connection = sdm_testkit::duck::open().unwrap();
+    let base = bases.get(&given.input.base).expect("the case's base");
+    for statement in base.iter().chain(given.input.setup.iter().flatten()) {
+        connection.execute_batch(statement).unwrap();
+    }
+    let mut memory = Memory::from_duckdb(&connection).unwrap();
+    let mut declared = Memory::capabilities();
+    declared.optional = Default::default();
+    declared.fallback = Some(sdm_contract::data::FallbackLimits {
+        max_rows: 1_000_000,
+        max_bytes: 1 << 30,
+    });
+    memory.declared = Some(declared);
+    memory
 }
 
 /// The shop's rows as frames.

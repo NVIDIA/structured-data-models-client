@@ -1788,12 +1788,20 @@ fn visit_joined(
             *s = Arc::new(sdm_engine::fold::key_values(s)?);
             continue;
         }
+        // Times of two kinds (a date key to the timestamps a table of dates
+        // is read as, or two units), compared as the instants they are, a
+        // date at its midnight, as the one key codec writes them.
+        if time(t.data_type()) && time(s.data_type()) {
+            *t = Arc::new(sdm_engine::fold::key_values(t)?);
+            *s = Arc::new(sdm_engine::fold::key_values(s)?);
+            continue;
+        }
         {
             return Err(not_kept(
                 Sentence::FallbackSeedTypes,
                 request,
                 "seeds",
-                "the in-memory fallback joins a key only to seeds of its own type, or numbers to numbers",
+                "the in-memory fallback joins a key only to seeds of its own type, numbers to numbers or times to times",
             ));
         }
     }
@@ -1819,6 +1827,14 @@ fn visit_joined(
         }
     }
     Ok(())
+}
+
+/// Whether `data_type` holds times: dates or timestamps.
+fn time(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)
+    )
 }
 
 /// Whether `data_type` holds numbers: integers, floats or decimals.

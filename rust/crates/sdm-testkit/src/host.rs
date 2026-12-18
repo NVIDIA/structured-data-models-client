@@ -738,6 +738,17 @@ pub fn labels_on(
     }
 }
 
+/// [`labels_on`] over `memory`, the minimal non-SQL provider holding the
+/// case's data as a test built it, with what it declares.
+pub fn labels_on_memory(
+    case: &Case,
+    memory: &Memory,
+    root: &CompositionRoot,
+    call: &Value,
+) -> Result<std::result::Result<RecordBatch, Answer>> {
+    labels_over(case, Source::Memory(memory, root), call)
+}
+
 /// [`labels_on`] over `source`.
 fn labels_over(
     case: &Case,

@@ -275,6 +275,36 @@ fn the_primary_key_named_as_a_foreign_key_is_said_as_the_old_client_says_it() {
     );
 }
 
+/// The rows of a group's column that hold null are counted as the other
+/// sentences count rows, `row(s)`, so the count reads for one row and for
+/// several.
+///
+/// Assumptions:
+/// - The hosts fill `{rows:,}` with the count alone; no template spells a
+///   plural.
+#[test]
+fn the_rows_holding_null_in_a_group_s_column_are_counted_as_rows_are() {
+    assert_eq!(
+        wording::template(Sentence::ValuesNullsLeftOut).text,
+        "{rows:,} row(s) of {table!r} hold null in {column}, so they belong to no value of it \
+         and reach no entity."
+    );
+}
+
+/// The in-memory fallback's refusal of seeds of another type names each
+/// pair it does join: a key's own type, numbers, and times.
+///
+/// Assumptions:
+/// - A date key meets a timestamp seed at its midnight (`group_dates`).
+#[test]
+fn the_fallback_s_refusal_of_seeds_names_the_times_it_joins() {
+    assert_eq!(
+        wording::template(Sentence::FallbackSeedTypes).text,
+        "the in-memory fallback of this data source joins a key only to seeds of its own type, \
+         numbers to numbers or times to times"
+    );
+}
+
 #[test]
 fn every_advice_is_used_and_named_once() {
     let mut used = BTreeSet::new();

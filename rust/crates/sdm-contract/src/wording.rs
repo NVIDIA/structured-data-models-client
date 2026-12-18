@@ -819,7 +819,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"the in-memory fallback of this data source cannot count the rows of a table with no column"#,
         ),
         S::FallbackSeedTypes => said(
-            r#"the in-memory fallback of this data source joins a key only to seeds of its own type, or numbers to numbers"#,
+            r#"the in-memory fallback of this data source joins a key only to seeds of its own type, numbers to numbers or times to times"#,
         ),
         S::FallbackExpression => said(
             r#"the in-memory fallback does not execute caller-authored SQL expressions in {field} of a {request} request"#,
@@ -1319,7 +1319,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"{column} is read as it is now, so a row whose value changed counts toward its new value at every past date; use a column of {child!r} to keep each of its rows' own value."#,
         ),
         S::ValuesNullsLeftOut => said(
-            r#"{rows:,} rows of {table!r} hold null in {column}, so they belong to no value of it and reach no entity."#,
+            r#"{rows:,} row(s) of {table!r} hold null in {column}, so they belong to no value of it and reach no entity."#,
         ),
         S::ValuesNearDuplicates => said(
             r#"Values of {column} that differ only by case or surrounding spaces are kept apart, each an entity of its own: {values!l}."#,

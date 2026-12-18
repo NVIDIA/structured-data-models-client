@@ -5487,6 +5487,12 @@ pub(crate) async fn one(
                         .with_field("reason", Detail::text("no_label")),
                 );
             }
+            // An entity table none of whose rows holds a usable time is
+            // refused as frames refuse it, as the target's table is.
+            if entity.time_column.is_some() {
+                let bounds = time_bounds(&mut memo, &read_times, &[entity]).await?;
+                dated(asker, &read_times, &[entity], bounds).await?;
+            }
             return Err(invalid(
                 Sentence::EntityTableEmpty,
                 "the entity table holds no row to sample",

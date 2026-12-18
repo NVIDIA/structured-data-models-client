@@ -4,8 +4,9 @@
 
 //! A prediction for each combination of a city and a time, a timestamp
 //! (`FOR EACH customers.(city, cohort)`) or a date
-//! (`FOR EACH customers.(city, signup)`), on frames, DuckDB and SQLite,
-//! which stores a time as text: each source takes the same tuple, a time
+//! (`FOR EACH customers.(city, signup)`), on frames, DuckDB, SQLite,
+//! which stores a time as text, and a source read through the core's
+//! in-memory fallback: each source takes the same tuple, a time
 //! named as a time, and gives the same groups, labels and table of groups
 //! as frames.
 
@@ -23,7 +24,7 @@ mod groups;
 use groups::{Asked, at, context_labels, text};
 
 /// Every source a group is asked on.
-const SOURCES: [&str; 3] = ["frames", "duckdb", "sqlite"];
+const SOURCES: [&str; 4] = ["frames", "duckdb", "sqlite", "fallback"];
 
 /// The table of the combinations of `customers.(city, time)`.
 fn combinations(time: &str) -> String {

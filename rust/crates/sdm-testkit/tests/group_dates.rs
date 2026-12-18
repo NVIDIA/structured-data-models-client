@@ -17,7 +17,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use sdm_contract::names;
 use sdm_testkit::case::{self, Case};
-use sdm_testkit::{bases, host};
+use sdm_testkit::{bases, host, layer};
 use serde_json::{Value, json};
 
 #[path = "support/groups.rs"]
@@ -26,7 +26,7 @@ use serde_json::{Value, json};
     reason = "the shared group fixture serves several test files"
 )]
 mod groups;
-use groups::{context_labels, frames, repository};
+use groups::{context_labels, fallback_source, frames, repository};
 
 const DAY_NS: i64 = 86_400_000_000_000;
 
@@ -227,6 +227,11 @@ impl Births {
                     }
                     "duckdb" => host::run(&given, &bases),
                     "sqlite" => host::run_sqlite(&given, &bases, &repository()),
+                    "fallback" => host::run_memory_over(
+                        &given,
+                        &fallback_source(&given, &bases),
+                        &layer::root(),
+                    ),
                     other => panic!("no source {other}"),
                 }
                 .unwrap();
@@ -366,8 +371,9 @@ fn of_the_groups(payload: &Value) -> Value {
 }
 
 /// Three birth days held as timestamps give the same groups, labels and
-/// model input on every source: SQLite's payload is DuckDB's, and both
-/// hold what frames hold of the groups.
+/// model input on every source: SQLite's payload is DuckDB's, and both,
+/// like a source read through the core's in-memory fallback, hold what
+/// frames hold of the groups.
 ///
 /// Assumptions:
 /// - Each label is counted by hand ([`three_labels`]).
@@ -376,25 +382,29 @@ fn of_the_groups(payload: &Value) -> Value {
 ///   is compared ([`of_the_groups`]).
 #[test]
 fn three_birth_days_held_as_timestamps_are_alike_on_every_source() {
-    let payloads = three_birth_days(false, true).payloads(&["frames", "duckdb", "sqlite"]);
+    let payloads =
+        three_birth_days(false, true).payloads(&["frames", "duckdb", "sqlite", "fallback"]);
     for (source, payload) in &payloads {
         assert_eq!(labels(payload), three_labels(), "{source}");
     }
     let (frames, duckdb, sqlite) = (&payloads[0].1, &payloads[1].1, &payloads[2].1);
     assert_eq!(sqlite, duckdb);
     assert_eq!(of_the_groups(sqlite), of_the_groups(frames));
+    assert_eq!(of_the_groups(&payloads[3].1), of_the_groups(frames));
 }
 
 /// Three birth days held as dates give the same groups, each a midnight,
-/// labels and model input on frames, on DuckDB, which holds a date, and on
-/// SQLite, which stores a date as its text.
+/// labels and model input on frames, on DuckDB, which holds a date, on
+/// SQLite, which stores a date as its text, and on a source read through
+/// the core's in-memory fallback.
 ///
 /// Assumptions:
 /// - Each label is counted by hand ([`three_labels`]).
 /// - What the payloads hold of the groups is compared ([`of_the_groups`]).
 #[test]
 fn three_birth_days_held_as_dates_are_alike_on_every_source() {
-    let payloads = three_birth_days(true, true).payloads(&["frames", "duckdb", "sqlite"]);
+    let payloads =
+        three_birth_days(true, true).payloads(&["frames", "duckdb", "sqlite", "fallback"]);
     for (source, payload) in &payloads {
         assert_eq!(labels(payload), three_labels(), "{source}");
         assert_eq!(
@@ -465,8 +475,9 @@ fn civil(days: i64) -> String {
 }
 
 /// On the labels route, a birth day held as a date is given back as its
-/// midnight's timestamp on frames, DuckDB and SQLite, each labelled with
-/// its customers' spending.
+/// midnight's timestamp on frames, DuckDB, SQLite and a source read
+/// through the core's in-memory fallback, each labelled with its
+/// customers' spending.
 ///
 /// Assumptions:
 /// - The labels are asked at 2024-01-01; every customer joined before.
@@ -493,11 +504,22 @@ fn a_birth_day_held_as_a_date_is_its_midnight_on_the_labels_route() {
         labelled("sqlite", &on(Some(&repository()))),
         labels_at_new_year()
     );
+    let given = births.case();
+    let fallback = host::labels_on_memory(
+        &given,
+        &fallback_source(&given, &bases),
+        &layer::root(),
+        &call,
+    )
+    .unwrap()
+    .unwrap_or_else(|answer| panic!("fallback: not labelled: {answer:?}"));
+    assert_eq!(labelled("fallback", &fallback), labels_at_new_year());
 }
 
 /// On the materialize route, a birth day held as a date is the text of its
-/// midnight in the prediction's examples on frames, DuckDB and SQLite, and
-/// in the prediction rows on DuckDB and SQLite.
+/// midnight in the prediction's examples on frames, DuckDB, SQLite and a
+/// source read through the core's in-memory fallback, and in the
+/// prediction rows on DuckDB, SQLite and that source.
 ///
 /// Assumptions:
 /// - The prediction is asked for 1990-01-01; this host predicts on a
@@ -506,7 +528,7 @@ fn a_birth_day_held_as_a_date_is_its_midnight_on_the_labels_route() {
 fn a_birth_day_held_as_a_date_is_its_midnight_on_the_materialize_route() {
     let births = three_birth_days(true, true);
     let midnight = "1990-01-01T00:00:00.000000Z";
-    for (source, payload) in births.payloads(&["frames", "duckdb", "sqlite"]) {
+    for (source, payload) in births.payloads(&["frames", "duckdb", "sqlite", "fallback"]) {
         let examples = &payload["predict"]["instance_table"];
         let entity = groups::at(examples, "__kumo_entity_ref_0");
         assert_eq!(examples["rows"][0][entity], midnight, "{source}");
@@ -517,6 +539,15 @@ fn a_birth_day_held_as_a_date_is_its_midnight_on_the_materialize_route() {
         (
             "sqlite",
             host::run_sqlite(&births.case(), &bases, &repository()).unwrap(),
+        ),
+        (
+            "fallback",
+            host::run_memory_over(
+                &births.case(),
+                &fallback_source(&births.case(), &bases),
+                &layer::root(),
+            )
+            .unwrap(),
         ),
     ] {
         let host::Answer::Predicted(answer) = &observed.answer else {

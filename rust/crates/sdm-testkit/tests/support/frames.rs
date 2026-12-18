@@ -75,6 +75,12 @@ pub fn run(
 /// The graph of `frames`, each keyed and timed as it says, linked by
 /// `links` (the contract's pairs).
 pub fn graph(frames: &[Frame<'_>], links: Value) -> Attachment {
+    prepared(frames, links)
+        .unwrap_or_else(|error| panic!("the frame graph was not prepared: {error:?}"))
+}
+
+/// [`graph`], or the core's refusal to prepare it.
+pub fn prepared(frames: &[Frame<'_>], links: Value) -> Result<Attachment, CoreError> {
     let names: Vec<&str> = frames.iter().map(|f| f.name).collect();
     let tables = |first: u32| -> Vec<(AttachmentId, Attachment)> {
         frames
@@ -118,10 +124,10 @@ pub fn graph(frames: &[Frame<'_>], links: Value) -> Attachment {
         attached,
         &mut preparing,
     );
-    let Ok(OperationResult::PreparedFrameGraph(prepared)) = prepared else {
-        panic!("the frame graph was not prepared: {prepared:?}")
+    let OperationResult::PreparedFrameGraph(prepared) = prepared? else {
+        panic!("the frame graph was not prepared")
     };
-    handle.take_attachment(prepared.graph).unwrap().unwrap()
+    Ok(handle.take_attachment(prepared.graph).unwrap().unwrap())
 }
 
 /// Materializes `query` over `frames`, each keyed and timed as it says,
