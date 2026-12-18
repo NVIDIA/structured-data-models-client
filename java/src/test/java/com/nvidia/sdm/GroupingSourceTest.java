@@ -63,6 +63,8 @@ class GroupingSourceTest {
     private final boolean memberships;
     /** The scans of a table of groups or of membership rows this source built. */
     final List<DataRequest.Scan> built = new ArrayList<>();
+    /** The rows this source answered each scan of a table of groups with, in the columns it asked. */
+    final Map<DataRequest.Scan, List<List<Object>>> answered = new LinkedHashMap<>();
 
     /** Takes {@code tables}' rows; declares grouped relations, their parts and group memberships as given. */
     GroupingSource(Map<String, Table> tables, boolean grouped, boolean parts, boolean memberships) {
@@ -150,6 +152,7 @@ class GroupingSourceTest {
         row.add(held[1]);
         out.add(asked.stream().map(row::get).toList());
       });
+      answered.put(scan, out);
       return written(scan.columns(), asked.stream().map(typed::get).toList(), out, allocator);
     }
 
@@ -255,7 +258,10 @@ class GroupingSourceTest {
    * stored time or mask. It answers with those columns, and the labels are those in memory. A
    * source declaring none is read through the fallback, with the same labels.
    *
-   * <p>Assumptions: the per-value shop, customers dated by joined; Paris asked.
+   * <p>Assumptions: the per-value shop, customers dated by joined; Paris asked. By hand, each
+   * city's customers and the earliest join, in days from 2024-03-01: Paris 0, 2 and 8, -100; Lyon 1
+   * and 5, -90; Nice 4 and 9, -70; '' 6, -60; 'paris' 7, -50; Rome 11, -10; 'Nice ' 12, -20. Every
+   * member is counted, whenever it joined.
    */
   @ParameterizedTest
   @ValueSource(booleans = {true, false})
@@ -283,8 +289,19 @@ class GroupingSourceTest {
             .toList();
         assertEquals(List.of(List.of("city", "joined")), members.stream().map(DataRequest.GroupedSide::columns).toList(),
             scan::toString);
+        Map<Object, List<Object>> byCity = new LinkedHashMap<>();
+        for (List<Object> row : source.answered.get(scan)) byCity.put(row.get(0), row.subList(1, 3));
+        assertEquals(Map.of(
+            "Paris", List.of(3L, day(-100)), "Lyon", List.of(2L, day(-90)), "Nice", List.of(2L, day(-70)),
+            "", List.of(1L, day(-60)), "paris", List.of(1L, day(-50)), "Rome", List.of(1L, day(-10)),
+            "Nice ", List.of(1L, day(-20))), byCity);
       }
     }
+  }
+
+  /** The midnight {@code days} from 2024-03-01, the shops' anchor. */
+  static LocalDateTime day(int days) {
+    return LocalDateTime.of(2024, 3, 1, 0, 0).plusDays(days);
   }
 
   // --- a table of groups of several columns ----------------------------------------------------
@@ -336,6 +353,118 @@ class GroupingSourceTest {
           assertEquals(List.of(List.of("city", "segment")), group.sides().stream()
               .filter(DataRequest.GroupedSide::members).map(DataRequest.GroupedSide::columns).toList(), scan::toString);
         }
+      }
+    }
+  }
+
+  /** The shop of {@link GroupShopTest} in memory, keyed and linked, customers dated by joined. */
+  static Schema datedInMemory(Connection connection, RootAllocator allocator) throws Exception {
+    Map<String, Table> tables = new LinkedHashMap<>();
+    try {
+      for (String name : List.of("customers", "transactions"))
+        tables.put(name, Readers.readTable(connection, name, allocator));
+      return Schema.fromData(tables).withPrimaryKey("customers", "cid").withPrimaryKey("transactions", "tid")
+          .withTimeColumn("customers", "joined").withTimeColumn("transactions", "paid")
+          .withRelationships(List.of(GroupShopTest.LINK));
+    } finally {
+      tables.values().forEach(Table::close);
+    }
+  }
+
+  /** A grouping source over the shop of {@link GroupShopTest} that declares grouped relations and their parts. */
+  static GroupingSource combinations(Connection connection, RootAllocator allocator) throws Exception {
+    Map<String, Table> tables = new LinkedHashMap<>();
+    try {
+      for (String name : List.of("customers", "transactions"))
+        tables.put(name, Readers.readTable(connection, name, allocator));
+      return new GroupingSource(tables, true, true, false);
+    } finally {
+      tables.values().forEach(Table::close);
+    }
+  }
+
+  /**
+   * On customers dated by when they joined, the source is asked for each combination's members and
+   * their earliest join, and answers them; a combination is a past example only once its first
+   * member joined. The labels and the examples at each date are those of the in-memory run.
+   *
+   * <p>Assumptions: the shop of {@link GroupShopTest}, customers dated by joined. By hand: Paris
+   * retail holds customers 1 (day -200) and 5 (day -10); Paris corporate 2 (-200); Lyon retail 3
+   * (-45); Nice retail 4 (-200). So Lyon retail is an example at 2024-01-31 only, 32; Nice retail 0
+   * at each date; Paris corporate 2, 0 and 16; Paris retail 4, 0 and 64.
+   */
+  @org.junit.jupiter.api.Test
+  void aSourceBuildingDatedCombinationsGivesTheExamplesInMemory() throws Exception {
+    try (Connection connection = GroupShopTest.shop(); RootAllocator allocator = new RootAllocator();
+        GroupingSource source = combinations(connection, allocator)) {
+      Schema schema = Schema.fromSource(source, FromSourceOptions.builder().primaryKey("customers", "cid")
+          .primaryKey("transactions", "tid").timeColumn("customers", "joined").timeColumn("transactions", "paid")
+          .relationships(List.of(GroupShopTest.LINK)).checkKeys(false).build());
+      Map<String, Map<String, Double>> byHand = Map.of(
+          "2023-12-02", Map.of("[Nice, retail]", 0.0, "[Paris, corporate]", 2.0, "[Paris, retail]", 4.0),
+          "2024-01-01", Map.of("[Nice, retail]", 0.0, "[Paris, corporate]", 0.0, "[Paris, retail]", 0.0),
+          "2024-01-31", Map.of("[Lyon, retail]", 32.0, "[Nice, retail]", 0.0, "[Paris, corporate]", 16.0,
+              "[Paris, retail]", 64.0));
+      assertEquals(byHand, GroupShopTest.labels(schema, GroupShopTest.COMBINATIONS));
+      assertEquals(byHand, GroupShopTest.labels(datedInMemory(connection, allocator), GroupShopTest.COMBINATIONS));
+      List<DataRequest.Scan> timed = source.built.stream()
+          .filter(scan -> scan.table().group().orElseThrow().columns()
+              .equals(List.of("city", "segment", "__kumo_rows", "__kumo_first"))).toList();
+      assertFalse(timed.isEmpty(), source.built::toString);
+      for (DataRequest.Scan scan : timed) {
+        assertEquals(List.of(List.of("city", "segment", "joined")), scan.table().group().orElseThrow().sides().stream()
+            .filter(DataRequest.GroupedSide::members).map(DataRequest.GroupedSide::columns).toList(), scan::toString);
+        if (!scan.columns().contains("__kumo_first")) continue;
+        Map<List<Object>, List<Object>> held = new LinkedHashMap<>();
+        for (List<Object> row : source.answered.get(scan)) held.put(row.subList(0, 2), row.subList(2, 4));
+        assertEquals(Map.of(List.of("Paris", "retail"), List.of(2L, day(-200)),
+            List.of("Paris", "corporate"), List.of(1L, day(-200)), List.of("Lyon", "retail"), List.of(1L, day(-45)),
+            List.of("Nice", "retail"), List.of(1L, day(-200))), held);
+      }
+      assertTrue(timed.stream().anyMatch(scan -> scan.columns().contains("__kumo_first")), source.built::toString);
+    }
+  }
+
+  /**
+   * A customer with no segment and one with no city belong to no combination: the source leaves
+   * them out of every group, the run says how many rows hold null, and the labels are unchanged
+   * and those of the in-memory run.
+   *
+   * <p>Assumptions: the undated shop of {@link GroupShopTest} and its hand counts, plus customer 6
+   * (Paris, no segment) and customer 7 (no city, retail), each with a transaction of 512 or 1024 on
+   * day -80, which would change a label were either counted.
+   */
+  @org.junit.jupiter.api.Test
+  void aCustomerMissingAPartIsInNoCombination() throws Exception {
+    try (Connection connection = GroupShopTest.shop(); RootAllocator allocator = new RootAllocator()) {
+      try (var sql = connection.createStatement()) {
+        String day = "TIMESTAMP '2024-03-01' + INTERVAL (%d) DAY";
+        sql.execute("INSERT INTO customers VALUES (6, 'Paris', " + day.formatted(-200) + ", DATE '2023-08-01', NULL), "
+            + "(7, NULL, " + day.formatted(-200) + ", DATE '2023-08-01', 'retail')");
+        sql.execute("INSERT INTO transactions VALUES (10, 6, 512.0, " + day.formatted(-80) + "), (11, 7, 1024.0, "
+            + day.formatted(-80) + ")");
+      }
+      try (GroupingSource source = combinations(connection, allocator)) {
+        Schema schema = Schema.fromSource(source, FromSourceOptions.builder().primaryKey("customers", "cid")
+            .primaryKey("transactions", "tid").noTimeColumn("customers").timeColumn("transactions", "paid")
+            .relationships(List.of(GroupShopTest.LINK)).checkKeys(false).build());
+        Map<String, Map<String, Double>> byHand = Map.of(
+            "2023-12-02", Map.of("[Lyon, retail]", 0.0, "[Nice, retail]", 0.0, "[Paris, corporate]", 2.0,
+                "[Paris, retail]", 4.0),
+            "2024-01-01", Map.of("[Lyon, retail]", 8.0, "[Nice, retail]", 0.0, "[Paris, corporate]", 0.0,
+                "[Paris, retail]", 0.0),
+            "2024-01-31", Map.of("[Lyon, retail]", 32.0, "[Nice, retail]", 0.0, "[Paris, corporate]", 16.0,
+                "[Paris, retail]", 64.0));
+        List<Map<String, Map<String, Double>>> got = new ArrayList<>();
+        var said = AmbiguousLinksTest.warningsOf("VALUE_ENTITY", () -> got.add(GroupShopTest.labels(schema,
+            GroupShopTest.COMBINATIONS)));
+        assertEquals(byHand, got.get(0));
+        assertTrue(said.stream().anyMatch(line -> line.contains("2 rows of \"customers\" hold null in")), said::toString);
+        assertEquals(byHand, GroupShopTest.labels(GroupShopTest.described("frames", connection),
+            GroupShopTest.COMBINATIONS));
+        assertFalse(source.answered.isEmpty(), source.built::toString);
+        for (List<List<Object>> rows : source.answered.values())
+          for (List<Object> row : rows) assertFalse(row.subList(0, 2).contains(null), row::toString);
       }
     }
   }
