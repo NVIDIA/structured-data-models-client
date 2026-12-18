@@ -1,6 +1,8 @@
 # Aggregation along a chain of links
 
-Path choice among several routes is now `path-choice.md`: the most rows reached wins, and `via` picks a route. Where this page says otherwise, that page holds.
+Where several routes can be followed, a query now writes its path; `via` and the choice by rows reached are removed (`path-choice.md`).
+A row on the route whose link is missing, or matches no row, now counts for no entity: the run reports it under `UNLINKED_ROWS` and goes on, and `allow_unlinked` is removed.
+Where this page says otherwise, those hold.
 
 The approved 7 December target-integrity contract supersedes this page's
 permissive null-link behavior for selected multi-hop prediction targets. Every

@@ -1,5 +1,10 @@
 # Keys of several columns
 
+Since then: a key of several columns is written as a tuple, and a list is refused.
+A link of several columns is given as its column pairs, `Relationship('Sales', {'StoreKey': 'StoreKey', 'Month': 'Month'}, 'Budget')` (Java `Relationship.of`), and `schema.relationships` lists it.
+No link of several columns is inferred from names (point 6 is removed), and a link to one column of such a key is refused, asking for the pairs (point 7).
+Where this page says otherwise, those hold.
+
 Status: approved; implemented, with the deviations listed under "Implementation notes".
 
 Principle (owner, 1 Dec): when the graph allows several answers, pick the best by fixed rules and warn, naming the choice, the alternatives and how to choose another.

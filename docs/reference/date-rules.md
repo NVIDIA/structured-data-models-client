@@ -49,29 +49,48 @@ In Java, use `FromSourceOptions.builder().timestampFormat(table, column, format)
 or `schema.withTimestampFormat(table, column, format)`. The latter returns an
 edited schema. Retrieve its setting with `Column.timestampFormat()`.
 
-## Time columns read through relationships
+## Several dates, and dates on linked tables
 
-`time_columns={'Sales': 'OrderDateKey.Date'}` reads each sale's time from
-the `Date` column of the parent reached by `OrderDateKey`. A longer path,
-such as `OrderDateKey.DateKey.Date`, follows each declared relationship in order.
-The Sales table does not need an inline timestamp.
+`time_columns={'Sales': ['OrderDate', 'ShipDate']}` gives a table several
+dates. The first says when a row is known. Each later one is blank on a row
+while it is after the example's anchor. A window over such a table names the
+date it counts by with `ON`, as in `COUNT(Sales.*, 0, 30, days ON
+Sales.ShipDate)`.
 
-Every parent key on the path must be unique in the current source data,
+A table with no date of its own can count by a date of a linked table. The
+window names that date with `ON`, and can carry the path to it:
+`SUM(Sales.Amount, 0, 30, days ON Sales.OrderDateKey -> Dates.DateKey ->
+Dates.Date)`. The dotted form `time_columns={'Sales': 'OrderDateKey.Date'}` is
+not read: it is refused as a column the table does not hold.
+[Writing a query across tables](queries.md#the-date-a-window-counts-by) gives
+the rules for `ON`.
+
+Every parent key on the way must be unique in the current source data,
 including when `check_keys=False` was used at schema creation. Repeated
-parent keys are refused with the path and parent key named; no parent row
-is chosen by ordering or by the earliest date.
+parent keys are refused with the parent key named; no parent row is chosen
+by ordering or by the earliest date.
 
-Missing links, unmatched keys, missing parent dates and invalid numeric
-`YYYYMMDD` dates leave a fact without a time. `TIME_VALUES_UNREAD` reports
-the affected source fact rows and total source rows for each path.
-Malformed linked date text is refused as `INVALID_REQUEST`, naming the
-fact's dotted time path and asking for explicitly parsed timestamps.
+Missing links, unmatched keys and missing parent dates leave a row without a
+time, and the run leaves it out. `TIME_VALUES_UNREAD` reports the affected
+rows and the table's total rows. Linked date text that does not read as a
+date is refused as `INVALID_REQUEST`, naming the column and an example value.
 
 Target windows exclude their lower endpoint and include their upper endpoint.
 Linked clocks use the same precision and UTC instants as inline clocks;
 history supplied to the model includes only rows at or before its anchor.
 SQL transports that store microsecond timestamps cannot recover nanoseconds
 discarded before the client reads them.
+
+## Whole numbers and far dates
+
+A whole number can be read as a date written `YYYYMMDD`, such as `20240131`.
+A number that names no date, such as `20240231`, stops the run with
+`INVALID_REQUEST`, naming the column and the value. Leave the cell empty if
+the row has no date.
+
+The engine holds dates from the years 1677 to 2262. A row dated outside them
+is left out of the run, which goes on, and `TIME_VALUES_UNREAD` says how many
+rows of which table were left out.
 
 ## Complete historical examples
 

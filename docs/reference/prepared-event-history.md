@@ -32,7 +32,9 @@ PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Customers.Country
 With a Sales-to-Customers relationship, the SDK creates one internal entity
 per distinct, non-missing country. All linked sales contribute, including
 repeated purchases. Customers without a country do not belong to a country
-entity, and the SDK warns about the missing values.
+entity, and the SDK warns about the missing values. The rules for a prediction
+per value of a column are in
+[Writing a query across tables](queries.md#one-prediction-per-value-of-a-column).
 
 ## Use the region recorded at purchase
 
@@ -56,26 +58,25 @@ recover an old region from an overwritten current value.
 
 ## Choose the shipment date
 
-Build a separate task schema using `time_columns={'Sales': 'ShipDate'}`.
-The same count query then counts shipments. Keep the original schema with
-`OrderDate` for orders placed. A missing shipment date cannot contribute to a
-dated shipment count.
+Declare both dates of a sale, the order date first:
+`time_columns={'Sales': ['OrderDate', 'ShipDate']}`. The first date says when
+a sale is known. The ship date is blank on a sale while it is after the
+example's anchor, so an order placed before the prediction date is an input
+while its future shipment stays hidden.
 
-If pending orders should be inputs, retain Orders timed by `OrderDate` and
-create Shipments from the rows with known shipment dates. Link Shipments to
-Orders. Select the shipment clock explicitly because both tables are dated:
+A window over Sales then names its date with `ON`. This counts shipments:
 
 ```python
 query = PredictiveQuery(
-    'PREDICT COUNT(Shipments.*, 0, 30, days) FOR EACH Customers.CustomerKey',
+    'PREDICT COUNT(Sales.*, 0, 30, days ON Sales.ShipDate) '
+    'FOR EACH Customers.CustomerKey',
     schema,
-    window_on='Shipments',
 )
 ```
 
-Orders placed before the prediction date can be inputs while future shipments
-remain hidden. Windows `(0, 30, days)` exclude the prediction date and include
-day 30.
+`ON Sales.OrderDate` counts orders placed instead. A missing shipment date
+cannot contribute to a dated shipment count. Windows `(0, 30, days)` exclude
+the prediction date and include day 30.
 
 ## Expand lists without losing positions
 

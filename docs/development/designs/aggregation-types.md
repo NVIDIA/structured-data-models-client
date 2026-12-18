@@ -1,5 +1,10 @@
 # Which columns an aggregation takes (B18)
 
+Since then, `MIN` and `MAX` of a text category, an ID held as text or a boolean are refused, as the target and in a filter.
+Of a category or an ID held as numbers they are a number, a regression.
+A date's `MIN` or `MAX` compared with a date is a target, a yes-or-no question.
+Where the table below says otherwise, this holds.
+
 ## Problem
 
 - `COUNT(orders.note, ...)` is refused for a text or category column, though a count is always a number.

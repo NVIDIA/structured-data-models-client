@@ -1,5 +1,8 @@
 # Routes in any direction
 
+Since then, point 3 no longer picks among routes: where more than one can be followed, the query writes its path, and `via` is removed (`path-choice.md`).
+A link points only at a primary key or a column declared unique, so a link to a repeated column is refused rather than read through a table of values.
+
 Status: reviewed, revised; implemented.
 
 Principle (owner, 1 Dec): when the graph allows several answers, pick the best by fixed rules and warn; refuse only when no answer exists.

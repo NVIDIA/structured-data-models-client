@@ -90,10 +90,18 @@ reversing either edge changes every number.
 A column prediction can return a linked ID as a category, for example
 `PREDICT Products.CategoryKey FOR EACH Products.ProductKey`. The request
 hides that answer column and its links in both directions before sampling,
-for context products as well as scored products. Products with missing
+for context products as well as scored products. The client warns with
+`TARGET_HIDDEN`, naming the link the model cannot follow. Products with missing
 categories can be scored. Answers come only from categories represented in
 the usable context, and no usable context produces a client error. A target
 cannot be part of its table's primary key, which would reveal the answer.
+
+A query reaches a column of another table through the links. Where more than
+one route reaches it, the query writes the path, such as
+`Sales.StoreKey -> Stores.StoreKey -> Stores.Region`. A window over a table
+with several dates names one with `ON`.
+[Writing a query across tables](../reference/queries.md) gives these rules,
+and how to predict for each value of a column.
 
 ## Tables that stay in the warehouse
 
@@ -134,24 +142,30 @@ Each is described from the catalog, which on a warehouse costs seconds per table
 Each key is then checked against every row, in one statement that scans each table once, because Databricks and Snowflake do not enforce a declared key.
 A key that repeats a value in more than 1% of rows is refused, as `Schema.from_data` refuses one; `check_keys=False` skips the scan and the check.
 
-When sales match products by a unique alternate code, keep the product's primary
-key and declare that the code must identify exactly one product:
+A link points at a table's primary key, or at a column declared unique.
+When sales name products by a code rather than by the key, declare the code
+unique and link to it:
 
 ```python
 from sdm_client import Relationship
 
-schema = schema.with_unique_relationship(
-    Relationship('Sales', 'ProductCode', 'Products', 'ProductCode')
+schema = Schema.from_source(
+    source,
+    {'Products': 'products', 'Sales': 'sales'},
+    primary_keys={'Products': 'ProductKey', 'Sales': 'SaleKey'},
+    unique_columns={'Products': ['ProductCode']},
+    relationships=[Relationship('Sales', 'ProductCode', 'Products', 'ProductCode')],
 )
 ```
 
-Labels and materialization check the current keys before sampling. Repeated
-non-missing target codes fail. Missing or unmatched sales codes also fail unless
-you pass `allow_unlinked=True`. Those sales are then reported and contribute to
-no product's total. Validation reads the key columns in full and respects a
-custom Source's fallback limits. Existing relationships, including many-to-many
-links, keep their behavior. Java provides `withUniqueRelationship(link)` and
-`withUniqueRelationship(link, true)`.
+A link to any other column is refused when the schema is built, and the
+message names the column to declare. A value repeated in a unique column
+stops the run when a query uses that column. A sale whose code is missing, or
+matches no product, counts for no product: the run goes on and reports these
+sales under `UNLINKED_ROWS`. `schema.with_unique_columns('Products',
+['ProductCode'])` declares the column on an existing schema. Java provides
+`FromSourceOptions.builder().uniqueColumns("Products", "ProductCode")` and
+`schema.withUniqueColumns("Products", "ProductCode")`.
 A schema's tables all come from one source.
 A semantic model, such as a Databricks metric view or a Snowflake semantic view, is a source of its own, and brings its tables, keys and relationships: `Schema.from_source(source.semantic_model('sales_metrics'))`.
 Its expressions run as SQL under your credentials, so a column calling anything but a standard built-in SQL function is left out with a message; `semantic_model(name, trust_expressions=True)` keeps it when you trust whoever wrote the model.
@@ -362,7 +376,26 @@ that supplies its own labels, while a session pins one context.
 
 ### Predict for a composite primary key
 
-For a budget table keyed by store and month, name both columns in their declared order.
+A budget table is keyed by store and month together. Declare such a key as a
+tuple. A list is refused, because a list names separate things. A link to the
+key pairs each column with the column it names:
+
+```python
+schema = Schema.from_data(
+    {'Stores': stores, 'Budget': budget, 'Sales': sales},
+    primary_keys={'Stores': 'StoreKey', 'Budget': ('StoreKey', 'Month'), 'Sales': 'SaleKey'},
+    relationships=[
+        Relationship('Budget', 'StoreKey', 'Stores', 'StoreKey'),
+        Relationship('Sales', {'StoreKey': 'StoreKey', 'Month': 'Month'}, 'Budget'),
+    ],
+)
+```
+
+A link of several columns is never inferred from names, so give it. In Java,
+write it as `Relationship.of("Sales", Map.of("StoreKey", "StoreKey", "Month",
+"Month"), "Budget")`.
+
+To predict for each budget row, name both columns in their declared order.
 The query defaults to Kumo Relational. Supply one tuple per prediction in Python or
 one ordered list per prediction in Java, such as `List.of(List.of("S1", 3))`.
 Each prediction returns the store and month in the same order and types.
@@ -372,3 +405,25 @@ request = PredictiveQuery(
     'PREDICT Budget.Target FOR EACH Budget.(StoreKey, Month)', schema
 ).materialize(indices=[('S1', 3), ('S1', 4)])
 ```
+
+## Checking a model on the past
+
+`accuracy_report` holds back rows of the query's past whose answer is known.
+It predicts them with their answers hidden, and compares. Here it checks the
+order count of [Several related tables](#several-related-tables):
+
+```python
+with SDMClient(url='http://localhost:8001') as client:
+    report = query.accuracy_report(client, model=KumoRelational(), held_back=10)
+print(report.metric, report.score, report.held_back, report.anchor_time)
+print(report.rows.head(3))  # id, actual, predicted
+```
+
+A yes-or-no or class prediction scores the share predicted right. A number
+scores the mean absolute error. A query with a window is scored at one past
+date: the latest whose window is complete, or `anchor_time`. `random_seed`,
+42 by default, draws the rows, and `held_back` is 100 by default. The report
+calls the model once per 10,000 held-back rows, and counts the calls in
+`report.model_calls`. A forecast and a ranking are refused before any read.
+In Java, call `query.accuracyReport(client, schema,
+AccuracyOptions.builder(SdmClient.KUMO_RELATIONAL).heldBack(10).build())`.

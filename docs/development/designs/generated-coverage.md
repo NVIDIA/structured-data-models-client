@@ -1,5 +1,9 @@
 # Generated coverage
 
+Since then, no route is chosen among several: a query writes its path where more than one route can be followed, and is refused without one.
+A link points only at a primary key or a column declared unique, so no case links to a repeated column.
+The route tie rules and the links to repeated columns below no longer hold.
+
 Status: draft, revised after the first review.
 
 Principle (owner, 1 Dec): when the graph allows several answers, pick the best by fixed rules and warn; refuse only when no answer exists.

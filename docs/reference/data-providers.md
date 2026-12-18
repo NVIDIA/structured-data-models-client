@@ -246,7 +246,7 @@ Custom sources can opt into the same typed optimizations used by built-in source
 All three capabilities default to false, independently; undeclared operations keep their existing bounded fallback.
 Python uses the types in `sdm_client.provider`; Java uses the matching nested records in `DataRequest` and builder methods on `Capabilities`.
 
-- `Relation.group` is a `Grouped`: distinct non-null values from its `GroupedSide` relations, a count of member rows through the cutoff, and an optional earliest member time.
+- `Relation.group` is a `Grouped`: one row per distinct non-null value its `GroupedSide` relations hold, and nothing else. Its `columns` name the value, which is the relation's key.
 - `Relation.mask` is a `Masked`: its column becomes null where the typed filter does not hold. Apply the entire filter exactly, even when ordinary scans may return extra rows.
 - `Relation.derived_time` is a `DerivedTimeColumn`: follow its `DerivedTimeStep` links, read its named column, and append a time using `TimeReading.TIME` or `YYYYMMDD`. Missing links and invalid YYYYMMDD dates produce nulls.
 - `PathTotals` carries a `PathRead` and `PathTotal`. Follow distinct keys through every `PathHop`, preserve duplicate fact rows, and apply each seed's exact lower and upper time bounds. Return the int64 columns `BATCH_COLUMN`, `PATH_GROUP`, `PATH_COUNT`, `PATH_HIGH`, `PATH_LOW`, and `PATH_VALUE`. A broken climb has a null group; the exact sum is `high * 2**32 + low`; MIN/MAX use `PATH_VALUE`.

@@ -7,8 +7,27 @@ explanation.
 result = client.predict(request, model=KumoRelational())
 result.to_pandas()  # always a frame
 result.explanations.gradients  # empty unless the model returned structured gradients
-result.metadata  # whatever the endpoint reported
+result.metadata  # what the endpoint reported, and on the relational model the query
 ```
+
+## The query a result answered
+
+A result of a predictive query on the relational model says what it answered, under `result.metadata['query']`:
+
+```python
+result.metadata['query']
+# {'text': "PREDICT SUM(Sales.Amount WHERE Sales.Channel = 'web', 0, 30, days) FOR EACH Customers.CustomerKey WHERE Customers.Segment = 'a'",
+#  'entity': 'Customers.CustomerKey',
+#  'filters': ["Customers.Segment = 'a'", "Sales.Channel = 'web'"],
+#  'window': [{'start': 0, 'end': 30, 'unit': 'days'}],
+#  'on': ['Sales.SaleDate'],
+#  'anchor_time': '2024-04-29T00:00:00'}
+```
+
+`filters` lists the entity filter and each aggregation's filter.
+`window` and `on` give each aggregation's window and the date it counts by.
+`anchor_time` is the time the predictions are made at.
+Java reads the same under `query` in `result.metadata()`.
 
 ## How many rows come back
 
@@ -209,6 +228,24 @@ Individual tables expose `table.metadata_report()`.
 Reports provide immutable records, `to_text()`, `to_pandas()` and `print()`; `schema.print_metadata()` and `schema.print_links()` are shortcuts.
 They do not read source rows, infer new metadata or change the schema.
 Java provides corresponding `metadataReport()`, `linkReport()` and `toText()` methods with immutable records.
+
+The metadata report says where each type and key came from.
+Here `Schema.from_data` inferred everything, then `schema['Sales']['Channel'].stype = 'categorical'` declared one type:
+
+```text
+Sales
+  SaleKey: int64, ID, type inferred (primary key, inferred)
+  CustomerKey: int64, ID, type inferred
+  Amount: float64, numerical, type inferred
+  Channel: string, categorical, type declared
+  SaleDate: timestamp[us], timestamp, type inferred (time column)
+```
+
+`type declared` means you set the semantic type; `type inferred` means the client chose it.
+A key marked `inferred` is one the client picked, rather than you or the source's own primary key.
+`to_pandas()` holds the same in the columns `stype_inferred` and `primary_key_inferred`.
+A schema built by hand, `Schema(tables, relationships)`, records no origin: `stype_inferred` is `None`, and the text names none.
+Java reads them as `ColumnMetadata.stypeInferred()` and `TableMetadata.primaryKeyInferred()`.
 
 ### Context column associations
 

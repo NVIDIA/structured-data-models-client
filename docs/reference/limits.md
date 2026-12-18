@@ -32,6 +32,7 @@ The client checks these:
 | Check | Value |
 |---|---|
 | forecast horizon | 1–10,000 steps, one call per step. Python callers can lower `sdm_client.decompose.MOST_PARTS` to cap the number of calls. |
+| groups of a `FOR EACH` on a column that is not a key | 10,000 per request by default, or as `max_groups` asks (Java `maxGroups`); a request above it is refused before any model call. The warning `GROUP_CALLS` states the groups and model calls first. |
 | model-managed `top_k` | 1–20 |
 | client-ranked `RANK TOP k` | up to the number of scored candidates, with one part per distinct supplied candidate |
 | a response body | at most 64 MiB |
@@ -43,7 +44,7 @@ A forecast keeps its answered steps the same way, under `details['answered']`, n
 A ranking keeps only the count, because an order over some of its candidates is a different answer.
 
 Each forecast step or ranking candidate must fit in one call. With a PQL entity list such as `FOR users.user_id IN (1, 2)`, only rows retained from `indices` by that list count toward `rows_per_call`. Each retained occurrence counts, including repeated IDs.
-A ranking accepts supplied candidates from a foreign key, an event channel or a related product category reached through the dated events.
+A ranking accepts supplied candidates from a foreign key, an event channel or a related product category reached through the dated events; the window then names the events' date with `ON`.
 
 ## Aggregation windows open after the anchor and close on their last day
 

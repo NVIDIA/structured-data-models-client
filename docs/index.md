@@ -7,6 +7,9 @@ One Python client for NVIDIA's structured-data foundation models.
 - **[Prerequisites](get-started/prerequisites.md)** and
   **[Installation](get-started/installation.md)**
 - **[Quickstart](get-started/quickstart.md):** a prediction in ten lines
+- **[Writing a query across tables](reference/queries.md):** paths, `ON`,
+  predicting for each value of a column, `MIN` and `MAX`, and nested
+  aggregations
 - **[Prediction output](reference/prediction-output.md):** returned data and
   joins
 - **[Stability](reference/stability.md):** public APIs, versioning and
