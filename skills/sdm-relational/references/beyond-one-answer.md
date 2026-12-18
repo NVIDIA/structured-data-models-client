@@ -166,5 +166,3 @@ if analysis is not None:
     cohorts = analysis.to_pandas()  # table, hop, column, stype, cohort, class, share, mean, score
     cohorts[cohorts['table'] == 'orders']  # the cohorts of each column of orders
 ```
-
-This page has all of the result there is to read; there is nothing to fetch.
