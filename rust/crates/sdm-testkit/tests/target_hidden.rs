@@ -12,13 +12,15 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
-use sdm_contract::{Sentence, wording};
+use sdm_contract::Sentence;
 use sdm_testkit::case::{self, Case, Until, Written};
 use sdm_testkit::{bases, host, layer};
 use serde_json::{Value, json};
 
 #[path = "support/frames.rs"]
 mod frames;
+#[path = "support/words.rs"]
+mod words;
 
 /// The decided text, for `PREDICT Products.CategoryKey`.
 const SAID: &str = "You are predicting Products.CategoryKey. The model is not shown that \
@@ -33,19 +35,12 @@ fn repository() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..")
 }
 
-/// Each `TARGET_HIDDEN` warning among `warnings`, its template filled with
-/// its fields as a host fills a `{name}`: the field as its text.
+/// Each `TARGET_HIDDEN` warning among `warnings`, in its words.
 fn hidden(warnings: &[Value]) -> Vec<String> {
     warnings
         .iter()
         .filter(|w| w["code"] == "TARGET_HIDDEN")
-        .map(|w| {
-            let mut text = wording::template(Sentence::TargetHidden).text.to_owned();
-            for (name, value) in w["fields"].as_object().unwrap() {
-                text = text.replace(&format!("{{{name}}}"), value["v"].as_str().unwrap());
-            }
-            text
-        })
+        .map(|w| words::said(Sentence::TargetHidden, &w["fields"]))
         .collect()
 }
 

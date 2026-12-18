@@ -369,6 +369,10 @@
           "description": "How many entities one model call scores, passed as written: a JSON integer as an integer of any size, a number written with a fraction or an exponent as a float, true or false as a bool, a string as text, so an invalid value is the case's input.",
           "type": ["integer", "number", "boolean", "string"]
         },
+        "max_groups": {
+          "description": "The most groups a request for each value of a column predicts for, passed as written as rows_per_call is, so an invalid value is the case's input.",
+          "type": ["integer", "number", "boolean", "string"]
+        },
         "lag_timesteps": {
           "description": "How many past steps of the target materialize adds as lagged features, passed as written as rows_per_call is: a JSON integer as an integer of any size, a number written with a fraction or an exponent as a float, true or false as a bool, a string as text, so an invalid value is the case's input.",
           "type": ["integer", "number", "boolean", "string"]

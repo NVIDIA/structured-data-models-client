@@ -139,7 +139,7 @@ pub(super) async fn run(
             source: inputs.source.clone(),
             ..Default::default()
         });
-    for (position, named, question) in questions {
+    for (at, (position, named, question)) in questions.into_iter().enumerate() {
         let tag = |error: CoreError| {
             error
                 .with_field(
@@ -157,7 +157,11 @@ pub(super) async fn run(
         candidate.candidate_prediction = None;
         candidate.memo = None;
         candidate.values.clone_from(&values);
-        let gathered = crate::materialize::one(&asker, candidate, row_limit).await;
+        let parts = crate::materialize::Calls::Parts {
+            parts: u64::try_from(count).unwrap_or(u64::MAX),
+            first: at == 0,
+        };
+        let gathered = crate::materialize::one(&asker, candidate, row_limit, parts).await;
         asker.keep(handed.clone());
         let gathered = gathered.map_err(tag)?;
         deadline(calls)?;

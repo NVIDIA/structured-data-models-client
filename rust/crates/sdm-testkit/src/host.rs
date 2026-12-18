@@ -1698,6 +1698,20 @@ fn start_materialize(
         values_bytes.pop();
         values_bytes.extend_from_slice(format!(r#","rows_per_call":{sent}}}"#).as_bytes());
     }
+    // `max_groups` as the case wrote it, passed as `rows_per_call` is.
+    if let Some(written) = &case.input.materialize.max_groups {
+        let Some(sent) = as_python_sends(&written.0)? else {
+            observed.answer = Answer::Error {
+                kind: spelled(ErrorKind::InvalidRequest)?,
+                code: spelled(ErrorCode::InvalidRequest)?,
+                fields: BTreeMap::from([("field".to_owned(), "max_groups".to_owned())]),
+                refusal_reason: None,
+            };
+            return Ok(None);
+        };
+        values_bytes.pop();
+        values_bytes.extend_from_slice(format!(r#","max_groups":{sent}}}"#).as_bytes());
+    }
     // A ranking's `top_k` as the case wrote it, whatever integer it
     // is, as the Python host hands the caller's value over: the core holds
     // it to what the reference takes. Spliced in as text, so an integer

@@ -35,7 +35,7 @@ use sdm_request::ranking::{self, Candidate};
 use sdm_wire::json::Value;
 
 use crate::materialize::{
-    Call, Gathered, Inputs, PartKind, REQUEST_STATE_VERSION, attach_request, one,
+    Call, Calls, Gathered, Inputs, PartKind, REQUEST_STATE_VERSION, attach_request, one,
 };
 use crate::pql::RankingPlan;
 use crate::run::Asker;
@@ -203,7 +203,7 @@ pub(crate) async fn materialize(
     let mut gathered = Vec::with_capacity(questions.len());
     // A ranking's anchor is its first question's.
     let mut first_anchor = None;
-    for (position, named, question) in questions {
+    for (at, (position, named, question)) in questions.into_iter().enumerate() {
         let mut asked = inputs.clone();
         // Each candidate's text writes the path and the `ON`.
         asked.query.text = if crate::pql::explained_query(&inputs.query.text).is_some() {
@@ -222,7 +222,11 @@ pub(crate) async fn materialize(
             .with_field("ranking_parts", Detail::Scalar(Scalar::UInt64(parts)))
             .in_part(Sentence::PartRankingCandidate)
         };
-        let done = one(&asker, asked, after_intersection).await;
+        let calls = Calls::Parts {
+            parts,
+            first: at == 0,
+        };
+        let done = one(&asker, asked, after_intersection, calls).await;
         asker.keep(handed.clone());
         match done.map_err(tagged)? {
             Gathered::Done(result) => return Ok(result),

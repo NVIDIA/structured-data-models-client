@@ -766,6 +766,10 @@ pub struct Materialize {
     /// refuses is the case's input.
     #[serde(default, deserialize_with = "present")]
     pub rows_per_call: Option<Written>,
+    /// The most groups a request for each value of a column predicts
+    /// for, kept as written as `rows_per_call` is.
+    #[serde(default, deserialize_with = "present")]
+    pub max_groups: Option<Written>,
     /// How many past steps of the target are added as lagged features
     ///, kept as written, whatever JSON scalar it is, as
     /// `rows_per_call` is, so a value the reference refuses is the case's

@@ -10,7 +10,6 @@
 //! Each refusal keeps its internal tag, `fields.reason`.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use arrow_array::{
@@ -18,13 +17,15 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use sdm_contract::{Detail, RefusalReason, Sentence};
-use sdm_testkit::bases;
-use sdm_testkit::case::{self, Case, Until};
+use sdm_testkit::case::Case;
 use sdm_testkit::host::{self, Answer};
 use serde_json::{Value, json};
 
 #[path = "support/frames.rs"]
 mod frames;
+#[path = "support/shop_case.rs"]
+mod shop_case;
+use shop_case::asked;
 
 /// `base.binary`'s question.
 const QUERY: &str = "PREDICT COUNT(orders.*, 0, 30, days) > 0 FOR EACH users.user_id";
@@ -33,37 +34,14 @@ const QUERY: &str = "PREDICT COUNT(orders.*, 0, 30, days) > 0 FOR EACH users.use
 const MARCH_2024: &str = "1709251200000000000";
 const JANUARY_2030: &str = "1893456000000000000";
 
-fn repository() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..")
-}
-
 fn id(value: i64) -> Value {
     json!({"t": "i64", "v": value.to_string()})
-}
-
-/// `base.binary` over the shop, asked `pql` for `indices` at `anchor`,
-/// through `materialize`.
-///
-/// The shop: users 0 to 7, aged 20 to 27; orders 0 to 79, order `i` by
-/// user `i % 8` on 2023-01-01 plus `7 * i` days, so to 2024-07-07.
-fn asked(pql: &str, indices: Vec<Value>, anchor: &str) -> Case {
-    let path = repository().join("contract/cases/s1/base.binary.json");
-    let mut given = case::load(&[path]).unwrap().remove(0).case;
-    given.input.pql = pql.into();
-    given.until = Until::Materialize;
-    let core = given.core.as_mut().unwrap();
-    core.predict = None;
-    let materialize = core.materialize.as_mut().unwrap();
-    materialize.indices = indices;
-    materialize.anchor_time = json!({"t": "ts", "v": anchor, "unit": "ns", "zone": null});
-    given
 }
 
 /// The refusal `given` ends in on DuckDB: its code, its reason and its
 /// text fields.
 fn refused_on_duckdb(given: &Case) -> (String, Option<String>, BTreeMap<String, String>) {
-    let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
-    let observed = host::run(given, &bases).unwrap();
+    let observed = host::run(given, &shop_case::shop()).unwrap();
     let Answer::Error {
         code,
         refusal_reason,

@@ -785,6 +785,7 @@ warning_codes! {
     StepsUnexplained = "STEPS_UNEXPLAINED",
     ForecastCalls = "FORECAST_CALLS",
     RankingCalls = "RANKING_CALLS",
+    GroupCalls = "GROUP_CALLS",
     MissingIndices = "MISSING_INDICES",
     ContextBeforeData = "CONTEXT_BEFORE_DATA",
     AnchorAfterData = "ANCHOR_AFTER_DATA",
@@ -1235,6 +1236,11 @@ sentences! {
     ForecastCalls = "forecast_calls", W::ForecastCalls;
     CandidatePredictionCalls = "candidate_prediction_calls", W::RankingCalls;
     RankingCalls = "ranking_calls", W::RankingCalls;
+    GroupCallsOne = "group_calls_one", W::GroupCalls;
+    GroupCalls = "group_calls", W::GroupCalls;
+    TooManyGroupsOne = "too_many_groups_one", E::InvalidRequest, reason TooManyCombinations;
+    TooManyGroups = "too_many_groups", E::InvalidRequest, reason TooManyCombinations;
+    MaxGroups = "max_groups", E::InvalidRequest;
     ForecastTopK = "forecast_top_k", E::InvalidRequest, rule "forecast_top_k";
     NotYetMaterialize = "not_yet_materialize", E::UnsupportedRequest;
     MissingIndexTable = "missing_index_table", W::MissingIndices;

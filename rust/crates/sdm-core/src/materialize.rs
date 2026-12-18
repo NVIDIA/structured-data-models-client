@@ -63,6 +63,7 @@ mod date_keys;
 pub(crate) mod derived;
 pub(crate) mod examples;
 pub(crate) mod frames;
+mod groups;
 mod identity;
 pub(crate) mod label_query;
 mod lookups;
@@ -126,6 +127,8 @@ use sdm_request::payload::{self, Sampled};
 use crate::describe::{ask, describe};
 use crate::profiles::{Profile, Rule};
 use crate::run::{ArrowData, Asker, Attachment, Budget, internal};
+
+pub(crate) use groups::Calls;
 
 /// The warning that indices the sampler's reads would use are missing.
 pub const MISSING_INDICES: &str = WarningCode::MissingIndices.as_str();
@@ -3971,7 +3974,7 @@ pub(crate) async fn run(asker: Asker, mut inputs: Inputs) -> Result<OperationRes
         return Err(sdm_request::predict::temporal_link_unserved());
     }
     let Some(steps) = steps else {
-        return match one(&asker, inputs, None).await? {
+        return match one(&asker, inputs, None, Calls::Batched).await? {
             Gathered::Done(result) => Ok(result),
             Gathered::Request(calls, query, report, anchor) => {
                 // The first call's payload is the state's, and each later
@@ -4060,7 +4063,11 @@ pub(crate) async fn run(asker: Asker, mut inputs: Inputs) -> Result<OperationRes
         asked.query.text = steps.step(u64::from(step));
         asked.memo = None;
         let tagged = |e: CoreError| in_step(e, step, bound);
-        let done = one(&asker, asked, after_intersection).await;
+        let calls = Calls::Parts {
+            parts: steps.count,
+            first: step == 1,
+        };
+        let done = one(&asker, asked, after_intersection, calls).await;
         asker.keep(handed.clone());
         match done.map_err(tagged)? {
             Gathered::Done(result) => return Ok(result),
@@ -4187,6 +4194,16 @@ impl PartRowLimit {
     }
 }
 
+/// The batch an entity of `target`'s question is asked in: a link
+/// target's, or an ordinary question's.
+fn batch_task(target: &Shape) -> options::BatchTask {
+    if matches!(target, Shape::Links(_)) {
+        options::BatchTask::TemporalLink
+    } else {
+        options::BatchTask::Ordinary
+    }
+}
+
 /// The batch size the call's values ask for (`rows_per_call`), read alone,
 /// as the client's `_in_parts` reads it before a part is gathered: none
 /// where the values name none.
@@ -4301,6 +4318,7 @@ pub(crate) async fn one(
     asker: &Asker,
     inputs: Inputs,
     limit_after_intersection: Option<PartRowLimit>,
+    calls: Calls,
 ) -> Result<Gathered, CoreError> {
     let mut frames = inputs.frames.clone();
     // The memo the run leaves the host: the one handed back, or a new one
@@ -4393,6 +4411,7 @@ pub(crate) async fn one(
         inference_config,
         top_k,
         rows_per_call,
+        max_groups,
         lag_timesteps,
         ..
     } = asked_values;
@@ -4771,9 +4790,22 @@ pub(crate) async fn one(
     };
     if let Some(limit) = limit_after_intersection {
         limit.check(u64::try_from(indices.len()).unwrap_or(u64::MAX))?;
-        if frames.is_none() {
-            sampler_metadata(&mut memo, &graph).await?;
-        }
+    }
+    // A request for groups, each the entity `indices` names once `FOR ...
+    // IN` narrowed them: said, or refused past `max_groups`, before
+    // anything is read for it.
+    if validated.value_entity.is_some() {
+        groups::Groups::new(
+            names::shown(&format!("{}.{}", asked.entity_table, asked.entity_column)),
+            indices.len(),
+            calls,
+            options::rows_one_task_call_scores(rows_per_call, batch_task(&asked.target)),
+            max_groups.unwrap_or(options::MAX_GROUPS),
+        )
+        .check(asker)?;
+    }
+    if limit_after_intersection.is_some() && frames.is_none() {
+        sampler_metadata(&mut memo, &graph).await?;
     }
     for warning in routes::read_as_now(&asked, &plan) {
         asker.warn(warning);
@@ -5884,14 +5916,9 @@ pub(crate) async fn one(
     // many as the host's limit, 100 where it names none, refused once the
     // context is gathered, as the client refuses it after its engine's task
     // table (`_refuse_more_entities_than_fit_in_memory`, `main`'s 1fc5a686).
-    let batch_task = if matches!(asked.target, Shape::Links(_)) {
-        options::BatchTask::TemporalLink
-    } else {
-        options::BatchTask::Ordinary
-    };
     let per_call = usize::try_from(options::rows_one_task_call_scores(
         rows_per_call,
-        batch_task,
+        batch_task(&asked.target),
     ))
     .map_err(|_| internal("a call's rows past usize"))?;
     let num_test = indices.len();

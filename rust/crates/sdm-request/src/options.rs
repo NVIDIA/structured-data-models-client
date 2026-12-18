@@ -181,6 +181,11 @@ pub struct Asked {
     /// at least one, `u64::MAX` standing for any larger one, which lowers
     /// nothing ([`rows_per_call`]).
     pub rows_per_call: Option<u64>,
+    /// The most groups a request for each value of a column predicts for
+    /// (`max_groups`), as the caller set it: a whole number of at least
+    /// one, `u64::MAX` standing for any larger one ([`max_groups`]); none
+    /// where the call names none, which is [`MAX_GROUPS`].
+    pub max_groups: Option<u64>,
     /// The `lag_timesteps` given, none where the call names none.
     pub lag_timesteps: Option<AskedLag>,
     /// How long the context's draws may take (`context_time_limit`), in
@@ -207,6 +212,7 @@ fn not_whole(field: &str) -> Sentence {
         "random_seed" => Sentence::RandomSeedNotWhole,
         "top_k" => Sentence::TopKNotWhole,
         "rows_per_call" => Sentence::RowsPerCall,
+        "max_groups" => Sentence::MaxGroups,
         "max_pq_iterations" => Sentence::MaxPqIterationsNotAWholeNumber,
         _ => Sentence::OptionNotWhole,
     }
@@ -297,6 +303,7 @@ pub fn values(given: Option<&Value>) -> Result<Asked, CoreError> {
         seed: AskedSeed::Absent,
         top_k: None,
         rows_per_call: None,
+        max_groups: None,
         lag_timesteps: None,
         context_time_limit: None,
     };
@@ -384,6 +391,7 @@ pub fn values(given: Option<&Value>) -> Result<Asked, CoreError> {
                 ));
             }
             ("rows_per_call", v) => asked.rows_per_call = rows_per_call(v)?,
+            ("max_groups", v) => asked.max_groups = max_groups(v)?,
             ("context_time_limit", Value::Null) => {}
             ("context_time_limit", v) => {
                 context_seconds(v)?;
@@ -939,6 +947,31 @@ pub fn rows_per_call(given: &Value) -> Result<Option<u64>, CoreError> {
 /// (`predict_rows_max`, the serving layer's `TFM_MAX_TEST_ROWS` default):
 /// a batching default, not a cap.
 pub const PREDICT_ROWS: u64 = 10_000;
+
+/// The most groups a request for each value of a column predicts for
+/// where the caller names no limit (`max_groups`).
+pub const MAX_GROUPS: u64 = 10_000;
+
+/// The limit on groups the caller chose (`max_groups`): none for a value
+/// of none, which keeps [`MAX_GROUPS`]; a whole number of at least one, any
+/// past `u64` read as `u64::MAX`; anything else `INVALID_REQUEST` naming
+/// the field, as [`rows_per_call`] refuses it.
+pub fn max_groups(given: &Value) -> Result<Option<u64>, CoreError> {
+    if matches!(given, Value::Null) {
+        return Ok(None);
+    }
+    let Integer {
+        negative,
+        magnitude,
+    } = magnitude("max_groups", given)?;
+    match magnitude {
+        _ if negative || magnitude == Some(0) => {
+            Err(invalid(Sentence::MaxGroups, "max_groups", "below_one"))
+        }
+        Some(n) => Ok(Some(u64::try_from(n).unwrap_or(u64::MAX))),
+        None => Ok(Some(u64::MAX)),
+    }
+}
 
 /// How many entities one call scores, as the caller asked, else the
 /// default (`rows_one_call_scores`).

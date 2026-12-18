@@ -1048,6 +1048,83 @@ fn a_context_reaching_back_before_the_data_is_refused_for_lack_of_history() {
     assert_eq!(err.fields["reason"], Detail::text("context_before_data"));
 }
 
+/// A question per country: groups, one per value of `users.country`.
+const PER_COUNTRY: &str = "PREDICT SUM(orders.price, 0, 30, days) FOR EACH users.country";
+
+/// `materialize` of [`PER_COUNTRY`] over the shop for `groups`, with the
+/// call's option values `options` (JSON), where given.
+fn for_groups(groups: Vec<String>, options: Option<&str>) -> Run {
+    let (mut operation, mut attachments) = materialize_start(host(), &shop(), PER_COUNTRY, None);
+    let Operation::Materialize(asked) = &mut operation else {
+        unreachable!("a materialize start")
+    };
+    if let Some(options) = options {
+        asked.values = Some(AttachmentId(4));
+        attachments.insert(
+            AttachmentId(4),
+            Attachment::Bytes(options.as_bytes().to_vec()),
+        );
+    }
+    let indices = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new(
+            "indices",
+            DataType::Utf8,
+            false,
+        )])),
+        vec![Arc::new(StringArray::from(groups)) as ArrayRef],
+    )
+    .unwrap();
+    attachments.insert(
+        AttachmentId(3),
+        Attachment::Arrow(ArrowData::new(indices.schema(), vec![indices])),
+    );
+    materialize_on(Arc::new(Plain), operation, attachments).unwrap()
+}
+
+/// One group past `max_groups` is refused with the reason
+/// `too_many_combinations`, naming the groups, the model calls and the
+/// limit, before anything but the catalog is read.
+///
+/// Assumptions:
+/// - Four countries asked, `max_groups` 3, in one call: a call scores
+///   10,000 rows by default.
+/// - Only the catalog's index and time-bound reads are answered; any other
+///   read before the refusal fails the test.
+#[test]
+fn a_request_for_groups_past_its_limit_is_refused_before_it_reads() {
+    let countries = ["US", "DE", "IN", "FR"].map(String::from).to_vec();
+    let mut run = for_groups(countries, Some(r#"{"max_groups": 3}"#));
+
+    let err = refusal_after_the_catalog(&mut run);
+
+    assert_eq!(err.sentence, Sentence::TooManyGroupsOne, "{err:?}");
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert_eq!(err.refusal_reason, Some(RefusalReason::TooManyCombinations));
+    assert_eq!(err.fields["column"], Detail::text("users.country"));
+    assert_eq!(err.fields["groups"], Detail::Scalar(Scalar::UInt64(4)));
+    assert_eq!(err.fields["calls"], Detail::Scalar(Scalar::UInt64(1)));
+    assert_eq!(err.fields["limit"], Detail::Scalar(Scalar::UInt64(3)));
+}
+
+/// With no `max_groups`, the limit is 10,000 groups: 10,001 are refused,
+/// and would have taken two calls.
+///
+/// Assumptions:
+/// - 10,001 values asked; a call scores 10,000 rows by default, so
+///   ceil(10,001 / 10,000) = 2 calls.
+#[test]
+fn the_default_limit_is_ten_thousand_groups() {
+    let groups = (0..10_001).map(|at| format!("g{at}")).collect();
+    let mut run = for_groups(groups, None);
+
+    let err = refusal_after_the_catalog(&mut run);
+
+    assert_eq!(err.sentence, Sentence::TooManyGroups, "{err:?}");
+    assert_eq!(err.fields["groups"], Detail::Scalar(Scalar::UInt64(10_001)));
+    assert_eq!(err.fields["calls"], Detail::Scalar(Scalar::UInt64(2)));
+    assert_eq!(err.fields["limit"], Detail::Scalar(Scalar::UInt64(10_000)));
+}
+
 /// The schema `materialize` is handed is held as the reference holds a
 /// schema it makes a request of (`Schema.check_consistent`),
 /// before anything is read: a meaning the column's values cannot carry is

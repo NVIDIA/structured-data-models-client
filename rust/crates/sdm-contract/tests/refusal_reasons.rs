@@ -32,18 +32,19 @@ fn each_reason_is_written_as_decided() {
     }
 }
 
-/// Exactly these ten sentences carry a reason: IDs and values not in the
-/// data, the anchors the data has no history for, and the link prediction
-/// no released model serves. No sentence carries `too_many_combinations`.
+/// Exactly these twelve sentences carry a reason: IDs and values not in
+/// the data, the anchors the data has no history for, the link prediction
+/// no released model serves, and a request for more groups than
+/// `max_groups`.
 ///
 /// Assumptions:
-/// - The narrow mapping the owner chose. The group cap, the one refusal
-///   that would carry `too_many_combinations`, is not built.
+/// - The narrow mapping the owner chose; the group cap's two refusals are
+///   the only ones that carry `too_many_combinations`.
 /// - A refusal of a query part by a rule or a query code takes its reason
 ///   from its site, not its sentence, so none of those sentences is here.
 #[test]
 fn the_sentences_that_carry_a_reason_are_the_decided_ones() {
-    use RefusalReason::{NotEnoughHistory, UnknownValue, UnsupportedTheme};
+    use RefusalReason::{NotEnoughHistory, TooManyCombinations, UnknownValue, UnsupportedTheme};
     let carried: BTreeMap<&str, RefusalReason> = Sentence::ALL
         .iter()
         .filter_map(|s| s.reason().map(|reason| (s.as_str(), reason)))
@@ -59,6 +60,8 @@ fn the_sentences_that_carry_a_reason_are_the_decided_ones() {
             ("no_entity_at_anchor_later", NotEnoughHistory),
             ("not_in_table", UnknownValue),
             ("temporal_link_unserved", UnsupportedTheme),
+            ("too_many_groups", TooManyCombinations),
+            ("too_many_groups_one", TooManyCombinations),
             ("values_absent", UnknownValue),
             ("values_absent_near", UnknownValue),
         ])

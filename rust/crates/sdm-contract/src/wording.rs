@@ -210,6 +210,7 @@ advice! {
     Nothing = "nothing", [];
     OptimizeIndices = "optimize_indices", [];
     PredictCall = "predict_call", [];
+    RaiseMaxGroups = "raise_max_groups", ["groups"];
     RaiseMostParts = "raise_most_parts", [];
     SemanticModel = "semantic_model", ["metric_view"];
     ResultFrame = "result_frame", [];
@@ -878,6 +879,21 @@ pub fn template(sentence: Sentence) -> Template {
         S::RankingCalls => {
             said(r#"This ranking needs {calls:,} model calls, one for each scored candidate."#)
         }
+        S::GroupCallsOne => said(
+            r#"You are predicting for each value of {column}. This request predicts for {groups:,} of these groups in one model call; the limit is {limit:,}."#,
+        ),
+        S::GroupCalls => said(
+            r#"You are predicting for each value of {column}. This request predicts for {groups:,} of these groups in {calls:,} model calls; the limit is {limit:,}."#,
+        ),
+        S::TooManyGroupsOne => said(
+            r#"You are predicting for each value of {column}. This request would predict for {groups:,} of these groups in one model call, more than the limit of {limit:,}, so it was refused before any model call. Raise the limit with {advice:raise_max_groups(groups)}, or pass fewer indices."#,
+        ),
+        S::TooManyGroups => said(
+            r#"You are predicting for each value of {column}. This request would predict for {groups:,} of these groups in {calls:,} model calls, more than the limit of {limit:,}, so it was refused before any model call. Raise the limit with {advice:raise_max_groups(groups)}, or pass fewer indices."#,
+        ),
+        S::MaxGroups => said(
+            r#"max_groups is the most groups one request may predict for, so it is a whole number of at least one, and the value given is not."#,
+        ),
         S::TooManySteps => said(
             r#"{steps} forecast steps means {steps} calls, one for each, because the model has no task that answers them together. That is past the {limit} this will do without being told to; ask about fewer, or {advice:raise_most_parts()} if the wait is what you want."#,
         ),

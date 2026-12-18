@@ -1450,7 +1450,10 @@ pub struct Materialize {
     /// `random_seed`, in place of `seed` and `unseeded` where it is given
     /// (`null`, an unseeded sample); from contract v26, `rows_per_call`,
     /// the most rows one model call scores, which only lowers the profile's
-    /// (`main`'s multi-call `predict`, read ); `top_k`, how
+    /// (`main`'s multi-call `predict`, read ); `max_groups`, the most
+    /// groups a request for each value of a column predicts for, a whole
+    /// number of at least one, 10,000 where absent, a request past it
+    /// refused before any model call; `top_k`, how
     /// many candidates a ranking keeps, in place of the query's `TOP k`,
     /// read; from contract v27, `lag_timesteps`, the past steps
     /// of a temporal target added as features, any value, which the
