@@ -1,5 +1,5 @@
 ## Description: <br>
-Ask kumo-tabular a question about rows of one table: classification or regression over labelled rows and rows to score, with no relationships and no time windows. <br>
+Ask kumo-tabular a question about rows of one table: classification or regression over labelled rows and rows to score, with no relationships and no time windows. Explain feature contributions with external SHAP analysis and explicit validation checks. <br>
 
 This skill is ready for commercial/non-commercial use. <br>
 
@@ -18,14 +18,17 @@ Global <br>
 **Requires API Key or External Credential:** [Optional] <br>
 **Credential Type(s):** [API key] <br>  
 
+SHAP analysis additionally needs the optional `shap` and `matplotlib` packages and runs repeated model inference. It does not require native gradient support. <br>
+
 Do not include secrets in prompts/logs/output; use least-privilege credentials; rotate keys as appropriate. See skill body for more details. <br>
 
 ## Known Risks and Mitigations: <br>
 Risk: Review before execution as proposals could introduce incorrect or misleading guidance into skills. <br>
-Mitigation: Review and scan skill before deployment. <br>
+Mitigation: Review and scan skill before deployment. SHAP guidance requires reference and output selection, bounded inference authorization, row alignment, reconstruction and stability checks. Attributions are not causal effects or business interventions; simulated tests are not live model validation. <br>
 
 ## Reference(s): <br>
 - [references/pql.md](references/pql.md) <br>
+- [references/shap.md](references/shap.md) <br>
 - [references/in-process.md](references/in-process.md) <br>
 
 
