@@ -130,7 +130,9 @@ rather than assuming an order.
 Every example here points at a NIM. With none to point at, the same client
 runs the model in this process: `SDMClient.in_process()` in place of the URL,
 and the rest unchanged. It is an extra, it loads the published weights, and on
-a CPU its numbers differ from a GPU's. All of that is in
+a CPU its numbers differ from a GPU's, sometimes by a tenth or more of a
+probability. So score every row you compare on one device, and set a threshold
+from scores made on the device that will apply it. All of that is in
 [`references/in-process.md`](references/in-process.md).
 
 ## Choosing the task
