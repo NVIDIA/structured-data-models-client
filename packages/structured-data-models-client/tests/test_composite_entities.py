@@ -10,7 +10,7 @@ from decimal import Decimal
 
 import pandas as pd
 import pytest
-from customer_journeys import PartialPartnerSource
+from customer_journeys import PartialPartnerSource, frame
 from generated_sources import arrow, opened
 
 from sdm_client import (
@@ -261,14 +261,14 @@ def test_a_repeated_tuple_key_in_frames_keeps_its_first_row_and_says_so():
     assert len(request.payloads[0]['predict']['instance_table']['rows']) == 1
 
 
-def test_a_repeated_tuple_key_in_a_source_is_one_example_and_never_scored():
-    """A source's repeated key is left in place: it is one context example,
-    and scoring it is refused, since which row is meant would be a guess.
-    Other budgets are scored.
+def test_a_repeated_tuple_key_in_a_source_is_one_example_and_scored():
+    """A source's repeated key, with keys unchecked, is one context example,
+    and scoring it answers with the row the source gives. Other budgets are
+    scored.
 
     Assumptions:
     - `('S0', 0)` is held twice, with the same target; the source does
-      not enforce the key and keys are not checked.
+      not enforce the key and keys are not checked, so nothing is counted.
     """
     schema = Schema.from_source(
         PartialPartnerSource({'Budget': arrow(rare_repeat(0.0))}),
@@ -278,11 +278,11 @@ def test_a_repeated_tuple_key_in_a_source_is_one_example_and_never_scored():
     query = PredictiveQuery(QUERY, schema)
     got = query.labels(1000)
     assert dict(zip(got.ENTITY, got.TARGET, strict=True)) == RARE_LABELS
-    with pytest.raises(StructuredDataError) as refused:
-        query.materialize(
-            indices=[('S0', 0)], model=KumoRelational(), num_context_samples=8
-        )
-    assert refused.value.details['reason'] == 'held_by_several_rows'
+    repeated = query.materialize(
+        indices=[('S0', 0)], model=KumoRelational(), num_context_samples=8
+    )
+    budget = frame(repeated.payloads[0]['predict']['related_tables']['Budget'])
+    assert list(zip(budget.StoreKey, budget.Month, strict=True)) == [('S0', 0)]
     request = query.materialize(
         indices=[('S1', 1)], model=KumoRelational(), num_context_samples=8
     )
@@ -293,6 +293,13 @@ def test_a_repeated_tuple_key_in_a_source_is_one_example_and_never_scored():
 def test_missing_tuple_parts_are_excluded_and_timed_ids_keep_nanos(
     source, requests_mock
 ):
+    """A row missing part of the key is no budget, and timed ids keep their
+    zone and nanoseconds. On the partner source a key held twice is scored.
+
+    Assumptions:
+    - Row 0 has no StoreKey; each Month is a zoned time with nanoseconds.
+    - The partner source's keys are unchecked, so nothing is counted.
+    """
     data = budgets()
     zone = 'America/New_York'
     base = pd.Timestamp('2024-11-03T05:30:00.123456789Z').tz_convert(zone)
@@ -346,20 +353,19 @@ def test_missing_tuple_parts_are_excluded_and_timed_ids_keep_nanos(
             num_context_samples=12,
         )
     if source == 'partial':
-        # A key the source holds twice is scored for no budget; the others
-        # still are.
+        # A key the source holds twice is scored as the row the source
+        # gives; the others still are.
         db.tables['Budget'] = arrow(
             pd.concat([data, data.iloc[[1]]], ignore_index=True)
         )
         twice = tuple(data.iloc[1][['StoreKey', 'Month']])
-        with pytest.raises(StructuredDataError) as refused:
-            q.materialize(
-                indices=[twice],
-                model=KumoRelational(),
-                anchor_time=anchor,
-                num_context_samples=12,
-            )
-        assert refused.value.details['reason'] == 'held_by_several_rows'
+        scored = q.materialize(
+            indices=[twice],
+            model=KumoRelational(),
+            anchor_time=anchor,
+            num_context_samples=12,
+        )
+        assert len(scored.payloads[0]['predict']['instance_table']['rows']) == 1
         again = q.materialize(
             indices=select,
             model=KumoRelational(),

@@ -183,7 +183,7 @@ def _names_the_cores(wire: Any) -> bool:
     if isinstance(wire, Mapping) and wire.get('request') in _CORES_REQUESTS:
         return True
     if isinstance(wire, Mapping):
-        if 'group' in wire or 'mask' in wire or 'derived_time' in wire:
+        if 'group' in wire or 'derived_time' in wire:
             return True
         return any(_names_the_cores(value) for value in wire.values())
     if isinstance(wire, list):
@@ -525,13 +525,6 @@ def _relation(wire: Mapping[str, Any], keys: _KeySetsRead) -> p.Relation:
         group=None
         if wire.get('group') is None
         else _grouped(wire['group'], keys),
-        mask=None
-        if wire.get('mask') is None
-        else p.Masked(
-            wire['mask']['column'],
-            tuple(wire['mask']['columns']),
-            _filter(wire['mask']['filter'], keys),
-        ),
         derived_time=None
         if wire.get('derived_time') is None
         else _derived_time(wire['derived_time'], keys),
@@ -835,13 +828,6 @@ def _write_relation(relation: p.Relation, keys: _KeySets) -> dict[str, Any]:
         if group.floats:
             given['floats'] = True
         wire['group'] = given
-    if relation.mask is not None:
-        mask = relation.mask
-        wire['mask'] = {
-            'column': mask.column,
-            'columns': list(mask.columns),
-            'filter': _write_filter(mask.filter, keys),
-        }
     if relation.derived_time is not None:
         time = relation.derived_time
         given = {

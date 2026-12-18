@@ -14,7 +14,7 @@ wherever a source is taken:
 
 The core checks rows from scans and samples against the query's own
 rules, so these reads may return more rows than a value filter holds for,
-but never fewer. Aggregate answers and masked/grouped relations must apply
+but never fewer. Aggregate answers and grouped relations must apply
 their complete filters and windows exactly; these cannot be repaired from
 rows locally. A filter kind the source does not declare
 (``Capabilities.filters``) is never sent to it; the core applies it to the
@@ -63,7 +63,6 @@ __all__ = [
     'PATH_VALUE',
     'Grouped',
     'GroupedSide',
-    'Masked',
     'DerivedTimeColumn',
     'DerivedTimeStep',
     'TimeReading',
@@ -382,9 +381,8 @@ class Capabilities:
         semantic_model: The semantic model the source is read through.
         derived_relations: Whether the source reads a derived
             :class:`Relation`.
-        grouped_relations: Whether the source reads typed grouped and masked
-            relations exactly, including member filters. Unlike scan
-            filters, these filters must not return extra members.
+        grouped_relations: Whether the source reads typed grouped
+            relations exactly.
         derived_times: Whether the source reads typed derived time columns,
             following every link and preserving missing values.
         join_paths: Whether the source answers :class:`PathTotals` exactly,
@@ -610,7 +608,6 @@ class Relation:
         filter: The condition every row holds; ``None`` for every row.
         found: Whether ``columns`` are the ones the catalog found.
         group: A typed grouped relation; requires ``grouped_relations``.
-        mask: A typed exact column mask; requires ``grouped_relations``.
         derived_time: A typed appended clock; requires ``derived_times``.
     """
 
@@ -619,7 +616,6 @@ class Relation:
     filter: str | None = None
     found: bool = False
     group: Grouped | None = None
-    mask: Masked | None = None
     derived_time: DerivedTimeColumn | None = None
 
     def __post_init__(self) -> None:
@@ -691,21 +687,6 @@ class Grouped:
     def __post_init__(self) -> None:
         object.__setattr__(self, 'columns', tuple(self.columns))
         object.__setattr__(self, 'sides', tuple(self.sides))
-
-
-@dataclass(frozen=True)
-class Masked:
-    """Read ``column`` as null where ``filter`` does not hold exactly.
-
-    ``columns`` names every column of the relation, in order.
-    """
-
-    column: str
-    columns: tuple[str, ...]
-    filter: Filter
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, 'columns', tuple(self.columns))
 
 
 class KeySet:

@@ -23,7 +23,7 @@ ANCHOR = pd.Timestamp('2024-03-01')
 class OptimizedSource(InMemorySource):
     """Reference subset: exact path totals and typed relations, never SQL.
 
-    Ordinary scans can deliberately over-return and shuffle. Masked/grouped
+    Ordinary scans can deliberately over-return and shuffle. Grouped
     relations and aggregates always evaluate their complete operation exactly.
     """
 
@@ -71,17 +71,6 @@ class OptimizedSource(InMemorySource):
             )
         else:
             table = self.tables[relation.table]
-        if relation.mask is not None:
-            mask = relation.mask
-            rows = table.to_pylist()
-            values = [
-                row[mask.column] if self.holds(row, mask.filter) else None
-                for row in rows
-            ]
-            at = table.schema.get_field_index(mask.column)
-            table = table.set_column(
-                at, mask.column, pa.array(values, type=table[mask.column].type)
-            )
         if relation.derived_time is not None:
             clock = relation.derived_time
             values = []
@@ -306,22 +295,46 @@ def test_optional_path_totals_match_bounded_fallback(aggregation, expected):
     assert reads[1] < reads[0]
 
 
+def test_a_condition_on_another_user_column_after_for_each_is_refused():
+    """`FOR EACH users.segment WHERE users.active = 1` is refused, saying to
+    move the condition inside an aggregation.
+
+    Assumptions:
+    - Users have no date, so the refusal names no count to write.
+    """
+    _, schema = fixture()
+    with pytest.raises(StructuredDataError) as refused:
+        PredictiveQuery(
+            'PREDICT SUM(events.amount, 0, 30, days) FOR EACH users.segment '
+            'WHERE users.active = 1',
+            schema,
+        ).labels(20, anchor_time=ANCHOR)
+    said = str(refused.value)
+    reason = refused.value.details['reason']
+    assert reason == 'PQL_JOIN_EVENT_COLUMN_IN_ENTITY_FILTER', said
+    assert said.endswith('Move this condition inside an aggregation.'), said
+
+
 @pytest.mark.parametrize(
     'capabilities',
     [{}, {'paths': True}, {'groups': True}, {'paths': True, 'groups': True}],
 )
-def test_grouped_masked_paths_keep_duplicate_facts_and_filters(capabilities):
+def test_grouped_paths_keep_duplicate_facts_and_filters(capabilities):
     """Each segment adds up its active users' events, duplicates kept,
     whatever the source declares; only a source declaring grouped relations
     is asked for the table of segments.
 
     Assumptions:
+    - The condition on `users.active` sits inside the sum.
+    - Each segment has one active user, whose events in the window amount
+      to 2, -1 and 5 (counted by hand).
     - A grouped answer holds only the distinct values.
     - Scans return extra rows (`extra`), so the core applies its filters.
     """
     source, schema = fixture(extra=True, **capabilities)
     labels = PredictiveQuery(
-        'PREDICT SUM(events.amount, 0, 30, days) FOR EACH users.segment WHERE users.active = 1',
+        'PREDICT SUM(events.amount WHERE users.active = 1, 0, 30, days) '
+        'FOR EACH users.segment',
         schema,
     ).labels(20, anchor_time=ANCHOR)
     assert labels.set_index('ENTITY').TARGET.to_dict() == {0: 6, 1: 6, 2: 6}

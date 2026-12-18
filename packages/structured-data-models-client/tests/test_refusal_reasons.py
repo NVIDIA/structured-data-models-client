@@ -159,3 +159,68 @@ def test_every_error_class_has_a_reason(error):
     - None of these constructors takes a reason.
     """
     assert error.reason is None
+
+
+@pytest.mark.parametrize('route', ROUTES)
+def test_labels_of_an_anchor_before_the_data_have_not_enough_history(
+    route, tmp_path
+):
+    """`labels` of an anchor before the first sale are refused for want of
+    history, as `materialize` refuses them; `details['reason']` keeps the
+    labels' own words.
+
+    Assumptions:
+    - The first sale is in late 2023; the anchor is in 2020.
+    """
+    with described(route, purchases(), tmp_path) as schema:
+        error = refused(
+            lambda: PredictiveQuery(PER_CUSTOMER, schema).labels(
+                10, anchor_time=pd.Timestamp('2020-01-01')
+            )
+        )
+    assert error.reason == 'not_enough_history'
+    assert error.details['reason'] == 'anchor precedes available data'
+
+
+def test_labels_with_no_entity_at_the_anchor_have_not_enough_history():
+    """`labels` at an anchor before any customer joined are refused for
+    want of history.
+
+    Assumptions:
+    - Frames. Every customer joined on 2030-01-01, and `joined` is the
+      customers' time column; the anchor is `ANCHOR`, in 2024.
+    """
+    tables = purchases()
+    tables['Customers']['joined'] = pd.Timestamp('2030-01-01')
+    with described('frames', tables, None) as schema:
+        schema['Customers'].time_column = 'joined'
+        error = refused(
+            lambda: PredictiveQuery(PER_CUSTOMER, schema).labels(
+                10, anchor_time=ANCHOR
+            )
+        )
+    assert error.reason == 'not_enough_history'
+    assert error.details['reason'] == 'no entity is eligible at the anchor'
+
+
+@pytest.mark.parametrize('route', ROUTES)
+def test_labels_of_a_forecast_for_a_key_not_in_the_table_are_an_unknown_value(
+    route, tmp_path
+):
+    """`labels` of a forecast for a customer the query names and the table
+    does not hold are refused as an unknown value.
+
+    Assumptions:
+    - No customer has the key 99.
+    """
+    query = (
+        'PREDICT SUM(Sales.Amount, 0, 7, days) FORECAST 2 TIMEFRAMES '
+        'FOR Customers.CustomerKey = 99'
+    )
+    with described(route, purchases(), tmp_path) as schema:
+        error = refused(
+            lambda: PredictiveQuery(query, schema).labels(
+                10, anchor_time=ANCHOR
+            )
+        )
+    assert error.reason == 'unknown_value'

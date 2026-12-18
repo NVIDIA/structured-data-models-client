@@ -998,7 +998,7 @@ for _query_name, _query in (('temporal', TEMPORAL), ('static', STATIC)):
         scenario(
             f'keys.score.{_query_name}.{"-".join(_ids)}',
             'keys',
-            'an id two rows hold cannot be scored; one row holds can'
+            'keys unchecked: an id two rows hold is scored as the row given'
             if 'u007' in _ids
             else 'an id one row holds is scored beside a repeated key',
             _scores(_query, _ids),
@@ -1375,7 +1375,8 @@ scenario(
 scenario(
     'described.by-hand.a-repeated-id',
     'described',
-    'a schema by hand over a repeated key: an id two rows hold is refused',
+    'a schema by hand over a repeated key counts nothing: an id two rows '
+    'hold is scored',
     _schema_variant('by-hand', TEMPORAL, ['u001', 'u007']),
     frames=lambda: _users_and_orders_with(_repeating('u007')),
 )

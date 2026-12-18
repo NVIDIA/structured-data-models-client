@@ -463,11 +463,22 @@ def _unchecked(build: Build, users: pd.DataFrame) -> Schema:
 
 
 @pytest.mark.parametrize('query', [TEMPORAL, STATIC])
-def test_an_id_two_rows_hold_cannot_be_scored(build: Build, query: str) -> None:
+def test_an_id_two_rows_hold_is_scored_when_keys_are_unchecked(
+    build: Build, query: str
+) -> None:
+    """With keys unchecked, an id two rows hold is scored beside another.
+
+    Assumptions:
+    - ``u007`` is held by two identical rows; nothing was counted, so the
+      core reads it as the row the source gives.
+    """
     schema = _unchecked(build, _repeating('u007'))
 
-    with pytest.raises(StructuredDataError, match=r"Cannot score 'u007'"):
-        _materialize(schema, query, ['u001', 'u007'], seed=7)
+    table = _materialize(schema, query, ['u001', 'u007'], seed=7)['predict'][
+        'instance_table'
+    ]
+    entity = table['columns'].index('__kumo_entity_ref_0')
+    assert [row[entity] for row in table['rows']] == ['u001', 'u007']
     assert _materialize(schema, query, ['u001'], seed=7)['predict']
 
 

@@ -854,21 +854,96 @@ def test_one_column_of_the_key_names_groups_on_frames_as_on_a_source(
 
 @pytest.mark.parametrize('route', ['frames', 'duckdb'])
 @pytest.mark.parametrize('aggregation', ['SUM', 'AVG'])
-def test_a_sum_or_mean_of_one_column_of_the_key_is_refused(
+def test_a_sum_or_mean_of_a_number_part_of_the_key_is_answered(
     route, aggregation, tmp_path
 ):
-    """`offers.offer_id`, one column of the key, is an ID on frames as on a
-    source: its sum and its mean are refused as an aggregation of a key.
+    """`offers.offer_id`, a part of the key stored as whole numbers and in
+    no link of one column, is summed and averaged as the numbers it holds,
+    as computed directly.
 
     Assumptions:
-    - No semantic type is declared on `offers.offer_id`.
+    - An offer counts toward its product at its listing time.
+    - A product with no offer in the window sums to 0 and is no example
+      of an average.
     """
     schema, _ = described(route, tmp_path)
     query = (
         f'PREDICT {aggregation}(offers.offer_id, 0, 30, days) '
         'FOR EACH products.product_id'
     )
+    labels = context_labels(query, schema)
+    rows = offers()
+    want = []
+    for entity, anchor in zip(labels.entity, labels.anchor, strict=True):
+        held = rows[
+            (rows['product_id'] == entity)
+            & (rows['listed'] > anchor)
+            & (rows['listed'] <= anchor + WINDOW)
+        ]['offer_id']
+        want.append(
+            float(held.sum()) if aggregation == 'SUM' else float(held.mean())
+        )
+    assert len(labels), 'no context rows'
+    assert labels.label.tolist() == want, labels
+    assert any(want)
+
+
+@pytest.mark.parametrize('route', ['frames', 'duckdb'])
+@pytest.mark.parametrize('column', ['lines.line_id', 'offers.product_id'])
+def test_a_sum_of_a_key_or_of_a_linked_part_of_one_is_refused(
+    route, column, tmp_path
+):
+    """A sum of a key of one column, or of a key part that also ends a
+    link of one column, is refused as an aggregation of a key.
+
+    Assumptions:
+    - `lines.line_id` is the key of `lines`; `offers.product_id`, a part
+      of the key of `offers`, also links offers to products.
+    """
+    schema, _ = described(route, tmp_path)
+    query = f'PREDICT SUM({column}, 0, 30, days) FOR EACH sellers.seller_id'
     assert refused(query, schema) == 'PQL_TYPE_AGGREGATION_ON_KEY_COLUMN'
+
+
+@pytest.mark.parametrize('route', ['frames', 'duckdb'])
+def test_a_sum_of_a_text_part_of_the_key_is_refused(route, tmp_path):
+    """A sum of a key part stored as text is refused as a sum of what is
+    no number.
+
+    Assumptions:
+    - `stock` is keyed by `(store, bin)`, `bin` text; `stock.store` links
+      to `stores`.
+    """
+    from generated_sources import opened
+
+    tables = {
+        'stores': pd.DataFrame({'store': [1, 2]}),
+        'stock': pd.DataFrame(
+            {
+                'store': [1, 1, 2],
+                'bin': ['x', 'y', 'x'],
+                'at': pd.to_datetime(
+                    ['2024-03-05', '2024-03-06', '2024-03-07']
+                ),
+            }
+        ),
+    }
+    options: dict[str, Any] = dict(
+        primary_keys={'stores': 'store', 'stock': ('store', 'bin')},
+        time_columns={'stores': None, 'stock': 'at'},
+        relationships=[Relationship('stock', 'store', 'stores', 'store')],
+    )
+    with opened(route, tables, tmp_path) as db, warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        schema = (
+            Schema.from_data(tables, **options)
+            if db is None
+            else Schema.from_source(db, **options)
+        )
+        reason = refused(
+            'PREDICT SUM(stock.bin, 0, 30, days) FOR EACH stores.store', schema
+        )
+    assert reason == 'PQL_TYPE_AGGREGATION_NEEDS_NUMERIC'
 
 
 # --- every part of a key folds exactly -------------------------------------

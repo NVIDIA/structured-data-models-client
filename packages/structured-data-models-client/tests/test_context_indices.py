@@ -5,6 +5,7 @@
 """Callers select the labelled examples independently of the rows to score."""
 
 import os
+import warnings
 from contextlib import contextmanager, nullcontext
 
 import pandas as pd
@@ -504,6 +505,28 @@ def test_selected_temporal_context_keeps_scored_entities_past_windows(
             assert {19, 20} <= set(past.__kumo_entity_ref_0)
 
 
+#: The segment of the row of key 76 each source returns first, by hand.
+#: Frames, DuckDB, SQLite, Postgres and the custom source give rows in the
+#: order written: row 76, Gold, before row 120, Diamond. The partner
+#: sources shuffle, row i to place (i * 7919) % 104729: row 120 at 7719
+#: comes before row 76 at 78199.
+FIRST_OF_76 = {
+    'frames': 'Gold',
+    'duckdb': 'Gold',
+    'sqlite': 'Gold',
+    'postgres': 'Gold',
+    'custom': 'Gold',
+    'partner': 'Diamond',
+    'partial': 'Diamond',
+}
+
+#: The second row of key 76 said dropped: 120 customers and that row.
+DROPPED_76 = (
+    '[FRAME_SCHEMA] The graph was built without some of the rows: '
+    '[Customers: 1 of 121 rows dropped (1 with a repeated primary key)]'
+)
+
+
 @pytest.mark.parametrize('source', SOURCES)
 @pytest.mark.parametrize(
     'case', ['missing', 'null', 'duplicate_source', 'repeated_selection']
@@ -511,6 +534,17 @@ def test_selected_temporal_context_keeps_scored_entities_past_windows(
 def test_explicit_context_ids_are_resolved_before_example_filtering(
     source, case, tmp_path
 ):
+    """Selected context ids are read before examples are filtered. An id
+    the table lacks, or no id, is refused. An id selected twice is one
+    example. An id two rows hold is one example, labelled from the first
+    row the source returns. On a source, the run warns that the other row
+    was dropped.
+
+    Assumptions:
+    - Customer k is Gold when k is even and Silver when odd.
+    - For ``duplicate_source``, a second row of key 76, Diamond, is
+      written last, and the schema counts that one repeat.
+    """
     data = customers()
     if case == 'duplicate_source':
         data = pd.concat(
@@ -524,19 +558,22 @@ def test_explicit_context_ids_are_resolved_before_example_filtering(
     }[case]
     with described(source, tmp_path, data) as schema:
         query = PredictiveQuery(QUERY, schema)
-        if case == 'repeated_selection' or (
-            case == 'duplicate_source' and source == 'frames'
-        ):
-            request = query.materialize(
-                indices=SCORED, context_indices=selected, model=KumoRelational()
-            )
+        if case in ('repeated_selection', 'duplicate_source'):
+            with warnings.catch_warnings(record=True) as said:
+                warnings.simplefilter('always')
+                request = query.materialize(
+                    indices=SCORED,
+                    context_indices=selected,
+                    model=KumoRelational(),
+                )
             context = frame(request.payloads[0]['context']['instance_table'])
-            assert dict(
-                zip(context.__kumo_entity_ref_0, context.TARGET, strict=True)
-            ) == {
-                76: 'Gold',
-                77: 'Silver',
-            }
+            got = zip(context.__kumo_entity_ref_0, context.TARGET, strict=True)
+            labels = {76: 'Gold', 77: 'Silver'}
+            if case == 'duplicate_source':
+                labels[76] = FIRST_OF_76[source]
+            assert dict(got) == labels
+            if case == 'duplicate_source' and source != 'frames':
+                assert DROPPED_76 in [str(w.message) for w in said]
         else:
             with pytest.raises(StructuredDataError) as caught:
                 query.materialize(
@@ -546,11 +583,7 @@ def test_explicit_context_ids_are_resolved_before_example_filtering(
                 )
             assert caught.value.code == 'INVALID_REQUEST'
             assert caught.value.details.get('field') == 'context_indices'
-            assert caught.value.details.get('reason') == (
-                'held_by_several_rows'
-                if case == 'duplicate_source'
-                else 'not_in_table'
-            )
+            assert caught.value.details.get('reason') == 'not_in_table'
 
 
 @pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])

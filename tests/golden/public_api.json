@@ -850,7 +850,6 @@
       "KeySet",
       "Lookup",
       "MATCHES_COLUMN",
-      "Masked",
       "NeighborLimit",
       "Neighbors",
       "NotNull",
@@ -1262,13 +1261,6 @@
         "kind": "str",
         "value": "__kumo_matches__"
       },
-      "Masked": {
-        "bases": [],
-        "kind": "class",
-        "public_attributes": [],
-        "public_methods": {},
-        "signature": "(column: 'str', columns: 'tuple[str, ...]', filter: 'Filter') -> None"
-      },
       "NeighborLimit": {
         "kind": "Union"
       },
@@ -1441,11 +1433,10 @@
           "filter",
           "found",
           "group",
-          "mask",
           "table"
         ],
         "public_methods": {},
-        "signature": "(parts: 'tuple[str, ...]', columns: 'tuple[RelationColumn, ...]' = (), filter: 'str | None' = None, found: 'bool' = False, group: 'Grouped | None' = None, mask: 'Masked | None' = None, derived_time: 'DerivedTimeColumn | None' = None) -> None"
+        "signature": "(parts: 'tuple[str, ...]', columns: 'tuple[RelationColumn, ...]' = (), filter: 'str | None' = None, found: 'bool' = False, group: 'Grouped | None' = None, derived_time: 'DerivedTimeColumn | None' = None) -> None"
       },
       "RelationColumn": {
         "bases": [],

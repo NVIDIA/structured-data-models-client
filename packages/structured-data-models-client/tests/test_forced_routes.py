@@ -25,7 +25,14 @@ def _require_database(database):
 
 @pytest.mark.parametrize('key', KEYS)
 def test_connector_schema_decisions(key: str, tmp_path: Path) -> None:
-    """Each connector case enforces its schema or materialization contract."""
+    """Each connector case enforces its schema or materialization contract.
+
+    Assumptions:
+    - Each case loads its tables into a fresh database first.
+    - A schema that counts no repeats (keys unchecked, or built by hand)
+      reads a key two rows hold as the row the source gives, so an id
+      two rows hold is scored.
+    """
     name, database = key.rsplit('@', 1)
     _require_database(database)
     found = R.SCENARIOS[name]
@@ -122,17 +129,15 @@ def _assert_keys(scenario, actual):
     name = scenario.name
     _assert_key_outcome(name, actual)
     if name.startswith('keys.score.'):
+        # Keys unchecked: u007, held by two rows, is scored too.
         ids = name.rsplit('.', 1)[1].split('-')
-        if 'u007' in ids:
-            assert actual['code'] == 'INVALID_REQUEST'
-        else:
-            columns = actual['predict']['columns']
-            entity = columns.index('__kumo_entity_ref_0')
-            assert [
-                json.loads(row)[entity] for row in actual['predict']['rows']
-            ] == ids
-            assert 'TARGET' not in columns
-            assert actual['parts'] == 1
+        columns = actual['predict']['columns']
+        entity = columns.index('__kumo_entity_ref_0')
+        assert [
+            json.loads(row)[entity] for row in actual['predict']['rows']
+        ] == ids
+        assert 'TARGET' not in columns
+        assert actual['parts'] == 1
         return
     if name.endswith('declared-in-the-catalog'):
         assert actual['tables']['users']['primary_key'] == 'user_id'
@@ -227,14 +232,14 @@ def _assert_described(name, actual):
         _assert_payload(
             actual, name.endswith('.static'), ['u001', 'u002', 'u003']
         )
+    elif name.endswith('a-repeated-id'):
+        # A schema by hand counts no repeats: u007, held twice, is scored.
+        _assert_payload(actual, False, ['u001', 'u007'])
     else:
+        assert name.endswith('a-missing-table')
         assert actual['outcome'] == 'refusal'
         assert actual['code'] == 'INVALID_REQUEST'
-        if name.endswith('a-missing-table'):
-            assert 'nope' in actual['message'] and 'exist' in actual['message']
-        else:
-            assert name.endswith('a-repeated-id')
-            assert "Cannot score 'u007'" in actual['message']
+        assert 'nope' in actual['message'] and 'exist' in actual['message']
 
 
 def _assert_refusal(name, actual):
@@ -314,12 +319,8 @@ def _said(answer: dict[str, Any]) -> str:
 def _assert_key_outcome(name: str, first: Any) -> None:
     if name.startswith('keys.score.'):
         ids = name.rsplit('.', 1)[1].split('-')
-        if 'u007' in ids:
-            assert first['outcome'] == 'refusal'
-            assert "Cannot score 'u007'" in first['message']
-        else:
-            assert first['outcome'] == 'payload'
-            assert len(first['predict']['rows']) == len(ids)
+        assert first['outcome'] == 'payload'
+        assert len(first['predict']['rows']) == len(ids)
     elif name.startswith('keys.'):
         users = first.get('tables', {}).get('users', {})
         if name.endswith('.unchecked'):

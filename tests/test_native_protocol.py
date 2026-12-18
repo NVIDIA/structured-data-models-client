@@ -168,11 +168,17 @@ def test_the_core_speaks_the_locked_version_and_refuses_a_mismatched_host() -> (
 def test_relation_sources_are_explicit_parts_and_derived_fields_are_optional() -> (
     None
 ):
+    """A relation names its source by explicit parts; every other field,
+    the table of groups and the derived time among them, is optional.
+
+    Assumptions:
+    - The schema is the current contract's.
+    """
     relation = _strip(_current_schema()['$defs']['Relation'])
     assert relation['type'] == 'object'
     assert relation['required'] == ['source']
     assert relation['additionalProperties'] is False
-    # `group` and `mask` are the core's own relations of a column's values
+    # `group` is the core's own relation of a column's values
     # (`per-value-entities.md`), and `derived_time` its derived time,
     # optional like the derived fields.
     assert set(relation['properties']) == {
@@ -181,7 +187,6 @@ def test_relation_sources_are_explicit_parts_and_derived_fields_are_optional() -
         'filter',
         'found',
         'group',
-        'mask',
         'derived_time',
     }
     assert relation['properties']['source'] == {
