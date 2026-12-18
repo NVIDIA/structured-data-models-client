@@ -23,7 +23,7 @@ ANCHOR = pd.Timestamp('2024-03-01')
 class OptimizedSource(InMemorySource):
     """Reference subset: exact path totals and typed relations, never SQL.
 
-    Ordinary scans can deliberately over-return and shuffle. Grouped
+    Ordinary scans can deliberately over-return and shuffle. Masked/grouped
     relations and aggregates always evaluate their complete operation exactly.
     """
 
@@ -54,23 +54,71 @@ class OptimizedSource(InMemorySource):
 
     def relation(self, relation):
         if relation.group is not None:
-            # The distinct non-null values across sides, and nothing else.
+            # The distinct non-null values across sides, each with its
+            # member rows' count and, where the members have a time, the
+            # earliest one.
             group = relation.group
-            values = set()
+            values, members = set(), []
             dtype = None
             for side in group.sides:
                 table = self.relation(side.table)
                 dtype = table[side.columns[0]].type
-                values.update(
-                    value
-                    for value in table[side.columns[0]].to_pylist()
-                    if value is not None
+                for row in table.to_pylist():
+                    value = row[side.columns[0]]
+                    if value is None:
+                        continue
+                    values.add(value)
+                    if side.members:
+                        time = (
+                            row[side.columns[1]]
+                            if len(side.columns) > 1
+                            else None
+                        )
+                        if (
+                            group.cutoff is None
+                            or time is not None
+                            and pd.Timestamp(time).value <= group.cutoff
+                        ):
+                            members.append((value, time))
+            ordered = sorted(values)
+            arrays = [
+                pa.array(ordered, type=dtype),
+                pa.array(
+                    [sum(v == value for v, _ in members) for value in ordered],
+                    type=pa.int64(),
+                ),
+            ]
+            if len(group.columns) > 2:
+                arrays.append(
+                    pa.array(
+                        [
+                            min(
+                                (
+                                    t
+                                    for v, t in members
+                                    if v == value and t is not None
+                                ),
+                                default=None,
+                            )
+                            for value in ordered
+                        ],
+                        type=pa.timestamp('ns'),
+                    )
                 )
-            table = pa.Table.from_arrays(
-                [pa.array(sorted(values), type=dtype)], names=group.columns
-            )
+            table = pa.Table.from_arrays(arrays, names=group.columns)
         else:
             table = self.tables[relation.table]
+        if relation.mask is not None:
+            mask = relation.mask
+            rows = table.to_pylist()
+            values = [
+                row[mask.column] if self.holds(row, mask.filter) else None
+                for row in rows
+            ]
+            at = table.schema.get_field_index(mask.column)
+            table = table.set_column(
+                at, mask.column, pa.array(values, type=table[mask.column].type)
+            )
         if relation.derived_time is not None:
             clock = relation.derived_time
             values = []
@@ -237,7 +285,10 @@ class OptimizedSource(InMemorySource):
         )
 
 
-def fixture(**capabilities):
+def fixture(joined=False, **capabilities):
+    """Six users in three segments and their events, on an
+    `OptimizedSource` declaring `capabilities`; where `joined`, each user
+    has a time column, `joined`, 100 days before ANCHOR."""
     users = pa.table(
         {
             'uid': range(6),
@@ -245,6 +296,10 @@ def fixture(**capabilities):
             'active': [1, 0, 1, 0, 1, 0],
         }
     )
+    if joined:
+        users = users.append_column(
+            'joined', pa.array([ANCHOR - pd.Timedelta(days=100)] * 6)
+        )
     events = pa.table(
         {
             'eid': range(42),
@@ -268,7 +323,7 @@ def fixture(**capabilities):
     schema = Schema.from_source(
         source,
         primary_keys={'users': 'uid', 'events': 'eid'},
-        time_columns={'events': 'day'},
+        time_columns={'events': 'day', 'users': 'joined' if joined else None},
         relationships=[Relationship('events', 'uid', 'users', 'uid')],
     )
     source.requests.clear()
@@ -328,7 +383,7 @@ def test_grouped_paths_keep_duplicate_facts_and_filters(capabilities):
     - The condition on `users.active` sits inside the sum.
     - Each segment has one active user, whose events in the window amount
       to 2, -1 and 5 (counted by hand).
-    - A grouped answer holds only the distinct values.
+    - A grouped answer holds each value with its member rows' count.
     - Scans return extra rows (`extra`), so the core applies its filters.
     """
     source, schema = fixture(extra=True, **capabilities)
@@ -342,6 +397,50 @@ def test_grouped_paths_keep_duplicate_facts_and_filters(capabilities):
         isinstance(r, p.Scan) and r.table.group is not None
         for r in source.requests
     ) == capabilities.get('groups', False)
+
+
+@pytest.mark.parametrize(
+    'joined, columns, side',
+    [
+        (False, ('segment', '__kumo_rows'), ('segment',)),
+        (
+            True,
+            ('segment', '__kumo_rows', '__kumo_first'),
+            ('segment', 'joined'),
+        ),
+    ],
+    ids=['untimed', 'timed'],
+)
+def test_a_source_building_the_table_of_groups_counts_each_group_s_members(
+    joined, columns, side
+):
+    """A source declaring grouped relations is asked for each segment with
+    its member rows' count and, where the members have a time, the first
+    one; the member side is marked, and no cutoff, stored time or mask is
+    sent. Each segment adds up its users' events.
+
+    Assumptions:
+    - Each user's events in the window amount to 2, -1 and 5, and each
+      segment holds two users: 12 a segment (counted by hand).
+    - Where `joined`, every user joined 100 days before ANCHOR.
+    """
+    source, schema = fixture(joined=joined, extra=True, groups=True)
+    labels = PredictiveQuery(
+        'PREDICT SUM(events.amount, 0, 30, days) FOR EACH users.segment',
+        schema,
+    ).labels(20, anchor_time=ANCHOR)
+    assert labels.set_index('ENTITY').TARGET.to_dict() == {0: 12, 1: 12, 2: 12}
+    grouped = [
+        r.table
+        for r in source.requests
+        if isinstance(r, p.Scan) and r.table.group is not None
+    ]
+    assert grouped, source.requests
+    for relation in grouped:
+        group = relation.group
+        assert group.columns == columns
+        assert [(s.columns, s.members) for s in group.sides] == [(side, True)]
+        assert (group.cutoff, group.stored, relation.mask) == (None, None, None)
 
 
 def test_filtered_aggregate_does_not_use_path_totals_and_limits_still_apply():

@@ -247,6 +247,25 @@ def test_a_timestamp_part_is_asked_and_answered_in_its_tuple(
     assert all(type(item.id[1]) is pd.Timestamp for item in result.items)
 
 
+@pytest.mark.parametrize('source', [*SOURCES, 'sqlite'])
+def test_a_time_part_is_a_pandas_timestamp_on_every_source(
+    source: str, tmp_path: Path
+) -> None:
+    """`labels` names each combination of `customers.(segment, born)` by a
+    tuple whose time part is a pandas Timestamp, on every source, with the
+    hand count.
+
+    Assumptions:
+    - `born` is a timestamp column; SQLite holds it as text.
+    - The labels are counted by hand (`BORN_AT_ANCHOR`).
+    """
+    with ExitStack() as held:
+        schema = Shop(source, tmp_path, held).schema()
+        got = labels_at_anchor(SUM + '(segment, born)', schema)
+    assert got == BORN_AT_ANCHOR
+    assert all(type(entity[1]) is pd.Timestamp for entity in got), got
+
+
 def test_max_groups_counts_combinations(shop: Shop) -> None:
     """Three combinations of two cities and two segments are three groups.
     At `max_groups` 3 the request is answered, and says so once.

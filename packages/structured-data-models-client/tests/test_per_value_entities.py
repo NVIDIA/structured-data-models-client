@@ -695,6 +695,13 @@ def test_minus_zero_and_zero_are_one_value():
 
 
 def test_a_column_that_can_change_is_read_as_it_is_now_and_warns():
+    """A value column is read as it is now, and the run says so; it advises
+    a column of another table only where the query counts that table.
+
+    Assumptions:
+    - The status count counts transactions alone; the city sum counts
+      transactions.
+    """
     request, caught = materialize(
         'PREDICT COUNT(transactions.*, 0, 30, days) '
         'FOR EACH transactions.status',
@@ -715,8 +722,15 @@ def test_a_column_that_can_change_is_read_as_it_is_now_and_warns():
     assert mentioning(caught, 'transactions.status', 'is read as it is now'), (
         caught
     )
+    # The query counts only the table holding the status, so no other
+    # table's column is advised.
+    assert not mentioning(caught, 'transactions.status', 'use a column of'), (
+        caught
+    )
     _, said = materialize(SUM_PER_CITY + CITY, schema(), ['Paris'])
     assert mentioning(said, CITY, 'is read as it is now'), said
+    # It counts transactions, whose own column keeps each row's value.
+    assert mentioning(said, CITY, "use a column of 'transactions'"), said
 
 
 # --- explicit indices that name no value ------------------------------------
@@ -948,6 +962,33 @@ def test_a_date_column_gives_the_same_groups_and_labels_on_duckdb_as_on_frames()
         ]
         found.append(sorted_rows(labels))
     assert found[0] == found[1]
+
+
+@pytest.mark.parametrize('source', ['frames', 'duckdb', 'sqlite'])
+def test_a_date_group_s_labels_name_each_date_by_its_midnight(source, tmp_path):
+    """`labels` names each group of a DATE column by the timestamp of its
+    midnight, on DuckDB and SQLite as on frames, each with the hand count.
+
+    Assumptions:
+    - DuckDB holds `cohort` as DATE, SQLite as text, frames as dates.
+    - The labels are counted by hand (`COHORT_LABELS`).
+    """
+    from test_linked_dates import described
+
+    data = {'customers': with_cohorts(), 'transactions': transactions()}
+    options = {
+        'relationships': [LINK],
+        'primary_keys': KEYS,
+        'time_columns': TIMES,
+    }
+    with described(source, data, options, tmp_path) as held:
+        labels = PredictiveQuery(
+            f'{SUM_PER_CITY}customers.cohort', held
+        ).labels(30, anchor_time=ANCHOR)
+    assert all(type(day) is pd.Timestamp for day in labels.ENTITY), labels
+    assert sorted(zip(labels.ENTITY, labels.TARGET, strict=True)) == (
+        COHORT_LABELS
+    )
 
 
 def test_a_list_column_is_refused_saying_why_and_what_to_do():

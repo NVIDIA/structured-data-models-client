@@ -14,7 +14,7 @@ wherever a source is taken:
 
 The core checks rows from scans and samples against the query's own
 rules, so these reads may return more rows than a value filter holds for,
-but never fewer. Aggregate answers and grouped relations must apply
+but never fewer. Aggregate answers and masked/grouped relations must apply
 their complete filters and windows exactly; these cannot be repaired from
 rows locally. A filter kind the source does not declare
 (``Capabilities.filters``) is never sent to it; the core applies it to the
@@ -63,6 +63,10 @@ __all__ = [
     'PATH_VALUE',
     'Grouped',
     'GroupedSide',
+    'Masked',
+    'Membership',
+    'MembershipPart',
+    'MembershipStep',
     'DerivedTimeColumn',
     'DerivedTimeStep',
     'TimeReading',
@@ -381,8 +385,13 @@ class Capabilities:
         semantic_model: The semantic model the source is read through.
         derived_relations: Whether the source reads a derived
             :class:`Relation`.
-        grouped_relations: Whether the source reads typed grouped
-            relations exactly.
+        grouped_relations: Whether the source reads typed grouped and masked
+            relations exactly, including member filters and cutoffs. Unlike
+            scan filters, these filters must not return extra members.
+        group_memberships: Whether the source reads the core's typed
+            membership relations of a group across tables exactly
+            (:attr:`Relation.membership`). Left out, the core builds them
+            from its own bounded reads.
         derived_times: Whether the source reads typed derived time columns,
             following every link and preserving missing values.
         join_paths: Whether the source answers :class:`PathTotals` exactly,
@@ -444,6 +453,7 @@ class Capabilities:
     grouped_relations: bool = False
     derived_times: bool = False
     join_paths: bool = False
+    group_memberships: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -491,6 +501,7 @@ class Capabilities:
             'reread_tables_every_run',
             'derived_relations',
             'grouped_relations',
+            'group_memberships',
             'derived_times',
             'join_paths',
             'sample_by_row_count',
@@ -608,7 +619,10 @@ class Relation:
         filter: The condition every row holds; ``None`` for every row.
         found: Whether ``columns`` are the ones the catalog found.
         group: A typed grouped relation; requires ``grouped_relations``.
+        mask: A typed exact column mask; requires ``grouped_relations``.
         derived_time: A typed appended clock; requires ``derived_times``.
+        membership: The typed membership rows of a group across tables;
+            requires ``group_memberships``.
     """
 
     parts: tuple[str, ...]
@@ -616,7 +630,9 @@ class Relation:
     filter: str | None = None
     found: bool = False
     group: Grouped | None = None
+    mask: Masked | None = None
     derived_time: DerivedTimeColumn | None = None
+    membership: Membership | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'parts', tuple(self.parts))
@@ -662,10 +678,11 @@ class DerivedTimeColumn:
 
 @dataclass(frozen=True)
 class GroupedSide:
-    """A relation whose values a :class:`Grouped` holds, in ``columns[0]``."""
+    """Values in ``columns[0]``, then the member time column where given."""
 
     table: Relation
     columns: tuple[str, ...]
+    members: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'columns', tuple(self.columns))
@@ -673,20 +690,85 @@ class GroupedSide:
 
 @dataclass(frozen=True)
 class Grouped:
-    """One row per distinct non-null value across sides, and nothing else.
+    """Distinct non-null values across sides, member counts, and first time.
 
-    ``columns`` names the value, the relation's key. Text uses UTF-8 byte
-    order when ``binary_order``; ``floats`` normalizes -0.0 to 0.0.
+    ``columns`` names the value, count, and optional earliest time columns.
+    Count only member rows at or before ``cutoff`` (zone-less nanoseconds),
+    or ``stored`` for sources comparing stored text clocks. Text uses UTF-8
+    byte order when ``binary_order``; ``floats`` normalizes -0.0 to 0.0.
     """
 
     columns: tuple[str, ...]
     sides: tuple[GroupedSide, ...]
+    cutoff: int | None = None
+    stored: Value | None = None
     binary_order: bool = False
     floats: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'columns', tuple(self.columns))
         object.__setattr__(self, 'sides', tuple(self.sides))
+
+
+@dataclass(frozen=True)
+class Masked:
+    """Read ``column`` as null where ``filter`` does not hold exactly.
+
+    ``columns`` names every column of the relation, in order.
+    """
+
+    column: str
+    columns: tuple[str, ...]
+    filter: Filter
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'columns', tuple(self.columns))
+
+
+@dataclass(frozen=True)
+class MembershipStep:
+    """The rows of ``table`` whose ``to`` equals the column ``from_`` of the
+    rows so far, up a link or down it alike."""
+
+    from_: str
+    table: Relation
+    to: str
+
+
+@dataclass(frozen=True)
+class MembershipPart:
+    """One part of a group across tables: the ``steps`` from the summed
+    table, none for its own column, and the ``column`` read on the rows the
+    last step reaches."""
+
+    steps: tuple[MembershipStep, ...]
+    column: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'steps', tuple(self.steps))
+
+
+@dataclass(frozen=True)
+class Membership:
+    """The membership rows of a group across tables, each once.
+
+    Every row of ``summed`` is followed along each part's steps to the rows
+    they reach, joined on equal values; a row with no ``key``, a null or a
+    link naming no row on a step, or a missing part value gives none.
+    ``columns`` names its columns in order: the summed row's ``key``, each
+    part's value, then, where ``time`` is given, the summed row's ``time``,
+    each as the source holds it.
+    """
+
+    summed: Relation
+    key: str
+    parts: tuple[MembershipPart, ...]
+    columns: tuple[str, ...]
+    time: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'parts', tuple(self.parts))
+        object.__setattr__(self, 'columns', tuple(self.columns))
 
 
 class KeySet:

@@ -183,7 +183,12 @@ def _names_the_cores(wire: Any) -> bool:
     if isinstance(wire, Mapping) and wire.get('request') in _CORES_REQUESTS:
         return True
     if isinstance(wire, Mapping):
-        if 'group' in wire or 'derived_time' in wire:
+        if (
+            'group' in wire
+            or 'mask' in wire
+            or 'derived_time' in wire
+            or 'membership' in wire
+        ):
             return True
         return any(_names_the_cores(value) for value in wire.values())
     if isinstance(wire, list):
@@ -232,6 +237,7 @@ def capabilities(declared: p.Capabilities) -> dict[str, Any]:
         'fallback_text_order': _named(declared.fallback_text_order),
         'derived_relations': declared.derived_relations,
         'grouped_relations': declared.grouped_relations,
+        'group_memberships': declared.group_memberships,
         'derived_times': declared.derived_times,
         'join_paths': declared.join_paths,
         'sample_rows': declared.sample_by_row_count,
@@ -298,6 +304,7 @@ def read_capabilities(wire: Mapping[str, Any]) -> p.Capabilities:
         else p.SemanticModel(view['name'], view['trust_expressions'] is True),
         derived_relations=wire.get('derived_relations') is True,
         grouped_relations=wire.get('grouped_relations') is True,
+        group_memberships=wire.get('group_memberships') is True,
         derived_times=wire.get('derived_times') is True,
         join_paths=wire.get('join_paths') is True,
         sample_by_row_count=wire.get('sample_rows') is True,
@@ -525,9 +532,19 @@ def _relation(wire: Mapping[str, Any], keys: _KeySetsRead) -> p.Relation:
         group=None
         if wire.get('group') is None
         else _grouped(wire['group'], keys),
+        mask=None
+        if wire.get('mask') is None
+        else p.Masked(
+            wire['mask']['column'],
+            tuple(wire['mask']['columns']),
+            _filter(wire['mask']['filter'], keys),
+        ),
         derived_time=None
         if wire.get('derived_time') is None
         else _derived_time(wire['derived_time'], keys),
+        membership=None
+        if wire.get('membership') is None
+        else _membership(wire['membership'], keys),
     )
 
 
@@ -535,11 +552,40 @@ def _grouped(wire: Mapping[str, Any], keys: _KeySetsRead) -> p.Grouped:
     return p.Grouped(
         tuple(wire['columns']),
         tuple(
-            p.GroupedSide(_relation(s['table'], keys), tuple(s['columns']))
+            p.GroupedSide(
+                _relation(s['table'], keys),
+                tuple(s['columns']),
+                s.get('members') is True,
+            )
             for s in wire['sides']
         ),
+        wire.get('cutoff'),
+        None if wire.get('stored') is None else _value(wire['stored']),
         wire.get('binary_order') is True,
         wire.get('floats') is True,
+    )
+
+
+def _membership(wire: Mapping[str, Any], keys: _KeySetsRead) -> p.Membership:
+    r"""The membership rows of a group across tables, as the core sends
+    them (the contract's ``Membership``)."""
+    return p.Membership(
+        summed=_relation(wire['summed'], keys),
+        key=wire['key'],
+        parts=tuple(
+            p.MembershipPart(
+                steps=tuple(
+                    p.MembershipStep(
+                        step['from'], _relation(step['table'], keys), step['to']
+                    )
+                    for step in part.get('steps') or ()
+                ),
+                column=part['column'],
+            )
+            for part in wire['parts']
+        ),
+        columns=tuple(wire['columns']),
+        time=wire.get('time'),
     )
 
 
@@ -819,15 +865,27 @@ def _write_relation(relation: p.Relation, keys: _KeySets) -> dict[str, Any]:
                 {
                     'table': _write_relation(side.table, keys),
                     'columns': list(side.columns),
+                    **({'members': True} if side.members else {}),
                 }
                 for side in group.sides
             ],
         }
+        if group.cutoff is not None:
+            given['cutoff'] = group.cutoff
+        if group.stored is not None:
+            given['stored'] = write_value(group.stored)
         if group.binary_order:
             given['binary_order'] = True
         if group.floats:
             given['floats'] = True
         wire['group'] = given
+    if relation.mask is not None:
+        mask = relation.mask
+        wire['mask'] = {
+            'column': mask.column,
+            'columns': list(mask.columns),
+            'filter': _write_filter(mask.filter, keys),
+        }
     if relation.derived_time is not None:
         time = relation.derived_time
         given = {
@@ -845,6 +903,36 @@ def _write_relation(relation: p.Relation, keys: _KeySets) -> dict[str, Any]:
                 for s in time.steps
             ]
         wire['derived_time'] = given
+    if relation.membership is not None:
+        membership = relation.membership
+        rows: dict[str, Any] = {
+            'summed': _write_relation(membership.summed, keys),
+            'key': membership.key,
+        }
+        if membership.time is not None:
+            rows['time'] = membership.time
+        rows['parts'] = [
+            {
+                **(
+                    {
+                        'steps': [
+                            {
+                                'from': step.from_,
+                                'table': _write_relation(step.table, keys),
+                                'to': step.to,
+                            }
+                            for step in part.steps
+                        ]
+                    }
+                    if part.steps
+                    else {}
+                ),
+                'column': part.column,
+            }
+            for part in membership.parts
+        ]
+        rows['columns'] = list(membership.columns)
+        wire['membership'] = rows
     return wire
 
 

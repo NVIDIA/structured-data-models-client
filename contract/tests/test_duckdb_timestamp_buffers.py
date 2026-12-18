@@ -165,6 +165,12 @@ def test_timestamp_schema_facts(name: str) -> None:
 
 @pytest.mark.parametrize('name', list(BY_NAME))
 def test_timestamp_failure_stage_and_code(name: str) -> None:
+    """Each vector ends where its value rules say: read first, predicted,
+    or refused at materialize under its code.
+
+    Assumptions:
+    - `users.f` is the users' own time column; `orders.ts` the orders'.
+    """
     got = core(name)['outcome']
     if name in READ_FIRST:
         assert (got['result'], got['stage'], got.get('error')) == (
@@ -202,6 +208,17 @@ def test_timestamp_failure_stage_and_code(name: str) -> None:
     if name in TIME_BOUNDS:
         assert got['code'] == 'PROVIDER_ERROR'
         assert got['request'] == 'time_bounds'
+    elif BY_NAME[name]['column'] == 'users.f':
+        # A far date in the entity table's own time column leaves its row
+        # out, reported, and the entity asked for is refused as frames
+        # refuse it.
+        assert got['code'] == 'INVALID_REQUEST'
+        assert 'had no usable time' in got['message']
+        said = [text for _, text in core(name)['warnings']['materialize']]
+        assert any(
+            text.startswith('[TIME_VALUES_UNREAD] users.f holds a date outside')
+            for text in said
+        ), said
     else:
         assert got['code'] == PAST_NANOSECONDS
 

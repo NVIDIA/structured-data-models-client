@@ -138,6 +138,12 @@ def test_linked_parent_is_checked_again_after_source_mutation(tmp_path):
 def test_a_query_inferred_clock_also_requires_unsanitized_unique_parents(
     source, tmp_path
 ):
+    """A date read through a link whose parent key repeats is refused,
+    naming the link's path as a query writes it.
+
+    Assumptions:
+    - One order is held twice, a day apart.
+    """
     from test_window_on import ITEMS, KEYS, LINKS, on, world
 
     data = world()
@@ -149,11 +155,17 @@ def test_a_query_inferred_clock_also_requires_unsanitized_unique_parents(
         relationships=LINKS,
         time_columns={'orders': 'order_date', 'reviews': 'review_date'},
     )
-    with pytest.raises(StructuredDataError, match='unique parent key'):
+    with pytest.raises(
+        StructuredDataError, match='unique parent key'
+    ) as refused:
         with described(source, data, options, tmp_path) as schema:
             PredictiveQuery(on(ITEMS, 'orders.order_date'), schema).labels(
                 24, anchor_time=pd.Timestamp('2024-06-01')
             )
+    assert (
+        "Linked time 'order_items.order_id -> orders.order_id -> "
+        "orders.order_date' requires unique parent key 'orders.order_id'"
+    ) in str(refused.value)
 
 
 def test_inferred_clock_validation_respects_available_memory(monkeypatch):
