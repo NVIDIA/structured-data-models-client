@@ -506,7 +506,7 @@ impl DerivedTime {
                 Unread::Outside if context.listed() == 0 => Sentence::FrameTimeEmpty,
                 _ => Sentence::FrameTimeUnread,
             };
-            CoreError::new(sentence, "the frame time column cannot be read")
+            let error = CoreError::new(sentence, "the frame time column cannot be read")
                 .with_field(
                     "column",
                     Detail::text(
@@ -516,7 +516,16 @@ impl DerivedTime {
                             .unwrap_or(&self.derived.column),
                     ),
                 )
-                .with_field("rows", super::count(context.rows()))
+                .with_field("rows", super::count(context.rows()));
+            match sentence {
+                // Offsets mixed are refused in these words too, with no
+                // value outside the list to show.
+                Sentence::FrameTimeUnread => error.with_field(
+                    "example",
+                    Detail::text(context.outside().unwrap_or_default()),
+                ),
+                _ => error,
+            }
         })?;
         Ok(order)
     }
@@ -915,62 +924,15 @@ fn whole(received: &ColumnType) -> bool {
     )
 }
 
-/// Warns, as a read computing the time does ([`Times::read`]), where whole
-/// numbers a source reads as a time of `graph`'s ([`operational`]) name no
-/// date, and are no time: how many such rows the table holding them has,
-/// of how many, and up to three of the numbers.
+/// Refuses, as a read computing the time does ([`Times::read`]), where
+/// whole numbers a source reads as a time of `graph`'s ([`operational`])
+/// name no date, naming the column and the first such number; then warns
+/// of the rows a time read through links is missing for, counted.
 pub(crate) async fn warn_unread(
     asker: &Asker,
     graph: &Graph,
     source: bool,
 ) -> Result<(), CoreError> {
-    if source {
-        for table in &graph.tables {
-            let Some(column) = table.time_column.as_ref() else {
-                continue;
-            };
-            let Some(path) =
-                sdm_contract::names::derived_time_written(column).filter(|p| p.contains('.'))
-            else {
-                continue;
-            };
-            // Count the fact relation, never its date dimension: many facts
-            // may refer to one missing date, including through several hops.
-            let unread = super::row_count(
-                &crate::describe::ask(
-                    asker,
-                    DataRequest::CountRows {
-                        table: table.source.clone(),
-                        filters: vec![Filter::IsNull {
-                            column: column.clone(),
-                        }],
-                    },
-                )
-                .await?,
-            )?;
-            if unread > 0 {
-                let rows = super::row_count(
-                    &crate::describe::ask(
-                        asker,
-                        DataRequest::CountRows {
-                            table: table.source.clone(),
-                            filters: vec![Filter::NotNull {
-                                column: column.clone(),
-                            }],
-                        },
-                    )
-                    .await?,
-                )?;
-                let rows = rows
-                    .checked_add(unread)
-                    .ok_or_else(|| internal("linked time row counts exceed their population"))?;
-                let (steps, read) = steps_up(graph, &table.name, &path)
-                    .ok_or_else(|| internal("a linked time's path is not the graph's"))?;
-                let route = written_route(&table.name, &steps, &read);
-                warn_missing(asker, &table.name, &route, unread, rows);
-            }
-        }
-    }
     for table in &graph.tables {
         let Some(time) = table.source.derived_time.as_deref() else {
             continue;
@@ -978,90 +940,125 @@ pub(crate) async fn warn_unread(
         if time.reading != TimeReading::Yyyymmdd {
             continue;
         }
-        let mut holder = time
+        let mut numbers = time
             .steps
             .last()
             .map_or_else(|| table.source.clone(), |step| step.table.clone());
-        holder.derived_time = None;
-        let mut numbers = holder.clone();
         numbers.derived_time = Some(Box::new(DerivedTimeColumn {
             column: time.column.clone(),
             steps: Vec::new(),
             read: time.read.clone(),
             reading: TimeReading::Yyyymmdd,
         }));
-        let unread_only = vec![
-            Filter::NotNull {
-                column: time.read.clone(),
-            },
-            Filter::IsNull {
-                column: time.column.clone(),
-            },
-        ];
-        let unread = super::row_count(
-            &crate::describe::ask(
-                asker,
-                DataRequest::CountRows {
-                    table: numbers.clone(),
-                    filters: unread_only.clone(),
-                },
-            )
-            .await?,
-        )?;
-        if unread == 0 {
-            continue;
-        }
-        let rows = super::row_count(
-            &crate::describe::ask(
-                asker,
-                DataRequest::CountRows {
-                    table: holder,
-                    filters: Vec::new(),
-                },
-            )
-            .await?,
-        )?;
         let read = one_batch(
             &crate::describe::ask(
                 asker,
                 DataRequest::Scan {
                     table: numbers,
                     columns: vec![time.read.clone()],
-                    filters: unread_only,
-                    limit: Some(3),
+                    filters: vec![
+                        Filter::NotNull {
+                            column: time.read.clone(),
+                        },
+                        Filter::IsNull {
+                            column: time.column.clone(),
+                        },
+                    ],
+                    limit: Some(1),
                 },
             )
             .await?,
         )?;
-        let mut examples: Vec<Scalar> = Vec::new();
-        if read.num_columns() > 0 {
-            for row in 0..read.num_rows() {
-                let example = Scalar::Utf8(
-                    arrow_cast::display::array_value_to_string(read.column(0), row)
-                        .map_err(|_| internal("a whole number could not be shown"))?,
-                );
-                if !examples.contains(&example) {
-                    examples.push(example);
-                }
-            }
+        if read.num_columns() == 0 || read.num_rows() == 0 {
+            continue;
         }
-        let count = |n: u64| Detail::Scalar(Scalar::UInt64(n));
-        asker.warn(CoreWarning {
-            fields: [
-                ("table".to_owned(), Detail::text(&table.name)),
-                ("column".to_owned(), Detail::text(&time.column)),
-                ("unread".to_owned(), count(unread)),
-                ("rows".to_owned(), count(rows)),
-                ("examples".to_owned(), Detail::List(examples)),
-            ]
-            .into(),
-            ..CoreWarning::new(
-                Sentence::TimeValuesUnread,
-                "a time column's values were read as no time and dropped",
+        let example = arrow_cast::display::array_value_to_string(read.column(0), 0)
+            .map_err(|_| internal("a whole number could not be shown"))?;
+        let column = if time.steps.is_empty() {
+            format!("{}.{}", table.name, time.read)
+        } else {
+            let path = sdm_contract::names::derived_time_written(&time.column)
+                .ok_or_else(|| internal("a linked time's column names no path"))?;
+            let (steps, read) = steps_up(graph, &table.name, &path)
+                .ok_or_else(|| internal("a linked time's path is not the graph's"))?;
+            written_route(&table.name, &steps, &read)
+        };
+        return Err(CoreError::new(
+            Sentence::TimeNumberNoDate,
+            "a whole number read as a date names no date",
+        )
+        .with_field("column", Detail::text(column))
+        .with_field("format", Detail::text("YYYYMMDD"))
+        .with_field("example", Detail::text(example)));
+    }
+    if !source {
+        return Ok(());
+    }
+    for table in &graph.tables {
+        let Some(column) = table.time_column.as_ref() else {
+            continue;
+        };
+        let Some(path) =
+            sdm_contract::names::derived_time_written(column).filter(|p| p.contains('.'))
+        else {
+            continue;
+        };
+        // Count the fact relation, never its date dimension: many facts
+        // may refer to one missing date, including through several hops.
+        let unread = super::row_count(
+            &crate::describe::ask(
+                asker,
+                DataRequest::CountRows {
+                    table: table.source.clone(),
+                    filters: vec![Filter::IsNull {
+                        column: column.clone(),
+                    }],
+                },
             )
-        });
+            .await?,
+        )?;
+        if unread > 0 {
+            let rows = super::row_count(
+                &crate::describe::ask(
+                    asker,
+                    DataRequest::CountRows {
+                        table: table.source.clone(),
+                        filters: vec![Filter::NotNull {
+                            column: column.clone(),
+                        }],
+                    },
+                )
+                .await?,
+            )?;
+            let rows = rows
+                .checked_add(unread)
+                .ok_or_else(|| internal("linked time row counts exceed their population"))?;
+            let (steps, read) = steps_up(graph, &table.name, &path)
+                .ok_or_else(|| internal("a linked time's path is not the graph's"))?;
+            let route = written_route(&table.name, &steps, &read);
+            warn_missing(asker, &table.name, &route, unread, rows);
+        }
     }
     Ok(())
+}
+
+/// Each table of `graph` whose time is read through links, and that path
+/// as a query writes it ([`written_route`]).
+pub(super) fn routes(graph: &Graph) -> BTreeMap<String, String> {
+    graph
+        .tables
+        .iter()
+        .filter_map(|table| {
+            let column = table.time_column.as_ref()?;
+            let path =
+                sdm_contract::names::derived_time_written(column).filter(|p| p.contains('.'))?;
+            let (steps, read) = steps_up(graph, &table.name, &path)?;
+            Some((
+                table.name.clone(),
+                written_route(&table.name, &steps, &read),
+            ))
+        })
+        .collect()
 }
 
 /// The steps up `graph`'s links that `path` (`oid.placed`) names from

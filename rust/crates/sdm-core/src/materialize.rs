@@ -1374,27 +1374,65 @@ pub(crate) fn mask_future_end_times(
     Ok(())
 }
 
-/// A time column's values in nanoseconds, a zone-less timestamp's only.
+/// A time column's values in nanoseconds, a zone-less timestamp's only; a
+/// time past what they hold is refused (DT-14).
 fn times_ns(array: &ArrayRef, column: &str) -> Result<Vec<Option<i64>>, CoreError> {
-    times_ns_from(array, column, false)
+    held_times(array)?
+        .into_iter()
+        .map(|time| match time {
+            TimeRead::None => Ok(None),
+            TimeRead::At(at) => Ok(Some(at)),
+            TimeRead::Far => Err(sample::out_of_range(column)),
+        })
+        .collect()
 }
 
-/// DuckDB's `'-infinity'` in a timestamp of any unit: `-(2^63 - 1)`.
-const NEGATIVE_INFINITY: i64 = -i64::MAX;
+/// A time as read: none, nanoseconds since the epoch, or a real time past
+/// what they hold, the years 1677 to 2262 (DuckDB's `'infinity'` and
+/// `'-infinity'` in a coarser unit among them).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimeRead {
+    None,
+    At(i64),
+    Far,
+}
 
-/// A time column's values in nanoseconds, as [`times_ns`]; with
-/// `earliest`, for the smallest times of the time bounds, [`NEGATIVE_INFINITY`] in a coarser unit read as
-/// [`TIME_MIN`], `pd.Timestamp.min`: the reference reads that bound (the
-/// time bounds' cast to `TIMESTAMP` turns a `TIMESTAMP_NS`, `_S` or `_MS`
-/// `'-infinity'` into the microsecond one) as `datetime.min`, 0001-01-01,
-/// which is before every anchor a nanosecond count holds, as `TIME_MIN`
-/// is, and goes on. Any other time past what nanoseconds
-/// hold, a finite one or `'infinity'`, is refused as before (DT-14).
-fn times_ns_from(
-    array: &ArrayRef,
-    column: &str,
-    earliest: bool,
-) -> Result<Vec<Option<i64>>, CoreError> {
+impl TimeRead {
+    /// `at` in nanoseconds, or [`TimeRead::Far`] where they do not hold it.
+    fn of(at: Instant, column: &str) -> TimeRead {
+        at.to_count(ArrowUnit::Nanosecond, column)
+            .map_or(TimeRead::Far, TimeRead::At)
+    }
+
+    /// The time held, if any.
+    fn at(self) -> Option<i64> {
+        match self {
+            TimeRead::At(at) => Some(at),
+            TimeRead::None | TimeRead::Far => None,
+        }
+    }
+}
+
+/// `array`, a zone-less timestamp, with each time too far to hold given
+/// none and its row pushed to `far`; none where it holds no such time.
+fn blank_far(array: &ArrayRef, far: &mut Vec<usize>) -> Result<Option<ArrayRef>, CoreError> {
+    let read = held_times(array)?;
+    if !read.contains(&TimeRead::Far) {
+        return Ok(None);
+    }
+    far.extend((0..read.len()).filter(|&row| read[row] == TimeRead::Far));
+    let mask = arrow_array::BooleanArray::from(
+        read.iter()
+            .map(|time| *time == TimeRead::Far)
+            .collect::<Vec<_>>(),
+    );
+    arrow_select::nullif::nullif(array.as_ref(), &mask)
+        .map(Some)
+        .map_err(|_| internal("times too far could not be left with none"))
+}
+
+/// A zone-less timestamp's values as [`TimeRead`]s.
+fn held_times(array: &ArrayRef) -> Result<Vec<TimeRead>, CoreError> {
     let DataType::Timestamp(unit, None) = array.data_type() else {
         return Err(not_yet("time_type"));
     };
@@ -1419,16 +1457,13 @@ fn times_ns_from(
             .iter()
             .collect(),
     };
-    raw.into_iter()
-        .map(|v| {
-            v.map(|v| match v.checked_mul(per) {
-                Some(nanos) => Ok(nanos),
-                None if earliest && v == NEGATIVE_INFINITY => Ok(TIME_MIN),
-                None => Err(sample::out_of_range(column)),
-            })
-            .transpose()
+    Ok(raw
+        .into_iter()
+        .map(|v| match v {
+            None => TimeRead::None,
+            Some(v) => v.checked_mul(per).map_or(TimeRead::Far, TimeRead::At),
         })
-        .collect()
+        .collect())
 }
 
 /// How `materialize` reads the times a source returns as anything but a
@@ -1463,6 +1498,105 @@ pub(crate) struct Times {
     /// Each windowed table's stored value, by the schema's name of the
     /// table: the text read, or none where its column held no text.
     stored: Mutex<BTreeMap<String, Option<String>>>,
+    /// The rows met whose time is too far to hold, shared with each reading
+    /// made from this one.
+    far: Arc<FarTimes>,
+    /// Each table whose time is read through links, by the path a query
+    /// writes ([`derived::routes`]), which its time is named by.
+    routes: BTreeMap<String, String>,
+}
+
+/// The rows whose time column holds a real date past what nanoseconds
+/// hold (the years 1677 to 2262): left out where the run meets them,
+/// counted per column, and said once ([`Times::warn_far`]).
+#[derive(Default)]
+struct FarTimes {
+    /// Such rows keep no time, which the frame graph leaves out, in place
+    /// of being taken out of each batch read.
+    blank: bool,
+    /// By table and the column as said.
+    met: Mutex<BTreeMap<(String, String), FarColumn>>,
+}
+
+/// A column a far time was met in: its table, its name there, and how many
+/// of the table's rows hold one, once counted. A frame's rows are each read
+/// once, so counted as read; a source's rows may be read many times, so
+/// counted by one scan of the column ([`in_range_bounds`]).
+struct FarColumn {
+    table: Table,
+    column: String,
+    rows: Option<u64>,
+    /// Every far time read, a row read twice twice.
+    read: u64,
+    /// Said already ([`Times::warn_far`]).
+    said: bool,
+}
+
+impl FarTimes {
+    /// Records `rows` rows of `table` read holding a far time in `column`
+    /// (`said` as a message names it).
+    fn record(&self, table: &Table, column: &str, said: &str, rows: usize) {
+        let mut met = self.met.lock().unwrap_or_else(PoisonError::into_inner);
+        let far = met
+            .entry((table.name.clone(), said.to_owned()))
+            .or_insert_with(|| FarColumn {
+                table: table.clone(),
+                column: column.to_owned(),
+                rows: None,
+                read: 0,
+                said: false,
+            });
+        far.read += rows as u64;
+        if self.blank {
+            far.rows = Some(far.read);
+        }
+    }
+
+    /// Records that `table` holds `rows` rows with a far time in `column`
+    /// (as said), every row of it counted.
+    fn counted(&self, table: &Table, column: &str, said: &str, rows: u64) {
+        let mut met = self.met.lock().unwrap_or_else(PoisonError::into_inner);
+        met.entry((table.name.clone(), said.to_owned()))
+            .or_insert_with(|| FarColumn {
+                table: table.clone(),
+                column: column.to_owned(),
+                rows: None,
+                read: 0,
+                said: false,
+            })
+            .rows = Some(rows);
+    }
+
+    /// How many far times of `table` were read in `column` (as said), a
+    /// row read twice twice.
+    fn times_read(&self, table: &str, column: &str) -> u64 {
+        self.met
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(table.to_owned(), column.to_owned()))
+            .map_or(0, |far| far.read)
+    }
+
+    /// How many far rows of `table` were counted in `column` (as said).
+    fn count(&self, table: &str, column: &str) -> u64 {
+        self.met
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(table.to_owned(), column.to_owned()))
+            .and_then(|far| far.rows)
+            .unwrap_or(0)
+    }
+
+    /// The columns met whose rows are not counted yet.
+    fn uncounted(&self) -> Vec<(Table, String)> {
+        self.met
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|far| far.rows.is_none())
+            .map(|far| (far.table.clone(), far.column.clone()))
+            .collect()
+    }
 }
 
 impl Times {
@@ -1483,12 +1617,23 @@ impl Times {
             }
             _ => Sentence::FrameTimeUnread,
         };
-        CoreError::new(sentence, "the frame time column cannot be read")
+        let error = CoreError::new(sentence, "the frame time column cannot be read")
             .with_field("column", Detail::text(column))
             .with_field(
                 "rows",
                 count(values.iter().filter(|value| value.is_some()).count()),
-            )
+            );
+        if sentence != Sentence::FrameTimeUnread {
+            return error;
+        }
+        // Offsets mixed are refused in these words too: the first value
+        // written stands for them.
+        let example = self
+            .reader
+            .unread(values)
+            .or_else(|| values.iter().flatten().next().copied())
+            .unwrap_or_default();
+        error.with_field("example", Detail::text(example))
     }
 
     /// The same reading of times, of no frames and no stored values: what a
@@ -1501,6 +1646,8 @@ impl Times {
             text_utc: self.text_utc,
             linked_path,
             stored: Mutex::new(BTreeMap::new()),
+            far: Arc::clone(&self.far),
+            routes: BTreeMap::new(),
         }
     }
 
@@ -1519,15 +1666,75 @@ impl Times {
                     .map(|s| (s.table.clone(), s.value.clone()))
                     .collect(),
             ),
+            far: Arc::new(FarTimes::default()),
+            routes: BTreeMap::new(),
         }
     }
 
     pub(super) fn for_frames(reader: Reader) -> Self {
-        Self::new(
-            reader,
-            Some(TextTimes::ClientRules),
-            &SamplerMemo::default(),
-        )
+        Times {
+            far: Arc::new(FarTimes {
+                blank: true,
+                ..FarTimes::default()
+            }),
+            ..Self::new(
+                reader,
+                Some(TextTimes::ClientRules),
+                &SamplerMemo::default(),
+            )
+        }
+    }
+
+    /// Says, once for each column counted, how many rows the run left out
+    /// for a time too far to hold ([`FarTimes`]).
+    pub(crate) fn warn_far(&self, asker: &Asker) {
+        let mut met = self.far.met.lock().unwrap_or_else(PoisonError::into_inner);
+        for ((table, column), far) in met.iter_mut() {
+            let Some(rows) = far.rows.filter(|rows| *rows > 0 && !far.said) else {
+                continue;
+            };
+            far.said = true;
+            asker.warn(
+                CoreWarning::new(
+                    Sentence::TimeValuesFar,
+                    "rows whose time is past what nanoseconds hold were left out",
+                )
+                .with_field("table", Detail::text(table))
+                .with_field("column", Detail::text(column))
+                .with_field("rows", Detail::Scalar(Scalar::UInt64(rows))),
+            );
+        }
+    }
+
+    /// Counts the rows of each column a far time was read in but not
+    /// counted yet, by one scan of it ([`in_range_bounds`]), then says
+    /// each ([`Times::warn_far`]). A scan past the source's limits does not
+    /// stop the run: the column is said with the far times it read.
+    pub(crate) async fn warn_far_counted(&self, asker: &Asker) {
+        for (table, column) in self.far.uncounted() {
+            if in_range_bounds(asker, self, &table, &column).await.is_err() {
+                let said = self.said(&table, &column);
+                let read = self.far.times_read(&table.name, &said);
+                self.far.counted(&table, &column, &said, read);
+            }
+        }
+        self.warn_far(asker);
+    }
+
+    /// Names each of `graph`'s times read through links by its path.
+    pub(crate) fn name_routes(&mut self, graph: &Graph) {
+        self.routes = derived::routes(graph);
+    }
+
+    /// How many far rows of `table` this run met in `column` (as said).
+    pub(crate) fn far_count(&self, table: &str, column: &str) -> u64 {
+        self.far.count(table, column)
+    }
+
+    /// Whether a row whose time is too far keeps no time, for the frame
+    /// graph to leave out, in place of being taken out of the batch read.
+    fn blanks_far(&self) -> bool {
+        self.far.blank || self.frames.is_some()
     }
 
     /// Each table's stored value read so far, for the memo the run leaves.
@@ -1633,8 +1840,7 @@ impl Times {
         Ok(request)
     }
 
-    /// A bound of the time bounds in nanoseconds (`earliest` for the
-    /// smallest, [`times_ns_from`]), read as the reference reads each bound
+    /// A bound of the time bounds, read as the reference reads each bound
     /// its source returns (`Timestamp(value)`), whatever the column's type:
     /// a zone-less timestamp as it is; a timestamp with a zone at its UTC
     /// instant, the zone dropped, as the reference's engine reads an aware
@@ -1642,13 +1848,9 @@ impl Times {
     /// type the source's driver gave it, as none; text, as a source with no
     /// time type answers its stored values (SQLite's) or a text column's
     /// (Postgres's), read by the reading the provider declares, a value no
-    /// reading takes refused by name ([`text_unread`]).
-    fn bounds(
-        &self,
-        array: &ArrayRef,
-        column: &str,
-        earliest: bool,
-    ) -> Result<Vec<Option<i64>>, CoreError> {
+    /// reading takes refused by name ([`text_unread`]). A time past what
+    /// nanoseconds hold is [`TimeRead::Far`], which the bounds leave out.
+    fn bounds(&self, array: &ArrayRef, column: &str) -> Result<Vec<TimeRead>, CoreError> {
         macro_rules! unzoned {
             ($t:ty) => {
                 Arc::new(
@@ -1660,7 +1862,7 @@ impl Times {
             };
         }
         match array.data_type() {
-            DataType::Timestamp(_, None) => times_ns_from(array, column, earliest),
+            DataType::Timestamp(_, None) => held_times(array),
             DataType::Timestamp(unit, Some(_)) => {
                 let unzoned = match unit {
                     ArrowUnit::Second => unzoned!(TimestampSecondType),
@@ -1668,17 +1870,18 @@ impl Times {
                     ArrowUnit::Microsecond => unzoned!(TimestampMicrosecondType),
                     ArrowUnit::Nanosecond => unzoned!(TimestampNanosecondType),
                 };
-                times_ns_from(&unzoned, column, earliest)
+                held_times(&unzoned)
             }
-            DataType::Date32 => array
+            DataType::Date32 => Ok(array
                 .as_primitive::<Date32Type>()
                 .iter()
                 .map(|d| {
-                    d.map(|d| Instant::from_days(d).to_count(ArrowUnit::Nanosecond, column))
-                        .transpose()
+                    d.map_or(TimeRead::None, |d| {
+                        TimeRead::of(Instant::from_days(d), column)
+                    })
                 })
-                .collect(),
-            _ if array.null_count() == array.len() => Ok(vec![None; array.len()]),
+                .collect()),
+            _ if array.null_count() == array.len() => Ok(vec![TimeRead::None; array.len()]),
             DataType::Utf8 => {
                 let values: Vec<Option<&str>> = array.as_string::<i32>().iter().collect();
                 let read = match self.text {
@@ -1692,8 +1895,8 @@ impl Times {
                     .iter()
                     .zip(read)
                     .map(|(value, at)| match (value, at) {
-                        (_, Some(at)) => at.to_count(ArrowUnit::Nanosecond, column).map(Some),
-                        (None, None) => Ok(None),
+                        (_, Some(at)) => Ok(TimeRead::of(at, column)),
+                        (None, None) => Ok(TimeRead::None),
                         (Some(_), None) => Err(not_yet("time_type")),
                     })
                     .collect()
@@ -1703,16 +1906,31 @@ impl Times {
     }
 
     /// `batch`, fetched from `table`, with each column whose meaning is a
-    /// timestamp read so.
+    /// timestamp read so. A row whose time is too far to hold is left out:
+    /// taken out of the batch, or, where the frame graph leaves out a row
+    /// with no time, kept with none ([`FarTimes`]).
     pub(crate) fn read(
         &self,
         asker: &Asker,
         table: &Table,
         batch: RecordBatch,
     ) -> Result<RecordBatch, CoreError> {
-        self.read_ordered(asker, table, batch, None)
+        let (read, far) = self.read_marking(asker, table, batch, None)?;
+        if far.is_empty() || self.blanks_far() {
+            return Ok(read);
+        }
+        let kept = arrow_array::BooleanArray::from(
+            (0..read.num_rows())
+                .map(|row| far.binary_search(&row).is_err())
+                .collect::<Vec<_>>(),
+        );
+        arrow_select::filter::filter_record_batch(&read, &kept)
+            .map_err(|_| internal("rows whose time is too far could not be left out"))
     }
 
+    /// `batch` read as [`Times::read`] reads it, but every row kept, one
+    /// whose time is too far with none: for a caller holding the batch's
+    /// row positions. `order` is a text column's reading, where known.
     fn read_ordered(
         &self,
         asker: &Asker,
@@ -1720,16 +1938,29 @@ impl Times {
         batch: RecordBatch,
         order: Option<sdm_engine::time::text::Order>,
     ) -> Result<RecordBatch, CoreError> {
+        Ok(self.read_marking(asker, table, batch, order)?.0)
+    }
+
+    /// `batch` with its times read, and the rows whose time column holds a
+    /// time too far to hold, recorded and given none.
+    fn read_marking(
+        &self,
+        asker: &Asker,
+        table: &Table,
+        batch: RecordBatch,
+        order: Option<sdm_engine::time::text::Order>,
+    ) -> Result<(RecordBatch, Vec<usize>), CoreError> {
         // Its big integers in their columns' tiers first (big_integers).
         let (batch, mut read_any) = big_integers(table, batch)?;
         let (schema, mut fields) = (batch.schema(), Vec::new());
         let mut columns = Vec::with_capacity(schema.fields().len());
+        let mut far = Vec::new();
         for (field, array) in schema.fields().iter().zip(batch.columns()) {
             let timestamp = table
                 .column(field.name())
                 .is_some_and(|c| c.stype == sdm_contract::ops::Stype::Timestamp);
             match timestamp
-                .then(|| self.column(asker, table, field.name(), array, order))
+                .then(|| self.column(asker, table, field.name(), array, order, &mut far))
                 .transpose()?
                 .flatten()
             {
@@ -1748,15 +1979,40 @@ impl Times {
                 }
             }
         }
-        if !read_any {
-            return Ok(batch);
+        if let Some(time) = table.time_column.as_deref()
+            && !far.is_empty()
+        {
+            self.far
+                .record(table, time, &self.said(table, time), far.len());
         }
-        RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns)
-            .map_err(|_| internal("a fetch's times do not read back into its rows"))
+        if !read_any {
+            return Ok((batch, far));
+        }
+        let read = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns)
+            .map_err(|_| internal("a fetch's times do not read back into its rows"))?;
+        Ok((read, far))
+    }
+
+    /// Column `name` of `table` as a message names it: the path its time is
+    /// read through where it is one, else `table.column`, a derived time by
+    /// the column it is read from.
+    fn said(&self, table: &Table, name: &str) -> String {
+        if let Some(path) = &self.linked_path {
+            return path.clone();
+        }
+        if table.time_column.as_deref() == Some(name)
+            && let Some(route) = self.routes.get(&table.name)
+        {
+            return route.clone();
+        }
+        let original = sdm_contract::names::derived_time_written(name);
+        format!("{}.{}", table.name, original.as_deref().unwrap_or(name))
     }
 
     /// Column `name` of `table` read to a zone-less timestamp, or `None`
-    /// when it is one already or of a type no reading takes.
+    /// when it is one already or of a type no reading takes. A time too far
+    /// to hold in the table's time column is given none and its row pushed
+    /// to `far`; in any other column it is refused.
     fn column(
         &self,
         asker: &Asker,
@@ -1764,7 +2020,17 @@ impl Times {
         name: &str,
         array: &ArrayRef,
         order: Option<sdm_engine::time::text::Order>,
+        far: &mut Vec<usize>,
     ) -> Result<Option<ArrayRef>, CoreError> {
+        let timed = table.time_column.as_deref() == Some(name);
+        let mut beyond = |row: usize, refused: CoreError| -> Result<Option<i64>, CoreError> {
+            if timed {
+                far.push(row);
+                Ok(None)
+            } else {
+                Err(refused)
+            }
+        };
         if let Some(format) = table
             .column(name)
             .and_then(|c| c.timestamp_format.as_deref())
@@ -1776,10 +2042,7 @@ impl Times {
             let epoch = matches!(format, "s" | "ms" | "us" | "ns");
             let text = matches!(array.data_type(), DataType::Utf8 | DataType::LargeUtf8);
             let mut nanos = Vec::with_capacity(array.len());
-            let column = self.linked_path.clone().unwrap_or_else(|| {
-                let original = sdm_contract::names::derived_time_written(name);
-                format!("{}.{}", table.name, original.as_deref().unwrap_or(name))
-            });
+            let column = self.said(table, name);
             for row in 0..array.len() {
                 if array.is_null(row) {
                     nanos.push(None);
@@ -1788,13 +2051,13 @@ impl Times {
                 let value = arrow_cast::display::array_value_to_string(array, row)
                     .map_err(|_| internal("a timestamp value could not be shown"))?;
                 let parsed = if epoch && array.data_type().is_numeric() {
-                    sdm_engine::time::text::epoch_nanos(&value, format)
+                    sdm_engine::time::text::epoch_instant(&value, format)
                 } else if !epoch && text {
-                    sdm_engine::time::text::formatted(&value, format, asker)
+                    sdm_engine::time::text::formatted_instant(&value, format, asker)
                 } else {
                     None
                 };
-                let at = parsed.ok_or_else(|| {
+                let unread = || {
                     CoreError::new(
                         Sentence::TimestampFormatUnread,
                         "value does not match the configured timestamp format",
@@ -1802,8 +2065,12 @@ impl Times {
                     .with_field("column", Detail::text(&column))
                     .with_field("example", Detail::text(&value))
                     .with_field("format", Detail::text(format))
-                })?;
-                nanos.push(Some(at));
+                };
+                let at = parsed.ok_or_else(unread)?;
+                nanos.push(match TimeRead::of(at, &column) {
+                    TimeRead::At(at) => Some(at),
+                    _ => beyond(row, unread())?,
+                });
             }
             return Ok(Some(Arc::new(TimestampNanosecondArray::from(nanos))));
         }
@@ -1818,18 +2085,22 @@ impl Times {
             };
         }
         Ok(Some(match array.data_type() {
+            DataType::Timestamp(_, None) if timed => return blank_far(array, far),
             DataType::Timestamp(_, None) => return Ok(None),
             // A zoned column keeps its unit, empty or not, so each of a
             // table's answers reads it alike.
-            DataType::Timestamp(ArrowUnit::Second, Some(_)) => unzoned!(TimestampSecondType),
-            DataType::Timestamp(ArrowUnit::Millisecond, Some(_)) => {
-                unzoned!(TimestampMillisecondType)
-            }
-            DataType::Timestamp(ArrowUnit::Microsecond, Some(_)) => {
-                unzoned!(TimestampMicrosecondType)
-            }
-            DataType::Timestamp(ArrowUnit::Nanosecond, Some(_)) => {
-                unzoned!(TimestampNanosecondType)
+            DataType::Timestamp(unit, Some(_)) => {
+                let unzoned = match unit {
+                    ArrowUnit::Second => unzoned!(TimestampSecondType),
+                    ArrowUnit::Millisecond => unzoned!(TimestampMillisecondType),
+                    ArrowUnit::Microsecond => unzoned!(TimestampMicrosecondType),
+                    ArrowUnit::Nanosecond => unzoned!(TimestampNanosecondType),
+                };
+                if timed {
+                    blank_far(&unzoned, far)?.unwrap_or(unzoned)
+                } else {
+                    unzoned
+                }
             }
             // A column holding no value says nothing of its type: a source
             // whose driver types a column by its values (SQLite's) gives an
@@ -1839,13 +2110,18 @@ impl Times {
             }
             DataType::Date32 => {
                 let days = array.as_primitive::<Date32Type>();
-                let nanos = days
-                    .iter()
-                    .map(|d| {
-                        d.map(|d| Instant::from_days(d).to_count(ArrowUnit::Nanosecond, name))
-                            .transpose()
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                let mut nanos = Vec::with_capacity(days.len());
+                for (row, day) in days.iter().enumerate() {
+                    nanos.push(match day {
+                        None => None,
+                        Some(day) => {
+                            match Instant::from_days(day).to_count(ArrowUnit::Nanosecond, name) {
+                                Ok(at) => Some(at),
+                                Err(refused) => beyond(row, refused)?,
+                            }
+                        }
+                    });
+                }
                 Arc::new(TimestampNanosecondArray::from(nanos))
             }
             DataType::Utf8 => {
@@ -1888,13 +2164,16 @@ impl Times {
                         )
                     });
                 }
-                let nanos = read
-                    .iter()
-                    .map(|at| {
-                        at.map(|at| at.to_count(ArrowUnit::Nanosecond, name))
-                            .transpose()
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                let mut nanos = Vec::with_capacity(read.len());
+                for (row, at) in read.iter().enumerate() {
+                    nanos.push(match at {
+                        None => None,
+                        Some(at) => match at.to_count(ArrowUnit::Nanosecond, name) {
+                            Ok(at) => Some(at),
+                            Err(refused) => beyond(row, refused)?,
+                        },
+                    });
+                }
                 Arc::new(TimestampNanosecondArray::from(nanos))
             }
             DataType::Time64(_) => {
@@ -1902,8 +2181,9 @@ impl Times {
                 return Ok(None);
             }
             // Whole numbers written `YYYYMMDD`, each its date's midnight; one
-            // naming no date is no time, dropped and said as text is. A
-            // decimal of no fraction holds whole numbers too.
+            // naming no date is refused by name, a number past what an int64
+            // holds among them. A decimal of no fraction holds whole numbers
+            // too.
             DataType::Int8
             | DataType::Int16
             | DataType::Int32
@@ -1916,58 +2196,41 @@ impl Times {
             | DataType::Decimal256(_, 0) => {
                 let wide = arrow_cast::cast(array, &DataType::Int64)
                     .map_err(|_| internal("whole numbers could not be read as int64"))?;
-                let mut unread = 0;
-                let mut examples: Vec<Scalar> = Vec::new();
                 let mut nanos = Vec::with_capacity(wide.len());
                 for (row, value) in wide.as_primitive::<Int64Type>().iter().enumerate() {
                     let at = match value {
-                        // A number past what an int64 holds names no date.
                         None if array.is_valid(row) => {
-                            unread += 1;
-                            let example = Scalar::Utf8(
-                                arrow_cast::display::array_value_to_string(array, row)
-                                    .map_err(|_| internal("a whole number could not be shown"))?,
-                            );
-                            if examples.len() < 3 && !examples.contains(&example) {
-                                examples.push(example);
-                            }
-                            None
+                            let shown = arrow_cast::display::array_value_to_string(array, row)
+                                .map_err(|_| internal("a whole number could not be shown"))?;
+                            return Err(self.no_date(table, name, &shown));
                         }
                         None => None,
                         Some(value) => match sdm_engine::time::yyyymmdd(value) {
-                            Some(at) => Some(at.to_count(ArrowUnit::Nanosecond, name)?),
-                            None => {
-                                unread += 1;
-                                let example = Scalar::Utf8(value.to_string());
-                                if examples.len() < 3 && !examples.contains(&example) {
-                                    examples.push(example);
-                                }
-                                None
-                            }
+                            Some(at) => match at.to_count(ArrowUnit::Nanosecond, name) {
+                                Ok(at) => Some(at),
+                                Err(refused) => beyond(row, refused)?,
+                            },
+                            None => return Err(self.no_date(table, name, &value.to_string())),
                         },
                     };
                     nanos.push(at);
-                }
-                if unread > 0 {
-                    asker.warn(CoreWarning {
-                        fields: [
-                            ("table".to_owned(), Detail::text(&table.name)),
-                            ("column".to_owned(), Detail::text(name)),
-                            ("unread".to_owned(), count(unread)),
-                            ("rows".to_owned(), count(nanos.len())),
-                            ("examples".to_owned(), Detail::List(examples)),
-                        ]
-                        .into(),
-                        ..CoreWarning::new(
-                            Sentence::TimeValuesUnread,
-                            "a time column's values were read as no time and dropped",
-                        )
-                    });
                 }
                 Arc::new(TimestampNanosecondArray::from(nanos))
             }
             _ => return Ok(None),
         }))
+    }
+
+    /// The refusal of `example`, a whole number of column `name` of `table`
+    /// read as a date written `YYYYMMDD`, which names no date.
+    fn no_date(&self, table: &Table, name: &str, example: &str) -> CoreError {
+        CoreError::new(
+            Sentence::TimeNumberNoDate,
+            "a whole number read as a date names no date",
+        )
+        .with_field("column", Detail::text(self.said(table, name)))
+        .with_field("format", Detail::text("YYYYMMDD"))
+        .with_field("example", Detail::text(example))
     }
 }
 
@@ -2438,11 +2701,10 @@ async fn read_bounds(
             ));
         }
     };
-    let mins = times.bounds(aliased(&batch, BOUNDS_MIN)?, BOUNDS_MIN, true)?;
-    let maxs = times.bounds(aliased(&batch, BOUNDS_MAX)?, BOUNDS_MAX, false)?;
+    let (mins, maxs) = (aliased(&batch, BOUNDS_MIN)?, aliased(&batch, BOUNDS_MAX)?);
     let mut out = vec![None; tables.len()];
-    for row in 0..batch.num_rows() {
-        let at = positions[row]
+    for (row, position) in positions.iter().enumerate() {
+        let at = position
             .and_then(|p| usize::try_from(p).ok())
             .filter(|at| *at < tables.len() && out[*at].is_none())
             .ok_or_else(|| {
@@ -2452,9 +2714,81 @@ async fn read_bounds(
                     "a row names no column asked for",
                 )
             })?;
-        out[at] = Some((mins[row], maxs[row]));
+        let (table, column) = &tables[at];
+        // A column's two bounds read together, named by the column.
+        let pair = arrow_select::concat::concat(&[
+            mins.slice(row, 1).as_ref(),
+            maxs.slice(row, 1).as_ref(),
+        ])
+        .map_err(|_| internal("a column's time bounds do not read together"))?;
+        let said = times.said(table, column);
+        let read = times.bounds(&pair, &said)?;
+        out[at] = Some(match (read[0], read[1]) {
+            // Bounds held only past the source's limits are refused naming
+            // the column holding the far time.
+            (TimeRead::Far, _) | (_, TimeRead::Far) => in_range_bounds(asker, times, table, column)
+                .await
+                .map_err(|error| sample::out_of_range(&said).caused_by(error))?,
+            (min, max) => (min.at(), max.at()),
+        });
     }
+    // Said now, the count read, so a run refused later says it too.
+    times.warn_far(asker);
     Ok(out.into_iter().map(|b| b.unwrap_or((None, None))).collect())
+}
+
+/// The smallest and largest time of `table`'s `column` that nanoseconds
+/// hold, for a source whose own bounds lie past them: one scan of the
+/// column, read a page at a time under the limits of reads that derive an
+/// in-memory time. It reads every row once, so it also counts the rows
+/// whose time is too far ([`FarTimes::counted`]), those a time the run
+/// derives read as none among them.
+async fn in_range_bounds(
+    asker: &Asker,
+    times: &Times,
+    table: &Table,
+    column: &str,
+) -> Result<(Option<i64>, Option<i64>), CoreError> {
+    let request = DataRequest::Scan {
+        table: table.source.clone(),
+        columns: vec![column.to_owned()],
+        filters: vec![Filter::NotNull {
+            column: column.to_owned(),
+        }],
+        limit: None,
+    };
+    let limits = asker.fallback_limits()?;
+    let budget = |rows: u64| Budget {
+        rows: limits.max_rows.saturating_sub(rows),
+        bytes: limits.max_bytes,
+        copies: 1,
+        per_row: 0,
+        past_rows: crate::fallback::over(&request, "max_rows", limits.max_rows),
+        past_bytes: crate::fallback::over(&request, "max_bytes", limits.max_bytes),
+    };
+    let said = times.said(table, column);
+    let derived_before = times.far.times_read(&table.name, &said);
+    let mut scan = asker.fetch_within(request.clone(), budget(0))?;
+    let (mut rows, mut far, mut low, mut high) = (0u64, 0u64, None::<i64>, None::<i64>);
+    while let Some(reply) = scan.next_page(budget(rows)).await {
+        for batch in crate::describe::data(reply, "scan")?.batches {
+            rows = rows.saturating_add(batch.num_rows() as u64);
+            for time in times.bounds(batch.column(0), &said)? {
+                match time {
+                    TimeRead::At(at) => {
+                        low = Some(low.map_or(at, |low| low.min(at)));
+                        high = Some(high.map_or(at, |high| high.max(at)));
+                    }
+                    TimeRead::Far => far += 1,
+                    TimeRead::None => {}
+                }
+            }
+        }
+    }
+    // A time the run derives reads a far one as none, recorded as read.
+    let derived = times.far.times_read(&table.name, &said) - derived_before;
+    times.far.counted(table, column, &said, far + derived);
+    Ok((low, high))
 }
 
 /// The requests and policies the sampler needs of its provider, each
@@ -4191,6 +4525,7 @@ pub(crate) async fn one(
             Some(graph) => {
                 let times = Times::for_frames(crate::describe::text_reader(&facts)?);
                 let (graph, timed) = graph.timed(asker, &times, &timed)?;
+                times.warn_far(asker);
                 frames = Some(graph);
                 description = timed;
             }
@@ -4514,6 +4849,7 @@ pub(crate) async fn one(
     );
     read_times.frames = frames.clone();
     read_times.text_utc |= frames.is_some();
+    read_times.name_routes(&graph);
     derived::register(asker, &graph, &read_times, &derived_times)?;
     derived::warn_unread(asker, &graph, frames.is_none()).await?;
     // Each table of values built once, over the rows of the columns linked
@@ -5978,6 +6314,7 @@ pub(crate) async fn one(
         answering,
         asked.range.is_some(),
     );
+    read_times.warn_far_counted(asker).await;
     // No time, or each entity's own: no one anchor to say.
     let anchor = (!anchor_entity && anchor != TIME_MIN).then_some(anchor);
     Ok(Gathered::Request(gathered, source_query, report, anchor))
@@ -7912,8 +8249,9 @@ async fn step_rows(
             (rows, batch)
         }
     };
-    // Apply the same time, boolean and exact-number conversions as a direct read.
-    let rows = times.read(asker, table, rows)?;
+    // Apply the same time, boolean and exact-number conversions as a direct
+    // read, every row kept: `batch` holds their positions.
+    let rows = times.read_ordered(asker, table, rows, None)?;
     let found = Arc::clone(named(&rows, column)?);
     Ok((found, batch.into_iter().map(Some).collect()))
 }

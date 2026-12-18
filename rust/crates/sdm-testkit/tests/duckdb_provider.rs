@@ -11,7 +11,9 @@
 //! Each fetch is planned by the root's data layer for DuckDB and echoed back
 //! by the test-only fetch, so what is compared is what the core admitted.
 //! A date read through links that is missing, or reads as no date, is named
-//! by its path as a query writes it.
+//! by its path as a query writes it. A whole number read as `YYYYMMDD` that
+//! names no date stops the run; a date past the times held leaves its row
+//! out, said with a count.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -667,6 +669,236 @@ fn an_unreadable_date_read_through_links_is_named_by_its_written_path() {
     );
 }
 
+/// `base.regression` after `setup`, orders' `ts` first held as whole
+/// numbers written `YYYYMMDD` (the date of each, `20230101` on) and declared
+/// their time.
+fn numbered(setup: &[&str]) -> case::Case {
+    let mut loaded = case::load(&[contract().join("cases/s1/base.regression.json")])
+        .unwrap()
+        .remove(0)
+        .case;
+    let mut statements = vec![
+        "CREATE OR REPLACE TABLE orders AS SELECT order_id, user_id, price, \
+         CAST(strftime(ts, '%Y%m%d') AS BIGINT) AS ts FROM orders"
+            .to_owned(),
+    ];
+    statements.extend(setup.iter().map(|s| (*s).to_owned()));
+    loaded.input.setup = Some(statements);
+    let core = loaded.core.as_mut().unwrap();
+    core.describe_source.as_mut().unwrap().source["time_columns"] =
+        serde_json::json!({"orders": {"value": "ts"}});
+    loaded
+}
+
+/// `case` run on DuckDB, then on the non-SQL test provider, a custom
+/// Source answering scans and the requests it declares through the second
+/// data layer.
+fn on_both(case: &case::Case) -> [host::Observed; 2] {
+    let bases = bases::load(&contract().join("bases.yaml")).unwrap();
+    [
+        host::run(case, &bases).unwrap(),
+        host::run_memory(case, &bases, &sdm_testkit::layer::root()).unwrap(),
+    ]
+}
+
+/// The refusal `observed` ended with: its column, format and value.
+fn no_date(observed: &host::Observed) -> (Option<&str>, Option<&str>, Option<&str>) {
+    let Answer::Error { fields, .. } = &observed.answer else {
+        panic!("not refused: {:?}", observed.answer)
+    };
+    let field = |name: &str| fields.get(name).map(String::as_str);
+    (field("column"), field("format"), field("example"))
+}
+
+/// A whole number of a time column read as `YYYYMMDD` that names no date
+/// stops the run, naming the column, the format and the number: on DuckDB,
+/// which reads the numbers as dates itself, and on a custom Source, whose
+/// rows the core reads them on.
+///
+/// Assumptions:
+/// - Orders' `ts` holds whole numbers, their time; order 3's is 20241399,
+///   month 13.
+#[test]
+fn a_number_naming_no_date_stops_the_run_on_a_source() {
+    let loaded = numbered(&["UPDATE orders SET ts = 20241399 WHERE order_id = 3"]);
+    for observed in on_both(&loaded) {
+        assert_eq!(
+            no_date(&observed),
+            (Some("orders.ts"), Some("YYYYMMDD"), Some("20241399"))
+        );
+    }
+}
+
+/// The same number, the date a window counts items by through `ON`, stops
+/// the run too, on DuckDB and on a custom Source, naming the path the date
+/// is read by as the query writes it.
+///
+/// Assumptions:
+/// - Orders' `ts` holds whole numbers, their time; order 3's is 20241399.
+///   Items have no time and are counted by their order's `ts`.
+/// - The items' date is checked before the orders' own.
+#[test]
+fn a_number_naming_no_date_read_through_on_stops_the_run_on_a_source() {
+    let mut loaded = basket(&[
+        "CREATE OR REPLACE TABLE orders AS SELECT order_id, user_id, price, CASE WHEN order_id = \
+         3 THEN 20241399 ELSE CAST(strftime(ts, '%Y%m%d') AS BIGINT) END AS ts FROM orders",
+    ]);
+    let core = loaded.core.as_mut().unwrap();
+    core.describe_source.as_mut().unwrap().source["time_columns"] =
+        serde_json::json!({"orders": {"value": "ts"}});
+    for observed in on_both(&loaded) {
+        assert_eq!(
+            no_date(&observed),
+            (
+                Some("items.order_id -> orders.order_id -> orders.ts"),
+                Some("YYYYMMDD"),
+                Some("20241399")
+            )
+        );
+    }
+}
+
+/// An empty date is a missing one: the run goes on, on DuckDB and on a
+/// custom Source.
+///
+/// Assumptions:
+/// - Orders' `ts` holds whole numbers, their time; order 3's is empty.
+#[test]
+fn an_empty_number_date_does_not_stop_the_run_on_a_source() {
+    let loaded = numbered(&["UPDATE orders SET ts = NULL WHERE order_id = 3"]);
+    for observed in on_both(&loaded) {
+        assert!(
+            matches!(observed.answer, Answer::Predicted(_)),
+            "{:?}",
+            observed.answer
+        );
+    }
+}
+
+/// A date past the times held (the years 1677 to 2262) leaves its row out,
+/// on DuckDB and on a custom Source: the run goes on, says how many rows it
+/// left out, takes its default anchor from the dates held and labels every
+/// other row as before.
+///
+/// Assumptions:
+/// - Shop orders: order `i` of user `i % 8`, priced `10 + 1.5 i`, placed `7 i`
+///   days after 2023-01-01; order 5 (user 5) is moved to 3000-01-01 and
+///   order 6 (user 6) to 1500-01-01. No anchor is given.
+/// - The latest date held is order 79's, day 553, 2024-07-07: the
+///   prediction anchor. The context's first anchor is 30 days before it,
+///   day 523, then a step of 30 days back each.
+/// - Hand rule, each context label: the user's orders placed after its
+///   anchor day through 30 days later, orders 5 and 6 left out. At day 523:
+///   order 75 for user 3 (122.5) to order 79 for user 7 (128.5), none for
+///   users 0 to 2.
+#[test]
+fn a_date_past_the_times_held_leaves_its_row_out_on_a_source() {
+    let mut loaded = case::load(&[contract().join("cases/s1/base.regression.json")])
+        .unwrap()
+        .remove(0)
+        .case;
+    loaded.input.setup = Some(vec![
+        "UPDATE orders SET ts = TIMESTAMP '3000-01-01' WHERE order_id = 5".into(),
+        "UPDATE orders SET ts = TIMESTAMP '1500-01-01' WHERE order_id = 6".into(),
+    ]);
+    loaded.input.materialize.anchor_time = None;
+    loaded
+        .core
+        .as_mut()
+        .unwrap()
+        .materialize
+        .as_mut()
+        .unwrap()
+        .anchor_time = Value::Null;
+    for observed in on_both(&loaded) {
+        far_dates_left_out(&observed);
+    }
+}
+
+/// The far dates' run: said, anchored and labelled as
+/// [`a_date_past_the_times_held_leaves_its_row_out_on_a_source`] says.
+fn far_dates_left_out(observed: &host::Observed) {
+    let far: Vec<&Value> = observed
+        .warnings
+        .iter()
+        .filter(|w| w["code"] == "TIME_VALUES_UNREAD" && w["fields"].get("unread").is_none())
+        .collect();
+    assert_eq!(
+        far.len(),
+        1,
+        "{:?} {:?}",
+        observed.warnings,
+        observed.answer
+    );
+    assert_eq!(far[0]["fields"]["table"]["v"], "orders");
+    assert_eq!(far[0]["fields"]["column"]["v"], "orders.ts");
+    assert_eq!(far[0]["fields"]["rows"]["v"], "2");
+    let Answer::Predicted(predicted) = &observed.answer else {
+        panic!("not predicted: {:?}", observed.answer)
+    };
+    let body = &predicted["body"];
+    for row in body["predict"]["instance_table"]["rows"]
+        .as_array()
+        .unwrap()
+    {
+        assert_eq!(row[2], "2024-07-07T00:00:00.000000Z");
+    }
+    let calendar = duck::open().unwrap();
+    let mut first = std::collections::BTreeMap::new();
+    for row in body["context"]["instance_table"]["rows"]
+        .as_array()
+        .unwrap()
+    {
+        let user = shop_assertions::wire_number(&row[1]);
+        let day: i64 = calendar
+            .query_row(
+                "SELECT date_diff('day', DATE '2023-01-01', CAST(? AS TIMESTAMP))",
+                [row[2].as_str().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let expected: f64 = (0..80_i64)
+            .filter(|i| ![5, 6].contains(i))
+            .filter(|i| i % 8 == user && i * 7 > day && i * 7 <= day + 30)
+            .map(|i| 10.0 + 1.5 * i as f64)
+            .sum();
+        let label: f64 = row[3]["number"].as_str().unwrap().parse().unwrap();
+        assert_eq!(label, expected, "user={user} day={day}");
+        if day == 523 {
+            first.insert(user, label);
+        }
+    }
+    assert_eq!(
+        first.into_iter().collect::<Vec<_>>(),
+        [
+            (0, 0.0),
+            (1, 0.0),
+            (2, 0.0),
+            (3, 122.5),
+            (4, 124.0),
+            (5, 125.5),
+            (6, 127.0),
+            (7, 128.5)
+        ]
+    );
+    // Orders 5 and 6 enter no model input: no order there holds their dates.
+    for half in ["context", "predict"] {
+        let orders = &body[half]["related_tables"]["orders"];
+        let ts = orders["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|c| c == "ts")
+            .unwrap();
+        let rows = orders["rows"].as_array().unwrap();
+        assert!(!rows.is_empty(), "{half}");
+        for row in rows {
+            let date = row[ts].as_str().unwrap();
+            assert!(date.starts_with("202"), "{half}: {date}");
+        }
+    }
+}
+
 #[test]
 fn a_fetch_in_several_batches_is_admitted_as_one_attachment_of_its_rows() {
     let connection = database(None);
@@ -1177,12 +1409,12 @@ QUALIFY ROW_NUMBER() OVER (
 FROM "__sdm_seeds__" s
 JOIN "orders" t
   ON t."user_id" = s."key"
- AND CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(t."ts" AS TIMESTAMP_NS) END <= s."time"
+ AND CASE WHEN CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(t."ts" AS TIMESTAMP) END BETWEEN TIMESTAMP '1677-09-21 00:12:43.145225' AND TIMESTAMP '2262-04-11 23:47:16.854775' THEN CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(t."ts" AS TIMESTAMP_NS) END END <= s."time"
 QUALIFY ROW_NUMBER() OVER (
   PARTITION BY s."batch"
-  ORDER BY CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(t."ts" AS TIMESTAMP_NS) END DESC NULLS LAST, t."order_id" ASC NULLS LAST
+  ORDER BY CASE WHEN CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(t."ts" AS TIMESTAMP) END BETWEEN TIMESTAMP '1677-09-21 00:12:43.145225' AND TIMESTAMP '2262-04-11 23:47:16.854775' THEN CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(t."ts" AS TIMESTAMP_NS) END END DESC NULLS LAST, t."order_id" ASC NULLS LAST
 ) <= 32
-ORDER BY s."batch", CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(t."ts" AS TIMESTAMP_NS) END DESC NULLS LAST, t."order_id" ASC NULLS LAST"#,
+ORDER BY s."batch", CASE WHEN CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(t."ts" AS TIMESTAMP) END BETWEEN TIMESTAMP '1677-09-21 00:12:43.145225' AND TIMESTAMP '2262-04-11 23:47:16.854775' THEN CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(t."ts" AS TIMESTAMP_NS) END END DESC NULLS LAST, t."order_id" ASC NULLS LAST"#,
             "params": [key_set(3, &[serde_json::json!({
                 "name": "time",
                 "type": {"type": "timestamp", "unit": "ns", "zone": null},

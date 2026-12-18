@@ -160,6 +160,7 @@ pub(crate) async fn extract(
             Some(graph) => {
                 let times = Times::for_frames(crate::describe::text_reader(&inputs.facts)?);
                 let (graph, description) = graph.timed(asker, &times, &timed)?;
+                times.warn_far(asker);
                 frames = Some(graph);
                 inputs.description = description;
             }
@@ -330,6 +331,7 @@ pub(crate) async fn extract(
     );
     times.frames = frames.clone();
     times.text_utc |= frames.is_some();
+    times.name_routes(&graph);
     super::derived::register(asker, &graph, &times, &derived_times)?;
     super::derived::warn_unread(asker, &graph, frames.is_none()).await?;
     if !value_tables.is_empty() {
@@ -621,6 +623,7 @@ pub(crate) async fn extract(
         .collect();
     let key_positions: Vec<usize> = positions.iter().map(|i| examples.index[*i]).collect();
     let target = target_array(labelled.labels.truncated(positions.len()), &output_type)?;
+    times.warn_far_counted(asker).await;
     result(
         take(&shown_key, &key_positions)?,
         positions.iter().map(|i| examples.anchors[*i]).collect(),

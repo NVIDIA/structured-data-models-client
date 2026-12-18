@@ -15,6 +15,9 @@
 //! are predicted as numbers.
 //! Also the report of the rows a followed link leaves unlinked, and its
 //! words.
+//! Also dates the run cannot use: a date past the times held leaves its row
+//! out, a whole number naming no date stops the run, an empty one is
+//! missing, and text that reads as no date is refused showing it.
 
 #[allow(
     dead_code,
@@ -257,6 +260,29 @@ fn described(tables: Vec<(&'static str, ArrowData)>) -> Value {
 
 /// The frame graph of the frames `tables` under `schema`.
 fn prepared(tables: Vec<(&'static str, ArrowData)>, schema: &Value) -> Attachment {
+    prepared_warned(tables, schema).0
+}
+
+/// The frame graph [`prepared`] gives, and the warnings its preparation
+/// gave.
+fn prepared_warned(
+    tables: Vec<(&'static str, ArrowData)>,
+    schema: &Value,
+) -> (Attachment, Vec<CoreWarning>) {
+    let mut run = preparing(tables, schema);
+    let Step::Done {
+        result: OperationResult::PreparedFrameGraph(prepared),
+    } = run.next().unwrap()
+    else {
+        panic!("the frame graph was not prepared")
+    };
+    let graph = run.take_attachment(prepared.graph).expect("a frame graph");
+    (graph, run.take_warnings())
+}
+
+/// The preparation of the frame graph of the frames `tables` under
+/// `schema`, started.
+fn preparing(tables: Vec<(&'static str, ArrowData)>, schema: &Value) -> Run {
     let names: Vec<&str> = tables.iter().map(|(name, _)| *name).collect();
     let count = tables.len() as u32;
     let mut attached: Attachments = [
@@ -267,21 +293,14 @@ fn prepared(tables: Vec<(&'static str, ArrowData)>, schema: &Value) -> Attachmen
     for (at, (_, data)) in tables.into_iter().enumerate() {
         attached.insert(AttachmentId(3 + at as u32), Attachment::Arrow(data));
     }
-    let mut run = start(
+    start(
         Operation::PrepareFrameGraph(PrepareFrameGraph {
             schema: AttachmentId(1),
             names: AttachmentId(2),
             tables: (0..count).map(|at| AttachmentId(3 + at)).collect(),
         }),
         attached,
-    );
-    let Step::Done {
-        result: OperationResult::PreparedFrameGraph(prepared),
-    } = run.next().unwrap()
-    else {
-        panic!("the frame graph was not prepared")
-    };
-    run.take_attachment(prepared.graph).expect("a frame graph")
+    )
 }
 
 /// The held schema `schema` answers with `edit` made, as frames hold it.
@@ -541,11 +560,17 @@ fn labels_of(run: &mut Run) -> Vec<(i64, f64)> {
 
 /// The labels operation reading `query` over `graph` at the anchor, started.
 fn labels_run(graph: Attachment, query: &str) -> Run {
+    labels_run_at(graph, query, Some(anchor()))
+}
+
+/// The labels operation reading `query` over `graph` at `anchor`, the
+/// default anchor where none, started.
+fn labels_run_at(graph: Attachment, query: &str, anchor: Option<Scalar>) -> Run {
     let call = LabelsCall {
         query: Question::text(query),
         size: 10,
         max_iterations: 1,
-        anchor_time: Some(anchor()),
+        anchor_time: anchor,
         anchor_entity: false,
         seed: Some(7u128.into()),
         unseeded: false,
@@ -3249,4 +3274,255 @@ fn min_and_max_of_an_integer_typed_id_or_category_are_numbers() {
             );
         }
     }
+}
+
+// --- Dates past the times held, and numbers that name no date --------------------
+
+/// The tables of [`SalesDates`], `Dates.Date` held as whole numbers written
+/// `YYYYMMDD`, the date of `DateKey` 6 (2024-03-26) replaced by `sixth`;
+/// and the schema they are described with, `Dates.Date` `Dates`' time.
+fn number_dates(sixth: Option<i64>) -> (Vec<(&'static str, ArrowData)>, Value) {
+    let mut tables = SalesDates::tables();
+    let numbers = vec![
+        Some(20_240_303),
+        Some(20_240_306),
+        Some(20_240_321),
+        Some(20_240_410),
+        Some(20_240_225),
+        sixth,
+    ];
+    for (name, data) in tables.iter_mut() {
+        if *name == "Dates" {
+            *data = arrow(vec![
+                (
+                    "DateKey",
+                    Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5, 6])) as ArrayRef,
+                ),
+                ("Date", Arc::new(Int64Array::from(numbers.clone()))),
+            ]);
+        }
+    }
+    let mut schema = described(tables.clone());
+    for table in schema["tables"].as_array_mut().unwrap() {
+        let (key, time) = match table["name"].as_str().unwrap() {
+            "Customers" => ("CustomerKey", None),
+            "Products" => ("ProductKey", None),
+            "Dates" => ("DateKey", Some("Date")),
+            _ => ("SalesKey", None),
+        };
+        table["primary_key"] = serde_json::json!([key]);
+        table["time_column"] = time.map_or(Value::Null, Value::from);
+    }
+    let link = |column: &str, parent: &str, key: &str| serde_json::json!([{"table": "Sales", "column": column}, {"table": parent, "column": key}]);
+    schema["links"] = serde_json::json!([
+        link("CustomerKey", "Customers", "CustomerKey"),
+        link("ProductKey", "Products", "ProductKey"),
+        link("OrderDateKey", "Dates", "DateKey"),
+    ]);
+    if let Some(inference) = schema.get_mut("inference") {
+        inference["links"] = serde_json::json!([]);
+    }
+    (tables, schema)
+}
+
+/// Sales counted by their order date's row, which `ON` reads through
+/// links.
+const SALES_ON_DATES: &str =
+    "PREDICT COUNT(Sales.*, 0, 30, days ON Dates.Date) FOR EACH Customers.CustomerKey";
+
+/// A whole number of a time column read as `YYYYMMDD` that names no date
+/// stops the run, naming the column, the format and the number. A window
+/// counting sales by that date through `ON` meets it first in the date
+/// table's own time, which every `ON` date is, read as the frame graph is
+/// prepared.
+///
+/// Assumptions:
+/// - `Dates.Date` holds whole numbers, `Dates`' time; DateKey 6 holds
+///   20241399, month 13.
+#[test]
+fn a_number_naming_no_date_stops_the_run_naming_it() {
+    let (tables, schema) = number_dates(Some(20_241_399));
+    let refused = preparing(tables, &schema).next().unwrap_err();
+    assert_eq!(refused.sentence, Sentence::TimeNumberNoDate);
+    let field = |name: &str| refused.fields[name].clone();
+    assert_eq!(field("column"), sdm_contract::Detail::text("Dates.Date"));
+    assert_eq!(field("format"), sdm_contract::Detail::text("YYYYMMDD"));
+    assert_eq!(field("example"), sdm_contract::Detail::text("20241399"));
+}
+
+/// An empty date is a missing one: its row has no date, and a sale that
+/// `ON` dates by it is left out of the labels and reported, counted, as a
+/// sale whose date row is missing is.
+///
+/// Assumptions:
+/// - `Dates.Date` holds whole numbers; DateKey 6 holds none. Sale 6
+///   (customer 3) names DateKey 6.
+/// - Hand count, the 30 days after the anchor (2024-03-01): customer 1's
+///   sales 1 (03-03), 2 (03-06) and 3 (03-21), so 3; customer 2's fall on
+///   04-10 and 02-25, so 0; customer 3's sale 7 (03-03), so 1, sale 6
+///   holding no date.
+#[test]
+fn an_empty_number_date_is_missing_and_its_sales_are_left_out() {
+    let (tables, schema) = number_dates(None);
+    let mut run = labels_run(prepared(tables, &schema), SALES_ON_DATES);
+    assert_eq!(labels_of(&mut run), [(1, 3.0), (2, 0.0), (3, 1.0)]);
+    let reported: Vec<_> = run
+        .take_warnings()
+        .into_iter()
+        .filter(|w| w.sentence == Sentence::LinkedTimeValuesMissing)
+        .map(|w| (w.fields["table"].clone(), w.fields["unread"].clone()))
+        .collect();
+    assert_eq!(
+        reported,
+        [(
+            sdm_contract::Detail::text("Sales"),
+            sdm_contract::Detail::Scalar(Scalar::UInt64(1))
+        )]
+    );
+}
+
+/// Customers 1 to 3 and their orders, each priced and placed on its day
+/// after the anchor, or on a date past the times held.
+struct FarOrders;
+
+impl FarOrders {
+    /// Order 2 is placed 30 days after the anchor, the latest date held;
+    /// order 5 on 3000-01-01 and order 6 on 1500-01-01, past them.
+    fn tables() -> Vec<(&'static str, ArrowData)> {
+        let ints = |values: &[i64]| Arc::new(Int64Array::from(values.to_vec())) as ArrayRef;
+        let on = |text: &str| text.parse::<jiff::Timestamp>().unwrap().as_microsecond();
+        let placed = TimestampMicrosecondArray::from(vec![
+            ANCHOR_US + 5 * DAY_US,
+            ANCHOR_US + 30 * DAY_US,
+            ANCHOR_US + 12 * DAY_US,
+            ANCHOR_US - 10 * DAY_US,
+            on("3000-01-01T00:00:00Z"),
+            on("1500-01-01T00:00:00Z"),
+        ])
+        .with_timezone("UTC");
+        vec![
+            ("customers", arrow(vec![("customer_id", ints(&[1, 2, 3]))])),
+            (
+                "orders",
+                arrow(vec![
+                    ("order_id", ints(&[1, 2, 3, 4, 5, 6])),
+                    ("customer_id", ints(&[1, 1, 2, 3, 2, 3])),
+                    (
+                        "price",
+                        Arc::new(Float64Array::from(vec![10.0, 5.0, 7.0, 2.0, 100.0, 200.0])),
+                    ),
+                    ("placed", Arc::new(placed)),
+                ]),
+            ),
+        ]
+    }
+
+    /// The frame graph, `placed` the orders' time, and the warnings its
+    /// preparation gave.
+    fn graph() -> (Attachment, Vec<CoreWarning>) {
+        let mut schema = described(Self::tables());
+        for table in schema["tables"].as_array_mut().unwrap() {
+            let (key, time) = match table["name"].as_str().unwrap() {
+                "customers" => ("customer_id", None),
+                _ => ("order_id", Some("placed")),
+            };
+            table["primary_key"] = serde_json::json!([key]);
+            table["time_column"] = time.map_or(Value::Null, Value::from);
+        }
+        schema["links"] = serde_json::json!([[
+            {"table": "orders", "column": "customer_id"},
+            {"table": "customers", "column": "customer_id"}
+        ]]);
+        if let Some(inference) = schema.get_mut("inference") {
+            inference["links"] = serde_json::json!([]);
+        }
+        prepared_warned(Self::tables(), &schema)
+    }
+}
+
+/// A date past the times held (the years 1677 to 2262) leaves its row out:
+/// the run goes on, says how many rows it left out, labels every other row
+/// as before, and takes its default anchor from the dates held.
+///
+/// Assumptions:
+/// - Orders 5 (customer 2, 100.0) and 6 (customer 3, 200.0) are placed on
+///   3000-01-01 and 1500-01-01.
+/// - The latest date held is order 2's, 30 days after 2024-03-01, so the
+///   default anchor of a 30-day window is 2024-03-01 ([`labels_of`] holds
+///   every label to it).
+/// - Hand count, the 30 days after it: customer 1's orders 1 (day 5, 10.0)
+///   and 2 (day 30, 5.0), so 15.0; customer 2's order 3 (day 12, 7.0), so
+///   7.0; customer 3's order 4 is on day -10, so 0.0.
+#[test]
+fn a_date_past_the_times_held_leaves_its_row_out_and_is_reported() {
+    let (graph, warnings) = FarOrders::graph();
+    let far: Vec<_> = warnings
+        .iter()
+        .filter(|w| w.sentence == Sentence::TimeValuesFar)
+        .map(|w| {
+            (
+                w.fields["table"].clone(),
+                w.fields["column"].clone(),
+                w.fields["rows"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        far,
+        [(
+            sdm_contract::Detail::text("orders"),
+            sdm_contract::Detail::text("orders.placed"),
+            sdm_contract::Detail::Scalar(Scalar::UInt64(2))
+        )]
+    );
+    let query = "PREDICT SUM(orders.price, 0, 30, days) FOR EACH customers.customer_id";
+    assert_eq!(
+        labels_of(&mut labels_run_at(graph, query, None)),
+        [(1, 15.0), (2, 7.0), (3, 0.0)]
+    );
+}
+
+/// A frame time column's text that reads as no date is refused naming the
+/// column and showing the value.
+///
+/// Assumptions:
+/// - Orders' `placed` is text, their time; order 3's is `not a date`, the
+///   others read as dates, so the column holds dates.
+#[test]
+fn a_frame_date_that_does_not_read_is_refused_showing_the_value() {
+    let orders = |third: &str| {
+        vec![(
+            "orders",
+            arrow(vec![
+                (
+                    "order_id",
+                    Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+                ),
+                (
+                    "placed",
+                    Arc::new(StringArray::from(vec!["2024-02-20", "2024-02-27", third])),
+                ),
+            ]),
+        )]
+    };
+    let mut schema = described(orders("2024-02-29"));
+    for table in schema["tables"].as_array_mut().unwrap() {
+        table["primary_key"] = serde_json::json!(["order_id"]);
+        table["time_column"] = Value::from("placed");
+        for column in table["columns"].as_array_mut().unwrap() {
+            if column["name"] == "placed" {
+                column["stype"] = Value::from("timestamp");
+            }
+        }
+    }
+    let refused = preparing(orders("not a date"), &schema).next().unwrap_err();
+    assert_eq!(refused.sentence, Sentence::FrameTimeUnread);
+    assert_eq!(
+        refused.fields["column"],
+        sdm_contract::Detail::text("orders.placed")
+    );
+    assert_eq!(
+        refused.fields["example"],
+        sdm_contract::Detail::text("not a date")
+    );
 }

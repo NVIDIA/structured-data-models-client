@@ -1004,6 +1004,7 @@ sentences! {
     ColumnsLeftOut = "columns_left_out", W::ColumnsLeftOut;
     TimeValuesUnread = "time_values_unread", W::TimeValuesUnread;
     LinkedTimeValuesMissing = "linked_time_values_missing", W::TimeValuesUnread;
+    TimeValuesFar = "time_values_far", W::TimeValuesUnread;
     DatesReadDayFirst = "dates_read_day_first", W::DatesReadDayFirst;
     BinaryTargetAsQuantity = "binary_target_as_quantity", W::BinaryTargetAsQuantity;
     KeyCandidatesTied = "key_candidates_tied", W::KeyCandidatesTied;
@@ -1151,6 +1152,7 @@ sentences! {
     TimeSeriesIrregular = "time_series_irregular", W::FrameSchema;
     FrameRowsDropped = "frame_rows_dropped", W::FrameSchema;
     TimestampFormatUnread = "timestamp_format_unread", E::InvalidRequest;
+    TimeNumberNoDate = "time_number_no_date", E::InvalidRequest;
     FrameTimeUnread = "frame_time_unread", E::InvalidRequest;
     FrameTimeEmpty = "frame_time_empty", E::InvalidRequest;
     FrameTimeOrder = "frame_time_order", E::InvalidRequest;

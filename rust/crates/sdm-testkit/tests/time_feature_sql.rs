@@ -133,7 +133,7 @@ fn each_time_column_is_normalized_to_utc_in_every_bound_and_order() {
         };
         let utc = |column: &str| {
             format!(
-                "CASE WHEN typeof({column}) = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST({column} AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST({column} AS TIMESTAMP_NS) END"
+                "CASE WHEN CASE WHEN typeof({column}) = 'TIMESTAMP WITH TIME ZONE' THEN CAST({column} AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST({column} AS TIMESTAMP) END BETWEEN TIMESTAMP '1677-09-21 00:12:43.145225' AND TIMESTAMP '2262-04-11 23:47:16.854775' THEN CASE WHEN typeof({column}) = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST({column} AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST({column} AS TIMESTAMP_NS) END END"
             )
         };
         let cast = utc(&format!(r#"t."{time}""#));

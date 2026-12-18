@@ -489,11 +489,11 @@ mod tests {
             };
             let times = Times {
                 frames: graph_frames,
-                reader: Reader::new(2024),
-                text: None,
-                text_utc: false,
-                linked_path: None,
-                stored: Mutex::new(BTreeMap::new()),
+                ..Times::new(
+                    Reader::new(2024),
+                    None,
+                    &sdm_contract::ops::SamplerMemo::default(),
+                )
             };
             let examples = sample::Examples {
                 index: vec![0],

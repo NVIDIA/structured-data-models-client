@@ -649,8 +649,9 @@ fn view_errors_explain_trust_and_recovery() {
     assert_eq!(
         said(Sentence::ServingPastLimit),
         "this request is {bytes:,} bytes once wrapped for serving endpoint {endpoint!r}, above \
-         the {limit:,} byte limit it accepts. Send fewer rows per call: a smaller \
-         num_context_samples, or fewer entities to score"
+         the {limit:,} byte limit it accepts, so it was not sent. Before wrapping, its tables \
+         take: {table_shares!R}. Send fewer rows per call: a smaller num_context_samples, or \
+         fewer entities to score"
     );
     // The way out of an untrusted expression is the host's to spell.
     assert_eq!(

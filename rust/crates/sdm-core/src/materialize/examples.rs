@@ -265,6 +265,7 @@ async fn run(
     );
     times.frames = frames.clone();
     times.text_utc |= frames.is_some();
+    times.name_routes(&graph);
     super::derived::register(&asker, &graph, &times, &derived_times)?;
     super::derived::warn_unread(&asker, &graph, frames.is_none()).await?;
     let bounded = graph
@@ -488,6 +489,7 @@ async fn run(
         ));
     }
     warn_of_unread_columns(&asker, &sent, &unread);
+    times.warn_far_counted(&asker).await;
     let mut calls = calls.into_iter();
     let (first, _) = calls.next().ok_or_else(|| internal("no example payload"))?;
     let (payload, query) = attach_request(&asker, first, "")?;

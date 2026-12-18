@@ -731,6 +731,9 @@ pub fn template(sentence: Sentence) -> Template {
         S::LinkedTimeValuesMissing => said(
             r#"Linked time '{table}.{column}' is missing or invalid for {unread:,} of {rows:,} source row(s); those rows were dropped as {advice:missing_time()}"#,
         ),
+        S::TimeValuesFar => said(
+            r#"{column} holds a date outside the years 1677 to 2262 in {rows:,} row(s) of {table}. The engine cannot hold such a date, so it left those rows out of this run and carried on. Correct those dates to use the rows."#,
+        ),
         S::DatesReadDayFirst => owned(
             r#"text in {table}.{column} was read as dates in {format} format, which puts the day first"#,
             Owner::HostDates,
@@ -1129,8 +1132,11 @@ pub fn template(sentence: Sentence) -> Template {
         S::TimestampFormatUnread => {
             said(r#"{column} cannot read {example!r} using timestamp format {format!r}."#)
         }
+        S::TimeNumberNoDate => said(
+            r#"{column} holds {example}, a whole number read as a date written {format}, but it names no date, so the run stopped. Correct the value, or leave it empty if the row has no date."#,
+        ),
         S::FrameTimeUnread => said(
-            r#"{column} contains values that do not read as a date. Convert the column to timestamps using an explicit format; to discard invalid values, use the date parser's errors='coerce' option."#,
+            r#"{column} contains values that do not read as a date, such as {example!r}. Convert the column to timestamps using an explicit format; to discard invalid values, use the date parser's errors='coerce' option."#,
         ),
         S::FrameTimeEmpty => said(
             r#"{column}: none of its {rows} values read as a date. Supply timestamps or convert valid dates using an explicit format and timezone."#,
@@ -1726,7 +1732,7 @@ pub fn template(sentence: Sentence) -> Template {
             said(r#"this request carries a value that cannot be sent as JSON: {reason}"#)
         }
         S::ServingPastLimit => said(
-            r#"this request is {bytes:,} bytes once wrapped for serving endpoint {endpoint!r}, above the {limit:,} byte limit it accepts. Send fewer rows per call: a smaller num_context_samples, or fewer entities to score"#,
+            r#"this request is {bytes:,} bytes once wrapped for serving endpoint {endpoint!r}, above the {limit:,} byte limit it accepts, so it was not sent. Before wrapping, its tables take: {table_shares!R}. Send fewer rows per call: a smaller num_context_samples, or fewer entities to score"#,
         ),
         S::ServingNotJson => {
             said(r#"serving endpoint {endpoint!r} answered with a response that is not JSON"#)

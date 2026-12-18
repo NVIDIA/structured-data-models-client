@@ -1222,7 +1222,12 @@ fn every_warning_given_is_listed_and_every_listed_one_is_given() {
         WarningCode::KeyCandidatesTied,
     ];
     // Linked clocks are covered by derive and materialization tests.
-    let unsaid = [Sentence::TimeThroughLink, Sentence::LinkedTimeValuesMissing];
+    // Far dates are said only by the core, as it reads the rows.
+    let unsaid = [
+        Sentence::TimeThroughLink,
+        Sentence::LinkedTimeValuesMissing,
+        Sentence::TimeValuesFar,
+    ];
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     for warning in &given {
         assert!(warning.holds_to_table(), "{warning:?}");

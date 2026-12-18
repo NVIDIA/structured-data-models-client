@@ -90,13 +90,17 @@ impl FrameGraph {
                 .ok_or_else(|| internal("a timed table is not in the frame graph"))?;
             let rows = self.admitted(&one.table)?;
             let raw = super::derived::with_raw_time(one, &rows, &|name| self.admitted(name))?;
-            let read = times.read(asker, table, raw)?;
-            if !one.steps.is_empty() {
+            let route = (!one.steps.is_empty())
+                .then(|| super::derived::written_route(&one.table, &one.steps, &one.read));
+            let read = times.reading(route.clone()).read(asker, table, raw)?;
+            if let Some(route) = &route {
+                // A date too far to hold is said apart ([`Times::warn_far`]).
+                let missing = super::named(&read, &one.column)?.null_count() as u64;
                 super::derived::warn_missing(
                     asker,
                     &one.table,
-                    &super::derived::written_route(&one.table, &one.steps, &one.read),
-                    super::named(&read, &one.column)?.null_count() as u64,
+                    route,
+                    missing.saturating_sub(times.far_count(&one.table, route)),
                     read.num_rows() as u64,
                 );
             }
