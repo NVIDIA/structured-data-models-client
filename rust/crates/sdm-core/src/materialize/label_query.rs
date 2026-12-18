@@ -189,6 +189,11 @@ pub(crate) async fn extract(
     } else {
         Vec::new()
     };
+    // Each table of the source whose key repeats, kept to one row a key.
+    if frames.is_none() {
+        let derived: Vec<String> = derived_times.iter().map(|d| d.table.clone()).collect();
+        crate::kept::keep_first_of(asker, &inputs.description, &folds, &derived);
+    }
     let mut graph = match &frames {
         Some(frame) => frame.graph(),
         None => Graph::new(&inputs.description)?,

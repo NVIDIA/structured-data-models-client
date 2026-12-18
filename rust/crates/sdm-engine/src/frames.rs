@@ -169,6 +169,44 @@ pub struct DroppedRows {
     pub null_times: usize,
 }
 
+impl DroppedRows {
+    /// The rows each table drops, as notices and errors say them: none
+    /// where no table drops a row.
+    pub fn summary(rows: &[DroppedRows]) -> Option<String> {
+        if rows.is_empty() {
+            return None;
+        }
+        let detail = rows
+            .iter()
+            .filter(|row| row.null_keys + row.duplicate_keys + row.null_times > 0)
+            .map(|row| {
+                let mut causes = Vec::new();
+                if row.null_keys > 0 {
+                    causes.push(format!("{} with no primary key", row.null_keys));
+                }
+                if row.duplicate_keys > 0 {
+                    causes.push(format!(
+                        "{} with a repeated primary key",
+                        row.duplicate_keys
+                    ));
+                }
+                if row.null_times > 0 {
+                    causes.push(format!("{} with no time", row.null_times));
+                }
+                format!(
+                    "{}: {} of {} rows dropped ({})",
+                    row.table,
+                    row.null_keys + row.duplicate_keys + row.null_times,
+                    row.input,
+                    causes.join(", ")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        (!detail.is_empty()).then(|| format!("[{detail}]"))
+    }
+}
+
 /// Normalize the already typed input, not a native-language date parser.
 /// Graph sanitization reads every timestamp before applying row masks.
 fn timestamps(rows: RecordBatch) -> Result<RecordBatch, CoreError> {
@@ -641,38 +679,7 @@ impl Snapshot {
 
     /// The one native graph-sanitization summary used by notices and errors.
     pub fn dropped_summary(&self) -> Option<String> {
-        if self.dropped.is_empty() {
-            return None;
-        }
-        let detail = self
-            .dropped
-            .iter()
-            .filter(|row| row.null_keys + row.duplicate_keys + row.null_times > 0)
-            .map(|row| {
-                let mut causes = Vec::new();
-                if row.null_keys > 0 {
-                    causes.push(format!("{} with no primary key", row.null_keys));
-                }
-                if row.duplicate_keys > 0 {
-                    causes.push(format!(
-                        "{} with a repeated primary key",
-                        row.duplicate_keys
-                    ));
-                }
-                if row.null_times > 0 {
-                    causes.push(format!("{} with no time", row.null_times));
-                }
-                format!(
-                    "{}: {} of {} rows dropped ({})",
-                    row.table,
-                    row.null_keys + row.duplicate_keys + row.null_times,
-                    row.input,
-                    causes.join(", ")
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        (!detail.is_empty()).then(|| format!("[{detail}]"))
+        DroppedRows::summary(&self.dropped)
     }
 
     /// The graph's valid nanosecond values, before second sampler cuts.

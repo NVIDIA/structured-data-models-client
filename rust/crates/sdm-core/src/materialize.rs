@@ -3766,12 +3766,16 @@ impl LookupKeys<'_> {
 
 /// Validate one-row entity lookup identities before labels or overlap filtering.
 /// `start` leaves the already checked training prefix outside scoring diagnostics.
+/// `counted`: whether the schema counts the table's repeated keys; a key
+/// several rows hold in a table it does not count is read as the row the
+/// source gives.
 fn checked_lookup(
     entity: &Table,
     key: &str,
     looked_up: &RecordBatch,
     requested: &LookupKeys,
     missing: &mut keys::MissingEntities,
+    counted: bool,
 ) -> Result<Vec<usize>, CoreError> {
     let start = requested.prefix();
     let examples_total = requested.seeds.len();
@@ -3797,7 +3801,7 @@ fn checked_lookup(
     let mut repeated: Vec<usize> = positions
         .iter()
         .enumerate()
-        .filter(|&(row, &at)| at >= start && matches.is_some_and(|m| m.value(row) > 1))
+        .filter(|&(row, &at)| counted && at >= start && matches.is_some_and(|m| m.value(row) > 1))
         .map(|(_, &at)| at)
         .collect();
     if !repeated.is_empty() {
@@ -4562,6 +4566,11 @@ pub(crate) async fn one(
     } else {
         Vec::new()
     };
+    // Each table of the source whose key repeats, kept to one row a key.
+    if frames.is_none() {
+        let derived: Vec<String> = derived_times.iter().map(|d| d.table.clone()).collect();
+        crate::kept::keep_first_of(asker, &description, &folds, &derived);
+    }
 
     // Normal host admission narrows text that fits small offsets. A retained
     // large physical representation can be described without copying, but is
@@ -4854,6 +4863,12 @@ pub(crate) async fn one(
         .clone()
         .filter(|k| *k == asked.entity_column)
         .ok_or_else(|| not_yet("entity_key"))?;
+    // Whether the schema counts the entity table's repeated keys.
+    let counted = description
+        .tables
+        .iter()
+        .find(|t| t.name == entity.name)
+        .is_none_or(|t| t.duplicate_keys.is_some());
     // A temporal query's aggregated tables, each with the foreign key by
     // which it refers to the entity table and the window its rows are read
     // over (`_get_query_time_offset_dict`).
@@ -5274,7 +5289,7 @@ pub(crate) async fn one(
                             .await?,
                         )?,
                     )?;
-                    checked_lookup(entity, &key, &rows, &requested, &mut missing)?;
+                    checked_lookup(entity, &key, &rows, &requested, &mut missing, counted)?;
                     if let Some(error) =
                         missing.error(&entity.name, Some(&key), requested.field, || None)
                     {
@@ -6146,7 +6161,8 @@ pub(crate) async fn one(
                 )?,
             )?
         };
-        let positions = checked_lookup(entity, &key, &looked_up, &requested, &mut missing)?;
+        let positions =
+            checked_lookup(entity, &key, &looked_up, &requested, &mut missing, counted)?;
         if !missing.is_empty() {
             // Finish checking subsequent batches, but the request can no longer be sent.
             continue;

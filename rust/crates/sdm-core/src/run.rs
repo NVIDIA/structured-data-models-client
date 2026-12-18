@@ -202,6 +202,9 @@ struct Shared {
     /// The links whose unlinked rows the run has counted, by the names its
     /// report gives them ([`Asker::first_count`]).
     counted_links: BTreeSet<(String, String)>,
+    /// The tables whose key repeats and the row kept of each key read
+    /// ([`Asker::keep_first`]).
+    repeated: BTreeMap<Relation, crate::kept::Repeated>,
 }
 
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -405,6 +408,24 @@ impl Asker {
         request: DataRequest,
         budget: Option<Box<Budget>>,
     ) -> Result<Ask, CoreError> {
+        // A table whose key repeats is read with every column, each key
+        // given the row kept of it ([`crate::kept`]).
+        if let Some((read, relation, asked)) = crate::kept::Read::of(&request)
+            && !self.holds(relation)
+            && let Some(columns) = self.kept_columns(relation)
+        {
+            let (relation, asked) = (relation.clone(), asked.to_vec());
+            let inner = self.fetch_read(crate::kept::widened(request, &columns), budget.clone())?;
+            return Ok(self.kept_pages(inner, budget, read, relation, asked));
+        }
+        self.fetch_read(request, budget)
+    }
+
+    fn fetch_read(
+        &self,
+        request: DataRequest,
+        budget: Option<Box<Budget>>,
+    ) -> Result<Ask, CoreError> {
         if let Some(ask) = self.derived_time(&request, budget.as_deref())? {
             return Ok(Ask { budget, ..ask });
         }
@@ -442,6 +463,140 @@ impl Asker {
             budget,
             ..self.fetch_unfolded(request)?
         })
+    }
+
+    /// Reads the table `relation` names, whose key repeats, keeping the
+    /// first row given of each key for the rest of the run
+    /// ([`crate::kept`]); a table already kept stays as it is.
+    pub(crate) fn keep_first(&self, relation: Relation, repeated: crate::kept::Repeated) {
+        lock(&self.shared)
+            .repeated
+            .entry(relation)
+            .or_insert(repeated);
+    }
+
+    /// Whether the run keeps one row a key of the table `relation` names.
+    pub(crate) fn keeps_first(&self, relation: &Relation) -> bool {
+        lock(&self.shared).repeated.contains_key(relation)
+    }
+
+    fn kept_columns(&self, relation: &Relation) -> Option<Vec<String>> {
+        lock(&self.shared)
+            .repeated
+            .get(relation)
+            .map(|repeated| repeated.columns.clone())
+    }
+
+    /// `inner`, a read of a table whose key repeats, each page kept to the
+    /// rows kept ([`crate::kept::Repeated::keep`]) and with only the
+    /// columns `asked` of the table.
+    fn kept_pages(
+        &self,
+        inner: Ask,
+        budget: Option<Box<Budget>>,
+        read: crate::kept::Read,
+        relation: Relation,
+        asked: Vec<String>,
+    ) -> Ask {
+        let seen = Arc::new(Mutex::new(BTreeSet::new()));
+        let asker = self.clone();
+        let keep = move |data: ArrowData| -> Pin<Box<dyn Future<Output = Reply> + Send>> {
+            let (asker, relation, asked, seen) = (
+                asker.clone(),
+                relation.clone(),
+                asked.clone(),
+                Arc::clone(&seen),
+            );
+            Box::pin(async move { asker.kept_reply(read, &relation, data, &asked, &seen).await })
+        };
+        match budget {
+            Some(budget) => self.map_pages(inner, *budget, move |data, _| {
+                let kept = keep(data);
+                Box::pin(async move { (kept.await, false) })
+            }),
+            None => Ask {
+                shared: Arc::clone(&self.shared),
+                state: AskState::Fallback(Box::pin(async move {
+                    match inner.await {
+                        Reply::Fetch(FetchResult::Data(data)) => keep(data).await,
+                        other => other,
+                    }
+                })),
+                budget: None,
+                raw: false,
+            },
+        }
+    }
+
+    /// `data` kept to the rows kept of the table `relation` names; the
+    /// first time the run reads that table, its dropped rows said.
+    async fn kept_reply(
+        &self,
+        read: crate::kept::Read,
+        relation: &Relation,
+        data: ArrowData,
+        asked: &[String],
+        seen: &Mutex<BTreeSet<(i64, Vec<u8>)>>,
+    ) -> Reply {
+        let kept = {
+            let mut shared = lock(&self.shared);
+            let Some(repeated) = shared.repeated.get_mut(relation) else {
+                return Reply::Fetch(FetchResult::Data(data));
+            };
+            let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+            repeated.keep(read, data, asked, &mut seen).map(|data| {
+                let first = !mem::replace(&mut repeated.said, true);
+                (
+                    data,
+                    first.then(|| (repeated.table.clone(), repeated.repeats)),
+                )
+            })
+        };
+        match kept {
+            Ok((data, first)) => {
+                if let Some((table, repeats)) = first {
+                    self.say_dropped(relation, table, repeats).await;
+                }
+                Reply::Fetch(FetchResult::Data(data))
+            }
+            Err(error) => Reply::Fetch(FetchResult::Refused(error)),
+        }
+    }
+
+    /// The warning frames give of a table's dropped rows, for the table
+    /// `relation` names: `repeats` rows of its rows, which one count of the
+    /// source gives, drop as repeating a key. Unsaid where the count fails.
+    async fn say_dropped(&self, relation: &Relation, table: String, repeats: u64) {
+        let counted = DataRequest::CountRows {
+            table: relation.clone(),
+            filters: Vec::new(),
+        };
+        let rows = match self.fetch(counted) {
+            Ok(ask) => match ask.await {
+                Reply::Fetch(FetchResult::Data(data)) => crate::materialize::row_count(&data).ok(),
+                _ => None,
+            },
+            Err(_) => None,
+        };
+        let Some(rows) = rows.and_then(|rows| usize::try_from(rows).ok()) else {
+            return;
+        };
+        let dropped = sdm_engine::frames::DroppedRows {
+            table,
+            input: rows,
+            null_keys: 0,
+            duplicate_keys: usize::try_from(repeats).unwrap_or(usize::MAX),
+            null_times: 0,
+        };
+        if let Some(summary) = sdm_engine::frames::DroppedRows::summary(&[dropped]) {
+            self.warn(
+                CoreWarning::new(
+                    Sentence::FrameRowsDropped,
+                    "source rows repeating a key dropped",
+                )
+                .with_field("summary", Detail::text(summary)),
+            );
+        }
     }
 
     /// Reads the table `relation` names with the hidden time column `time`
@@ -756,7 +911,13 @@ impl Asker {
             .flat_map(|data| &data.batches)
             .fold(0u64, |bytes, batch| {
                 bytes.saturating_add(crate::memory::batch_bytes(batch).unwrap_or(u64::MAX))
-            });
+            })
+            .saturating_add(
+                shared
+                    .repeated
+                    .values()
+                    .fold(0u64, |bytes, kept| bytes.saturating_add(kept.bytes())),
+            );
         drop(shared);
         limits.max_bytes = limits.max_bytes.saturating_sub(cached);
         if self.retained_memory != 0 {

@@ -218,6 +218,11 @@ async fn run(
     } else {
         (description, Vec::new())
     };
+    // Each table of the source whose key repeats, kept to one row a key.
+    if frames.is_none() {
+        let derived: Vec<String> = derived_times.iter().map(|d| d.table.clone()).collect();
+        crate::kept::keep_first_of(&asker, &description, &[], &derived);
+    }
     let _lease = frames.as_ref().map(frames::FrameGraph::lease).transpose()?;
     let graph = frames
         .as_ref()
