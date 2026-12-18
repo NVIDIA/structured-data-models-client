@@ -100,6 +100,7 @@ public final class Capabilities {
   private final Optional<SemanticModel> semanticModel;
   private final boolean groupedRelations;
   private final boolean groupMemberships;
+  private final boolean groupedParts;
   private final boolean derivedTimes;
   private final boolean joinPaths;
   private final boolean derivedRelations;
@@ -132,6 +133,7 @@ public final class Capabilities {
     semanticModel = b.semanticModel;
     groupedRelations = b.groupedRelations;
     groupMemberships = b.groupMemberships;
+    groupedParts = b.groupedParts;
     derivedTimes = b.derivedTimes;
     joinPaths = b.joinPaths;
     derivedRelations = b.derivedRelations;
@@ -172,6 +174,7 @@ public final class Capabilities {
     b.semanticModel = semanticModel;
     b.groupedRelations = groupedRelations;
     b.groupMemberships = groupMemberships;
+    b.groupedParts = groupedParts;
     b.derivedTimes = derivedTimes;
     b.joinPaths = joinPaths;
     b.derivedRelations = derivedRelations;
@@ -258,6 +261,8 @@ public final class Capabilities {
   public boolean groupedRelations() { return groupedRelations; }
 
   public boolean groupMemberships() { return groupMemberships; }
+
+  public boolean groupedParts() { return groupedParts; }
 
   public boolean derivedTimes() { return derivedTimes; }
 
@@ -349,6 +354,7 @@ public final class Capabilities {
     private Optional<SemanticModel> semanticModel = Optional.empty();
     private boolean groupedRelations;
     private boolean groupMemberships;
+    private boolean groupedParts;
     private boolean derivedTimes;
     private boolean joinPaths;
     private boolean derivedRelations;
@@ -509,6 +515,9 @@ public final class Capabilities {
 
     /** Whether the source reads the core's membership relations of a group across tables exactly. Aggregate answers cannot be repaired locally. */
     public Builder groupMemberships(boolean value) { groupMemberships = value; return this; }
+
+    /** Whether the source reads grouped relations of several columns ({@link DataRequest.Grouped#parts}) exactly. Aggregate answers cannot be repaired locally. */
+    public Builder groupedParts(boolean value) { groupedParts = value; return this; }
 
     /** Whether the source computes derived clocks through every link, preserving missing values. Aggregate answers cannot be repaired locally. */
     public Builder derivedTimes(boolean value) { derivedTimes = value; return this; }

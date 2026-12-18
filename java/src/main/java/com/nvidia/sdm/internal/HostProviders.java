@@ -214,6 +214,7 @@ public final class HostProviders {
         "fallback_text_order", declared.fallbackTextOrder().map(HostProviders::named).orElse(null));
     optional.put("grouped_relations", declared.groupedRelations());
     optional.put("group_memberships", declared.groupMemberships());
+    optional.put("grouped_parts", declared.groupedParts());
     optional.put("derived_times", declared.derivedTimes());
     optional.put("join_paths", declared.joinPaths());
     optional.put("derived_relations", declared.derivedRelations());
@@ -296,6 +297,7 @@ public final class HostProviders {
     }
     builder.groupedRelations(Boolean.TRUE.equals(wire.get("grouped_relations")));
     builder.groupMemberships(Boolean.TRUE.equals(wire.get("group_memberships")));
+    builder.groupedParts(Boolean.TRUE.equals(wire.get("grouped_parts")));
     builder.derivedTimes(Boolean.TRUE.equals(wire.get("derived_times")));
     builder.joinPaths(Boolean.TRUE.equals(wire.get("join_paths")));
     builder.derivedRelations(Boolean.TRUE.equals(wire.get("derived_relations")));
@@ -654,9 +656,15 @@ public final class HostProviders {
         var side = (Map<String,Object>) item;
         sides.add(new DataRequest.GroupedSide(relation(side.get("table"), keys), strings(side.get("columns")), Boolean.TRUE.equals(side.get("members"))));
       }
+      var parts = new ArrayList<DataRequest.GroupedPart>();
+      for (Object item : (List<?>) wire.getOrDefault("parts", List.of())) {
+        var part = (Map<String,Object>) item;
+        parts.add(new DataRequest.GroupedPart(Boolean.TRUE.equals(part.get("binary_order")),
+            Boolean.TRUE.equals(part.get("floats"))));
+      }
       return new DataRequest.Grouped(strings(wire.get("columns")), sides, optionalLong(wire.get("cutoff")),
           Optional.ofNullable((Map<String,Object>) wire.get("stored")).map(Values::read),
-          Boolean.TRUE.equals(wire.get("binary_order")), Boolean.TRUE.equals(wire.get("floats")));
+          Boolean.TRUE.equals(wire.get("binary_order")), Boolean.TRUE.equals(wire.get("floats")), parts);
     }
 
     @SuppressWarnings("unchecked")
@@ -844,6 +852,12 @@ public final class HostProviders {
         g.stored().ifPresent(v -> group.put("stored", Values.write(v)));
         if (g.binaryOrder()) group.put("binary_order", true);
         if (g.floats()) group.put("floats", true);
+        if (!g.parts().isEmpty()) group.put("parts", g.parts().stream().map(part -> {
+          var out = new LinkedHashMap<String,Object>();
+          if (part.binaryOrder()) out.put("binary_order", true);
+          if (part.floats()) out.put("floats", true);
+          return out;
+        }).toList());
         wire.put("group", group);
       });
       relation.mask().ifPresent(m -> wire.put("mask", Map.of("column", m.column(), "columns", m.columns(), "filter", writeFilter(m.filter(), sets))));

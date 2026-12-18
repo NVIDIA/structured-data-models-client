@@ -320,9 +320,23 @@ public sealed interface DataRequest {
    * columns names value, count, and optional first time. cutoff is zone-less nanoseconds;
    * stored is its original scalar for stored-text comparisons. All member filters are exact. */
   record Grouped(List<String> columns, List<GroupedSide> sides, OptionalLong cutoff,
-      Optional<Value> stored, boolean binaryOrder, boolean floats) {
-    public Grouped { columns = List.copyOf(columns); sides = List.copyOf(sides); }
+      Optional<Value> stored, boolean binaryOrder, boolean floats, List<GroupedPart> parts) {
+    public Grouped { columns = List.copyOf(columns); sides = List.copyOf(sides); parts = List.copyOf(parts); }
+
+    /** A grouping by one column: the form before {@code parts} was added. */
+    public Grouped(List<String> columns, List<GroupedSide> sides, OptionalLong cutoff,
+        Optional<Value> stored, boolean binaryOrder, boolean floats) {
+      this(columns, sides, cutoff, stored, binaryOrder, floats, List.of());
+    }
   }
+
+  /**
+   * How one column of a grouping by several columns' combinations ({@link Grouped#parts}) is
+   * ordered and read, as {@code binaryOrder} and {@code floats} say of one column. With parts, the
+   * key is the first as many of a grouped relation's columns and of each side's, before the count
+   * and time columns, and the grouped relation's own {@code binaryOrder} and {@code floats} are off.
+   */
+  record GroupedPart(boolean binaryOrder, boolean floats) {}
 
   /** Values in columns[0], followed by the member time column where given. */
   record GroupedSide(Relation table, List<String> columns, boolean members) {
