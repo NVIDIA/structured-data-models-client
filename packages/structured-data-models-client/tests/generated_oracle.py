@@ -523,6 +523,17 @@ def answer(case: Any, *, context_anchor: pd.Timestamp | None = None) -> Answer:
         route = choose(tables, found, tail)
         pairs = walk(tables, route, 'facts')
         values = tables[table][column]
+    exact = {
+        'text': ('facts', 'status', 'paid'),
+        'linked-text': ('d0', 'city', 'Paris'),
+        **REFERENCED,
+    }.get(question.filter)
+    if exact is not None:
+        name, field, literal = exact
+        if not tables[name][field].eq(literal).any():
+            raise NoAnswer(
+                'unknown-value', f'{name}.{field} has no {literal!r}'
+            )
     key = grown.keys.get(table)
     keyed = named is None and key == column
     members: dict[Any, set[int]] = {}

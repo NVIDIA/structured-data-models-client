@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/100",
+  "$id": "sdm-contract/102",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -14126,7 +14126,15 @@
               "$ref": "#/$defs/AttachmentId"
             },
             "indices": {
-              "$ref": "#/$defs/AttachmentId"
+              "description": "Omitted when the PQL names the entities to score.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AttachmentId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "context_indices": {
               "description": "Optional typed keys eligible to supply labelled context.",
@@ -14159,8 +14167,7 @@
           "required": [
             "op",
             "graph",
-            "input",
-            "indices"
+            "input"
           ]
         },
         {
@@ -17449,6 +17456,8 @@
         "frame_key_missing_parts",
         "frame_no_valid_rows",
         "sampled_context_changed",
+        "unknown_filter_value",
+        "unknown_filter_value_with_matches",
         "not_in_table",
         "unresolved",
         "anchor_not_a_time",
@@ -17510,6 +17519,9 @@
         "context_before_data",
         "context_before_data_untimed",
         "anchor_after_data",
+        "prediction_in_past",
+        "prediction_in_future",
+        "explicit_prediction_in_future",
         "float32_overflow",
         "context_after_anchor",
         "context_leaks",
@@ -18908,6 +18920,17 @@
           "description": "A materialized request, held by the host and handed back to `predict`.",
           "type": "object",
           "properties": {
+            "selected": {
+              "description": "Typed scoring keys in request order when PQL names the entities.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AttachmentId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "state": {
               "$ref": "#/$defs/RequestState"
             },
@@ -19374,6 +19397,17 @@
       "description": "How one part's context examples were drawn from the source.",
       "type": "object",
       "properties": {
+        "prediction_window": {
+          "description": "Scoring dates for this part, independent of the dates sampled for training.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PredictionWindow"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "draws": {
           "description": "The draws of the entity table: more than one where the first kept\ntoo few examples.",
           "type": "integer",
@@ -19422,6 +19456,41 @@
         "asked",
         "stopped",
         "filtered_at_source"
+      ]
+    },
+    "PredictionWindow": {
+      "description": "UTC nanoseconds. A bound can be absent outside the timestamp range.",
+      "type": "object",
+      "properties": {
+        "anchor_ns": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "start_exclusive_ns": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "end_inclusive_ns": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "inferred_from": {
+          "description": "The target time column that supplied the latest timestamp, or None for an explicit anchor.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "anchor_ns"
       ]
     },
     "ContextStop": {

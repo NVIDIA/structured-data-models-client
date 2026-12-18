@@ -73,6 +73,112 @@ history supplied to the model includes only rows at or before its anchor.
 SQL transports that store microsecond timestamps cannot recover nanoseconds
 discarded before the client reads them.
 
+## Check the prediction dates
+
+For a 30-day sales forecast, the default prediction date is the latest sale.
+A newer visit used only to filter training examples does not move it. If the
+latest sale was October 31 at midnight UTC, the forecast includes sales
+after that instant through November 30 at midnight UTC.
+
+Inspect the dates before calling the model. Each forecast step or ranking
+candidate has its own entry.
+
+```python
+request = query.materialize(indices=[42])
+for window in request.prediction_windows:
+    print(window.anchor_time, window.inferred_from)
+    print(window.start_exclusive, window.end_inclusive)
+```
+
+To predict from November 30 instead, set the date when building the request.
+
+```python
+request = query.materialize(indices=[42], anchor_time=pd.Timestamp("2026-11-30"))
+```
+
+In Java, read `request.predictionWindows()` and set the date with
+`.anchorTime(LocalDate.of(2026, 11, 30))` on the materialization options.
+
+All times are UTC. The source is the column that supplied the latest time,
+such as `Sales.sold_at`. An explicit date has no source column. A bound outside
+the timestamp range is absent. Static queries and requests saved before this
+feature have no entries.
+
+The SDK warns if the prediction date is in the future or an inferred forecast
+ends entirely in the past. It keeps the dates it shows. An explicit historical
+date allows backtesting without a stale forecast warning.
+
+## Show historical totals beside a monthly forecast
+
+Suppose June 2026 is the last closed month. Two customers in group F spent
+$100 and $20 in June. Plot one June actual of $120 for F, followed by separate
+predictions for July, August and September.
+
+| Per group | Dates | Values |
+| --- | --- | --- |
+| History | January 2025 through June 2026 | 18 recorded totals |
+| Forecast | July through September 2026 | 3 predictions |
+
+Use the same group membership, sale filters and calendar for both series.
+Here `Sales.customer_id` links to `Customers.id` and `Sales.month` is the time
+column. It labels the entire sale month with its first day at midnight UTC.
+If the source stores transactions, first assign each sale to its business
+month. For example, a June 30 sale gets the June 1 label. Use an explicit
+close date from the source. A partial July must not move the forecast.
+
+Use existing totals from the reporting system when available. Supply columns
+`group`, `month` and `amount`, with one row per group and month. Otherwise
+aggregate the same filtered rows in the source or use the
+[local example](../../examples/local/monthly_forecast.py) on data frames.
+
+```python
+from examples.local.monthly_forecast import sales_totals
+
+actuals = sales_totals(sales[sales.paid == 1], customers, group='gender')
+```
+
+For a connected schema or one built from the same frames, use the existing
+forecast syntax. Only set June 1 as the anchor once June has closed. This
+example assumes continuous recording from October 2024 through June 2026.
+
+```python
+import pandas as pd
+from sdm_client import KumoRelational, PredictiveQuery
+from examples.local.monthly_forecast import monthly_chart
+
+groups = ['F', 'M']
+query = PredictiveQuery(
+    'PREDICT SUM(Sales.amount WHERE Sales.paid = 1, 0, 1, months) '
+    'FORECAST 3 TIMEFRAMES FOR EACH Customers.gender',
+    schema,
+)
+request = query.materialize(
+    indices=groups,
+    anchor_time=pd.Timestamp('2026-06-01'),
+    data_coverage={'Sales': [['2024-10-01', '2026-07-01']]},
+)
+result = client.predict(request, model=KumoRelational())
+chart = monthly_chart(actuals, request, result.to_pandas(), groups=groups,
+                      history_months=18)
+```
+
+The chart keeps 36 actuals and six forecasts. Its `kind` column distinguishes
+`actual` from `forecast`. A missing total stays blank. Supply zero only for a
+confirmed zero. Declare gaps in recording through [data coverage](#complete-historical-examples).
+The 18-month limit affects only the display. Older rows remain available for
+training examples.
+
+Match each result by group ID and forecast step, regardless of row order.
+Step 1 ends July 1, the label for July. In Java, use `item.id()` and
+`request.predictionWindows().get(Math.toIntExact(item.forecastStep() - 1)).endInclusive()`.
+
+For one total per group for the entire quarter, ask a different question.
+
+```text
+PREDICT SUM(Sales.amount WHERE Sales.paid = 1, 0, 3, months)
+FOR EACH Customers.gender
+```
+
 ## Complete historical examples
 
 For a time-window prediction, past examples need recorded data for the whole

@@ -1,10 +1,28 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Immutable facts about how a request's context examples were drawn."""
+"""Prediction intervals and context sampling details for a request."""
 
 from dataclasses import dataclass
 from typing import Literal
+
+import pandas as pd
+
+
+@dataclass(frozen=True)
+class PredictionWindow:
+    """A scoring interval in UTC, excluding its start and including its end.
+
+    The latest timestamp in ``inferred_from`` supplied ``anchor_time``. A caller
+    supplied it when ``inferred_from`` is None. A bound outside the supported
+    timestamp range is None.
+    """
+
+    anchor_time: 'pd.Timestamp'
+    start_exclusive: 'pd.Timestamp | None'
+    end_inclusive: 'pd.Timestamp | None'
+    inferred_from: str | None
+
 
 ContextStop = Literal['full', 'source_exhausted', 'row_budget', 'time_limit']
 

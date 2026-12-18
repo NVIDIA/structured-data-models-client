@@ -112,7 +112,7 @@ pub(super) async fn run(
             source: inputs.source.clone(),
             ..Default::default()
         });
-    for (position, named, question) in questions {
+    for (index, (position, named, question)) in questions.into_iter().enumerate() {
         let tag = |error: CoreError| {
             error
                 .with_field(
@@ -124,7 +124,7 @@ pub(super) async fn run(
                 .in_part(Sentence::PartRankingCandidate)
         };
         deadline(calls)?;
-        let mut candidate = inputs.clone();
+        let mut candidate = inputs.next_part();
         candidate.query.text = question.clone();
         candidate.candidates = None;
         candidate.candidate_prediction = None;
@@ -134,11 +134,14 @@ pub(super) async fn run(
         asker.keep(handed.clone());
         let gathered = gathered.map_err(tag)?;
         deadline(calls)?;
-        let Gathered::Request(payloads, _, _) = gathered else {
+        let Gathered::Request(payloads, _, report, _) = gathered else {
             return Err(crate::run::internal(
                 "candidate prediction did not gather a request",
             ));
         };
+        if index == 0 {
+            crate::materialize::warn_prediction(&asker, &inputs.facts.now, &[report]);
+        }
         let [(payload, _)]: [Call; 1] = payloads
             .try_into()
             .map_err(|_| crate::run::internal("candidate prediction gathered multiple calls"))?;

@@ -438,10 +438,17 @@ pub fn messages() -> Vec<ControlMessage> {
         }),
         ControlMessage::Step(Step::Done {
             result: OperationResult::Materialize(Materialized {
+                selected: None,
                 examples: None,
                 state,
                 query: None,
                 context: vec![sdm_contract::ops::ContextReport {
+                    prediction_window: Some(Box::new(sdm_contract::ops::PredictionWindow {
+                        anchor_ns: 0,
+                        start_exclusive_ns: Some(0),
+                        end_inclusive_ns: Some(86_400_000_000_000),
+                        inferred_from: Some("orders.time".into()),
+                    })),
                     draws: 2,
                     rows_drawn: 12_000,
                     candidates: 11_000,

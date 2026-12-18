@@ -56,7 +56,7 @@ class RelationalMaterializer:
         self,
         *,
         query: CoreQuery,
-        indices: Sequence[Any],
+        indices: Sequence[Any] | None,
         num_context_samples: int | None,
         options: dict[str, Any],
         candidates: Sequence[Any] | None = None,
@@ -80,7 +80,7 @@ class RelationalMaterializer:
             from sdm_client._rust.frame_materialize import gather
         else:
             from sdm_client._rust.materialize import gather
-        payloads, facts, retained, context_report = gather(
+        gathered = gather(
             self,
             query,
             indices,
@@ -89,21 +89,25 @@ class RelationalMaterializer:
             candidates,
             context_indices,
         )
+        if gathered.selected is not None:
+            indices = gathered.selected
+        assert indices is not None
         request = Request.materialized(
-            payloads=payloads,
-            windowed=facts.windowed,
+            payloads=gathered.payloads,
+            windowed=gathered.facts.windowed,
             schema=self.schema.snapshot(),
             query=query.to_string(),
             indices=list(indices),
-            entity_table=facts.entity_table,
+            entity_table=gathered.facts.entity_table,
             requested_inference={
                 'inference_config': copy.deepcopy(
                     options.get('inference_config') or {}
                 )
             },
         )
-        request._core = retained
-        request._context_report = context_report
+        request._core = gathered.state
+        request._context_report = gathered.context
+        request._prediction_windows = gathered.prediction_windows
         request._sanitization_report = (
             self._sanitization_report
             if self.schema.source is None

@@ -312,6 +312,9 @@ pub(crate) async fn extract(
     times.text_utc |= frames.is_some();
     super::derived::register(asker, &graph, &times, &derived_times)?;
     super::derived::warn_unread(asker, &graph, frames.is_none()).await?;
+    super::filter_values::Checks::collect(validated)
+        .validate(asker, frames.as_ref(), &graph)
+        .await?;
     // The link the entity names, read through its member filter.
     if let Some(named) = &validated.link
         && let Some(masked) =
@@ -505,13 +508,7 @@ pub(crate) async fn extract(
     let shown_key = if let Some(dtype) = &composite {
         sdm_request::temporal_ids::tuple_column(&entity_key, dtype)?
     } else {
-        match crate::folding::folded_from(key, entity.columns.iter().map(|c| c.name.as_str())) {
-            Some(column) => {
-                let held = column_type(&graph, frames.as_ref(), &entity.name, &column)?;
-                crate::folding::unfolded_column(&entity_key, &held)?
-            }
-            None => entity_key.clone(),
-        }
+        super::identity::visible(&entity_key, entity, frames.as_ref(), key)?
     };
     let entity_time = entity
         .time_column

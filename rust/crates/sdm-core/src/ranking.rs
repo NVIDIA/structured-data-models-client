@@ -70,7 +70,7 @@ fn given<'a>(inputs: &'a Inputs, name: &str) -> Option<&'a Value> {
 /// gathers a part.
 pub(crate) async fn materialize(
     asker: Asker,
-    inputs: Inputs,
+    mut inputs: Inputs,
     plan: RankingPlan,
     facts: Option<QueryFacts>,
 ) -> Result<OperationResult, CoreError> {
@@ -191,9 +191,10 @@ pub(crate) async fn materialize(
     if inputs.candidate_prediction.is_some() {
         return prediction::run(asker, inputs, questions, values, after_intersection, top_k).await;
     }
+    let mut selected = None;
     let mut gathered = Vec::with_capacity(questions.len());
     for (position, named, question) in questions {
-        let mut asked = inputs.clone();
+        let mut asked = inputs.next_part();
         // Each candidate is asked with the query's `via` (`path-choice.md`).
         asked.query.text = if crate::pql::explained_query(&inputs.query.text).is_some() {
             format!("EXPLAIN {question}")
@@ -217,8 +218,11 @@ pub(crate) async fn materialize(
             Gathered::Done(result) => return Ok(result),
             // A question scores no more rows than one call (refused above),
             // so it is gathered as one call.
-            Gathered::Request(calls, query, report) => match <[Call; 1]>::try_from(calls) {
-                Ok([(payload, _)]) => gathered.push((position, named, payload, query, report)),
+            Gathered::Request(calls, query, report, ids) => match <[Call; 1]>::try_from(calls) {
+                Ok([(payload, _)]) => {
+                    selected = ids;
+                    gathered.push((position, named, payload, query, report));
+                }
                 Err(_) => {
                     return Err(crate::run::internal(
                         "a ranking's question gathered as several calls",
@@ -264,6 +268,7 @@ pub(crate) async fn materialize(
     }
     let first = attached.remove(0);
     Ok(OperationResult::Materialize(Materialized {
+        selected: crate::materialize::attach_selected(&asker, selected)?,
         examples: None,
         state: RequestState {
             version: REQUEST_STATE_VERSION,

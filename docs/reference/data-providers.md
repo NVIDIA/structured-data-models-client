@@ -175,8 +175,10 @@ Each value is written as a literal of its `Value.type`, so a decimal keeps its p
 Without a fallback, every request the source does not declare fails with `UNSUPPORTED_REQUEST`, so a source answering only `describe` and `scan` declares one.
 `max_rows` holds each scan on its own: a request reading several tables, such as `key_counts` over every table of a schema, may read each table up to it.
 `max_bytes` bounds the memory retained by a request: its seeds, current scan page, working state, and answer. Counts, ranges, key checks, lookups, and neighbor selection consume pages without retaining discarded rows. Exact key checks retain encoded distinct keys across pages and can still exceed this limit. Schema range and key checks share a scan where both use the fallback, and reuse a duplicate example instead of scanning again.
-Past either, the request fails with `UNSUPPORTED_REQUEST`, rule `fallback_limit`.
-Declaring `sample_entities` lets the source draw samples itself, which matters for a large table. The fallback preserves its exact seeded permutation of canonically sorted rows: it counts rows, shuffles rank indices, then locates the selected ranks with bounded scans. It retains rank indices and selected rows rather than the whole table, but may read the source several times. Each scan obeys `max_rows`, and insufficient space for the indices or retained values fails with the same `max_bytes` error.
+If either limit is exceeded, the request fails with `UNSUPPORTED_REQUEST` and rule `fallback_limit`. A schema check that reaches a limit cannot substitute a preview for the full column. A new request reads the current data.
+
+Declare `sample_entities` to draw samples in the source. Otherwise the client counts eligible rows and shuffles their positions in sorted order using the requested seed. When space permits, it records the first 16 bytes of each encoded sort key during that scan. A second scan finds the selected rows even if the source returns batches in a different order. Shared prefixes or a tight memory budget can require more scans to resolve the exact order. Each scan obeys `max_rows`. The index, selected rows and working memory count toward `max_bytes`.
+
 Text clock batches may need a second read of the same selection to resolve date order without buffering the column.
 
 A source that declares any request comparing text must also declare its text order, `fallback_text_order` (Java `fallbackTextOrder`).
@@ -294,7 +296,7 @@ Each default is a plain source of tables, so a source declares only what differs
 | `index_advice` | `indexAdvice` | Which indexes serve the sampler's reads, for its warning of missing ones |
 | `sample_by_row_count` | `sampleByRowCount` | Size a sample by the table's rows, which the client counts first |
 | `sample_by_key_type` | `sampleByKeyType` | Order a seeded sample by the key's data type, which the client names |
-| `neighbor_lookback` | `neighborLookback` | Look back from each seed only as far as the table's rate of rows says |
+| `neighbor_lookback` | `neighborLookback` | Limit neighbor history using the table's average event rate |
 | `keys_optional` | `keysOptional` | Read a failed read of declared keys as no declared keys |
 | `key_enforcement` | `keyEnforcement` | The catalog answers which tables enforce their keys |
 | `compares_stored_times` | `comparesStoredTimes` | Compare a window's bounds with the stored text of its column |
@@ -303,6 +305,11 @@ Each default is a plain source of tables, so a source declares only what differs
 | `fallback_text_order` | `fallbackTextOrder` | How the source compares text, where the fallback compares it by its bytes; needed only by a source that also answers a request comparing text itself |
 
 A built-in source's `capabilities()` returns what its engine declares, in the same type.
+
+Leave `neighbor_lookback` disabled to keep older purchases for customers who
+buy infrequently. Databricks and Snowflake apply each customer's time cutoff
+before selecting the most recent rows up to the requested limit. A busy
+table can have years of gaps for an individual customer.
 
 For `compares_stored_times` sources, including SQLite, the client parses text
 clocks before time bounds, windows or ordering can discard rows. The parsed
@@ -318,6 +325,14 @@ held by the surrounding fallback request. A refused scan reports the limit
 it exceeded.
 
 ## Filters
+
+For equality and `IN` filters on text or categorical columns, the SDK checks
+each value against rows visible to the connector, across all dates. A text
+lookup can confirm a match when the source supports the filter. If a lookup
+cannot confirm every value, the SDK can stream that column within the
+source's fallback limits. A limit error leaves the result unknown. Only a
+complete check can report an absent value. A text error can show up to five
+visible spellings that differ only in case or surrounding spaces.
 
 A `scan` or `sample_entities` carries the conditions its rows must meet; all of them hold.
 

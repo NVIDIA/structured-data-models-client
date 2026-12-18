@@ -498,6 +498,7 @@ async fn run(
         })
         .collect::<Result<Vec<_>, CoreError>>()?;
     Ok(OperationResult::Materialize(Materialized {
+        selected: None,
         state: RequestState {
             version: REQUEST_STATE_VERSION,
             payload,

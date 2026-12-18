@@ -114,6 +114,24 @@ class RelationalTest {
             "duplicate_primary_key_rows", 0, "null_time_rows", 0)))));
   }
 
+  @Test void forecastDatesUseTheLatestSaleAndSurviveCalendarBoundaries() {
+    var schema = fixture(true, false);
+    var query = PredictiveQuery.parse(FORECAST.replace("30, days", "1, months"));
+    var request = query.materialize(schema, options(1L).build());
+    var windows = request.predictionWindows();
+    assertEquals(2, windows.size());
+    var first = windows.get(0);
+    var anchor = java.time.Instant.parse("2025-02-03T00:00:00Z");
+    var expected = new PredictionWindow(anchor, anchor,
+        java.time.Instant.parse("2025-03-03T00:00:00Z"), java.util.Optional.of("orders.time"));
+    assertEquals(expected, first);
+    assertEquals(expected.hashCode(), first.hashCode());
+    assertTrue(first.toString().contains("orders.time"));
+    assertEquals(first.anchorTime(), first.startExclusive());
+    assertEquals(first.endInclusive(), windows.get(1).startExclusive());
+    assertThrows(UnsupportedOperationException.class, windows::clear);
+  }
+
   @Test void decomposedRequestsRetainSanitizationReport() {
     Schema schema = fixture(true, true);
     for (String query : List.of(RANK, FORECAST)) {

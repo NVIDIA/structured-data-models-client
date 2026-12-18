@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 from shop_on_three_sources import SOURCES, asked
 
-NEVER = "AVG(orders.amount WHERE orders.item = 'never', 0, 30, days)"
+NEVER = "AVG(orders.amount WHERE orders.item = 'x' AND orders.item = 'y', 0, 30, days)"
 
 
 @pytest.mark.parametrize('source', SOURCES)
@@ -40,7 +40,7 @@ def test_entities_with_no_label_are_said_to_have_none(
 def test_no_entity_passing_the_filter_is_still_said(tmp_path: Path) -> None:
     got = asked(
         'PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id '
-        "WHERE users.segment = 'nobody'",
+        "WHERE users.segment = 'a' AND users.segment = 'b'",
         'frames',
         tmp_path,
     )

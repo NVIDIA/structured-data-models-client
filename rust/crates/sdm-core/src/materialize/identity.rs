@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{frames::FrameGraph, internal};
+use arrow_array::ArrayRef;
 use arrow_schema::{DataType, TimeUnit};
 use sdm_contract::{ColumnType, CoreError};
 use sdm_engine::graph::Table;
@@ -88,4 +89,23 @@ pub(super) fn composite_type(
         })
         .collect::<Result<_, CoreError>>()?;
     Ok(ColumnType::Struct { fields })
+}
+
+/// Restore a folded date or timestamp before exposing the selected IDs.
+pub(super) fn visible(
+    keys: &ArrayRef,
+    entity: &Table,
+    frames: Option<&FrameGraph>,
+    key: &str,
+) -> Result<ArrayRef, CoreError> {
+    match crate::folding::folded_from(key, entity.columns.iter().map(|c| c.name.as_str())) {
+        Some(column) => {
+            let held = match frames {
+                Some(graph) => graph.column_type(&entity.name, &column)?,
+                None => original_type(entity, None, &column)?.to_arrow(),
+            };
+            crate::folding::unfolded_column(keys, &held)
+        }
+        None => Ok(keys.clone()),
+    }
 }

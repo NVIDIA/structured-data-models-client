@@ -181,6 +181,7 @@ def test_literal_corrections_preserve_supported_operators_and_numeric_syntax(
 ):
     data = purchases()
     data['Customers']['Age'] = [30, 40] * 12
+    data['Customers'].loc[0, 'Preference'] = '30'
     prefix = 'PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Customers.CustomerKey WHERE '
     with described('frames', data, tmp_path) as schema:
         for condition, correction in [
@@ -204,4 +205,7 @@ def test_literal_corrections_preserve_supported_operators_and_numeric_syntax(
                 labels = PredictiveQuery(prefix + correction, schema).labels(
                     100, anchor_time=ANCHOR
                 )
-                assert labels.empty
+                if condition.startswith('Customers.Preference'):
+                    assert labels.ENTITY.tolist() == [0]
+                else:
+                    assert labels.empty

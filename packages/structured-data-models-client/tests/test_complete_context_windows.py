@@ -194,6 +194,21 @@ def test_no_complete_period_stops_instead_of_using_partial_answers(
         assert error.value.code == 'INVALID_REQUEST'
 
 
+def test_finite_coverage_cannot_confirm_an_all_history_filter(tmp_path):
+    with described(
+        'frames', sales_data(), schema_options(), tmp_path
+    ) as schema:
+        query = PredictiveQuery(
+            QUERY + ' WHERE COUNT(Sales.*, -INF, 0, days) > 0', schema
+        )
+        with pytest.raises(
+            StructuredDataError, match='no complete answer period'
+        ):
+            query.materialize(
+                indices=[0], anchor_time=FORECAST, data_coverage=COVERAGE
+            )
+
+
 @pytest.mark.parametrize('source', SOURCES)
 def test_unknown_coverage_warns_and_keeps_existing_example_dates(
     source, tmp_path

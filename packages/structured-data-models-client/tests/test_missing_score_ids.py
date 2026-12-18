@@ -146,9 +146,8 @@ def test_sampled_sources_name_tables_without_whole_table_counts(
             assert report.status == 'unavailable' and report.tables == ()
             assert set(report.unavailable_tables) == set(data)
             if source == 'partial':
-                # The existing draw and two bounded lookups use eight fallback
-                # scans. Reporting adds no per-table scan on either call.
-                assert reads.count('scan') - before == 8
+                # Two passes for the draw and one lookup per scoring batch.
+                assert reads.count('scan') - before == 2 + len(ids)
                 assert db.asked == reads
 
 

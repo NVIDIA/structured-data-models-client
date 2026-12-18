@@ -147,7 +147,7 @@ fn written(shape: &Shape, table: &Table, reach: Option<&Reach>, negated: bool) -
 
 /// `test` of `table`'s `column`, or of its negation, as a value filter,
 /// or none where that is not certain.
-fn tested(table: &Table, column: &str, test: &Test, negated: bool) -> Option<Filter> {
+pub(super) fn tested(table: &Table, column: &str, test: &Test, negated: bool) -> Option<Filter> {
     let kind = Kind::of(&table.column(column)?.received)?;
     match test {
         Test::Compare(op, Some(constant)) => compared(column, kind, rel(*op), constant, negated),

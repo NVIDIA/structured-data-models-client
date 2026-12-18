@@ -168,6 +168,13 @@ a row was last *edited* on a table other rows point at, since that moves after
 the fact and would leak the future into the past. Pass
 `time_columns={'t': None}` to say a table has no time column at all.
 
+Keep current totals, scores and mutable status off static entity rows. Prepare
+dated values outside PQL for every training and scoring date. Use only records
+available by that date. Count a sale once even if a report repeats it. Leave
+missing history unknown. Include a prior score only when requested and its
+model, training cutoff, inputs, publication date and independence from the
+answer are verified.
+
 For tables that stay in a warehouse, `Schema.from_source` describes them in
 place and `materialize()` samples them with SQL, so what leaves is bounded
 rather than the table: up to a thousand rows of each for reading its columns --

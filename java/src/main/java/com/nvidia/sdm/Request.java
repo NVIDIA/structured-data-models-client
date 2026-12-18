@@ -36,8 +36,23 @@ public final class Request {
   /** How the context examples were drawn from the source. */
   public ContextReport contextReport() { return contextReport; }
 
-  Request withContextReport(ContextReport report) {
-    this.contextReport = report;
+  private List<PredictionWindow> predictionWindows = List.of();
+
+  /** UTC intervals in forecast step or candidate order. Empty without a resolved PQL window. */
+  public List<PredictionWindow> predictionWindows() { return predictionWindows; }
+
+  Request withReports(Object context) {
+    contextReport = ContextReport.reported(context);
+    if (context instanceof List<?> parts) {
+      predictionWindows = parts.stream()
+          .map(part -> ((Map<?, ?>) part).get("prediction_window"))
+          .filter(java.util.Objects::nonNull)
+          .map(PredictionWindow::read)
+          .toList();
+      if (!predictionWindows.isEmpty() && predictionWindows.size() != parts.size()) {
+        throw new IllegalArgumentException("incomplete prediction windows");
+      }
+    }
     return this;
   }
 
@@ -149,6 +164,9 @@ public final class Request {
     Map<String, Object> saved = new java.util.LinkedHashMap<>();
     saved.put("sanitization_report", sanitizationReport.saved());
     saved.put("context_report", contextReport.saved());
+    if (!predictionWindows.isEmpty()) {
+      saved.put("prediction_windows", predictionWindows.stream().map(PredictionWindow::saved).toList());
+    }
     saved.put("schema", schema.saved(writer));
     if(facts instanceof Results.ExampleFacts e) saved.put("example_facts", Map.of("entity_table",e.entityTable(),"kind",e.problemType(),"windowed",e.windowed(),"num_forecasts",e.numForecasts()));
     saved.put("query", query); saved.put("inference", inference); saved.put("task_options", taskOptions);
@@ -235,6 +253,18 @@ public final class Request {
     }
     if (saved.containsKey("context_report")) {
       request.contextReport = ContextReport.restored(saved.get("context_report"));
+    }
+    if (saved.containsKey("prediction_windows")) {
+      try {
+        request.predictionWindows = Snapshots.list(saved.get("prediction_windows")).stream()
+            .map(PredictionWindow::read).toList();
+      } catch (IllegalArgumentException e) {
+        throw Snapshots.invalid("invalid prediction windows", e);
+      }
+      int expected = request.asked().isPresent() ? request.payloads.size() : 1;
+      if (!request.targetMovesWithTime() || request.predictionWindows.size() != expected) {
+        throw Snapshots.invalid("prediction windows disagree with request", null);
+      }
     }
     request.inference = inference;
     request.taskOptions = taskOptions;
@@ -374,10 +404,14 @@ public final class Request {
         Results.Validated validated = (Results.Validated) Results.expect(finished.result(), "validate_query");
         if (!validated.accepted() || validated.query() == null)
           throw new StructuredDataException("core produced an invalid request part", "INTERNAL_ERROR", Map.of(), null);
-        result.add(new Request(schema, part, text, validated.query(), inferenceAsked)
+        Request child = new Request(schema, part, text, validated.query(), inferenceAsked)
             .withQueryOptions(asked)
-            .withSanitizationReport(sanitizationReport)
-            .withContextReport(contextReport));
+            .withSanitizationReport(sanitizationReport);
+        child.contextReport = contextReport;
+        if (!predictionWindows.isEmpty()) {
+          child.predictionWindows = List.of(predictionWindows.get(result.size()));
+        }
+        result.add(child);
       }
     }
     return Optional.of(List.copyOf(result));

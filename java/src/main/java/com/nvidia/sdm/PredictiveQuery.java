@@ -215,7 +215,9 @@ public final class PredictiveQuery {
   public Request materialize(Schema schema, MaterializeOptions options) {
     Objects.requireNonNull(schema, "schema");
     Objects.requireNonNull(options, "options");
-    if (options.indices() == null) {
+    boolean relational = SdmClient.KUMO_RELATIONAL.equals(options.model())
+        || (options.model() == null && (schema.tables().size() > 1 || !schema.relationships().isEmpty()));
+    if (!relational && !schema.data().isEmpty() && options.indices() == null) {
       throw new StructuredDataException(
           "materialize() needs the rows to score: pass indices naming the entities. There is no"
               + " all-rows default, because it would silently score an entire table",
@@ -223,8 +225,6 @@ public final class PredictiveQuery {
           Map.of(),
           null);
     }
-    boolean relational = SdmClient.KUMO_RELATIONAL.equals(options.model())
-        || (options.model() == null && (schema.tables().size() > 1 || !schema.relationships().isEmpty()));
     if (!relational && !schema.data().isEmpty() && text.contains(".(")
         && com.nvidia.sdm.internal.QueryValidation.validate(text, schema.toHeld(),
             com.nvidia.sdm.internal.Profile.RELATIONAL).compositeEntity()) {
@@ -277,7 +277,7 @@ public final class PredictiveQuery {
       return new Request(schema, retained, text, gathered.query(),
               inferenceAsked(options.options().get("inference_config")))
           .withQueryOptions(this)
-          .withContextReport(ContextReport.reported(finished.result().get("context")));
+          .withReports(finished.result().get("context"));
     }
   }
 
@@ -290,7 +290,6 @@ public final class PredictiveQuery {
     operation.put("provider", chosen.choice());
     operation.put("schema", 1);
     operation.put("query", 2);
-    operation.put("indices", 3);
     operation.put("anchor_time", anchor == MaterializeOptions.EACH_ENTITY ? null : timestamp(anchor));
     operation.put("seed", seed(options.options().get("random_seed")));
     operation.put("unseeded", options.options().containsKey("random_seed") && options.options().get("random_seed") == null);
@@ -300,7 +299,10 @@ public final class PredictiveQuery {
     Map<Integer, Object> attachments = new LinkedHashMap<>();
     attachments.put(1, Host.attachment(schema.toHeld()));
     attachments.put(2, Host.attachment(question()));
-    attachments.put(3, Indices.column(options.indices(), ArrowData.allocator()));
+    if (options.indices() != null) {
+      operation.put("indices", 3);
+      attachments.put(3, Indices.column(options.indices(), ArrowData.allocator()));
+    }
     attachments.put(5, Host.optionAttachment(values(options)));
     if (options.contextIndices() != null) {
       operation.put("context_indices", 6);

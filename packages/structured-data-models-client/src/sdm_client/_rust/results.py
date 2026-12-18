@@ -24,8 +24,10 @@ import dataclasses
 from collections.abc import Mapping
 from typing import Any, TypeVar
 
+import pandas as pd
+
 from sdm_client._rust.codec import CodecError
-from sdm_client.context_report import ContextDraw
+from sdm_client.context_report import ContextDraw, PredictionWindow
 from sdm_client.errors import StructuredDataError
 from sdm_client.sanitization import SanitizationReport, TableSanitizationReport
 
@@ -462,8 +464,10 @@ class Gathered:
 
     state: GatheredState
     query: QueryFacts | None
+    selected: int | None = None
     examples: ExampleFacts | None = None
     context: tuple[ContextDraw, ...] = ()
+    prediction_windows: tuple[PredictionWindow, ...] = ()
 
 
 def _state(value: Any) -> GatheredState:
@@ -711,19 +715,46 @@ def _prepared_frame_graph(read: Mapping[str, Any]) -> PreparedFrameGraph:
 _CONTEXT_COUNTS = ('draws', 'rows_drawn', 'candidates', 'kept', 'asked')
 
 
-def _context(value: Any) -> tuple[ContextDraw, ...]:
-    """Each part's context draw, as the core reports it; none where the
-    core says nothing."""
-    if value is None:
-        return ()
+def _prediction_window(value: Any) -> PredictionWindow:
+    read = _fields(
+        value,
+        'a prediction window',
+        (
+            'anchor_ns',
+            'start_exclusive_ns',
+            'end_inclusive_ns',
+            'inferred_from',
+        ),
+    )
+
+    def timestamp(value: Any, where: str) -> pd.Timestamp:
+        if type(value) is not int or not -(2**63) < value < 2**63:
+            raise CodecError(f'{where} is not a timestamp')
+        return pd.Timestamp(value, unit='ns', tz='UTC')
+
+    return PredictionWindow(
+        timestamp(read['anchor_ns'], 'prediction date'),
+        _maybe(read['start_exclusive_ns'], timestamp, 'window start'),
+        _maybe(read['end_inclusive_ns'], timestamp, 'window end'),
+        _maybe(read['inferred_from'], _text, 'prediction time column'),
+    )
+
+
+def _gathered(result: dict[str, Any]) -> Gathered:
     parts = []
+    windows = []
+    value = result['context']
+    if value is None:
+        value = []
     for each in _list(value, 'context'):
         read = _fields(
             each,
             'a context draw',
             (*_CONTEXT_COUNTS, 'stopped', 'filtered_at_source'),
-            (),
+            ('prediction_window',),
         )
+        if read['prediction_window'] is not None:
+            windows.append(_prediction_window(read['prediction_window']))
         filtered = read['filtered_at_source']
         if type(filtered) is not bool:
             raise CodecError('invalid context draw filter flag')
@@ -739,7 +770,20 @@ def _context(value: Any) -> tuple[ContextDraw, ...]:
             )
         except ValueError as invalid:
             raise CodecError(str(invalid)) from None
-    return tuple(parts)
+    if windows and len(windows) != len(parts):
+        raise CodecError('incomplete prediction windows')
+    return Gathered(
+        selected=result['selected'],
+        examples=None
+        if result['examples'] is None
+        else ExampleFacts(**result['examples']),
+        state=_state(result['state']),
+        query=None
+        if result['query'] is None
+        else QueryFacts.from_contract(result['query']),
+        context=tuple(parts),
+        prediction_windows=tuple(windows),
+    )
 
 
 _RESULTS: dict[str, tuple[tuple[str, ...], tuple[str, ...], Any]] = {
@@ -755,19 +799,8 @@ _RESULTS: dict[str, tuple[tuple[str, ...], tuple[str, ...], Any]] = {
     'edit_schema': (('schema',), ('declared',), _edited),
     'materialize': (
         ('state',),
-        ('query', 'examples', 'context'),
-        lambda read: Gathered(
-            examples=None
-            if read['examples'] is None
-            else ExampleFacts(**read['examples']),
-            state=_state(read['state']),
-            query=(
-                None
-                if read['query'] is None
-                else QueryFacts.from_contract(read['query'])
-            ),
-            context=_context(read['context']),
-        ),
+        ('query', 'examples', 'context', 'selected'),
+        _gathered,
     ),
     'direct_value': (
         ('value',),

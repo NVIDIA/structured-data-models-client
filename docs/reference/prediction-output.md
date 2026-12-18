@@ -27,6 +27,49 @@ would make `row_index` no longer identify a row, so they arrive under
 `rankings`, and under `prediction` when that is asked for, as a list per
 entity. Three entities ranked `TOP 3` come back as three rows, not nine.
 
+## Predict sales and units for the same promotions
+
+One paid order for three items at $20 each adds $60 to sales and three to
+units sold. Counting orders would give one. Use a separate sum for each
+measure, with the same promotions, filter and dates.
+
+```text
+PREDICT SUM(Sales.amount WHERE Sales.status = 'Paid', 0, 1, months)
+FOR EACH Promotions.id
+```
+
+```text
+PREDICT SUM(Sales.units WHERE Sales.status = 'Paid', 0, 1, months)
+FOR EACH Promotions.id
+```
+
+In this example, `Sales.promotion_id` links to `Promotions.id`. Amounts are
+in US dollars. The time column `Sales.month` labels each month with its first
+day at midnight UTC. June has closed, so both queries predict July.
+
+Run the [example](../../examples/local/promotion_forecast.py) from the
+repository root with a connected client and a stable snapshot of the data.
+
+```python
+from examples.local.promotion_forecast import promotion_forecast
+
+rows = promotion_forecast(
+    client, schema, [7, 8],
+    last_closed_month='2026-06-01',
+    data_coverage={'Sales': [['2024-10-01', '2026-07-01']]},
+)
+```
+
+The example builds and checks both requests before sending either. When
+the promotions fit in one batch, two valid measures take two model calls.
+Each row identifies the promotion, month, measure and unit. Match by ID
+within the checked month, even if the replies arrive in different orders.
+
+If a prediction is missing, its value stays blank and `error` explains why.
+A predicted zero stays zero. If the SDK rejects a request or an incomplete
+response, the error applies to that measure. The other measure can still
+succeed.
+
 ## A ranking can hold fewer than k candidates
 
 A ranking is asked as one yes-or-no question per candidate: will this entity link to it in the window?

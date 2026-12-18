@@ -64,7 +64,9 @@ pub struct MaterializeFrames {
     pub graph: AttachmentId,
     /// FrameCall encoded as JSON bytes.
     pub input: AttachmentId,
-    pub indices: AttachmentId,
+    /// Omitted when the PQL names the entities to score.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indices: Option<AttachmentId>,
     /// Optional typed keys eligible to supply labelled context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_indices: Option<AttachmentId>,

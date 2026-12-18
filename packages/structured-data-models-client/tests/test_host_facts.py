@@ -157,3 +157,21 @@ def test_the_memory_fact_is_what_the_process_may_still_take(
         assert 0 <= read['available'] <= machine
     held = facts.host_facts(_native)
     assert ('memory' in held) == (read is not None)
+
+
+def test_memory_respects_shared_parent_limits(tmp_path: Path) -> None:
+    group = tmp_path / 'jobs' / 'worker'
+    group.mkdir(parents=True)
+    membership = tmp_path / 'cgroup'
+    membership.write_text('0::/jobs/worker\n')
+    (group / 'memory.max').write_text('max')
+    (group / 'memory.current').write_text('100')
+    (group.parent / 'memory.max').write_text('4096')
+    (group.parent / 'memory.current').write_text('4000')
+    assert facts._cgroup_headroom(tmp_path, membership) == 96
+    (group / 'memory.max').write_text('150')
+    assert facts._cgroup_headroom(tmp_path, membership) == 50
+    (group.parent / 'memory.current').write_text('4100')
+    assert facts._cgroup_headroom(tmp_path, membership) == 0
+    membership.write_text('0::/../jobs\n')
+    assert facts._cgroup_headroom(tmp_path, membership) is None

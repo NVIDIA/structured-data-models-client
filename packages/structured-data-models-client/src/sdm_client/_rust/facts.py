@@ -122,23 +122,35 @@ def platform() -> dict[str, Any]:
     return {'os': name, 'strftime_pads_year': pads}
 
 
-def _cgroup_headroom(root: Path = Path('/sys/fs/cgroup')) -> int | None:
-    r"""The bytes the process's control group (version 2) may still take:
-    its ``memory.max`` less its ``memory.current``; none without a limit
-    or where it cannot be read."""
+def _cgroup_headroom(
+    root: Path = Path('/sys/fs/cgroup'),
+    membership: Path = Path('/proc/self/cgroup'),
+) -> int | None:
+    r"""Least remaining memory across the process's cgroup v2 hierarchy."""
     try:
-        lines = (
-            Path('/proc/self/cgroup').read_text(encoding='ascii').splitlines()
-        )
+        lines = membership.read_text(encoding='ascii').splitlines()
         path = next(line[3:] for line in lines if line.startswith('0::'))
-        group = root / path.lstrip('/')
-        limit = (group / 'memory.max').read_text(encoding='ascii').strip()
-        if limit == 'max':
-            return None
-        used = int((group / 'memory.current').read_text(encoding='ascii'))
-        return max(int(limit) - used, 0)
-    except (OSError, StopIteration, ValueError, UnicodeDecodeError):
+    except (OSError, StopIteration, UnicodeDecodeError):
         return None
+
+    group = Path(os.path.normpath(root / path.lstrip('/')))
+    available = None
+    while group.is_relative_to(root):
+        try:
+            limit = (group / 'memory.max').read_text(encoding='ascii').strip()
+            if limit != 'max':
+                used = int(
+                    (group / 'memory.current').read_text(encoding='ascii')
+                )
+                remaining = max(int(limit) - used, 0)
+                if available is None or remaining < available:
+                    available = remaining
+        except (OSError, ValueError):
+            pass
+        if group == root:
+            break
+        group = group.parent
+    return available
 
 
 def _meminfo_available() -> int | None:

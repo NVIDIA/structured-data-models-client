@@ -17,6 +17,7 @@ from sdm_client._rust import codec, errors, results
 from sdm_client._rust.materialize import (
     TAKEN,
     VALUED,
+    MaterializedQuery,
     _anchor,
     _candidates,
     _context_anchor,
@@ -25,7 +26,6 @@ from sdm_client._rust.materialize import (
 )
 from sdm_client._rust.run import run
 from sdm_client._rust.spec import held_schema
-from sdm_client.context_report import ContextReport
 
 
 def _graph(materializer: Any) -> Any:
@@ -110,17 +110,12 @@ def _graph(materializer: Any) -> Any:
 def gather(
     materializer: Any,
     query: Any,
-    indices: Sequence[Any],
+    indices: Sequence[Any] | None,
     num_context_samples: int | None,
     options: dict[str, Any],
     candidates: Sequence[Any] | None = None,
     context_indices: Sequence[Any] | None = None,
-) -> tuple[
-    tuple[dict[str, Any], ...],
-    results.QueryFacts,
-    results.CoreRequest,
-    ContextReport,
-]:
+) -> MaterializedQuery:
     # Waiting here releases the GIL and does not occupy the Rust executor.
     # Include initialization: concurrent first callers must publish one graph.
     with materializer._core_frame_lock:
@@ -138,17 +133,12 @@ def gather(
 def _gather_locked(
     materializer: Any,
     query: Any,
-    indices: Sequence[Any],
+    indices: Sequence[Any] | None,
     num_context_samples: int | None,
     options: dict[str, Any],
     candidates: Sequence[Any] | None,
     context_indices: Sequence[Any] | None,
-) -> tuple[
-    tuple[dict[str, Any], ...],
-    results.QueryFacts,
-    results.CoreRequest,
-    ContextReport,
-]:
+) -> MaterializedQuery:
     return unpack(
         gather_run(
             materializer,
@@ -165,7 +155,7 @@ def _gather_locked(
 def gather_run(
     materializer: Any,
     query: Any,
-    indices: Sequence[Any],
+    indices: Sequence[Any] | None,
     num_context_samples: int | None,
     options: dict[str, Any],
     candidates: Sequence[Any] | None,
@@ -192,7 +182,6 @@ def gather_run(
     attachments = {
         1: _graph(materializer),
         2: codec.attachment(call),
-        3: _indices(indices),
         4: codec.attachment(
             named=True,
             option_values=True,
@@ -210,9 +199,11 @@ def gather_run(
         'op': 'materialize_frames',
         'graph': 1,
         'input': 2,
-        'indices': 3,
         'values': 4,
     }
+    if indices is not None:
+        operation['indices'] = 3
+        attachments[3] = _indices(indices)
     if context_indices is not None:
         operation['context_indices'] = 5
         attachments[5] = _indices(context_indices)

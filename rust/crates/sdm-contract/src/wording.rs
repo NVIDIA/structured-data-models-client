@@ -1170,7 +1170,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"{reserved!a} use names this client needs for the request it builds, so they cannot also be columns of the data. Rename them, for instance {columns:to(renamed)}."#,
         ),
         S::IndicesAbsent => said(
-            r#"materialize names the entities to predict for with indices, and none were given"#,
+            r#"materialize() needs the rows to score. Pass indices for FOR EACH or name the IDs in the query."#,
         ),
         S::IndicesNotOneColumn => said(
             r#"indices holds the entities to predict for as one column, and the one given is not"#,
@@ -1221,6 +1221,12 @@ pub fn template(sentence: Sentence) -> Template {
         S::SampledContextChanged => said(
             "A sampled context row from table '{table}' disappeared before lookup. Materialize again from a consistent source snapshot.",
         ),
+        S::UnknownFilterValue => said(
+            "Unknown value {value!r} for {table}.{column}. Use an existing value with the same case and spacing.",
+        ),
+        S::UnknownFilterValueWithMatches => {
+            said("Unknown value {value!r} for {table}.{column}. Did you mean {suggestions!r}?")
+        }
         S::NotInTable => said(
             r#""The primary keys {shown!r}{more} do not exist in the '{table}' table. Replace or remove these keys from {field}.""#,
         ),
@@ -1390,6 +1396,15 @@ pub fn template(sentence: Sentence) -> Template {
         S::ContextBeforeDataUntimed => said(
             r#"Context anchor timestamp is too early or aggregation time range is too large: the context reaches back further than a time can be held."#,
         ),
+        S::PredictionInPast => said(
+            "The latest time in {source} is {anchor!t} UTC. The entire forecast is in the past, ending at {end!t} UTC. Check the data or set anchor_time explicitly.",
+        ),
+        S::PredictionInFuture => said(
+            "The latest time in {source} sets the prediction date to {anchor!t} UTC, which is in the future. Check the data or set anchor_time explicitly.",
+        ),
+        S::ExplicitPredictionInFuture => {
+            said("The supplied prediction date {anchor!t} UTC is in the future. Check anchor_time.")
+        }
         S::AnchorAfterData => said(
             r#"Anchor timestamp '{anchor!t}' is after the latest timestamp '{latest!t}' in the data. Please make sure this is intended."#,
         ),

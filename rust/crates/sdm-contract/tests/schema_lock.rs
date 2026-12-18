@@ -1005,6 +1005,10 @@ const OTHER: &[(&str, &str)] = &[
     ("ModelAnswer.detail", "the endpoint's or its SDK's text"),
     ("Operation/materialize.indices", "Arrow, with its schema"),
     (
+        "OperationResult/materialize.selected",
+        "Arrow keys in scoring order",
+    ),
+    (
         "Operation/materialize.context_indices",
         "Arrow, with its schema",
     ),
