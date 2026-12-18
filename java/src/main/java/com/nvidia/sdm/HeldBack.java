@@ -69,6 +69,9 @@ final class HeldBack {
         windowed ? drawn.anchor() : null, calls == 0 ? 1 : calls, rows);
   }
 
+  /** Why a forecast or a ranking is refused: a part of the query the report does not serve. */
+  private static final String UNSUPPORTED_THEME = "unsupported_theme";
+
   /**
    * Whether the query counts a window; a forecast or a ranking is refused here, before any source
    * is read. A query the core refuses is left to the draw, which refuses it in its own words.
@@ -79,12 +82,12 @@ final class HeldBack {
     if ("rank".equals(facts.problemType())) {
       throw new StructuredDataException("accuracy_report does not score a ranking: it compares one known "
           + "answer per held-back row, and a ranking has no such answer to compare",
-          "UNSUPPORTED_REQUEST", Map.of(), null);
+          "UNSUPPORTED_REQUEST", Map.of(), null, false, UNSUPPORTED_THEME, null);
     }
     if ("forecast".equals(facts.problemType()) || facts.numForecasts() > 1) {
       throw new StructuredDataException("accuracy_report does not score a forecast: it compares one known "
           + "answer per held-back row at one past date, and a forecast answers several periods",
-          "UNSUPPORTED_REQUEST", Map.of(), null);
+          "UNSUPPORTED_REQUEST", Map.of(), null, false, UNSUPPORTED_THEME, null);
     }
     return facts.windowed();
   }

@@ -33,7 +33,7 @@ import org.junit.jupiter.params.provider.ValueSource;
  * <p>{@code FOR EACH customers.city}, where {@code city} is neither the key of {@code customers}
  * nor a link, makes the entity the distinct non-null values of the column. Each city's members are
  * the customers holding it, and a target reached through them is added up per city. The graph
- * gains a table of the values, with a size feature that counts only the members the model may see.
+ * gains a table of the values, which holds only the value.
  * A {@code WHERE} on another customer column filters which members count; one on the value or on
  * an aggregate filters which values are predicted. A link to a column that is not unique (issue 5)
  * is refused as the schema is built. The same fixture as the Python test {@code
@@ -186,8 +186,8 @@ class PerValueEntitiesTest {
 
   // --- reading a request ---------------------------------------------------------------------
 
-  /** A materialized request's payload, and every warning materializing it wrote. */
-  record Said(Map<String, Object> payload, List<String> warnings) {}
+  /** A materialized request's first payload, every warning materializing it wrote, and its model calls. */
+  record Said(Map<String, Object> payload, List<String> warnings, int calls) {}
 
   static Said materialize(String query, Schema schema, List<?> indices) throws Exception {
     return materialize(query, schema, indices, options -> options);
@@ -206,7 +206,7 @@ class PerValueEntitiesTest {
       System.setErr(original);
     }
     var payload = (Map<String, Object>) Json.read(request.payloads().get(0).getBytes(StandardCharsets.UTF_8));
-    return new Said(payload, written.toString(StandardCharsets.UTF_8).lines().toList());
+    return new Said(payload, written.toString(StandardCharsets.UTF_8).lines().toList(), request.payloads().size());
   }
 
   static List<Map<String, Object>> rows(Map<String, Object> table) {
@@ -377,28 +377,22 @@ class PerValueEntitiesTest {
     assertTrue(want.stream().anyMatch(v -> v > 0), "nothing was reached");
   }
 
-  // --- the size feature does not leak ----------------------------------------------------------
+  // --- the table of values ----------------------------------------------------------------------
 
-  @Test void theSizeFeatureCountsOnlyMembersUpToTheEarliestAnchor() throws Exception {
+  /**
+   * The table of groups sent to the model holds only its key: no count of the members and no time
+   * of its own.
+   *
+   * <p>Assumptions: customers are dated by {@code joined}, the case in which the table had a size
+   * and a time before; every city is asked.
+   */
+  @Test void theTableOfGroupsHoldsOnlyItsKey() throws Exception {
     var said = materialize(SUM_PER + CITY, shop(), ALL_CITIES);
-    LocalDateTime earliest = ANCHOR.plusYears(10);
-    for (String part : List.of("context", "predict"))
-      for (var row : instances(said, part)) {
-        LocalDateTime anchor = time(row.get("__kumo_anchor_time"));
-        if (anchor.isBefore(earliest)) earliest = anchor;
-      }
-    final LocalDateTime cut = earliest;
-    Function<Object, Long> seen = value -> holding("city", value, everyone()).stream()
-        .filter(i -> !days(JOINED[i]).isAfter(cut)).count();
-    assertNotEquals(ALL_CITIES.stream().map(seen).toList(),
-        ALL_CITIES.stream().map(v -> (long) holding("city", v, everyone()).size()).toList(),
-        "the fixture no longer has members joining after the earliest anchor");
     String[] value = valueTable(said);
     for (String part : List.of("context", "predict")) {
-      var rows = related(said, part, value[0]);
-      assertFalse(rows.isEmpty(), part);
-      for (var row : rows)
-        assertEquals(seen.apply(row.get(value[1])), ((Number) row.get("__kumo_rows")).longValue(), part + " " + row);
+      var tables = (Map<String, Object>) ((Map<String, Object>) said.payload().get(part)).get("related_tables");
+      assertEquals(List.of("instance_id", value[1]), ((Map<String, Object>) tables.get(value[0])).get("columns"), part);
+      assertFalse(related(said, part, value[0]).isEmpty(), part);
     }
   }
 
@@ -752,14 +746,15 @@ class PerValueEntitiesTest {
     assertEquals(first, contextDraw(kind));
   }
 
-  static List<String> sizes(Said said, String part) {
+  /** The key of each row of the table of values in one part of the payload. */
+  static List<Object> groupKeys(Said said, String part) {
     String[] value = valueTable(said);
-    return related(said, part, value[0]).stream().map(r -> r.get(value[1]) + "|" + r.get("__kumo_rows")).toList();
+    return related(said, part, value[0]).stream().map(r -> r.get(value[1])).toList();
   }
 
   /**
    * DuckDB builds the table of values in SQL, the member filter as a masked column, and gives the
-   * labels, the sizes and the draw of values the frames give.
+   * labels, the keys of the table of values and the draw of values the frames give.
    */
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
@@ -770,7 +765,7 @@ class PerValueEntitiesTest {
       var pushed = materialize(query, described("duckdb", connection), asked);
       var frames = materialize(query, shop(), asked);
       assertEquals(sortedLabels(labels(frames)), sortedLabels(labels(pushed)));
-      for (String part : List.of("context", "predict")) assertEquals(sizes(frames, part), sizes(pushed, part), part);
+      for (String part : List.of("context", "predict")) assertEquals(groupKeys(frames, part), groupKeys(pushed, part), part);
       var draw = materialize(SUM_PER + CITY, described("duckdb", connection), List.of("Paris"),
           options -> options.numContextSamples(4).randomSeed(11));
       var framesDraw = materialize(SUM_PER + CITY, shop(), List.of("Paris"),

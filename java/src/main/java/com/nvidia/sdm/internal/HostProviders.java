@@ -631,10 +631,9 @@ public final class HostProviders {
       var sides = new ArrayList<DataRequest.GroupedSide>();
       for (Object item : (List<?>) wire.get("sides")) {
         var side = (Map<String,Object>) item;
-        sides.add(new DataRequest.GroupedSide(relation(side.get("table"), keys), strings(side.get("columns")), Boolean.TRUE.equals(side.get("members"))));
+        sides.add(new DataRequest.GroupedSide(relation(side.get("table"), keys), strings(side.get("columns"))));
       }
-      return new DataRequest.Grouped(strings(wire.get("columns")), sides, optionalLong(wire.get("cutoff")),
-          Optional.ofNullable((Map<String,Object>) wire.get("stored")).map(Values::read),
+      return new DataRequest.Grouped(strings(wire.get("columns")), sides,
           Boolean.TRUE.equals(wire.get("binary_order")), Boolean.TRUE.equals(wire.get("floats")));
     }
 
@@ -816,11 +815,8 @@ public final class HostProviders {
         group.put("sides", g.sides().stream().map(side -> {
           var out = new LinkedHashMap<String,Object>();
           out.put("table", write(side.table(), sets)); out.put("columns", side.columns());
-          if (side.members()) out.put("members", true);
           return out;
         }).toList());
-        g.cutoff().ifPresent(c -> group.put("cutoff", c));
-        g.stored().ifPresent(v -> group.put("stored", Values.write(v)));
         if (g.binaryOrder()) group.put("binary_order", true);
         if (g.floats()) group.put("floats", true);
         wire.put("group", group);

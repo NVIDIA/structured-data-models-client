@@ -67,6 +67,16 @@ public final class Table {
     return new TableMetadata(name, columns.stream().map(c -> new ColumnMetadata(c.name(), c.dtype(), c.stype())).toList(), primaryKey, timeColumn, endTimeColumn);
   }
 
+  /**
+   * {@link #metadataReport()}, marked with where the types and the key came from: {@code declared}
+   * names the columns whose type the caller gave, null where that is not known.
+   */
+  TableMetadata metadataReport(boolean keyInferred, java.util.Set<String> declared) {
+    return new TableMetadata(name, columns.stream().map(c -> new ColumnMetadata(c.name(), c.dtype(), c.stype(),
+        declared == null ? null : !declared.contains(c.name()))).toList(), primaryKey, timeColumn, endTimeColumn,
+        keyInferred);
+  }
+
   /** The table's name in the schema, which queries use. */
   public String name() {
     return name;

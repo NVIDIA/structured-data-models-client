@@ -240,6 +240,14 @@ public final class MaterializeOptions {
     }
 
     /**
+     * The most groups a {@code FOR EACH} on a column that is not a key predicts for ({@code
+     * max_groups}), 10,000 where not set. A request for more is refused before any model call.
+     */
+    public Builder maxGroups(long groups) {
+      return option("max_groups", groups);
+    }
+
+    /**
      * How long the context's draws may take ({@code context_time_limit}), five minutes where not
      * set. A draw that keeps too few examples is drawn again, larger, only while this time has not
      * passed; then the examples kept so far are the context. A draw already reading runs on. Zero

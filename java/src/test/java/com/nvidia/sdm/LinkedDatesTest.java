@@ -91,7 +91,8 @@ class LinkedDatesTest {
               .contextAnchorTime(ANCHOR).numContextSamples(24).build());
           assertEquals(2, request.predictRows());
           var said = new PerValueEntitiesTest.Said(
-              cast(com.nvidia.sdm.internal.Json.read(request.payloads().get(0).getBytes(StandardCharsets.UTF_8))), List.of());
+              cast(com.nvidia.sdm.internal.Json.read(request.payloads().get(0).getBytes(StandardCharsets.UTF_8))), List.of(),
+              request.payloads().size());
           for (String part : List.of("context", "predict")) {
             var instances = PerValueEntitiesTest.instances(said, part);
             var split = cast(said.payload().get(part));

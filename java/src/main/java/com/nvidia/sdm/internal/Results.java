@@ -53,9 +53,18 @@ public final class Results {
     return new StructuredDataException("invalid supplied example metadata", "INVALID_REQUEST", Map.of(), null);
   }
 
-  /** What the core resolved of a query (the contract's {@code QueryFacts}). */
+  /**
+   * What the core resolved of a query (the contract's {@code QueryFacts}); {@code resultQuery} is
+   * what a result says of it (the contract's {@code ResultQuery}), as a plain object.
+   */
   public record QueryFacts(
-      String entityTable, String problemType, boolean windowed, long numForecasts, String text, boolean compositeEntity) implements RequestFacts {}
+      String entityTable, String problemType, boolean windowed, long numForecasts, String text, boolean compositeEntity,
+      Map<String, Object> resultQuery) implements RequestFacts {
+    /** These facts, saying {@code said} of the query: a saved request's, with its anchor. */
+    public QueryFacts saying(Object said) {
+      return new QueryFacts(entityTable, problemType, windowed, numForecasts, text, compositeEntity, saidOfQuery(said));
+    }
+  }
 
   /** One diagnostic of a query: its code, message and severity. */
   public record Diagnostic(String code, String message, String severity) {}
@@ -188,7 +197,26 @@ public final class Results {
         (String) read.get("problem_type"),
         Boolean.TRUE.equals(read.get("windowed")),
         ((Number) read.get("num_forecasts")).longValue(),
-        (String) read.get("text"), Boolean.TRUE.equals(read.get("composite_entity")));
+        (String) read.get("text"), Boolean.TRUE.equals(read.get("composite_entity")),
+        saidOfQuery(read.get("result_query")));
+  }
+
+  /** The contract's {@code ResultQuery}, checked field by field. */
+  private static Map<String, Object> saidOfQuery(Object value) {
+    if (!(value instanceof Map<?, ?>)) throw new IllegalArgumentException("result_query is not an object");
+    Map<String, Object> read = map(value);
+    if (!read.keySet().equals(java.util.Set.of("text", "entity", "filters", "window", "on", "anchor_time")))
+      throw new IllegalArgumentException("result_query has other fields than a result query's");
+    text(read, "text");
+    text(read, "entity");
+    for (String field : List.of("filters", "on"))
+      if (!(read.get(field) instanceof List<?> items) || !items.stream().allMatch(String.class::isInstance))
+        throw new IllegalArgumentException(field + " is not a list of text");
+    if (!(read.get("window") instanceof List<?> windows) || !windows.stream().allMatch(w -> w instanceof Map<?, ?> each
+        && each.keySet().equals(java.util.Set.of("start", "end", "unit"))))
+      throw new IllegalArgumentException("window is not a list of windows");
+    if (read.get("anchor_time") != null) text(read, "anchor_time");
+    return DirectOptions.snapshot(read);
   }
 
   private static State state(Map<String, Object> read) {

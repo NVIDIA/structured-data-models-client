@@ -291,8 +291,7 @@ class AggregationAlongAChainTest {
     labelled.numbers().forEach((entity, label) -> labels.add(new Label(entity, 0, label)));
     assertEveryEntityAtTheAnchor(labels);
     assertEquals(expected(labels, TWO_HOPS, true, "details"), values(labels));
-    assertEquals(List.of(PartialSourceJourneyTest.Labelled.report("details.oid", "orders.oid", 1, 0),
-        PartialSourceJourneyTest.Labelled.report("orders.tid", "territories.tid", 1, 0)), labelled.reports());
+    assertEquals(List.of("details.oid: 1 row has no value.", "orders.tid: 1 row has no value."), labelled.reports());
   }
 
   @Test void threeLinksCountWhatEachEntityReaches() throws Exception {

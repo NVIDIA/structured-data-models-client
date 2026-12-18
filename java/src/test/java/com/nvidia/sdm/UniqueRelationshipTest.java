@@ -83,15 +83,15 @@ class UniqueRelationshipTest {
    * <p>Assumptions: sale 0, dated Dec 1, is outside the window, so {@link #expected} holds.
    */
   @ParameterizedTest
-  @CsvSource({"duckdb, NULL, 1, 0", "duckdb, 999, 0, 1", "frames, NULL, 1, 0", "frames, 999, 0, 1"})
-  void anUnlinkedSaleCountsForNobodyAndIsReported(String route, String code, int missing, int unmatched)
-      throws Exception {
+  @CsvSource(delimiter = '|', value = {"duckdb|NULL|sales.code: 1 row has no value.",
+      "duckdb|999|sales.code: 1 row matches no row of products.code.", "frames|NULL|sales.code: 1 row has no value.",
+      "frames|999|sales.code: 1 row matches no row of products.code."})
+  void anUnlinkedSaleCountsForNobodyAndIsReported(String route, String code, String reported) throws Exception {
     try (Connection connection = shop(); var statement = connection.createStatement()) {
       statement.execute("UPDATE sales SET code = " + code + " WHERE sale_id = 0");
       var labelled = PartialSourceJourneyTest.Labelled.of(described(route, connection), SUM);
       assertEquals(expected(), labelled.numbers());
-      assertEquals(List.of(PartialSourceJourneyTest.Labelled.report("sales.code", "products.code", missing, unmatched)),
-          labelled.reports());
+      assertEquals(List.of(reported), labelled.reports());
     }
   }
 

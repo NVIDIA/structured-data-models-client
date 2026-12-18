@@ -354,7 +354,8 @@ class AccuracyReportTest {
   }
 
   /**
-   * A forecast and a ranking get no report; nothing is read or sent.
+   * A forecast and a ranking get no report, refused as a theme the report does not serve; nothing
+   * is read or sent.
    *
    * <p>Assumptions: the shop is in DuckDB, so each read is a statement the provider runs.
    */
@@ -380,6 +381,7 @@ class AccuracyReportTest {
         Trace.install(null);
       }
       assertEquals("UNSUPPORTED_REQUEST", refused.code());
+      assertEquals(Optional.of("unsupported_theme"), refused.reason());
       assertEquals(said, refused.getMessage());
       assertEquals(0, statements.run.get());
       assertTrue(endpoint.payloads.isEmpty());

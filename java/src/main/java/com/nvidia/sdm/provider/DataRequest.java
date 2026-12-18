@@ -308,16 +308,13 @@ public sealed interface DataRequest {
     }
   }
 
-  /** Distinct non-null values across sides, member counts, and optional earliest time.
-   * columns names value, count, and optional first time. cutoff is zone-less nanoseconds;
-   * stored is its original scalar for stored-text comparisons. All member filters are exact. */
-  record Grouped(List<String> columns, List<GroupedSide> sides, OptionalLong cutoff,
-      Optional<Value> stored, boolean binaryOrder, boolean floats) {
+  /** One row per distinct non-null value the sides' columns hold, and nothing else; columns names the value, its key. */
+  record Grouped(List<String> columns, List<GroupedSide> sides, boolean binaryOrder, boolean floats) {
     public Grouped { columns = List.copyOf(columns); sides = List.copyOf(sides); }
   }
 
-  /** Values in columns[0], followed by the member time column where given. */
-  record GroupedSide(Relation table, List<String> columns, boolean members) {
+  /** A relation whose column's values a {@link Grouped} relation holds: columns names the value's. */
+  record GroupedSide(Relation table, List<String> columns) {
     public GroupedSide { columns = List.copyOf(columns); }
   }
 

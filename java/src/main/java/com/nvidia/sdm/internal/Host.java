@@ -878,7 +878,7 @@ public final class Host {
           raised.retryable());
     }
     return new StructuredDataException(
-        said, raised.code(), details, raised.kind(), raised.retryable(), null);
+        said, raised.code(), details, raised.kind(), raised.retryable(), raised.reason().orElse(null), null);
   }
 
   /** The code of an endpoint's refusal, which Java raises as {@link ModelEndpointException}. */

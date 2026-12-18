@@ -185,9 +185,20 @@ public final class SdmClient implements AutoCloseable {
     try (Host.Finished finished = Host.run(operation, request.materialized().attachments(),
         new Host.Call(null, tabularTransport(), request.materialized().held()))) {
       Results.Predicted value = (Results.Predicted) Results.expect(finished.result(), "predict");
-      return new PredictionResult(value.model(), value.requestId(), read(finished.bytes(value.metadata())),
-          value.outputs(), finished.arrow(value.result()), request.materialized().candidates(value.unscoredCandidates()), request.materialized().candidateValues());
+      return new PredictionResult(value.model(), value.requestId(),
+          withQuery(read(finished.bytes(value.metadata())), request.resultQuery()), value.outputs(),
+          finished.arrow(value.result()), request.materialized().candidates(value.unscoredCandidates()),
+          request.materialized().candidateValues());
     }
+  }
+
+  /** {@code metadata} saying what its query was ({@code query}), where the core did not say it itself. */
+  private static Object withQuery(Object metadata, Map<String, Object> query) {
+    if (query == null) return metadata;
+    Map<String, Object> said = new LinkedHashMap<>();
+    if (metadata instanceof Map<?, ?> read) read.forEach((name, value) -> said.put((String) name, value));
+    said.putIfAbsent("query", query);
+    return said;
   }
 
   /** Score a ranking with at most 200 distinct candidates and a five-minute budget. */
@@ -244,7 +255,7 @@ public final class SdmClient implements AutoCloseable {
         details.put("candidates", positions.stream()
             .map(at -> options.candidates().get(((Number) at).intValue())).toList());
       throw new StructuredDataException(error.getMessage(), error.code(), details,
-          error.kind(), error.retryable(), error);
+          error.kind(), error.retryable(), error.reason().orElse(null), error);
     }
   }
 

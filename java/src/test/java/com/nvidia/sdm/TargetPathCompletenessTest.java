@@ -51,7 +51,7 @@ class TargetPathCompletenessTest {
 
   /** The sale naming product 999, which no product holds, as the run reports it. */
   private static final String UNMATCHED_SALE =
-      PartialSourceJourneyTest.Labelled.report("Sales.ProductKey", "Products.ProductKey", 0, 1);
+      "Sales.ProductKey: 1 row matches no row of Products.ProductKey.";
 
   /**
    * A product the bridge holds no row of is in no category: its sales count for nobody, and its
@@ -89,7 +89,7 @@ class TargetPathCompletenessTest {
             "CategoryKey", List.of(1L, 1L, 2L, 999L))));
     var labelled = PartialSourceJourneyTest.Labelled.of(schema(source), QUERY);
     assertEquals(Map.of(1L, 10.0, 2L, 10.0, 3L, 0.0), labelled.numbers());
-    assertEquals(List.of(PartialSourceJourneyTest.Labelled.report(
-        "Links.CategoryKey", "Categories.CategoryKey", 0, 1), UNMATCHED_SALE), labelled.reports());
+    assertEquals(List.of("Links.CategoryKey: 1 row matches no row of Categories.CategoryKey.", UNMATCHED_SALE),
+        labelled.reports());
   }
 }

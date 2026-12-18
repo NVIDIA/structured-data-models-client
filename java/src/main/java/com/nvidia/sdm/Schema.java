@@ -216,9 +216,25 @@ public final class Schema {
 
   // --- what a schema holds ---------------------------------------------------------------
 
-  /** Snapshot existing descriptors without inference or source access. */
+  /**
+   * Snapshot existing descriptors without inference or source access, each marked with where its
+   * type and key came from where the schema recorded it; a schema built by hand records nothing.
+   */
   public MetadataReport metadataReport() {
-    return new MetadataReport(tables().stream().map(Table::metadataReport).toList());
+    Map<String, Object> record = inference == null ? Map.of() : inference;
+    List<?> keyInferred = record.get("key_inferred") instanceof List<?> names ? names : List.of();
+    Map<String, java.util.Set<String>> declared = new LinkedHashMap<>();
+    if (record.get("stype_declared") instanceof List<?> columns) {
+      for (Table table : tables()) declared.put(table.name(), new java.util.HashSet<>());
+      for (Object column : columns) {
+        Map<?, ?> at = (Map<?, ?>) column;
+        java.util.Set<String> of = declared.get((String) at.get("table"));
+        if (of != null) of.add((String) at.get("column"));
+      }
+    }
+    return new MetadataReport(tables().stream()
+        .map(table -> table.metadataReport(keyInferred.contains(table.name()), declared.get(table.name())))
+        .toList());
   }
 
   /**

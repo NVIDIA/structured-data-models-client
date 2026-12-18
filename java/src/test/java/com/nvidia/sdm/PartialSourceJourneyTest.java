@@ -116,25 +116,19 @@ class PartialSourceJourneyTest {
 
   /** The labels of a query at {@link #ANCHOR}, and the run's reports of rows that reach no parent. */
   record Labelled(Map<Long, Object> labels, List<String> reports) {
-    /** A report up to its counts, as {@link #reports} holds it. */
+    /** A report of rows that reach no parent, up to its counts, as {@link #reports} holds it. */
     static final java.util.regex.Pattern REPORT = java.util.regex.Pattern.compile(
-        "(\\S+) has (\\d+) missing and (\\d+) unmatched keys for (\\S+?)\\. These rows remain unlinked");
+        "\\[UNLINKED_ROWS\\] (.+?) (?:This row counts|These rows count) for no entity\\.");
 
     static Labelled of(Schema schema, String query) throws Exception {
       List<Map<Long, Object>> got = new ArrayList<>();
       List<String> reports = new ArrayList<>();
       for (String line : CompositeKeysTest.warnings(() -> got.add(PartialSourceJourneyTest.labels(schema, query)))) {
         var found = REPORT.matcher(line);
-        while (found.find()) reports.add(report(found.group(1), found.group(4),
-            Integer.parseInt(found.group(2)), Integer.parseInt(found.group(3))));
+        while (found.find()) reports.add(found.group(1));
       }
       Collections.sort(reports);
       return new Labelled(got.get(0), reports);
-    }
-
-    /** The words reporting {@code source}'s rows that reach no row of {@code target}. */
-    static String report(String source, String target, int missing, int unmatched) {
-      return source + " has " + missing + " missing and " + unmatched + " unmatched keys for " + target;
     }
 
     /** Each entity's label as a number. */
@@ -205,7 +199,7 @@ class PartialSourceJourneyTest {
     try (var fixture = new Fixture(partial, "unmatched")) {
       var unmatched = Labelled.of(byCode(fixture.schema), SUM + "Products.ProductKey");
       assertEquals(42, unmatched.labels().size());
-      assertEquals(List.of(Labelled.report("Sales.ProductCode", "Products.ProductCode", 0, 37)),
+      assertEquals(List.of("Sales.ProductCode: 37 rows match no row of Products.ProductCode."),
           unmatched.reports());
     }
   }

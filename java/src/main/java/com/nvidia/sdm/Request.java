@@ -148,6 +148,8 @@ public final class Request {
     saved.put("context_report", contextReport.saved());
     saved.put("schema", schema.saved(writer));
     if(facts instanceof Results.ExampleFacts e) saved.put("example_facts", Map.of("entity_table",e.entityTable(),"kind",e.problemType(),"windowed",e.windowed(),"num_forecasts",e.numForecasts()));
+    // Validated again on restore, the query would lose its anchor.
+    if (facts instanceof Results.QueryFacts q) saved.put("result_query", q.resultQuery());
     saved.put("query", query); saved.put("inference", inference); saved.put("task_options", taskOptions);
     if (direct()) {
       saved.put("kind", "direct_request"); saved.put("input", direct);
@@ -220,8 +222,16 @@ public final class Request {
           Map.of(1, Host.attachment(query), 2, Host.attachment(schema.toHeld())))) {
         Results.Validated result = (Results.Validated) Results.expect(finished.result(), "validate_query");
         if (!result.accepted() || result.query() == null) throw Snapshots.invalid("snapshot query is not accepted", null);
+        Results.QueryFacts facts = result.query();
+        if (saved.containsKey("result_query")) {
+          try {
+            facts = facts.saying(saved.get("result_query"));
+          } catch (IllegalArgumentException malformed) {
+            throw Snapshots.invalid("snapshot result query is malformed", malformed);
+          }
+        }
         request = new Request(schema, com.nvidia.sdm.internal.MaterializedRequest.restored(state, attachments),
-            query, result.query(), Snapshots.texts(saved.get("inference_asked")));
+            query, facts, Snapshots.texts(saved.get("inference_asked")));
       }
       }
     }
@@ -337,6 +347,11 @@ public final class Request {
 
   private static boolean clientOnly(Object key) {
     return key instanceof String name && name.startsWith("client_");
+  }
+
+  /** What a result says of the query that made this request (its {@code metadata["query"]}); null where none made it. */
+  Map<String, Object> resultQuery() {
+    return facts instanceof Results.QueryFacts q ? q.resultQuery() : null;
   }
 
   /** The table whose entities the query is about. */

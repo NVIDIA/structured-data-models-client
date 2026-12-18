@@ -49,8 +49,8 @@ import org.junit.jupiter.params.provider.ValueSource;
  * one column, and never a hidden name; the schema prints it by its real columns and compares it
  * in {@code equals}. A count of lines for each seller crosses the link of two columns and one more,
  * the one route between them, and follows that route with no path written as with it written.
- * {@code FOR EACH offers.offer_id}, the offer id declared an ID, is one prediction per distinct
- * offer id. No link of two columns is inferred from names. The
+ * {@code FOR EACH offers.offer_id}, a column of the key and so read as an ID, is one prediction per
+ * distinct offer id. No link of two columns is inferred from names. The
  * same fixture as the Python test of the same name; the design is {@code
  * docs/development/designs/composite-keys.md}.
  */
@@ -514,10 +514,10 @@ class CompositeKeysTest {
 
   /**
    * {@code FOR EACH offers.offer_id}: one label per distinct offer id, as computed directly. The
-   * offer id is declared an ID, so its values name groups.
+   * offer id is a column of the key, read as an ID, so its values name groups with no declaration.
    */
   static void assertPerOfferId(Schema schema) throws Exception {
-    var labels = contextLabels(FOR_EACH_OFFER, schema.withStype("offers", "offer_id", "ID"));
+    var labels = contextLabels(FOR_EACH_OFFER, schema);
     assertFalse(labels.isEmpty(), "no context rows");
     assertTrue(labels.stream().allMatch(l -> l.entity() >= 0 && l.entity() < OFFER_IDS), labels::toString);
     assertTrue(labels.stream().map(Label::entity).distinct().count() > 1, labels::toString);
@@ -586,6 +586,18 @@ class CompositeKeysTest {
   @Test void duckDbPredictsForEachOneColumnOfAKeyOfTwoPerValue() throws Exception {
     try (Connection connection = duckdb(DDL, true)) {
       assertPerOfferId(Schema.fromSource(DuckDbSource.of(connection), timed()));
+    }
+  }
+
+  /**
+   * Inferring links keeps the link of two columns the catalog declares, and no name links {@code
+   * lines.product_id}, a column of that link, to {@code products} alone.
+   *
+   * <p>Assumptions: the catalog declares every link, the link of two columns among them.
+   */
+  @Test void duckDbInferringLinksFindsNoLinkByNameForAColumnOfALinkOfPairs() throws Exception {
+    try (Connection connection = duckdb(DDL, true)) {
+      assertKeptAndLinked(Schema.fromSource(DuckDbSource.of(connection), timed()).inferLinks());
     }
   }
 
@@ -702,16 +714,24 @@ class CompositeKeysTest {
   }
 
   /**
-   * A number that is one column of the key names no groups until its semantic type says so: {@code
-   * FOR EACH offers.offer_id} is refused, naming the column and its type.
+   * In memory, one column of the key reads as an ID and names groups as on a source: {@code FOR EACH
+   * offers.offer_id} answers with no declared semantic type and gives the labels the DuckDB source
+   * gives.
    *
-   * <p>Assumptions: in memory, {@code offers.offer_id} keeps its inferred numerical type.
+   * <p>Assumptions: {@code offers.offer_id} is declared nothing; both routes hold the same rows and
+   * every link, the link of two columns as its pairs.
    */
-  @Test void inMemoryOneColumnOfTheKeyNamesGroupsOnlyAsAGroupType() throws Exception {
-    Schema schema = frames(LINKS);
-    var refused = assertThrows(StructuredDataException.class, () -> contextLabels(FOR_EACH_OFFER, schema));
-    assertEquals("PQL_SCHEMA_GROUP_COLUMN_TYPE", refused.details().get("reason"), refused.getMessage());
-    assertTrue(refused.getMessage().contains("offers.offer_id is numerical"), refused.getMessage());
+  @Test void inMemoryOneColumnOfTheKeyNamesGroupsAsOnASource() throws Exception {
+    Comparator<Label> order = Comparator.comparingLong(Label::entity).thenComparingInt(Label::anchor);
+    Schema frames = frames(LINKS);
+    assertEquals("ID", frames.table("offers").column("offer_id").stype());
+    List<Label> inMemory = contextLabels(FOR_EACH_OFFER, frames).stream().sorted(order).toList();
+    assertFalse(inMemory.isEmpty(), "no context rows");
+    try (Connection connection = duckdb(DDL, true)) {
+      Schema source = Schema.fromSource(DuckDbSource.of(connection), timed());
+      assertEquals("ID", source.table("offers").column("offer_id").stype());
+      assertEquals(contextLabels(FOR_EACH_OFFER, source).stream().sorted(order).toList(), inMemory);
+    }
   }
 
   // --- the one route ---------------------------------------------------------------------------
