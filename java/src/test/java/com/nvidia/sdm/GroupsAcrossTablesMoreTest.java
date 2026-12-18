@@ -99,7 +99,7 @@ class GroupsAcrossTablesMoreTest {
     return PerValueEntitiesTest.rows((Map<String, Object>) tables.get(name));
   }
 
-  /** Each example of the payload's {@code half}: its instance, group as "gender promotion", day and label. */
+  /** Each example of the payload's {@code half}: its instance, group as its parts' values ("F 1"), day and label. */
   record Example(Object instance, String group, String day, Double label) {}
 
   static List<Example> examples(Map<String, Object> payload, String half) {
@@ -108,8 +108,8 @@ class GroupsAcrossTablesMoreTest {
       Object key = row.entrySet().stream()
           .filter(e -> !e.getKey().equals("instance_id") && !e.getKey().startsWith("__kumo_group_"))
           .findFirst().orElseThrow().getValue();
-      groups.put(List.of(row.get("instance_id"), key),
-          row.get("__kumo_group_gender") + " " + row.get("__kumo_group_promotion_id"));
+      groups.put(List.of(row.get("instance_id"), key), String.join(" ", row.entrySet().stream()
+          .filter(e -> e.getKey().startsWith("__kumo_group_")).map(e -> String.valueOf(e.getValue())).toList()));
     }
     List<Example> out = new ArrayList<>();
     for (var row : PerValueEntitiesTest.rows((Map<String, Object>) ((Map<String, Object>) payload.get(half))

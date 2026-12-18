@@ -21,9 +21,10 @@ import org.junit.jupiter.api.Test;
 
 /**
  * What this client adds to a refusal by the Kumo Relational service: a cardinality refusal names
- * the keys and features over the limit, and a request refused for its size says what it held. The
- * cases and payloads of the Python tests in {@code test_options_and_explanations.py}; the advice
- * to leave a column out is spelled in Java.
+ * the keys and features over the limit, a refused semantic type names the columns of that type, and
+ * a request refused for its size says what it held. The cases and payloads of the Python tests in
+ * {@code test_options_and_explanations.py} and {@code test_adapter_and_result.py}; the advice is
+ * spelled in Java.
  */
 class ServiceRefusalsTest {
   // --- a refusal that names the columns, whichever way it is worded ---------------------------
@@ -68,8 +69,13 @@ class ServiceRefusalsTest {
 
   /** The service's refusal saying {@code message}, with {@code status}. */
   static ModelEndpointException refusal(String message, int status) {
+    return refusal(message, status, "UNSUPPORTED_SHAPE");
+  }
+
+  /** The service's refusal saying {@code message}, with {@code status} and {@code code}. */
+  static ModelEndpointException refusal(String message, int status, String code) {
     try {
-      return ModelEndpointException.of(status, Json.write(ordered("code", "UNSUPPORTED_SHAPE", "detail", message)));
+      return ModelEndpointException.of(status, Json.write(ordered("code", code, "detail", message)));
     } catch (Json.JsonException e) {
       throw new AssertionError(e);
     }
@@ -153,6 +159,51 @@ class ServiceRefusalsTest {
   @Test void aPayloadWithNothingOverTheLimitIsLeftAlone() {
     ModelEndpointException error = refusal("categorical cardinality 120 exceeds limit 100000.", 422);
     assertSame(error, explained(error, countedPayload(), 0));
+  }
+
+  // --- a refused semantic type ----------------------------------------------------------------
+
+  /** A schema declaring {@code biz.addr} as text, and the examples' key as an ID. */
+  static Map<String, Object> namedPayload() {
+    return ordered("schema", ordered(
+        "instance_table", ordered("columns", ordered("id", ordered("stype", "ID"))),
+        "related_tables", ordered("biz", ordered("columns", ordered("addr", ordered("stype", "text"))))));
+  }
+
+  /**
+   * The service names the type it refuses and not the column; the refusal names the request's
+   * columns of that type and how to set a supported type, spelled in Java.
+   *
+   * <p>Assumptions: only {@code biz.addr} is declared text.
+   */
+  @Test void theStypeWordingStillNamesItsColumns() {
+    ModelEndpointException explained = explained(refusal("semantic type 'text' is unsupported", 422),
+        namedPayload(), 0);
+    assertEquals("semantic type 'text' is unsupported. In this request that is biz.addr. Set a supported type"
+        + " on each, e.g. schema.withStype(\"biz\", \"addr\", \"categorical\")", explained.getMessage());
+  }
+
+  /**
+   * A refused semantic type names the related column declared with it, keeping the service's status.
+   *
+   * <p>Assumptions: {@code orders.note} is declared text; the examples' label is categorical.
+   */
+  @Test void anUnsupportedDtypeRefusalNamesTheColumns() {
+    Map<String, Object> payload = ordered(
+        "task", ordered("kind", "classification", "target", ordered("column_name", "TARGET")),
+        "schema", ordered(
+            "instance_table", ordered("columns", ordered("TARGET", ordered("dtype", "string", "stype", "categorical"))),
+            "related_tables", ordered("orders", ordered("columns",
+                ordered("note", ordered("dtype", "string", "stype", "text"))))),
+        "context", ordered("instance_table", ordered("columns", List.of("TARGET"),
+            "rows", rows(50, i -> List.of("class-" + i % 3)))),
+        "predict", ordered("instance_table", ordered("columns", List.of("TARGET"), "rows", List.of(List.of("x")))));
+    ModelEndpointException explained = explained(
+        refusal("semantic type 'text' is unsupported", 422, "UNSUPPORTED_DTYPE"), payload, 0);
+    assertTrue(explained.getMessage().contains("orders.note"), explained.getMessage());
+    assertTrue(explained.getMessage().contains("schema.withStype(\"orders\", \"note\", \"categorical\")"),
+        explained.getMessage());
+    assertEquals(422, explained.status());
   }
 
   // --- a key or a feature over the limit, as the request declares it --------------------------

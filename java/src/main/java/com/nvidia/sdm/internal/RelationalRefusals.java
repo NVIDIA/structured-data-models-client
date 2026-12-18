@@ -27,11 +27,15 @@ import java.util.regex.Pattern;
 /**
  * What this client adds to a refusal by the Kumo Relational service, as the Python client's
  * relational adapter adds it ({@code RelationalAdapter.explain_error}): a request refused for its
- * size says what it held ({@link TooLarge}); a cardinality refusal names the keys and features over
- * the limit ({@link Cardinality}). The same sentences as Python's, the advice to leave a column out
- * spelled in Java. Not part of the API.
+ * size says what it held ({@link TooLarge}); a refused semantic type names the columns declared with
+ * it ({@link UnsupportedType}); a cardinality refusal names the keys and features over the limit
+ * ({@link Cardinality}). The same sentences as Python's, the advice spelled in Java. Not part of the
+ * API.
  */
 public final class RelationalRefusals {
+  /** The service's refusal of a semantic type, which names the type and not the column. */
+  private static final Pattern UNSUPPORTED_STYPE = Pattern.compile("semantic type '([^']+)' is unsupported");
+
   /** The service's other wording, which counts rather than names. */
   private static final Pattern TOO_MANY_LABELS =
       Pattern.compile("cardinality (\\d+) exceeds limit (\\d+)", Pattern.CASE_INSENSITIVE);
@@ -64,8 +68,10 @@ public final class RelationalRefusals {
    */
   public static Optional<String> explained(int status, String code, String said, byte[] body, long sent) {
     boolean tooLarge = status == 413 || "PAYLOAD_TOO_LARGE".equals(code);
+    Matcher typed = UNSUPPORTED_STYPE.matcher(said);
+    boolean untyped = !tooLarge && typed.find();
     Matcher counted = TOO_MANY_LABELS.matcher(said);
-    if (!tooLarge && !counted.find()) return Optional.empty();
+    if (!tooLarge && !untyped && !counted.find()) return Optional.empty();
     Map<?, ?> payload;
     try {
       if (!(Json.read(body) instanceof Map<?, ?> read)) return Optional.empty();
@@ -74,6 +80,7 @@ public final class RelationalRefusals {
       return Optional.empty();
     }
     if (tooLarge) return Optional.of(new TooLarge(payload, sent).message(said));
+    if (untyped) return Optional.ofNullable(new UnsupportedType(payload, typed.group(1)).message(said));
     long limit;
     try {
       limit = Long.parseLong(counted.group(2));
@@ -158,6 +165,62 @@ public final class RelationalRefusals {
       List<Map.Entry<String, Long>> ranked = new ArrayList<>(rows.entrySet());
       ranked.sort(Map.Entry.<String, Long>comparingByValue().reversed());
       return ranked.subList(0, Math.min(SHOWN, ranked.size()));
+    }
+  }
+
+  /**
+   * The columns of a refused request declared with a semantic type the service does not support,
+   * and how to set a supported one. The examples' table goes by its name on the wire, {@code
+   * instance_table}: the request does not carry the entity table's name, so the advice names a
+   * related table where one holds such a column, and no table otherwise.
+   */
+  static final class UnsupportedType {
+    private final Map<?, ?> payload;
+    private final String stype;
+
+    UnsupportedType(Map<?, ?> payload, String stype) {
+      this.payload = payload;
+      this.stype = stype;
+    }
+
+    /** {@code said}, then the columns of the type and how to set a supported one; null for none. */
+    String message(String said) {
+      List<String> columns = columns();
+      if (columns.isEmpty()) return null;
+      String named = columns.stream().filter(column -> !column.startsWith("instance_table.")).findFirst().orElse(null);
+      String suggestion;
+      if (named != null) {
+        int dot = named.indexOf('.');
+        suggestion = "schema.withStype(" + quoted(named.substring(0, dot)) + ", "
+            + quoted(named.substring(dot + 1)) + ", \"categorical\")";
+      } else {
+        String first = columns.get(0);
+        suggestion = "schema.withStype(<the entity table>, " + quoted(first.substring(first.indexOf('.') + 1))
+            + ", \"categorical\")";
+      }
+      return said + ". In this request that is " + String.join(", ", columns)
+          + ". Set a supported type on each, e.g. " + suggestion;
+    }
+
+    /** Every {@code table.column} the request's schema declares as the type, sorted. */
+    List<String> columns() {
+      List<String> found = new ArrayList<>();
+      if (!(payload.get("schema") instanceof Map<?, ?> schema)) return found;
+      Map<Object, Object> tables = new LinkedHashMap<>();
+      tables.put("instance_table", schema.get("instance_table"));
+      if (schema.get("related_tables") instanceof Map<?, ?> related) tables.putAll(related);
+      for (Map.Entry<Object, Object> table : tables.entrySet()) {
+        if (!(table.getValue() instanceof Map<?, ?> spec) || !(spec.get("columns") instanceof Map<?, ?> columns)) {
+          continue;
+        }
+        for (Map.Entry<?, ?> column : columns.entrySet()) {
+          if (column.getValue() instanceof Map<?, ?> facts && stype.equals(facts.get("stype"))) {
+            found.add(table.getKey() + "." + column.getKey());
+          }
+        }
+      }
+      found.sort(null);
+      return found;
     }
   }
 

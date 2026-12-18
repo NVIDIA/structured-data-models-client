@@ -353,6 +353,25 @@ class HostProviderVectorsTest {
     assertEquals(false, HostProviders.readCapabilities(defaults).groupMemberships());
   }
 
+  /**
+   * A source's {@code groupMemberReads} is written as {@code group_member_reads} and read back; left
+   * out where it is false.
+   *
+   * <p>Assumptions: every other capability keeps its default.
+   */
+  @org.junit.jupiter.api.Test
+  @SuppressWarnings("unchecked")
+  void theGroupMemberReadsCapabilityIsWrittenAndReadBack() throws Exception {
+    Map<String, Object> wire = (Map<String, Object>) Json.read(Json.write(
+        HostProviders.capabilities(Capabilities.builder().groupMemberReads(true).build())));
+    assertEquals(true, wire.get("group_member_reads"));
+    assertEquals(true, HostProviders.readCapabilities(wire).groupMemberReads());
+    Map<String, Object> defaults = (Map<String, Object>) Json.read(Json.write(
+        HostProviders.capabilities(Capabilities.builder().build())));
+    assertEquals(false, defaults.containsKey("group_member_reads"));
+    assertEquals(false, HostProviders.readCapabilities(defaults).groupMemberReads());
+  }
+
   // --- the vectors' key sets ---------------------------------------------------------------------
 
   @SuppressWarnings("unchecked")

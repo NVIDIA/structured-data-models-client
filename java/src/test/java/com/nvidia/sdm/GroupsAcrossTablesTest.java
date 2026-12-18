@@ -256,11 +256,11 @@ class GroupsAcrossTablesTest {
   }
 
   /**
-   * The built-in DuckDB source is asked for the group's membership rows itself, as a scan whose
-   * relation carries the membership: the core's steps, as Java's trace sees them, name it.
+   * The built-in DuckDB source is asked for the group's membership rows itself: the core's steps,
+   * as Java's trace sees them, name its membership relation.
    *
-   * <p>Assumptions: the kit behind the built-in source declares group memberships; both groups
-   * asked at 2024-03-01.
+   * <p>Assumptions: the kit behind the built-in source declares group memberships and every read of
+   * them, so it groups the membership rows and reads them by seeds; both groups asked at 2024-03-01.
    */
   @Test void theBuiltInDuckDbSourceIsAskedForTheMembershipRows() throws Exception {
     try (Connection connection = shop(false)) {

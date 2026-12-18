@@ -214,6 +214,7 @@ public final class HostProviders {
         "fallback_text_order", declared.fallbackTextOrder().map(HostProviders::named).orElse(null));
     optional.put("grouped_relations", declared.groupedRelations());
     optional.put("group_memberships", declared.groupMemberships());
+    optional.put("group_member_reads", declared.groupMemberReads());
     optional.put("grouped_parts", declared.groupedParts());
     optional.put("derived_times", declared.derivedTimes());
     optional.put("join_paths", declared.joinPaths());
@@ -297,6 +298,7 @@ public final class HostProviders {
     }
     builder.groupedRelations(Boolean.TRUE.equals(wire.get("grouped_relations")));
     builder.groupMemberships(Boolean.TRUE.equals(wire.get("group_memberships")));
+    builder.groupMemberReads(Boolean.TRUE.equals(wire.get("group_member_reads")));
     builder.groupedParts(Boolean.TRUE.equals(wire.get("grouped_parts")));
     builder.derivedTimes(Boolean.TRUE.equals(wire.get("derived_times")));
     builder.joinPaths(Boolean.TRUE.equals(wire.get("join_paths")));
