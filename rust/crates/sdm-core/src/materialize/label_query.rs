@@ -98,6 +98,12 @@ pub(crate) fn source(
     ))
 }
 
+/// A date as frames hold it: the timestamp of its midnight, in
+/// nanoseconds, of no zone.
+fn midnight_type() -> DataType {
+    DataType::Timestamp(arrow_schema::TimeUnit::Nanosecond, None)
+}
+
 pub(crate) fn finish(asker: &Asker, rows: ArrowData) -> Result<OperationResult, CoreError> {
     let data = asker.attach(crate::run::Attachment::Arrow(rows))?;
     Ok(OperationResult::Labels(sdm_contract::labels::LabelRows {
@@ -340,6 +346,8 @@ pub(crate) async fn extract(
             (None, Some(column)) => {
                 match column_type(&graph, frames.as_ref(), &column.table, &column.column)? {
                     DataType::List(field) | DataType::LargeList(field) => field.data_type().clone(),
+                    // A table of dates gives each as frames hold it.
+                    DataType::Date32 => midnight_type(),
                     dtype => dtype,
                 }
             }
@@ -574,6 +582,14 @@ pub(crate) async fn extract(
             Some(column) => {
                 let held = column_type(&graph, frames.as_ref(), &entity.name, &column)?;
                 crate::folding::unfolded_column(&entity_key, &held)?
+            }
+            // A table of dates gives each date as frames hold it, the
+            // timestamp of its midnight, whatever the source holds it as.
+            None if entity_key.data_type() == &DataType::Date32
+                && value_tables.iter().any(|t| t.name == entity.name) =>
+            {
+                arrow_cast::cast(&entity_key, &midnight_type())
+                    .map_err(|_| internal("a date could not be read as its midnight"))?
             }
             None => entity_key.clone(),
         }

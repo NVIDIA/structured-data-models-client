@@ -661,6 +661,22 @@ pub fn run_sqlite(case: &Case, bases: &Bases, repository: &std::path::Path) -> R
     if bases.get(&case.input.base).is_none() {
         bail!("{}: unknown base", case.id);
     }
+    on_sqlite(case, repository, |source| {
+        let mut log = DriverLog::default();
+        let mut observed = describe_on(case, spec, Source::Sqlite(source), &mut log, &edits)?;
+        observed.driver = Some(log.record(&source.logged()));
+        Ok(observed)
+    })
+}
+
+/// `run` over `case`'s base and setup loaded into a new SQLite file by the
+/// contract loader ([`crate::sqlite::load`], run from `repository`), the
+/// file removed after.
+fn on_sqlite<T>(
+    case: &Case,
+    repository: &std::path::Path,
+    run: impl FnOnce(&Sqlite) -> Result<T>,
+) -> Result<T> {
     let directory = std::env::temp_dir().join(format!(
         "sdm-case-{}-{}",
         std::process::id(),
@@ -670,7 +686,7 @@ pub fn run_sqlite(case: &Case, bases: &Bases, repository: &std::path::Path) -> R
             .unwrap_or_default()
     ));
     std::fs::create_dir_all(&directory)?;
-    let loaded = (|| -> Result<Observed> {
+    let loaded = (|| -> Result<T> {
         // What the loader reads of the case: its base and setup.
         let input = directory.join("case.json");
         std::fs::write(
@@ -686,13 +702,95 @@ pub fn run_sqlite(case: &Case, bases: &Bases, repository: &std::path::Path) -> R
         let file = directory.join("case.sqlite");
         crate::sqlite::load(repository, &input, &file)?;
         let source = Sqlite::open(&file)?;
-        let mut log = DriverLog::default();
-        let mut observed = describe_on(case, spec, Source::Sqlite(&source), &mut log, &edits)?;
-        observed.driver = Some(log.record(&source.logged()));
-        Ok(observed)
+        run(&source)
     })();
     std::fs::remove_dir_all(&directory).ok();
     loaded
+}
+
+/// `case`'s `describe_source`, then the labels operation of `call` (the
+/// call the clients' `labels` sends, as JSON) over the same source: DuckDB,
+/// or, where `sqlite` names the repository, the case's data loaded into
+/// SQLite as [`run_sqlite`] loads it. The labels' rows, or the run's
+/// answer where it gave none.
+pub fn labels_on(
+    case: &Case,
+    bases: &Bases,
+    sqlite: Option<&std::path::Path>,
+    call: &Value,
+) -> Result<std::result::Result<RecordBatch, Answer>> {
+    match sqlite {
+        None => {
+            let connection = database(case, bases)?;
+            labels_over(case, Source::Duck(&connection), call)
+        }
+        Some(repository) => {
+            let case = &through_until(case, Database::Sqlite.name())?;
+            on_sqlite(case, repository, |source| {
+                labels_over(case, Source::Sqlite(source), call)
+            })
+        }
+    }
+}
+
+/// [`labels_on`] over `source`.
+fn labels_over(
+    case: &Case,
+    source: Source<'_>,
+    call: &Value,
+) -> Result<std::result::Result<RecordBatch, Answer>> {
+    let Some(spec) = case.core.as_ref().and_then(|c| c.describe_source.as_ref()) else {
+        bail!("{}: names no describe_source", case.id);
+    };
+    let mut described_only = case.clone();
+    if let Some(core) = described_only.core.as_mut() {
+        core.materialize = None;
+        core.predict = None;
+    }
+    let mut log = DriverLog::default();
+    let mut observed = describe_on(&described_only, spec, source, &mut log, &[])?;
+    let Answer::Described(described) = &observed.answer else {
+        return Ok(Err(observed.answer));
+    };
+    let schema: SourceDescription = serde_json::from_value(described.clone())
+        .map_err(|_| anyhow!("{}: the description is not a SourceDescription", case.id))?;
+    let (provider, kit) = source
+        .provider(&spec.provider)
+        .map_err(|error| anyhow!("{}: core.describe_source.provider: {error}", case.id))?;
+    let start = ControlMessage::Start(Box::new(StartRun {
+        contract: CONTRACT_VERSION,
+        facts: facts()?,
+        operation: Operation::LabelsSource(sdm_contract::labels::LabelsSource {
+            provider,
+            schema: AttachmentId(1),
+            input: AttachmentId(2),
+        }),
+    }));
+    let message = encode(&start).map_err(|_| anyhow!("{}: its start does not encode", case.id))?;
+    let attachments = BTreeMap::from([
+        (
+            AttachmentId(1),
+            Attachment::Bytes(serde_json::to_vec(&edits::held(&schema))?),
+        ),
+        (
+            AttachmentId(2),
+            Attachment::Bytes(serde_json::to_vec(call)?),
+        ),
+    ]);
+    let handle = match HostRun::start(&source.root(), &message, attachments) {
+        Ok(handle) => handle,
+        Err(refused) => return Ok(Err(error_of(&refused)?)),
+    };
+    match drive(case, &handle, source, kit.as_ref(), &mut observed, &mut log)? {
+        Err(answer) => Ok(Err(answer)),
+        Ok(OperationResult::Labels(rows)) => {
+            let Ok(Some(Attachment::Arrow(data))) = handle.take_attachment(rows.data) else {
+                bail!("{}: the labels are not attached", case.id);
+            };
+            Ok(Ok(concat_batches(&data.schema, &data.batches)?))
+        }
+        Ok(_) => bail!("{}: labels answered another operation", case.id),
+    }
 }
 
 /// Runs `case` on Postgres as [`run`] runs it on DuckDB, each fetch

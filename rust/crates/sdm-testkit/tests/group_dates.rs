@@ -9,6 +9,8 @@
 
 use std::sync::Arc;
 
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Float32Type, TimestampNanosecondType};
 use arrow_array::{
     ArrayRef, Date32Array, Float64Array, Int64Array, RecordBatch, TimestampNanosecondArray,
 };
@@ -384,15 +386,15 @@ fn three_birth_days_held_as_timestamps_are_alike_on_every_source() {
 }
 
 /// Three birth days held as dates give the same groups, each a midnight,
-/// labels and model input on frames and on SQLite, which stores a date as
-/// its text.
+/// labels and model input on frames, on DuckDB, which holds a date, and on
+/// SQLite, which stores a date as its text.
 ///
 /// Assumptions:
 /// - Each label is counted by hand ([`three_labels`]).
 /// - What the payloads hold of the groups is compared ([`of_the_groups`]).
 #[test]
-fn three_birth_days_held_as_dates_are_alike_on_frames_and_sqlite() {
-    let payloads = three_birth_days(true, true).payloads(&["frames", "sqlite", "duckdb"]);
+fn three_birth_days_held_as_dates_are_alike_on_every_source() {
+    let payloads = three_birth_days(true, true).payloads(&["frames", "duckdb", "sqlite"]);
     for (source, payload) in &payloads {
         assert_eq!(labels(payload), three_labels(), "{source}");
         assert_eq!(
@@ -401,7 +403,133 @@ fn three_birth_days_held_as_dates_are_alike_on_frames_and_sqlite() {
             "{source}"
         );
     }
-    assert_eq!(of_the_groups(&payloads[1].1), of_the_groups(&payloads[0].1));
+    for (source, payload) in &payloads[1..] {
+        assert_eq!(
+            of_the_groups(payload),
+            of_the_groups(&payloads[0].1),
+            "{source}"
+        );
+    }
+}
+
+/// The labels at 2024-01-01 of [`three_birth_days`], as `(birth day,
+/// label)`, worked out by hand over the 30 days after: 1985-06-15 4.0
+/// (transaction 3), 1990-01-01 2.0 (2), 2000-12-31 0.0.
+fn labels_at_new_year() -> Vec<(String, f64)> {
+    [
+        ("1985-06-15", 4.0),
+        ("1990-01-01", 2.0),
+        ("2000-12-31", 0.0),
+    ]
+    .iter()
+    .map(|(born, label)| ((*born).to_owned(), *label))
+    .collect()
+}
+
+/// The labels' rows as `(birth day, label)`, sorted, each birth day read
+/// from its entity, which must be its midnight's timestamp in
+/// nanoseconds, as frames give a date.
+fn labelled(source: &str, rows: &RecordBatch) -> Vec<(String, f64)> {
+    let entity = rows.column(0);
+    assert_eq!(
+        entity.data_type(),
+        &DataType::Timestamp(TimeUnit::Nanosecond, None),
+        "{source}"
+    );
+    let entity = entity.as_primitive::<TimestampNanosecondType>();
+    let target = rows.column(2).as_primitive::<Float32Type>();
+    let mut found: Vec<(String, f64)> = (0..rows.num_rows())
+        .map(|row| {
+            let ns = entity.value(row);
+            assert_eq!(ns % DAY_NS, 0, "{source}: not a midnight");
+            (civil(ns / DAY_NS), f64::from(target.value(row)))
+        })
+        .collect();
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+}
+
+/// The date `YYYY-MM-DD` of `days` since 1970-01-01, by H. Hinnant's
+/// `civil_from_days`.
+fn civil(days: i64) -> String {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// On the labels route, a birth day held as a date is given back as its
+/// midnight's timestamp on frames, DuckDB and SQLite, each labelled with
+/// its customers' spending.
+///
+/// Assumptions:
+/// - The labels are asked at 2024-01-01; every customer joined before.
+/// - Each label is counted by hand ([`labels_at_new_year`]).
+#[test]
+fn a_birth_day_held_as_a_date_is_its_midnight_on_the_labels_route() {
+    let births = three_birth_days(true, true);
+    let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
+    let call = json!({"query": QUERY, "size": 10, "max_iterations": 1,
+        "anchor_time": {"t": "ts", "v": births.ns("2024-01-01").to_string(), "unit": "ns",
+            "zone": null},
+        "anchor_entity": false, "seed": null, "unseeded": false});
+    let on = |sqlite: Option<&std::path::Path>| {
+        host::labels_on(&births.case(), &bases, sqlite, &call)
+            .unwrap()
+            .unwrap_or_else(|answer| panic!("not labelled: {answer:?}"))
+    };
+    assert_eq!(
+        labelled("frames", &frames::labels(births.graph(), &call)),
+        labels_at_new_year()
+    );
+    assert_eq!(labelled("duckdb", &on(None)), labels_at_new_year());
+    assert_eq!(
+        labelled("sqlite", &on(Some(&repository()))),
+        labels_at_new_year()
+    );
+}
+
+/// On the materialize route, a birth day held as a date is the text of its
+/// midnight in the prediction's examples on frames, DuckDB and SQLite, and
+/// in the prediction rows on DuckDB and SQLite.
+///
+/// Assumptions:
+/// - The prediction is asked for 1990-01-01; this host predicts on a
+///   source only, through its scripted endpoint.
+#[test]
+fn a_birth_day_held_as_a_date_is_its_midnight_on_the_materialize_route() {
+    let births = three_birth_days(true, true);
+    let midnight = "1990-01-01T00:00:00.000000Z";
+    for (source, payload) in births.payloads(&["frames", "duckdb", "sqlite"]) {
+        let examples = &payload["predict"]["instance_table"];
+        let entity = groups::at(examples, "__kumo_entity_ref_0");
+        assert_eq!(examples["rows"][0][entity], midnight, "{source}");
+    }
+    let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
+    for (source, observed) in [
+        ("duckdb", host::run(&births.case(), &bases).unwrap()),
+        (
+            "sqlite",
+            host::run_sqlite(&births.case(), &bases, &repository()).unwrap(),
+        ),
+    ] {
+        let host::Answer::Predicted(answer) = &observed.answer else {
+            panic!("{source}: not predicted: {:?}", observed.answer)
+        };
+        let ids: Vec<&Value> = answer["result"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| &row[1])
+            .collect();
+        assert_eq!(ids, [&json!({"utf8": midnight})], "{source}");
+    }
 }
 
 /// Where customers have no time column, a source builds the table of
