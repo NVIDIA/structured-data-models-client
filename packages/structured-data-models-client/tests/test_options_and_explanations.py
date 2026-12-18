@@ -198,11 +198,28 @@ def test_a_graph_that_lost_nothing_says_nothing():
 
 
 def counted_payload() -> dict:
-    """What the NIM's guard counts is string cells only, across the predict
-    half as well as the context. A numeric key is not a categorical column
-    however many distinct values it holds, and counting it here would name a
-    column the endpoint was not talking about."""
+    """What the NIM's guard counts is the columns of strings only, across
+    the predict half as well as the context. A numeric key is not a
+    categorical column however many distinct values it holds, and counting
+    it here would name a column the endpoint was not talking about. The
+    schema declares each column's dtype, as a request's does."""
     return {
+        'schema': {
+            'instance_table': {
+                'columns': {'id': {'dtype': 'int64', 'stype': 'ID'}},
+                'primary_key': 'id',
+            },
+            'related_tables': {
+                'biz': {
+                    'columns': {
+                        'bid': {'dtype': 'int64', 'nullable': False},
+                        'addr': {'dtype': 'string', 'stype': 'text'},
+                        'city': {'dtype': 'string', 'stype': 'categorical'},
+                    },
+                    'primary_key': ['instance_id', 'bid'],
+                }
+            },
+        },
         'context': {
             'instance_table': {
                 'columns': ['id'],
@@ -249,7 +266,7 @@ def test_a_cardinality_refusal_names_the_columns_that_are_over():
     """The deployments word this two ways and only one was matched, so on the
     one that counts, the hook never ran."""
     explained = str(_counted_refusal())
-    assert 'biz.addr (120 values)' in explained
+    assert 'the feature biz.addr holds 120 distinct values' in explained
     assert 'biz.city' not in explained
     assert 'biz.bid' not in explained
 
@@ -410,6 +427,177 @@ def test_a_numeric_column_is_not_named_however_many_values_it_holds():
 def test_a_payload_with_nothing_over_the_limit_is_left_alone():
     error = refusal('categorical cardinality 120 exceeds limit 100000.')
     assert RelationalAdapter().explain_error(error, counted_payload()) is error
+
+
+# --- a key or a feature over the limit, as the request declares it ---------
+
+#: The service's refusal these tests explain: 120 rows a table is over it.
+OVER = 'categorical cardinality 120 exceeds limit 100'
+ROWS = 120
+#: The key `(order_id, line_no)` folded into one column, as this client
+#: folds a key of several columns: each name's UTF-8 in hexadecimal.
+FOLDED = '__kumo_key_' + b'order_id'.hex() + '_' + b'line_no'.hex()
+
+
+def stamp(i: int) -> str:
+    """The `i`th of 120 instants, as ISO text, as a request sends a
+    timestamp."""
+    return f'2024-01-01T00:{i // 60:02d}:{i % 60:02d}.000000Z'
+
+
+def members() -> tuple[dict, list[str], list[list]]:
+    """`members`, keyed by an email: 120 keys, each joined at its own
+    instant."""
+    return (
+        {
+            'email': {'dtype': 'string', 'nullable': False},
+            'joined': {'dtype': 'timestamp[us]', 'stype': 'timestamp'},
+        },
+        ['email'],
+        [[f'm{i}@example.com', stamp(i)] for i in range(ROWS)],
+    )
+
+
+def visits() -> tuple[dict, list[str], list[list]]:
+    """`visits`, keyed by a number, each at its own instant: 120
+    instants."""
+    return (
+        {
+            'vid': {'dtype': 'int64', 'nullable': False},
+            'at': {'dtype': 'timestamp[us]', 'stype': 'timestamp'},
+        },
+        ['vid'],
+        [[i, stamp(i)] for i in range(ROWS)],
+    )
+
+
+def shops() -> tuple[dict, list[str], list[list]]:
+    """`shops`, keyed by a number, with 120 street addresses and two
+    cities."""
+    return (
+        {
+            'sid': {'dtype': 'int64', 'nullable': False},
+            'addr': {'dtype': 'string', 'stype': 'text'},
+            'city': {'dtype': 'string', 'stype': 'categorical'},
+        },
+        ['sid'],
+        [[i, f'{i} Main St', 'PHL' if i % 2 else 'NYC'] for i in range(ROWS)],
+    )
+
+
+def lines() -> tuple[dict, list[str], list[list]]:
+    """`lines`, keyed by `(order_id, line_no)` folded into one column:
+    120 keys. `order_id` links each line to one of 60 orders."""
+    return (
+        {
+            'order_id': {'dtype': 'string', 'stype': 'ID'},
+            'line_no': {'dtype': 'int64', 'stype': 'ID'},
+            FOLDED: {'dtype': 'string', 'nullable': False},
+        },
+        [FOLDED],
+        [[f'o{i // 2}', i % 2, f'so{i // 2}\x1fi{i % 2}'] for i in range(ROWS)],
+    )
+
+
+def sent(**tables: tuple[dict, list[str], list[list]]) -> dict:
+    """A request holding `tables` in its context: each as its schema
+    declares it (each column's dtype and semantic type, and its key) and
+    with its rows."""
+    return {
+        'task': {'entity_table_names': ['members']},
+        'schema': {
+            'instance_table': {
+                'columns': {'instance_id': {'dtype': 'int64', 'stype': 'ID'}},
+                'primary_key': 'instance_id',
+            },
+            'related_tables': {
+                name: {
+                    'columns': declared,
+                    'primary_key': ['instance_id', *key],
+                }
+                for name, (declared, key, _) in tables.items()
+            },
+        },
+        'context': {
+            'instance_table': {'columns': ['instance_id'], 'rows': [[0]]},
+            'related_tables': {
+                name: {'columns': list(declared), 'rows': rows}
+                for name, (declared, _, rows) in tables.items()
+            },
+        },
+    }
+
+
+def explained(payload: dict) -> str:
+    """The message of `OVER` explained over `payload`."""
+    error = RelationalAdapter().explain_error(refusal(OVER), payload)
+    assert isinstance(error, NimRequestError)
+    return error.message
+
+
+def test_a_string_key_over_the_limit_is_named_as_its_table_s_key():
+    """A key of strings over the limit is named as its table's key, with
+    what makes a request hold fewer keys, and not as a column to leave out:
+    a key cannot be left out.
+
+    Assumptions:
+    - `members` is keyed by its 120 emails; its 120 days joined are a
+      timestamp, which the service does not count.
+    """
+    assert explained(sent(members=members())) == (
+        f'{OVER}. In this request, the key of members, email, holds 120 '
+        'distinct values. The request holds more than 100 distinct keys of '
+        'members, and a key cannot be left out: ask for fewer entities per '
+        'call (rows_per_call), fewer context examples (num_context_samples) '
+        'or fewer hops (num_hops).'
+    )
+
+
+def test_a_timestamp_column_is_not_named_however_many_values_it_holds():
+    """A timestamp travels as text, but the request declares it a
+    timestamp, which the service does not count, so it is never named:
+    the refusal is left as the service gave it.
+
+    Assumptions:
+    - `visits` is keyed by a number; its 120 instants are the one column
+      over the limit.
+    """
+    error = refusal(OVER)
+
+    said = RelationalAdapter().explain_error(error, sent(visits=visits()))
+
+    assert said is error
+
+
+def test_a_string_feature_over_the_limit_is_named_with_the_way_to_leave_it_out():
+    """A feature of strings over the limit is named as a feature, with the
+    `exclude_cols_dict` that leaves it out. One under the limit is not.
+
+    Assumptions:
+    - `shops` holds 120 street addresses and two cities; its key is a
+      number.
+    """
+    assert explained(sent(shops=shops())) == (
+        f'{OVER}. In this request, the feature shops.addr holds 120 distinct '
+        'values. Leave it out with materialize(..., '
+        "exclude_cols_dict={'shops': ['addr']}), or replace it with "
+        'something coarser.'
+    )
+
+
+def test_a_key_of_several_columns_is_shown_as_its_columns():
+    """A key of several columns, folded into one column of strings, is
+    named as its columns, never by the folded column's name. The column
+    linking each line to its order is no key or feature, and is not named.
+
+    Assumptions:
+    - `lines` is keyed by `(order_id, line_no)`: 120 keys of 60 orders.
+    """
+    said = explained(sent(lines=lines()))
+
+    assert 'the key of lines, (order_id, line_no), holds 120 distinct' in said
+    assert '__kumo_' not in said and 'lines.order_id' not in said
+    assert 'exclude_cols_dict' not in said
 
 
 # --- an override is held to the limits the query was -----------------------

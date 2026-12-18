@@ -82,37 +82,34 @@ class RelationalAdapter:
     def explain_error(
         self, error: Exception, payload: dict[str, Any]
     ) -> Exception:
-        r"""Name the columns behind a semantic-type refusal.
+        r"""Name the columns behind a semantic-type or cardinality refusal.
 
         ``semantic type 'text' is unsupported`` is true and unactionable:
         ``Schema.from_data`` marks any string column with more than 64 distinct
         values as ``text``, so a real dataset acquires them in bulk and the
         endpoint names none of them. The payload it just refused does.
 
-        The deployments word this two ways and only one of them was matched, so
-        on the one that says ``categorical cardinality 13812 exceeds limit
-        10000`` the hook never ran and the caller got a number and a limit
-        against a graph of twenty-two string columns. Both forms are read now,
-        and the second names the columns by counting the payload rather than by
-        reading a declared type, because a cardinality complaint is about the
-        values.
+        The other wording, ``categorical cardinality 13812 exceeds limit
+        10000``, gives a number and a limit. :class:`_Cardinality` names the
+        keys and features behind it, and what can be done about each.
 
         A different complaint needs a different remedy. Where the columns are
         already categorical, telling their owner to make them categorical
         would be advice that changes nothing.
         """
-        columns, complaint = _columns_the_endpoint_means(error, payload)
+        said = str(error)
+        named = _UNSUPPORTED_STYPE.search(said)
+        if named is None:
+            counted = _TOO_MANY_LABELS.search(said)
+            if counted is None:
+                return error
+            message = _Cardinality(payload, int(counted.group(2))).message(
+                getattr(error, 'message', error)
+            )
+            return error if message is None else _reworded(error, message)
+        columns = _columns_with_stype(payload, named.group(1))
         if not columns:
             return error
-        if complaint == 'cardinality':
-            message = (
-                f'{getattr(error, "message", error)}. In this request that is '
-                f'{", ".join(columns)}. A column with that many distinct '
-                f'values carries no signal the model can use; leave it out '
-                f'with materialize(..., exclude_cols_dict=...), or replace it '
-                f'with something coarser.'
-            )
-            return _reworded(error, message)
         # The payload does not carry the entity table's real name,
         # `instance_table` is what the wire calls it. Thus, an example naming
         # it would render a line the caller cannot run. Prefer a related
@@ -149,20 +146,6 @@ _TOO_MANY_LABELS = re.compile(
 )
 
 
-def _columns_the_endpoint_means(
-    error: Exception, payload: Mapping[str, Any]
-) -> tuple[list[str], str]:
-    r"""The columns a refusal is about, and which complaint it was."""
-    said = str(error)
-    named = _UNSUPPORTED_STYPE.search(said)
-    if named is not None:
-        return _columns_with_stype(payload, named.group(1)), 'stype'
-    counted = _TOO_MANY_LABELS.search(said)
-    if counted is None:
-        return [], ''
-    return _columns_over(payload, int(counted.group(2))), 'cardinality'
-
-
 def _reworded(error: Exception, message: str) -> Exception:
     r"""The same refusal, saying more."""
     if isinstance(error, NimRequestError):
@@ -183,27 +166,6 @@ def _reworded(error: Exception, message: str) -> Exception:
         # serve sessions; losing it turns a clean fallback into a failure.
         rebuilt.status_code = status
     return rebuilt
-
-
-def _columns_over(payload: Mapping[str, Any], limit: int) -> list[str]:
-    r"""Every ``table.column`` holding more distinct values than ``limit``.
-
-    The endpoint reports one number and the limit it broke, which says nothing
-    about where to look. The rows it just refused do.
-
-    Counted from the refused payload by the diagnostic helper below. What the guard counts
-    is not every cell: it is string cells only, across the predict half as well
-    as the context, reduced to the larger of the two. A text cell travels
-    as a list of tokens, which it counts individually. Counting it a second way
-    here would name columns the endpoint was not talking about, a numeric key
-    among them.
-    """
-    return [
-        f'{table}.{column} ({count:,} values)'
-        for table, column, count in _high_cardinality_columns(
-            dict(payload), limit
-        )
-    ]
 
 
 def _columns_with_stype(payload: Mapping[str, Any], stype: str) -> list[str]:
@@ -230,82 +192,235 @@ def _columns_with_stype(payload: Mapping[str, Any], stype: str) -> list[str]:
     return sorted(found)
 
 
-def _payload_tables_with_names(
-    payload: dict[str, Any],
-) -> Iterator[tuple[str, dict[str, Any]]]:
-    r"""Yield ``(table_name, table)`` for every serialized table in a request.
+#: The dtypes a request's schema gives a column of strings. The service
+#: counts the distinct values of these columns alone, each item of a list.
+_STRINGS = frozenset({'string', 'stringlist'})
+#: The prefix of every name this client makes for itself.
+_HIDDEN = '__kumo_'
+#: The prefix of a key of several columns folded into one.
+_FOLDED = '__kumo_key_'
+#: What a request does about a key holding too many values.
+_FEWER_KEYS = (
+    'ask for fewer entities per call (rows_per_call), fewer context '
+    'examples (num_context_samples) or fewer hops (num_hops)'
+)
 
-    Related tables are keyed by the name the caller gave them; the entity rows
-    travel as ``instance_table``, which is resolved back to the entity table so
-    every name reported is one the caller can look up on their graph.
+
+@dataclasses.dataclass(frozen=True)
+class _Crowded:
+    r"""A key or feature of a request holding more distinct strings than
+    the service's limit. Its table and column are as the caller wrote
+    them; a key's column is none where it cannot be shown."""
+
+    table: str
+    column: str | None
+    count: int
+    key: bool
+
+    def said(self) -> str:
+        r"""The column and its count, as a sentence names them."""
+        if not self.key:
+            return (
+                f'the feature {self.table}.{self.column} holds '
+                f'{self.count:,} distinct values'
+            )
+        shown = f', {self.column},' if self.column else ''
+        return (
+            f'the key of {self.table}{shown} holds {self.count:,} distinct '
+            'values'
+        )
+
+
+class _Cardinality:
+    r"""The keys and features of a refused request that hold more distinct
+    strings than the service's limit, and what to do about each.
+
+    The service counts the distinct values of each column of strings, an
+    item of a list each. A timestamp travels as text but is no column of
+    strings, so it is not counted, and neither is a number. Only a table's
+    key and its features are named. A key cannot be left out of a request;
+    a feature can.
     """
-    task = payload.get('task')
-    entity_names = (
-        task.get('entity_table_names') if isinstance(task, dict) else None
-    )
-    instance_name = (
-        entity_names[0]
-        if isinstance(entity_names, list) and entity_names
-        else 'instance_table'
-    )
-    for section_name in ('context', 'predict'):
-        section = payload.get(section_name)
-        if not isinstance(section, dict):
-            continue
-        instance = section.get('instance_table')
-        if isinstance(instance, dict):
-            yield str(instance_name), instance
+
+    def __init__(self, payload: Mapping[str, Any], limit: int) -> None:
+        self._payload = payload
+        self._limit = limit
+
+    def message(self, service: object) -> str | None:
+        r"""``service``'s sentence, then the columns over the limit and the
+        remedy for each kind; none where no key or feature is over it."""
+        crowded = self.crowded()
+        if not crowded:
+            return None
+        said = str(service)
+        sentences = [
+            said + ('' if said.endswith('.') else '.'),
+            f'In this request, {_listed([c.said() for c in crowded])}.',
+        ]
+        keys = sorted({c.table for c in crowded if c.key})
+        if keys:
+            sentences.append(
+                f'The request holds more than {self._limit:,} distinct keys '
+                f'of {_listed(keys)}, and a key cannot be left out: '
+                f'{_FEWER_KEYS}.'
+            )
+        features: dict[str, list[str]] = {}
+        for column in crowded:
+            if not column.key and column.column is not None:
+                features.setdefault(column.table, []).append(column.column)
+        if features:
+            them = 'it' if sum(map(len, features.values())) == 1 else 'them'
+            sentences.append(
+                f'Leave {them} out with materialize(..., '
+                f'exclude_cols_dict={features!r}), or replace {them} with '
+                'something coarser.'
+            )
+        return ' '.join(sentences)
+
+    def crowded(self) -> list[_Crowded]:
+        r"""Each key or feature holding more distinct strings than the limit,
+        most first. A table sent in both halves counts in the half where it
+        holds more."""
+        declared = self._declared()
+        counts: dict[tuple[str, str], int] = {}
+        for half in ('context', 'predict'):
+            for wire, table in self._sent(half):
+                if wire not in declared:
+                    continue
+                columns, rows = table.get('columns'), table.get('rows')
+                if not isinstance(columns, list) or not isinstance(rows, list):
+                    continue
+                for at, column in enumerate(columns):
+                    if column not in declared[wire][1]:
+                        continue
+                    distinct: set[str] = set()
+                    for row in rows:
+                        if isinstance(row, list) and at < len(row):
+                            distinct.update(_strings(row[at]))
+                    if len(distinct) > self._limit:
+                        held = counts.get((wire, column), 0)
+                        counts[(wire, column)] = max(held, len(distinct))
+        found = []
+        for (wire, column), count in counts.items():
+            table, kinds = declared[wire]
+            shown = _shown(column)
+            if shown is None and not kinds[column]:
+                continue
+            found.append(_Crowded(table, shown, count, kinds[column]))
+        return sorted(found, key=lambda c: c.count, reverse=True)
+
+    def _declared(self) -> dict[str, tuple[str, dict[str, bool]]]:
+        r"""Each table the request's schema declares, by its name on the
+        wire: its name as the caller knows it, and its columns of strings
+        that are its key or a feature, each as whether it is the key. The
+        examples' table is named as the entity table, its label left out."""
+        schema = self._payload.get('schema')
+        if not isinstance(schema, Mapping):
+            return {}
+        tables: dict[str, Any] = {
+            'instance_table': schema.get('instance_table')
+        }
+        related = schema.get('related_tables')
+        if isinstance(related, Mapping):
+            tables.update(related)
+        task = self._payload.get('task')
+        task = task if isinstance(task, Mapping) else {}
+        entity = task.get('entity_table_names')
+        target = task.get('target')
+        label = (
+            target.get('column_name') if isinstance(target, Mapping) else None
+        )
+        declared = {}
+        for wire, spec in tables.items():
+            if wire == 'instance_table':
+                name = (
+                    str(entity[0])
+                    if isinstance(entity, list) and entity
+                    else None
+                )
+            else:
+                name = _shown(wire)
+            if name is None or not isinstance(spec, Mapping):
+                continue
+            key = spec.get('primary_key')
+            keys = {key} if isinstance(key, str) else set(key or ())
+            kinds = {}
+            for column, facts in (spec.get('columns') or {}).items():
+                if not isinstance(facts, Mapping):
+                    continue
+                if (
+                    facts.get('dtype') not in _STRINGS
+                    or column == 'instance_id'
+                ):
+                    continue
+                if column in keys:
+                    kinds[column] = True
+                elif facts.get('stype') not in (
+                    None,
+                    'ID',
+                    'timestamp',
+                ) and not (wire == 'instance_table' and column == label):
+                    kinds[column] = False
+            declared[wire] = (name, kinds)
+        return declared
+
+    def _sent(self, half: str) -> Iterator[tuple[str, Mapping[str, Any]]]:
+        r"""Each table of the request's ``half``, by its name on the wire."""
+        section = self._payload.get(half)
+        if not isinstance(section, Mapping):
+            return
+        tables: dict[str, Any] = {
+            'instance_table': section.get('instance_table')
+        }
         related = section.get('related_tables')
-        if isinstance(related, dict):
-            for table_name, table in related.items():
-                if isinstance(table, dict):
-                    yield table_name, table
+        if isinstance(related, Mapping):
+            tables.update(related)
+        for wire, table in tables.items():
+            if isinstance(table, Mapping):
+                yield wire, table
 
 
-def _string_values(cell: Any) -> tuple[str, ...]:
-    r"""The string values a serialized cell contributes to a column's
-    cardinality.
+def _shown(name: str) -> str | None:
+    r"""``name`` as the caller wrote it: a key of several columns folded
+    into one as ``(a, b)``, a key folded alone as its column. None for any
+    other name this client makes, which a message never shows."""
+    if name.startswith(_FOLDED):
+        parts = []
+        for part in name[len(_FOLDED) :].split('_'):
+            text = _unhexed(part)
+            if text is None:
+                return None
+            parts.append(text)
+        return parts[0] if len(parts) == 1 else f'({", ".join(parts)})'
+    if name.startswith((_HIDDEN, '\x1f')):
+        return None
+    return name
 
-    A text or multicategorical cell travels as a list of tokens rather than a
-    bare string, and the NIM counts those tokens too, so both shapes have to be
-    unwrapped to arrive at the count it reports.
-    """
+
+def _unhexed(part: str) -> str | None:
+    r"""The text whose UTF-8 ``part`` writes in hexadecimal, two digits a
+    byte; none for any other."""
+    if not part or len(part) % 2:
+        return None
+    try:
+        return bytes.fromhex(part).decode('utf-8')
+    except ValueError:
+        return None
+
+
+def _listed(items: list[str]) -> str:
+    r"""``items`` as a sentence lists them: ``a``, ``a and b``, ``a, b and
+    c``."""
+    if len(items) < 2:
+        return ''.join(items)
+    return f'{", ".join(items[:-1])} and {items[-1]}'
+
+
+def _strings(cell: Any) -> tuple[str, ...]:
+    r"""The strings a cell adds to its column's count: the cell, or each
+    string of a list (a text or multicategorical cell)."""
     if isinstance(cell, str):
         return (cell,)
     if isinstance(cell, (list, tuple)):
         return tuple(value for value in cell if isinstance(value, str))
     return ()
-
-
-def _high_cardinality_columns(
-    payload: dict[str, Any],
-    limit: int,
-) -> list[tuple[str, str, int]]:
-    r"""Return ``(table, column, cardinality)`` for string columns holding more
-    than ``limit`` distinct values, most offending first.
-
-    Mirrors the NIM's own cardinality guard, which counts string cells only, so
-    a rejection the server reports as a bare number can be traced back to the
-    columns that caused it. The same table appears in both the context and the
-    predict section, so counts are reduced to the larger of the two.
-    """
-    counts: dict[tuple[str, str], int] = {}
-    for table_name, table in _payload_tables_with_names(payload):
-        columns = table.get('columns')
-        rows = table.get('rows')
-        if not isinstance(columns, list) or not isinstance(rows, list):
-            continue
-        for index, column in enumerate(columns):
-            distinct: set[str] = set()
-            for row in rows:
-                if not isinstance(row, list) or index >= len(row):
-                    continue
-                distinct.update(_string_values(row[index]))
-            if len(distinct) > limit:
-                key = (table_name, str(column))
-                counts[key] = max(counts.get(key, 0), len(distinct))
-    return sorted(
-        ((table, column, count) for (table, column), count in counts.items()),
-        key=lambda entry: entry[2],
-        reverse=True,
-    )
