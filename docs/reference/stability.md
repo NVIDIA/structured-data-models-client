@@ -64,7 +64,8 @@ A refusal can also say why, in one word, on `StructuredDataError.reason`
 | `unsupported_theme` | the query is well formed, and the model does not serve that part of it |
 
 Any other error has no reason: `None` in Python, empty in Java. `reason` is
-not `details['reason']`, which some refusals carry for another purpose.
+not `details['reason']`, which some refusals carry for another purpose. The
+refusals of `PredictiveQuery.labels()` carry it as well.
 
 ## Java and the shared Rust implementation
 

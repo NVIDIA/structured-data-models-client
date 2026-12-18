@@ -55,7 +55,9 @@ edited schema. Retrieve its setting with `Column.timestampFormat()`.
 dates. The first says when a row is known. Each later one is blank on a row
 while it is after the example's anchor. A window over such a table names the
 date it counts by with `ON`, as in `COUNT(Sales.*, 0, 30, days ON
-Sales.ShipDate)`.
+Sales.ShipDate)`. In Java, use `FromSourceOptions.builder().timeColumns("Sales",
+"OrderDate", "ShipDate")` or `schema.withTimeColumns("Sales", "OrderDate",
+"ShipDate")`.
 
 A table with no date of its own can count by a date of a linked table. The
 window names that date with `ON`, and can carry the path to it:
@@ -67,8 +69,8 @@ the rules for `ON`.
 
 Every parent key on the way must be unique in the current source data,
 including when `check_keys=False` was used at schema creation. Repeated
-parent keys are refused with the parent key named; no parent row is chosen
-by ordering or by the earliest date.
+parent keys are refused with the written path and the parent key named; no
+parent row is chosen by ordering or by the earliest date.
 
 Missing links, unmatched keys and missing parent dates leave a row without a
 time, and the run leaves it out. `TIME_VALUES_UNREAD` reports the affected
@@ -90,7 +92,12 @@ the row has no date.
 
 The engine holds dates from the years 1677 to 2262. A row dated outside them
 is left out of the run, which goes on, and `TIME_VALUES_UNREAD` says how many
-rows of which table were left out.
+rows of which table were left out. This holds for the entity's own table too.
+An entity asked for in `indices` whose own date is out of range is refused:
+its row "had no usable time". A table left with no usable date at all is
+refused as `Found no valid rows in table 'Sales'`, with a count of the rows
+that had no usable time. On a database, the entity's own table left so is
+refused as holding no row to sample.
 
 ## Complete historical examples
 

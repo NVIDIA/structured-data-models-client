@@ -2,6 +2,7 @@
 
 Where several routes can be followed, a query now writes its path; `via` and the choice by rows reached are removed (`path-choice.md`).
 Two links between the same two tables are refused without a path, and the message lists one for each link.
+After `FOR EACH` a link, a condition on another column of the link's table is refused, as for a table of values; it has no member filter.
 Where this page says otherwise, those hold.
 
 Status: approved; implemented.

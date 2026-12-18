@@ -46,6 +46,18 @@ A ranking keeps only the count, because an order over some of its candidates is 
 Each forecast step or ranking candidate must fit in one call. With a PQL entity list such as `FOR users.user_id IN (1, 2)`, only rows retained from `indices` by that list count toward `rows_per_call`. Each retained occurrence counts, including repeated IDs.
 A ranking accepts supplied candidates from a foreign key, an event channel or a related product category reached through the dated events; the window then names the events' date with `ON`.
 
+## Groups across tables
+
+A group across tables, such as `FOR EACH (customers.gender, promotions.promotion_id)`, is built in memory on every source.
+The client reads one row for each summed row and each group it reaches, so memory grows with the summed rows and the groups each one reaches.
+A forecast, and `ASSUMING`, with a group across tables are accepted but not tested.
+
+## A time in a key on SQLite
+
+SQLite stores a timestamp as text.
+A primary key of several columns with a timestamp part takes that stored text as the part's ID there, so a prediction comes back under the text, such as `('S1', '2024-01-09 00:00:00')`.
+Other sources give the part as a timestamp.
+
 ## Aggregation windows open after the anchor and close on their last day
 
 A window written `0, 30, days` covers `(anchor, anchor + 30 days]`. A row at

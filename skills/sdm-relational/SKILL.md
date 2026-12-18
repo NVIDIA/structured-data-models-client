@@ -369,9 +369,9 @@ change. Where one of four reasons fits, `error.reason` says which:
 | more entities than one call scores, on a ranking or a forecast | each candidate or step is already a call, and batching one would send that many times as many; ask about fewer at a time |
 | an output this question cannot give | `rankings` on a regression, `explanation` on a client-assembled ranking |
 | `422 UNSUPPORTED_OUTPUT` | the client sent an output the deployment does not serve, such as `explanation` |
-| an aggregation the model does not answer | `SUM` or `AVG` of a category, `MIN` or `MAX` of a text category, an ID held as text or a boolean, or `FIRST` or `LAST` of free text or a time |
+| an aggregation the model does not answer | `SUM` or `AVG` of a category or of an ID (a number that is one part of a key of several columns, and no foreign key of its own, is summed), `MIN` or `MAX` of a text category, an ID held as text or a boolean, or `FIRST` or `LAST` of free text or a time |
 | a column or an aggregation that several routes reach | no path is written; write one of the paths the refusal lists, such as `orders.item -> items.item -> items.kind` |
 | a window over a table of several dates, or of none | no `ON` names the date it counts by; the refusal says so, and lists the dates where there are several |
-| a prediction for each value of a column that cannot be one | the column is numerical or declared unique, the target is not an aggregation, a value in `indices` is in no row, or the groups pass `max_groups` |
+| a prediction for each value of a column that cannot be one | the column is numerical or declared unique, the target is not an aggregation, `WHERE` tests another column of the value's table, a value or combination in `indices` is in no row, or the groups pass `max_groups` |
 | a value repeated in a unique column | a relationship points at that column, and the value names more than one row |
 | a link prediction with no candidates | no released model serves `temporal_link_prediction`, so `materialize()` refuses it before reading anything; rank with `RANK TOP k` and `candidates=` |

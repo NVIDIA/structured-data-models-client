@@ -179,6 +179,7 @@ Tabular entries contain `instance`, with `columns` and `gradients[output][column
 Relational entries contain `related`, mapping table names to `rows`, `columns` and `gradients[output][row][column]`.
 Related rows contain the values sent to the model; meaningful source keys appear in `keys`, while generated transport keys stay hidden.
 The entity's own table is included; the synthetic question row is not.
+For a prediction per group, the entity's own row is the group's row, which carries each grouping value in a column `__kumo_group_<column>`.
 Context examples receive no gradients.
 A sampled row reached through multiple paths has one gradient per output/column, not one per path.
 

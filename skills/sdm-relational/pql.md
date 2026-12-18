@@ -282,7 +282,9 @@ crosses a link, end to end, or moves to another column of the same table.
 routes. The query is then refused, and the refusal lists one path for each, to
 write in place of the column. An aggregation writes its path from the column
 that links to the entity, as `COUNT(orders.user_id -> orders.*, 0, 30, days)`;
-routes are searched within six links.
+routes are searched within six links. A route that leaves the entity's own row
+by a link up, as cards and transactions that each name a customer meet at the
+customer, cannot be written, and is refused.
 
 A column of a table the entity's row reaches down a link holds many values for
 one entity, and is refused as the target:
@@ -349,15 +351,29 @@ it.
 - A value in `indices` that no row holds is refused. Rows with no value belong to no group.
 - The column is read as it is now, and a warning says so.
 
-`WHERE` does two things here. A condition on the value chooses the values the
-model learns from, as the entity filter does for a key. A condition on another
-column of the value's table chooses the rows that count toward each value:
-`FOR EACH orders.channel WHERE orders.price > 60` counts only the orders above
-60.
+`WHERE` here takes conditions on the value: it chooses the values the model
+learns from, as the entity filter does for a key. A condition on another column
+of the value's table, such as `FOR EACH orders.channel WHERE orders.price > 60`,
+is refused, since many orders hold each channel. The refusal offers two
+rewrites, and they ask different things:
+
+- `WHERE COUNT(orders.* WHERE orders.price > 60, -INF, 0) > 0` chooses which channels the model learns from: those with an order above 60 by the example's date. Each label still sums every order of the channel.
+- `SUM(orders.price WHERE orders.price > 60, 0, 30, days)` changes what is summed: only the orders above 60, for every channel.
 
 The client states the groups and the model calls before anything is sent, as
 the warning `GROUP_CALLS`. Above 10,000 groups the request is refused before
 any model call; `materialize(..., max_groups=20_000)` raises the limit.
+
+A group can be several columns of one table, `FOR EACH orders.(channel,
+item)`, or columns of several tables, `FOR EACH (users.segment, items.kind)`.
+Name each group as a tuple of its values in the order the query writes them,
+`indices=[('a', 'b')]`, and the results come back under the same tuples. A
+row missing a part is in no group, and a combination that no row reaches is
+refused. Across tables, each part is reached from the summed table, here
+`orders`, by its links; where several routes reach a part's table, write its
+path, the parts then separated by commas with no parentheses. An order counts
+once in each group it reaches. A date or timestamp column can be a group, or a
+part of one; a date's group is its midnight timestamp.
 
 ## Filtering what is counted
 

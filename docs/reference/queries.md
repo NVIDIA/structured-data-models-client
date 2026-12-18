@@ -101,6 +101,7 @@ Two links between the same two tables are two routes as well.
 If each sale named a buyer and a seller, a count of a customer's sales would write `Sales.BuyerKey -> Sales.*` or `Sales.SellerKey -> Sales.*`.
 
 An aggregation's path starts at the column that links to the entity.
+So a route that leaves the entity's own row by a link up cannot be written: with cards and transactions that each name a customer, a sum of transactions for each card is refused.
 This totals each region's sales through its stores:
 
 ```text
@@ -139,6 +140,8 @@ This counts each customer's sales shipped in the next 30 days.
 A later date is blank on a row while it is after the example's anchor, so the model never sees a ship date before it happens.
 Every window over a table of several dates names one.
 Without `ON` the query is refused, and the message lists the dates.
+`schema['Sales'].later_time_columns` lists the dates after the first.
+In Java, declare them with `FromSourceOptions.builder().timeColumns("Sales", "SaleDate", "ShipDate")` or `schema.withTimeColumns("Sales", "SaleDate", "ShipDate")`, and read them back with `Table.laterTimeColumns()`.
 
 A table with no date of its own counts by a date of a table it links to, or of a table on the route.
 `ON` names that date, and can carry the path to it, as a column can.
@@ -204,16 +207,80 @@ Each value stands for the rows that hold it, and the window counts those rows.
 - Rows with no value belong to no group, and a warning counts them.
 - The column is read as it is now, so a row whose value changed counts toward its new value at every past date. A warning says so.
 
-`WHERE` after `FOR EACH` does two things here.
-A condition on the value chooses the values the model learns from, as an entity filter does for a key.
-A condition on another column of the value's table chooses the rows that count toward each value:
-`FOR EACH Sales.Channel WHERE Sales.Amount > 12` counts only the sales above 12 in each channel.
+`WHERE` after `FOR EACH` takes conditions on the value itself.
+`FOR EACH Sales.Channel WHERE Sales.Channel != 'app'` chooses the channels the model learns from, as an entity filter does for a key.
+
+A condition on another column of the value's table is refused, because many rows hold each value.
+`FOR EACH Sales.Channel WHERE Sales.Amount > 12` is refused with:
+
+```text
+The entity filter condition 'Sales.Amount > 12' references event column 'Sales.Amount' directly. Table 'Sales' can contain multiple rows for each 'values of Sales.Channel', so there is no single value to compare for each entity. Move this condition inside an aggregation. To select entities that have matching events, use 'COUNT(Sales.* WHERE Sales.Amount > 12, -INF, 0) > 0'.
+```
+
+The two ways to write it ask different questions:
+
+- `FOR EACH Sales.Channel WHERE COUNT(Sales.* WHERE Sales.Amount > 12, -INF, 0) > 0` chooses which channels the model learns from: those with a sale above 12 by the example's date. Each label still sums all of a channel's sales.
+- `PREDICT SUM(Sales.Amount WHERE Sales.Amount > 12, 0, 30, days) FOR EACH Sales.Channel` changes what is summed: only the sales above 12, for every channel.
 
 Before anything is sent, the client states how many groups the request predicts for and in how many model calls, as the warning `GROUP_CALLS`.
 A request predicts for at most 10,000 groups, and is refused above that before any model call.
 `materialize(..., max_groups=20_000)` raises the limit; in Java, `MaterializeOptions.builder().maxGroups(20_000)`.
 
-## MIN and MAX
+The model reads each group's values as features.
+The group's row carries each grouping value, of its column's own type, in a column named `__kumo_group_<column>`, and per-row explanations show it under that name.
+
+### A date as the group
+
+A date or timestamp column can be the group, on every source.
+A date's group is its midnight timestamp, as in `indices=[pd.Timestamp('2023-01-01')]`.
+
+### Several columns of one table
+
+`FOR EACH Customers.(Segment, RegionKey)` predicts once per combination of a segment and a region that some customer holds:
+
+```python
+request = PredictiveQuery(
+    'PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Customers.(Segment, RegionKey)', schema
+).materialize(indices=[('a', 1), ('b', 2)])
+```
+
+Name each combination as a tuple, its values in the order the query writes the columns; in Java, as an ordered list.
+Results come back under the same tuples.
+A row missing a part is in no group.
+A combination that no row holds is refused, though each of its values is held.
+A part may be a date or a timestamp.
+
+### Groups across tables
+
+The parts of a group can come from several tables.
+Each part is a column reached from the summed table by its links.
+This sums sales for each pair of a customer segment and a store's region:
+
+```python
+request = PredictiveQuery(
+    'PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH '
+    'Sales.CustomerKey -> Customers.CustomerKey -> Customers.Segment, '
+    'Sales.StoreKey -> Stores.StoreKey -> Stores.RegionKey',
+    schema,
+).materialize(indices=[('a', 1), ('b', 2)])
+```
+
+Each part's path starts at the summed table, and the parts are separated by commas.
+Where one route reaches each part's table, the short spelling in parentheses is enough.
+In a shop where each sale names one customer and one promotion, that is `FOR EACH (Customers.Gender, Promotions.PromotionKey)`.
+In this shop, sales reach customers through their customer and through their store's region, so `FOR EACH (Customers.Segment, Stores.RegionKey)` is refused, and the message lists the paths to write.
+
+- Each combination that at least one sale reaches is a group, and its ID is a tuple in the order the query writes the parts.
+- A sale counts once in each group it reaches.
+- A sale with no value on a part's path is in no group, and the run reports it as `UNLINKED_ROWS`.
+- A group is a past example only from its first sale on.
+- The entity filter can test a part, as in `WHERE Customers.Segment = 'a'`, or count the group's own sales.
+- The model is shown two hops more for such a group: from the group to its sales.
+
+The parts follow the rules of one column: an ID, a category or a timestamp, and no column declared unique on the summed table.
+[Limits](limits.md#groups-across-tables) says what this costs and what is not tested.
+
+## MIN, MAX and the sum of a key
 
 `MIN` and `MAX` take a number, so `MAX(Sales.Amount, 0, 30, days)` is a regression.
 A category or an ID held as numbers counts as a number.
@@ -224,6 +291,10 @@ Compared with a date, that `MIN` or `MAX` is a yes-or-no question:
 ```text
 PREDICT MAX(Sales.SaleDate, 0, 30, days) > 2024-03-15 FOR EACH Customers.CustomerKey
 ```
+
+`SUM` and `AVG` refuse an ID column, keys and foreign keys included.
+A number that is one part of a key of several columns is summed, though it is an ID, unless it is also a foreign key of one column.
+A key part held as text is refused.
 
 ## An aggregation inside another's filter
 

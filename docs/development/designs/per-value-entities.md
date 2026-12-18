@@ -1,7 +1,9 @@
 # Per-value entities
 
-Since then: the value table holds the value alone, with no count column and no time column, and a value is an example at an anchor only where one of its member rows exists by then.
+Since then: the value table holds the value as its key and once more as a feature of the column's own type (`__kumo_group_<column>`), with no count column and no time column, and a value is an example at an anchor only where one of its member rows exists by then.
 The column's semantic type must be ID, categorical or timestamp, and the target an aggregation; a column declared unique is refused.
+The member part of `WHERE` is gone: a condition on another column of `T` is refused, and the refusal suggests a count in the entity filter or a filter inside the aggregation.
+A group can be several columns of one table (`FOR EACH T.(a, b)`) or columns of several tables reached from the summed table (`FOR EACH (customers.gender, promotions.promotion_id)`), each identified by a tuple.
 Issue 5 is gone: a link points only at a primary key or a column declared unique.
 A request predicts for at most `max_groups` values, 10,000 by default, and states its groups and model calls first (`GROUP_CALLS`).
 Where this page says otherwise, those hold.

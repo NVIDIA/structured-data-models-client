@@ -141,6 +141,8 @@ Leave `tables` out to take every table the source holds.
 Each is described from the catalog, which on a warehouse costs seconds per table, so on a large schema name the ones you need.
 Each key is then checked against every row, in one statement that scans each table once, because Databricks and Snowflake do not enforce a declared key.
 A key that repeats a value in more than 1% of rows is refused, as `Schema.from_data` refuses one; `check_keys=False` skips the scan and the check.
+Below that, the schema warns (`KEY_REPEATS`), and each run keeps the first row the source returns for a repeated key, for the whole run.
+The run reports the rows it left out, and a prediction for such a key answers from the kept row.
 
 A link points at a table's primary key, or at a column declared unique.
 When sales name products by a code rather than by the key, declare the code
