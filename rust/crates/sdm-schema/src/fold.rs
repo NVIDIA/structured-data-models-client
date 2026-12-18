@@ -371,6 +371,13 @@ pub fn operational(description: &SourceDescription) -> Folded {
     }
     for table in &mut out.tables {
         if table.primary_key.len() > 1 || alone(&table.name, &table.primary_key) {
+            // Each part keeps the meaning the schema shows: a run that marks
+            // the keys again must not give back what it meant before.
+            for column in &mut table.columns {
+                if table.primary_key.contains(&column.name) {
+                    column.stype_before_key = None;
+                }
+            }
             table.primary_key = vec![names::folded_key(&table.primary_key)];
         }
     }
