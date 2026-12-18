@@ -11,8 +11,10 @@
 //! builds its rows once ([`build`]): one row per distinct non-null value
 //! the linked columns hold, grouped by the row format's order of the
 //! values as SQL compares them (`-0.0` and `0.0` one value, every NaN one),
-//! text by its bytes. A row holds the value alone: the engine adds no
-//! column of its own. The member filter nulls the column of each member
+//! text by its bytes. A row holds the value alone; the request sends it
+//! twice, as the key, which the model reads as an identifier, and as a
+//! feature of the grouping column's own semantic type
+//! ([`Values::attributed`]). The member filter nulls the column of each member
 //! row it does not hold for, so the graph, the table and the labels see the
 //! same members.
 //!
@@ -662,6 +664,51 @@ impl Values {
     /// The entity's table of values `entity` names, if it is one.
     pub(super) fn of(&self, entity: &str) -> Option<&Built> {
         self.built.iter().find(|b| b.table.name == entity)
+    }
+
+    /// Each walked table of values with its grouping column's values once
+    /// more, as a feature of that column's semantic type
+    /// ([`names::group_attribute`]): its key holds the same values, which
+    /// the model reads as an identifier only.
+    pub(super) fn attributed(
+        &self,
+        graph: &Graph,
+        tables: &mut [sdm_request::payload::SampledTable],
+    ) -> Result<(), CoreError> {
+        for sampled in tables {
+            let Some(built) = self.of(&sampled.name) else {
+                continue;
+            };
+            let key = sampled
+                .columns
+                .iter()
+                .find_map(|(name, column)| match column {
+                    sdm_request::payload::SampledColumn::Arrow(array)
+                        if *name == built.table.key =>
+                    {
+                        Some(Arc::clone(array))
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| internal("a table of values was sent without its key"))?;
+            let grouping = built
+                .table
+                .columns
+                .last()
+                .ok_or_else(|| internal("a table of values links no column"))?;
+            let stype = graph
+                .table(&grouping.table)
+                .and_then(|t| t.column(&grouping.column))
+                .ok_or_else(|| internal("a table of values' column is not the graph's"))?
+                .stype;
+            let name = names::group_attribute(&grouping.column);
+            sampled.columns.push((
+                name.clone(),
+                sdm_request::payload::SampledColumn::Arrow(key),
+            ));
+            sampled.stypes.push((name, stype));
+        }
+        Ok(())
     }
 }
 

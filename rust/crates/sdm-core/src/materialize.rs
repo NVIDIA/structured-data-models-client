@@ -6217,6 +6217,9 @@ pub(crate) async fn one(
         if !composite_parts.is_empty() {
             composite::wire_parts(&mut walked.tables, &folds)?;
         }
+        if let Some(values) = &values {
+            values.attributed(&graph, &mut walked.tables)?;
+        }
         keep_stored_times(&mut memo, &read_times);
         sent.extend(walked.tables.iter().map(|t| t.name.clone()));
         // The lagged columns of this call's examples: the narrowed

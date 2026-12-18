@@ -877,7 +877,8 @@ impl Walk<'_> {
                 frame = first_of_each_key(frame, table, key)?;
             }
             // A table of a column's values is sent with its key, the value,
-            // as the entity's is: the value is all it holds.
+            // as the entity's is: the value is all it holds (the request adds
+            // it once more as a feature, `values::Values::attributed`).
             let entity = table.name == self.entity.name
                 || self.link_entity == Some(table.name.as_str())
                 || self.values.contains(&table.name);

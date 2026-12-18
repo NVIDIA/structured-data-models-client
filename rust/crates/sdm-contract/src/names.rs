@@ -194,6 +194,9 @@ const ENTITY_REFERENCE: &str = "__kumo_entity_ref";
 /// The prefix of the copy of a table's key a request writes where that key
 /// is also the table's link to another (a one-to-one extension table).
 const LINK_COPY: &str = "__kumo_link_";
+/// The prefix of the column a request writes on a table of values holding
+/// a grouping column's values as a feature ([`group_attribute`]).
+const GROUP_ATTRIBUTE: &str = "__kumo_group_";
 /// The names the wire gives its own columns, which a column of the data
 /// may not take (the client's `_RESERVED`).
 pub const WIRE_RESERVED: [&str; 2] = [INSTANCE_ID, ANCHOR_TIME];
@@ -213,6 +216,13 @@ pub fn is_entity_reference(name: &str) -> bool {
 /// its table's link to another.
 pub fn link_copy(column: &str) -> String {
     format!("{LINK_COPY}{column}")
+}
+
+/// The column a request writes on a table of values for its grouping
+/// column `column`: the same values as the table's key, which is sent as an
+/// identifier only, as a feature of the column's own semantic type.
+pub fn group_attribute(column: &str) -> String {
+    format!("{GROUP_ATTRIBUTE}{column}")
 }
 
 // --- Read: the provider protocol -------------------------------------------

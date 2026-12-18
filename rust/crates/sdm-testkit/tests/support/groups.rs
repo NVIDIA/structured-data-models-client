@@ -1,0 +1,368 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+// All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+// A shop asked for each value of one of its columns: customers, each of a
+// city, a cohort and a join date, and their transactions. Asked on frames
+// and on sources, and read back from the request each sends.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use arrow_array::{
+    ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, TimestampNanosecondArray,
+};
+use arrow_schema::{DataType, Field, Schema, TimeUnit};
+use sdm_testkit::case::{self, Case};
+use sdm_testkit::{bases, host, layer};
+use serde_json::{Value, json};
+
+#[path = "context_examples.rs"]
+mod context_examples;
+
+#[path = "frame_graph.rs"]
+pub mod frames;
+use frames::Frames;
+
+pub fn repository() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..")
+}
+
+/// The prediction's anchor, 2024-03-01, in nanoseconds.
+pub const ANCHOR_NS: i64 = 1_709_251_200_000_000_000;
+pub const DAY_NS: i64 = 86_400_000_000_000;
+
+/// Customers, as `(cid, city, day joined, cohort)`, days counted from the
+/// anchor, the cohort a midnight: Lyon's one customer joins 45 days before the
+/// anchor, between two context anchors; Paris's customer 5 joins 10 days
+/// before it, after every context anchor.
+pub const CUSTOMERS: [(i64, &str, i64, &str); 5] = [
+    (1, "Paris", -200, "2023-08-01"),
+    (2, "Paris", -200, "2023-08-01"),
+    (3, "Lyon", -45, "2024-01-01"),
+    (4, "Nice", -200, "2023-08-01"),
+    (5, "Paris", -10, "2024-02-01"),
+];
+
+/// Each cohort of [`CUSTOMERS`] in nanoseconds since 1970-01-01.
+fn cohort_ns(cohort: &str) -> i64 {
+    let days = match cohort {
+        "2023-08-01" => 19_570,
+        "2024-01-01" => 19_723,
+        "2024-02-01" => 19_754,
+        other => panic!("no cohort {other}"),
+    };
+    days * DAY_NS
+}
+
+/// Transactions, as `(tid, cid, amount, day)`, none on a window's edge:
+/// the earliest, 100 days before the anchor, puts the context anchors 30,
+/// 60 and 90 days before it.
+pub const TRANSACTIONS: [(i64, i64, f64, i64); 9] = [
+    (1, 1, 1.0, -100),
+    (2, 2, 2.0, -80),
+    (3, 1, 4.0, -70),
+    (4, 3, 8.0, -40),
+    (5, 2, 16.0, -20),
+    (6, 3, 32.0, -15),
+    (7, 5, 64.0, -5),
+    (8, 1, 128.0, 10),
+    (9, 4, 256.0, -95),
+];
+
+/// A query asked for one entity: its text, and the entity as a frame's
+/// index column and as a case's index.
+pub struct Asked {
+    pub query: &'static str,
+    column: &'static str,
+    frame_index: ArrayRef,
+    case_index: Value,
+}
+
+impl Asked {
+    /// Each city's customers' spending in the 30 days after an anchor,
+    /// asked for Paris.
+    pub fn cities() -> Asked {
+        Asked {
+            query: "PREDICT SUM(transactions.amount, 0, 30, days) FOR EACH customers.city",
+            column: "city",
+            frame_index: Arc::new(StringArray::from(vec!["Paris"])),
+            case_index: json!({"t": "utf8", "v": "Paris"}),
+        }
+    }
+
+    /// Each customer's spending as its transactions name it, asked for
+    /// customer 1: the transactions' link to their customer, an ID, is the
+    /// grouping column.
+    pub fn transaction_customers() -> Asked {
+        Asked {
+            query: "PREDICT SUM(transactions.amount, 0, 30, days) FOR EACH transactions.cid",
+            column: "cid",
+            frame_index: Arc::new(Int64Array::from(vec![1])),
+            case_index: json!({"t": "i64", "v": "1"}),
+        }
+    }
+
+    /// Each cohort's customers' spending, asked for 2023-08-01.
+    pub fn cohorts() -> Asked {
+        Asked {
+            query: "PREDICT SUM(transactions.amount, 0, 30, days) FOR EACH customers.cohort",
+            column: "cohort",
+            frame_index: Arc::new(TimestampNanosecondArray::from(vec![cohort_ns(
+                "2023-08-01",
+            )])),
+            case_index: json!({"t": "ts", "v": cohort_ns("2023-08-01").to_string(),
+                "unit": "ns", "zone": null}),
+        }
+    }
+
+    /// `base.binary`, its tables replaced by [`CUSTOMERS`] and
+    /// [`TRANSACTIONS`], customers dated by `joined` where `dated`, asked
+    /// this query.
+    pub fn case(&self, dated: bool) -> Case {
+        let path = repository().join("contract/cases/s1/base.binary.json");
+        let mut given = case::load(&[path]).unwrap().remove(0).case;
+        let day = |at: i64| format!("TIMESTAMP '2024-03-01' + INTERVAL ({at}) DAY");
+        let customers: Vec<String> = CUSTOMERS
+            .iter()
+            .map(|(cid, city, joined, cohort)| {
+                format!("({cid}, '{city}', {}, TIMESTAMP '{cohort}')", day(*joined))
+            })
+            .collect();
+        let transactions: Vec<String> = TRANSACTIONS
+            .iter()
+            .map(|(tid, cid, amount, at)| format!("({tid}, {cid}, {amount:?}, {})", day(*at)))
+            .collect();
+        given.input.setup = Some(vec![
+            "DROP TABLE orders".into(),
+            "DROP TABLE users".into(),
+            "CREATE TABLE customers (cid BIGINT, city VARCHAR, joined TIMESTAMP, cohort TIMESTAMP)"
+                .into(),
+            format!("INSERT INTO customers VALUES {}", customers.join(", ")),
+            "CREATE TABLE transactions (tid BIGINT, cid BIGINT, amount DOUBLE, paid TIMESTAMP)"
+                .into(),
+            format!(
+                "INSERT INTO transactions VALUES {}",
+                transactions.join(", ")
+            ),
+        ]);
+        given.input.pql = self.query.into();
+        let core = given.core.as_mut().unwrap();
+        core.describe_source.as_mut().unwrap().source = json!({
+            "tables": [],
+            "primary_keys": {"customers": {"value": ["cid"]}, "transactions": {"value": ["tid"]}},
+            "time_columns": {
+                "customers": {"value": if dated { json!("joined") } else { Value::Null }},
+                "transactions": {"value": "paid"}
+            },
+            "relationships": [[
+                {"table": "transactions", "column": "cid"},
+                {"table": "customers", "column": "cid"}
+            ]]
+        });
+        core.materialize.as_mut().unwrap().indices = vec![self.case_index.clone()];
+        given
+    }
+
+    /// The materialize call of this query at the anchor over frames.
+    pub fn call(&self) -> Value {
+        json!({"candidate_prediction": null, "query": self.query, "candidates": null,
+            "anchor_time": {"t": "ts", "v": ANCHOR_NS.to_string(), "unit": "ns", "zone": null},
+            "seed": null, "unseeded": false, "anchor_entity": false, "options": [],
+            "most_parts": null})
+    }
+
+    /// The payload a materialize of this query sends on each of `sources`
+    /// (`frames`, `duckdb`, `sqlite`, `memory`), customers dated where
+    /// `dated`.
+    pub fn payloads(&self, dated: bool, sources: &[&'static str]) -> Vec<(&'static str, Value)> {
+        let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
+        let given = self.case(dated);
+        sources
+            .iter()
+            .map(|&source| {
+                let observed = match source {
+                    "frames" => {
+                        let index = RecordBatch::try_new(
+                            Arc::new(Schema::new(vec![Field::new(
+                                self.column,
+                                self.frame_index.data_type().clone(),
+                                true,
+                            )])),
+                            vec![Arc::clone(&self.frame_index)],
+                        )
+                        .unwrap();
+                        let graph = graph_of(&shop(), dated);
+                        return (source, frames::payload(graph, &self.call(), &index));
+                    }
+                    "duckdb" => host::run(&given, &bases),
+                    "sqlite" => host::run_sqlite(&given, &bases, &repository()),
+                    "memory" => host::run_memory(&given, &bases, &layer::root()),
+                    other => panic!("no source {other}"),
+                }
+                .unwrap();
+                let materialized = observed
+                    .materialized
+                    .unwrap_or_else(|| panic!("{source}: not materialized: {:?}", observed.answer));
+                (source, materialized["payload"].clone())
+            })
+            .collect()
+    }
+}
+
+/// The shop's rows as frames.
+pub fn shop() -> Frames {
+    let ints = |values: Vec<i64>| Arc::new(Int64Array::from(values)) as ArrayRef;
+    let days = |days: Vec<i64>| {
+        Arc::new(TimestampNanosecondArray::from(
+            days.into_iter()
+                .map(|d| ANCHOR_NS + d * DAY_NS)
+                .collect::<Vec<_>>(),
+        )) as ArrayRef
+    };
+    let time = || Field::new("", DataType::Timestamp(TimeUnit::Nanosecond, None), true);
+    let batch = |fields: Vec<Field>, columns: Vec<ArrayRef>| {
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+    };
+    let customers = batch(
+        vec![
+            Field::new("cid", DataType::Int64, true),
+            Field::new("city", DataType::Utf8, true),
+            time().with_name("joined"),
+            time().with_name("cohort"),
+        ],
+        vec![
+            ints(CUSTOMERS.iter().map(|c| c.0).collect()),
+            Arc::new(StringArray::from(
+                CUSTOMERS.iter().map(|c| c.1).collect::<Vec<_>>(),
+            )),
+            days(CUSTOMERS.iter().map(|c| c.2).collect()),
+            Arc::new(TimestampNanosecondArray::from(
+                CUSTOMERS.iter().map(|c| cohort_ns(c.3)).collect::<Vec<_>>(),
+            )),
+        ],
+    );
+    let transactions = batch(
+        vec![
+            Field::new("tid", DataType::Int64, true),
+            Field::new("cid", DataType::Int64, true),
+            Field::new("amount", DataType::Float64, true),
+            time().with_name("paid"),
+        ],
+        vec![
+            ints(TRANSACTIONS.iter().map(|t| t.0).collect()),
+            ints(TRANSACTIONS.iter().map(|t| t.1).collect()),
+            Arc::new(Float64Array::from(
+                TRANSACTIONS.iter().map(|t| t.2).collect::<Vec<_>>(),
+            )),
+            days(TRANSACTIONS.iter().map(|t| t.3).collect()),
+        ],
+    );
+    Frames::new(vec![
+        ("customers", customers),
+        ("transactions", transactions),
+    ])
+}
+
+/// The frame graph of `frames`, the shop's, customers dated by `joined`
+/// where `dated`.
+pub fn graph_of(frames: &Frames, dated: bool) -> sdm_host::Attachment {
+    frames.graph(|schema| {
+        for table in schema["tables"].as_array_mut().unwrap() {
+            let (key, time) = match table["name"].as_str().unwrap() {
+                "customers" => ("cid", dated.then_some("joined")),
+                _ => ("tid", Some("paid")),
+            };
+            table["primary_key"] = json!([key]);
+            table["time_column"] = time.map_or(Value::Null, Value::from);
+        }
+        schema["links"] = json!([[
+            {"table": "transactions", "column": "cid"},
+            {"table": "customers", "column": "cid"}
+        ]]);
+        if let Some(inference) = schema.get_mut("inference") {
+            inference["links"] = json!([]);
+        }
+    })
+}
+
+/// A cell of a payload as text: a text as it is, a number as its digits.
+pub fn text(cell: &Value) -> String {
+    match cell {
+        Value::String(text) => text.clone(),
+        Value::Object(number) if number.contains_key("number") => {
+            number["number"].as_str().unwrap().to_owned()
+        }
+        other => panic!("not a text or a number: {other}"),
+    }
+}
+
+/// Each context example of `payload`, as `(entity, anchor's day, label)`,
+/// sorted, the entity as [`text`] writes it.
+pub fn context_labels(payload: &Value) -> Vec<(String, String, f64)> {
+    let mut labels: Vec<(String, String, f64)> =
+        context_examples::context_examples(&json!({ "payload": payload }))
+            .into_iter()
+            .map(|(entity, anchor, label)| (text(&entity), anchor[..10].to_owned(), label))
+            .collect();
+    labels.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    labels
+}
+
+/// The position of the column `name` among the columns of `rows`.
+pub fn at(rows: &Value, name: &str) -> usize {
+    let columns = rows["columns"].as_array().unwrap();
+    columns
+        .iter()
+        .position(|c| c == name)
+        .unwrap_or_else(|| panic!("no {name}: {columns:?}"))
+}
+
+/// Each row of `table` in the payload's `half` (`context` or `predict`):
+/// the day of each of `columns` (the first ten characters of its text) and
+/// its example's anchor's day, sorted.
+pub fn dated_rows(
+    payload: &Value,
+    half: &str,
+    table: &str,
+    columns: &[&str],
+) -> Vec<(Vec<String>, String)> {
+    let examples = &payload[half]["instance_table"];
+    let (id, anchor) = (
+        at(examples, "instance_id"),
+        at(examples, "__kumo_anchor_time"),
+    );
+    let anchors: Vec<(Value, String)> = examples["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row[id].clone(),
+                row[anchor].as_str().unwrap()[..10].to_owned(),
+            )
+        })
+        .collect();
+    let rows = &payload[half]["related_tables"][table];
+    let example = at(rows, "instance_id");
+    let read: Vec<usize> = columns.iter().map(|c| at(rows, c)).collect();
+    let mut found: Vec<(Vec<String>, String)> = rows["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let anchor = &anchors
+                .iter()
+                .find(|(id, _)| *id == row[example])
+                .unwrap()
+                .1;
+            let values = read
+                .iter()
+                .map(|&at| row[at].as_str().unwrap().chars().take(10).collect())
+                .collect();
+            (values, anchor.clone())
+        })
+        .collect();
+    found.sort();
+    found
+}
