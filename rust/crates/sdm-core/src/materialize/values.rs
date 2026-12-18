@@ -1203,7 +1203,8 @@ impl Built {
     /// The warnings of the table: a column read as it is now, the rows
     /// holding no value, values differing only by case or spaces, and
     /// values held by one row each (where the run counted the rows).
-    pub(super) fn warn(&self, asker: &Asker, graph: &Graph) {
+    /// `counted` are the tables the query's target counts.
+    pub(super) fn warn(&self, asker: &Asker, graph: &Graph, counted: &[String]) {
         let null_rows = self.null_rows;
         let said = |sentence, message: &str, fields: Vec<(&str, Detail)>| {
             asker.warn(CoreWarning::new(sentence, message).with_fields(fields));
@@ -1215,11 +1216,9 @@ impl Built {
             return;
         };
         let column = self.table.shown();
-        let child = graph
-            .edges
-            .iter()
-            .find(|e| e.parent == members && e.child != members)
-            .map(|e| e.child.clone());
+        // A table the query counts, other than the one holding the column:
+        // each of its rows could hold its own value in a column of its own.
+        let child = counted.iter().find(|t| t.as_str() != members).cloned();
         match child {
             Some(child) => said(
                 Sentence::ValuesReadAsNowChild,

@@ -4939,8 +4939,9 @@ pub(crate) async fn one(
             frames.clone_from(&built.frames);
             read_times.frames = frames.clone();
         }
+        let counted: Vec<String> = windows.iter().map(|w| w.table.clone()).collect();
         for table in &built.built {
-            table.warn(asker, &graph);
+            table.warn(asker, &graph, &counted);
         }
         Some(built)
     };

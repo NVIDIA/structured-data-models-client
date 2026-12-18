@@ -24,7 +24,9 @@ use serde_json::{Value, json};
     reason = "the shared group fixture serves several test files"
 )]
 mod groups;
-use groups::{ANCHOR_NS, Asked, DAY_NS, context_labels, dated_rows, frames, graph_of, shop};
+use groups::{
+    ANCHOR_NS, Asked, DAY_NS, context_labels, dated_rows, frames, graph_of, repository, shop,
+};
 
 /// Every source a group is asked on.
 const SOURCES: [&str; 4] = ["frames", "duckdb", "sqlite", "memory"];
@@ -263,5 +265,47 @@ fn the_labels_at_an_anchor_take_a_city_only_once_one_of_its_customers_joined() {
             ("Nice".to_owned(), 0.0),
             ("Paris".to_owned(), 80.0)
         ]
+    );
+}
+
+/// The warning that a city is read as it is now advises a column of the
+/// table the query counts, whose rows could each hold their own city; where
+/// the query counts the customers themselves, it advises no other table,
+/// though the transactions link to the customers.
+///
+/// Assumptions:
+/// - Customers are dated by `joined`; the transactions are the one table
+///   linked to the customers.
+/// - The warning gives its advice as the field `child`, on code
+///   `VALUE_ENTITY`.
+#[test]
+fn reading_a_city_as_now_advises_a_column_of_the_table_the_query_counts() {
+    let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
+    let advice = |query: &str| {
+        let mut given = Asked::cities().case(true);
+        given.input.pql = query.into();
+        let observed = host::run(&given, &bases).unwrap();
+        let read_as_now: Vec<Value> = observed
+            .warnings
+            .iter()
+            .filter(|w| w["code"] == "VALUE_ENTITY" && w["fields"].get("column").is_some())
+            .filter(|w| w["fields"]["column"]["v"] == "customers.city")
+            .filter(|w| w["fields"].get("rows").is_none() && w["fields"].get("key").is_none())
+            .map(|w| {
+                w["fields"]
+                    .get("child")
+                    .map_or(Value::Null, |c| c["v"].clone())
+            })
+            .collect();
+        assert_eq!(read_as_now.len(), 1, "{:?}", observed.warnings);
+        read_as_now[0].clone()
+    };
+    assert_eq!(
+        advice("PREDICT SUM(transactions.amount, 0, 30, days) FOR EACH customers.city"),
+        json!("transactions")
+    );
+    assert_eq!(
+        advice("PREDICT COUNT(customers.*, 0, 30, days) FOR EACH customers.city"),
+        Value::Null
     );
 }

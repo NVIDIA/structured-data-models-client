@@ -40,20 +40,16 @@ use sdm_schema::derive::{Derived, Step};
 use super::{Times, named, one_batch};
 use crate::run::{ArrowData, Ask, Asker, Budget, FetchResult, Reply, internal};
 
+/// The refusal of a time read through links whose parent key `parent.key`
+/// holds `repeats` repeated values, the path named as a query writes it
+/// ([`written_route`]).
 fn unique_parent(path: &Derived, parent: &str, key: &str, repeats: u64) -> Result<(), CoreError> {
     if repeats == 0 {
         return Ok(());
     }
-    let spelling = path
-        .steps
-        .iter()
-        .map(|s| s.link.as_str())
-        .chain(std::iter::once(path.read.as_str()))
-        .collect::<Vec<_>>()
-        .join(".");
+    let route = written_route(&path.table, &path.steps, &path.read);
     let reason = format!(
-        "Linked time '{}.{spelling}' requires unique parent key '{parent}.{key}': {repeats} repeated values",
-        path.table
+        "Linked time '{route}' requires unique parent key '{parent}.{key}': {repeats} repeated values"
     );
     Err(CoreError::new(Sentence::SchemaRefinement, &reason)
         .with_field("reason", Detail::text(&reason)))

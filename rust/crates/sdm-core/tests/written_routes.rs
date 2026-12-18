@@ -2143,6 +2143,27 @@ fn rows_after_the_anchor_on_the_dated_and_counted_tables_leave_the_model_input()
     assert_eq!(payload(&moved), payload(&Basket::new()));
 }
 
+/// A date read through a path whose parent key repeats is refused, the
+/// path named as a query writes it, from the counted table to the date.
+///
+/// Assumptions:
+/// - Order 0 is there twice, the second placed on day 6, so the key of the
+///   orders the items' date is read through repeats once.
+#[test]
+fn a_repeated_key_on_a_date_s_path_is_refused_naming_the_written_path() {
+    let mut basket = Basket::new();
+    basket.orders.push((0, 0, "paid", 6));
+    let refused = refusal(basket.graph(), BASKET);
+    assert_eq!(
+        refused.fields["reason"],
+        sdm_contract::Detail::text(
+            "Linked time 'items.oid -> orders.oid -> orders.placed' requires unique parent key \
+             'orders.oid': 1 repeated values"
+        ),
+        "{refused:?}"
+    );
+}
+
 /// A counted row whose linked date is missing is reported by the path as a
 /// query writes it, from the counted table to the date.
 ///

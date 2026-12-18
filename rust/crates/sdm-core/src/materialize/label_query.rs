@@ -382,8 +382,11 @@ pub(crate) async fn extract(
             frames.clone_from(&built.frames);
             times.frames = frames.clone();
         }
+        let mut counting = Vec::new();
+        asked.target.windowed(&mut counting);
+        let counted: Vec<String> = counting.iter().map(|w| w.table.clone()).collect();
         for table in &built.built {
-            table.warn(asker, &graph);
+            table.warn(asker, &graph, &counted);
         }
         Some(built)
     };
