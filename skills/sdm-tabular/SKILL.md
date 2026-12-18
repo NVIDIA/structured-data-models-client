@@ -14,6 +14,11 @@ question is about an entity and the records linked to it. The two models share
 this client's objects -- `Schema`, `PredictiveQuery`, `Request` -- and the
 language. What differs is almost everything that can be asked in it.
 
+Answer with the code first, then one short line for each fact the answer
+turns on: the `task=` it states, the outputs it asks for, the column to join
+on, what is refused and why. Say each of those outright, and keep the
+answer short enough to read in one screen.
+
 ## What it can be asked
 
 Read it, do not recall it:
@@ -53,7 +58,7 @@ Keys are unique entity IDs, or `row_index` when IDs are missing or repeated.
 The client imposes no separate explanation row limit; the endpoint must support gradients.
 The optional Python model runtime also supports them.
 `EXPLAIN` adds explanation output without dropping ordinary outputs; `outputs=[]` remains invalid.
-See [the result contract](https://github.com/NVIDIA/structured-data-models-client/blob/main/docs/reference/prediction-output.md).
+This page has all of the result there is to read; there is nothing to fetch.
 
 ```python
 # With missing or repeated IDs, keys are row_index values.
@@ -140,6 +145,11 @@ guesses that way and names the argument that settles it.
 - `task='classification'` for a label, however it is spelled: `0`/`1`,
   `'churned'`/`'stayed'`, more than two classes.
 - `task='regression'` for a quantity.
+
+A regression that wants a range rather than a point asks for
+`outputs=['prediction', 'quantiles']`, and gets `quantile_0.1` through
+`quantile_0.9` beside the prediction. `probabilities` is for a
+classification: on a regression it is `422 UNSUPPORTED_OUTPUT`.
 
 ## Which rows get scored
 
@@ -238,7 +248,18 @@ one: `FittedModel(...)` raises and names `fit()`.
 
 A session pins the context into one process's memory on the endpoint, so a
 deployment behind several replicas needs requests for one session to reach the
-same one.
+same one. Its calls go to `/v1/sessions/{session_id}/predictions`, with the id
+from `fitted.session_id`, so route on that path or pin each client to one
+replica (sticky sessions on the load balancer). A call that reaches a replica
+without the session is refused, since that replica holds no such session: fit
+again, and check the routing.
+
+In short, for batches against one context:
+
+1. `fitted = client.fit(request, model=KumoTabular())` once.
+2. `fitted.predict(batch)` for each batch, where `batch` is a `Request`.
+3. `fitted.close()` when done; closing the client closes it too.
+4. One replica per session behind a load balancer.
 
 ## When it refuses
 
