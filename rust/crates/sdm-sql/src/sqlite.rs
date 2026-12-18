@@ -34,7 +34,8 @@
 //!
 //! SQLite stores dates and timestamps as text. Time comparisons normalize
 //! explicit offsets to UTC and preserve fractional seconds; key joins keep
-//! the original stored text.
+//! the original stored text, but for a key the run holds as a time (a
+//! table of times' value), compared as a time.
 //!
 //! The statements are built once, by the shared builder ([`crate::sql`]),
 //! through [`Sqlite`]'s hooks: only what is SQLite's own is here.
@@ -293,6 +294,32 @@ impl SqlDialect for Sqlite {
 
     fn window_bound(&self, _seeds: &KeySet, seed_column: &str) -> String {
         utc_time(&format!("s.{}", identifier(seed_column)))
+    }
+
+    /// A key the run holds as a time, a table of times' value, compared as
+    /// a time: SQLite stores it as text spelled as its source wrote it, and
+    /// the seed as ISO 8601 text, so both are read at UTC ([`utc_time`]).
+    /// Any other key keeps its stored text.
+    fn key_equals(
+        &self,
+        read: &SeedRead<'_>,
+        key: &str,
+        seed_column: &str,
+        seed: &str,
+        op: &str,
+    ) -> String {
+        let timed = read.seeds.columns.iter().any(|c| {
+            c.name == seed_column
+                && matches!(
+                    c.column_type,
+                    ColumnType::Timestamp { .. } | ColumnType::Date32
+                )
+        });
+        if timed {
+            format!("{} {op} {}", utc_time(key), utc_time(seed))
+        } else {
+            format!("{key} {op} {seed}")
+        }
     }
 
     /// The first rows in `rowid` order, as the reference reads them.

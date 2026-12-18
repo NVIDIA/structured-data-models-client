@@ -135,9 +135,21 @@ pub(super) fn folds(tables: &[ValueTable]) -> Vec<sdm_contract::graph::FoldedKey
     folds
 }
 
+/// Whether the run reads `column`'s values as times from values of
+/// another type, text or numbers: a source groups them as it stores them,
+/// never as the run reads its rows.
+fn read_as_times(column: &DescribedColumn) -> bool {
+    column.stype == Stype::Timestamp
+        && !matches!(
+            column.received,
+            ColumnType::Timestamp { .. } | ColumnType::Date32
+        )
+}
+
 /// The grouped relation the provider builds `table` by, where it reads
 /// the core's grouped relations (`pushdown`). `None` where the run builds
-/// the table from its own reads, as it does for several columns.
+/// the table from its own reads, as it does for several columns and for
+/// times it reads from text.
 fn pushed(
     graph: &Graph,
     table: &ValueTable,
@@ -161,11 +173,14 @@ fn pushed(
         .columns
         .last()
         .ok_or_else(|| internal("a table of values links no column"))?;
-    let received = &graph
+    let column = graph
         .table(&members.table)
         .and_then(|t| t.column(&members.column))
-        .ok_or_else(|| internal("a table of values' column is not the graph's"))?
-        .received;
+        .ok_or_else(|| internal("a table of values' column is not the graph's"))?;
+    if read_as_times(column) {
+        return Ok(None);
+    }
+    let received = &column.received;
     let sides = table
         .columns
         .iter()
@@ -193,11 +208,19 @@ fn pushed(
 }
 
 /// The key of a table of values, as the column `column` holding its
-/// values is read: an identifier, never null, each value once.
+/// values is read, a time read from text as a time: an identifier, never
+/// null, each value once.
 fn key_column(name: &str, column: &DescribedColumn) -> DescribedColumn {
     DescribedColumn {
         name: name.to_owned(),
-        received: column.received.clone(),
+        received: if read_as_times(column) {
+            ColumnType::Timestamp {
+                unit: sdm_contract::types::Unit::Ns,
+                zone: None,
+            }
+        } else {
+            column.received.clone()
+        },
         dtype: column.dtype,
         stype: Stype::Id,
         timestamp_format: None,
