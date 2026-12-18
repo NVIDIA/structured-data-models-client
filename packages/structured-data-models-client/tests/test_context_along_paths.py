@@ -263,6 +263,17 @@ def _expected(connection: Any, shape: Shape, labels: pd.DataFrame) -> dict:
 def test_the_context_is_full_and_every_label_is_the_path_s(
     shape: str, kind: str
 ) -> None:
+    """The context is full, and each label is the one hand-written SQL
+    gives along the shape's path. A source that samples draws once, with
+    the window check; a sample drawn in memory is not checked at the
+    source.
+
+    Assumptions:
+    - `ASKED` context examples at `ANCHOR`; few entities have rows in
+      their window.
+    - The engine draws a table of values itself on every source. DuckDB,
+      and a source of your own that samples, draw any other entity.
+    """
     connection = _connection(SHAPES[shape])
     try:
         request = _materialized(SHAPES[shape], _source(kind, connection))
@@ -277,10 +288,11 @@ def test_the_context_is_full_and_every_label_is_the_path_s(
         assert math.isclose(label, want, rel_tol=1e-6), (entity, anchor)
     [part] = request.context_report.parts
     assert part.stopped == 'full'
-    # DuckDB builds a table of values itself; a source of your own that
-    # samples is drawn from the values the client built.
-    sampled_at_source = kind == 'duckdb' or (
-        kind == 'own sample' and shape != "a column's values"
+    # The engine draws a table of values itself, whatever the source; any
+    # other entity is drawn by DuckDB, or by a source of your own that
+    # samples.
+    sampled_at_source = kind in ('duckdb', 'own sample') and (
+        shape != "a column's values"
     )
     if sampled_at_source:
         # The check went with the sample: one draw, of entities that answer.

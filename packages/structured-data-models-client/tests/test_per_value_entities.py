@@ -1132,8 +1132,9 @@ def test_the_same_seed_draws_the_same_values(database, tmp_path):
 
 @pytest.mark.parametrize('query', [SUM_PER_CITY + CITY, RETAIL_INSIDE])
 def test_a_database_builds_the_values_itself_as_frames_do(query, monkeypatch):
-    """DuckDB builds the table of values in SQL, and gives the labels, the
-    values of that table and the draw of values the frames give.
+    """DuckDB builds the table of values in SQL, which the engine reads and
+    draws from itself, and gives the labels, the values of that table and
+    the draw of values the frames give.
 
     Assumptions:
     - DuckDB's reads are recorded where the SQL kit answers them.
@@ -1152,7 +1153,7 @@ def test_a_database_builds_the_values_itself_as_frames_do(query, monkeypatch):
     monkeypatch.setattr(sql_kit.KitRun, '_answer_wire', counted)
     request, _ = materialize(query, duckdb_schema(), ['Paris', 'Nice'])
     frames, _ = materialize(query, schema(), ['Paris', 'Nice'])
-    assert {'sample_entities', 'lookup'} <= set(asked), asked
+    assert {'scan', 'lookup'} <= set(asked), asked
     assert sorted_rows(labels_of(request)) == sorted_rows(labels_of(frames))
     name, key = value_table(request)
     for part in ('context', 'predict'):
