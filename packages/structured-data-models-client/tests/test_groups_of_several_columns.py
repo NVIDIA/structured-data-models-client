@@ -368,7 +368,7 @@ def test_a_row_missing_a_part_is_in_no_group(shop: Shop) -> None:
 
     assert got == {**AT_ANCHOR, ('Paris', 'retail'): 81.0}
     assert (
-        "[VALUE_ENTITY] 3 rows of 'customers' hold null in "
+        "[VALUE_ENTITY] 3 row(s) of 'customers' hold null in "
         'customers.(city, segment), so they belong to no value of it and '
         'reach no entity.'
     ) in [str(w.message) for w in caught]
