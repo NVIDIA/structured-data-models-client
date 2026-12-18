@@ -276,9 +276,10 @@ In this shop, sales reach customers through their customer and through their sto
 - A group is a past example only from its first sale on.
 - The entity filter can test a part, as in `WHERE Customers.Segment = 'a'`, or count the group's own sales.
 - The model is shown two hops more for such a group: from the group to its sales.
+- A forecast, `ASSUMING` and `ON` a later date of the summed table work as for any entity.
 
 The parts follow the rules of one column: an ID, a category or a timestamp, and no column declared unique on the summed table.
-[Limits](limits.md#groups-across-tables) says what this costs and what is not tested.
+[Limits](limits.md#groups-across-tables) says what this costs.
 
 ## MIN, MAX and the sum of a key
 

@@ -49,8 +49,9 @@ A ranking accepts supplied candidates from a foreign key, an event channel or a 
 ## Groups across tables
 
 A group across tables, such as `FOR EACH (customers.gender, promotions.promotion_id)`, is built in memory on every source.
-The client reads one row for each summed row and each group it reaches, so memory grows with the summed rows and the groups each one reaches.
-A forecast, and `ASSUMING`, with a group across tables are accepted but not tested.
+The client holds one row for each summed row and each group it reaches, whether it builds these rows or [the source does](data-providers.md#groups-across-tables), so memory grows with the summed rows and the groups each one reaches.
+A forecast, `ASSUMING` and `ON` a later date of the summed table work with such a group.
+`ON` a linked table's date is refused where the summed table has a date of its own, as in any query.
 
 ## A time in a key on SQLite
 

@@ -372,8 +372,9 @@ row missing a part is in no group, and a combination that no row reaches is
 refused. Across tables, each part is reached from the summed table, here
 `orders`, by its links; where several routes reach a part's table, write its
 path, the parts then separated by commas with no parentheses. An order counts
-once in each group it reaches. A date or timestamp column can be a group, or a
-part of one; a date's group is its midnight timestamp.
+once in each group it reaches. A forecast, `ASSUMING` and `ON` a later date of
+the summed table work with such a group. A date or timestamp column can be a
+group, or a part of one; a date's group is its midnight timestamp.
 
 ## Filtering what is counted
 

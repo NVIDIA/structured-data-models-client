@@ -16,9 +16,10 @@ these packages. The three Python distributions share one version.
   `Schema.with_unique_columns`, several `time_columns` per table, `max_groups`,
   `PredictiveQuery.accuracy_report` and `AccuracyReport`,
   `StructuredDataError.reason`, `Schema.static_range_labels`,
-  `StaticRangeTarget`, and optional Source capabilities for grouped relations,
-  derived times and path totals. Existing Sources can leave these capabilities
-  disabled and use bounded fallback reads. `via`, `window_on` and
+  `StaticRangeTarget`, and optional Source capabilities for tables of groups
+  (`grouped_relations`, `grouped_parts`, `group_memberships`), derived times
+  and path totals. Existing Sources can leave these capabilities disabled and
+  use bounded fallback reads. `via`, `window_on` and
   `Schema.with_unique_relationship`, added earlier in this release, are removed
   again; see Removed.
 - Context selection is independent of the entities being scored. Explicit
@@ -100,7 +101,8 @@ these packages. The three Python distributions share one version.
   A group is a past example only from its first sale on, and sees no row dated after its example.
   The model is sent the table of groups, each part a feature of its column's type, and the sales each group counts, and is shown two hops more for such a group.
   The entity filter may test a part or count the group's own sales, and `max_groups` counts combinations.
-  The groups are built in memory, from one row for each sale and group it reaches; a forecast and `ASSUMING` with such a group are accepted but not tested.
+  The groups are built in memory, from one row for each sale and group it reaches; a source of your own may build those rows (`group_memberships`).
+  A forecast, `ASSUMING` and `ON` a later date of the summed table work with such a group; `ON` a linked table's date is refused where the summed table has a date of its own, as in any query.
 - **`MIN` and `MAX` follow the column's type.**
   Of a number, or of a category or an ID held as numbers, they are a number, a regression. Of a text category, an ID held as text or a boolean they are refused (`PQL_MODEL_UNSUPPORTED_AGGREGATION_COLUMN`), in a filter as in the target, suggesting `FIRST`, `LAST` or `COUNT`.
   A date's `MIN` or `MAX` compared with a date is a target, a yes-or-no question: `MAX(orders.ordered_at, 0, 30, days) > 2026-03-01`.
@@ -320,7 +322,17 @@ these packages. The three Python distributions share one version.
   A date or timestamp column can be the group, or a part of one, on every source; a date's group is its midnight timestamp.
   The model is shown one hop more, so the members' neighborhood is as deep as for a prediction per row, within the limit of six.
   The client states the groups and model calls before anything is sent (`GROUP_CALLS`), and refuses more groups than `max_groups`, 10,000 by default, before any model call (`too_many_combinations`); Java `MaterializeOptions.Builder.maxGroups`.
-  The built-in SQL sources build the table of values in one `GROUP BY` statement and draw from it in SQL, so they read no whole table into memory; any other source's rows are read and grouped by the client, with the same values, labels and draw.
+  The built-in SQL sources build the table of values in one `GROUP BY` statement and draw from it in SQL, so they read no whole table into memory.
+  A source of your own builds it where it declares `grouped_relations`; otherwise the client reads the source's rows and groups them, with the same values, labels and draw as the SQL sources.
+- **A source of your own can build the tables of groups.**
+  A source declaring `grouped_relations` (Java `groupedRelations`) is asked for a table of groups on one column as a `scan` of `Relation.group`, a `Grouped`: one row per value, with how many member rows hold it (`__kumo_rows`) and the earliest of their times (`__kumo_first`).
+  The client reads the first time to place each group's first example and the count for the `VALUE_ENTITY` warning, and shows neither to the model.
+  Declaring `grouped_parts` (Java `groupedParts`) as well, it is asked for a table of groups of several columns: `Grouped.parts` holds one `GroupedPart` (Java `DataRequest.GroupedPart`) per column.
+  Declaring `group_memberships` (Java `groupMemberships`), it is asked for the rows of a group across tables as a `scan` of `Relation.membership`, a `Membership` of `MembershipPart` and `MembershipStep` values (Java `DataRequest.Membership`, `MembershipPart` and `MembershipStep`).
+  A source declaring none of these is read by scans, and the client builds the tables itself, with the same labels.
+  `GroupedSide.members` marks the rows to count. `Grouped.cutoff`, `Grouped.stored`, `Masked` and `Relation.mask` stay in the request types, but the client sends none of them, so each group counts all its members.
+  Java keeps the `Grouped` constructor without `parts` and the `Relation` constructor without `membership`.
+  [Your own source](docs/reference/data-providers.md#tables-of-groups) gives each request and its answer.
 - **Keys a catalog declares only as constraints.**
   Databricks and Snowflake list a primary key as a constraint and flag no column, so a key of several columns read from them was lost and its links dropped.
   Inference now reads a table's primary key from one place, the catalog's primary-key constraint or else the columns it flags, whole and in its declared order.
@@ -363,7 +375,7 @@ before it.
 - **Choosing among several routes**, by rows reached or by name, and its warnings (`route_shared_parent_chosen`, `reference_route_chosen` and the other `ROUTE_CHOSEN` sentences but `reference_read_as_now`). Several routes are refused, listing the paths to write.
 - **Aggregation through a shared parent.** A route that leaves the entity's own row by a link up, as cards and transactions that each name a customer, cannot be written, and is refused (`PQL_JOIN_MISSING_FOREIGN_KEY`); a foreign key from the aggregated table to the entity is followed.
 - **A relationship to a column that is not a key**, read through a table of the values both sides hold. It is refused unless the column is declared unique.
-- **The size feature of a table of values.** The table holds the value and its typed copy, with no count of members and no time column.
+- **The size feature of a table of values.** The model's table of groups holds the value and its typed copy, with no count of members and no time column. A source building the table still answers each group's member count and first member time, which the client reads and does not show the model; no cutoff is sent, so the count is of all members. The rule that built such a table in the client where the members' time has a zone is gone with the cutoff: a source declaring `grouped_relations` builds it whatever the zone.
 
 ### Fixed
 
@@ -376,7 +388,7 @@ before it.
   `max_rows` now holds each table scanned on its own; `max_bytes` still holds everything one request holds at once.
   `docs/reference/data-providers.md` says what each limit counts.
 - **Reads of a table the client holds in memory are held to the source's limits.**
-  A table the client holds for a link named as the entity, its link nulled where the member filter does not hold, was answered with no limit at all.
+  A table the client builds and holds in memory, such as a table of groups it builds itself, was answered with no limit at all.
   It is now answered within the source's declared fallback limits, or, for a source declaring none, within the memory the process may still take.
 - **The warning naming values that differ only by case lists them in one order.**
   For a prediction per value of a text column, the warning naming values such as `'Paris'` and `'paris'` listed each group in the order the source returned its rows, which a database reading on several threads can change from one run to the next.
@@ -436,11 +448,6 @@ before it.
   oversized per-example indexes.
 - `COUNT_DISTINCT` merges positive and negative floating-point zero, excludes
   NaN and null, and preserves the precision of distinct finite values.
-- Grouped per-value sizes use bounded client reads when their member clock has
-  a timezone or its catalog type cannot prove wall-time semantics, including
-  bare `TIMESTAMP`. This preserves UTC cutoffs under non-UTC SQL sessions and
-  sources that strip timezone metadata in transport; explicitly unzoned types
-  retain grouped pushdown. Ambiguous types may therefore require more reads.
 
 ## 2.0.0 - 2026-11-25
 

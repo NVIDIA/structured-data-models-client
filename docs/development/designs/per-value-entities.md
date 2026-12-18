@@ -1,6 +1,9 @@
 # Per-value entities
 
-Since then: the value table holds the value as its key and once more as a feature of the column's own type (`__kumo_group_<column>`), with no count column and no time column, and a value is an example at an anchor only where one of its member rows exists by then.
+Since then: the model's value table holds the value as its key and once more as a feature of the column's own type (`__kumo_group_<column>`), with no count column and no time column, and a value is an example at an anchor only where one of its member rows exists by then.
+A source building the table answers each value's member count (`__kumo_rows`) and earliest member time (`__kumo_first`) beside the value; the client reads the time to place each value's first example and the count for the `VALUE_ENTITY` warning, and shows neither to the model.
+No cutoff and no mask is sent, so each value counts all its members.
+A source of your own may build the table too: the public `Capabilities` and `Relation` carry `grouped_relations`, `grouped_parts`, `group_memberships`, `Relation.group`, `Relation.mask` and `Relation.membership`, and [Your own source](../../reference/data-providers.md#tables-of-groups) gives each request.
 The column's semantic type must be ID, categorical or timestamp, and the target an aggregation; a column declared unique is refused.
 The member part of `WHERE` is gone: a condition on another column of `T` is refused, and the refusal suggests a count in the entity filter or a filter inside the aggregation.
 A group can be several columns of one table (`FOR EACH T.(a, b)`) or columns of several tables reached from the summed table (`FOR EACH (customers.gender, promotions.promotion_id)`), each identified by a tuple.
