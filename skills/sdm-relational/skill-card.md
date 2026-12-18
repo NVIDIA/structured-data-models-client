@@ -16,7 +16,7 @@ Global <br>
 
 ## Requirements / Dependencies: <br>
 **Requires API Key or External Credential:** [Optional] <br>
-**Credential Type(s):** [API key] <br>  
+**Credential Type(s):** [API key, database or warehouse connection credentials (Snowflake, Databricks, Postgres or Lakebase), S3 access key and secret] <br>  
 
 Do not include secrets in prompts/logs/output; use least-privilege credentials; rotate keys as appropriate. See skill body for more details. <br>
 
@@ -38,7 +38,7 @@ Mitigation: Review and scan skill before deployment. <br>
 **Other Properties Related to Output:** [None] <br>
 
 ## Skill Version(s): <br>
-2.0.0 (source: CHANGELOG and tag v2.0.0, released 2026-11-25) <br>
+2.1.0rc1 (source: CHANGELOG, Unreleased; release candidate, not yet tagged) <br>
 
 ## Ethical Considerations: <br>
 NVIDIA believes Trustworthy AI is a shared responsibility and we have established policies and practices to enable development for a wide array of AI applications. When downloaded or used in accordance with our terms of service, developers should work with their internal team to ensure this skill meets requirements for the relevant industry and use case and addresses unforeseen product misuse. <br>
