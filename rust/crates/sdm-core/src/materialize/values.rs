@@ -146,6 +146,44 @@ fn read_as_times(column: &DescribedColumn) -> bool {
         )
 }
 
+/// For each table of several columns' combinations whose table holding
+/// the columns, in `graph`, stores one as text the run reads as times: that
+/// table, the column the combinations fold into, and which parts it reads
+/// so, folded as those times ([`crate::folding::Folds::times_of`]). A
+/// column the schema folds already (`folded`), a key of several columns,
+/// is left as it is.
+pub(super) fn timed_parts(
+    tables: &[ValueTable],
+    graph: &Graph,
+    folded: &[sdm_contract::graph::FoldedKey],
+) -> Vec<(String, String, Vec<bool>)> {
+    let mut timed = Vec::new();
+    for table in tables.iter().filter(|t| t.several()) {
+        let Ok(members) = table.members() else {
+            continue;
+        };
+        let Some(holding) = graph.table(members) else {
+            continue;
+        };
+        let parts: Vec<String> = table.columns.iter().map(|c| c.column.clone()).collect();
+        let column = names::folded_key(&parts);
+        if folded
+            .iter()
+            .any(|f| f.table == members && f.column == column)
+        {
+            continue;
+        }
+        let read: Vec<bool> = parts
+            .iter()
+            .map(|p| holding.column(p).is_some_and(read_as_times))
+            .collect();
+        if read.iter().any(|r| *r) {
+            timed.push((members.to_owned(), column, read));
+        }
+    }
+    timed
+}
+
 /// The grouped relation the provider builds `table` by, where it reads
 /// the core's grouped relations (`pushdown`). `None` where the run builds
 /// the table from its own reads, as it does for several columns and for
@@ -289,11 +327,16 @@ pub(super) fn add(
             several => {
                 let mut columns = vec![folded_column(&table.key, true)];
                 for (part, column) in table.parts.iter().zip(several) {
+                    // A time as frames hold it: of no zone, in nanoseconds.
                     let received = match frames {
                         Some(frames) => ColumnType::from_arrow(
                             part,
                             &frames.column_type(&holding.name, &column.name)?,
                         )?,
+                        None if column.stype == Stype::Timestamp => ColumnType::Timestamp {
+                            unit: sdm_contract::types::Unit::Ns,
+                            zone: None,
+                        },
                         None => column.received.clone(),
                     };
                     columns.push(DescribedColumn {
@@ -752,8 +795,19 @@ async fn combined(
     }
     let mut fields = vec![arrow_schema::Field::new(&table.key, DataType::Utf8, false)];
     let mut arrays = vec![key];
+    let added = graph
+        .table(&table.name)
+        .ok_or_else(|| internal("a table of values is not the graph's"))?;
     for (part, values) in table.parts.iter().zip(&parts) {
-        let values = take(values, &first_at)?;
+        let mut values = take(values, &first_at)?;
+        // Each part as the table declares it: a time as frames hold it.
+        if let Some(declared) = added.column(part).map(|c| c.received.to_arrow())
+            && matches!(declared, DataType::Timestamp(..))
+            && values.data_type() != &declared
+        {
+            values = arrow_cast::cast(&values, &declared)
+                .map_err(|_| internal("a part of a combination does not read as a time"))?;
+        }
         fields.push(arrow_schema::Field::new(
             part,
             values.data_type().clone(),

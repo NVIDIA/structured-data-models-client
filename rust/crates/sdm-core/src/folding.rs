@@ -12,6 +12,11 @@
 //! dialect or a host's own, reads only columns it holds, through the
 //! requests it already answers, and the folded values never differ by how
 //! the rows were read.
+//!
+//! A group of several columns of one table is folded alike, but a part the
+//! source stores as text the run reads as a time is folded as that time
+//! ([`Folds::times_of`]), as frames hold it, so a group is the same on
+//! every source.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -25,15 +30,33 @@ use sdm_contract::ops::SourceDescription;
 use sdm_contract::{CoreError, Detail, Sentence};
 
 use crate::run::{ArrowData, Asker, FetchResult, Reply, internal};
+use sdm_engine::time::text::Reader;
 
 /// One hidden column of a table: the key's columns it folds, each held as
 /// the exact text of numbers or not, and each part's type as the source
-/// holds it.
+/// holds it, or as the run reads it where it reads it as a time.
 #[derive(Debug, Clone)]
 struct Folded {
     parts: Vec<String>,
     exact: Vec<bool>,
     types: Vec<DataType>,
+    /// The parts read as times from the source's text, where any is.
+    times: Option<TimesRead>,
+}
+
+/// Which parts of a hidden column the run reads as times from text, and
+/// how it reads them: the run's reader, and whether offsets are read to
+/// UTC.
+#[derive(Debug, Clone)]
+struct TimesRead {
+    parts: Vec<bool>,
+    reader: Reader,
+    utc: bool,
+}
+
+/// What a part read as a time is folded and asked as: a time of no zone.
+fn time_type() -> DataType {
+    DataType::Timestamp(arrow_schema::TimeUnit::Nanosecond, None)
 }
 
 /// The hidden columns of a run, by the source relation of their table.
@@ -68,6 +91,7 @@ impl Folds {
                     .iter()
                     .map(|p| column(p).map_or(DataType::Null, |c| c.received.to_arrow()))
                     .collect(),
+                times: None,
             };
             out.by_source
                 .entry(table.source.source.clone())
@@ -79,6 +103,44 @@ impl Folds {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.by_source.is_empty()
+    }
+
+    /// These folds, each hidden column `timed` names, `(table, column,
+    /// parts)`, folding each part it marks as the time `reader` reads it
+    /// as, offsets to UTC where `utc`, and asking the source for it as a
+    /// time; tables are read off `description`.
+    pub(crate) fn times_of(
+        mut self,
+        description: &SourceDescription,
+        timed: &[(String, String, Vec<bool>)],
+        reader: Reader,
+        utc: bool,
+    ) -> Folds {
+        for (table, column, parts) in timed {
+            let Some(folded) = description
+                .tables
+                .iter()
+                .find(|t| &t.name == table)
+                .and_then(|t| self.by_source.get_mut(&t.source.source))
+                .and_then(|f| f.get_mut(column))
+            else {
+                continue;
+            };
+            for (data_type, _) in folded
+                .types
+                .iter_mut()
+                .zip(parts)
+                .filter(|(_, read)| **read)
+            {
+                *data_type = time_type();
+            }
+            folded.times = Some(TimesRead {
+                parts: parts.clone(),
+                reader,
+                utc,
+            });
+        }
+        self
     }
 
     /// Whether `relation` holds a hidden column of a folded key.
@@ -289,7 +351,7 @@ fn order(given: &Option<TieBreak>, folds: &BTreeMap<String, Folded>) -> Option<T
                                 data_type,
                                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
                             ),
-                            as_timestamp: false,
+                            as_timestamp: data_type == &time_type() && folded.times.is_some(),
                             ..term.clone()
                         })
                         .collect::<Vec<_>>(),
@@ -378,11 +440,17 @@ impl Unfold {
             for (name, folded) in &self.outputs {
                 match folded {
                     Some(folded) => {
-                        let parts = folded
+                        let mut parts = folded
                             .parts
                             .iter()
                             .map(|p| Ok(Arc::clone(batch.column(positions[self.at(p)?]))))
                             .collect::<Result<Vec<_>, CoreError>>()?;
+                        if let Some(times) = &folded.times {
+                            for (part, _) in parts.iter_mut().zip(&times.parts).filter(|(_, r)| **r)
+                            {
+                                *part = times.read(part)?;
+                            }
+                        }
                         let values =
                             sdm_engine::fold::encode_arrays(&parts, &folded.parts, &folded.exact)?;
                         columns.push(Arc::new(values));
@@ -404,6 +472,30 @@ impl Unfold {
             .iter()
             .position(|c| c == name)
             .ok_or_else(|| internal("a folded answer lacks a column it was asked"))
+    }
+}
+
+impl TimesRead {
+    /// `part`, a part as the source answers it, as the time the run reads
+    /// it as; a value read as no time is none, a key missing that part.
+    fn read(&self, part: &ArrayRef) -> Result<ArrayRef, CoreError> {
+        let text = match part.data_type() {
+            DataType::Utf8 => Arc::clone(part),
+            DataType::LargeUtf8 | DataType::Utf8View => arrow_cast::cast(part, &DataType::Utf8)
+                .map_err(|_| internal("a time's text could not be read"))?,
+            // A source handing over a time, or no value at all, holds it so.
+            _ => return Ok(Arc::clone(part)),
+        };
+        let values: Vec<Option<&str>> = text.as_string::<i32>().iter().collect();
+        let read = self
+            .reader
+            .column(&values, self.utc)
+            .map_err(crate::materialize::text_unread)?;
+        let nanos = read
+            .into_iter()
+            .map(|at| at.and_then(|at| at.to_count(arrow_schema::TimeUnit::Nanosecond, "").ok()))
+            .collect::<Vec<_>>();
+        Ok(Arc::new(arrow_array::TimestampNanosecondArray::from(nanos)))
     }
 }
 
@@ -708,6 +800,7 @@ mod tests {
                             parts: vec!["a".into(), "b".into()],
                             exact: vec![false, false],
                             types: vec![DataType::Int64, DataType::Int64],
+                            times: None,
                         },
                     )]),
                 )]),
@@ -773,6 +866,7 @@ mod tests {
             parts: vec!["a".into(), "b".into()],
             exact: vec![false, false],
             types: vec![DataType::Int64, DataType::Int64],
+            times: None,
         };
         let folds = BTreeMap::from([("h".to_owned(), folded)]);
         let columns = vec!["x".to_owned(), "h".to_owned()];

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use arrow_array::{
-    ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, StructArray,
+    ArrayRef, Date32Array, Float64Array, Int64Array, RecordBatch, StringArray, StructArray,
     TimestampNanosecondArray,
 };
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
@@ -36,7 +36,8 @@ pub const DAY_NS: i64 = 86_400_000_000_000;
 /// Customers, as `(cid, city, day joined, cohort, segment)`, days counted
 /// from the anchor, the cohort a midnight: Lyon's one customer joins 45 days
 /// before the anchor, between two context anchors; Paris's customer 5 joins
-/// 10 days before it, after every context anchor.
+/// 10 days before it, after every context anchor. Each customer's sign-up
+/// day, a date, is its cohort's day.
 pub const CUSTOMERS: [(i64, &str, i64, &str, &str); 5] = [
     (1, "Paris", -200, "2023-08-01", "retail"),
     (2, "Paris", -200, "2023-08-01", "corporate"),
@@ -133,6 +134,19 @@ impl Asked {
         )
     }
 
+    /// Each city and sign-up day's customers' spending, asked for the
+    /// combination `(city, signup)`, the day a date.
+    pub fn cities_and_signups(city: &str, signup: &str) -> Asked {
+        let day = i32::try_from(cohort_ns(signup) / DAY_NS).unwrap();
+        Asked::tuple(
+            "PREDICT SUM(transactions.amount, 0, 30, days) FOR EACH customers.(city, signup)",
+            vec![
+                ("city", Arc::new(StringArray::from(vec![city])) as ArrayRef),
+                ("signup", Arc::new(Date32Array::from(vec![day]))),
+            ],
+        )
+    }
+
     /// Each city and segment's customers' spending, asked for the
     /// combination `(city, segment)`.
     pub fn cities_and_segments(city: &str, segment: &str) -> Asked {
@@ -182,7 +196,7 @@ impl Asked {
             .iter()
             .map(|(cid, city, joined, cohort, segment)| {
                 format!(
-                    "({cid}, '{city}', {}, TIMESTAMP '{cohort}', '{segment}')",
+                    "({cid}, '{city}', {}, TIMESTAMP '{cohort}', '{segment}', DATE '{cohort}')",
                     day(*joined)
                 )
             })
@@ -195,7 +209,7 @@ impl Asked {
             "DROP TABLE orders".into(),
             "DROP TABLE users".into(),
             "CREATE TABLE customers (cid BIGINT, city VARCHAR, joined TIMESTAMP, cohort TIMESTAMP, \
-             segment VARCHAR)"
+             segment VARCHAR, signup DATE)"
                 .into(),
             format!("INSERT INTO customers VALUES {}", customers.join(", ")),
             "CREATE TABLE transactions (tid BIGINT, cid BIGINT, amount DOUBLE, paid TIMESTAMP)"
@@ -301,6 +315,7 @@ pub fn shop() -> Frames {
             time().with_name("joined"),
             time().with_name("cohort"),
             Field::new("segment", DataType::Utf8, true),
+            Field::new("signup", DataType::Date32, true),
         ],
         vec![
             ints(CUSTOMERS.iter().map(|c| c.0).collect()),
@@ -313,6 +328,12 @@ pub fn shop() -> Frames {
             )),
             Arc::new(StringArray::from(
                 CUSTOMERS.iter().map(|c| c.4).collect::<Vec<_>>(),
+            )),
+            Arc::new(Date32Array::from(
+                CUSTOMERS
+                    .iter()
+                    .map(|c| i32::try_from(cohort_ns(c.3) / DAY_NS).unwrap())
+                    .collect::<Vec<_>>(),
             )),
         ],
     );

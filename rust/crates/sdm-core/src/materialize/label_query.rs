@@ -220,10 +220,20 @@ pub(crate) async fn extract(
     // fold into, as a key of several columns is.
     let value_folds = values::folds(&value_tables);
     if !value_folds.is_empty() {
+        let timed = values::timed_parts(&value_tables, &graph, &folds);
         folds.extend(value_folds.iter().cloned());
         schema.folds.extend(value_folds);
         if frames.is_none() {
-            asker.fold(crate::folding::Folds::new(&folds, &inputs.description));
+            let reader = crate::describe::text_reader(&inputs.facts)?;
+            let utc = asker.capabilities()?.text_times == Some(TextTimes::ClientRules);
+            asker.fold(
+                crate::folding::Folds::new(&folds, &inputs.description).times_of(
+                    &inputs.description,
+                    &timed,
+                    reader,
+                    utc,
+                ),
+            );
         }
     }
     let validation = validation.for_engine(&schema);

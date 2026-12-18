@@ -4626,10 +4626,18 @@ pub(crate) async fn one(
     // columns is, by the engine and from a source.
     let value_folds = values::folds(&value_tables);
     if !value_folds.is_empty() {
+        let timed = values::timed_parts(&value_tables, &graph, &folds);
         folds.extend(value_folds.iter().cloned());
         query_schema.folds.extend(value_folds);
         if frames.is_none() {
-            asker.fold(crate::folding::Folds::new(&folds, &description));
+            let reader = crate::describe::text_reader(&facts)?;
+            let utc = asker.capabilities()?.text_times == Some(TextTimes::ClientRules);
+            asker.fold(crate::folding::Folds::new(&folds, &description).times_of(
+                &description,
+                &timed,
+                reader,
+                utc,
+            ));
         }
     }
     let validation = validation.for_engine(&query_schema);
