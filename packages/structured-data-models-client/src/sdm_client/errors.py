@@ -188,6 +188,11 @@ class NimRequestError(StructuredDataError):
         status_code: The HTTP status the NIM returned.
     """
 
+    #: The size in bytes of the request body the NIM refused, where the
+    #: transport that sent it recorded it, so a refusal of its size can say
+    #: how large it was; none otherwise.
+    _request_bytes: int | None = None
+
     def __init__(
         self,
         status_code: int,

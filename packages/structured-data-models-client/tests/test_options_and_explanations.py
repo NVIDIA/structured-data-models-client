@@ -600,6 +600,136 @@ def test_a_key_of_several_columns_is_shown_as_its_columns():
     assert 'exclude_cols_dict' not in said
 
 
+# --- a request refused for its size -----------------------------------------
+
+#: The service's refusal of a body over its limit, as it words it.
+TOO_LARGE = 'request body exceeds configured limit 31457280 bytes'
+#: What a request the client makes for a group is called on the wire: a
+#: table of values and a membership table.
+GROUP_TABLES = (
+    '__kumo_values_' + b'customers'.hex() + '_' + b'city'.hex(),
+    '__kumo_members_'
+    + '_'.join(s.hex() for s in (b'customers', b'gender', b'sales', b'id')),
+)
+
+
+def heavy() -> dict:
+    """A request of 3 entities and 5 context examples. Over both halves,
+    `order_lines` holds 120 rows, `orders` 60 and `customers` 8, and the
+    group's own two tables 80."""
+
+    def table(rows: int) -> dict:
+        return {'columns': ['k'], 'rows': [[i] for i in range(rows)]}
+
+    def half(examples: int, *rows: int) -> dict:
+        names = ('customers', 'orders', 'order_lines', *GROUP_TABLES)
+        return {
+            'instance_table': table(examples),
+            'related_tables': {
+                name: table(n) for name, n in zip(names, rows, strict=True)
+            },
+        }
+
+    return {
+        'context': half(5, 5, 40, 90, 30, 20),
+        'predict': half(3, 3, 20, 30, 20, 10),
+    }
+
+
+def too_large(sent: int | None = 41_836_520) -> NimRequestError:
+    """The service's refusal of a body of `sent` bytes, as the transport
+    that sent it records the size."""
+    error = NimRequestError(413, code='PAYLOAD_TOO_LARGE', message=TOO_LARGE)
+    error._request_bytes = sent
+    return error
+
+
+#: What every refusal for size advises.
+SMALLER = (
+    'Ask for fewer entities per call (rows_per_call), fewer context '
+    'examples (num_context_samples), fewer hops (num_hops) or fewer rows '
+    'per hop (num_neighbors).'
+)
+
+
+def test_a_request_refused_for_its_size_says_what_it_held():
+    """A request refused as too large keeps the service's sentence, then
+    says how large it was, its entities and context examples, its three
+    largest tables, and what makes a request smaller.
+
+    Assumptions:
+    - The transport recorded the 41,836,520 bytes it sent.
+    - The tables a group's request is given go by `the group's own
+      tables`, never by their internal names.
+    """
+    explained = RelationalAdapter().explain_error(too_large(), heavy())
+
+    assert isinstance(explained, NimRequestError)
+    assert explained.message == (
+        f'{TOO_LARGE}. This request was 41.8 MB. It held 3 entities and 5 '
+        'context examples. Its largest tables were order_lines (120 rows), '
+        "the group's own tables (80 rows) and orders (60 rows). " + SMALLER
+    )
+    assert str(explained).startswith(f'[413 PAYLOAD_TOO_LARGE] {TOO_LARGE}.')
+    assert '__kumo_' not in explained.message
+
+
+def test_a_size_no_transport_recorded_is_not_said():
+    """Where the transport did not record the bytes it sent, the request's
+    size is left out, and the rest is said.
+
+    Assumptions:
+    - The same request as `test_a_request_refused_for_its_size_says_what_it_held`.
+    """
+    explained = RelationalAdapter().explain_error(too_large(None), heavy())
+
+    assert isinstance(explained, NimRequestError)
+    assert explained.message.startswith(
+        f'{TOO_LARGE}. It held 3 entities and 5 context examples.'
+    )
+    assert 'MB' not in explained.message
+
+
+def test_a_refusal_of_another_kind_is_left_as_the_service_gave_it():
+    """A refusal that is not of the request's size is left alone, however
+    large the request.
+
+    Assumptions:
+    - The same request as `test_a_request_refused_for_its_size_says_what_it_held`.
+    """
+    error = refusal('Unexpected server error.', status=500)
+
+    assert RelationalAdapter().explain_error(error, heavy()) is error
+
+
+def test_the_size_said_is_that_of_the_body_sent(requests_mock):
+    """Over HTTP, the size said is that of the body the client sent.
+
+    Assumptions:
+    - The endpoint refuses every call with a 413 and the service's words.
+    """
+    from sdm_client import SDMClient
+
+    requests_mock.post(
+        'http://localhost/v1/predictions',
+        status_code=413,
+        json={'code': 'PAYLOAD_TOO_LARGE', 'detail': TOO_LARGE},
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        request = gather(graph())
+    with SDMClient('http://localhost', max_retries=0) as client:
+        with pytest.raises(NimRequestError) as refused:
+            client.predict(request, model=KumoRelational())
+
+    sent = len(requests_mock.last_request.body)
+    assert refused.value.message.startswith(
+        f'{TOO_LARGE}. This request was {sent / 1_000_000:.1f} MB. It held '
+        '2 entities and '
+    )
+    assert refused.value.message.endswith(SMALLER)
+
+
 # --- an override is held to the limits the query was -----------------------
 
 

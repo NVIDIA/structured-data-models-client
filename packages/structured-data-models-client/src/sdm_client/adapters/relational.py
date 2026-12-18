@@ -82,7 +82,12 @@ class RelationalAdapter:
     def explain_error(
         self, error: Exception, payload: dict[str, Any]
     ) -> Exception:
-        r"""Name the columns behind a semantic-type or cardinality refusal.
+        r"""Name the columns behind a semantic-type or cardinality refusal,
+        and say what a request refused for its size held.
+
+        A request refused as too large (``413``) gets only the service's
+        sentence, after the whole body was sent. :class:`_TooLarge` adds
+        how large it was, what it held, and what makes a request smaller.
 
         ``semantic type 'text' is unsupported`` is true and unactionable:
         ``Schema.from_data`` marks any string column with more than 64 distinct
@@ -97,6 +102,17 @@ class RelationalAdapter:
         already categorical, telling their owner to make them categorical
         would be advice that changes nothing.
         """
+        if (
+            getattr(error, 'status_code', None) == 413
+            or getattr(error, 'code', None) == 'PAYLOAD_TOO_LARGE'
+        ):
+            sent = getattr(error, '_request_bytes', None)
+            return _reworded(
+                error,
+                _TooLarge(payload, sent).message(
+                    getattr(error, 'message', error)
+                ),
+            )
         said = str(error)
         named = _UNSUPPORTED_STYPE.search(said)
         if named is None:
@@ -378,6 +394,101 @@ class _Cardinality:
         for wire, table in tables.items():
             if isinstance(table, Mapping):
                 yield wire, table
+
+
+class _TooLarge:
+    r"""What a request the service refused for its size held, and what makes
+    a request smaller.
+
+    Each fact is the request's own: the size of the body sent, where the
+    transport that sent it recorded it; its entities and context examples;
+    and its largest tables by rows, both halves counted. The service's limit
+    is not read: its own sentence says it.
+    """
+
+    #: How many of the largest tables a message names.
+    SHOWN = 3
+    #: The name the tables the client makes for a group go by.
+    GROUP_TABLES = "the group's own tables"
+
+    def __init__(self, payload: Mapping[str, Any], sent: int | None) -> None:
+        self._payload = payload
+        self._sent = sent
+
+    def message(self, service: object) -> str:
+        r"""``service``'s sentence, then what the request held and the
+        options that make a request smaller."""
+        said = str(service)
+        sentences = [said + ('' if said.endswith('.') else '.')]
+        if self._sent is not None:
+            sentences.append(
+                f'This request was {self._sent / 1_000_000:.1f} MB.'
+            )
+        held = [
+            _counted(count, one, many)
+            for half, one, many in (
+                ('predict', 'entity', 'entities'),
+                ('context', 'context example', 'context examples'),
+            )
+            if (count := self._examples(half)) is not None
+        ]
+        if held:
+            sentences.append(f'It held {_listed(held)}.')
+        largest = self._largest()
+        if largest:
+            tables = 'table was' if len(largest) == 1 else 'tables were'
+            named = [
+                f'{name} ({_counted(rows, "row", "rows")})'
+                for name, rows in largest
+            ]
+            sentences.append(f'Its largest {tables} {_listed(named)}.')
+        sentences.append(
+            'Ask for fewer entities per call (rows_per_call), fewer context '
+            'examples (num_context_samples), fewer hops (num_hops) or fewer '
+            'rows per hop (num_neighbors).'
+        )
+        return ' '.join(sentences)
+
+    def _examples(self, half: str) -> int | None:
+        r"""How many examples the request's ``half`` holds; none where it
+        sends no such half."""
+        section = self._payload.get(half)
+        table = (
+            section.get('instance_table')
+            if isinstance(section, Mapping)
+            else None
+        )
+        rows = table.get('rows') if isinstance(table, Mapping) else None
+        return len(rows) if isinstance(rows, list) else None
+
+    def _largest(self) -> list[tuple[str, int]]:
+        r"""The request's largest tables by their rows in both halves, as the
+        caller names them: the tables the client makes for a group as one,
+        by :data:`GROUP_TABLES`."""
+        rows: dict[str, int] = {}
+        for half in ('context', 'predict'):
+            section = self._payload.get(half)
+            related = (
+                section.get('related_tables')
+                if isinstance(section, Mapping)
+                else None
+            )
+            if not isinstance(related, Mapping):
+                continue
+            for wire, table in related.items():
+                held = table.get('rows') if isinstance(table, Mapping) else None
+                if not isinstance(held, list):
+                    continue
+                name = _shown(wire) or self.GROUP_TABLES
+                rows[name] = rows.get(name, 0) + len(held)
+        ranked = sorted(rows.items(), key=lambda item: item[1], reverse=True)
+        return ranked[: self.SHOWN]
+
+
+def _counted(count: int, one: str, many: str) -> str:
+    r"""``count`` of a thing, its name singular for one: ``1 row``,
+    ``1,200 rows``."""
+    return f'{count:,} {one if count == 1 else many}'
 
 
 def _shown(name: str) -> str | None:

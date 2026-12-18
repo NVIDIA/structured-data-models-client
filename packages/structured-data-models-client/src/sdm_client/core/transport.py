@@ -861,7 +861,11 @@ class Transport:
         except requests.RequestException as error:
             raise _failed_to_reach(error, url, self._timeout) from error
         if status_code >= 400:
-            raise _to_nim_error(status_code, content)
+            refused = _to_nim_error(status_code, content)
+            # What was sent, for an adapter to say how large a request
+            # refused for its size was.
+            refused._request_bytes = len(body)
+            raise refused
         return content
 
 
