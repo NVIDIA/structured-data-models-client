@@ -662,6 +662,43 @@ fn a_source_reading_membership_relations_builds_the_group_s_rows() {
     }
 }
 
+/// The labels read a group's membership rows only within the widest
+/// window of the group's examples: on a source, the label read of the
+/// sales is seeded with the sales those windows can hold, not with every
+/// sale of each labelled group.
+///
+/// Assumptions:
+/// - Asked at 2024-03-31 on both shops, so the context's anchors are
+///   2023-12-02, 2024-01-01, 2024-01-31 and 2024-03-01; a label sums the 30
+///   days after its anchor.
+/// - Counted by hand: (F, 1), and (F, 2) on the bridge shop, are examples
+///   at all four anchors. Their widest window, 2023-12-02 to 2024-03-31,
+///   holds sales 3 (2024-02-20) and 5 (2024-03-11), not sale 1
+///   (2023-11-22). (M, 2) is an example at 2024-03-01 only; its one sale,
+///   2 (2024-02-10), is before that window. So each label read is seeded
+///   with 2 sales, where reading every membership row seeds 4.
+/// - The membership rows are held in memory, so the source sees only the
+///   label read of the sales. Frames and the memory provider record no
+///   seeds; the core's own test shows the bound on frames.
+#[test]
+fn the_label_read_is_seeded_only_with_the_sales_in_the_examples_widest_window() {
+    let shops = [
+        Asked::genders_and_promotions(&BOTH),
+        Asked::genders_and_bridged_promotions(&[("F", 1), ("F", 2), ("M", 2)]),
+    ];
+    for asked in &shops {
+        for run in asked.runs(A_MONTH_LATER, &["duckdb", "sqlite"]) {
+            let seeds = run.windowed_seeds("sales");
+            assert!(
+                !seeds.is_empty() && seeds.iter().all(|&keys| keys == 2),
+                "{} {}: {seeds:?}",
+                run.source,
+                asked.query
+            );
+        }
+    }
+}
+
 /// Both routes give the same rows: on the bridge shop, whose sale 4 has no
 /// promotion, the sources that build the group's rows (DuckDB, SQLite)
 /// send the same groups, membership rows, sales and labels as the runs

@@ -7750,7 +7750,8 @@ impl Labelling<'_> {
                 );
                 continue;
             }
-            let seeded = seeded(self.asker, self.times, fetch, &keys).await?;
+            let windows = Some((starts.as_deref(), ends.as_slice()));
+            let seeded = seeded(self.asker, self.times, fetch, &keys, windows).await?;
             let mut pending = vec![(0..seeded.walked.groups).collect::<Vec<usize>>()];
             let mut whole: Option<Folded> = None;
             while let Some(chosen) = pending.pop() {
@@ -8044,7 +8045,8 @@ async fn fetch_rows(
     starts: Option<Vec<i64>>,
     ends: Vec<i64>,
 ) -> Result<Fetched, CoreError> {
-    let seeded = seeded(asker, times, fetch, &keys).await?;
+    let windows = Some((starts.as_deref(), ends.as_slice()));
+    let seeded = seeded(asker, times, fetch, &keys, windows).await?;
     let all: Vec<usize> = (0..seeded.walked.groups).collect();
     chunk_rows(asker, times, fetch, &seeded, &all, starts.as_deref(), &ends)
         .await?
@@ -8061,17 +8063,23 @@ struct Seeded {
     unreached: Vec<usize>,
 }
 
+/// [`Seeded`] for the examples whose entities are `keys`, each example's
+/// window, where given, as `(starts, ends)`: a window open to the past has
+/// no starts.
 async fn seeded(
     asker: &Asker,
     times: &Times,
     fetch: &Fetch<'_>,
     keys: &ArrayRef,
+    windows: Option<(Option<&[i64]>, &[i64])>,
 ) -> Result<Seeded, CoreError> {
     // The distinct entities, and which each example is. Repeated examples
     // of one entity share the entire walk, including its key budget.
     let (entities, of_example) = distinct_keys(keys)?;
     let origins: Vec<Option<usize>> = (0..entities.len()).map(Some).collect();
-    let walked = walk(asker, times, fetch, &entities, &origins).await?;
+    let widest =
+        windows.map(|(starts, ends)| Widest::of(&of_example, entities.len(), starts, ends));
+    let walked = walk(asker, times, fetch, &entities, &origins, widest.as_ref()).await?;
     let mut examples_of_group: Vec<Vec<usize>> = vec![Vec::new(); walked.groups];
     let mut unreached: Vec<usize> = Vec::new();
     let mut group_of_example: Vec<Option<usize>> = vec![None; of_example.len()];
@@ -8345,6 +8353,7 @@ async fn walk(
     fetch: &Fetch<'_>,
     entities: &ArrayRef,
     of_example: &[Option<usize>],
+    widest: Option<&Widest>,
 ) -> Result<Walked, CoreError> {
     // The keys held at the table each hop reaches, of the column the next
     // joins on there, and the pairs: (entity, key) on the climb, (group,
@@ -8358,12 +8367,23 @@ async fn walk(
         .collect();
     let mut unreached = vec![false; examples];
     let mut grouped = None;
-    for hop in fetch.hops()? {
+    let hops = fetch.hops()?;
+    // A group's membership rows are each dated by the summed row they link
+    // to. Where the window counts by that date, a row outside the widest
+    // window of the group's examples reaches no label, and is not read.
+    let bounded = widest
+        .filter(|_| hops.len() == 1 && fetch.table.time_column == fetch.tables[0].time_column);
+    for hop in hops {
         if !hop.climbing && grouped.is_none() {
             grouped = Some(turned(&mut pairs, examples, current.len()));
         }
         let read = &hop.read;
-        let (found, of) = step_rows(asker, times, read, &current, &hop.to).await?;
+        let (found, of) = match bounded {
+            Some(widest) if is_membership(read) => {
+                member_rows(asker, times, read, &current, &hop.to, widest).await?
+            }
+            _ => step_rows(asker, times, read, &current, &hop.to).await?,
+        };
         let table = read.table.name.as_str();
         (current, pairs) = paired_with_limit(
             &pairs,
@@ -8424,6 +8444,92 @@ fn unreach(pairs: &[(usize, usize)], unreached: &mut [bool]) {
     for (flag, reached) in unreached.iter_mut().zip(reached) {
         *flag |= !reached;
     }
+}
+
+/// The widest window the examples of each entity ask of a route's
+/// aggregated table: the earliest start, none where the windows are open
+/// to the past, and the latest end.
+struct Widest {
+    starts: Option<Vec<i64>>,
+    ends: Vec<i64>,
+}
+
+impl Widest {
+    /// The widest window of each of `entities` entities, over the examples
+    /// `of_example` names, each asking `starts` (where given) and `ends`.
+    fn of(
+        of_example: &[Option<usize>],
+        entities: usize,
+        starts: Option<&[i64]>,
+        ends: &[i64],
+    ) -> Widest {
+        let mut widest = Widest {
+            starts: starts.map(|_| vec![i64::MAX; entities]),
+            ends: vec![i64::MIN; entities],
+        };
+        for (example, entity) in of_example.iter().enumerate() {
+            let Some(entity) = *entity else {
+                continue;
+            };
+            widest.ends[entity] = widest.ends[entity].max(ends[example]);
+            if let (Some(widest), Some(starts)) = (&mut widest.starts, starts) {
+                widest[entity] = widest[entity].min(starts[example]);
+            }
+        }
+        widest
+    }
+}
+
+/// Whether `read` reads a group's membership rows by the group's key: a
+/// table the run makes, dated by the rows it counts.
+fn is_membership(read: &HopRead<'_>) -> bool {
+    read.by.is_some()
+        && read.table.time_column.is_some()
+        && matches!(
+            names::decode(&read.table.name),
+            Some(names::Hidden::MemberTable(_))
+        )
+}
+
+/// [`step_rows`] of a group's membership rows ([`is_membership`]): only
+/// those dated within each key's widest window ([`Widest`]), by one
+/// windowed read.
+async fn member_rows(
+    asker: &Asker,
+    times: &Times,
+    read: &HopRead<'_>,
+    keys: &ArrayRef,
+    column: &str,
+    widest: &Widest,
+) -> Result<(ArrayRef, Vec<Option<usize>>), CoreError> {
+    let table = read.table;
+    let (Some(edge), Some(time)) = (read.by, table.time_column.as_deref()) else {
+        return Err(internal("a membership read names no link or date"));
+    };
+    let columns = vec![column.to_owned()];
+    let starts = widest.starts.as_deref();
+    let (rows, batch) = match &times.frames {
+        Some(frames) => frames.linked_within(edge, time, keys, starts, &widest.ends, &columns)?,
+        None => {
+            let mut seed_times = vec![(SEED_END, widest.ends.clone())];
+            seed_times.extend(widest.starts.clone().map(|starts| (SEED_START, starts)));
+            let seeds = sample::seeds(Arc::clone(keys), seed_times)?;
+            let request = sample::by_time(
+                table,
+                &read.from,
+                columns,
+                key_set(asker, seeds)?,
+                starts.is_some(),
+            )?;
+            let request = times.windowed(asker, table, request).await?;
+            let rows = one_batch(&route_rows(asker, request).await?)?;
+            let batch = batches(&rows, keys.len())?;
+            (rows, batch)
+        }
+    };
+    let rows = times.read_ordered(asker, table, rows, None)?;
+    let found = Arc::clone(named(&rows, column)?);
+    Ok((found, batch.into_iter().map(Some).collect()))
 }
 
 /// The value of `column` of each row of `read`'s table the keys held reach,
@@ -9414,7 +9520,7 @@ mod tests {
             let examples = 1000;
             let keys: ArrayRef = Arc::new(Int64Array::from(vec![1; examples]));
             let ends = vec![2; examples];
-            let shared = seeded(&asker, &times, &fetch, &keys).await?;
+            let shared = seeded(&asker, &times, &fetch, &keys, None).await?;
             // A route walks one identity, however many anchors reuse it,
             // then maps that identity's group to every example.
             assert_eq!(shared.walked.group_of, [Some(0)]);
@@ -9473,6 +9579,194 @@ mod tests {
             available: 16 * 1024 * 1024,
             read_from: MemoryReading::Cgroup,
         }));
+        assert!(matches!(
+            run.next().unwrap(),
+            sdm_contract::Step::Done { .. }
+        ));
+    }
+
+    /// A group's membership rows are read only within the widest window of
+    /// the group's examples: walked from the groups, the route reaches the
+    /// sales those windows can hold; read with no windows, it reaches every
+    /// sale of each group.
+    ///
+    /// Assumptions:
+    /// - The shop of `group_across_tables.rs`, days counted from
+    ///   2024-03-01: (F, 1) holds sales 1 (-100), 3 (-10) and 5 (10);
+    ///   (M, 2) holds sale 2 (-20).
+    /// - Examples: (F, 1) at days -90, -60, -30 and 0, (M, 2) at day 0, each
+    ///   over the 30 days after it.
+    /// - Counted by hand: (F, 1)'s widest window, days -90 to 30, holds
+    ///   sales 3 and 5; (M, 2)'s, days 0 to 30, holds none.
+    #[test]
+    fn a_group_s_membership_rows_are_read_within_its_examples_widest_window() {
+        use arrow_array::{Float64Array, Int64Array, StringArray, TimestampNanosecondArray};
+        use sdm_contract::ops::DescribedColumn;
+        const DAY: i64 = 86_400 * 1_000_000_000;
+        const ANCHOR: i64 = 1_709_251_200 * 1_000_000_000;
+        let at = |days: i64| ANCHOR + days * DAY;
+        let time = ColumnType::Timestamp {
+            unit: Unit::Ns,
+            zone: None,
+        };
+        let table = |name: &str, key: &str, columns: &[(&str, ColumnType, Stype)]| Table {
+            name: name.into(),
+            source: sdm_contract::data::Relation::of(vec![name.into()]),
+            columns: columns
+                .iter()
+                .map(|(name, received, stype)| DescribedColumn {
+                    name: (*name).into(),
+                    received: received.clone(),
+                    dtype: Dtype::Unsupported,
+                    stype: *stype,
+                    timestamp_format: None,
+                    stype_before_key: None,
+                    nullable: true,
+                    unique: false,
+                    declared_type: None,
+                    catalog: None,
+                    exact_number: None,
+                })
+                .collect(),
+            primary_key: Some(key.into()),
+            time_column: columns
+                .iter()
+                .find(|(_, _, stype)| *stype == Stype::Timestamp)
+                .map(|(name, _, _)| (*name).to_owned()),
+            later_time_columns: Vec::new(),
+            unique_columns: Vec::new(),
+            end_time_column: None,
+        };
+        let parts = [("customers", "gender"), ("promotions", "promotion_id")]
+            .map(|(table, column)| (table.to_owned(), column.to_owned()));
+        let (groups, members) = (names::group_table(&parts), names::member_table(&parts));
+        let to_sale = GraphLink::one(&members, names::MEMBER_ROW, "sales", "sale_id");
+        let to_group = GraphLink::one(&members, names::MEMBER_GROUP, &groups, "group");
+        let graph = Graph {
+            tables: vec![
+                table(
+                    "sales",
+                    "sale_id",
+                    &[
+                        ("sale_id", ColumnType::Int64, Stype::Id),
+                        ("amount", ColumnType::Float64, Stype::Numerical),
+                        ("sold_at", time.clone(), Stype::Timestamp),
+                    ],
+                ),
+                table(
+                    &members,
+                    names::MEMBER_KEY,
+                    &[
+                        (names::MEMBER_KEY, ColumnType::Int64, Stype::Id),
+                        (names::MEMBER_ROW, ColumnType::Int64, Stype::Id),
+                        (names::MEMBER_GROUP, ColumnType::Utf8, Stype::Id),
+                        ("sold_at", time, Stype::Timestamp),
+                    ],
+                ),
+                table(&groups, "group", &[("group", ColumnType::Utf8, Stype::Id)]),
+            ],
+            edges: vec![to_sale.clone(), to_group.clone()],
+        };
+        let sales = RecordBatch::try_from_iter([
+            (
+                "sale_id",
+                Arc::new(Int64Array::from(vec![1, 2, 3, 5])) as ArrayRef,
+            ),
+            (
+                "amount",
+                Arc::new(Float64Array::from(vec![10.0, 20.0, 40.0, 160.0])) as ArrayRef,
+            ),
+            (
+                "sold_at",
+                Arc::new(TimestampNanosecondArray::from(vec![
+                    at(-100),
+                    at(-20),
+                    at(-10),
+                    at(10),
+                ])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let rows = RecordBatch::try_from_iter([
+            (
+                names::MEMBER_KEY,
+                Arc::new(Int64Array::from(vec![0, 1, 2, 3])) as ArrayRef,
+            ),
+            (
+                names::MEMBER_ROW,
+                Arc::new(Int64Array::from(vec![1, 3, 5, 2])) as ArrayRef,
+            ),
+            (
+                names::MEMBER_GROUP,
+                Arc::new(StringArray::from(vec!["F 1", "F 1", "F 1", "M 2"])) as ArrayRef,
+            ),
+            (
+                "sold_at",
+                Arc::new(TimestampNanosecondArray::from(vec![
+                    at(-100),
+                    at(-10),
+                    at(10),
+                    at(-20),
+                ])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let named_groups = RecordBatch::try_from_iter([(
+            "group",
+            Arc::new(StringArray::from(vec!["F 1", "M 2"])) as ArrayRef,
+        )])
+        .unwrap();
+        let mut run = crate::run::Run::new(|asker| async move {
+            let mut times = Times::for_frames(Reader::new(2024));
+            times.frames = Some(frames::FrameGraph::for_test(
+                &graph,
+                BTreeMap::from([
+                    ("sales".into(), sales),
+                    (members.clone(), rows),
+                    (groups.clone(), named_groups),
+                ]),
+            )?);
+            let fetch = Fetch {
+                table: Cow::Borrowed(graph.table("sales").unwrap()),
+                time: None,
+                path: JoinPath::new("sales", &groups, vec![to_sale, to_group], vec![false, true]),
+                tables: vec![
+                    graph.table("sales").unwrap(),
+                    graph.table(&members).unwrap(),
+                    graph.table(&groups).unwrap(),
+                ],
+                start: Some(Offset::of(0, TimeUnit::Days)),
+                end: Offset::of(30, TimeUnit::Days),
+                columns: BTreeSet::from(["amount".into(), "sold_at".into()]),
+                references: vec![],
+            };
+            let keys: ArrayRef =
+                Arc::new(StringArray::from(vec!["F 1", "F 1", "F 1", "F 1", "M 2"]));
+            let starts: Vec<i64> = [-90, -60, -30, 0, 0].map(at).to_vec();
+            let ends: Vec<i64> = [-60, -30, 0, 30, 30].map(at).to_vec();
+            let reached = |seeded: Seeded| {
+                let mut sales = seeded
+                    .walked
+                    .keys
+                    .as_primitive::<Int64Type>()
+                    .values()
+                    .to_vec();
+                sales.sort_unstable();
+                sales
+            };
+            let windows = Some((Some(starts.as_slice()), ends.as_slice()));
+            let bounded = seeded(&asker, &times, &fetch, &keys, windows).await?;
+            assert_eq!(reached(bounded), [3, 5]);
+            let every = seeded(&asker, &times, &fetch, &keys, None).await?;
+            assert_eq!(reached(every), [1, 2, 3, 5]);
+            Ok(sdm_contract::ops::OperationResult::ValidateQuery(
+                sdm_contract::ops::QueryValidation {
+                    accepted: true,
+                    diagnostics: vec![],
+                    query: None,
+                },
+            ))
+        });
         assert!(matches!(
             run.next().unwrap(),
             sdm_contract::Step::Done { .. }

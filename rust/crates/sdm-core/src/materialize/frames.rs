@@ -55,6 +55,21 @@ impl Drop for Lease {
         self.0.0.busy.store(false, Ordering::Release);
     }
 }
+
+/// Each seed's window, after its `starts` where given and not after its
+/// `ends`, by whole seconds: the start's own second held, so the read
+/// holds every row the exact bounds hold.
+fn by_seconds(starts: Option<&[i64]>, ends: &[i64]) -> Vec<TemporalWindow> {
+    let seconds = |at: i64| i128::from(at.div_euclid(1_000_000_000));
+    ends.iter()
+        .enumerate()
+        .map(|(seed, &hi)| TemporalWindow {
+            lower: starts.map(|starts| seconds(starts[seed]) - 1),
+            upper: seconds(hi),
+        })
+        .collect()
+}
+
 impl FrameGraph {
     #[cfg(test)]
     pub(super) fn for_test(
@@ -302,15 +317,7 @@ impl FrameGraph {
     ) -> Result<Read, CoreError> {
         // This coarse scan must include the lower bound's second; labels
         // apply the exact exclusive nanosecond bound afterward.
-        let seconds = |at: i64| i128::from(at.div_euclid(1_000_000_000));
-        let windows = ends
-            .iter()
-            .enumerate()
-            .map(|(seed, &hi)| TemporalWindow {
-                lower: starts.map(|starts| seconds(starts[seed]) - 1),
-                upper: seconds(hi),
-            })
-            .collect::<Vec<_>>();
+        let windows = by_seconds(starts, ends);
         let columns = fetch.table.ordered(&fetch.columns);
         let time = fetch
             .table
@@ -358,6 +365,27 @@ impl FrameGraph {
             .0
             .snapshot
             .keyed_rows(&table.name, column, keys, columns)?;
+        Ok((selected.rows, selected.batch))
+    }
+    /// The rows of `edge.child` whose link holds each of `keys` and whose
+    /// `date` is after its `starts`, where given, and not after its `ends`,
+    /// `columns` of them, each with its key's position. Read by whole
+    /// seconds, as [`FrameGraph::fetch`] reads: a row just past a bound
+    /// may come too.
+    pub(super) fn linked_within(
+        &self,
+        edge: &GraphLink,
+        date: &str,
+        keys: &ArrayRef,
+        starts: Option<&[i64]>,
+        ends: &[i64],
+        columns: &[String],
+    ) -> Result<(RecordBatch, Vec<usize>), CoreError> {
+        let windows = by_seconds(starts, ends);
+        let selected = self
+            .0
+            .snapshot
+            .temporal_rows(edge, date, keys, &windows, columns)?;
         Ok((selected.rows, selected.batch))
     }
     pub(super) fn linked(

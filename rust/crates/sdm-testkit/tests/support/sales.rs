@@ -70,15 +70,50 @@ pub struct Asked {
 
 /// What a materialize on one source gave: its payload, its warnings, each
 /// as `{"code", "fields"}`, and the requests it read the source with, none
-/// on frames.
+/// on frames; and what the source's driver ran, none on frames and the
+/// memory provider.
 pub struct Run {
     pub source: &'static str,
     pub payload: Value,
     pub warnings: Vec<Value>,
     pub fetches: Vec<Value>,
+    driver: Option<Value>,
 }
 
 impl Run {
+    /// How many keys each windowed read of `table` was seeded with, in the
+    /// order read: each key set the source's driver bound with a window's
+    /// `end` among its columns, for a statement joining `table`. None on
+    /// frames and the memory provider.
+    pub fn windowed_seeds(&self, table: &str) -> Vec<u64> {
+        let Some(capture) = self.driver.as_ref().map(|driver| &driver["capture"]) else {
+            return Vec::new();
+        };
+        let listed = |field: &str| capture[field].as_array().cloned().unwrap_or_default();
+        let joined = format!("JOIN \"{table}\" t");
+        let reads: Vec<u64> = listed("statements")
+            .iter()
+            .filter(|statement| {
+                statement["sql"]
+                    .as_str()
+                    .is_some_and(|sql| sql.contains(&joined))
+            })
+            .filter_map(|statement| statement["handle"].as_u64())
+            .collect();
+        listed("bindings")
+            .iter()
+            .filter(|bound| {
+                bound["handle"]
+                    .as_u64()
+                    .is_some_and(|handle| reads.contains(&handle))
+                    && bound["values"]["columns"]
+                        .as_array()
+                        .is_some_and(|columns| columns.iter().any(|c| c == "end"))
+            })
+            .filter_map(|bound| bound["rows"].as_u64())
+            .collect()
+    }
+
     /// Each request read, as `(kind, table's name parts joined by dots,
     /// whether the table is a membership relation, the columns read)`.
     pub fn requests(&self) -> Vec<(String, String, bool, Vec<String>)> {
@@ -363,6 +398,7 @@ impl Asked {
                             payload,
                             warnings,
                             fetches: Vec::new(),
+                            driver: None,
                         };
                     }
                     "duckdb" => host::run(&given, &bases),
@@ -379,6 +415,7 @@ impl Asked {
                     payload: materialized["payload"].clone(),
                     warnings: observed.warnings,
                     fetches: observed.fetches,
+                    driver: observed.driver,
                 }
             })
             .collect()
