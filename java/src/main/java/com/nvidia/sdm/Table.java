@@ -28,6 +28,12 @@ public final class Table {
   private final List<String> uniqueColumns;
   private final List<String> laterTimeColumns;
 
+  /** Where its types and key came from, as the schema that handed it out recorded it; null for none. */
+  private final Marks marks;
+
+  /** Whether the client picked the key, and the columns whose type the caller gave (null: not known). */
+  private record Marks(boolean keyInferred, java.util.Set<String> declared) {}
+
   Table(String name, String sourceName, List<Column> columns, List<String> primaryKey, String timeColumn, Long duplicateKeys) {
     this(name, sourceName, columns, primaryKey, timeColumn, null, duplicateKeys);
   }
@@ -67,13 +73,37 @@ public final class Table {
     this.timeColumn = timeColumn;
     this.endTimeColumn = endTimeColumn;
     this.duplicateKeys = duplicateKeys;
+    this.marks = null;
+  }
+
+  /** {@code table} carrying {@code marks}. */
+  private Table(Table table, Marks marks) {
+    this.name = table.name;
+    this.sourceName = table.sourceName;
+    this.columns = table.columns;
+    this.primaryKey = table.primaryKey;
+    this.timeColumn = table.timeColumn;
+    this.endTimeColumn = table.endTimeColumn;
+    this.duplicateKeys = table.duplicateKeys;
+    this.calculatedColumns = table.calculatedColumns;
+    this.uniqueColumns = table.uniqueColumns;
+    this.laterTimeColumns = table.laterTimeColumns;
+    this.marks = marks;
+  }
+
+  /** This table, its report saying where its types and key came from, as its schema recorded it. */
+  Table marked(boolean keyInferred, java.util.Set<String> declared) {
+    return new Table(this, new Marks(keyInferred, declared == null ? null : java.util.Set.copyOf(declared)));
   }
 
   List<java.util.Map<String, Object>> calculatedColumns() { return calculatedColumns; }
 
-  /** Snapshot metadata locally, without reading rows. */
+  /**
+   * Snapshot metadata locally, without reading rows: a table of a schema marked with where its types
+   * and key came from, where the schema recorded it.
+   */
   public TableMetadata metadataReport() {
-    return new TableMetadata(name, columns.stream().map(c -> new ColumnMetadata(c.name(), c.dtype(), c.stype())).toList(), primaryKey, timeColumn, endTimeColumn);
+    return marks == null ? metadataReport(false, null) : metadataReport(marks.keyInferred(), marks.declared());
   }
 
   /**

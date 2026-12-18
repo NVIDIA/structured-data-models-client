@@ -9,6 +9,7 @@ import com.nvidia.sdm.internal.ArrowTabular;
 import com.nvidia.sdm.internal.HttpTransport;
 import com.nvidia.sdm.internal.Json;
 import com.nvidia.sdm.internal.NativeCore;
+import com.nvidia.sdm.internal.RelationalRefusals;
 import com.nvidia.sdm.internal.Results;
 import java.security.SecureRandom;
 import java.util.ArrayList;
@@ -169,7 +170,7 @@ public final class SdmClient implements AutoCloseable {
     }
     if (request.direct()) {
       try (Host.Finished finished = ArrowTabular.run("predict", predictionInput(request, model, outputs),
-          Map.of("context", request.contextData(), "predict", request.predictData()), tabularTransport())) {
+          Map.of("context", request.contextData(), "predict", request.predictData()), modelCalls(model, false))) {
         return predicted(finished);
       }
     }
@@ -183,7 +184,7 @@ public final class SdmClient implements AutoCloseable {
     operation.put("inference_asked", request.inferenceAsked());
     if (serving != null) operation.put("model_endpoint", serving.modelEndpoint());
     try (Host.Finished finished = Host.run(operation, request.materialized().attachments(),
-        new Host.Call(null, tabularTransport(), request.materialized().held()))) {
+        new Host.Call(null, modelCalls(model, false), request.materialized().held()))) {
       Results.Predicted value = (Results.Predicted) Results.expect(finished.result(), "predict");
       return new PredictionResult(value.model(), value.requestId(),
           withQuery(read(finished.bytes(value.metadata())), request.resultQuery()), value.outputs(),
@@ -239,11 +240,11 @@ public final class SdmClient implements AutoCloseable {
     try {
       if (!schema.data().isEmpty()) {
         try (RelationalMaterializer materializer = new RelationalMaterializer(schema);
-            Host.Finished finished = materializer.gather(query, options, scoring, tabularTransport())) {
+            Host.Finished finished = materializer.gather(query, options, scoring, modelCalls(KUMO_RELATIONAL, false))) {
           return candidateResult(finished, options.candidates());
         }
       }
-      try (Host.Finished finished = query.gatherSource(schema, options, scoring, tabularTransport())) {
+      try (Host.Finished finished = query.gatherSource(schema, options, scoring, modelCalls(KUMO_RELATIONAL, false))) {
         return candidateResult(finished, options.candidates());
       }
     } catch (StructuredDataException error) {
@@ -286,9 +287,18 @@ public final class SdmClient implements AutoCloseable {
   }
 
   Host.Model tabularTransport() {
+    return modelCalls(null, false);
+  }
+
+  /**
+   * The core's model calls through the transport. A refusal of a call to {@code model} (null: none
+   * named) is explained as Python's adapter for that model explains it: a prediction's, and with
+   * {@code creation} a session's creation, as Python's sessions of a fit explain it.
+   */
+  Host.Model modelCalls(String model, boolean creation) {
     return new Host.Model() {
       public byte[] call(byte[] body) throws Host.TransportFailed, Host.Refused, Host.EndpointFailed {
-        return SdmClient.this.call(body);
+        return SdmClient.this.call(model, body);
       }
       public byte[] call(Object endpoint, byte[] body) throws Host.TransportFailed, Host.Refused, Host.EndpointFailed {
         requireOpen();
@@ -297,9 +307,26 @@ public final class SdmClient implements AutoCloseable {
             "SESSIONS_UNSUPPORTED", Map.of(), null);
         try { return transport.call(endpoint, body); }
         catch (HttpTransport.Failed e) { throw new Host.TransportFailed(); }
-        catch (ModelEndpointException e) { throw new Host.Refused(e::with, e.status()); }
+        catch (ModelEndpointException e) {
+          ModelEndpointException said =
+              creation && "create_session".equals(endpoint) ? explained(model, e, body, body.length) : e;
+          throw new Host.Refused(said::with, said.status());
+        }
       }
     };
+  }
+
+  /**
+   * {@code refused}, saying more where {@code model} is Kumo Relational, as Python's relational
+   * adapter does: what a request refused for its size held, or the keys and features over a
+   * cardinality limit, read from the request's {@code body}; {@code sent} the bytes the transport
+   * sent, which posts the body as it is.
+   */
+  static ModelEndpointException explained(String model, ModelEndpointException refused, byte[] body, long sent) {
+    if (!KUMO_RELATIONAL.equals(model)) return refused;
+    return RelationalRefusals.explained(refused.status(), refused.code(), refused.getMessage(), body, sent)
+        .map(refused::reworded)
+        .orElse(refused);
   }
 
   static PredictionResult predicted(Host.Finished finished) {
@@ -345,10 +372,10 @@ public final class SdmClient implements AutoCloseable {
   }
 
   /**
-   * One call of the core's, through the transport, its refusal kept for the run's end; to a
-   * serving endpoint, its failure handed to the core, which names it.
+   * One call of the core's to {@code model}, through the transport, its refusal explained and kept
+   * for the run's end; to a serving endpoint, its failure handed to the core, which names it.
    */
-  private byte[] call(byte[] body)
+  private byte[] call(String model, byte[] body)
       throws Host.TransportFailed, Host.Refused, Host.EndpointFailed {
     if (serving != null) {
       return serving.post(body);
@@ -358,7 +385,8 @@ public final class SdmClient implements AutoCloseable {
     } catch (HttpTransport.Failed failed) {
       throw new Host.TransportFailed();
     } catch (ModelEndpointException refused) {
-      throw new Host.Refused(refused::with, refused.status());
+      ModelEndpointException said = explained(model, refused, body, body.length);
+      throw new Host.Refused(said::with, said.status());
     }
   }
 

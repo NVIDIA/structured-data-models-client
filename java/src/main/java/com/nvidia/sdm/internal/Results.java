@@ -64,6 +64,11 @@ public final class Results {
     public QueryFacts saying(Object said) {
       return new QueryFacts(entityTable, problemType, windowed, numForecasts, text, compositeEntity, saidOfQuery(said));
     }
+
+    /** These facts, saying nothing of the query: a request's that materialize did not describe. */
+    public QueryFacts unsaid() {
+      return new QueryFacts(entityTable, problemType, windowed, numForecasts, text, compositeEntity, null);
+    }
   }
 
   /** One diagnostic of a query: its code, message and severity. */

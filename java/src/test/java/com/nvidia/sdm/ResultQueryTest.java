@@ -102,6 +102,42 @@ class ResultQueryTest {
     }
   }
 
+  /** {@code query}'s first part, gathered on the in-memory shop. */
+  static Request firstPart(String query, AccuracyReportTest.Shop shop) throws Exception {
+    return materialized(query, shop.schema("frames")).parts().orElseThrow().get(0);
+  }
+
+  /** A forecast of two steps, asked in parts. */
+  static final String FORECAST =
+      "PREDICT SUM(Sales.Amount, 0, 7, days) FORECAST 2 TIMEFRAMES FOR EACH Customers.CustomerKey";
+
+  /**
+   * A part of a forecast, predicted on its own, says nothing of its query, as a part does in
+   * Python: what a result says of its query is materialize's, and a part was not materialized as a
+   * question of its own, so no anchor of its own is known to say.
+   *
+   * <p>Assumptions: the core puts no query in a result's metadata itself.
+   */
+  @Test void aPartPredictedOnItsOwnSaysNoQuery() throws Exception {
+    try (AccuracyReportTest.Shop shop = new AccuracyReportTest.Shop()) {
+      assertNull(said(firstPart(FORECAST, shop), 1.5));
+    }
+  }
+
+  /**
+   * A part saved and read back says nothing of its query either.
+   *
+   * <p>Assumptions: the shop is in memory, so its part can be saved.
+   */
+  @Test void aPartReadBackSaysNoQuery() throws Exception {
+    try (AccuracyReportTest.Shop shop = new AccuracyReportTest.Shop()) {
+      ByteArrayOutputStream saved = new ByteArrayOutputStream();
+      firstPart(FORECAST, shop).writeTo(saved);
+      Request restored = Request.readFrom(new ByteArrayInputStream(saved.toByteArray()));
+      assertNull(said(restored, 1.5));
+    }
+  }
+
   /**
    * A request saved and read back says of its query what it said before, its anchor too, which a
    * request read back takes from what was saved.

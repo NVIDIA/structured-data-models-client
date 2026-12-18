@@ -161,6 +161,42 @@ class ReportsTest {
    * {@code segment}'s type is set, and {@code orders.ts} named the time column.
    */
   @Test void theReportSaysWhereEachTypeAndKeyCameFrom() {
+    Schema schema = marked();
+    MetadataReport report = schema.metadataReport();
+    assertEquals(List.of(
+        "users",
+        "  user_id: int64, ID, type inferred (primary key, inferred)",
+        "  segment: string, categorical, type declared",
+        "orders",
+        "  order_id: int64, ID, type inferred (primary key)",
+        "  ts: timestamp[us], timestamp, type declared (time column)"), report.toText().lines().toList());
+    assertEquals(List.of(true, false), report.tables().stream().map(TableMetadata::primaryKeyInferred).toList());
+    assertEquals(List.of(true, false, true, false), report.tables().stream()
+        .flatMap(table -> table.columns().stream()).map(ColumnMetadata::stypeInferred).toList());
+  }
+
+  /**
+   * A table of a schema reports where its types and key came from, as the schema's report does and
+   * as a table of a schema does in Python.
+   *
+   * <p>Assumptions: the schema of {@link #theReportSaysWhereEachTypeAndKeyCameFrom}.
+   */
+  @Test void aTableOfASchemaSaysWhereItsTypesAndKeyCameFrom() {
+    Schema schema = marked();
+    assertEquals(List.of(
+        "users",
+        "  user_id: int64, ID, type inferred (primary key, inferred)",
+        "  segment: string, categorical, type declared"),
+        schema.table("users").metadataReport().toText().lines().toList());
+    assertEquals(schema.metadataReport().tables(),
+        schema.tables().stream().map(Table::metadataReport).toList());
+  }
+
+  /**
+   * {@code users}, its key picked from its values, {@code segment}'s type set; {@code orders}, its
+   * key named and {@code ts} named its time column.
+   */
+  static Schema marked() {
     Schema schema;
     try (RootAllocator allocator = new RootAllocator()) {
       BigIntVector userId = new BigIntVector("user_id", allocator);
@@ -186,16 +222,6 @@ class ReportsTest {
         tables.values().forEach(org.apache.arrow.vector.table.Table::close);
       }
     }
-    MetadataReport report = schema.metadataReport();
-    assertEquals(List.of(
-        "users",
-        "  user_id: int64, ID, type inferred (primary key, inferred)",
-        "  segment: string, categorical, type declared",
-        "orders",
-        "  order_id: int64, ID, type inferred (primary key)",
-        "  ts: timestamp[us], timestamp, type declared (time column)"), report.toText().lines().toList());
-    assertEquals(List.of(true, false), report.tables().stream().map(TableMetadata::primaryKeyInferred).toList());
-    assertEquals(List.of(true, false, true, false), report.tables().stream()
-        .flatMap(table -> table.columns().stream()).map(ColumnMetadata::stypeInferred).toList());
+    return schema;
   }
 }

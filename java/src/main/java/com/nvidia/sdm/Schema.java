@@ -222,20 +222,25 @@ public final class Schema {
    * type and key came from where the schema recorded it; a schema built by hand records nothing.
    */
   public MetadataReport metadataReport() {
+    return new MetadataReport(tables().stream().map(Table::metadataReport).toList());
+  }
+
+  /**
+   * {@code table} marked with where its types and key came from, as this schema recorded it, so its
+   * own {@link Table#metadataReport} says so, as a table of a schema does in Python.
+   */
+  private Table marked(Table table) {
     Map<String, Object> record = inference == null ? Map.of() : inference;
-    List<?> keyInferred = record.get("key_inferred") instanceof List<?> names ? names : List.of();
-    Map<String, java.util.Set<String>> declared = new LinkedHashMap<>();
+    boolean keyInferred = record.get("key_inferred") instanceof List<?> names && names.contains(table.name());
+    java.util.Set<String> declared = null;
     if (record.get("stype_declared") instanceof List<?> columns) {
-      for (Table table : tables()) declared.put(table.name(), new java.util.HashSet<>());
+      declared = new java.util.HashSet<>();
       for (Object column : columns) {
         Map<?, ?> at = (Map<?, ?>) column;
-        java.util.Set<String> of = declared.get((String) at.get("table"));
-        if (of != null) of.add((String) at.get("column"));
+        if (table.name().equals(at.get("table"))) declared.add((String) at.get("column"));
       }
     }
-    return new MetadataReport(tables().stream()
-        .map(table -> table.metadataReport(keyInferred.contains(table.name()), declared.get(table.name())))
-        .toList());
+    return table.marked(keyInferred, declared);
   }
 
   /**
@@ -254,20 +259,20 @@ public final class Schema {
     return "(" + String.join(", ", columns) + ")";
   }
 
-  /** Its tables, in order. */
+  /** Its tables, in order, each reporting where its types and key came from. */
   public List<Table> tables() {
-    return tables;
+    return tables.stream().map(this::marked).toList();
   }
 
   /**
-   * The table named {@code name}.
+   * The table named {@code name}, reporting where its types and key came from.
    *
    * @throws StructuredDataException {@code INVALID_REQUEST} when the schema has no such table
    */
   public Table table(String name) {
     for (Table table : tables) {
       if (table.name().equals(name)) {
-        return table;
+        return marked(table);
       }
     }
     throw new StructuredDataException(
