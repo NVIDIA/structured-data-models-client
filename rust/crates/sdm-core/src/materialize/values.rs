@@ -43,7 +43,7 @@ mod membership;
 use super::*;
 use crate::fallback;
 use arrow_row::{OwnedRow, RowConverter, SortField};
-use sdm_contract::data::{Relation, TieBreak, TieTerm};
+use sdm_contract::data::Relation;
 use sdm_contract::ops::DescribedColumn;
 use sdm_contract::plan::{GroupPlan, QueryTable};
 use sdm_contract::pql::HopKey;
@@ -242,6 +242,11 @@ fn pushed(
         return Ok(None);
     }
     let received = &column.received;
+    // The members' time, so the source gives each value's earliest member
+    // time beside how many members hold it.
+    let time = graph
+        .table(&members.table)
+        .and_then(|t| t.time_column.clone());
     let sides = table
         .columns
         .iter()
@@ -250,15 +255,29 @@ fn pushed(
                 .table(&linked.table)
                 .map(|t| t.source.clone())
                 .ok_or_else(|| internal("a linked column's table is not the graph's"))?;
+            let counted = linked == members;
+            let mut columns = vec![linked.column.clone()];
+            if counted {
+                columns.extend(time.clone());
+            }
             Ok(sdm_contract::data::GroupedSide {
                 table: source,
-                columns: vec![linked.column.clone()],
+                columns,
+                members: counted,
             })
         })
         .collect::<Result<Vec<_>, CoreError>>()?;
+    let mut columns = vec![table.key.clone(), names::VALUE_ROWS.to_owned()];
+    if time.is_some() {
+        columns.push(names::VALUE_FIRST.to_owned());
+    }
+    // Every member is counted, and the earliest of all of them read: no
+    // cutoff.
     let group = sdm_contract::data::Grouped {
-        columns: vec![table.key.clone()],
+        columns,
         sides,
+        cutoff: None,
+        stored: None,
         binary_order: matches!(received, ColumnType::Utf8 | ColumnType::LargeUtf8),
         floats: matches!(received, ColumnType::Float32 | ColumnType::Float64),
     };
@@ -502,7 +521,7 @@ pub(super) async fn build(
     let mut replaced: BTreeMap<String, RecordBatch> = BTreeMap::new();
     for (table, relation) in tables.iter().zip(pushed) {
         if let Some(relation) = relation {
-            built.push(scanned(asker, graph, table, relation).await?);
+            built.push(scanned(asker, graph, times, table, relation).await?);
             continue;
         }
         if let Some(group) = &table.group {
@@ -579,26 +598,76 @@ pub(super) async fn build(
 }
 
 /// A table of values the provider builds by `relation`, as the run reads
-/// it: its values, by one `scan` of the grouped relation, and the rows of
-/// the entity's table holding null.
+/// it: its values, how many members hold each and the earliest of their
+/// times, by one `scan` of the grouped relation, and the rows of the
+/// entity's table holding null.
 async fn scanned(
     asker: &Asker,
     graph: &Graph,
+    times: &Times,
     table: &ValueTable,
     relation: &Relation,
 ) -> Result<Built, CoreError> {
-    let rows = one_batch(
+    let columns = relation
+        .group
+        .as_ref()
+        .map(|g| g.columns.clone())
+        .ok_or_else(|| internal("a pushed table of values is no grouped relation"))?;
+    let read = one_batch(
         &ask(
             asker,
             DataRequest::Scan {
                 table: relation.clone(),
-                columns: vec![table.key.clone()],
+                columns: columns.clone(),
                 filters: Vec::new(),
                 limit: None,
             },
         )
         .await?,
     )?;
+    let counted = arrow_cast::cast(named(&read, names::VALUE_ROWS)?, &DataType::Int64)
+        .map_err(|_| internal("a grouped relation's count is not a count"))?;
+    let counts = counted
+        .as_primitive::<arrow_array::types::Int64Type>()
+        .iter()
+        .map(|n| usize::try_from(n.unwrap_or(0)).unwrap_or(0))
+        .collect();
+    // Each value's earliest member time, read as the run reads the
+    // members' time column.
+    let firsts = match (
+        columns.iter().any(|c| c == names::VALUE_FIRST),
+        table.columns.last().and_then(|c| graph.table(&c.table)),
+    ) {
+        (true, Some(members)) => {
+            let time = members
+                .time_column
+                .as_ref()
+                .ok_or_else(|| internal("the members read for their times have none"))?;
+            let earliest = named(&read, names::VALUE_FIRST)?;
+            let batch = RecordBatch::try_new(
+                Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                    time,
+                    earliest.data_type().clone(),
+                    true,
+                )])),
+                vec![Arc::clone(earliest)],
+            )
+            .map_err(|_| internal("a grouped relation's earliest times do not make a batch"))?;
+            let at = times.read_ordered(asker, members, batch, None)?;
+            Some(times_ns(named(&at, time)?, time)?)
+        }
+        _ => None,
+    };
+    let key = named(&read, &table.key)?;
+    let rows = RecordBatch::try_new(
+        Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            &table.key,
+            key.data_type().clone(),
+            false,
+        )])),
+        vec![Arc::clone(key)],
+    )
+    .map_err(|_| internal("a table of values' key does not make one batch"))?;
     let key = named(&rows, &table.key)?;
     let converter = RowConverter::new(vec![SortField::new(key.data_type().clone())])
         .map_err(|_| not_yet("value_type"))?;
@@ -630,8 +699,8 @@ async fn scanned(
     Ok(Built {
         table: table.clone(),
         rows,
-        firsts: None,
-        counts: Vec::new(),
+        firsts,
+        counts,
         index,
         converter,
         null_rows,
@@ -960,132 +1029,48 @@ pub(super) struct Firsts<'r> {
     /// The latest anchor an example is drawn at: no later member row
     /// makes a value an example.
     until: i64,
-    nulls: NullOrder,
-    /// The earliest member time read of each value so far, where the
-    /// provider builds the table.
-    read: BTreeMap<OwnedRow, Option<i64>>,
 }
 
 impl<'r> Firsts<'r> {
-    pub(super) fn new(built: &'r Built, graph: &'r Graph, until: i64, nulls: NullOrder) -> Self {
+    pub(super) fn new(built: &'r Built, graph: &'r Graph, until: i64) -> Self {
         Firsts {
             built,
             members: built.members(graph),
             until,
-            nulls,
-            read: BTreeMap::new(),
         }
     }
 
     /// The earliest time, at or before the latest anchor, of a member row
     /// holding each of `keys`; none for a value with no such row. `None`
     /// where the members have no time column: every value is then an
-    /// example at every anchor. Where the provider builds the table, the
-    /// values not read before are read in one request.
-    pub(super) async fn of(
-        &mut self,
-        asker: &Asker,
-        times: &Times,
-        keys: &ArrayRef,
-    ) -> Result<Option<Vec<Option<i64>>>, CoreError> {
-        let Some(members) = self.members else {
+    /// example at every anchor. Read with the table, by the run or by the
+    /// provider building it.
+    pub(super) fn of(&self, keys: &ArrayRef) -> Result<Option<Vec<Option<i64>>>, CoreError> {
+        if self.members.is_none() {
             return Ok(None);
-        };
+        }
+        let firsts = self
+            .built
+            .firsts
+            .as_ref()
+            .ok_or_else(|| internal("a table of values' first member times were not read"))?;
         let rows = self
             .built
             .converter
             .convert_columns(&[fallback::compared(keys)])
             .map_err(|_| not_yet("value_type"))?;
         let until = self.until;
-        if let Some(firsts) = &self.built.firsts {
-            return Ok(Some(
-                (0..keys.len())
-                    .map(|at| {
-                        self.built
-                            .index
-                            .get(&rows.row(at).owned())
-                            .and_then(|&value| firsts[value])
-                            .filter(|&first| first <= until)
-                    })
-                    .collect(),
-            ));
-        }
-        let mut unread = Vec::new();
-        let mut asked = BTreeSet::new();
-        for at in 0..keys.len() {
-            let row = rows.row(at).owned();
-            if !self.read.contains_key(&row) && asked.insert(row) {
-                unread.push(at);
-            }
-        }
-        if !unread.is_empty() {
-            let read = self
-                .members_read(asker, times, members, &take(keys, &unread)?)
-                .await?;
-            for (&at, first) in unread.iter().zip(read) {
-                self.read.insert(rows.row(at).owned(), first);
-            }
-        }
         Ok(Some(
             (0..keys.len())
-                .map(|at| self.read.get(&rows.row(at).owned()).copied().flatten())
+                .map(|at| {
+                    self.built
+                        .index
+                        .get(&rows.row(at).owned())
+                        .and_then(|&value| firsts[value])
+                        .filter(|&first| first <= until)
+                })
                 .collect(),
         ))
-    }
-
-    /// The earliest time, at or before [`Firsts::until`], of a member row
-    /// of `members` holding each of `keys`: one `neighbors` read, the
-    /// earliest row of each value its one row, its time alone read.
-    async fn members_read(
-        &self,
-        asker: &Asker,
-        times: &Times,
-        members: &Table,
-        keys: &ArrayRef,
-    ) -> Result<Vec<Option<i64>>, CoreError> {
-        let column = &self
-            .built
-            .table
-            .columns
-            .last()
-            .ok_or_else(|| internal("a table of values links no column"))?
-            .column;
-        let time = members
-            .time_column
-            .as_ref()
-            .ok_or_else(|| internal("the members read for their times have none"))?;
-        let seeds = sample::seeds(
-            Arc::clone(keys),
-            vec![(sample::SEED_TIME, vec![self.until; keys.len()])],
-        )?;
-        let mut request = sample::by_fkey(
-            members,
-            column,
-            vec![time.clone()],
-            key_set(asker, seeds)?,
-            1,
-            self.nulls,
-        )?;
-        if let DataRequest::Neighbors { order, .. } = &mut request {
-            *order = Some(TieBreak(vec![TieTerm {
-                string_like: false,
-                column: time.clone(),
-                as_timestamp: true,
-                descending: false,
-                nulls_last: matches!(self.nulls, NullOrder::Last),
-            }]));
-        }
-        let request = times.windowed(asker, members, request).await?;
-        let answer = times.read(asker, members, one_batch(&ask(asker, request).await?)?)?;
-        let positions = batches(&answer, keys.len())?;
-        let found = times_ns(named(&answer, time)?, time)?;
-        let mut firsts: Vec<Option<i64>> = vec![None; keys.len()];
-        for (&seed, time) in positions.iter().zip(found) {
-            if let Some(time) = time {
-                firsts[seed] = Some(firsts[seed].map_or(time, |first| first.min(time)));
-            }
-        }
-        Ok(firsts)
     }
 }
 

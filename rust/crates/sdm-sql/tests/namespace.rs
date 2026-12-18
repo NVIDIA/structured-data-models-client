@@ -66,6 +66,7 @@ fn a_postgres_namespace_lists_and_reads_under_its_schema() {
         filter: None,
         found: false,
         group: None,
+        mask: None,
         derived_time: None,
         source: vec!["other".into(), "orders".into()],
     };

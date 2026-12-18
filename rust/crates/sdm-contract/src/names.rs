@@ -240,6 +240,13 @@ pub fn derived_time_written(name: &str) -> Option<String> {
     derived_time_parts(name)
 }
 
+/// A table's size feature where it is a table of values: how many member
+/// rows hold the value.
+pub const VALUE_ROWS: &str = "__kumo_rows";
+/// A table of values' time column: the earliest time of a member row
+/// holding the value.
+pub const VALUE_FIRST: &str = "__kumo_first";
+
 // --- Query: made as a query is planned ----------------------------------------
 
 /// What separates the parts of a reference's column

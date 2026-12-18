@@ -1021,7 +1021,7 @@ fn a_postgres_text_seed_of_a_table_of_values_takes_its_type_from_the_table_holdi
     // city's values, a subquery, which names no row type; the seed takes
     // the type `users.city` declares, from a row of `users`.
     let request: DataRequest = serde_json::from_str(
-        r#"{"columns":["city"],"key":["city"],"request":"lookup","seeds":{"attachment":2,"columns":[{"name":"key","nullable":true,"type":{"type":"utf8"}},{"name":"batch","nullable":false,"type":{"type":"int64"}}]},"table":{"source":["__kumo_values_city"],"group":{"columns":["city"],"sides":[{"table":{"source":["users"]},"columns":["home_city"]}],"binary_order":true}}}"#,
+        r#"{"columns":["city","__kumo_rows"],"key":["city"],"request":"lookup","seeds":{"attachment":2,"columns":[{"name":"key","nullable":true,"type":{"type":"utf8"}},{"name":"batch","nullable":false,"type":{"type":"int64"}}]},"table":{"source":["__kumo_values_city"],"group":{"columns":["city","__kumo_rows"],"sides":[{"table":{"source":["users"]},"columns":["home_city"],"members":true}],"binary_order":true}}}"#,
     )
     .unwrap();
     let (plan, _) = bind_on(

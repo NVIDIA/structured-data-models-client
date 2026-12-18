@@ -135,3 +135,47 @@ fn each_round_trip_is_written_as_the_core_writes_it() {
         );
     }
 }
+
+/// The grouped relation of the round trip `optimized-relations` reads back
+/// each field a provider building a table of values is given: the count
+/// and earliest time columns, the member side and its time column, the
+/// cutoff and the stored time, and its member side's mask, each as
+/// written.
+///
+/// Assumptions:
+/// - The vector groups `events.category` by its members' `day`, masked by
+///   a key set, cut off at 1700000000000000000 ns, stored as `2023-11-14`.
+#[test]
+fn a_grouped_relation_reads_back_each_field_a_provider_is_given() {
+    use sdm_contract::Scalar;
+    use sdm_contract::data::{Filter, StoredTime};
+    let vectors = vectors();
+    let case = cases(&vectors["round_trips"], "requests")
+        .iter()
+        .find(|c| c["name"] == "optimized-relations")
+        .expect("the optimized-relations round trip");
+    let read: DataRequest = serde_json::from_value(case["wire"].clone()).unwrap();
+    let DataRequest::Scan { table, .. } = read else {
+        panic!("not a scan: {read:?}")
+    };
+    let group = table.group.expect("a grouped relation");
+    assert_eq!(group.columns, ["value", "count", "first"]);
+    assert_eq!(group.cutoff, Some(1_700_000_000_000_000_000));
+    assert_eq!(
+        group.stored,
+        Some(StoredTime(Scalar::Utf8("2023-11-14".into())))
+    );
+    let [side] = group.sides.as_slice() else {
+        panic!("{:?}", group.sides)
+    };
+    assert!(side.members);
+    assert_eq!(side.columns, ["category", "day"]);
+    let mask = side.table.mask.as_ref().expect("a masked member side");
+    assert_eq!(mask.column, "category");
+    assert_eq!(mask.columns, ["category", "day"]);
+    assert!(
+        matches!(&mask.filter.0, Filter::KeyIn { columns, .. } if columns == &["category"]),
+        "{:?}",
+        mask.filter
+    );
+}

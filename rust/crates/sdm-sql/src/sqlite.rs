@@ -218,6 +218,16 @@ impl SqlDialect for Sqlite {
         None
     }
 
+    fn cutoff_literal(&self, nanos: i64, _stored: Option<&str>) -> Option<String> {
+        let literal = crate::sql::timestamp_literal(&Scalar::Timestamp {
+            unit: sdm_contract::Unit::Ns,
+            zone: None,
+            value: nanos,
+        })?;
+        let inner = literal.strip_prefix("TIMESTAMP '")?.strip_suffix('\'')?;
+        Some(text(&format!("{inner}{:03}", nanos.rem_euclid(1_000))))
+    }
+
     fn as_time(&self, value: &str) -> String {
         utc_time(value)
     }

@@ -1051,8 +1051,8 @@ fn seed_cte(read: &SeedRead<'_>) -> Result<String, CoreError> {
 
 /// The plain table whose row type gives `columns` of `relation` their
 /// declared types, and the name of each there: the relation itself where
-/// it is a table of the source; a derived relation's source table, each
-/// column by the source column it reads; a grouping of values
+/// it is a table of the source; a derived or masked relation's source
+/// table, each column by the source column it reads; a grouping of values
 /// (`per-value-entities.md`), its first side's, each value column by the
 /// side's column it holds. None where a column reads no column of a table.
 fn typed_row(relation: &Relation, columns: Vec<String>) -> Option<(Relation, Vec<String>)> {
@@ -1074,7 +1074,7 @@ fn typed_row(relation: &Relation, columns: Vec<String>) -> Option<(Relation, Vec
             .collect::<Option<Vec<_>>>()?;
         return typed_row(&side.table, named);
     }
-    if !relation.is_derived() {
+    if !relation.is_derived() && relation.mask.is_none() {
         return Some((relation.clone(), columns));
     }
     let named = if relation.columns.is_empty() {

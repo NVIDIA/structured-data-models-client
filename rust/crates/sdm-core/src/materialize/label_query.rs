@@ -400,9 +400,8 @@ pub(crate) async fn extract(
     };
     let key_type = column_type(&graph, frames.as_ref(), &entity.name, key)?;
     let output_type = target_type(&asked, &plan, &graph, frames.as_ref())?;
-    let mut nulls = NullOrder::Last;
     if frames.is_none() {
-        nulls = sampling_capabilities(asker)?;
+        sampling_capabilities(asker)?;
         if asker.capabilities()?.sample_rows {
             table_rows(
                 &mut memo,
@@ -601,11 +600,7 @@ pub(crate) async fn extract(
             let values = times_ns(named(&sampled, time)?, time)?;
             Some(kept.iter().map(|i| values[*i]).collect::<Vec<_>>())
         }
-        (None, Some(built)) => {
-            values::Firsts::new(built, &graph, anchor, nulls)
-                .of(asker, &times, &entity_key)
-                .await?
-        }
+        (None, Some(built)) => values::Firsts::new(built, &graph, anchor).of(&entity_key)?,
         (None, None) => None,
     };
     let entity_end = entity

@@ -181,42 +181,129 @@ fn no_customer_who_joined_after_an_anchor_is_in_that_example_s_input() {
     }
 }
 
-/// A source that groups the values itself is asked for the values alone,
-/// and, for when each city drawn first has a customer, one more read: the
-/// earliest join of each city's customers, by their own time column, one
-/// row a city.
-///
-/// Assumptions:
-/// - DuckDB builds the table of values itself; the three cities are drawn
-///   in one draw.
-#[test]
-fn a_source_grouping_the_values_reads_each_city_s_first_customer_once() {
-    let bases = bases::load(&groups::repository().join("contract/bases.yaml")).unwrap();
-    let observed = host::run(&Asked::cities().case(true), &bases).unwrap();
-    let requests: Vec<&Value> = observed.fetches.iter().map(|f| &f["request"]).collect();
-    let grouped: Vec<&Value> = requests
+/// The grouped tables of values a run's requests name, and the text of
+/// each statement reading one.
+fn grouped_reads(observed: &host::Observed) -> (Vec<Value>, Vec<String>) {
+    let fetches: Vec<&Value> = observed
+        .fetches
         .iter()
-        .filter_map(|r| r["table"].get("group"))
+        .filter(|f| f["request"]["table"].get("group").is_some())
         .collect();
-    assert!(!grouped.is_empty(), "{requests:?}");
-    for group in grouped {
-        assert_eq!(group["columns"], json!(["city"]), "{group}");
-        let [side] = group["sides"].as_array().unwrap().as_slice() else {
-            panic!("{group}")
-        };
-        assert_eq!(side["columns"], json!(["city"]), "{group}");
-        assert_eq!(side.as_object().unwrap().len(), 2, "{group}");
-    }
-    let firsts: Vec<&&Value> = requests
+    let groups = fetches
         .iter()
+        .map(|f| f["request"]["table"]["group"].clone())
+        .collect();
+    let texts = fetches
+        .iter()
+        .flat_map(|f| {
+            f["plan"]["statements"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .map(|statement| statement["text"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    (groups, texts)
+}
+
+/// How many reads of the customers' join dates alone a run sends.
+fn join_reads(observed: &host::Observed) -> usize {
+    observed
+        .fetches
+        .iter()
+        .map(|f| &f["request"])
         .filter(|r| {
             r["request"] == "neighbors"
                 && r["table"]["source"].as_array().unwrap().last() == Some(&json!("customers"))
                 && r["columns"] == json!(["joined"])
         })
-        .collect();
-    assert_eq!(firsts.len(), 1, "{requests:?}");
-    assert_eq!(firsts[0]["per_seed"], json!(1));
+        .count()
+}
+
+/// A source that groups the values itself gives, in the statement that
+/// builds the table, how many customers hold each city and the earliest of
+/// their joins: no other read of the customers' join dates.
+///
+/// Assumptions:
+/// - DuckDB builds the table of values itself; customers are dated by
+///   `joined`.
+#[test]
+fn a_source_grouping_the_values_gives_each_city_s_count_and_first_join() {
+    let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
+    let observed = host::run(&Asked::cities().case(true), &bases).unwrap();
+    let (groups, texts) = grouped_reads(&observed);
+    assert!(!groups.is_empty(), "{:?}", observed.fetches);
+    for group in &groups {
+        assert_eq!(
+            group["columns"],
+            json!(["city", "__kumo_rows", "__kumo_first"]),
+            "{group}"
+        );
+        let [side] = group["sides"].as_array().unwrap().as_slice() else {
+            panic!("{group}")
+        };
+        assert_eq!(side["columns"], json!(["city", "joined"]), "{group}");
+        assert_eq!(side["members"], json!(true), "{group}");
+        assert!(group.get("cutoff").is_none(), "{group}");
+    }
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("SUM(CASE WHEN") && t.contains("MIN(")),
+        "{texts:?}"
+    );
+    assert_eq!(join_reads(&observed), 0, "{:?}", observed.fetches);
+}
+
+/// SQLite groups the values itself where customers have no time column,
+/// giving each city's count, and no earliest time; where they are dated,
+/// their time is read from its text by the run, which builds the table
+/// itself: no grouped read, and no read of the join dates alone either.
+///
+/// Assumptions:
+/// - SQLite stores `joined` as text, which the run reads as times.
+#[test]
+fn sqlite_groups_the_values_of_undated_customers_with_their_count() {
+    let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
+    let undated = host::run_sqlite(&Asked::cities().case(false), &bases, &repository()).unwrap();
+    let (groups, _) = grouped_reads(&undated);
+    assert!(!groups.is_empty(), "{:?}", undated.fetches);
+    for group in &groups {
+        assert_eq!(group["columns"], json!(["city", "__kumo_rows"]), "{group}");
+        assert_eq!(group["sides"][0]["columns"], json!(["city"]), "{group}");
+        assert_eq!(group["sides"][0]["members"], json!(true), "{group}");
+    }
+    let dated = host::run_sqlite(&Asked::cities().case(true), &bases, &repository()).unwrap();
+    assert!(grouped_reads(&dated).0.is_empty(), "{:?}", dated.fetches);
+    assert_eq!(join_reads(&dated), 0, "{:?}", dated.fetches);
+}
+
+/// Where most cities are held by one customer each, the warning that a
+/// prediction per city is nearly one per customer is given, by DuckDB's
+/// count of each city's customers as by SQLite's rows the run grouped.
+///
+/// Assumptions:
+/// - Paris has three customers, Lyon and Nice one each: the middle count
+///   is 1.
+/// - The warning is a `VALUE_ENTITY` naming the customers' key `cid`.
+#[test]
+fn most_cities_held_by_one_customer_are_said_on_every_source() {
+    let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
+    let given = Asked::cities().case(true);
+    for (source, observed) in [
+        ("duckdb", host::run(&given, &bases).unwrap()),
+        (
+            "sqlite",
+            host::run_sqlite(&given, &bases, &repository()).unwrap(),
+        ),
+    ] {
+        let near_unique = observed.warnings.iter().any(|w| {
+            w["code"] == "VALUE_ENTITY"
+                && w["fields"]["column"]["v"] == "customers.city"
+                && w["fields"]["key"]["v"] == "cid"
+        });
+        assert!(near_unique, "{source}: {:?}", observed.warnings);
+    }
 }
 
 /// The labels of each city at one anchor, on frames, take a city only

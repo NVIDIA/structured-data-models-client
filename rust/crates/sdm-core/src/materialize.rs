@@ -5319,8 +5319,7 @@ pub(crate) async fn one(
     // When each value of a table of values first has a member row, read
     // for the values drawn: a value is an example at an anchor only where
     // one of its member rows exists by then.
-    let mut firsts =
-        values_entity.map(|built| values::Firsts::new(built, &graph, context_anchor, nulls));
+    let firsts = values_entity.map(|built| values::Firsts::new(built, &graph, context_anchor));
     let (kept, entity_key, indices, examples, labelled, labelled_rows, mut report) = loop {
         let mut context_timed_out = false;
         // Seeds are optional. An unseeded provider warns only of a seed the
@@ -5493,7 +5492,7 @@ pub(crate) async fn one(
             })
             .collect();
         let entity_key = take(named(&sampled, &key)?, &kept)?;
-        let entity_time = match (&entity.time_column, firsts.as_mut()) {
+        let entity_time = match (&entity.time_column, firsts.as_ref()) {
             (Some(time), _) => {
                 let column = named(&sampled, time)?;
                 // A time of day holds no instant: the reference's engine reads
@@ -5513,7 +5512,7 @@ pub(crate) async fn one(
                 Some(kept.iter().map(|&r| all[r]).collect::<Vec<_>>())
             }
             // A value's time is when its first member row exists.
-            (None, Some(firsts)) => firsts.of(asker, &read_times, &entity_key).await?,
+            (None, Some(firsts)) => firsts.of(&entity_key)?,
             (None, None) => None,
         };
         // The entities, cast to the sampled key's type under the core's rule

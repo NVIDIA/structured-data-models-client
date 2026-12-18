@@ -1246,20 +1246,61 @@
             ],
             "group": {
               "columns": [
-                "value"
+                "value",
+                "count",
+                "first"
               ],
               "sides": [
                 {
                   "table": {
                     "source": [
                       "events"
-                    ]
+                    ],
+                    "mask": {
+                      "column": "category",
+                      "columns": [
+                        "category",
+                        "day"
+                      ],
+                      "filter": {
+                        "filter": "key_in",
+                        "columns": [
+                          "category"
+                        ],
+                        "keys": {
+                          "attachment": 3,
+                          "columns": [
+                            {
+                              "name": "key",
+                              "type": {
+                                "type": "int64"
+                              },
+                              "nullable": true
+                            },
+                            {
+                              "name": "batch",
+                              "type": {
+                                "type": "int64"
+                              },
+                              "nullable": false
+                            }
+                          ]
+                        }
+                      }
+                    }
                   },
                   "columns": [
-                    "category"
-                  ]
+                    "category",
+                    "day"
+                  ],
+                  "members": true
                 }
               ],
+              "cutoff": 1700000000000000000,
+              "stored": {
+                "t": "utf8",
+                "v": "2023-11-14"
+              },
               "binary_order": true,
               "floats": true
             },
@@ -1282,6 +1323,8 @@
           },
           "columns": [
             "value",
+            "count",
+            "first",
             "clock"
           ],
           "filters": [],

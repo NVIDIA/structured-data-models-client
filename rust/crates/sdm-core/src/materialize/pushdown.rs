@@ -682,6 +682,7 @@ mod tests {
                 filter: None,
                 found: false,
                 group: None,
+                mask: None,
                 derived_time: None,
                 source: vec![name.into()],
             },

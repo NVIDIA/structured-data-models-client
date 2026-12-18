@@ -20,6 +20,7 @@ fn projections_preserve_filters_and_quoted_names_on_every_sql_provider() {
                 source: vec!["orders".into()],
                 found: false,
                 group: None,
+                mask: None,
                 derived_time: None,
                 filter: Some("quantity > 2".into()),
                 columns: vec![
