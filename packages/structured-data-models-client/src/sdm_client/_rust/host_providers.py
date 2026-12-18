@@ -238,6 +238,7 @@ def capabilities(declared: p.Capabilities) -> dict[str, Any]:
         'derived_relations': declared.derived_relations,
         'grouped_relations': declared.grouped_relations,
         'group_memberships': declared.group_memberships,
+        'grouped_parts': declared.grouped_parts,
         'derived_times': declared.derived_times,
         'join_paths': declared.join_paths,
         'sample_rows': declared.sample_by_row_count,
@@ -305,6 +306,7 @@ def read_capabilities(wire: Mapping[str, Any]) -> p.Capabilities:
         derived_relations=wire.get('derived_relations') is True,
         grouped_relations=wire.get('grouped_relations') is True,
         group_memberships=wire.get('group_memberships') is True,
+        grouped_parts=wire.get('grouped_parts') is True,
         derived_times=wire.get('derived_times') is True,
         join_paths=wire.get('join_paths') is True,
         sample_by_row_count=wire.get('sample_rows') is True,
@@ -563,6 +565,12 @@ def _grouped(wire: Mapping[str, Any], keys: _KeySetsRead) -> p.Grouped:
         None if wire.get('stored') is None else _value(wire['stored']),
         wire.get('binary_order') is True,
         wire.get('floats') is True,
+        tuple(
+            p.GroupedPart(
+                part.get('binary_order') is True, part.get('floats') is True
+            )
+            for part in wire.get('parts') or ()
+        ),
     )
 
 
@@ -878,6 +886,14 @@ def _write_relation(relation: p.Relation, keys: _KeySets) -> dict[str, Any]:
             given['binary_order'] = True
         if group.floats:
             given['floats'] = True
+        if group.parts:
+            given['parts'] = [
+                {
+                    **({'binary_order': True} if part.binary_order else {}),
+                    **({'floats': True} if part.floats else {}),
+                }
+                for part in group.parts
+            ]
         wire['group'] = given
     if relation.mask is not None:
         mask = relation.mask

@@ -16,6 +16,7 @@ Each label is counted by hand.
 
 from __future__ import annotations
 
+import dataclasses
 import warnings
 from collections.abc import Iterator
 from contextlib import ExitStack
@@ -23,7 +24,9 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
+import pyarrow as pa
 import pytest
+from generated_sources import InMemorySource, _holds, arrow
 from test_composite_entities import answer
 from test_linked_dates import described
 from test_max_groups import statements
@@ -48,6 +51,7 @@ from sdm_client import (
     Schema,
     SDMClient,
 )
+from sdm_client import provider as p
 from sdm_client.errors import StructuredDataError
 
 SOURCES = ['frames', 'duckdb', 'partial']
@@ -380,3 +384,185 @@ def test_a_combination_missing_a_part_is_refused(shop: Shop) -> None:
         materialize(CITY_SEGMENT, shop.schema(), [(None, 'retail')])
 
     assert refused.value.code == 'INVALID_REQUEST'
+
+
+# --- a source that builds the table of combinations itself --------------------
+
+
+class GroupingSource(InMemorySource):
+    """The customers and transactions in memory, as a source of the
+    caller's own that is not SQL: it declares grouped relations, and where
+    `parts`, also groupings of several columns, which it then builds itself
+    from Arrow rows. Every request it is sent is kept."""
+
+    def __init__(self, *, parts: bool) -> None:
+        data = {'customers': customers(), 'transactions': transactions()}
+        super().__init__({n: arrow(f) for n, f in data.items()})
+        self.parts = parts
+        self.requests: list[Any] = []
+
+    def capabilities(self) -> p.Capabilities:
+        declared = super().capabilities()
+        return dataclasses.replace(
+            declared, grouped_relations=True, grouped_parts=self.parts
+        )
+
+    def answer(self, request: Any, expected: Any) -> Any:
+        self.requests.append(request)
+        if isinstance(request, p.Scan) and request.table.group is not None:
+            table = self.grouped(request.table.group)
+            for condition in request.filters:
+                table = table.filter(_holds(table, condition))
+            return table.select(list(request.columns))
+        return super().answer(request, expected)
+
+    def grouped(self, group: p.Grouped) -> pa.Table:
+        """Each combination of the parts' values a side's row holds, with
+        the member rows holding it and the earliest of their times. A row
+        missing any part is in no group."""
+        width = len(group.parts)
+        found: dict[tuple[Any, ...], list[Any]] = {}
+        types: list[pa.DataType] = []
+        time_type = None
+        for side in group.sides:
+            rows = self.tables[side.table.table]
+            types = [rows.schema.field(c).type for c in side.columns[:width]]
+            timed = side.columns[width] if len(side.columns) > width else None
+            if timed is not None:
+                time_type = rows.schema.field(timed).type
+            for row in rows.to_pylist():
+                key = tuple(row[c] for c in side.columns[:width])
+                if any(value is None for value in key):
+                    continue
+                times = found.setdefault(key, [])
+                if side.members:
+                    times.append(None if timed is None else row[timed])
+        ordered = sorted(found, key=lambda key: [str(v).encode() for v in key])
+        arrays = [
+            pa.array([key[at] for key in ordered], type=types[at])
+            for at in range(width)
+        ]
+        arrays.append(
+            pa.array([len(found[key]) for key in ordered], pa.int64())
+        )
+        if len(group.columns) > width + 1:
+            arrays.append(
+                pa.array(
+                    [
+                        min(
+                            (t for t in found[key] if t is not None),
+                            default=None,
+                        )
+                        for key in ordered
+                    ],
+                    type=time_type,
+                )
+            )
+        return pa.Table.from_arrays(arrays, names=list(group.columns))
+
+
+def grouped_scans(source: GroupingSource) -> list[p.Grouped]:
+    """The tables of groups `source` was asked for."""
+    return [
+        r.table.group
+        for r in source.requests
+        if isinstance(r, p.Scan) and r.table.group is not None
+    ]
+
+
+def source_schema(source: GroupingSource) -> Schema:
+    """The schema of the customers and transactions over `source`."""
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        return Schema.from_source(
+            source,
+            relationships=[LINK],
+            primary_keys=KEYS,
+            time_columns=TIMES,
+        )
+
+
+def frames_labels() -> dict[Any, float]:
+    """Each combination's label at ANCHOR, from the frames in memory."""
+    with ExitStack() as held:
+        return labels_at_anchor(
+            CITY_SEGMENT, Shop('frames', Path(), held).schema()
+        )
+
+
+def test_a_source_building_the_table_of_combinations_gives_the_hand_counts():
+    """A source declaring grouped relations of several columns is asked
+    for the table of (city, segment) combinations, builds it from its rows,
+    and gives the labels counted by hand and the frames give.
+
+    Assumptions:
+    - Each part is text, ordered by its bytes. The customers' time column,
+      `joined`, gives each combination's first time.
+    - The labels are counted by hand (`AT_ANCHOR`).
+    """
+    source = GroupingSource(parts=True)
+    got = labels_at_anchor(CITY_SEGMENT, source_schema(source))
+    assert got == AT_ANCHOR
+    assert got == frames_labels()
+    groups = grouped_scans(source)
+    assert groups, source.requests
+    for group in groups:
+        assert group.columns == (
+            'city',
+            'segment',
+            '__kumo_rows',
+            '__kumo_first',
+        )
+        assert [(s.columns, s.members) for s in group.sides] == [
+            (('city', 'segment', 'joined'), True)
+        ]
+        assert group.parts == (p.GroupedPart(binary_order=True),) * 2
+
+
+def test_a_source_without_grouped_parts_is_never_sent_parts():
+    """A source declaring grouped relations but not those of several
+    columns is never asked for the table of combinations; the core builds
+    it, and the labels are the same.
+
+    Assumptions:
+    - The labels are counted by hand (`AT_ANCHOR`).
+    """
+    source = GroupingSource(parts=False)
+    got = labels_at_anchor(CITY_SEGMENT, source_schema(source))
+    assert got == AT_ANCHOR
+    assert [group for group in grouped_scans(source) if group.parts] == []
+
+
+def test_duckdb_is_asked_for_the_table_of_combinations(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The built-in DuckDB source builds the table of combinations in its
+    own SQL: its request log holds the grouped request with both parts,
+    and the labels are the ones counted by hand.
+
+    Assumptions:
+    - The kit answers the core's own relations through
+      `KitRun._answer_wire`, which this test records.
+    - The labels are counted by hand (`AT_ANCHOR`).
+    """
+    from sdm_client._rust.sql_kit import KitRun
+
+    log: list[Any] = []
+    answer_wire = KitRun._answer_wire
+
+    def record(self: Any, wire: Any, keys: Any) -> Any:
+        log.append(wire)
+        return answer_wire(self, wire, keys)
+
+    monkeypatch.setattr(KitRun, '_answer_wire', record)
+    with ExitStack() as held:
+        got = labels_at_anchor(
+            CITY_SEGMENT, Shop('duckdb', tmp_path, held).schema()
+        )
+    assert got == AT_ANCHOR
+    assert [
+        len(wire['table']['group']['parts'])
+        for wire in log
+        if wire.get('request') == 'scan'
+        and 'parts' in wire['table'].get('group', {})
+    ] == [2]

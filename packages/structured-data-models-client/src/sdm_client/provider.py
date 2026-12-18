@@ -62,6 +62,7 @@ __all__ = [
     'PATH_LOW',
     'PATH_VALUE',
     'Grouped',
+    'GroupedPart',
     'GroupedSide',
     'Masked',
     'Membership',
@@ -392,6 +393,10 @@ class Capabilities:
             membership relations of a group across tables exactly
             (:attr:`Relation.membership`). Left out, the core builds them
             from its own bounded reads.
+        grouped_parts: Whether the source reads grouped relations of
+            several columns exactly (:attr:`Grouped.parts`). Left out, the
+            core builds such tables itself and never asks the source for
+            one.
         derived_times: Whether the source reads typed derived time columns,
             following every link and preserving missing values.
         join_paths: Whether the source answers :class:`PathTotals` exactly,
@@ -454,6 +459,7 @@ class Capabilities:
     derived_times: bool = False
     join_paths: bool = False
     group_memberships: bool = False
+    grouped_parts: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -502,6 +508,7 @@ class Capabilities:
             'derived_relations',
             'grouped_relations',
             'group_memberships',
+            'grouped_parts',
             'derived_times',
             'join_paths',
             'sample_by_row_count',
@@ -689,6 +696,16 @@ class GroupedSide:
 
 
 @dataclass(frozen=True)
+class GroupedPart:
+    """How one column of a grouping by several columns is ordered and
+    read: text by its UTF-8 bytes when ``binary_order``; a float with -0.0
+    read as 0.0 when ``floats``."""
+
+    binary_order: bool = False
+    floats: bool = False
+
+
+@dataclass(frozen=True)
 class Grouped:
     """Distinct non-null values across sides, member counts, and first time.
 
@@ -696,6 +713,13 @@ class Grouped:
     Count only member rows at or before ``cutoff`` (zone-less nanoseconds),
     or ``stored`` for sources comparing stored text clocks. Text uses UTF-8
     byte order when ``binary_order``; ``floats`` normalizes -0.0 to 0.0.
+
+    With ``parts``, one entry for each column of a grouping by several
+    columns, in the key's order: the key is then the first as many of
+    ``columns``, and each side's values the first as many of its
+    ``columns``, before the count and time columns; a row missing any part
+    is in no group. ``binary_order`` and ``floats`` are then each part's.
+    Sent only to a source declaring ``Capabilities.grouped_parts``.
     """
 
     columns: tuple[str, ...]
@@ -704,10 +728,12 @@ class Grouped:
     stored: Value | None = None
     binary_order: bool = False
     floats: bool = False
+    parts: tuple[GroupedPart, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'columns', tuple(self.columns))
         object.__setattr__(self, 'sides', tuple(self.sides))
+        object.__setattr__(self, 'parts', tuple(self.parts))
 
 
 @dataclass(frozen=True)
