@@ -2154,6 +2154,13 @@
         "floats": {
           "description": "The values are floats, `-0.0` read as `0.0`.",
           "type": "boolean"
+        },
+        "parts": {
+          "description": "A grouping by several columns' combinations: one entry for each\ncolumn, in the key's order. The key is then the first as many of\n`columns`, and each side's values the first as many of its\n`columns`, before the count and time columns; each part is ordered\nand read as its entry says, and `binary_order` and `floats` are left\nout. Left out for one column. Asked only of a provider declaring\n[`ProviderCapabilities::grouped_parts`].",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GroupedPart"
+          }
         }
       },
       "additionalProperties": false,
@@ -2594,6 +2601,21 @@
         "ns",
         "us"
       ]
+    },
+    "GroupedPart": {
+      "description": "How one part of a grouping by several columns is ordered and read\n([`Grouped::parts`]), as `binary_order` and `floats` say of one column.",
+      "type": "object",
+      "properties": {
+        "binary_order": {
+          "description": "The part is text, ordered by its bytes.",
+          "type": "boolean"
+        },
+        "floats": {
+          "description": "The part is a float, `-0.0` read as `0.0`.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
     },
     "Masked": {
       "description": "A column read only where `filter` holds ([`Relation::mask`]); `columns`\nevery column of the relation, in order.",
@@ -15978,6 +16000,10 @@
         },
         "group_memberships": {
           "description": "The provider reads the core's membership relations of a group\nacross tables ([`Relation::membership`]) exactly. Left out, `false`:\nthe core builds such tables from its own bounded reads.",
+          "type": "boolean"
+        },
+        "grouped_parts": {
+          "description": "The provider reads grouped relations of several columns\n([`Grouped::parts`]) exactly. Left out, `false`: the core builds\nsuch tables itself and never asks the provider for one.",
           "type": "boolean"
         },
         "join_paths": {
