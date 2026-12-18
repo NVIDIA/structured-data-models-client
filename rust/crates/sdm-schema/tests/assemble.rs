@@ -1159,6 +1159,32 @@ fn every_warning_given_is_listed_and_every_listed_one_is_given() {
             ],
             vec![link(("refunds", "payer"), ("accounts", "account_id"))],
         ),
+        // A declared link to one column of a key of several columns.
+        made_of(
+            vec![
+                {
+                    let mut parents = table(
+                        "parents",
+                        vec![
+                            column("a", Dtype::Int, Stype::Id),
+                            column("b", Dtype::Int, Stype::Id),
+                        ],
+                        None,
+                    );
+                    parents.primary_key = vec!["a".into(), "b".into()];
+                    parents
+                },
+                table(
+                    "children",
+                    vec![
+                        column("child_id", Dtype::Int, Stype::Id),
+                        column("a", Dtype::Int, Stype::Numerical),
+                    ],
+                    Some("child_id"),
+                ),
+            ],
+            vec![link(("children", "a"), ("parents", "a"))],
+        ),
     ] {
         given.extend(made.warnings);
     }

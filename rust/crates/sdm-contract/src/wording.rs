@@ -744,6 +744,9 @@ pub fn template(sentence: Sentence) -> Template {
         S::LinkCannotJoinNoKey => said(
             r#"{source_table}.{source_column} refers to {target_table}.{target_column}, but {target_table!r} has no primary key. A relationship joins to a primary key, so none was made from it. Pass {advice:set_primary_key(target_table, target_column)} if {target_column!r} identifies a row of {target_table!r}."#,
         ),
+        S::LinkCannotJoinCompositeKey => said(
+            r#"The source declares {source_table}.{source_column} -> {target_table}.{target_column}. It points at one column of the primary key of {target_table!r}, which is {key!l}. One column of a key of several columns cannot be the target of a relationship, so no relationship was made from it. To link the key, give the relationship as pairs, each referring column with the key column it refers to; to link that one column, declare that column unique."#,
+        ),
         S::LinkCannotJoinTypes => said(
             r#"{source_table}.{source_column} names the key of {target_table!r} and holds {source_dtype!r} where that key holds {target_dtype!r}, which cannot match, so no relationship was made from it. Store the two as one type if they are the same identifier."#,
         ),

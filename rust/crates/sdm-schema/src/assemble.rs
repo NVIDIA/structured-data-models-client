@@ -1744,6 +1744,9 @@ fn cannot_join(tables: &[DescribedTable], link: &[ColumnRef], why: Unjoinable) -
         fields.push(("reason", Detail::text("not_the_key")));
         let (sentence, variant) = if key.is_empty() {
             (Sentence::LinkCannotJoinNoKey, "no_key")
+        } else if to_one_part(tables, link) {
+            // As a given link to one part is refused ([`checked`]).
+            (Sentence::LinkCannotJoinCompositeKey, "composite_key")
         } else {
             (Sentence::LinkCannotJoinNotTheKey, "not_the_key")
         };

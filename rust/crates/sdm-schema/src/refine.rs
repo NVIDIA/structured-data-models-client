@@ -131,11 +131,31 @@ pub fn infer(
             .unwrap_or_default()
             .into_iter()
             .partition(|link| crate::fold::is_composite(link));
-        for link in catalog
+        // The links of pairs declared, each joining as the schema stands;
+        // none is found by names.
+        for link in pairs {
+            if let Ok(kept) = crate::fold::settled(&schema.tables, &link)
+                && !state.composite_links.contains(&kept)
+            {
+                state.composite_links.push(kept.clone());
+                state.links.push(LinkOrigin {
+                    link: kept,
+                    origin: InferenceOrigin::Declared,
+                });
+            }
+        }
+        // A column of a link of pairs refers through it, so no name guesses
+        // another link for it, as in assembly.
+        let covered: BTreeSet<(String, String)> = state
+            .composite_links
             .iter()
-            .cloned()
-            .chain(assemble::by_name(&schema.tables))
-        {
+            .flat_map(|link| crate::fold::ends(link).0)
+            .map(|c| (c.table.clone(), c.column.clone()))
+            .collect();
+        let by_name = assemble::by_name(&schema.tables)
+            .into_iter()
+            .filter(|link| !covered.contains(&(link[0].table.clone(), link[0].column.clone())));
+        for link in catalog.iter().cloned().chain(by_name) {
             if schema.links.iter().any(|old| old.first() == link.first()) {
                 continue;
             }
@@ -149,19 +169,6 @@ pub fn infer(
             };
             schema.links.push(link.clone());
             state.links.push(LinkOrigin { link, origin });
-        }
-        // The links of pairs declared, each joining as the schema stands;
-        // none is found by names.
-        for link in pairs {
-            if let Ok(kept) = crate::fold::settled(&schema.tables, &link)
-                && !state.composite_links.contains(&kept)
-            {
-                state.composite_links.push(kept.clone());
-                state.links.push(LinkOrigin {
-                    link: kept,
-                    origin: InferenceOrigin::Declared,
-                });
-            }
         }
     } else {
         for table in &mut schema.tables {

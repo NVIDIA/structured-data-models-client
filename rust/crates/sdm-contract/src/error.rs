@@ -952,6 +952,7 @@ sentences! {
     KeyCandidatesTied = "key_candidates_tied", W::KeyCandidatesTied;
     LinkCannotJoinNotTheKey = "link_cannot_join_not_the_key", W::LinkCannotJoin;
     LinkCannotJoinNoKey = "link_cannot_join_no_key", W::LinkCannotJoin;
+    LinkCannotJoinCompositeKey = "link_cannot_join_composite_key", W::LinkCannotJoin;
     LinkCannotJoinTypes = "link_cannot_join_types", W::LinkCannotJoin;
     TablesNameEachOther = "tables_name_each_other", W::TablesNameEachOther;
     TwoWaysToATable = "two_ways_to_a_table", W::TwoWaysToATable;

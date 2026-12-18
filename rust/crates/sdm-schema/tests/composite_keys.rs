@@ -974,3 +974,87 @@ fn a_link_of_pairs_is_declared_whether_the_caller_or_the_catalog_gives_it() {
     .unwrap();
     assert_eq!(origin(&removed.description, &composite()), None);
 }
+
+/// Inferring links leaves out a link by name for a column of a link of
+/// pairs the catalog declares, as assembly does.
+///
+/// Assumptions:
+/// - `products` is keyed by `product_id`; the catalog declares
+///   [`composite`], whose `lines.product_id` a name would link to
+///   `products.product_id`.
+#[test]
+fn inferring_links_finds_no_link_by_name_for_a_column_of_a_link_of_pairs() {
+    let mut tables = shop(Dtype::Int);
+    tables.push(table(
+        "products",
+        vec![column("product_id", Dtype::Int)],
+        &["product_id"],
+    ));
+    let candidate = saved(
+        tables.clone(),
+        Some(ops::SchemaInference {
+            links: vec![ops::LinkOrigin {
+                link: composite(),
+                origin: ops::InferenceOrigin::Declared,
+            }],
+            composite_links: vec![composite()],
+            ..Default::default()
+        }),
+    );
+    let edited = edited(
+        tables,
+        Vec::new(),
+        SchemaEdit::Infer {
+            candidate,
+            links: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(pairs(&edited.description), [composite()]);
+    let guessed = vec![at("lines", "product_id"), at("products", "product_id")];
+    assert!(
+        !edited.description.links.contains(&guessed),
+        "{:?}",
+        edited.description.links
+    );
+}
+
+/// A link of one column the catalog declares to one column of a key of
+/// several is left out with a warning that says to give the relationship
+/// as pairs or declare that column unique, as a given one is refused.
+///
+/// Assumptions:
+/// - The catalog declares `lines.offer_id -> offers.offer_id`; `offers` is
+///   keyed by `(offer_id, product_id)` and declares no column unique.
+#[test]
+fn a_catalog_link_to_one_column_of_a_key_is_left_out_saying_to_give_pairs() {
+    let link = vec![at("lines", "offer_id"), at("offers", "offer_id")];
+    let assembled = assemble::assemble_converted(
+        SourceDescription {
+            inference: None,
+            tables: shop(Dtype::Int),
+            links: vec![link],
+        },
+        vec![Default::default(), Default::default()],
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    assert!(assembled.description.links.is_empty());
+    let said: Vec<_> = assembled
+        .warnings
+        .iter()
+        .filter(|w| w.code == sdm_contract::WarningCode::LinkCannotJoin.as_str())
+        .collect();
+    assert_eq!(said.len(), 1, "{:?}", assembled.warnings);
+    assert_eq!(said[0].sentence, Sentence::LinkCannotJoinCompositeKey);
+    assert_eq!(said[0].fields["variant"], Detail::text("composite_key"));
+    assert_eq!(
+        said[0].fields["key"],
+        Detail::List(vec![
+            sdm_contract::Scalar::Utf8("offer_id".into()),
+            sdm_contract::Scalar::Utf8("product_id".into()),
+        ])
+    );
+}

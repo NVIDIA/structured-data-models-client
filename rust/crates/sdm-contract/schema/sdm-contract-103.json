@@ -17270,6 +17270,7 @@
         "key_candidates_tied",
         "link_cannot_join_not_the_key",
         "link_cannot_join_no_key",
+        "link_cannot_join_composite_key",
         "link_cannot_join_types",
         "tables_name_each_other",
         "two_ways_to_a_table",
