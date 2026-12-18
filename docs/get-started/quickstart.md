@@ -175,6 +175,53 @@ A metric view's `filter` limits every read of its source table; one on a joined 
 Its measures stay in the query, but the columns a measure over one table aggregates join the schema.
 `schema.conversion_notes` holds one note per simple measure naming the aggregation that matches it, such as `SUM(order_lines.LineTotal, 0, 30, days)` for `revenue`; the notes are for reading, and their wording is not part of the contract.
 
+### How the two guess
+
+`Schema.from_data` and `Schema.from_source` guess keys, links and types by different rules, so the same tables can come out differently.
+Take `customers(cid, age)` and `orders(order_id, cid, status, promotion_id)`, where `status` holds five codes and no table is keyed by `promotion_id`.
+In memory and on DuckDB they come out as:
+
+| | `Schema.from_data` | `Schema.from_source` |
+|---|---|---|
+| Key of `customers` | `cid` | none |
+| Link from `orders.cid` | to `customers.cid` | none |
+| Type of `orders.status` | numerical | categorical |
+| Type of `orders.promotion_id` | numerical | ID |
+
+Declare the keys, links and types that matter, and both agree:
+
+```python
+import duckdb
+import pandas as pd
+from sdm_client import DuckDBSource, Relationship, Schema
+
+frames = {
+    'customers': pd.DataFrame({'cid': range(1, 41), 'age': [20 + i % 30 for i in range(40)]}),
+    'orders': pd.DataFrame(
+        {
+            'order_id': range(1, 201),
+            'cid': [1 + i % 40 for i in range(200)],
+            'status': [1 + i % 5 for i in range(200)],
+            'promotion_id': [100 + i % 7 for i in range(200)],
+        }
+    ),
+}
+connection = duckdb.connect()
+for name, frame in frames.items():
+    connection.execute(f'CREATE TABLE {name} AS SELECT * FROM frame')
+
+declared = {
+    'primary_keys': {'customers': 'cid', 'orders': 'order_id'},
+    'relationships': [Relationship('orders', 'cid', 'customers', 'cid')],
+}
+for schema in (
+    Schema.from_data(frames, **declared),
+    Schema.from_source(DuckDBSource(connection), **declared),
+):
+    schema['orders']['status'].stype = 'categorical'
+    schema['orders']['promotion_id'].stype = 'ID'
+```
+
 ## Asking the same context several questions
 
 Use `fit` to upload a context once and score against it repeatedly.

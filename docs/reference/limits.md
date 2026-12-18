@@ -19,6 +19,8 @@ A deployment that raises them is not held back. Requests above an endpoint's con
 | hops | relational | 2, or as `num_hops` / `num_neighbors` ask | at most 6, including the length of an explicit `num_neighbors` list |
 | time drawing context examples | relational | 5 minutes | as long as `context_time_limit` asks, in seconds (Java `contextTimeLimit`) |
 
+For a group, such as `FOR EACH orders.channel`, the model's input holds the newest rows of each group, as many as the first value of `num_neighbors`, so a group with many rows may need a larger first value.
+
 A context that keeps too few examples is drawn again, larger, until it has as many as were asked for, the source has no more rows, the draws would read more than 5,000,000 rows, or `context_time_limit` has passed.
 A draw already reading when the time passes runs on; then the examples kept so far are the context, and `Request.context_report` says why drawing stopped.
 
@@ -48,8 +50,9 @@ A ranking accepts supplied candidates from a foreign key, an event channel or a 
 
 ## Groups across tables
 
-A group across tables, such as `FOR EACH (customers.gender, promotions.promotion_id)`, is built in memory on every source.
-The client holds one row for each summed row and each group it reaches, whether it builds these rows or [the source does](data-providers.md#groups-across-tables), so memory grows with the summed rows and the groups each one reaches.
+A group across tables, such as `FOR EACH (customers.gender, promotions.promotion_id)`, is read through its membership rows: one row for each summed row and each group it reaches.
+The client holds these rows in memory, whether it builds them or [the source does](data-providers.md#groups-across-tables), so memory grows with the summed rows and the groups each one reaches.
+A source that [reads them in full](data-providers.md#groups-across-tables-read-in-full-by-the-source) answers each read of these rows itself, and the client holds only the table of groups.
 A forecast, `ASSUMING` and `ON` a later date of the summed table work with such a group.
 `ON` a linked table's date is refused where the summed table has a date of its own, as in any query.
 

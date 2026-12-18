@@ -246,7 +246,7 @@ Custom sources can opt into the same typed optimizations used by built-in source
 Each capability defaults to false, on its own; an operation not declared keeps its bounded fallback.
 Python uses the types in `sdm_client.provider`; Java uses the matching nested records in `DataRequest` and builder methods on `Capabilities`.
 
-- Tables of groups (`grouped_relations`, `grouped_parts`, `group_memberships`) have [their own section](#tables-of-groups).
+- Tables of groups (`grouped_relations`, `grouped_parts`, `group_memberships`, `group_member_reads`) have [their own section](#tables-of-groups).
 - `Relation.derived_time` is a `DerivedTimeColumn`: follow its `DerivedTimeStep` links, read its named column, and append a time using `TimeReading.TIME` or `YYYYMMDD`. Missing links and invalid YYYYMMDD dates produce nulls.
 - `PathTotals` carries a `PathRead` and `PathTotal`. Follow distinct keys through every `PathHop`, preserve duplicate fact rows, and apply each seed's exact lower and upper time bounds. Return the int64 columns `BATCH_COLUMN`, `PATH_GROUP`, `PATH_COUNT`, `PATH_HIGH`, `PATH_LOW`, and `PATH_VALUE`. A broken climb has a null group; the exact sum is `high * 2**32 + low`; MIN/MAX use `PATH_VALUE`.
 
@@ -260,6 +260,7 @@ The client then needs a table of groups: one row per value.
 By default it scans the source's rows and builds that table itself.
 A source can build it instead, so the client reads one row per group, not every row.
 Three capabilities ask for that, one for each kind of group.
+A fourth lets a source answer every read of a group across tables.
 
 The examples below continue the complete example above.
 They give each user a segment and a city, and each order a channel:
@@ -313,9 +314,15 @@ Leave out the rows whose value is null: they are in no group.
 Then answer the scan as any other: apply its filters, keep its columns in order, and stop at its limit.
 The rows may come in any order.
 
-The client reads the same relation again with scans naming only the key, some with `NotNull` or `KeyIn` filters and a limit.
-Answer them the same way.
-A source that declares `sample_entities` or `lookup` is asked those over this relation too.
+To look up the groups a request names, the client reads the same relation again with a scan naming only the key, with a limit, and with a `KeyIn` filter where the source declares `In`.
+Answer it the same way.
+A source that declares `lookup` is also asked it over this relation.
+
+The client counts the rows that hold no value, for the warning `VALUE_ENTITY`.
+A source declaring the `IsNull` filter is asked a `count_rows` with an `IsNull` filter.
+For a group of several columns that filter is an `AnyOf` of `IsNull` filters, sent only where the source declares `AnyOf` too.
+Otherwise the client reads the columns within the source's fallback limits, and counts nothing past them.
+Without fallback limits it counts nothing, and no warning names such rows.
 
 The client reads the two numbers but does not show them to the model.
 `__kumo_first` decides when a group can be a past example: only from its first member time on.
@@ -373,7 +380,7 @@ def labels(query, source):
         relationships=[Relationship('orders', 'user_id', 'users', 'id')],
     )
     found = PredictiveQuery(query, schema).labels(10, anchor_time=pd.Timestamp('2024-03-01'))
-    return dict(zip(found.ENTITY, found.TARGET))
+    return dict(sorted(zip(found.ENTITY, found.TARGET)))
 
 
 asked = Grouped(
@@ -410,7 +417,6 @@ The request differs from the one-column request in three ways:
 
 The answer has one row per combination some row holds.
 A row with a null part is in no group.
-Where a request orders the groups, as `sample_entities` does, order them part by part, each part as its own flags say.
 
 `groups` above reads the key's width from `parts`, so this source only adds the capability:
 
@@ -461,6 +467,7 @@ Scan(
 
 - `summed` is the table the query aggregates, and `key` is its key.
 - Each `MembershipPart` is one part of the group: follow its `steps` from a summed row, then read its `column`. A part on the summed table itself has no steps.
+- Parts whose steps begin with the same step take it together and read their values on the same rows of it, paired row by row. Parts that share no first step combine every value with every value.
 - A `MembershipStep` goes from the rows so far to the rows of its `table` whose `to` column equals their `from_` column. It goes up a link or down one alike.
 - `time` is the summed table's time column, where it has one.
 - `columns` names the answer's columns, in order.
@@ -474,35 +481,51 @@ The answer has one row for each summed row and each combination of part values i
 | The last, where `time` is given, here `placed` | The time column's own | The summed row's time, as stored |
 
 Each step is an inner join: a null link, or a link naming no row, reaches nothing.
-Leave out the rows with a null key or a null part value.
+Leave out a summed row with a null key or, where `time` is given, a null date, and a combination with a null part value.
 Then answer the scan as any other.
+
+Paired parts, as an example: if a link table `sale_promotions` holds two rows for sale 1, `(promotion 1, web)` and `(promotion 2, app)`, the parts `sale_promotions.promotion_id` and `sale_promotions.channel` give sale 1 the rows `(1, 1, web)` and `(1, 2, app)`.
+They do not give `(1, 1, app)` or `(1, 2, web)`.
 
 ```python
 def members(rows):
     """Each summed row with each combination of part values it reaches, once."""
     held = {name: table.to_pylist() for name, table in TABLES.items()}
+    parts = {at: (part.steps, part.column) for at, part in enumerate(rows.parts)}
     found = set()
     for row in held[rows.summed.table]:
-        combinations = [(row[rows.key],)] if row[rows.key] is not None else []
-        for part in rows.parts:
-            reached = [row]
-            for step in part.steps:  # An inner join: a null or unmatched link reaches nothing.
-                reached = [
-                    linked
-                    for at in reached
-                    for linked in held[step.table.table]
-                    if at[step.from_] is not None and linked[step.to] == at[step.from_]
-                ]
-            values = {at[part.column] for at in reached} - {None}
-            combinations = [(*done, value) for done in combinations for value in values]
         time = (row[rows.time],) if rows.time is not None else ()
-        found.update((*combination, *time) for combination in combinations)
+        if row[rows.key] is None or None in time:
+            continue  # A summed row with no key or no date makes no row.
+        for values in reached(held, row, parts):
+            found.add((row[rows.key], *(values[at] for at in parts), *time))
     read = [(rows.summed, rows.key)]
     read += [(part.steps[-1].table if part.steps else rows.summed, part.column) for part in rows.parts]
     read += [(rows.summed, rows.time)] if rows.time is not None else []
     types = [TABLES[table.table].schema.field(column).type for table, column in read]
     schema = pa.schema(list(zip(rows.columns, types)))
     return pa.Table.from_pylist([dict(zip(rows.columns, one)) for one in found], schema=schema)
+
+
+def reached(held, row, parts):
+    """Each combination of the values `parts` reach from `row`, by part.
+
+    Parts whose next step is the same take it together, so they read their values on
+    the same rows of it; parts taking different steps combine every value with every value.
+    """
+    combinations = [{at: row[column] for at, (steps, column) in parts.items() if not steps}]
+    if None in combinations[0].values():
+        return []
+    ahead = {}
+    for at, (steps, column) in parts.items():
+        if steps:
+            ahead.setdefault(steps[0], {})[at] = (steps[1:], column)
+    for step, rest in ahead.items():  # An inner join: a null or unmatched link reaches nothing.
+        key = row[step.from_]
+        linked = [one for one in held[step.table.table] if key is not None and one[step.to] == key]
+        found = [values for one in linked for values in reached(held, one, rest)]
+        combinations = [{**done, **values} for done in combinations for values in found]
+    return combinations
 
 
 class MembershipSource(InMemorySource):
@@ -531,9 +554,49 @@ Users 1 and 3 are in segment `a`, and user 2 in segment `b`.
 Orders 12 and 14, by users 1 and 3, are web orders (26), and order 13, by user 2, is an app order.
 The other two groups have orders, but none in the window.
 
-The client builds the table of groups from these rows itself, so a group across tables never reaches a source as a `Grouped`.
+The client builds the table of groups from these rows itself.
 Without `group_memberships`, the client builds the rows from its own scans, with the same labels.
 Either way it holds one row per summed row and group in memory ([Limits](limits.md#groups-across-tables)).
+
+### Groups across tables, read in full by the source
+
+A source can also answer every read of the membership rows, so the client never holds them.
+It declares `group_member_reads` beside `group_memberships` and `grouped_relations`, and `grouped_parts` for a group of several parts.
+
+| The source declares | It is sent | The client holds |
+|---|---|---|
+| None of these | Scans of its tables | The membership rows and the table of groups |
+| `group_memberships` | One `scan` of the membership rows | The membership rows and the table of groups |
+| `group_memberships`, `group_member_reads` and `grouped_relations`, with `grouped_parts` for several parts | One grouped `scan` of the membership relation, then seeded `neighbors` and `lookup` of its rows | The table of groups |
+
+On the full route the source reads the membership relation as a table of the rows above, and answers each read of it as it answers a table's:
+
+- The table of groups is one `scan` of a `Grouped` whose one side is the membership relation, its rows the members. Its columns are the parts, `__kumo_rows` and `__kumo_first`. Answer one row per combination, with how many membership rows hold it and their earliest date.
+- The rows of given groups come as `neighbors` keyed by the group's columns, and the rows of given summed rows as `neighbors` keyed by `__kumo_member_row`. Each carries its window, `per_seed` and order, as for a dated table.
+- A `lookup` is keyed by `__kumo_member_row` and the group's columns. Answer it as a `lookup` of a table.
+- A `scan` of the membership rows with no seeds is never sent.
+
+For example, a shop of sales, customers and promotions, grouped by `(customers.gender, sale_promotions.promotion_id)`:
+
+```text
+membership rows (sale, gender, promotion, date)
+    (1, F, 1, 2023-11-22)  (1, F, 2, 2023-11-22)  (2, M, 2, 2024-02-10)
+    (3, F, 1, 2024-02-20)  (3, F, 2, 2024-02-20)  (5, F, 1, 2024-03-11)
+the grouped scan (gender, promotion, __kumo_rows, __kumo_first)
+    (F, 1, 3, 2023-11-22)  (F, 2, 2, 2023-11-22)  (M, 2, 1, 2024-02-10)
+neighbors by group, one row a seed, newest first, up to each seed's end
+    (F, 1) to 2024-03-01: sale 3    (F, 2) to 2024-03-01: sale 3    (M, 2) to 2024-01-31: none
+neighbors by sale, up to 2024-03-01
+    sale 3: (3, F, 1) and (3, F, 2)    sale 4: none
+```
+
+Sale 4 had no promotion, so it has no row.
+
+The client takes this route only where it counted the keys of the summed table and of each table on the paths, and found none repeated.
+`Schema.from_source` counts them unless `check_keys=False`.
+A part that is a time stored as text keeps the route above too.
+A source that declares only `group_memberships` keeps the route above: one `scan` of the membership rows, which the client holds.
+The built-in DuckDB, SQLite, Postgres, Databricks and Snowflake sources all declare `group_member_reads`.
 
 ### Fields not sent today
 
@@ -548,7 +611,7 @@ A source declaring `grouped_relations` honours them where they are sent:
 A Java source gets the same requests as records of `DataRequest`: `Grouped`, `GroupedSide`, `GroupedPart`, `Masked`, `Membership`, `MembershipPart` and `MembershipStep`.
 Their fields have the same names in camel case, such as `binaryOrder`, and `MembershipStep`'s `from_` is `from()`.
 `Relation.group()`, `mask()` and `membership()`, `Grouped.stored()` and `Membership.time()` are `Optional`, and `Grouped.cutoff()` is an `OptionalLong`.
-A source declares the capabilities with `Capabilities.builder().groupedRelations(true)`, `.groupedParts(true)` and `.groupMemberships(true)`.
+A source declares the capabilities with `Capabilities.builder().groupedRelations(true)`, `.groupedParts(true)`, `.groupMemberships(true)` and `.groupMemberReads(true)`.
 
 ## Describe answers
 
@@ -586,6 +649,7 @@ Each default is a plain source of tables, so a source declares only what differs
 | `grouped_relations` | `groupedRelations` | The source builds a table of groups on one column (`Relation.group`); see [Tables of groups](#tables-of-groups) |
 | `grouped_parts` | `groupedParts` | With `grouped_relations`, the source also builds a table of groups of several columns (`Grouped.parts`) |
 | `group_memberships` | `groupMemberships` | The source builds the membership rows of a group across tables (`Relation.membership`) |
+| `group_member_reads` | `groupMemberReads` | With `group_memberships` and `grouped_relations`, the source answers every read of the membership rows, so the client never holds them |
 | `derived_times` | `derivedTimes` | The source computes a typed `DerivedTimeColumn`, including links and missing values |
 | `join_paths` | `joinPaths` | The source answers exact `PathTotals` for all hops and each seed's window |
 | `text_times` | `textTimes` | How the client reads a time stored as text |

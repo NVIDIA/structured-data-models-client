@@ -274,10 +274,22 @@ In this shop, sales reach customers through their customer and through their sto
 - Each combination that at least one sale reaches is a group, and its ID is a tuple in the order the query writes the parts.
 - A sale counts once in each group it reaches.
 - A sale with no value on a part's path is in no group, and the run reports it as `UNLINKED_ROWS`.
+- A sale that reaches no row of a link table on a part's path is in no group either, and the run reports it under `UNLINKED_ROWS` too, as in `sales.sale_id: 1 row matches no row of sale_promotions.sale_id. This row counts for no group.`
 - A group is a past example only from its first sale on.
 - The entity filter can test a part, as in `WHERE Customers.Segment = 'a'`, or count the group's own sales.
 - The model is shown two hops more for such a group: from the group to its sales.
 - A forecast, `ASSUMING` and `ON` a later date of the summed table work as for any entity.
+
+Parts read through the same link table are paired row by row.
+In a shop where a link table `sale_promotions` holds each promotion a sale had and the channel it came by, this groups the sales by promotion and channel:
+
+```text
+FOR EACH sales.sale_id -> sale_promotions.sale_id -> sale_promotions.promotion_id,
+         sales.sale_id -> sale_promotions.sale_id -> sale_promotions.channel
+```
+
+A sale with the link rows `(1, web)` and `(2, app)` belongs to the groups `(1, web)` and `(2, app)`, not to `(1, app)` or `(2, web)`.
+Parts from different tables combine every value with every value: a sale by a customer of gender `F` with promotions 1 and 2 belongs to `('F', 1)` and `('F', 2)`.
 
 The parts follow the rules of one column: an ID, a category or a timestamp, and no column declared unique on the summed table.
 [Limits](limits.md#groups-across-tables) says what this costs.
