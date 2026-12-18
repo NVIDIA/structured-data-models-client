@@ -61,14 +61,16 @@ pub struct CheckedQuery {
     pub value_entity: Option<ValueEntity>,
 }
 
-/// The table of a column's values a query predicts for.
+/// The table of a column's values, or of several columns' combinations, a
+/// query predicts for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ValueEntity {
     /// The table of values, by its name in the query's plan.
     pub table: String,
-    /// The column whose values the query predicts for.
-    pub entity: ColumnRef,
+    /// The columns whose values, or combinations of values, the query
+    /// predicts for, in the order the query writes them.
+    pub entity: HopKey,
 }
 
 /// One node of a checked query.

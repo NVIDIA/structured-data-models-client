@@ -169,7 +169,7 @@ pub(crate) async fn extract(
     // Each key of several columns folded into one hidden column, which
     // every read of a source folds alike (`composite-keys.md`). A frame
     // graph's description was folded as the graph was prepared.
-    let folds = match &frames {
+    let mut folds = match &frames {
         Some(frames) => frames.folds().to_vec(),
         None => {
             super::derived::validate_paths(asker, &inputs.description).await?;
@@ -199,7 +199,7 @@ pub(crate) async fn extract(
         capabilities: Default::default(),
     });
     let mut schema = sdm_schema::graph::from_description(&inputs.description)?;
-    schema.folds = folds;
+    schema.folds = folds.clone();
     let validation = crate::pql::resolve(
         &inputs.query,
         &schema,
@@ -209,6 +209,17 @@ pub(crate) async fn extract(
     )?;
     // A key of several columns the entity names, in declared order.
     let composite_parts = validation.entity_parts();
+    let value_tables = values::tables(validation.plan.as_ref().map_or(&[], |p| &p.tables));
+    // A table of several columns' combinations is read by the column they
+    // fold into, as a key of several columns is.
+    let value_folds = values::folds(&value_tables);
+    if !value_folds.is_empty() {
+        folds.extend(value_folds.iter().cloned());
+        schema.folds.extend(value_folds);
+        if frames.is_none() {
+            asker.fold(crate::folding::Folds::new(&folds, &inputs.description));
+        }
+    }
     let validation = validation.for_engine(&schema);
     for warning in &validation.warnings {
         asker.warn(warning.clone());
@@ -233,9 +244,8 @@ pub(crate) async fn extract(
         .plan
         .clone()
         .ok_or_else(|| internal("an accepted query has no plan"))?;
-    let value_tables = values::tables(&plan.tables);
     let pushdown = frames.is_none() && asker.capabilities()?.grouped_relations;
-    let grouped = values::add(&mut graph, &value_tables, pushdown)?;
+    let grouped = values::add(&mut graph, &value_tables, pushdown, frames.as_ref())?;
     let asked = asked(&target_query, &plan)?;
     for warning in super::routes::read_as_now(&asked, &plan) {
         asker.warn(warning);
@@ -292,7 +302,10 @@ pub(crate) async fn extract(
     let composite = if composite_parts.is_empty() {
         None
     } else {
-        super::composite::validate(asker, entity, frames.as_ref(), &composite_parts).await?;
+        // A table of combinations holds none with a missing part.
+        if validated.value_entity.is_none() {
+            super::composite::validate(asker, entity, frames.as_ref(), &composite_parts).await?;
+        }
         Some(super::identity::composite_type(
             entity,
             frames.as_ref(),
@@ -300,22 +313,25 @@ pub(crate) async fn extract(
         )?)
     };
     if size == 0 {
-        let key_type = match value_tables
-            .iter()
-            .find(|table| table.name == entity.name)
-            .and_then(|table| table.columns.last())
-        {
-            Some(column) => {
+        let key_type = match (
+            &composite,
+            value_tables
+                .iter()
+                .find(|table| table.name == entity.name)
+                .and_then(|table| table.columns.last()),
+        ) {
+            (Some(tuple), _) => tuple.to_arrow(),
+            (None, Some(column)) => {
                 match column_type(&graph, frames.as_ref(), &column.table, &column.column)? {
                     DataType::List(field) | DataType::LargeList(field) => field.data_type().clone(),
                     dtype => dtype,
                 }
             }
-            None => column_type(&graph, frames.as_ref(), &entity.name, key)?,
+            (None, None) => column_type(&graph, frames.as_ref(), &entity.name, key)?,
         };
         let output_type = target_type(&asked, &plan, &graph, frames.as_ref())?;
         return result(
-            arrow_array::new_empty_array(&composite.as_ref().map_or(key_type, |t| t.to_arrow())),
+            arrow_array::new_empty_array(&key_type),
             vec![],
             arrow_array::new_empty_array(&output_type),
         );

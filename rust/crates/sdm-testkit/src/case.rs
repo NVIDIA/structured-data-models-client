@@ -935,6 +935,11 @@ pub struct MaterializeInput {
     /// Required, and null for the default.
     #[serde(deserialize_with = "nullable")]
     pub seed: Option<String>,
+    /// The indices as tuples, for an entity of several columns: the case
+    /// format writes none, so a test gives them here, in place of
+    /// `indices`.
+    #[serde(skip)]
+    pub tuples: Option<arrow_array::ArrayRef>,
 }
 
 /// `describe_source`'s inputs, kept as written: the provider, the source's

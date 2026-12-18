@@ -4540,7 +4540,7 @@ pub(crate) async fn one(
     // the labels read as any other key; a source's rows are read with the
     // key's columns and folded alike (`composite-keys.md`).
     // A frame graph's description was folded as the graph was prepared.
-    let folds = if let Some(frames) = &frames {
+    let mut folds = if let Some(frames) = &frames {
         frames.folds().to_vec()
     } else {
         derived::validate_paths(asker, &description).await?;
@@ -4593,6 +4593,20 @@ pub(crate) async fn one(
     let validation = crate::pql::resolve(&query, &query_schema, &profile, &facts, &*zones)?;
     // A key of several columns the entity names, in declared order.
     let composite_parts = validation.entity_parts();
+    // The tables of a column's values the query was resolved with, each
+    // added to the graph with its links (`per-value-entities.md`).
+    let value_tables = values::tables(validation.plan.as_ref().map_or(&[], |p| &p.tables));
+    // A table of several columns' combinations is keyed, and linked to the
+    // columns, by the column they fold into: read as a key of several
+    // columns is, by the engine and from a source.
+    let value_folds = values::folds(&value_tables);
+    if !value_folds.is_empty() {
+        folds.extend(value_folds.iter().cloned());
+        query_schema.folds.extend(value_folds);
+        if frames.is_none() {
+            asker.fold(crate::folding::Folds::new(&folds, &description));
+        }
+    }
     let validation = validation.for_engine(&query_schema);
     // Literal warnings belong to validate_query: a public call validates its query
     // before it materializes it (`PredictiveQuery._resolve`), so this run,
@@ -4602,13 +4616,10 @@ pub(crate) async fn one(
     else {
         return Err(unresolved(&query.text, &validation.diagnostics));
     };
-    // The tables of a column's values the query was resolved with, each
-    // added to the graph with its links (`per-value-entities.md`).
-    let value_tables = values::tables(&plan.tables);
     // A provider reading the core's grouped relations builds each table
     // itself; any other source's rows are read and grouped here.
     let pushdown = frames.is_none() && asker.capabilities()?.grouped_relations;
-    let grouped = values::add(&mut graph, &value_tables, pushdown)?;
+    let grouped = values::add(&mut graph, &value_tables, pushdown, frames.as_ref())?;
     // The tables of values the run added, by name: the graph's tables the
     // caller never named.
     let value_names: BTreeSet<String> = value_tables.iter().map(|t| t.name.clone()).collect();
@@ -4653,11 +4664,10 @@ pub(crate) async fn one(
     // task (`_get_task_table`).
     let (context_anchor, max_pq_iterations) = options::task_table(&deferred)?;
     if keys::missing(&indices) {
-        let entity = validated
-            .value_entity
-            .as_ref()
-            .map(|value| &value.entity)
-            .unwrap_or(entity_selection(&validated)?.0);
+        let table = match &validated.value_entity {
+            Some(value) => &value.entity.table,
+            None => &entity_selection(&validated)?.0.table,
+        };
         let nan = nan_rows(&indices);
         let positions = (0..indices.len())
             .filter(|&at| {
@@ -4670,7 +4680,7 @@ pub(crate) async fn one(
             "an entity to predict for is missing",
             "indices",
         )
-        .with_field("table", Detail::text(&entity.table))
+        .with_field("table", Detail::text(table))
         .with_field(
             "shown",
             Detail::List(positions.iter().take(5).cloned().collect()),
@@ -4703,7 +4713,10 @@ pub(crate) async fn one(
         let table = graph
             .table(&asked.entity_table)
             .ok_or_else(|| internal("tuple entity absent"))?;
-        composite::validate(asker, table, frames.as_ref(), &composite_parts).await?;
+        // A table of combinations holds none with a missing part.
+        if validated.value_entity.is_none() {
+            composite::validate(asker, table, frames.as_ref(), &composite_parts).await?;
+        }
         composite::indices(&indices, table, frames.as_ref(), &composite_parts)?
     };
     // A column of the entity's row in a windowed target is read as it is

@@ -10,7 +10,7 @@ use arrow_array::RecordBatch;
 use sdm_contract::data::AttachmentId;
 use sdm_contract::ops::{Operation, OperationResult};
 use sdm_contract::run::StartRun;
-use sdm_contract::{CONTRACT_VERSION, ControlMessage, Step};
+use sdm_contract::{CONTRACT_VERSION, ControlMessage, CoreError, Step};
 use sdm_host::{ArrowData, Attachment, Attachments, HostRun, default_root, encode, read};
 use sdm_testkit::host;
 use serde_json::{Value, json};
@@ -79,6 +79,34 @@ pub fn payload(graph: Attachment, call: &Value, indices: &RecordBatch) -> Value 
         panic!("not materialized")
     };
     host::numbers_as_text(taken(&handle, materialized.state.payload))
+}
+
+/// The error a materialize of `call` for the entities `indices` over
+/// `graph` ends with.
+pub fn refusal(graph: Attachment, call: &Value, indices: &RecordBatch) -> CoreError {
+    let operation: Operation = serde_json::from_value(
+        json!({"op": "materialize_frames", "graph": 1, "input": 2, "indices": 3}),
+    )
+    .unwrap();
+    let message = encode(&ControlMessage::Start(Box::new(StartRun {
+        contract: CONTRACT_VERSION,
+        facts: host::facts().unwrap(),
+        operation,
+    })))
+    .unwrap();
+    let attachments = BTreeMap::from([
+        (AttachmentId(1), graph),
+        (AttachmentId(2), bytes(call)),
+        (AttachmentId(3), arrow(indices)),
+    ]);
+    let failed = match HostRun::start(&default_root(), &message, attachments) {
+        Err(refused) => refused,
+        Ok(handle) => handle.next().expect_err("the run was not refused"),
+    };
+    let ControlMessage::Error { error } = read(&failed).unwrap() else {
+        panic!("a refused run sent no error")
+    };
+    error
 }
 
 /// The rows the labels operation gives for `call` over `graph`.

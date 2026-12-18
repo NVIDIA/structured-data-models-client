@@ -442,7 +442,10 @@ fn resolve_here(
                 name: t.name.clone(),
                 key: t.key.clone(),
                 columns: t.columns.iter().map(column_key).collect(),
-                entity: t.entity.as_ref().map(column_key),
+                entity: t.entity.as_ref().map(|key| parser::ast::HopKey {
+                    table: key.table.clone(),
+                    columns: key.columns.clone(),
+                }),
             })
             .collect(),
         routes: &routes,
@@ -1869,15 +1872,16 @@ impl HiddenKeys<'_> {
     }
 }
 
-/// The table of a column's values the query predicts for, in the
-/// checked-query format, its definition being the plan's.
+/// The table of a column's values, or of several columns' combinations,
+/// the query predicts for, in the checked-query format, its definition
+/// being the plan's.
 fn value_entity(table: &parser::validator::values::ValueTable) -> Result<ValueEntity, CoreError> {
     Ok(ValueEntity {
         table: table.name.clone(),
         entity: table
             .entity
             .as_ref()
-            .map(column_ref)
+            .map(hop_key)
             .ok_or_else(|| internal("a table of values predicted for names no column"))?,
     })
 }

@@ -10,7 +10,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use arrow_array::{
-    ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, TimestampNanosecondArray,
+    ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, StructArray,
+    TimestampNanosecondArray,
 };
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use sdm_testkit::case::{self, Case};
@@ -32,20 +33,20 @@ pub fn repository() -> PathBuf {
 pub const ANCHOR_NS: i64 = 1_709_251_200_000_000_000;
 pub const DAY_NS: i64 = 86_400_000_000_000;
 
-/// Customers, as `(cid, city, day joined, cohort)`, days counted from the
-/// anchor, the cohort a midnight: Lyon's one customer joins 45 days before the
-/// anchor, between two context anchors; Paris's customer 5 joins 10 days
-/// before it, after every context anchor.
-pub const CUSTOMERS: [(i64, &str, i64, &str); 5] = [
-    (1, "Paris", -200, "2023-08-01"),
-    (2, "Paris", -200, "2023-08-01"),
-    (3, "Lyon", -45, "2024-01-01"),
-    (4, "Nice", -200, "2023-08-01"),
-    (5, "Paris", -10, "2024-02-01"),
+/// Customers, as `(cid, city, day joined, cohort, segment)`, days counted
+/// from the anchor, the cohort a midnight: Lyon's one customer joins 45 days
+/// before the anchor, between two context anchors; Paris's customer 5 joins
+/// 10 days before it, after every context anchor.
+pub const CUSTOMERS: [(i64, &str, i64, &str, &str); 5] = [
+    (1, "Paris", -200, "2023-08-01", "retail"),
+    (2, "Paris", -200, "2023-08-01", "corporate"),
+    (3, "Lyon", -45, "2024-01-01", "retail"),
+    (4, "Nice", -200, "2023-08-01", "retail"),
+    (5, "Paris", -10, "2024-02-01", "retail"),
 ];
 
 /// Each cohort of [`CUSTOMERS`] in nanoseconds since 1970-01-01.
-fn cohort_ns(cohort: &str) -> i64 {
+pub fn cohort_ns(cohort: &str) -> i64 {
     let days = match cohort {
         "2023-08-01" => 19_570,
         "2024-01-01" => 19_723,
@@ -71,12 +72,13 @@ pub const TRANSACTIONS: [(i64, i64, f64, i64); 9] = [
 ];
 
 /// A query asked for one entity: its text, and the entity as a frame's
-/// index column and as a case's index.
+/// index column and as a case's index; none for a tuple, which a case
+/// writes no index of and is given as the frame's.
 pub struct Asked {
     pub query: &'static str,
     column: &'static str,
     frame_index: ArrayRef,
-    case_index: Value,
+    case_index: Option<Value>,
 }
 
 impl Asked {
@@ -87,7 +89,7 @@ impl Asked {
             query: "PREDICT SUM(transactions.amount, 0, 30, days) FOR EACH customers.city",
             column: "city",
             frame_index: Arc::new(StringArray::from(vec!["Paris"])),
-            case_index: json!({"t": "utf8", "v": "Paris"}),
+            case_index: Some(json!({"t": "utf8", "v": "Paris"})),
         }
     }
 
@@ -99,7 +101,7 @@ impl Asked {
             query: "PREDICT SUM(transactions.amount, 0, 30, days) FOR EACH transactions.cid",
             column: "cid",
             frame_index: Arc::new(Int64Array::from(vec![1])),
-            case_index: json!({"t": "i64", "v": "1"}),
+            case_index: Some(json!({"t": "i64", "v": "1"})),
         }
     }
 
@@ -111,9 +113,62 @@ impl Asked {
             frame_index: Arc::new(TimestampNanosecondArray::from(vec![cohort_ns(
                 "2023-08-01",
             )])),
-            case_index: json!({"t": "ts", "v": cohort_ns("2023-08-01").to_string(),
-                "unit": "ns", "zone": null}),
+            case_index: Some(json!({"t": "ts", "v": cohort_ns("2023-08-01").to_string(),
+                "unit": "ns", "zone": null})),
         }
+    }
+
+    /// Each city and cohort's customers' spending, asked for the
+    /// combination `(city, cohort)`.
+    pub fn cities_and_cohorts(city: &str, cohort: &str) -> Asked {
+        Asked::tuple(
+            "PREDICT SUM(transactions.amount, 0, 30, days) FOR EACH customers.(city, cohort)",
+            vec![
+                ("city", Arc::new(StringArray::from(vec![city])) as ArrayRef),
+                (
+                    "cohort",
+                    Arc::new(TimestampNanosecondArray::from(vec![cohort_ns(cohort)])),
+                ),
+            ],
+        )
+    }
+
+    /// Each city and segment's customers' spending, asked for the
+    /// combination `(city, segment)`.
+    pub fn cities_and_segments(city: &str, segment: &str) -> Asked {
+        Asked::tuple(
+            "PREDICT SUM(transactions.amount, 0, 30, days) FOR EACH customers.(city, segment)",
+            vec![
+                ("city", Arc::new(StringArray::from(vec![city])) as ArrayRef),
+                ("segment", Arc::new(StringArray::from(vec![segment]))),
+            ],
+        )
+    }
+
+    /// `query`, asked for the one tuple of `parts`.
+    fn tuple(query: &'static str, parts: Vec<(&str, ArrayRef)>) -> Asked {
+        let tuple = StructArray::from(
+            parts
+                .into_iter()
+                .map(|(name, values)| {
+                    (
+                        Arc::new(Field::new(name, values.data_type().clone(), true)),
+                        values,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        Asked {
+            query,
+            column: "group",
+            frame_index: Arc::new(tuple),
+            case_index: None,
+        }
+    }
+
+    /// The entity as a frame's index column holds it.
+    pub fn frame_index(&self) -> &ArrayRef {
+        &self.frame_index
     }
 
     /// `base.binary`, its tables replaced by [`CUSTOMERS`] and
@@ -125,8 +180,11 @@ impl Asked {
         let day = |at: i64| format!("TIMESTAMP '2024-03-01' + INTERVAL ({at}) DAY");
         let customers: Vec<String> = CUSTOMERS
             .iter()
-            .map(|(cid, city, joined, cohort)| {
-                format!("({cid}, '{city}', {}, TIMESTAMP '{cohort}')", day(*joined))
+            .map(|(cid, city, joined, cohort, segment)| {
+                format!(
+                    "({cid}, '{city}', {}, TIMESTAMP '{cohort}', '{segment}')",
+                    day(*joined)
+                )
             })
             .collect();
         let transactions: Vec<String> = TRANSACTIONS
@@ -136,7 +194,8 @@ impl Asked {
         given.input.setup = Some(vec![
             "DROP TABLE orders".into(),
             "DROP TABLE users".into(),
-            "CREATE TABLE customers (cid BIGINT, city VARCHAR, joined TIMESTAMP, cohort TIMESTAMP)"
+            "CREATE TABLE customers (cid BIGINT, city VARCHAR, joined TIMESTAMP, cohort TIMESTAMP, \
+             segment VARCHAR)"
                 .into(),
             format!("INSERT INTO customers VALUES {}", customers.join(", ")),
             "CREATE TABLE transactions (tid BIGINT, cid BIGINT, amount DOUBLE, paid TIMESTAMP)"
@@ -160,7 +219,18 @@ impl Asked {
                 {"table": "customers", "column": "cid"}
             ]]
         });
-        core.materialize.as_mut().unwrap().indices = vec![self.case_index.clone()];
+        let materialize = core.materialize.as_mut().unwrap();
+        match &self.case_index {
+            Some(index) => materialize.indices = vec![index.clone()],
+            // A tuple's prediction is not run: this host records no tuple
+            // among a result's columns.
+            None => {
+                materialize.indices = Vec::new();
+                materialize.tuples = Some(Arc::clone(&self.frame_index));
+                core.predict = None;
+                given.until = case::Until::Materialize;
+            }
+        }
         given
     }
 
@@ -230,6 +300,7 @@ pub fn shop() -> Frames {
             Field::new("city", DataType::Utf8, true),
             time().with_name("joined"),
             time().with_name("cohort"),
+            Field::new("segment", DataType::Utf8, true),
         ],
         vec![
             ints(CUSTOMERS.iter().map(|c| c.0).collect()),
@@ -239,6 +310,9 @@ pub fn shop() -> Frames {
             days(CUSTOMERS.iter().map(|c| c.2).collect()),
             Arc::new(TimestampNanosecondArray::from(
                 CUSTOMERS.iter().map(|c| cohort_ns(c.3)).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                CUSTOMERS.iter().map(|c| c.4).collect::<Vec<_>>(),
             )),
         ],
     );

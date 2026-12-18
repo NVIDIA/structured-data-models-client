@@ -5,7 +5,7 @@
 //! Turns a parsed query into a validated one: every schema-dependent check
 //! and every inferred type and join (`validator/predictive_query_validator.py`).
 
-use crate::ast::{self, Kind, Location, NodeRef};
+use crate::ast::{self, HopKey, Kind, Location, NodeRef};
 use crate::codes;
 use crate::profiles::{Mode, Permits};
 use crate::query::{ParsedQuery, ValidatedQuery};
@@ -28,9 +28,9 @@ pub struct PredictiveQueryValidator<'a> {
     pub allow_array_targets: bool,
     pub mode: Mode,
     pub permits: Permits,
-    /// The column `FOR EACH` names, where the entity is a table of its
-    /// values: an aggregation's route leaves that column's table by its key.
-    pub value_entity: Option<ColumnKey>,
+    /// The columns `FOR EACH` names, where the entity is a table of their
+    /// values: an aggregation's route leaves their table by its key.
+    pub value_entity: Option<HopKey>,
 }
 
 /// Validation stopped where Python raises rather than reports.
@@ -234,65 +234,79 @@ impl<'a> PredictiveQueryValidator<'a> {
         }
     }
 
-    /// What a query for each value of a column (`value_entity`) needs: a
-    /// column of semantic type ID, categorical or timestamp, not declared
-    /// unique, and a target that aggregates.
+    /// What a query for each value of a column, or each combination of
+    /// values of several (`value_entity`), needs: columns of semantic type
+    /// ID, categorical or timestamp, none declared unique, and a target that
+    /// aggregates.
     pub fn validate_group(&self, query: &ParsedQuery) -> ValidationResponse {
         let mut response = ValidationResponse::default();
-        let (Some(column), Some(table)) = (
+        let (Some(group), Some(table)) = (
             &self.value_entity,
             self.value_entity
                 .as_ref()
-                .and_then(|c| self.schema.table(&c.table_name)),
+                .and_then(|g| self.schema.table(&g.table)),
         ) else {
             return response;
         };
         let at = ast::get_location(&query.entity_column_obj());
-        if table.unique_cols.contains(&column.col_name) {
-            let key = self.schema.key_of(&column.table_name);
-            let instead = if key.columns.is_empty() {
-                String::new()
-            } else {
-                format!(" FOR EACH {} predicts for each row.", key.written())
-            };
-            response.errors.push(ValidationError::new(
-                "Invalid entity",
-                format!(
-                    "{}: {column} is declared unique, so each of its values is one row of {} \
-                     and no group of rows.{instead}",
-                    at.message_start(),
-                    column.table_name
-                ),
-                codes::SCHEMA_GROUP_UNIQUE_COLUMN,
-                Span::at(at),
-            ));
-        }
-        if let Some(stype) = table
-            .cols
-            .iter()
-            .find(|c| c.name == column.col_name)
-            .map(|c| c.stype)
-            && !matches!(stype, Stype::Id | Stype::Categorical | Stype::Timestamp)
-        {
-            response.errors.push(ValidationError::new(
-                "Invalid entity",
-                format!(
-                    "{}: FOR EACH {column} predicts for each value of {column}, which needs a \
-                     column of semantic type ID, categorical or timestamp, but {column} is \
-                     {stype}. Declare its semantic type as one of these where its values name \
-                     groups.",
-                    at.message_start()
-                ),
-                codes::SCHEMA_GROUP_COLUMN_TYPE,
-                Span::at(at),
-            ));
+        let several = group.columns.len() > 1;
+        let (values, needs) = if several {
+            ("combinations of values", "columns")
+        } else {
+            ("values", "a column")
+        };
+        for column in group.column_keys() {
+            if table.unique_cols.contains(&column.col_name) {
+                let key = self.schema.key_of(&group.table);
+                let instead = if key.columns.is_empty() {
+                    String::new()
+                } else {
+                    format!(" FOR EACH {} predicts for each row.", key.written())
+                };
+                response.errors.push(ValidationError::new(
+                    "Invalid entity",
+                    format!(
+                        "{}: {column} is declared unique, so each of its values is one row of \
+                         {} and no group of rows.{instead}",
+                        at.message_start(),
+                        group.table
+                    ),
+                    codes::SCHEMA_GROUP_UNIQUE_COLUMN,
+                    Span::at(at),
+                ));
+            }
+            if let Some(stype) = table
+                .cols
+                .iter()
+                .find(|c| c.name == column.col_name)
+                .map(|c| c.stype)
+                && !matches!(stype, Stype::Id | Stype::Categorical | Stype::Timestamp)
+            {
+                let each = if several {
+                    "combination of values"
+                } else {
+                    "value"
+                };
+                response.errors.push(ValidationError::new(
+                    "Invalid entity",
+                    format!(
+                        "{}: FOR EACH {group} predicts for each {each} of {group}, which needs \
+                         {needs} of semantic type ID, categorical or timestamp, but {column} is \
+                         {stype}. Declare its semantic type as one of these where its values \
+                         name groups.",
+                        at.message_start()
+                    ),
+                    codes::SCHEMA_GROUP_COLUMN_TYPE,
+                    Span::at(at),
+                ));
+            }
         }
         if let Some(read) = plain_column(&query.target_ast) {
             response.errors.push(ValidationError::new(
                 "Target not aggregated",
                 format!(
-                    "{}: '{}' is a column, not an aggregation. FOR EACH {column} predicts for \
-                     each of the values of {column}, which many rows hold, so the target must \
+                    "{}: '{}' is a column, not an aggregation. FOR EACH {group} predicts for \
+                     each of the {values} of {group}, which many rows hold, so the target must \
                      aggregate them, such as with COUNT, SUM or LAST over a window.",
                     loc_start(&read),
                     ast::to_string(&read)

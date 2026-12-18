@@ -2,8 +2,8 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Tables of a column's values, as a run builds them
-//! (`docs/development/designs/per-value-entities.md`).
+//! Tables of a column's values, or of several columns' combinations, as a
+//! run builds them (`docs/development/designs/per-value-entities.md`).
 //!
 //! The query's validation writes each table into the validated query
 //! (the parser's `validator::values`): its name, its key and the columns
@@ -16,6 +16,13 @@
 //! feature of the grouping column's own semantic type
 //! ([`Values::attributed`]). Every row holding a value is one of its
 //! members; the query's entity filter only picks values.
+//!
+//! A table of several columns of one table holds one row per distinct
+//! combination with no missing part, ordered part by part: its key, the
+//! combination folded as a key of several columns is ([`folds`]), and each
+//! column, sent as a feature of its own semantic type. The table holding
+//! the columns links to it by the same fold. The run always builds it
+//! from its own reads ([`combined`]).
 //!
 //! A value is an example at an anchor only where one of its member rows
 //! exists by then, by the members' own time column, read as the examples
@@ -37,19 +44,54 @@ use arrow_row::{OwnedRow, RowConverter, SortField};
 use sdm_contract::data::{Relation, TieBreak, TieTerm};
 use sdm_contract::ops::DescribedColumn;
 use sdm_contract::plan::QueryTable;
+use sdm_contract::pql::HopKey;
 use sdm_engine::random::hash;
 
-/// A table of a column's values as a run builds it: its definition, the
-/// plan's.
+/// A table of a column's values, or of several columns' combinations, as
+/// a run builds it: its definition, the plan's.
 #[derive(Debug, Clone)]
 pub(super) struct ValueTable {
     pub name: String,
-    /// The key: the values, under the name of the column holding them.
+    /// The key the run reads: the values, under the name of the column
+    /// holding them; for several columns, the column their combinations
+    /// fold into ([`names::folded_key`]).
     pub key: String,
-    /// The columns linked to the table, the referenced column last.
+    /// The key's columns, named as the columns holding them, in the order
+    /// the query writes them.
+    pub parts: Vec<String>,
+    /// The columns linked to the table, one for each of [`ValueTable::parts`].
     pub columns: Vec<ColumnRef>,
-    /// The entity's column, where the query predicts for each value.
-    pub entity: Option<ColumnRef>,
+    /// The entity's columns, where the query predicts for each value or
+    /// combination.
+    pub entity: Option<HopKey>,
+}
+
+impl ValueTable {
+    /// Whether the table holds combinations of several columns.
+    fn several(&self) -> bool {
+        self.parts.len() > 1
+    }
+
+    /// The table holding the columns.
+    fn members(&self) -> Result<&str, CoreError> {
+        self.columns
+            .first()
+            .map(|c| c.table.as_str())
+            .ok_or_else(|| internal("a table of values links no column"))
+    }
+
+    /// The columns as a message names them: `table.column`, or
+    /// `table.(a, b)` for several.
+    fn shown(&self) -> String {
+        let table = self.members().unwrap_or(&self.name);
+        match self.columns.as_slice() {
+            [one] => format!("{table}.{}", one.column),
+            several => {
+                let names: Vec<&str> = several.iter().map(|c| c.column.as_str()).collect();
+                format!("{table}.{}", names::columns_text(&names))
+            }
+        }
+    }
 }
 
 /// The tables of values a run adds to its graph: the plan's `tables`.
@@ -58,27 +100,50 @@ pub(super) fn tables(tables: &[QueryTable]) -> Vec<ValueTable> {
         .iter()
         .map(|t| ValueTable {
             name: t.name.clone(),
-            key: t.key.clone(),
+            key: match t.key.as_slice() {
+                [one] => one.clone(),
+                several => names::folded_key(several),
+            },
+            parts: t.key.clone(),
             columns: t.columns.clone(),
             entity: t.entity.clone(),
         })
         .collect()
 }
 
-/// The column `column` of `table`, `table.column`, as a message names it.
-fn dotted(column: &ColumnRef) -> String {
-    format!("{}.{}", column.table, column.column)
+/// The hidden columns of the tables of several columns' combinations: the
+/// key of each, and the column of the table holding the columns that
+/// links to it, each folded from the columns as a key of several columns
+/// is (`composite-keys.md`).
+pub(super) fn folds(tables: &[ValueTable]) -> Vec<sdm_contract::graph::FoldedKey> {
+    let mut folds = Vec::new();
+    for table in tables.iter().filter(|t| t.several()) {
+        folds.push(sdm_contract::graph::FoldedKey {
+            table: table.name.clone(),
+            column: table.key.clone(),
+            parts: table.parts.clone(),
+        });
+        let parts: Vec<String> = table.columns.iter().map(|c| c.column.clone()).collect();
+        if let Ok(members) = table.members() {
+            folds.push(sdm_contract::graph::FoldedKey {
+                table: members.to_owned(),
+                column: names::folded_key(&parts),
+                parts,
+            });
+        }
+    }
+    folds
 }
 
 /// The grouped relation the provider builds `table` by, where it reads
 /// the core's grouped relations (`pushdown`). `None` where the run builds
-/// the table from its own reads.
+/// the table from its own reads, as it does for several columns.
 fn pushed(
     graph: &Graph,
     table: &ValueTable,
     pushdown: bool,
 ) -> Result<Option<Relation>, CoreError> {
-    if !pushdown {
+    if !pushdown || table.several() {
         return Ok(None);
     }
     for linked in &table.columns {
@@ -127,61 +192,140 @@ fn pushed(
     }))
 }
 
+/// The key of a table of values, as the column `column` holding its
+/// values is read: an identifier, never null, each value once.
+fn key_column(name: &str, column: &DescribedColumn) -> DescribedColumn {
+    DescribedColumn {
+        name: name.to_owned(),
+        received: column.received.clone(),
+        dtype: column.dtype,
+        stype: Stype::Id,
+        timestamp_format: None,
+        stype_before_key: None,
+        nullable: false,
+        unique: true,
+        declared_type: None,
+        catalog: None,
+        exact_number: None,
+    }
+}
+
+/// The column several columns' combinations fold into: text, an
+/// identifier, as a key of several columns is folded
+/// (`sdm_schema::fold`).
+fn folded_column(name: &str, unique: bool) -> DescribedColumn {
+    DescribedColumn {
+        name: name.to_owned(),
+        received: ColumnType::Utf8,
+        dtype: Dtype::String,
+        stype: Stype::Id,
+        timestamp_format: None,
+        stype_before_key: None,
+        nullable: !unique,
+        unique,
+        declared_type: None,
+        catalog: None,
+        exact_number: None,
+    }
+}
+
 /// Each table of values added to `graph`, with a link from each column
 /// holding its values: read through the grouped relation the provider
-/// builds it by, where `pushdown` allows ([`pushed`]). The grouped
+/// builds it by, where `pushdown` allows ([`pushed`]). A table of several
+/// columns' combinations holds its key and each column, typed as `frames`
+/// hold it where the run reads frames, and is linked by the column the
+/// combinations fold into, added to the table holding them. The grouped
 /// relations, in the tables' order.
 pub(super) fn add(
     graph: &mut Graph,
     tables: &[ValueTable],
     pushdown: bool,
+    frames: Option<&frames::FrameGraph>,
 ) -> Result<Vec<Option<Relation>>, CoreError> {
     let mut relations = Vec::with_capacity(tables.len());
     for table in tables {
         let grouped = pushed(graph, table, pushdown)?;
-        let holding = table
+        let holding = graph
+            .table(table.members()?)
+            .ok_or_else(|| internal("a table of values' columns are not the graph's"))?;
+        let linked = table
             .columns
-            .last()
-            .ok_or_else(|| internal("a table of values links no column"))?;
-        let column = graph
-            .table(&holding.table)
-            .and_then(|t| t.column(&holding.column))
-            .ok_or_else(|| internal("a table of values' column is not the graph's"))?
-            .clone();
-        // The value alone, as the column holding it is read.
-        let key = DescribedColumn {
-            name: table.key.clone(),
-            received: column.received,
-            dtype: column.dtype,
-            stype: Stype::Id,
-            timestamp_format: None,
-            stype_before_key: None,
-            nullable: false,
-            unique: true,
-            declared_type: None,
-            catalog: None,
-            exact_number: None,
+            .iter()
+            .map(|c| {
+                holding
+                    .column(&c.column)
+                    .cloned()
+                    .ok_or_else(|| internal("a table of values' column is not the graph's"))
+            })
+            .collect::<Result<Vec<_>, CoreError>>()?;
+        let columns = match linked.as_slice() {
+            // The value alone, as the column holding it is read.
+            [column] => vec![key_column(&table.key, column)],
+            // The combination, and each column as the table holding it
+            // reads it.
+            several => {
+                let mut columns = vec![folded_column(&table.key, true)];
+                for (part, column) in table.parts.iter().zip(several) {
+                    let received = match frames {
+                        Some(frames) => ColumnType::from_arrow(
+                            part,
+                            &frames.column_type(&holding.name, &column.name)?,
+                        )?,
+                        None => column.received.clone(),
+                    };
+                    columns.push(DescribedColumn {
+                        name: part.clone(),
+                        received,
+                        nullable: false,
+                        unique: false,
+                        ..column.clone()
+                    });
+                }
+                columns
+            }
         };
+        let members = holding.name.clone();
+        if table.several() {
+            let folded = names::folded_key(
+                &table
+                    .columns
+                    .iter()
+                    .map(|c| c.column.clone())
+                    .collect::<Vec<_>>(),
+            );
+            let holding = graph
+                .tables
+                .iter_mut()
+                .find(|t| t.name == members)
+                .ok_or_else(|| internal("a table of values' columns are not the graph's"))?;
+            if holding.column(&folded).is_none() {
+                holding.columns.push(folded_column(&folded, false));
+            }
+            graph
+                .edges
+                .push(GraphLink::one(&members, &folded, &table.name, &table.key));
+        } else {
+            for linked in &table.columns {
+                graph.edges.push(GraphLink::one(
+                    &linked.table,
+                    &linked.column,
+                    &table.name,
+                    &table.key,
+                ));
+            }
+        }
         graph.tables.push(Table {
             name: table.name.clone(),
             source: grouped
                 .clone()
                 .unwrap_or_else(|| Relation::named(table.name.clone())),
-            columns: vec![key],
+            columns,
             primary_key: Some(table.key.clone()),
             time_column: None,
             later_time_columns: Vec::new(),
             unique_columns: Vec::new(),
             end_time_column: None,
         });
-        for linked in &table.columns {
-            graph.edges.push(GraphLink::one(
-                &linked.table,
-                &linked.column,
-                &table.name,
-                &table.key,
-            ));
-        }
         relations.push(grouped);
     }
     Ok(relations)
@@ -266,6 +410,14 @@ pub(super) async fn build(
             built.push(scanned(asker, graph, table, relation).await?);
             continue;
         }
+        if table.several() {
+            let (table_built, members) = combined(asker, frames, graph, times, table).await?;
+            if let Some((name, rows)) = members {
+                replaced.insert(name, rows);
+            }
+            built.push(table_built);
+            continue;
+        }
         let members = table
             .columns
             .last()
@@ -284,7 +436,7 @@ pub(super) async fn build(
             }
             let wanted = holding.ordered(&wanted);
             let rows = rows_of(asker, frames, times, holding, &wanted).await?;
-            if table.entity.as_ref() == Some(column) {
+            if table.entity.is_some() {
                 null_rows = named(&rows, &column.column)?.null_count();
             }
             linked.push(Linked {
@@ -342,7 +494,7 @@ async fn scanned(
     let index = (0..rows.num_rows())
         .map(|at| (converted.row(at).owned(), at))
         .collect();
-    let null_rows = match &table.entity {
+    let null_rows = match table.entity.as_ref().and(table.columns.first()) {
         Some(entity) => {
             let holding = graph
                 .table(&entity.table)
@@ -465,6 +617,144 @@ fn grouped(
     })
 }
 
+/// A table of several columns' combinations, built over the rows of the
+/// table holding the columns: one row per distinct combination with no
+/// missing part, in the order of its parts' values, part by part, each
+/// holding the combination folded, its key, and each part. A combination
+/// is folded as a key of several columns is: from the source's rows by
+/// the run's reads, from the frames' rows here. Where the frames hold no
+/// folded column, also the rows of the table holding the columns with it,
+/// which link them to the table.
+async fn combined(
+    asker: &Asker,
+    frames: Option<&frames::FrameGraph>,
+    graph: &Graph,
+    times: &Times,
+    table: &ValueTable,
+) -> Result<(Built, Option<(String, RecordBatch)>), CoreError> {
+    let holding = graph
+        .table(table.members()?)
+        .ok_or_else(|| internal("a table of values' columns are not the graph's"))?;
+    let columns: Vec<String> = table.columns.iter().map(|c| c.column.clone()).collect();
+    let folded = names::folded_key(&columns);
+    let mut wanted: BTreeSet<String> = columns.iter().cloned().collect();
+    wanted.insert(folded.clone());
+    if let Some(time) = &holding.time_column {
+        wanted.insert(time.clone());
+    }
+    let wanted = holding.ordered(&wanted);
+    let (rows, members) = match frames {
+        Some(frames) => {
+            let rows = frames.admitted(&holding.name)?;
+            if rows.column_by_name(&folded).is_some() {
+                (rows, None)
+            } else {
+                let values = sdm_engine::fold::encode(&rows, &columns, &[])?;
+                let mut fields = rows.schema().fields().to_vec();
+                fields.push(Arc::new(arrow_schema::Field::new(
+                    &folded,
+                    DataType::Utf8,
+                    true,
+                )));
+                let mut arrays = rows.columns().to_vec();
+                arrays.push(Arc::new(values));
+                let rows =
+                    RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), arrays)
+                        .map_err(|_| {
+                            internal("a folded combination does not align with its rows")
+                        })?;
+                (rows.clone(), Some((holding.name.clone(), rows)))
+            }
+        }
+        None => (rows_of(asker, None, times, holding, &wanted).await?, None),
+    };
+    let keys = named(&rows, &folded)?;
+    let parts = columns
+        .iter()
+        .map(|c| named(&rows, c).map(Arc::clone))
+        .collect::<Result<Vec<_>, CoreError>>()?;
+    let compared: Vec<ArrayRef> = parts.iter().map(fallback::compared).collect();
+    let converter = RowConverter::new(
+        compared
+            .iter()
+            .map(|a| SortField::new(a.data_type().clone()))
+            .collect(),
+    )
+    .map_err(|_| not_yet("value_type"))?;
+    let converted = converter
+        .convert_columns(&compared)
+        .map_err(|_| not_yet("value_type"))?;
+    // The distinct combinations, in their parts' order: a row whose
+    // combination folds to none misses a part.
+    let mut order: BTreeMap<OwnedRow, usize> = BTreeMap::new();
+    for at in 0..rows.num_rows() {
+        if keys.is_valid(at) {
+            order.entry(converted.row(at).owned()).or_insert(at);
+        }
+    }
+    let first_at: Vec<usize> = order.values().copied().collect();
+    for (position, at) in order.values_mut().enumerate() {
+        *at = position;
+    }
+    let key = take(keys, &first_at)?;
+    let key_converter = RowConverter::new(vec![SortField::new(DataType::Utf8)])
+        .map_err(|_| not_yet("value_type"))?;
+    let key_rows = key_converter
+        .convert_columns(&[Arc::clone(&key)])
+        .map_err(|_| not_yet("value_type"))?;
+    let mut index: BTreeMap<OwnedRow, usize> = BTreeMap::new();
+    for position in 0..key.len() {
+        if index
+            .insert(key_rows.row(position).owned(), position)
+            .is_some()
+        {
+            return Err(internal("two combinations fold alike"));
+        }
+    }
+    let times_read = match &holding.time_column {
+        Some(time) => Some(times_ns(named(&rows, time)?, time)?),
+        None => None,
+    };
+    let mut counts = vec![0; first_at.len()];
+    let mut firsts: Vec<Option<i64>> = vec![None; first_at.len()];
+    for at in 0..rows.num_rows() {
+        if !keys.is_valid(at) {
+            continue;
+        }
+        let value = order[&converted.row(at).owned()];
+        counts[value] += 1;
+        if let Some(time) = times_read.as_ref().and_then(|t| t[at]) {
+            firsts[value] = Some(firsts[value].map_or(time, |first| first.min(time)));
+        }
+    }
+    let mut fields = vec![arrow_schema::Field::new(&table.key, DataType::Utf8, false)];
+    let mut arrays = vec![key];
+    for (part, values) in table.parts.iter().zip(&parts) {
+        let values = take(values, &first_at)?;
+        fields.push(arrow_schema::Field::new(
+            part,
+            values.data_type().clone(),
+            false,
+        ));
+        arrays.push(values);
+    }
+    let built_rows = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), arrays)
+        .map_err(|_| internal("a table of values' columns do not make one batch"))?;
+    Ok((
+        Built {
+            table: table.clone(),
+            rows: built_rows,
+            firsts: times_read.is_some().then_some(firsts),
+            counts,
+            index,
+            converter: key_converter,
+            null_rows: keys.null_count(),
+            pushed: None,
+        },
+        members,
+    ))
+}
+
 impl Values {
     /// The entity's table of values `entity` names, if it is one.
     pub(super) fn of(&self, entity: &str) -> Option<&Built> {
@@ -474,7 +764,8 @@ impl Values {
     /// Each walked table of values with its grouping column's values once
     /// more, as a feature of that column's semantic type
     /// ([`names::group_attribute`]): its key holds the same values, which
-    /// the model reads as an identifier only.
+    /// the model reads as an identifier only. A table of several columns'
+    /// combinations holds each column as such a feature already, named so.
     pub(super) fn attributed(
         &self,
         graph: &Graph,
@@ -484,6 +775,22 @@ impl Values {
             let Some(built) = self.of(&sampled.name) else {
                 continue;
             };
+            if built.table.several() {
+                for part in &built.table.parts {
+                    let name = names::group_attribute(part);
+                    for (column, _) in &mut sampled.columns {
+                        if column == part {
+                            column.clone_from(&name);
+                        }
+                    }
+                    for (column, _) in &mut sampled.stypes {
+                        if column == part {
+                            column.clone_from(&name);
+                        }
+                    }
+                }
+                continue;
+            }
             let key = sampled
                 .columns
                 .iter()
@@ -750,10 +1057,13 @@ impl Built {
         let fold = |text: &str| text.trim().to_lowercase();
         let key = named(&self.rows, &self.table.key)?;
         let mut near = Vec::new();
-        if matches!(
-            key.data_type(),
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-        ) {
+        // A combination's key is its parts folded, no text of the caller's.
+        if !self.table.several()
+            && matches!(
+                key.data_type(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            )
+        {
             let wanted: BTreeSet<_> = missing
                 .iter()
                 .filter_map(|&at| match keys::named(indices.as_ref(), at) {
@@ -778,12 +1088,10 @@ impl Built {
         keys: Vec<Scalar>,
         near: Vec<Scalar>,
     ) -> CoreError {
-        let column = self
-            .table
-            .entity
-            .as_ref()
-            .map(dotted)
-            .unwrap_or_else(|| self.table.name.clone());
+        let column = match self.table.entity {
+            Some(_) => self.table.shown(),
+            None => self.table.name.clone(),
+        };
         let refused = if near.is_empty() {
             invalid(
                 Sentence::ValuesAbsent,
@@ -804,12 +1112,10 @@ impl Built {
             .with_field("reason", Detail::text("not_in_table"))
             .with_field(
                 "table",
-                Detail::text(
-                    self.table
-                        .entity
-                        .as_ref()
-                        .map_or(&self.table.name, |c| &c.table),
-                ),
+                Detail::text(match self.table.entity {
+                    Some(_) => self.table.members().unwrap_or(&self.table.name),
+                    None => &self.table.name,
+                }),
             )
             .with_field("column", Detail::text(column))
             .with_field("shown", keys::shown_keys(&keys))
@@ -825,14 +1131,17 @@ impl Built {
         let said = |sentence, message: &str, fields: Vec<(&str, Detail)>| {
             asker.warn(CoreWarning::new(sentence, message).with_fields(fields));
         };
-        let Some(entity) = &self.table.entity else {
+        if self.table.entity.is_none() {
+            return;
+        }
+        let Ok(members) = self.table.members() else {
             return;
         };
-        let column = dotted(entity);
+        let column = self.table.shown();
         let child = graph
             .edges
             .iter()
-            .find(|e| e.parent == entity.table && e.child != entity.table)
+            .find(|e| e.parent == members && e.child != members)
             .map(|e| e.child.clone());
         match child {
             Some(child) => said(
@@ -855,13 +1164,14 @@ impl Built {
                 "rows holding no value reach no entity",
                 vec![
                     ("column", Detail::text(&column)),
-                    ("table", Detail::text(&entity.table)),
+                    ("table", Detail::text(members)),
                     ("rows", count(null_rows)),
                 ],
             );
         }
         if let Ok(key) = named(&self.rows, &self.table.key)
             && let Some(text) = key.as_string_opt::<i32>()
+            && !self.table.several()
         {
             let mut folded: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for value in text.iter().flatten() {
@@ -896,9 +1206,7 @@ impl Built {
         sizes.sort_unstable();
         if let (Some(&median), Some(key)) = (
             sizes.get(sizes.len() / 2),
-            graph
-                .table(&entity.table)
-                .and_then(|t| t.primary_key.clone()),
+            graph.table(members).and_then(|t| t.primary_key.clone()),
         ) && median == 1
         {
             said(
@@ -906,7 +1214,7 @@ impl Built {
                 "most values are held by one row each",
                 vec![
                     ("column", Detail::text(&column)),
-                    ("table", Detail::text(&entity.table)),
+                    ("table", Detail::text(members)),
                     ("key", Detail::text(key)),
                 ],
             );
@@ -927,8 +1235,11 @@ pub(super) fn hops(
     listed: bool,
 ) -> options::Hops {
     let (taken, dropped) = hops.with_value_hop(MOST_HOPS);
-    if dropped && let Some(entity) = &built.table.entity {
-        let column = dotted(entity);
+    if dropped
+        && built.table.entity.is_some()
+        && let Ok(members) = built.table.members()
+    {
+        let column = built.table.shown();
         let sizes = |hops: &options::Hops| {
             Detail::List(hops.sizes().into_iter().map(Scalar::Utf8).collect())
         };
@@ -947,7 +1258,7 @@ pub(super) fn hops(
                 Sentence::ValuesHopTaken,
                 vec![
                     ("column", Detail::text(&column)),
-                    ("table", Detail::text(&entity.table)),
+                    ("table", Detail::text(members)),
                     ("hops", count(MOST_HOPS)),
                 ],
             )

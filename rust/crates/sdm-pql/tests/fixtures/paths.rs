@@ -34,48 +34,51 @@ pub fn hop(start: &str, end: &str) -> JoinHop {
     }
 }
 
-/// `schema` with the table of `entity`'s values joined in, named and
-/// linked as the caller joins one, and that table, predicted for.
+/// `schema` with the table of `entity`'s values joined in, `entity` one
+/// column or several (`t.(a, b)`), named, keyed in the order written and
+/// linked as the caller joins one; and that table, predicted for.
 pub fn with_values(schema: &SchemaDefinition, entity: &str) -> (SchemaDefinition, ValueTable) {
-    let held = column(entity);
+    let held = if entity.contains(".(") {
+        key(entity)
+    } else {
+        HopKey::column(&column(entity))
+    };
     let hex = |text: &str| text.bytes().map(|b| format!("{b:02x}")).collect::<String>();
-    let name = format!(
-        "__kumo_values_{}_{}",
-        hex(&held.table_name),
-        hex(&held.col_name)
-    );
-    let dtype = schema
-        .table(&held.table_name)
-        .and_then(|t| t.cols.iter().find(|c| c.name == held.col_name))
-        .unwrap()
-        .dtype;
+    let parts: Vec<String> = held.columns.iter().map(|c| hex(c)).collect();
+    let name = format!("__kumo_values_{}_{}", hex(&held.table), parts.join("_"));
+    let table = schema.table(&held.table).unwrap();
+    let cols = held
+        .columns
+        .iter()
+        .map(|name| Column {
+            name: name.clone(),
+            stype: Stype::Id,
+            dtype: table.cols.iter().find(|c| c.name == *name).unwrap().dtype,
+        })
+        .collect();
+    let values = ValueTable {
+        name: name.clone(),
+        key: held.columns.clone(),
+        columns: held.column_keys(),
+        entity: Some(held.clone()),
+    };
     let mut joined = schema.clone();
     joined.tables.push((
-        name.clone(),
+        name,
         TableDefinition {
-            cols: vec![Column {
-                name: held.col_name.clone(),
-                stype: Stype::Id,
-                dtype,
-            }],
-            key: vec![held.col_name.clone()],
+            cols,
+            key: held.columns.clone(),
             key_is_value: false,
             unique_cols: Vec::new(),
             time_col: None,
             later_time_cols: Vec::new(),
             end_time_col: None,
-            values_of: Some(held.clone()),
+            values_of: held.column_keys().last().cloned(),
         },
     ));
     joined
         .links
-        .push(link(entity, &format!("{name}.{}", held.col_name)));
-    let values = ValueTable {
-        name,
-        key: held.col_name.clone(),
-        columns: vec![held.clone()],
-        entity: Some(held),
-    };
+        .push(link(entity, &values.hop_key().to_string()));
     (joined, values)
 }
 

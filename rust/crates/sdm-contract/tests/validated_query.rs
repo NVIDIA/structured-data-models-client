@@ -185,9 +185,9 @@ fn sample() -> CheckedQuery {
         explain: true,
         value_entity: Some(ValueEntity {
             table: "values".into(),
-            entity: ColumnRef {
+            entity: HopKey {
                 table: "users".into(),
-                column: "city".into(),
+                columns: vec!["city".into(), "segment".into()],
             },
         }),
     }

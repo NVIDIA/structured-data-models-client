@@ -824,10 +824,7 @@ fn a_condition_on_a_table_of_several_dates_has_no_count_to_write() {
     let schema = schema();
     let (joined, values) = with_values(&schema, "sales.product_id");
     let down = Stated {
-        candidates: vec![vec![hop(
-            &format!("{}.{}", values.name, values.key),
-            "sales.product_id",
-        )]],
+        candidates: vec![vec![hop(&values.hop_key().to_string(), "sales.product_id")]],
     };
     let text = "PREDICT COUNT(sales.*, 0, 30, days ON sales.sold_at) \
                 FOR EACH sales.product_id WHERE sales.product_id = 1 OR sales.amount > 5";

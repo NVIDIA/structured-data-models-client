@@ -26,9 +26,9 @@ pub struct JoinValidator<'a> {
     pub schema: &'a SchemaDefinition,
     /// The routes between the schema's tables, as the caller finds them.
     routes: &'a dyn Routes,
-    /// The column `FOR EACH` names, where the entity is a table of its
-    /// values: a route for each value leaves that column's table by its key.
-    value_entity: Option<ColumnKey>,
+    /// The columns `FOR EACH` names, where the entity is a table of their
+    /// values: a route for each value leaves their table by its key.
+    value_entity: Option<HopKey>,
 }
 
 /// Where a column of another table is read, one value for each row: on
@@ -60,7 +60,7 @@ impl<'a> JoinValidator<'a> {
     pub fn new(
         schema: &'a SchemaDefinition,
         routes: &'a dyn Routes,
-        value_entity: Option<ColumnKey>,
+        value_entity: Option<HopKey>,
     ) -> Self {
         JoinValidator {
             schema,
@@ -464,10 +464,10 @@ impl<'a> JoinValidator<'a> {
         let home = match &self.value_entity {
             // A table of values reaches its column's table with no key.
             Some(entity) if self.schema.is_value_table(home) => {
-                if table == entity.table_name {
+                if table == entity.table {
                     return true;
                 }
-                entity.table_name.as_str()
+                entity.table.as_str()
             }
             _ => home,
         };
@@ -529,13 +529,13 @@ impl<'a> JoinValidator<'a> {
         {
             hops.push(JoinHop {
                 start: self.schema.key_of(source_table),
-                end: HopKey::column(entity),
+                end: entity.clone(),
             });
             // No hop joins the column's table to itself.
-            if path.is_empty() && table == entity.table_name {
+            if path.is_empty() && table == entity.table {
                 return Ok(hops);
             }
-            home.clone_from(&entity.table_name);
+            home.clone_from(&entity.table);
         }
         let key = self.schema.key_of(&home);
         if path.is_empty() {

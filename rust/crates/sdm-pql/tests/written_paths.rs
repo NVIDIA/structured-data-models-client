@@ -649,7 +649,7 @@ fn a_value_s_own_table_joins_by_the_step_alone() {
         ("employees.manager_id", "employees"),
     ] {
         let (joined, values) = with_values(&schema(), entity);
-        let values_key = format!("{}.{}", values.name, values.key);
+        let values_key = values.hop_key().to_string();
         let text = format!("PREDICT COUNT({aggregated}.*, 0, 30, days) FOR EACH {entity}");
         let validated = accepted_with(&text, &joined, vec![values], &Stated::new());
         assert_eq!(
@@ -674,7 +674,7 @@ fn a_value_s_own_table_joins_by_the_step_alone() {
 #[test]
 fn a_value_s_route_leaves_its_table_by_the_key() {
     let (joined, values) = with_values(&schema(), "customers.city");
-    let values_key = format!("{}.{}", values.name, values.key);
+    let values_key = values.hop_key().to_string();
     let validated = accepted_with(
         "PREDICT SUM(orders.amount, 0, 30, days) FOR EACH customers.city",
         &joined,

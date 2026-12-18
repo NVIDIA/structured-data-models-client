@@ -501,6 +501,7 @@ pub fn through_until(case: &Case, dialect: &str) -> Result<Case> {
             indices,
             anchor_time,
             seed: None,
+            tuples: None,
         });
     }
     if case.until == Until::Predict && core.predict.is_none() {
@@ -1615,7 +1616,10 @@ fn start_materialize(
                 .map_err(|_| anyhow!("{}: core.materialize.seed is not a seed", case.id))?,
         ),
     };
-    let column = column_of(&indices)?;
+    let column = match &spec.tuples {
+        Some(tuples) => Arc::clone(tuples),
+        None => column_of(&indices)?,
+    };
     let field = Field::new("indices", column.data_type().clone(), true);
     let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![column])?;
     // What this host sends, as it encodes it, is what it records: the

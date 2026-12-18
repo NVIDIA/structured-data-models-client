@@ -7,7 +7,9 @@
 //! `FOR EACH T.c`, where `c` is not `T`'s primary key,
 //! predicts once per distinct value of `c`: the entity is a table of the
 //! values, `V(T.c)`, which joins the schema a query is
-//! resolved against, with a link `T.c -> V`.
+//! resolved against, with a link `T.c -> V`. `FOR EACH T.(a, b)` predicts
+//! once per distinct combination, keyed in the order written, linked by
+//! pairs `T.(a, b) -> V`.
 //!
 //! The caller resolves `FOR EACH T.c` and joins the tables of values into
 //! the schema before the query is resolved (`sdm-plan`), and hands both in
@@ -16,9 +18,10 @@
 //! ([`crate::schema::TableDefinition::values_of`]).
 //!
 //! A query on a table of values is rewritten onto it ([`rewrite`]): the
-//! entity, and `c` where the entity filter and `FOR` name it, become the
-//! table's key. The entity filter only picks values: a condition on another
-//! column of `T` stays as written and is refused as a column many rows hold.
+//! entity, and each of its columns where the entity filter and `FOR` name
+//! it, become the table's key. The entity filter only picks values: a
+//! condition on another column of `T` stays as written and is refused as a
+//! column many rows hold.
 
 use crate::ast::{self, HopKey, NodeRef};
 use crate::codes;
@@ -30,20 +33,24 @@ use crate::schema::{ColumnKey, SchemaDefinition};
 #[derive(Clone, Debug)]
 pub struct ValueTable {
     pub name: String,
-    /// The table's key: the values, under the name of the column holding
-    /// them.
-    pub key: String,
-    /// The column linked to the table, whose distinct values are its rows:
-    /// the entity's.
+    /// The table's key: the values, under the names of the columns holding
+    /// them, in the order of [`ValueTable::entity`].
+    pub key: Vec<String>,
+    /// The columns linked to the table, whose distinct combinations are its
+    /// rows: the entity's.
     pub columns: Vec<ColumnKey>,
-    /// The entity's column, where the query predicts for each value.
-    pub entity: Option<ColumnKey>,
+    /// The entity's columns, where the query predicts for each value or
+    /// combination of values, in the order the query writes them.
+    pub entity: Option<HopKey>,
 }
 
 impl ValueTable {
-    /// The table's key, as a column of the schema.
-    pub fn key_column(&self) -> ColumnKey {
-        ColumnKey::new(&self.name, &self.key)
+    /// The table's key, as a key of the schema.
+    pub fn hop_key(&self) -> HopKey {
+        HopKey {
+            table: self.name.clone(),
+            columns: self.key.clone(),
+        }
     }
 }
 
@@ -70,22 +77,27 @@ fn built(error: ast::BuildError) -> ValidationResponse {
     ))
 }
 
-/// `query`, which predicts for each value of `table`'s entity column,
-/// rewritten onto `table`'s key: the entity, and that column where the
-/// entity filter and `FOR` name it. Every other condition stays as written.
+/// `query`, which predicts for each value of `table`'s entity columns,
+/// rewritten onto `table`'s key: the entity, and each of its columns where
+/// the entity filter and `FOR` name it, as the key's column in its place.
+/// Every other condition stays as written.
 pub fn rewrite(query: &ParsedQuery, table: &ValueTable) -> Result<ParsedQuery, ValidationResponse> {
     let Some(entity) = &table.entity else {
         return Ok(query.clone());
     };
-    let key = table.key_column();
-    let rename = |column: &ColumnKey| (column == entity).then(|| key.clone());
+    let key = table.hop_key();
+    let entity = entity.column_keys();
+    let rename = |column: &ColumnKey| {
+        let at = entity.iter().position(|c| c == column)?;
+        Some(ColumnKey::new(&key.table, key.columns.get(at)?))
+    };
     let none = |_: &ColumnKey| None;
     let copied = |node: &NodeRef, rename: &dyn Fn(&ColumnKey) -> Option<ColumnKey>| {
         ast::copy(node, rename).map_err(built)
     };
     Ok(ParsedQuery {
         entity_ast: copied(&query.entity_ast, &rename)?,
-        entity_key: HopKey::column(&key),
+        entity_key: key.clone(),
         target_ast: copied(&query.target_ast, &none)?,
         whatif_ast: query
             .whatif_ast

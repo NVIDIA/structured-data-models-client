@@ -264,21 +264,22 @@ impl JoinPath {
     }
 }
 
-/// A table of a column's values a query is answered with
-/// (`per-value-entities.md`): the distinct non-null values of the columns
-/// linked to it, keyed by the value.
+/// A table of a column's values, or of the combinations of several
+/// columns' values, a query is answered with (`per-value-entities.md`):
+/// one row for each distinct value or combination its columns hold, keyed
+/// by it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryTable {
     pub name: String,
-    /// The key: the values, under the name of the column holding them.
-    pub key: String,
-    /// The columns linked to the table, each of whose distinct values is a
-    /// row of it: the entity's column alone, or both ends of a link to a
-    /// column that is not unique, the referenced end last. The last
-    /// column's rows are the table's members.
+    /// The key: the values, under the names of the columns holding them,
+    /// in the order the query writes them.
+    pub key: Vec<String>,
+    /// The columns of one table whose values the rows are, in the order of
+    /// the key; their table's rows are the table's members.
     pub columns: Vec<ColumnRef>,
-    /// The entity's column, where the query predicts for each value.
-    pub entity: Option<ColumnRef>,
+    /// The entity's columns, where the query predicts for each value or
+    /// combination.
+    pub entity: Option<HopKey>,
 }
 
 /// What the entity of `FOR EACH T.c` names (`ambiguous-links.md`,
