@@ -226,6 +226,22 @@ class GroupShopTest {
     }
   }
 
+  /**
+   * The labels of a {@code DATE} group name each group by its date's midnight, on DuckDB as in
+   * memory.
+   *
+   * <p>Assumptions: as above, at 2023-12-02; a midnight reads back as a {@code LocalDateTime}.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"frames", "duckdb"})
+  void theLabelsOfADateGroupNameItsMidnight(String route) throws Exception {
+    try (Connection connection = shop()) {
+      assertEquals(Map.of(LocalDateTime.of(2023, 8, 1, 0, 0), 6.0, LocalDateTime.of(2024, 1, 1, 0, 0), 0.0,
+          LocalDateTime.of(2024, 2, 1, 0, 0), 0.0), CompositePathsTest.labels(described(route, connection), COHORTS,
+          LabelsOptions.builder(10).anchorTime(ANCHORS.get(0)).build()));
+    }
+  }
+
   /** A time the payload writes, by its day. */
   static String day(Object written) {
     return written.toString().substring(0, 10);

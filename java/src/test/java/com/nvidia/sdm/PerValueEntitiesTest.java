@@ -640,6 +640,30 @@ class PerValueEntitiesTest {
     assertFalse(mentioning(city.warnings(), CITY, "is read as it is now").isEmpty(), city.warnings()::toString);
   }
 
+  /**
+   * The warning that a city is read as it is now advises a column of the table the query counts;
+   * where the query counts the customers themselves, it advises no other table, though the
+   * transactions link to them.
+   *
+   * <p>Assumptions: customers are dated by {@code joined}; the transactions are the one table linked
+   * to the customers.
+   */
+  @Test void readingACityAsNowAdvisesOnlyATableTheQueryCounts() throws Exception {
+    String now = "[VALUE_ENTITY] customers.city is read as it is now, so a row whose value changed counts toward "
+        + "its new value at every past date";
+    Function<String, List<String>> said = query -> {
+      try {
+        return mentioning(materialize(query, shop(), List.of("Paris")).warnings(), now).stream()
+            .map(line -> line.substring(line.indexOf("[VALUE_ENTITY]"))).toList();
+      } catch (Exception e) {
+        throw new IllegalStateException(e);
+      }
+    };
+    assertEquals(List.of(now + "; use a column of \"transactions\" to keep each of its rows' own value."),
+        said.apply(SUM_PER + CITY));
+    assertEquals(List.of(now + "."), said.apply("PREDICT COUNT(customers.*, 0, 30, days) FOR EACH " + CITY));
+  }
+
   // --- explicit indices that name no value ------------------------------------------------------
 
   @Test void indicesNamingAbsentValuesAreRefusedWithTheNearMatch() {

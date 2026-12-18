@@ -11,6 +11,8 @@ import java.util.*;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.table.Table;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * A key of several columns repeated on the entity's table behaves as a key of one column does:
@@ -81,16 +83,21 @@ class CompositeEntitiesTest {
   }
 
   /**
-   * With keys checked, a database keeps the first row of a repeated key for the whole run and says
-   * once what it dropped, in the words frames use; predicting for that key answers.
+   * With keys checked, a source keeps the first row of a repeated key for the whole run and says
+   * once what it dropped, counting every row, in the words frames use; predicting for that key
+   * answers. A caller's own source is read by the fallback.
    *
-   * <p>Assumptions: (S0, 0) is held twice, first with target 0, last with 99; the database returns
-   * the rows in the order they were written.
+   * <p>Assumptions: (S0, 0) is held twice, first with target 0, last with 99; the source returns the
+   * rows in the order they were written.
    */
-  @Test void aRepeatedTupleKeyInADatabaseKeepsItsFirstRowAndSaysSo() throws Exception {
-    try (Connection connection = budgets(99.0)) {
-      Schema schema = Schema.fromSource(DuckDbSource.of(connection), FromSourceOptions.builder()
-          .primaryKey("Budget", "StoreKey", "Month").build());
+  @ParameterizedTest @ValueSource(strings = {"duckdb", "custom"})
+  void aRepeatedTupleKeyOnASourceKeepsItsFirstRowAndSaysSo(String route) throws Exception {
+    try (Connection connection = budgets(99.0); RootAllocator allocator = new RootAllocator();
+        Table budget = Readers.readTable(connection, "Budget", allocator);
+        GeneratedCasesTest.TablesSource custom = new GeneratedCasesTest.TablesSource(Map.of("Budget", budget))) {
+      FromSourceOptions options = FromSourceOptions.builder().primaryKey("Budget", "StoreKey", "Month").build();
+      Schema schema = route.equals("duckdb") ? Schema.fromSource(DuckDbSource.of(connection), options)
+          : Schema.fromSource(custom, options);
       List<Request> made = new ArrayList<>();
       var said = CompositeKeysTest.warnings(() -> made.add(materialize(schema, List.of("S0", 0L))));
       assertEquals(1, made.get(0).predictRows());

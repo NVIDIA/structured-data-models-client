@@ -1,0 +1,257 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+// All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package com.nvidia.sdm;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.Statement;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.TreeMap;
+import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.table.Table;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+/**
+ * A group across tables, the customer's sales by gender and promotion: {@code FOR EACH
+ * (customers.gender, promotions.promotion_id)}, in memory and on DuckDB. A group is a combination
+ * reached by at least one summed sale; its ID is a tuple in the order written, each part typed as
+ * its column. The shop and its labels are those of the core's {@code group_across_tables.rs}; the
+ * bridge of the promotions each sale had is there only where a query reads it, as there.
+ *
+ * <pre>
+ * sale  customer (gender)  promotion  amount  day (from 2024-03-01)  bridge promotions
+ * 1     1 (F)              1          10      -100 (2023-11-22)      1, 2
+ * 2     2 (M)              2          20      -20  (2024-02-10)      2
+ * 3     3 (F)              1          40      -10  (2024-02-20)      1, 2, 1
+ * 4     1 (F)              none       80      -5   (2024-02-25)      none
+ * 5     3 (F)              1          160     +10  (2024-03-11)      1
+ * </pre>
+ */
+class GroupsAcrossTablesTest {
+  static final LocalDateTime ANCHOR = LocalDateTime.of(2024, 3, 1, 0, 0);
+  static final String SPEND = "PREDICT SUM(sales.amount, 0, 30, days) FOR EACH ";
+  static final String GENDER_AND_PROMOTION = SPEND + "(customers.gender, promotions.promotion_id)";
+  static final String THROUGH_THE_BRIDGE = SPEND
+      + "(customers.gender, sales.sale_id -> sale_promotions.sale_id -> sale_promotions.promotion_id)";
+  static final List<Relationship> LINKS = List.of(
+      new Relationship("sales", "customer_id", "customers", "customer_id"),
+      new Relationship("sales", "promotion_id", "promotions", "promotion_id"));
+  /** The bridge's links, beside {@link #LINKS}: with them, sales reach promotions by two routes. */
+  static final List<Relationship> BRIDGE_LINKS = List.of(
+      new Relationship("sale_promotions", "sale_id", "sales", "sale_id"),
+      new Relationship("sale_promotions", "promotion_id", "promotions", "promotion_id"));
+  static final List<List<Object>> BOTH = List.of(List.of("F", 1L), List.of("M", 2L));
+
+  /** The shop above, in DuckDB, with the bridge of the promotions each sale had where {@code bridge}. */
+  static Connection shop(boolean bridge) throws Exception {
+    Connection connection = DriverManager.getConnection("jdbc:duckdb:");
+    String day = "TIMESTAMP '2024-03-01' + INTERVAL (%d) DAY";
+    try (Statement sql = connection.createStatement()) {
+      sql.execute("CREATE TABLE customers AS SELECT * FROM (VALUES (1::BIGINT, 'F'), (2, 'M'), (3, 'F')) "
+          + "t(customer_id, gender)");
+      sql.execute("CREATE TABLE promotions AS SELECT * FROM (VALUES (1::BIGINT, 'spring'), (2, 'summer')) "
+          + "t(promotion_id, name)");
+      sql.execute("CREATE TABLE sales (sale_id BIGINT, customer_id BIGINT, promotion_id BIGINT, amount DOUBLE, "
+          + "sold_at TIMESTAMP)");
+      sql.execute("INSERT INTO sales VALUES (1, 1, 1, 10.0, " + day.formatted(-100) + "), (2, 2, 2, 20.0, "
+          + day.formatted(-20) + "), (3, 3, 1, 40.0, " + day.formatted(-10) + "), (4, 1, NULL, 80.0, "
+          + day.formatted(-5) + "), (5, 3, 1, 160.0, " + day.formatted(10) + ")");
+      if (bridge) sql.execute("CREATE TABLE sale_promotions AS SELECT * FROM (VALUES (1::BIGINT, 1::BIGINT, "
+          + "1::BIGINT), (2, 1, 2), (3, 2, 2), (4, 3, 1), (5, 3, 2), (6, 3, 1), (7, 5, 1)) t(link_id, sale_id, promotion_id)");
+    }
+    return connection;
+  }
+
+  /** The shop's schema on {@code route}: keyed, linked, the sales dated by sold_at, nothing else dated. */
+  static Schema described(String route, Connection connection, boolean bridge) throws Exception {
+    List<String> names = new ArrayList<>(List.of("customers", "promotions", "sales"));
+    List<Relationship> links = new ArrayList<>(LINKS);
+    if (bridge) {
+      names.add("sale_promotions");
+      links.addAll(BRIDGE_LINKS);
+    }
+    if (route.equals("duckdb")) {
+      FromSourceOptions.Builder options = FromSourceOptions.builder().primaryKey("customers", "customer_id")
+          .primaryKey("promotions", "promotion_id").primaryKey("sales", "sale_id")
+          .noTimeColumn("customers").noTimeColumn("promotions").timeColumn("sales", "sold_at").relationships(links);
+      if (bridge) options.primaryKey("sale_promotions", "link_id").noTimeColumn("sale_promotions");
+      return Schema.fromSource(DuckDbSource.of(connection), options.build());
+    }
+    try (RootAllocator allocator = new RootAllocator()) {
+      Map<String, Table> tables = new LinkedHashMap<>();
+      try {
+        for (String name : names) tables.put(name, Readers.readTable(connection, name, allocator));
+        Schema schema = Schema.fromData(tables).withPrimaryKey("customers", "customer_id")
+            .withPrimaryKey("promotions", "promotion_id").withPrimaryKey("sales", "sale_id");
+        if (bridge) schema = schema.withPrimaryKey("sale_promotions", "link_id");
+        return schema.withTimeColumn("sales", "sold_at").withRelationships(links);
+      } finally {
+        tables.values().forEach(Table::close);
+      }
+    }
+  }
+
+  /** {@code query}'s labels at each of {@code days}, by day, then by group as text. */
+  static Map<String, Map<String, Double>> labels(Schema schema, String query, String... days) throws Exception {
+    Map<String, Map<String, Double>> out = new TreeMap<>();
+    for (String day : days) {
+      Map<String, Double> at = new TreeMap<>();
+      CompositePathsTest.labels(schema, query, LabelsOptions.builder(10)
+          .anchorTime(LocalDateTime.parse(day + "T00:00:00")).build())
+          .forEach((group, label) -> at.put(group.toString(), label));
+      out.put(day, at);
+    }
+    return out;
+  }
+
+  static MaterializeOptions.Builder relational(List<?> indices) {
+    return MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL).indices(indices).anchorTime(ANCHOR);
+  }
+
+  /**
+   * Each group is labelled by the sales it reaches, at each date, and is an example only once its
+   * first sale exists; a sale with no promotion counts for no group.
+   *
+   * <p>Assumptions: by hand, (F, 1) reaches sales 1, 3 and 5: 0 at 2023-12-02 and 2024-01-01, 40 at
+   * 2024-01-31 (sale 3) and 160 at 2024-03-01 (sale 5). (M, 2) reaches sale 2, on 2024-02-10, so it
+   * is an example at 2024-03-01 only, labelled 0. Sale 4 (80), a female customer's with no
+   * promotion, adds to no label.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"frames", "duckdb"})
+  void eachGroupIsLabelledByTheSalesItReaches(String route) throws Exception {
+    try (Connection connection = shop(false)) {
+      assertEquals(Map.of(
+          "2023-12-02", Map.of("[F, 1]", 0.0),
+          "2024-01-01", Map.of("[F, 1]", 0.0),
+          "2024-01-31", Map.of("[F, 1]", 40.0),
+          "2024-03-01", Map.of("[F, 1]", 160.0, "[M, 2]", 0.0)),
+          labels(described(route, connection, false), GENDER_AND_PROMOTION,
+              "2023-12-02", "2024-01-01", "2024-01-31", "2024-03-01"));
+    }
+  }
+
+  /**
+   * A sale reaching two groups through the bridge counts once in each, and once in a group it
+   * reaches by two bridge rows.
+   *
+   * <p>Assumptions: by hand, sale 1 (10, 2023-11-22) had promotions 1 and 2; sale 3 (40,
+   * 2024-02-20) promotion 1 twice and promotion 2. In the 30 days after 2024-01-31, sale 3 alone of a
+   * female customer's: 40 in (F, 1) and in (F, 2). (M, 2)'s one sale is on 2024-02-10.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"frames", "duckdb"})
+  void aSaleCountsOnceForEachGroupItReaches(String route) throws Exception {
+    try (Connection connection = shop(true)) {
+      assertEquals(Map.of(
+          "2023-12-02", Map.of("[F, 1]", 0.0, "[F, 2]", 0.0),
+          "2024-01-01", Map.of("[F, 1]", 0.0, "[F, 2]", 0.0),
+          "2024-01-31", Map.of("[F, 1]", 40.0, "[F, 2]", 40.0)),
+          labels(described(route, connection, true), THROUGH_THE_BRIDGE, "2023-12-02", "2024-01-01", "2024-01-31"));
+    }
+  }
+
+  /**
+   * A group is asked for and answered as a tuple in the order written, each part typed as its
+   * column; the result's query names the group as written; the sale with no promotion is said to
+   * reach no entity.
+   *
+   * <p>Assumptions: both groups asked at 2024-03-01; the model answers 1.5; sale 4 names no
+   * promotion.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"frames", "duckdb"})
+  void aGroupIsAskedForAndAnsweredAsATupleTypedAsItsParts(String route) throws Exception {
+    try (Connection connection = shop(false);
+        AccuracyReportTest.Endpoint endpoint = new AccuracyReportTest.Endpoint(payload -> 1.5);
+        SdmClient client = endpoint.client()) {
+      Schema schema = described(route, connection, false);
+      List<Request> made = new ArrayList<>();
+      var said = AmbiguousLinksTest.warningsOf("UNLINKED_ROWS",
+          () -> made.add(PredictiveQuery.parse(GENDER_AND_PROMOTION).materialize(schema, relational(BOTH).build())));
+      assertEquals(List.of("[UNLINKED_ROWS] sales.promotion_id: 1 row has no value. This row counts for no entity."),
+          said.stream().map(line -> line.substring(line.indexOf("[UNLINKED_ROWS]"))).toList());
+      var result = client.predict(made.get(0), SdmClient.KUMO_RELATIONAL);
+      List<Object> ids = result.items().stream().map(item -> CompositePathsTest.id(item.id())).toList();
+      assertEquals(BOTH, ids);
+      assertEquals(List.of(String.class, Long.class), ((List<?>) ids.get(0)).stream().map(Object::getClass).toList());
+      assertEquals("(customers.gender, promotions.promotion_id)",
+          ((Map<?, ?>) result.metadata().get("query")).get("entity"));
+    }
+  }
+
+  /**
+   * A combination no sale reaches is refused as an unknown value, naming the group as written,
+   * though each of its values is held.
+   *
+   * <p>Assumptions: (F, 2) asked beside (F, 1); no female customer's sale had promotion 2.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"frames", "duckdb"})
+  void aCombinationNoSaleReachesIsRefusedAsUnknown(String route) throws Exception {
+    try (Connection connection = shop(false)) {
+      Schema schema = described(route, connection, false);
+      var refused = assertThrows(StructuredDataException.class, () -> PredictiveQuery.parse(GENDER_AND_PROMOTION)
+          .materialize(schema, relational(List.of(List.of("F", 1L), List.of("F", 2L))).build()));
+      assertEquals(Optional.of("unknown_value"), refused.reason(), refused.getMessage());
+      assertEquals("(customers.gender, promotions.promotion_id)", refused.details().get("column"));
+    }
+  }
+
+  /**
+   * {@code maxGroups} counts combinations: two asked past a limit of one are refused as too many
+   * combinations, naming the group, the groups and the limit.
+   *
+   * <p>Assumptions: both groups asked, in memory.
+   */
+  @Test void maxGroupsCountsCombinations() throws Exception {
+    try (Connection connection = shop(false)) {
+      Schema schema = described("frames", connection, false);
+      var refused = assertThrows(StructuredDataException.class, () -> PredictiveQuery.parse(GENDER_AND_PROMOTION)
+          .materialize(schema, relational(BOTH).maxGroups(1).build()));
+      assertEquals(Optional.of("too_many_combinations"), refused.reason(), refused.getMessage());
+      assertEquals(List.of("(customers.gender, promotions.promotion_id)", 2L, 1L),
+          List.of(refused.details().get("column"), ((Number) refused.details().get("groups")).longValue(),
+              ((Number) refused.details().get("limit")).longValue()));
+    }
+  }
+
+  /**
+   * The walk from a group takes two hops more than the model's own; where that passes the most
+   * hops, the run says so in the core's words, for the hops asked and for the neighbors listed.
+   *
+   * <p>Assumptions: in memory; the most hops is 6; six hops asked, or six neighbor counts listed.
+   */
+  @Test void theHopsAGroupTakesAreSaidWhereTheyPassTheMost() throws Exception {
+    try (Connection connection = shop(false)) {
+      Schema schema = described("frames", connection, false);
+      var hops = AmbiguousLinksTest.warningsOf("VALUE_ENTITY", () -> PredictiveQuery.parse(GENDER_AND_PROMOTION)
+          .materialize(schema, relational(BOTH).option("num_hops", 6).build()));
+      assertEquals(List.of("[VALUE_ENTITY] The two hops from each group of (customers.gender, promotions.promotion_id) "
+          + "to the rows of \"sales\" it counts are two of the 6 hops the model is shown, so the neighborhood of "
+          + "those rows is shallower than for a prediction per row of \"sales\"."),
+          hops.stream().map(line -> line.substring(line.indexOf("[VALUE_ENTITY]")))
+              .filter(line -> line.contains("hops from each group")).toList());
+      var neighbors = AmbiguousLinksTest.warningsOf("VALUE_ENTITY", () -> PredictiveQuery.parse(GENDER_AND_PROMOTION)
+          .materialize(schema, relational(BOTH).option("num_neighbors", List.of(8, 8, 8, 8, 8, 8)).build()))
+          .stream().map(line -> line.substring(line.indexOf("[VALUE_ENTITY]")))
+          .filter(line -> line.contains("num_neighbors")).toList();
+      assertEquals(1, neighbors.size(), neighbors::toString);
+      assertTrue(neighbors.get(0).startsWith("[VALUE_ENTITY] num_neighbors "), neighbors::toString);
+      assertTrue(neighbors.get(0).endsWith(": its first entry is repeated for the two hops from each group of "
+          + "(customers.gender, promotions.promotion_id) to the rows of \"sales\" it counts, and entries at its end "
+          + "are dropped to keep 6 hops."), neighbors::toString);
+    }
+  }
+}
