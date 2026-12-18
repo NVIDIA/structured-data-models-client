@@ -358,6 +358,12 @@ fn diagnostic_rules_return_their_named_errors() {
             "schema-5",
             "RELATIONAL",
             r###"PREDICT COUNT(orders.* WHERE COUNT(items.*, -7, 0, days) > 0, 0, 30, days) FOR EACH customers.customer_id"###,
+            &["PQL_TIME_NESTED_WINDOW_NOT_COVERED"],
+        ),
+        (
+            "schema-5",
+            "RELATIONAL",
+            r###"PREDICT COUNT(orders.*, 0, 30, days) FOR EACH customers.customer_id ASSUMING COUNT(orders.* WHERE COUNT(items.*, 0, 7, days) > 0, 0, 7, days) > 0"###,
             &["PQL_MODEL_NO_NESTED_AGGREGATION"],
         ),
         (
