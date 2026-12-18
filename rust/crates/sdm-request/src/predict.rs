@@ -210,6 +210,7 @@ pub fn not_yet(rule: &'static str) -> CoreError {
     )
     .with_field("operation", Detail::text("predict"))
     .with_field("rule", Detail::text(rule))
+    .with_refusal_reason(sdm_engine::rule_reason(rule))
 }
 
 /// The task kind of a candidate-free temporal link prediction.

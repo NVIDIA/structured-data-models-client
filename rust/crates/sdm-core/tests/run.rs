@@ -133,6 +133,7 @@ fn done(seen: Vec<String>) -> OperationResult {
                 severity: sdm_contract::ops::Severity::Warning,
                 span: None,
                 remedy: None,
+                refusal_reason: None,
             })
             .collect(),
         query: None,

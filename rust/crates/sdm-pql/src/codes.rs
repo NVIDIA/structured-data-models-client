@@ -239,3 +239,72 @@ pub const ALL: [&str; 100] = [
     VALUE_INT_OUT_OF_RANGE,
     VALUE_INVALID_LITERAL,
 ];
+
+/// The codes that refuse a well-formed part of a query the model does not
+/// serve: a refusal with one has the reason `unsupported_theme`. No other
+/// code has a reason.
+pub const UNSUPPORTED_THEME: [&str; 18] = [
+    TARGET_LIST_DISTINCT_CLASSIFY_STATIC,
+    TIME_AGGREGATION_UNSUPPORTED,
+    MODEL_NO_STATIC_MULTILABEL,
+    MODEL_NO_MULTILABEL,
+    MODEL_NO_STATIC_LINK_PREDICTION,
+    MODEL_NO_STRING_COMPARISON,
+    MODEL_NO_KEY_COLUMN_FILTER,
+    MODEL_UNSUPPORTED_COLUMN_OPERATION,
+    MODEL_UNSUPPORTED_AGGREGATION_COLUMN,
+    MODEL_NO_NESTED_AGGREGATION,
+    MODEL_CANNOT_RANK_FOREIGN_KEY,
+    MODEL_NO_RELATIONSHIPS,
+    MODEL_NO_TEMPORAL_TARGET,
+    MODEL_NO_STATIC_TARGET,
+    MODEL_NO_FORECASTING,
+    MODEL_NO_ENTITY_FILTER,
+    MODEL_NO_COUNTERFACTUAL,
+    MODEL_NO_DERIVED_TARGET,
+];
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::{ALL, UNSUPPORTED_THEME};
+
+    /// The codes of a part the model does not serve are the decided ones,
+    /// each a code this crate defines.
+    ///
+    /// Assumptions:
+    /// - The narrow mapping: every `PQL_MODEL_NO_*` code but
+    ///   `PQL_MODEL_NO_KEY_COLUMN_REFERENCE`, both `PQL_MODEL_UNSUPPORTED_*`
+    ///   codes, `PQL_MODEL_CANNOT_RANK_FOREIGN_KEY`,
+    ///   `PQL_TARGET_LIST_DISTINCT_CLASSIFY_STATIC` and
+    ///   `PQL_TIME_AGGREGATION_UNSUPPORTED`: 13 + 2 + 1 + 1 + 1 = 18 codes.
+    #[test]
+    fn the_codes_of_a_part_the_model_does_not_serve_are_the_decided_ones() {
+        let decided = BTreeSet::from([
+            "PQL_MODEL_NO_STATIC_MULTILABEL",
+            "PQL_MODEL_NO_MULTILABEL",
+            "PQL_MODEL_NO_STATIC_LINK_PREDICTION",
+            "PQL_MODEL_NO_STRING_COMPARISON",
+            "PQL_MODEL_NO_KEY_COLUMN_FILTER",
+            "PQL_MODEL_NO_NESTED_AGGREGATION",
+            "PQL_MODEL_NO_RELATIONSHIPS",
+            "PQL_MODEL_NO_TEMPORAL_TARGET",
+            "PQL_MODEL_NO_STATIC_TARGET",
+            "PQL_MODEL_NO_FORECASTING",
+            "PQL_MODEL_NO_ENTITY_FILTER",
+            "PQL_MODEL_NO_COUNTERFACTUAL",
+            "PQL_MODEL_NO_DERIVED_TARGET",
+            "PQL_MODEL_UNSUPPORTED_COLUMN_OPERATION",
+            "PQL_MODEL_UNSUPPORTED_AGGREGATION_COLUMN",
+            "PQL_MODEL_CANNOT_RANK_FOREIGN_KEY",
+            "PQL_TARGET_LIST_DISTINCT_CLASSIFY_STATIC",
+            "PQL_TIME_AGGREGATION_UNSUPPORTED",
+        ]);
+
+        let listed: BTreeSet<&str> = UNSUPPORTED_THEME.into_iter().collect();
+
+        assert_eq!(listed, decided);
+        assert!(listed.iter().all(|code| ALL.contains(code)));
+    }
+}

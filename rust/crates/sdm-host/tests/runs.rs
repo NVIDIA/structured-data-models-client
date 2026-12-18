@@ -334,6 +334,7 @@ fn fetching_run() -> Run {
                     severity: sdm_contract::ops::Severity::Warning,
                     span: None,
                     remedy: None,
+                    refusal_reason: None,
                 })
                 .collect(),
             query: None,

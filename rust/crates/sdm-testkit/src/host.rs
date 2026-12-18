@@ -124,14 +124,15 @@ pub enum Answer {
     /// each number as its text, the model and call id the endpoint named,
     /// its metadata, and the result's columns and rows.
     Predicted(Value),
-    /// A core error's kind and code, as the contract spells them, and its
+    /// A core error's kind and code, as the contract spells them, its
     /// text fields by name (`operation` and `rule` for a refusal of a rule
-    /// not ported), which the refusal maps read; the observation
-    /// records the kind and code.
+    /// not ported), which the refusal maps read, and its refusal reason,
+    /// where it has one; the observation records the kind and code.
     Error {
         kind: String,
         code: String,
         fields: BTreeMap<String, String>,
+        refusal_reason: Option<String>,
     },
 }
 
@@ -202,6 +203,7 @@ fn answer_of(error: &CoreError) -> Result<Answer> {
         kind: spelled(error.kind)?,
         code: spelled(error.code)?,
         fields,
+        refusal_reason: error.refusal_reason.map(spelled).transpose()?,
     })
 }
 
@@ -1679,6 +1681,7 @@ fn start_materialize(
                 kind: spelled(ErrorKind::InvalidRequest)?,
                 code: spelled(ErrorCode::InvalidRequest)?,
                 fields: BTreeMap::from([("field".to_owned(), "rows_per_call".to_owned())]),
+                refusal_reason: None,
             };
             return Ok(None);
         };
@@ -1712,6 +1715,7 @@ fn start_materialize(
                 kind: spelled(ErrorKind::InvalidRequest)?,
                 code: spelled(ErrorCode::InvalidRequest)?,
                 fields: BTreeMap::from([("field".to_owned(), "lag_timesteps".to_owned())]),
+                refusal_reason: None,
             };
             return Ok(None);
         };

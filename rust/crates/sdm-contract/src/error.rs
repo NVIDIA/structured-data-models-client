@@ -266,6 +266,25 @@ impl fmt::Display for ErrorCode {
     }
 }
 
+/// Why a request was refused, in one word a program acts on
+/// ([`CoreError::refusal_reason`]); a refusal that fits none has none. Not
+/// `fields.reason`, an internal tag some refusals carry.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalReason {
+    /// An ID or a group's value asked for is not in the data.
+    UnknownValue,
+    /// More groups than the limit.
+    TooManyCombinations,
+    /// The data has no history for the time asked: an anchor before the
+    /// data starts or too near its end, or no entity at the anchor.
+    NotEnoughHistory,
+    /// A well-formed part of the query that the model does not serve.
+    UnsupportedTheme,
+}
+
 /// A value under an error's or a warning's `fields`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
@@ -312,6 +331,11 @@ pub struct CoreError {
     /// What callers branch on, by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fields: BTreeMap<String, Detail>,
+    /// Why the request was refused, where one of [`RefusalReason`]'s
+    /// fits: the sentence's ([`Sentence::reason`]), or the one its site
+    /// knows. Absent for any other error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_reason: Option<RefusalReason>,
     /// The error this one was raised from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cause: Option<Box<CoreError>>,
@@ -346,9 +370,9 @@ pub struct AnsweredParts {
 
 impl CoreError {
     /// An error saying `sentence`, of its code and that code's kind; the
-    /// sentence's rule, where it has one, is the error's `rule` field. A
-    /// warning's sentence is no error's: a debug build asserts it, and a
-    /// release build gives `INTERNAL_ERROR`.
+    /// sentence's rule, where it has one, is the error's `rule` field, and
+    /// its reason the error's. A warning's sentence is no error's: a debug
+    /// build asserts it, and a release build gives `INTERNAL_ERROR`.
     pub fn new(sentence: Sentence, message: impl Into<String>) -> Self {
         let Code::Error(code) = sentence.code() else {
             debug_assert!(false, "{} is no error's sentence", sentence.as_str());
@@ -364,6 +388,7 @@ impl CoreError {
             part: None,
             message: message.into(),
             fields: BTreeMap::new(),
+            refusal_reason: sentence.reason(),
             cause: None,
             retryable: false,
             drop_held: Vec::new(),
@@ -448,6 +473,14 @@ impl CoreError {
         self
     }
 
+    /// This error, refused for `reason`: a reason its site knows and its
+    /// sentence does not, such as a rule's or a query diagnostic's.
+    #[must_use]
+    pub fn with_refusal_reason(mut self, reason: Option<RefusalReason>) -> Self {
+        self.refusal_reason = reason;
+        self
+    }
+
     /// A model serving endpoint's refusal saying `sentence`, a sentence of
     /// `ENDPOINT_REFUSED`, under the endpoint's `status` and the code it is
     /// raised under, if any ([`ErrorCode::EndpointRefused`]).
@@ -467,7 +500,8 @@ impl CoreError {
 
     /// This error saying `sentence` in place of its own, a sentence of the
     /// same code: the core's choice between two ways of saying one refusal
-    /// once it knows which applies. The rule follows the sentence.
+    /// once it knows which applies. The rule and the reason follow the
+    /// sentence, where it has them.
     #[must_use]
     pub fn saying(mut self, sentence: Sentence) -> Self {
         debug_assert_eq!(
@@ -477,6 +511,9 @@ impl CoreError {
             sentence.as_str()
         );
         self.sentence = sentence;
+        if let Some(reason) = sentence.reason() {
+            self.refusal_reason = Some(reason);
+        }
         match sentence.rule() {
             Some(rule) => self.with_field("rule", Detail::text(rule)),
             None => self,
@@ -646,8 +683,17 @@ macro_rules! rule_of {
     };
 }
 
+macro_rules! reason_of {
+    () => {
+        None
+    };
+    ($reason:ident) => {
+        Some(RefusalReason::$reason)
+    };
+}
+
 macro_rules! sentences {
-    ($($variant:ident = $name:literal, $code:path $(, rule $rule:literal)?;)*) => {
+    ($($variant:ident = $name:literal, $code:path $(, rule $rule:literal)? $(, reason $reason:ident)?;)*) => {
         /// What an error or a warning says: one variant per distinct
         /// sentence, each with the one template every host fills
         /// ([`crate::wording::template`]). The core picks it; a host only
@@ -689,6 +735,15 @@ macro_rules! sentences {
             pub fn rule(self) -> Option<&'static str> {
                 match self {
                     $(Sentence::$variant => rule_of!($($rule)?),)*
+                }
+            }
+
+            /// Why a request refused with it was refused
+            /// ([`CoreError::refusal_reason`]); none where the error's
+            /// site says, or none fits.
+            pub fn reason(self) -> Option<RefusalReason> {
+                match self {
+                    $(Sentence::$variant => reason_of!($($reason)?),)*
                 }
             }
         }
@@ -751,6 +806,7 @@ warning_codes! {
     ContextCoverageAdjusted = "CONTEXT_COVERAGE_ADJUSTED",
     ContextCoverageShortage = "CONTEXT_COVERAGE_SHORTAGE",
     ContextAnswers = "CONTEXT_ANSWERS",
+    TargetHidden = "TARGET_HIDDEN",
     NullKeysLeftOut = "NULL_KEYS_LEFT_OUT",
     DateLiteralDayFirst = "DATE_LITERAL_DAY_FIRST",
     InvalidStringEscape = "INVALID_STRING_ESCAPE",
@@ -1023,7 +1079,7 @@ sentences! {
     MetadataNotAMapping = "metadata_not_a_mapping", E::InvalidResponse;
     ModelLacksShape = "model_lacks_shape", E::UnsupportedRequest;
     ModelLacksTask = "model_lacks_task", E::UnsupportedRequest;
-    TemporalLinkUnserved = "temporal_link_unserved", E::UnsupportedRequest, rule "temporal_link_prediction";
+    TemporalLinkUnserved = "temporal_link_unserved", E::UnsupportedRequest, rule "temporal_link_prediction", reason UnsupportedTheme;
     ModelLacksOutputs = "model_lacks_outputs", E::UnsupportedRequest;
     NoContextRows = "no_context_rows", E::UnsupportedRequest;
     TooManyClasses = "too_many_classes", E::UnsupportedRequest;
@@ -1130,11 +1186,11 @@ sentences! {
     FrameKeyMissingParts = "frame_key_missing_parts", E::InvalidRequest;
     FrameNoValidRows = "frame_no_valid_rows", E::InvalidRequest;
     SampledContextChanged = "sampled_context_changed", E::InvalidRequest;
-    NotInTable = "not_in_table", E::InvalidRequest;
+    NotInTable = "not_in_table", E::InvalidRequest, reason UnknownValue;
     Unresolved = "unresolved", E::InvalidRequest;
     AnchorNotATime = "anchor_not_a_time", E::InvalidRequest;
-    AnchorBeforeData = "anchor_before_data", E::InvalidRequest;
-    ContextBeforeDataRefused = "context_before_data_refused", E::InvalidRequest;
+    AnchorBeforeData = "anchor_before_data", E::InvalidRequest, reason NotEnoughHistory;
+    ContextBeforeDataRefused = "context_before_data_refused", E::InvalidRequest, reason NotEnoughHistory;
     ExcludedUnknownTable = "excluded_unknown_table", E::InvalidRequest;
     ExcludedNotAFeature = "excluded_not_a_feature", E::InvalidRequest;
     NullComparedNowhere = "null_compared_nowhere", E::InvalidRequest;
@@ -1153,19 +1209,19 @@ sentences! {
     ValuesLinkToAValue = "values_link_to_a_value", W::ValueEntity;
     ValuesHopTaken = "values_hop_taken", W::ValueEntity;
     ValuesNeighborDropped = "values_neighbor_dropped", W::ValueEntity;
-    ValuesAbsent = "values_absent", E::InvalidRequest;
-    ValuesAbsentNear = "values_absent_near", E::InvalidRequest;
+    ValuesAbsent = "values_absent", E::InvalidRequest, reason UnknownValue;
+    ValuesAbsentNear = "values_absent_near", E::InvalidRequest, reason UnknownValue;
     ContextTooRestrictive = "context_too_restrictive", E::InvalidRequest;
-    NoEntityAtAnchor = "no_entity_at_anchor", E::InvalidRequest;
-    NoEntityAtAnchorLater = "no_entity_at_anchor_later", E::InvalidRequest;
+    NoEntityAtAnchor = "no_entity_at_anchor", E::InvalidRequest, reason NotEnoughHistory;
+    NoEntityAtAnchorLater = "no_entity_at_anchor_later", E::InvalidRequest, reason NotEnoughHistory;
     NoEntityPassed = "no_entity_passed", E::InvalidRequest;
-    AnchorTooLate = "anchor_too_late", E::InvalidRequest;
+    AnchorTooLate = "anchor_too_late", E::InvalidRequest, reason NotEnoughHistory;
     NoEntityPassedSeveral = "no_entity_passed_several", E::InvalidRequest;
     NoLabel = "no_label", E::InvalidRequest;
     NoLabelFiltered = "no_label_filtered", E::InvalidRequest;
     IndicesNoneListed = "indices_none_listed", E::InvalidRequest;
     IndicesOutsideList = "indices_outside_list", W::FilterChoseExamples;
-    AnchorTooLateSeveral = "anchor_too_late_several", E::InvalidRequest;
+    AnchorTooLateSeveral = "anchor_too_late_several", E::InvalidRequest, reason NotEnoughHistory;
     ForecastCalls = "forecast_calls", W::ForecastCalls;
     CandidatePredictionCalls = "candidate_prediction_calls", W::RankingCalls;
     RankingCalls = "ranking_calls", W::RankingCalls;
@@ -1206,6 +1262,7 @@ sentences! {
     ContextCoverageIncomplete = "context_coverage_incomplete", E::InvalidRequest;
     ContextAnswersWindowed = "context_answers_windowed", W::ContextAnswers;
     ContextAnswersStatic = "context_answers_static", W::ContextAnswers;
+    TargetHidden = "target_hidden", W::TargetHidden;
     NullKeysLeftOut = "null_keys_left_out", W::NullKeysLeftOut;
     DateLiteralDayFirst = "date_literal_day_first", W::DateLiteralDayFirst;
     InvalidStringEscape = "invalid_string_escape", W::InvalidStringEscape;

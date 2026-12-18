@@ -30,8 +30,8 @@ use sdm_contract::ops::{
 };
 use sdm_contract::run::StartRun;
 use sdm_contract::{
-    CONTRACT_VERSION, ColumnType, CoreError, Detail, ErrorCode, HeldState, HostFacts, Scalar,
-    Sentence, Step, Unit,
+    CONTRACT_VERSION, ColumnType, CoreError, Detail, ErrorCode, HeldState, HostFacts,
+    RefusalReason, Scalar, Sentence, Step, Unit,
 };
 use sdm_core::{
     ArrowData, Attachment, Attachments, CompositionRoot, FetchResult, Run, UnknownZone, Zones,
@@ -813,11 +813,8 @@ fn what_the_core_does_not_materialize_yet_is_refused_by_name() {
     assert_eq!(err.sentence, Sentence::Unresolved, "{err:?}");
 }
 
-/// A link target asked without candidates is refused before anything is
-/// read, since no released model serves the request it would build; the
-/// same schema's scalar question reaches its first read.
-#[test]
-fn a_link_target_without_candidates_is_refused_before_anything_is_read() {
+/// The shop with items, each order naming one by `item_id`.
+fn with_items() -> SourceDescription {
     let mut linked = shop();
     linked.tables[0].columns.push(column(
         "item_id",
@@ -855,6 +852,15 @@ fn a_link_target_without_candidates_is_refused_before_anything_is_read() {
             column: "item_id".into(),
         },
     ]);
+    linked
+}
+
+/// A link target asked without candidates is refused before anything is
+/// read, since no released model serves the request it would build; the
+/// same schema's scalar question reaches its first read.
+#[test]
+fn a_link_target_without_candidates_is_refused_before_anything_is_read() {
+    let linked = with_items();
     let query = "PREDICT LIST_DISTINCT(orders.item_id, 0, 30, days) FOR EACH users.user_id";
     let mut run = materialize(host(), &linked, query, None).unwrap();
     let err = run.next().unwrap_err();
@@ -863,6 +869,183 @@ fn a_link_target_without_candidates_is_refused_before_anything_is_read() {
     assert_eq!(err.fields["rule"], Detail::text("temporal_link_prediction"));
     let mut run = materialize(host(), &linked, QUERY, None).unwrap();
     assert!(matches!(run.next(), Ok(Step::Fetch { .. })));
+}
+
+/// A link target asked without candidates is refused with the reason
+/// `unsupported_theme`.
+///
+/// Assumptions:
+/// - Orders name items, so `LIST_DISTINCT(orders.item_id, ...)` is a link
+///   target, which no released model serves without candidates.
+#[test]
+fn a_link_target_without_candidates_is_refused_as_a_part_not_served() {
+    let query = "PREDICT LIST_DISTINCT(orders.item_id, 0, 30, days) FOR EACH users.user_id";
+    let mut run = materialize(host(), &with_items(), query, None).unwrap();
+
+    let err = run.next().unwrap_err();
+
+    assert_eq!(err.sentence, Sentence::TemporalLinkUnserved, "{err:?}");
+    assert_eq!(err.refusal_reason, Some(RefusalReason::UnsupportedTheme));
+}
+
+/// The labels of a ranking, a rule not held yet, are refused with the
+/// reason `unsupported_theme` before anything is read.
+///
+/// Assumptions:
+/// - Orders name items, so `LIST_DISTINCT(orders.item_id, ...) RANK TOP 3`
+///   is a ranking.
+#[test]
+fn the_labels_of_a_ranking_are_refused_as_a_part_not_served() {
+    let call = serde_json::json!({
+        "query": "PREDICT LIST_DISTINCT(orders.item_id, 0, 30, days) RANK TOP 3 FOR EACH \
+                  users.user_id",
+        "size": 10, "max_iterations": 1, "anchor_time": null, "seed": null,
+    });
+    let operation = Operation::LabelsSource(sdm_contract::labels::LabelsSource {
+        provider: host(),
+        schema: AttachmentId(1),
+        input: AttachmentId(2),
+    });
+    let attachments = Attachments::from([
+        (
+            AttachmentId(1),
+            Attachment::Bytes(serde_json::to_vec(&held_of(&with_items())).unwrap()),
+        ),
+        (
+            AttachmentId(2),
+            Attachment::Bytes(serde_json::to_vec(&call).unwrap()),
+        ),
+    ]);
+    let mut run = materialize_on(Arc::new(Plain), operation, attachments).unwrap();
+
+    let err = run.next().unwrap_err();
+
+    assert_eq!(rule(&err), "ranking_labels");
+    assert_eq!(err.refusal_reason, Some(RefusalReason::UnsupportedTheme));
+}
+
+/// A query refused for a part the model does not serve gives that part's
+/// reason, `unsupported_theme`; its internal tag stays the query's code.
+///
+/// Assumptions:
+/// - The relational model compares text by `=` and `IN` only, so `<` on
+///   `users.country` is refused with `PQL_MODEL_NO_STRING_COMPARISON`.
+#[test]
+fn a_query_refused_for_a_part_not_served_gives_unsupported_theme() {
+    let query = "PREDICT SUM(orders.price, 0, 30, days) FOR EACH users.user_id WHERE \
+                 users.country < 'M'";
+    let mut run = materialize(host(), &shop(), query, None).unwrap();
+
+    let err = run.next().unwrap_err();
+
+    assert_eq!(err.sentence, Sentence::Unresolved, "{err:?}");
+    assert_eq!(err.refusal_reason, Some(RefusalReason::UnsupportedTheme));
+    assert_eq!(
+        err.fields["reason"],
+        Detail::text("PQL_MODEL_NO_STRING_COMPARISON")
+    );
+}
+
+/// A query refused for a syntax error, an unknown column or a type
+/// mismatch gives no reason; its internal tag stays the query's code.
+///
+/// Assumptions:
+/// - The shop's users have no column `nope`, and `orders.price` is a
+///   number, which is not compared with text.
+#[test]
+fn a_query_refused_for_how_it_is_written_gives_no_reason() {
+    for (query, code) in [
+        ("PREDICT", "PQL_PARSE_SYNTAX"),
+        (
+            "PREDICT users.nope FOR EACH users.user_id",
+            "PQL_SCHEMA_UNKNOWN_COLUMN",
+        ),
+        (
+            "PREDICT COUNT(orders.* WHERE orders.price = 'x', 0, 30, days) FOR EACH users.user_id",
+            "PQL_TYPE_CONSTANT_MISMATCH",
+        ),
+    ] {
+        let mut run = materialize(host(), &shop(), query, None).unwrap();
+
+        let err = run.next().unwrap_err();
+
+        assert_eq!(err.sentence, Sentence::Unresolved, "{query}: {err:?}");
+        assert_eq!(err.refusal_reason, None, "{query}");
+        assert_eq!(err.fields["reason"], Detail::text(code), "{query}");
+    }
+}
+
+/// `materialize` of [`QUERY`] over the shop, anchored at `anchor`,
+/// nanoseconds since the epoch.
+fn anchored_at(anchor: i64) -> Run {
+    let (mut operation, attachments) = materialize_start(host(), &shop(), QUERY, None);
+    let Operation::Materialize(asked) = &mut operation else {
+        unreachable!("a materialize start")
+    };
+    asked.anchor_time = Some(Scalar::Timestamp {
+        unit: Unit::Ns,
+        zone: None,
+        value: anchor,
+    });
+    materialize_on(Arc::new(Plain), operation, attachments).unwrap()
+}
+
+/// Runs `run`, answering what `catalog` answers, to its refusal.
+fn refusal_after_the_catalog(run: &mut Run) -> CoreError {
+    loop {
+        let requests = match run.next() {
+            Ok(Step::Fetch { requests }) => requests,
+            Ok(step) => panic!("not a fetch: {step:?}"),
+            Err(err) => return err,
+        };
+        for asked in requests {
+            let answer = catalog(&asked.request)
+                .unwrap_or_else(|| panic!("asked before the refusal: {:?}", asked.request));
+            run.submit_fetch(asked.id, answer).unwrap();
+        }
+    }
+}
+
+/// An anchor before the data's first time is refused with the reason
+/// `not_enough_history`, naming the table that bounds the data; its
+/// internal tag stays `anchor_before_data`.
+///
+/// Assumptions:
+/// - The catalog gives orders' times from 2023-01-01 to 2024-07-07; the
+///   anchor, 2022-01-01 (1,640,995,200 seconds), is before them.
+/// - Orders, which [`QUERY`] sums, is the one table that bounds the anchor.
+#[test]
+fn an_anchor_before_the_data_is_refused_for_lack_of_history() {
+    let err = refusal_after_the_catalog(&mut anchored_at(1_640_995_200_000_000_000));
+
+    assert_eq!(err.sentence, Sentence::AnchorBeforeData, "{err:?}");
+    assert_eq!(err.refusal_reason, Some(RefusalReason::NotEnoughHistory));
+    assert_eq!(
+        err.fields["tables"],
+        Detail::List(vec![Scalar::Utf8("orders".into())])
+    );
+    assert_eq!(err.fields["reason"], Detail::text("anchor_before_data"));
+}
+
+/// A window that reaches back before the data's first time is refused
+/// with the reason `not_enough_history`, naming the table that bounds the
+/// data; its internal tag stays `context_before_data`.
+///
+/// Assumptions:
+/// - The anchor, 2023-01-10 (1,673,308,800 seconds), is after the first
+///   order, 2023-01-01; the context's anchor, 30 days before it
+///   (2022-12-11), is before it.
+#[test]
+fn a_context_reaching_back_before_the_data_is_refused_for_lack_of_history() {
+    let err = refusal_after_the_catalog(&mut anchored_at(1_673_308_800_000_000_000));
+
+    assert_eq!(err.sentence, Sentence::ContextBeforeDataRefused, "{err:?}");
+    assert_eq!(err.refusal_reason, Some(RefusalReason::NotEnoughHistory));
+    assert_eq!(
+        err.fields["tables"],
+        Detail::List(vec![Scalar::Utf8("orders".into())])
+    );
+    assert_eq!(err.fields["reason"], Detail::text("context_before_data"));
 }
 
 /// The schema `materialize` is handed is held as the reference holds a

@@ -121,6 +121,7 @@ fn done_with_message_of(size: usize) -> ControlMessage {
                 severity: Severity::Error,
                 span: None,
                 remedy: None,
+                refusal_reason: None,
             }],
             query: None,
         }),

@@ -52,8 +52,8 @@ pub mod view;
 pub mod wording;
 
 pub use error::{
-    AnsweredParts, Code, CoreError, CoreWarning, Detail, ErrorCode, ErrorKind, HeldState, Sentence,
-    WarningCode,
+    AnsweredParts, Code, CoreError, CoreWarning, Detail, ErrorCode, ErrorKind, HeldState,
+    RefusalReason, Sentence, WarningCode,
 };
 pub use facts::HostFacts;
 pub use pql::{CheckedQuery, VALIDATED_QUERY_VERSION, validated_query_schema_json};

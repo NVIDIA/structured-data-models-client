@@ -4760,7 +4760,9 @@ pub(crate) async fn one(
                 for at in missing_rows {
                     missing.record(&indices, at, false);
                 }
-                if let Some(error) = missing.error(&entity.name, "context_indices", || None) {
+                if let Some(error) =
+                    missing.error(&entity.name, Some(&key), "context_indices", || None)
+                {
                     return Err(error);
                 }
             }
@@ -4835,7 +4837,9 @@ pub(crate) async fn one(
                         })?
                         .ok_or_else(|| {
                             missing
-                                .error(&entity.name, requested.field, || frames.dropped_summary())
+                                .error(&entity.name, Some(&key), requested.field, || {
+                                    frames.dropped_summary()
+                                })
                                 .expect("missing frame rows")
                         })?
                 } else if let Some(built) = value_entity {
@@ -4864,7 +4868,9 @@ pub(crate) async fn one(
                         )?,
                     )?;
                     checked_lookup(entity, &key, &rows, &requested, &mut missing)?;
-                    if let Some(error) = missing.error(&entity.name, requested.field, || None) {
+                    if let Some(error) =
+                        missing.error(&entity.name, Some(&key), requested.field, || None)
+                    {
                         return Err(error);
                     }
                     rows
@@ -5371,7 +5377,7 @@ pub(crate) async fn one(
                 .await
                 .map_err(|error| match &frames {
                     Some(frames) => {
-                        frames.lag_error(error, &entity.name, &indices, &original_indices)
+                        frames.lag_error(error, &entity.name, &key, &indices, &original_indices)
                     }
                     None => error,
                 })?;
@@ -5540,6 +5546,8 @@ pub(crate) async fn one(
             excluded.push(held);
         }
     }
+    // The answer's own columns, before the folded keys that hold them.
+    let predicted = excluded.len();
     for fold in &folds {
         if excluded
             .iter()
@@ -5549,15 +5557,26 @@ pub(crate) async fn one(
             excluded.push((fold.table.clone(), fold.column.clone()));
         }
     }
-    // Remove the answer's links before either direction of the graph is sampled.
+    // Remove the answer's links before either direction of the graph is
+    // sampled, each said once.
     let original_linked = linked_tables(&graph, &asked.entity_table);
     let mut graph = graph.clone();
+    let mut hidden = Vec::new();
     graph.edges.retain(|edge| {
-        !excluded.iter().any(|(table, column)| {
+        let kept = !excluded.iter().any(|(table, column)| {
             (edge.child == *table && edge.child_columns.contains(column))
                 || (edge.parent == *table && edge.parent_columns.contains(column))
-        })
+        });
+        if !kept {
+            hidden.push(edge.clone());
+        }
+        kept
     });
+    for link in &hidden {
+        if let Some(warning) = target_hidden(link, &excluded[..predicted], &folds) {
+            asker.warn(warning);
+        }
+    }
     let mut notice_values = value_names.clone();
     notice_values.extend(
         original_linked
@@ -5893,7 +5912,7 @@ pub(crate) async fn one(
             u64::try_from(num_test).map_err(|_| internal("a call's rows past u64"))?,
         ));
     }
-    if let Some(error) = missing.error(&entity.name, "indices", || {
+    if let Some(error) = missing.error(&entity.name, Some(&key), "indices", || {
         frames
             .as_ref()
             .and_then(frames::FrameGraph::dropped_summary)
@@ -5948,6 +5967,7 @@ fn unresolved(query: &str, diagnostics: &[sdm_contract::ops::PqlDiagnostic]) -> 
         "the query does not resolve against the schema",
         "query",
     )
+    .with_refusal_reason(errors.iter().find_map(|d| d.refusal_reason))
     .with_field(
         "reason",
         Detail::text(errors.first().map_or("unresolved", |d| d.code.as_str())),
@@ -6071,6 +6091,8 @@ async fn anchors_checked(
                 value,
             })
         };
+        // The tables whose times bound the data, which both refusals name.
+        let tables = || names(bounded.iter().map(|t| t.name.as_str()));
         if anchor < bounds.min {
             return Err(invalid(
                 Sentence::AnchorBeforeData,
@@ -6079,7 +6101,8 @@ async fn anchors_checked(
             )
             .with_field("reason", Detail::text("anchor_before_data"))
             .with_field("anchor", at(anchor))
-            .with_field("earliest", at(bounds.min)));
+            .with_field("earliest", at(bounds.min))
+            .with_field("tables", tables()));
         }
         if context_anchor < bounds.min {
             return Err(invalid(
@@ -6090,6 +6113,7 @@ async fn anchors_checked(
             .with_field("reason", Detail::text("context_before_data"))
             .with_field("context_anchor", at(context_anchor))
             .with_field("earliest", at(bounds.min))
+            .with_field("tables", tables())
             // As the reference's client marks this refusal
             // (`window_outran_the_data`), so a forecast's step says its
             // window is that step's.
@@ -6523,6 +6547,43 @@ fn held_by(plan: &Plan, home: &str, column: &str) -> Result<(String, String), Co
         }
         _ => (home.to_owned(), column.to_owned()),
     })
+}
+
+/// The notice that `link` is hidden from the model with a column of the
+/// answer, `predicted`, that one of its ends holds, itself or folded into
+/// a key: that column, its table, and the table at the link's other end.
+fn target_hidden(
+    link: &GraphLink,
+    predicted: &[(String, String)],
+    folds: &[sdm_contract::graph::FoldedKey],
+) -> Option<CoreWarning> {
+    let holding = |table: &str, columns: &[String]| {
+        predicted.iter().find(|(owner, column)| {
+            owner == table
+                && columns.iter().any(|end| {
+                    end == column
+                        || folds.iter().any(|fold| {
+                            fold.table == table
+                                && fold.column == *end
+                                && fold.parts.contains(column)
+                        })
+                })
+        })
+    };
+    let ((table, column), linked) = holding(&link.child, &link.child_columns)
+        .map(|held| (held, &link.parent))
+        .or_else(|| holding(&link.parent, &link.parent_columns).map(|held| (held, &link.child)))?;
+    Some(
+        CoreWarning::new(
+            Sentence::TargetHidden,
+            "the predicted column and a link it holds are hidden from the model",
+        )
+        .with_fields([
+            ("column", Detail::text(format!("{table}.{column}"))),
+            ("table", Detail::text(table.as_str())),
+            ("linked", Detail::text(linked.as_str())),
+        ]),
+    )
 }
 
 /// The column of the table a step leaves from that the step joins on, a

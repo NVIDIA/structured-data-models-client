@@ -417,6 +417,7 @@ pub fn messages() -> Vec<ControlMessage> {
                         end_col: 17,
                     }),
                     remedy: None,
+                    refusal_reason: None,
                 }],
                 query: None,
             }),

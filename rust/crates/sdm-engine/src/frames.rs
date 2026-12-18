@@ -955,7 +955,9 @@ impl Snapshot {
             missing.record(column, at, time);
             Ok(())
         })?;
-        match missing.error(table, "indices", || self.dropped_summary()) {
+        match missing.error(table, key_of(&self.graph, table), "indices", || {
+            self.dropped_summary()
+        }) {
             Some(error) => Err(error),
             None => Ok(rows),
         }

@@ -986,9 +986,12 @@ impl MissingEntities {
         self.keys.is_empty()
     }
 
+    /// The refusal of the entities recorded, which `field` asked for of
+    /// `table`, keyed by `key`; none where every entity was found.
     pub fn error(
         self,
         table: &str,
+        key: Option<&str>,
         field: &str,
         dropped: impl FnOnce() -> Option<String>,
     ) -> Option<CoreError> {
@@ -996,8 +999,12 @@ impl MissingEntities {
             return None;
         }
         let error = if self.missing_time.is_empty() {
-            CoreError::new(Sentence::NotInTable, "a requested entity does not exist")
-                .with_field("reason", Detail::text("not_in_table"))
+            let refused = CoreError::new(Sentence::NotInTable, "a requested entity does not exist")
+                .with_field("reason", Detail::text("not_in_table"));
+            match key {
+                Some(key) => refused.with_field("column", Detail::text(format!("{table}.{key}"))),
+                None => refused,
+            }
         } else {
             CoreError::new(
                 Sentence::FrameTaskReferences,

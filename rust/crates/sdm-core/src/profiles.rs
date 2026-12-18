@@ -247,6 +247,7 @@ pub fn check_parsed_capabilities(temporal_target: bool, profile: &Profile) -> Ve
             severity: Severity::Error,
             span: None,
             remedy: None,
+            refusal_reason: crate::pql::refusal_reason(codes::MODEL_NO_TEMPORAL_TARGET),
         }];
     }
     Vec::new()
@@ -268,6 +269,7 @@ pub fn check_capabilities(query: &QueryFeatures, profile: &Profile) -> Vec<PqlDi
             severity: Severity::Error,
             span: query.target_span,
             remedy: None,
+            refusal_reason: crate::pql::refusal_reason(code),
         });
     };
     if !can.multiple_tables && query.tables.len() > 1 {

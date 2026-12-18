@@ -1441,6 +1441,9 @@ pub fn template(sentence: Sentence) -> Template {
         S::ContextAnswersStatic => said(
             r#"{examples} of the rows sampled as context are the rows being scored, at one moment or another, carrying the value being asked for. Rows that carry the answer to the question being asked are not sent as context, so these do not go into it."#,
         ),
+        S::TargetHidden => said(
+            r#"You are predicting {column}. The model is not shown that column, because it holds the answer. For the same reason it cannot follow the link from {table} to {linked}, so these predictions do not use data from {linked} through that link."#,
+        ),
         S::NullKeysLeftOut => said(
             r#"{table}.{column} has no value in {rows:,} of the rows sampled, beside rows that do, so those rows were left out of the request: a row with no key cannot be told apart. Fill or drop them, or name a different primary key."#,
         ),

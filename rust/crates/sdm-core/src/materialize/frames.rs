@@ -227,6 +227,7 @@ impl FrameGraph {
         &self,
         error: CoreError,
         table: &str,
+        key: &str,
         typed: &ArrayRef,
         original: &ArrayRef,
     ) -> CoreError {
@@ -245,7 +246,7 @@ impl FrameGraph {
             return error;
         }
         missing
-            .error(table, "indices", || self.dropped_summary())
+            .error(table, Some(key), "indices", || self.dropped_summary())
             .unwrap_or(error)
     }
 

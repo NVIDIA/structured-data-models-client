@@ -649,6 +649,10 @@ pub struct PqlDiagnostic {
     /// say: a note ([`crate::Code::Note`]) each host words. Left out, none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remedy: Option<PqlRemedy>,
+    /// Why the query is refused, where an error's code fits a
+    /// [`crate::RefusalReason`]. Left out for a warning and any other code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_reason: Option<crate::RefusalReason>,
 }
 
 /// A remedy of a query's refusal: its sentence, a note's, and the fields its

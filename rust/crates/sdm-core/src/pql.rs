@@ -38,7 +38,7 @@ use sdm_contract::pql::{
 };
 use sdm_contract::question::Question;
 use sdm_contract::{
-    CoreError, CoreWarning, Detail, HostFacts, Scalar, Sentence, Unit, WarningCode,
+    CoreError, CoreWarning, Detail, HostFacts, RefusalReason, Scalar, Sentence, Unit, WarningCode,
 };
 use sdm_engine::time::{Instant, Zones};
 use sdm_pql as parser;
@@ -410,6 +410,7 @@ fn resolve_here(
                 severity: Severity::Error,
                 span: None,
                 remedy: None,
+                refusal_reason: refusal_reason(parser::codes::MODEL_NO_KEY_COLUMN_REFERENCE),
             }],
             warnings,
         ));
@@ -1588,6 +1589,14 @@ fn aggregated_table(target: &PqlNode) -> Option<&str> {
     }
 }
 
+/// Why a query refused with PQL's error `code` is refused
+/// ([`parser::codes::UNSUPPORTED_THEME`]).
+pub(crate) fn refusal_reason(code: &str) -> Option<RefusalReason> {
+    parser::codes::UNSUPPORTED_THEME
+        .contains(&code)
+        .then_some(RefusalReason::UnsupportedTheme)
+}
+
 /// A response's errors, then its warnings.
 fn diagnostics(response: &parser::ValidationResponse) -> Vec<PqlDiagnostic> {
     // Messages name tables of values as the caller's columns, never by
@@ -1601,6 +1610,7 @@ fn diagnostics(response: &parser::ValidationResponse) -> Vec<PqlDiagnostic> {
             sentence: Sentence::QueryCorrection,
             fields: [("correction".to_owned(), Detail::text(names::shown(text)))].into(),
         }),
+        refusal_reason: refusal_reason(e.code),
     });
     let warnings = response.warnings.iter().map(|w| PqlDiagnostic {
         code: w.code.to_owned(),
@@ -1608,6 +1618,7 @@ fn diagnostics(response: &parser::ValidationResponse) -> Vec<PqlDiagnostic> {
         severity: Severity::Warning,
         span: span(w.span),
         remedy: None,
+        refusal_reason: None,
     });
     errors.chain(warnings).collect()
 }
