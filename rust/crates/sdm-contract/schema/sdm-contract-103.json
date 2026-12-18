@@ -1801,6 +1801,25 @@
           "items": {
             "$ref": "#/$defs/LeftOutColumn"
           }
+        },
+        "key_inferred": {
+          "description": "The tables whose key the client picked itself: the one column the\ncatalog declares unique, a column chosen by its name and values, or\nthe column declared links point at. A key the caller named, or the\nsource's own primary key, is not listed. Absent where none is, and\non older saved schemas.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string"
+          }
+        },
+        "stype_declared": {
+          "description": "The columns whose semantic type the caller gave: assigned, or named\na time column, which assigns `timestamp`. Every other column's type\nwas inferred. Absent where nothing is known of it: on older saved\nschemas, and on a schema handed to the core with no record.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/ColumnRef"
+          }
         }
       },
       "additionalProperties": false,
@@ -2083,7 +2102,7 @@
       ]
     },
     "Grouped": {
-      "description": "A relation grouping rows by value ([`Relation::group`]): one row per\ndistinct non-null value the sides' columns hold. Its `columns`, in\norder: the value, its key; how many rows of the member side hold it, up\nto `cutoff` where given, by the member side's time column; and, where\nnamed, the earliest such time.",
+      "description": "A relation grouping rows by value ([`Relation::group`]): one row per\ndistinct non-null value the sides' columns hold, and nothing else. Its\n`columns` name the value, its key.",
       "type": "object",
       "properties": {
         "columns": {
@@ -2097,25 +2116,6 @@
           "items": {
             "$ref": "#/$defs/GroupedSide"
           }
-        },
-        "cutoff": {
-          "description": "The latest time, in nanoseconds of a zone-less timestamp, a member\ncounted holds.",
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "int64"
-        },
-        "stored": {
-          "description": "One value of the member side's time column as the source stores\nit, for a source comparing times as their stored text\n([`ProviderCapabilities::compares_stored_times`]).",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/StoredTime"
-            },
-            {
-              "type": "null"
-            }
-          ]
         },
         "binary_order": {
           "description": "The values are text, ordered by their bytes.",
@@ -2133,7 +2133,7 @@
       ]
     },
     "GroupedSide": {
-      "description": "One relation whose column's values a [`Grouped`] relation holds: its\n`columns`, the value's, then, on the member side where its rows are\ncounted by time, their time column.",
+      "description": "One relation whose column's values a [`Grouped`] relation holds: its\n`columns`, the value's.",
       "type": "object",
       "properties": {
         "table": {
@@ -2144,425 +2144,12 @@
           "items": {
             "type": "string"
           }
-        },
-        "members": {
-          "description": "Its rows are the members a grouped relation counts.",
-          "type": "boolean"
         }
       },
       "additionalProperties": false,
       "required": [
         "table",
         "columns"
-      ]
-    },
-    "StoredTime": {
-      "description": "A stored time, as a scalar of the source's own type ([`Grouped::stored`]).",
-      "$ref": "#/$defs/Scalar"
-    },
-    "Scalar": {
-      "description": "The encoded form: what crosses the boundary, field for field.",
-      "oneOf": [
-        {
-          "type": "object",
-          "properties": {
-            "t": {
-              "type": "string",
-              "const": "null"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "v": {
-              "type": "boolean"
-            },
-            "t": {
-              "type": "string",
-              "const": "bool"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "v": {
-              "$ref": "#/$defs/Digits"
-            },
-            "t": {
-              "type": "string",
-              "const": "i8"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "v": {
-              "$ref": "#/$defs/Digits"
-            },
-            "t": {
-              "type": "string",
-              "const": "i16"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "v": {
-              "$ref": "#/$defs/Digits"
-            },
-            "t": {
-              "type": "string",
-              "const": "i32"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "v": {
-              "$ref": "#/$defs/Digits"
-            },
-            "t": {
-              "type": "string",
-              "const": "i64"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "v": {
-              "$ref": "#/$defs/Digits"
-            },
-            "t": {
-              "type": "string",
-              "const": "u8"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "v": {
-              "$ref": "#/$defs/Digits"
-            },
-            "t": {
-              "type": "string",
-              "const": "u16"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "v": {
-              "$ref": "#/$defs/Digits"
-            },
-            "t": {
-              "type": "string",
-              "const": "u32"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "v": {
-              "$ref": "#/$defs/Digits"
-            },
-            "t": {
-              "type": "string",
-              "const": "u64"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "v": {
-              "$ref": "#/$defs/FloatText"
-            },
-            "t": {
-              "type": "string",
-              "const": "f32"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "v": {
-              "$ref": "#/$defs/FloatText"
-            },
-            "t": {
-              "type": "string",
-              "const": "f64"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "v"
-          ]
-        },
-        {
-          "description": "The unscaled integer: the value is `v * 10^-s`.",
-          "type": "object",
-          "properties": {
-            "p": {
-              "type": "integer",
-              "format": "uint8",
-              "minimum": 0,
-              "maximum": 255
-            },
-            "s": {
-              "type": "integer",
-              "format": "int8",
-              "minimum": -128,
-              "maximum": 127
-            },
-            "v": {
-              "$ref": "#/$defs/Digits"
-            },
-            "t": {
-              "type": "string",
-              "const": "d128"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "p",
-            "s",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "p": {
-              "type": "integer",
-              "format": "uint8",
-              "minimum": 0,
-              "maximum": 255
-            },
-            "s": {
-              "type": "integer",
-              "format": "int8",
-              "minimum": -128,
-              "maximum": 127
-            },
-            "v": {
-              "$ref": "#/$defs/Digits"
-            },
-            "t": {
-              "type": "string",
-              "const": "d256"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "p",
-            "s",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "v": {
-              "type": "string"
-            },
-            "t": {
-              "type": "string",
-              "const": "utf8"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "v"
-          ]
-        },
-        {
-          "description": "Standard base64 with padding.",
-          "type": "object",
-          "properties": {
-            "v": {
-              "type": "string"
-            },
-            "t": {
-              "type": "string",
-              "const": "binary"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "v": {
-              "$ref": "#/$defs/Digits"
-            },
-            "t": {
-              "type": "string",
-              "const": "date32"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "unit": {
-              "$ref": "#/$defs/Unit"
-            },
-            "zone": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "v": {
-              "$ref": "#/$defs/Digits"
-            },
-            "t": {
-              "type": "string",
-              "const": "ts"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "unit",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "unit": {
-              "$ref": "#/$defs/Unit"
-            },
-            "v": {
-              "$ref": "#/$defs/Digits"
-            },
-            "t": {
-              "type": "string",
-              "const": "duration"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "unit",
-            "v"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "unit": {
-              "$ref": "#/$defs/Unit"
-            },
-            "v": {
-              "$ref": "#/$defs/Digits"
-            },
-            "t": {
-              "type": "string",
-              "const": "time64"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "t",
-            "unit",
-            "v"
-          ]
-        }
-      ]
-    },
-    "Digits": {
-      "type": "string",
-      "pattern": "^(0|-?[1-9][0-9]*)$"
-    },
-    "FloatText": {
-      "type": "string",
-      "pattern": "^(NaN|inf|-inf|-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?)$"
-    },
-    "Unit": {
-      "description": "The unit of a timestamp, duration or time of day.",
-      "type": "string",
-      "enum": [
-        "ns",
-        "us"
       ]
     },
     "Masked": {
@@ -3296,6 +2883,14 @@
         }
       ]
     },
+    "Unit": {
+      "description": "The unit of a timestamp, duration or time of day.",
+      "type": "string",
+      "enum": [
+        "ns",
+        "us"
+      ]
+    },
     "IndexType": {
       "description": "The index type of a dictionary.",
       "type": "string",
@@ -3326,6 +2921,403 @@
         "value",
         "inclusive"
       ]
+    },
+    "Scalar": {
+      "description": "The encoded form: what crosses the boundary, field for field.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "t": {
+              "type": "string",
+              "const": "null"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "v": {
+              "type": "boolean"
+            },
+            "t": {
+              "type": "string",
+              "const": "bool"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "v": {
+              "$ref": "#/$defs/Digits"
+            },
+            "t": {
+              "type": "string",
+              "const": "i8"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "v": {
+              "$ref": "#/$defs/Digits"
+            },
+            "t": {
+              "type": "string",
+              "const": "i16"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "v": {
+              "$ref": "#/$defs/Digits"
+            },
+            "t": {
+              "type": "string",
+              "const": "i32"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "v": {
+              "$ref": "#/$defs/Digits"
+            },
+            "t": {
+              "type": "string",
+              "const": "i64"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "v": {
+              "$ref": "#/$defs/Digits"
+            },
+            "t": {
+              "type": "string",
+              "const": "u8"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "v": {
+              "$ref": "#/$defs/Digits"
+            },
+            "t": {
+              "type": "string",
+              "const": "u16"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "v": {
+              "$ref": "#/$defs/Digits"
+            },
+            "t": {
+              "type": "string",
+              "const": "u32"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "v": {
+              "$ref": "#/$defs/Digits"
+            },
+            "t": {
+              "type": "string",
+              "const": "u64"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "v": {
+              "$ref": "#/$defs/FloatText"
+            },
+            "t": {
+              "type": "string",
+              "const": "f32"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "v": {
+              "$ref": "#/$defs/FloatText"
+            },
+            "t": {
+              "type": "string",
+              "const": "f64"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "v"
+          ]
+        },
+        {
+          "description": "The unscaled integer: the value is `v * 10^-s`.",
+          "type": "object",
+          "properties": {
+            "p": {
+              "type": "integer",
+              "format": "uint8",
+              "minimum": 0,
+              "maximum": 255
+            },
+            "s": {
+              "type": "integer",
+              "format": "int8",
+              "minimum": -128,
+              "maximum": 127
+            },
+            "v": {
+              "$ref": "#/$defs/Digits"
+            },
+            "t": {
+              "type": "string",
+              "const": "d128"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "p",
+            "s",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "p": {
+              "type": "integer",
+              "format": "uint8",
+              "minimum": 0,
+              "maximum": 255
+            },
+            "s": {
+              "type": "integer",
+              "format": "int8",
+              "minimum": -128,
+              "maximum": 127
+            },
+            "v": {
+              "$ref": "#/$defs/Digits"
+            },
+            "t": {
+              "type": "string",
+              "const": "d256"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "p",
+            "s",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "v": {
+              "type": "string"
+            },
+            "t": {
+              "type": "string",
+              "const": "utf8"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "v"
+          ]
+        },
+        {
+          "description": "Standard base64 with padding.",
+          "type": "object",
+          "properties": {
+            "v": {
+              "type": "string"
+            },
+            "t": {
+              "type": "string",
+              "const": "binary"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "v": {
+              "$ref": "#/$defs/Digits"
+            },
+            "t": {
+              "type": "string",
+              "const": "date32"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "unit": {
+              "$ref": "#/$defs/Unit"
+            },
+            "zone": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "v": {
+              "$ref": "#/$defs/Digits"
+            },
+            "t": {
+              "type": "string",
+              "const": "ts"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "unit",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "unit": {
+              "$ref": "#/$defs/Unit"
+            },
+            "v": {
+              "$ref": "#/$defs/Digits"
+            },
+            "t": {
+              "type": "string",
+              "const": "duration"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "unit",
+            "v"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "unit": {
+              "$ref": "#/$defs/Unit"
+            },
+            "v": {
+              "$ref": "#/$defs/Digits"
+            },
+            "t": {
+              "type": "string",
+              "const": "time64"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "t",
+            "unit",
+            "v"
+          ]
+        }
+      ]
+    },
+    "Digits": {
+      "type": "string",
+      "pattern": "^(0|-?[1-9][0-9]*)$"
+    },
+    "FloatText": {
+      "type": "string",
+      "pattern": "^(NaN|inf|-inf|-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?)$"
     },
     "CompareOp": {
       "description": "How a [`Filter::Compare`] compares a column with its value.",
@@ -15604,7 +15596,7 @@
               "type": "boolean"
             },
             "values": {
-              "description": "A bytes attachment of a JSON object of the call's option values the\ncore reads, each as the caller gave it and the host's JSON\nwrites it, a member only where the call names the option:\n`num_context_samples`, the context size, whose run mode the core\nchooses and bounds; `num_hops` and `num_neighbors`, whose hops it\nbounds before it refuses them by name; `prediction_statistic`, which\nit checks and records; `inference_config`, which it reads by the\nengine's rules and writes into the payload; and\n`random_seed`, in place of `seed` and `unseeded` where it is given\n(`null`, an unseeded sample); from contract v26, `rows_per_call`,\nthe most rows one model call scores, which only lowers the profile's\n(`main`'s multi-call `predict`, read ); `top_k`, how\nmany candidates a ranking keeps, in place of the query's `TOP k`,\nread; from contract v27, `lag_timesteps`, the past steps\nof a temporal target added as features, any value, which the\ncore refuses where the reference's engine refuses it, once the\ncontext is labelled; and from contract v27 the sampling options\n: `num_hops` and `num_neighbors`, the hops walked and each\none's size; `max_pq_iterations`; `use_prediction_time`;\n`return_embeddings`, which names `embeddings` among the payload's\noutputs; `exclude_cols_dict`, as given; and `context_anchor_time`,\nwritten as `anchor_time` is (a `ts` scalar), or as the text\n`entity`, `null`, or the text `unreadable` for any other value. The core reads it with `sdm-wire`'s\nbounded reader and holds each value's type to what the reference's\nclient takes, so the host checks none of them.\nWorking v30's option encoding also preserves bare `NaN`, `Infinity`\nand `-Infinity` numeric tokens in this attachment only. The core\nadmits only a NaN `lag_timesteps` under; other nonfinite\noption values remain named refusals. Text tokens and ordinary\nmessage JSON retain their existing strict interpretation.",
+              "description": "A bytes attachment of a JSON object of the call's option values the\ncore reads, each as the caller gave it and the host's JSON\nwrites it, a member only where the call names the option:\n`num_context_samples`, the context size, whose run mode the core\nchooses and bounds; `num_hops` and `num_neighbors`, whose hops it\nbounds before it refuses them by name; `prediction_statistic`, which\nit checks and records; `inference_config`, which it reads by the\nengine's rules and writes into the payload; and\n`random_seed`, in place of `seed` and `unseeded` where it is given\n(`null`, an unseeded sample); from contract v26, `rows_per_call`,\nthe most rows one model call scores, which only lowers the profile's\n(`main`'s multi-call `predict`, read ); `max_groups`, the most\ngroups a request for each value of a column predicts for, a whole\nnumber of at least one, 10,000 where absent, a request past it\nrefused before any model call; `top_k`, how\nmany candidates a ranking keeps, in place of the query's `TOP k`,\nread; from contract v27, `lag_timesteps`, the past steps\nof a temporal target added as features, any value, which the\ncore refuses where the reference's engine refuses it, once the\ncontext is labelled; and from contract v27 the sampling options\n: `num_hops` and `num_neighbors`, the hops walked and each\none's size; `max_pq_iterations`; `use_prediction_time`;\n`return_embeddings`, which names `embeddings` among the payload's\noutputs; `exclude_cols_dict`, as given; and `context_anchor_time`,\nwritten as `anchor_time` is (a `ts` scalar), or as the text\n`entity`, `null`, or the text `unreadable` for any other value. The core reads it with `sdm-wire`'s\nbounded reader and holds each value's type to what the reference's\nclient takes, so the host checks none of them.\nWorking v30's option encoding also preserves bare `NaN`, `Infinity`\nand `-Infinity` numeric tokens in this attachment only. The core\nadmits only a NaN `lag_timesteps` under; other nonfinite\noption values remain named refusals. Text tokens and ordinary\nmessage JSON retain their existing strict interpretation.",
               "anyOf": [
                 {
                   "$ref": "#/$defs/AttachmentId"
@@ -15866,7 +15858,7 @@
           "type": "boolean"
         },
         "grouped_relations": {
-          "description": "The provider reads the core's grouped and masked relations\n([`Relation::group`], [`Relation::mask`]), applying every member\nfilter and cutoff exactly. Left out, `false`: the core builds such\ntables from its own bounded reads.",
+          "description": "The provider reads the core's grouped and masked relations\n([`Relation::group`], [`Relation::mask`]), applying every member\nfilter exactly. Left out, `false`: the core builds such\ntables from its own bounded reads.",
           "type": "boolean"
         },
         "join_paths": {
@@ -16915,6 +16907,17 @@
             "$ref": "#/$defs/Detail"
           }
         },
+        "refusal_reason": {
+          "description": "Why the request was refused, where one of [`RefusalReason`]'s\nfits: the sentence's ([`Sentence::reason`]), or the one its site\nknows. Absent for any other error.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RefusalReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "cause": {
           "description": "The error this one was raised from.",
           "anyOf": [
@@ -17265,6 +17268,7 @@
         "columns_left_out",
         "time_values_unread",
         "linked_time_values_missing",
+        "time_values_far",
         "dates_read_day_first",
         "binary_target_as_quantity",
         "key_candidates_tied",
@@ -17412,6 +17416,7 @@
         "time_series_irregular",
         "frame_rows_dropped",
         "timestamp_format_unread",
+        "time_number_no_date",
         "frame_time_unread",
         "frame_time_empty",
         "frame_time_order",
@@ -17424,8 +17429,15 @@
         "reserved_names",
         "schema_refinement",
         "relationship_target_repeated",
-        "relationship_unlinked_allowed",
-        "relationship_unlinked_uncounted",
+        "unlinked_rows_missing_one",
+        "unlinked_rows_missing_several",
+        "unlinked_rows_unmatched_one",
+        "unlinked_rows_unmatched_several",
+        "unlinked_rows_missing_one_unmatched_one",
+        "unlinked_rows_missing_one_unmatched_several",
+        "unlinked_rows_missing_several_unmatched_one",
+        "unlinked_rows_missing_several_unmatched_several",
+        "unlinked_rows_uncounted",
         "schema_link_unread",
         "wire_reserved_one",
         "wire_reserved_several",
@@ -17467,8 +17479,6 @@
         "values_near_duplicates",
         "values_near_unique",
         "values_mixed_condition",
-        "values_list_elements",
-        "values_link_to_a_value",
         "values_hop_taken",
         "values_neighbor_dropped",
         "values_absent",
@@ -17487,6 +17497,11 @@
         "forecast_calls",
         "candidate_prediction_calls",
         "ranking_calls",
+        "group_calls_one",
+        "group_calls",
+        "too_many_groups_one",
+        "too_many_groups",
+        "max_groups",
         "forecast_top_k",
         "not_yet_materialize",
         "missing_index_table",
@@ -17524,6 +17539,7 @@
         "context_coverage_incomplete",
         "context_answers_windowed",
         "context_answers_static",
+        "target_hidden",
         "null_keys_left_out",
         "date_literal_day_first",
         "invalid_string_escape",
@@ -17632,6 +17648,31 @@
           "items": {
             "$ref": "#/$defs/Scalar"
           }
+        }
+      ]
+    },
+    "RefusalReason": {
+      "description": "Why a request was refused, in one word a program acts on\n([`CoreError::refusal_reason`]); a refusal that fits none has none. Not\n`fields.reason`, an internal tag some refusals carry.",
+      "oneOf": [
+        {
+          "description": "An ID or a group's value asked for is not in the data.",
+          "type": "string",
+          "const": "unknown_value"
+        },
+        {
+          "description": "More groups than the limit.",
+          "type": "string",
+          "const": "too_many_combinations"
+        },
+        {
+          "description": "The data has no history for the time asked: an anchor before the\ndata starts or too near its end, or no entity at the anchor.",
+          "type": "string",
+          "const": "not_enough_history"
+        },
+        {
+          "description": "A well-formed part of the query that the model does not serve.",
+          "type": "string",
+          "const": "unsupported_theme"
         }
       ]
     },
@@ -19141,6 +19182,17 @@
               "type": "null"
             }
           ]
+        },
+        "refusal_reason": {
+          "description": "Why the query is refused, where an error's code fits a\n[`crate::RefusalReason`]. Left out for a warning and any other code.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RefusalReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -19258,13 +19310,18 @@
             "string",
             "null"
           ]
+        },
+        "result_query": {
+          "description": "What a result of this query says of it: the value of a result's\n`metadata['query']`, key for key, in every host.",
+          "$ref": "#/$defs/ResultQuery"
         }
       },
       "additionalProperties": false,
       "required": [
         "entity_table",
         "windowed",
-        "num_forecasts"
+        "num_forecasts",
+        "result_query"
       ]
     },
     "QueryColumns": {
@@ -19293,6 +19350,90 @@
         "rank",
         "classify",
         "forecast"
+      ]
+    },
+    "ResultQuery": {
+      "description": "What a result says of the query that produced it. A host gives it as\nthe result's `metadata['query']`, as it is.",
+      "type": "object",
+      "properties": {
+        "text": {
+          "description": "The query as the engine read it: a path the query left out, where\none route was followed, is written out.",
+          "type": "string"
+        },
+        "entity": {
+          "description": "What the query predicts for, as the query writes it:\n`Customers.CustomerKey`, or `Budget.(StoreKey, Month)` for a key of\nseveral columns.",
+          "type": "string"
+        },
+        "filters": {
+          "description": "The entity's filter, then each aggregation's, each as `text` writes\nit; empty where nothing is filtered.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "window": {
+          "description": "The window of each aggregation of the target, in the order written;\nempty for a query with no window.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ResultWindow"
+          }
+        },
+        "on": {
+          "description": "The date each of those aggregations counts by, in the same order,\nas `Table.Column`: the one `ON` names, else its table's own.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "anchor_time": {
+          "description": "When the predictions are made, as ISO text in UTC\n(`2024-03-01T00:00:00`): `materialize`'s, a forecast's first step's.\nNull for a query with no time, for an anchor at each entity's own\ntime, and before `materialize`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "text",
+        "entity",
+        "filters",
+        "window",
+        "on"
+      ]
+    },
+    "ResultWindow": {
+      "description": "An aggregation's window: from `start` to `end` units after the anchor.",
+      "type": "object",
+      "properties": {
+        "start": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "end": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "unit": {
+          "$ref": "#/$defs/TimeUnit"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "start",
+        "end",
+        "unit"
+      ]
+    },
+    "TimeUnit": {
+      "type": "string",
+      "enum": [
+        "seconds",
+        "minutes",
+        "hours",
+        "days",
+        "weeks",
+        "months"
       ]
     },
     "ViewNote": {
