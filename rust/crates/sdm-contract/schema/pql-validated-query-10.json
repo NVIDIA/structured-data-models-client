@@ -832,7 +832,7 @@
       ]
     },
     "ValueEntity": {
-      "description": "The table of a column's values a query predicts for, and the rows of\nthe column's table that count toward each value.",
+      "description": "The table of a column's values, or of several columns' combinations, a\nquery predicts for.",
       "type": "object",
       "properties": {
         "table": {
@@ -840,26 +840,8 @@
           "type": "string"
         },
         "entity": {
-          "description": "The column whose values the query predicts for.",
-          "$ref": "#/$defs/ColumnRef"
-        },
-        "member": {
-          "description": "The member part of the entity filter, over the entity's table:\nwhich of its rows count toward a value.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/PqlNode"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "lifted": {
-          "description": "The member columns a condition mixing both parts read at the\nvalue's level.",
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/ColumnRef"
-          }
+          "description": "The columns whose values, or combinations of values, the query\npredicts for, in the order the query writes them.",
+          "$ref": "#/$defs/HopKey"
         }
       },
       "additionalProperties": false,
