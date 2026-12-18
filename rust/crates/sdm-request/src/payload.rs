@@ -41,8 +41,8 @@ use std::collections::BTreeSet;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    Decimal128Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
-    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+    Date32Type, Decimal128Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
+    Int64Type, TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
     TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow_array::{Array, ArrayRef};
@@ -271,10 +271,12 @@ fn type_dtype(data_type: &DataType) -> Result<Dtype, CoreError> {
         DataType::Utf8 => Dtype::String,
         DataType::Boolean => Dtype::Bool,
         // A time of day is a timestamp column the reference's engine reads
-        // as holding no time: every cell null ([`cell`]).
-        DataType::Timestamp(_, None) | DataType::Time32(_) | DataType::Time64(_) => {
-            Dtype::TimestampMicros
-        }
+        // as holding no time: every cell null ([`cell`]). A date is the
+        // timestamp of its midnight, as frames hold it.
+        DataType::Timestamp(_, None)
+        | DataType::Date32
+        | DataType::Time32(_)
+        | DataType::Time64(_) => Dtype::TimestampMicros,
         _ => return Err(sdm_engine::not_yet("wire_dtype")),
     })
 }
@@ -478,6 +480,14 @@ fn cell(array: &ArrayRef, row: usize, column: &str, dtype: Dtype) -> Result<Valu
                 TimeUnit::Nanosecond => array.as_primitive::<TimestampNanosecondType>().value(row),
             };
             Ok(Value::Text(iso_microseconds(to_ns(value, *unit, column)?)))
+        }
+        DataType::Date32 => {
+            let seconds = i64::from(array.as_primitive::<Date32Type>().value(row)) * 86_400;
+            Ok(Value::Text(iso_microseconds(to_ns(
+                seconds,
+                TimeUnit::Second,
+                column,
+            )?)))
         }
         // A time of day, which the reference's engine reads as no time.
         DataType::Time32(_) | DataType::Time64(_) => Ok(Value::Null),

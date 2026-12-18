@@ -22,8 +22,8 @@ use arrow_array::builder::{
     Int64Builder, StringBuilder, UInt8Builder, UInt16Builder, UInt32Builder, UInt64Builder,
 };
 use arrow_array::types::{
-    Decimal128Type, Decimal256Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
-    Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    Date32Type, Decimal128Type, Decimal256Type, Float32Type, Float64Type, Int8Type, Int16Type,
+    Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow_array::{Array, ArrayRef};
 use arrow_schema::{DataType, TimeUnit};
@@ -78,14 +78,15 @@ impl Key {
 }
 
 /// Whether a key of `data_type` is sampled: the integers, text and, from
-///, the floats and a `decimal128` of no negative scale; and a boolean or a
-/// timestamp, which key a table of a column's values
+///, the floats and a `decimal128` of no negative scale; and a boolean, a
+/// timestamp or a date, which key a table of a column's values
 /// (`per-value-entities.md`).
 pub fn supported(data_type: &DataType) -> bool {
     matches!(
         data_type,
         DataType::Boolean
             | DataType::Timestamp(_, _)
+            | DataType::Date32
             | DataType::Int8
             | DataType::Int16
             | DataType::Int32
@@ -159,9 +160,23 @@ pub fn read(array: &ArrayRef) -> Result<Vec<Option<Key>>, CoreError> {
                 })
                 .collect()
         }
+        // A date as the nanoseconds of its midnight, the key frames give
+        // it, as they hold a date as a timestamp.
+        DataType::Date32 => {
+            let values = array.as_primitive::<Date32Type>();
+            (0..values.len())
+                .map(|i| {
+                    (!values.is_null(i))
+                        .then(|| Key::Int(i128::from(values.value(i)) * NANOS_PER_DAY))
+                })
+                .collect()
+        }
         _ => return Err(not_yet("key_type")),
     })
 }
+
+/// The nanoseconds of one day.
+const NANOS_PER_DAY: i128 = 86_400_000_000_000;
 
 /// The ticks of the time at `row` of `array`, a timestamp of `unit`.
 fn tick(array: &ArrayRef, unit: TimeUnit, row: usize) -> i64 {
@@ -293,6 +308,8 @@ enum Target {
     Time {
         unit: TimeUnit,
     },
+    /// A date, in days.
+    Date,
     Bool,
 }
 
@@ -312,6 +329,7 @@ impl Target {
             DataType::Float32 => Some(Target::Float { single: true }),
             DataType::Float64 => Some(Target::Float { single: false }),
             DataType::Timestamp(unit, _) => Some(Target::Time { unit: *unit }),
+            DataType::Date32 => Some(Target::Date),
             DataType::Boolean => Some(Target::Bool),
             DataType::Decimal128(precision, scale) if *scale >= 0 && *scale as u8 <= *precision => {
                 Some(Target::Decimal {
@@ -517,9 +535,18 @@ fn cast_one(entity: Entity<'_>, target: Target) -> Result<Cast, Uncast> {
             }
             in_range(nanos / per, i64::MIN.into(), i64::MAX.into())
         }
+        // A date key takes only a time at a midnight, a date's among them.
+        (Entity::Time(nanos), Target::Date) => {
+            if nanos % NANOS_PER_DAY != 0 {
+                return Err(Uncast::Inexact);
+            }
+            in_range(nanos / NANOS_PER_DAY, i32::MIN.into(), i32::MAX.into())
+        }
         (Entity::Bool(value), Target::Bool) => Ok(Cast::Bool(value)),
         (Entity::Int(value @ (0 | 1)), Target::Bool) => Ok(Cast::Bool(value == 1)),
-        (_, Target::Time { .. } | Target::Bool) | (Entity::Time(_), _) => Err(Uncast::Type),
+        (_, Target::Time { .. } | Target::Date | Target::Bool) | (Entity::Time(_), _) => {
+            Err(Uncast::Type)
+        }
         // An infinity is text (`inf`, `-inf`), as the reference casts it.
         (Entity::Float(_, text), Target::Text) => Ok(Cast::Text(text)),
         (Entity::Float(value, _), _) if !value.is_finite() => Err(Uncast::NotFinite),
@@ -886,6 +913,14 @@ pub fn cast(entities: &ArrayRef, key: &DataType) -> Result<ArrayRef, CoreError> 
             cast.iter()
                 .map(|value| match value {
                     Cast::Bool(v) => Some(*v),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+        )),
+        DataType::Date32 => Arc::new(arrow_array::Date32Array::from(
+            cast.iter()
+                .map(|value| match value {
+                    Cast::Int(v) => i32::try_from(*v).ok(),
                     _ => None,
                 })
                 .collect::<Vec<_>>(),
@@ -1379,7 +1414,7 @@ mod tests {
     #[test]
     fn a_key_of_another_type_is_not_sampled() {
         let ints: ArrayRef = Arc::new(Int64Array::from(vec![1]));
-        let refused = cast(&ints, &DataType::Date32).unwrap_err();
+        let refused = cast(&ints, &DataType::Binary).unwrap_err();
         assert_eq!(refused.code, ErrorCode::UnsupportedRequest);
     }
 
